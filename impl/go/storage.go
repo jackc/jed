@@ -78,6 +78,14 @@ func newTableStore(cap pageCap, colTypes []colType) *tableStore {
 	return s
 }
 
+// Every secondary index starts as a zero-column tree. Only a GIN tree
+// uses posting-run separators, including when rebuilt or reopened.
+func newIndexStore(cap pageCap, kind indexKind) *tableStore {
+	s := newTableStore(cap, nil)
+	s.shape.gin = kind == indexGin
+	return s
+}
+
 // clone returns an independent O(1) snapshot of the store. pMap.clone shares the root while
 // invalidating its private mutation generation, so a later INSERT path-copies before it can reuse a
 // dirty suffix (transactions.md §3). The shared paging context is shared, not copied (one pool per

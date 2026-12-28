@@ -486,6 +486,16 @@ function ginArrayTableDB(): Engine {
   return db;
 }
 
+// The common tag spans several gap runs. The other tags force
+// GIN leaf splits and pin the shortened separators at 256 bytes.
+function ginGapTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TABLE t (id bigint PRIMARY KEY, tags bigint[])");
+  run(db, "INSERT INTO t SELECT g, ARRAY[0::bigint, g % 32] FROM generate_series(1,128) g");
+  run(db, "CREATE INDEX i_tags_gin ON t USING gin (tags)");
+  return db;
+}
+
 // gistRangeTableDB has a GiST index over an i32range column (kind 2, v20 — spec/design/gist.md GX1):
 // pins the index_kind = 2 byte and the persisted R-tree (page types 5/6). 6 bounded [) ranges + one
 // empty range force a median split at GIST_FANOUT = 4, so the on-disk tree is two levels (an interior
@@ -1925,6 +1935,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "hostfunc_generated_table.jed", build: hostfuncGeneratedTableDB },
     { name: "hostfunc_generic_index_table.jed", build: hostfuncGenericIndexTableDB },
     { name: "gin_array_table.jed", build: ginArrayTableDB },
+    { name: "gin_gap_table.jed", build: ginGapTableDB },
     { name: "gin_uuid_table.jed", build: ginUuidTableDB },
     { name: "gin_float_table.jed", build: ginFloatTableDB },
     { name: "gin_interval_table.jed", build: ginIntervalTableDB },
@@ -2038,6 +2049,7 @@ test("read goldens reproduces rows", () => {
     { name: "hostfunc_generated_table.jed", build: hostfuncGeneratedTableDB, table: "t" },
     { name: "hostfunc_generic_index_table.jed", build: hostfuncGenericIndexTableDB, table: "t" },
     { name: "gin_array_table.jed", build: ginArrayTableDB, table: "t" },
+    { name: "gin_gap_table.jed", build: ginGapTableDB, table: "t" },
     { name: "gin_uuid_table.jed", build: ginUuidTableDB, table: "t" },
     { name: "gin_float_table.jed", build: ginFloatTableDB, table: "t" },
     { name: "gin_interval_table.jed", build: ginIntervalTableDB, table: "t" },

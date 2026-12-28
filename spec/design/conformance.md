@@ -759,7 +759,8 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   Grow a partial run by one key and remove it, checking the list after
   each commit. Append across zero and a four-byte carry. Retag endpoints and
   interior keys using arrays with duplicates and NULL elements. Empty
-  the old posting list and check the surviving shared term. Covering
+  the old posting list and check the surviving shared term. Split and
+  restore the maximum unsigned gap between the two bigint extrema. Covering
   probes and wrapped full scans must return the generated key lists
   in memory and on disk ([gin.md §§5.1–5.2](gin.md)).
   **leaf_key_patch** — compare fixed and variable primary-key scans

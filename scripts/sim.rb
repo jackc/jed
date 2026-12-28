@@ -130,11 +130,11 @@ module Sim
     nil
   end
 
-  # Successful GiST NoREC probes return a row only on a mismatch. Check this
+  # Successful GIN and GiST NoREC probes return a row only on a mismatch. Check this
   # independently of cross-core agreement, including in single-core runs.
-  def gist_count_failures(path, transcripts)
+  def index_count_failures(path, transcripts)
     steps = File.readlines(path, chomp: true).reject { |l| l.start_with?("#") || l.strip.empty? }
-    checks = steps.each_index.select { |i| steps[i].match?(/\Aon \S+ SELECT 1 AS gist_count_mismatch WHERE /) }
+    checks = steps.each_index.select { |i| steps[i].match?(/\Aon \S+ SELECT 1 AS (?:gist|gin)_count_mismatch WHERE /) }
     return [] if checks.empty?
 
     transcripts.flat_map do |core, text|
@@ -143,7 +143,7 @@ module Sim
         next unless checks.include?(r["i"])
 
         label = "#{File.basename(path, '.sim')} [#{core}]"
-        next "#{label}: invalid GiST probe input at step #{r['i']}" if r["error"] == "22P02"
+        next "#{label}: invalid index probe input at step #{r['i']}" if r["error"] == "22P02"
         next unless r.fetch("rows", 0).positive?
 
         "#{label}: indexed count disagrees with row evaluation at step #{r['i']}"
@@ -207,7 +207,7 @@ module Sim
       end
       transcripts = cores.to_h { |core| [core, transcript(out, name, core)] }.compact
       transcripts.each { |core, text| (f = rejected(path, core, text)) && failures << f }
-      failures.concat(gist_count_failures(path, transcripts))
+      failures.concat(index_count_failures(path, transcripts))
       failures.concat(staged_growth_failures(path, transcripts, out, images))
       next if transcripts.values.uniq.size <= 1
       next if per_core?(path)

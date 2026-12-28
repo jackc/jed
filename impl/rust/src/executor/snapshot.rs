@@ -764,7 +764,7 @@ impl Snapshot {
                     );
                 }
                 ekeys.sort_unstable();
-                let mut fresh = TableStore::new(cap, Vec::new());
+                let mut fresh = TableStore::new_index(cap, def.kind);
                 index_build_insert(&mut fresh, def.kind, ekeys)?;
                 self.put_index_store(def.name.to_string(), fresh);
             }
@@ -1353,7 +1353,7 @@ impl Snapshot {
         self.bump_cat_gen();
         let name_key = def.name.to_string();
         let cap = self.cap_for(page_size);
-        let mut fresh = TableStore::new(cap, Vec::new());
+        let mut fresh = TableStore::new_index(cap, def.kind);
         if let Some(paging) = &self.store_paging {
             // Bind the domain pager, like put_table_resolved / put_index_store.
             fresh.attach_paging(paging.clone());
@@ -1519,7 +1519,7 @@ impl Snapshot {
                 std::sync::Arc::make_mut(&mut self.index_stores).remove(&k);
                 std::sync::Arc::make_mut(&mut self.gist_trees).remove(&k);
             }
-            let mut s = TableStore::new(self.cap_for(page_size), Vec::new());
+            let mut s = TableStore::new_index(self.cap_for(page_size), i.kind);
             if let Some(p) = &self.store_paging {
                 s.attach_paging(p.clone());
             }
@@ -1548,7 +1548,7 @@ impl Snapshot {
         let cap = self.cap_for(page_size);
         for ix in &next.indexes {
             let key = ix.name.to_string();
-            let mut store = TableStore::new(cap, Vec::new());
+            let mut store = TableStore::new_index(cap, ix.kind);
             if let Some(paging) = &self.store_paging {
                 store.attach_paging(paging.clone());
             }

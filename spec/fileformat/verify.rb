@@ -28,7 +28,8 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 92 # An array or range column may carry an expression default.
+VERSION = 93 # GIN posting gaps and term/maximum separators.
+# v92: An array or range column may carry an expression default.
 # v91: each persisted function dependency records its origin and the roles it filled.
 # v90: GiST expression keys use the v26 marker and text. After index_kind, each
 # expression contributes its result type, in key order. Host opclasses still use the v86 list.
@@ -3067,6 +3068,14 @@ JSONB_TABLE = {
          [4, nil]]
 }.freeze
 
+# The common term spans multiple gap runs. Small pages force several leaf splits.
+GIN_GAP_TABLE = {
+  name: "t",
+  columns: [col("id", "i64", pk: true), col("tags", "i64[]")],
+  indexes: [{ name: "i_tags_gin", cols: [1], kind: "gin" }],
+  rows: (1..128).map { |g| [g, [0, g % 32]] }
+}.freeze
+
 # A table with a GIN inverted index (v13 — spec/design/gin.md): pins the per-index index_kind byte
 # (0 = ordered B-tree, 1 = GIN) and a GIN index tree (entries are encode(element)‖storage-key, empty
 # payload — §4). `i_nums_gin` is a USING gin index over an i32[] column; `i_n` is an ordinary
@@ -4084,6 +4093,7 @@ FIXTURES = ([
   { file: "hostfunc_generated_table.jed", page_size: 256, types: HOSTFUNC_GENERATED_TABLE[:types],
     tables: HOSTFUNC_GENERATED_TABLE[:tables] },
   { file: "hostfunc_generic_index_table.jed", page_size: 256, tables: [HOSTFUNC_GENERIC_INDEX_TABLE] },
+  { file: "gin_gap_table.jed", page_size: 256, tables: [GIN_GAP_TABLE] },
   { file: "gin_array_table.jed", page_size: 256, tables: [GIN_ARRAY_TABLE] },
   { file: "gin_uuid_table.jed", page_size: 256, tables: [GIN_UUID_TABLE] },
   { file: "gin_float_table.jed", page_size: 256, tables: [GIN_FLOAT_TABLE] },
@@ -5850,9 +5860,8 @@ end
 #
 # Since v47 the tree's records are POSTING RUNS (gin.md §4.5): each term's storage keys, ascending,
 # packed greedily into run keys of at most GIN_RUN_MAX_BYTES (a run of one key may be longer). A run
-# key is term ‖ last ‖ body ‖ u16 BE len(body), the body front-coding every key but the last, in
-# ascending order, as varint(shared) ‖ varint(suffix length) ‖ suffix against the previous key (the
-# first against the last). A from-scratch image is this greedy packing.
+# key is term ‖ last ‖ body ‖ u16 BE (codec | len(body)). v93 uses reverse unsigned differences
+# for runs of multiple eight-byte keys. Other runs use front coding.
 GIN_RUN_MAX_BYTES = 64
 
 # The array_ops category byte (v64, gin.md §4): PostgreSQL's GinNullCategory. 0x01 (NULL key) and 0x03
@@ -5880,6 +5889,16 @@ end
 def gin_encode_run(term, keys)
   last = keys.last
   body = "".b
+  if keys.size > 1 && keys.all? { |key| key.bytesize == 8 }
+    high = last.unpack1("Q>")
+    keys[0...-1].reverse_each do |key|
+      low = key.unpack1("Q>")
+      body << gin_varint(high - low)
+      high = low
+    end
+    return term + last + body + u16(body.bytesize | 0x8000)
+  end
+
   prev = last
   keys[0...-1].each do |k|
     shared = gin_shared_prefix(prev, k)
@@ -5934,7 +5953,8 @@ def gin_index_entries(table, ix)
   end
   postings.keys.sort.flat_map do |term|
     gin_pack_runs(term, postings[term].sort).map do |key|
-      [key, { key: key, row: [], table: { columns: [] }, forms: [], comps: [], size: key.bytesize }]
+      stop = key.bytesize - 2 - (key.byteslice(-2, 2).unpack1("n") & 0x7fff)
+      [key, { key: key, separator: key.byteslice(0, stop), row: [], table: { columns: [] }, forms: [], comps: [], size: key.bytesize }]
     end
   end.sort_by { |key, _| key }
 end
@@ -7134,7 +7154,7 @@ def split_node(node, cap, edited)
       raise Unsplittable, "a leaf entry that fits no leaf (0A000)" if m.nil?
 
       nodes << { keys: node[:keys][0, m], recs: node[:recs][0, m], children: [] }
-      seps << node[:keys][m].dup
+      seps << node[:recs][m].fetch(:separator, node[:keys][m]).dup
       node = { keys: node[:keys][m..], recs: node[:recs][m..], children: [] }
       edited = edited && edited >= m ? edited - m : nil
     else
@@ -7200,9 +7220,10 @@ def even_leaves(node, i, left, right, key, cap)
     next if m.nil?
 
     j = [i, s].min
-    next if node_payload(node) - node[:keys][j].bytesize + keys[m].bytesize > cap
+    sep = recs[m].fetch(:separator, keys[m])
+    next if node_payload(node) - node[:keys][j].bytesize + sep.bytesize > cap
 
-    return [j, { keys: keys[0, m], recs: recs[0, m], children: [] }, keys[m].dup,
+    return [j, { keys: keys[0, m], recs: recs[0, m], children: [] }, sep.dup,
             { keys: keys[m..], recs: recs[m..], children: [] }]
   end
   nil

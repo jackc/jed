@@ -408,17 +408,7 @@ export class Snapshot {
     const empty = (stores: Map<string, TableStore>): Map<string, TableStore> => {
       const out = new Map<string, TableStore>();
       for (const [name, store] of stores) {
-        const fresh = new TableStore(
-          cap,
-          store.columnTypes(),
-          undefined,
-          undefined,
-          undefined,
-          store.leafKeyLen(),
-        );
-        fresh.bumpRowidTo(store.nextSyntheticRowid());
-        fresh.attachPaging(paging);
-        out.set(name, fresh);
+        out.set(name, store.forRebuild(cap, paging));
       }
       return out;
     };
@@ -968,7 +958,7 @@ export class Snapshot {
           for (const ek of indexEntryKeysColumns(table.columns, colTypes, colls, def, e.key, e.row))
             ekeys.push({ key: ek, skeyLen: e.key.length });
         sortIndexEntries(ekeys);
-        const fresh = new TableStore(this.capFor(pageSize), []);
+        const fresh = TableStore.index(this.capFor(pageSize), def.kind);
         indexBuildInsert(fresh, def.kind, ekeys);
         this.putIndexStore(def.name, fresh);
       }
@@ -1347,7 +1337,7 @@ export class Snapshot {
   putIndex(tableKey: string, def: IndexDef, pageSize: number): void {
     this.bumpCatGen();
     const nameKey = def.name;
-    const fresh = new TableStore(this.capFor(pageSize), []);
+    const fresh = TableStore.index(this.capFor(pageSize), def.kind);
     // Bind the domain pager, like putTableResolved / putIndexStore.
     if (this.storePaging !== null) fresh.attachPaging(this.storePaging);
     this.indexStores.set(nameKey, fresh);
@@ -1474,7 +1464,7 @@ export class Snapshot {
         this.indexStores.delete(k);
         this.gistTrees.delete(k);
       }
-      const s = new TableStore(this.capFor(pageSize), []);
+      const s = TableStore.index(this.capFor(pageSize), i.kind);
       if (this.storePaging !== null) s.attachPaging(this.storePaging);
       indexBuildInsert(s, i.kind, entries.get(k) ?? []);
       this.indexStores.set(k, s);
@@ -1494,7 +1484,7 @@ export class Snapshot {
     }
     for (const index of next.indexes) {
       const key = index.name;
-      const store = new TableStore(this.capFor(pageSize), []);
+      const store = TableStore.index(this.capFor(pageSize), index.kind);
       if (this.storePaging !== null) store.attachPaging(this.storePaging);
       indexBuildInsert(store, index.kind, entries.get(key) ?? []);
       this.indexStores.set(key, store);

@@ -1,0 +1,30 @@
+# A dense posting list and multiple levels of short routing separators.
+# format: simulation
+# profile: ddl-churn
+# page_size: 256
+# seed: 93
+# cache_bytes: 2048
+# clock: 1700000000000000
+open w1 write
+on w1 CREATE TABLE docs (id i64 PRIMARY KEY, tags i64[])
+on w1 INSERT INTO docs SELECT g, ARRAY[0::i64,g%32,g%127] FROM generate_series(1,2048) g
+on w1 CREATE INDEX tags_gin ON docs USING gin(tags)
+commit w1
+crash process
+open r1 read
+on r1 SELECT count(*) FROM docs WHERE tags @> '{0}'::i64[]
+open w2 write
+on w2 DELETE FROM docs WHERE id % 46 = 0
+on w2 UPDATE docs SET tags = ARRAY[500::i64,id%23] WHERE id % 7 = 0
+on w2 SELECT 1 AS gin_count_mismatch WHERE (SELECT count(*) FROM docs WHERE tags @> '{0}'::i64[]) <> (SELECT count(CASE WHEN tags @> '{0}'::i64[] THEN 1 END) FROM docs)
+commit w2
+on r1 SELECT count(*) FROM docs WHERE tags @> '{0}'::i64[]
+close r1
+crash power survive=0 tear=0
+check
+open w3 write
+on w3 INSERT INTO docs SELECT g, ARRAY[0::i64,g%32] FROM generate_series(46,2048,46) g
+on w3 SELECT 1 AS gin_count_mismatch WHERE (SELECT count(*) FROM docs WHERE tags @> '{0,7}'::i64[]) <> (SELECT count(CASE WHEN tags @> '{0,7}'::i64[] THEN 1 END) FROM docs)
+commit w3
+reopen
+check

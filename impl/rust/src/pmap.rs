@@ -1410,7 +1410,7 @@ impl Node {
         let vals = std::mem::take(&mut self.vals).into_vec();
         let weights = std::mem::take(&mut self.weights).into_vec();
         self.wsum = 0;
-        Ok(build_leaf(keys, vals, weights, cap, shape, Some(i)))
+        build_leaf(keys, vals, weights, cap, shape, Some(i))
     }
 
     /// Replace row `i` of a lazy leaf the caller owns.
@@ -1924,9 +1924,19 @@ fn shared_group(left: &Node, right: &Node) -> Option<DistinctGroup> {
     (exact(right)? == group).then_some(group)
 }
 
+/// Only a leaf contributes a new routing boundary. Interior promotions
+/// and stale separators already contain the appropriate prefix.
+fn leaf_separator<'a>(shape: &LeafShape, key: &'a [u8]) -> Result<&'a [u8]> {
+    if shape.gin {
+        crate::gin_runs::separator(key)
+    } else {
+        Ok(key)
+    }
+}
+
 /// Build a leaf from its parts; if its payload overflows `cap`, split it 2-way **copy-up**
 /// (format.md "Leaf split"): the left leaf keeps records `[0, m)`, the right leaf `[m, N)`, and
-/// the separator handed up is a **copy of `keys[m]`** (the right leaf's first key). `edited` is
+/// [`leaf_separator`] copies the routing bytes from the right leaf's first key. `edited` is
 /// the index of the just-inserted/replaced record (`None` for the delete path's merge-overflow,
 /// which splits balanced). With no two fitting halves the split is multi-way (format.md "Multi-way
 /// split"): the left leaf takes the largest fitting run and the remainder is built the same way. A
@@ -1939,7 +1949,7 @@ fn build_leaf(
     cap: Cap,
     shape: &LeafShape,
     edited: Option<usize>,
-) -> Ins {
+) -> Result<Ins> {
     let plan = leaf_split_point(
         &weights,
         &|i| &keys[i],
@@ -1951,7 +1961,9 @@ fn build_leaf(
     );
     let (m, multi) = match plan.split {
         LeafSplit::Whole => {
-            return Ins::Whole(Node::new_leaf_sized(keys, vals, weights, plan.whole));
+            return Ok(Ins::Whole(Node::new_leaf_sized(
+                keys, vals, weights, plan.whole,
+            )));
         }
         LeafSplit::Two(m) => (m, false),
         LeafSplit::Multi(m) => (m, true),
@@ -1963,20 +1975,20 @@ fn build_leaf(
     let rkeys = keys.split_off(m);
     let rvals = vals.split_off(m);
     let rweights = weights.split_off(m);
-    let sep = rkeys[0].clone();
+    let sep = leaf_separator(shape, &rkeys[0])?.to_vec();
     if multi {
         let left = Node::new_leaf(keys, vals, weights);
         let edited = edited.and_then(|e| e.checked_sub(m));
-        let rest = build_leaf(rkeys, rvals, rweights, cap, shape, edited);
-        return join_split(left, sep, rest);
+        let rest = build_leaf(rkeys, rvals, rweights, cap, shape, edited)?;
+        return Ok(join_split(left, sep, rest));
     }
     let (lsizes, rsizes) = plan.halves.unzip();
-    Ins::Split {
+    Ok(Ins::Split {
         left: Node::new_leaf_sized(keys, vals, weights, lsizes),
         sep,
         right: Node::new_leaf_sized(rkeys, rvals, rweights, rsizes),
         more: Vec::new(),
-    }
+    })
 }
 
 /// An interior node's payload for these separators (format.md "Interior node"; encrypted.md §2).
@@ -3154,7 +3166,7 @@ fn even_leaves(
             // fits no leaf, and `Multi` that no two halves fit. Either way the leaf splits.
             let plan = leaf_split_point(&weights, &key, &row, cap, shape, None, None);
             match plan.split {
-                LeafSplit::Two(m) => Some((m, key(m).len(), plan.halves)),
+                LeafSplit::Two(m) => Some((m, leaf_separator(shape, key(m))?.len(), plan.halves)),
                 LeafSplit::Whole | LeafSplit::Multi(_) => None,
             }
         };
@@ -3184,7 +3196,7 @@ fn even_leaves(
         let rkeys = keys.split_off(m);
         let rvals = vals.split_off(m);
         let rweights = weights.split_off(m);
-        let sep = rkeys[0].clone();
+        let sep = rkeys[0][..sep_len].to_vec();
         // The halves were measured as the split point was chosen, so neither is measured again.
         let (lsizes, rsizes) = halves.unzip();
         return Ok(Some((
@@ -3255,7 +3267,7 @@ fn node_insert(
                 i
             }
         };
-        return Ok(build_leaf(keys, vals, weights, cap, shape, Some(i)));
+        return build_leaf(keys, vals, weights, cap, shape, Some(i));
     }
     // Fault the target child (a `Resident` interior, or an `OnDisk` leaf brought in for
     // mutation — it becomes a dirty resident node on the rebuilt path).
@@ -3831,7 +3843,7 @@ fn merge_at(
         // decoded here, once, and that copy then becomes its part of the merged leaf.
         let mut ldec = None;
         let mut rdec = None;
-        let (weights, plan) = {
+        let (weights, plan, sep_len) = {
             let operand = |slot: &Child, loaded: &Option<Arc<Node>>| -> Arc<Node> {
                 match (slot, loaded) {
                     (Child::Resident(n), _) => Arc::clone(n),
@@ -3870,17 +3882,21 @@ fn merge_at(
             let row = |i: usize| -> &[Value] { if i < ln { &lv[i] } else { &rv[i - ln] } };
             let group = shared_group(&lnode, &rnode);
             let plan = leaf_split_point(&weights, &key, &row, cap, shape, None, group);
-            match plan.split {
-                LeafSplit::Whole => {}
-                // The replacement separator would overflow the parent: abandon the merge — the
-                // two children and the parent separator stay exactly as they were.
-                LeafSplit::Two(m) if parent_with(key(m).len()) > cap.c => return Ok(()),
-                LeafSplit::Two(_) => {}
+            let sep_len = match plan.split {
+                LeafSplit::Whole => 0,
+                LeafSplit::Two(m) => {
+                    let len = leaf_separator(shape, key(m))?.len();
+                    // Abandon the merge when its new separator would overflow the parent.
+                    if parent_with(len) > cap.c {
+                        return Ok(());
+                    }
+                    len
+                }
                 // Unreachable: splitting between the two leaves gives two fitting halves. Abandon
                 // the merge rather than hand the parent more than two nodes.
                 LeafSplit::Multi(_) => return Ok(()),
-            }
-            (weights, plan)
+            };
+            (weights, plan, sep_len)
         };
         let (lslot, rslot) = node.children.split_at_mut(j + 1);
         let (lslot, rslot) = (&mut lslot[j], &mut rslot[0]);
@@ -3894,7 +3910,7 @@ fn merge_at(
         };
         let (lkeys, lvals, _) = into_parts(lslot, lparts);
         let (rkeys, rvals, _) = into_parts(rslot, rparts);
-        merged_leaf(lkeys, lvals, rkeys, rvals, weights, plan)
+        merged_leaf(lkeys, lvals, rkeys, rvals, weights, plan, sep_len)
     } else {
         // Interior operands are always resident. Their separator/child lists are copied (cheap
         // `Arc` bumps): an abandoned merge must leave both exactly as they were.
@@ -3951,6 +3967,7 @@ fn merged_leaf(
     mut rvals: Vec<Row>,
     mut weights: Vec<u32>,
     plan: LeafPlan,
+    sep_len: usize,
 ) -> Ins {
     let LeafSplit::Two(m) = plan.split else {
         lkeys.append(&mut rkeys);
@@ -3975,7 +3992,7 @@ fn merged_leaf(
         lvals.extend(rvals.drain(..at));
         ((lkeys, lvals), (rkeys, rvals))
     };
-    let sep = right.0[0].clone();
+    let sep = right.0[0][..sep_len].to_vec();
     Ins::Split {
         left: Node::new_leaf_sized(left.0, left.1, weights, lsizes),
         sep,

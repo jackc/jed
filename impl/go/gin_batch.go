@@ -2,6 +2,7 @@ package jed
 
 import (
 	"bytes"
+	"encoding/binary"
 	"slices"
 )
 
@@ -122,6 +123,72 @@ func (p *ginLeafEdits) seek(store *tableStore, term, key []byte) ([]byte, error)
 	return run, nil
 }
 
+// Merge the descending gap stream with the removals in reverse order.
+// Joining adjacent gaps never needs more bytes than their original
+// encodings. A zero count asks the caller to use the general decoder.
+func ginSubtractGaps(term, run []byte, entries []indexEntry) ([]byte, int, error) {
+	end, gaps, ok := ginRunHeader(run)
+	if !ok || !gaps || end != len(term)+8 {
+		return nil, 0, nil
+	}
+	maximum := binary.BigEndian.Uint64(run[len(term):])
+	n := 0
+	for n < len(entries) {
+		k := entries[n].posting()
+		if len(k) != 8 {
+			return nil, 0, nil
+		}
+		if binary.BigEndian.Uint64(k) > maximum {
+			break
+		}
+		n++
+	}
+	var buf [ginRunMaxBytes]byte
+	out := buf[:end]
+	body := run[end : len(run)-2]
+	word, prev := maximum, uint64(0)
+	i := n - 1
+	kept, changed := false, false
+	for {
+		for i >= 0 && binary.BigEndian.Uint64(entries[i].posting()) > word {
+			i--
+		}
+		if i >= 0 && binary.BigEndian.Uint64(entries[i].posting()) == word {
+			changed = true
+			i--
+		} else {
+			if kept {
+				out = binary.AppendUvarint(out, prev-word)
+			} else {
+				binary.BigEndian.PutUint64(out[len(term):], word)
+				kept = true
+			}
+			prev = word
+		}
+		if len(body) == 0 {
+			break
+		}
+		delta, used := ginReadGap(body)
+		if used <= 0 || body[used-1] == 0 || delta > word {
+			return nil, 0, ginRunCorrupt()
+		}
+		word -= delta
+		body = body[used:]
+	}
+	if !changed {
+		return run, n, nil
+	}
+	if !kept {
+		return nil, n, nil
+	}
+	copy(out, term)
+	trailer := uint16(len(out) - end)
+	if trailer != 0 {
+		trailer |= ginGapFlag
+	}
+	return bytes.Clone(binary.BigEndian.AppendUint16(out, trailer)), n, nil
+}
+
 func (p *ginLeafEdits) subtract(store *tableStore, term []byte, entries []indexEntry, meter *costMeter) error {
 	for len(entries) > 0 && store.rows.root != nil {
 		if err := meter.Checkpoint(); err != nil {
@@ -131,33 +198,47 @@ func (p *ginLeafEdits) subtract(store *tableStore, term []byte, entries []indexE
 		if err != nil || run == nil {
 			return err
 		}
-		keys, err := p.scratch.decode(len(term), run)
+		var replacement [1][]byte
+		runs := replacement[:0]
+		edited, next, err := ginSubtractGaps(term, run, entries)
 		if err != nil {
 			return err
 		}
-		kept := keys[:0]
-		next := 0
-		for _, k := range keys {
-			for next < len(entries) && bytes.Compare(entries[next].posting(), k) < 0 {
-				next++
+		if next > 0 {
+			entries = entries[next:]
+			if bytes.Equal(run, edited) {
+				continue
 			}
-			if next < len(entries) && bytes.Equal(entries[next].posting(), k) {
-				next++
-			} else {
-				kept = append(kept, k)
+			if len(edited) > 0 {
+				runs = append(runs, edited)
 			}
-		}
-		if next == 0 {
-			return ginRunCorrupt()
-		}
-		entries = entries[next:]
-		if len(kept) == len(keys) {
-			continue
-		}
-		var replacement [1][]byte
-		runs := replacement[:0]
-		if len(kept) > 0 {
-			runs = ginSplitRuns(term, kept, runs)
+		} else {
+			keys, err := p.scratch.decode(len(term), run)
+			if err != nil {
+				return err
+			}
+			kept := keys[:0]
+			next = 0
+			for _, k := range keys {
+				for next < len(entries) && bytes.Compare(entries[next].posting(), k) < 0 {
+					next++
+				}
+				if next < len(entries) && bytes.Equal(entries[next].posting(), k) {
+					next++
+				} else {
+					kept = append(kept, k)
+				}
+			}
+			if next == 0 {
+				return ginRunCorrupt()
+			}
+			entries = entries[next:]
+			if len(kept) == len(keys) {
+				continue
+			}
+			if len(kept) > 0 {
+				runs = ginSplitRuns(term, kept, runs)
+			}
 		}
 		if len(run) <= ginRunMaxBytes && len(runs) <= 1 {
 			var nextKey []byte
@@ -213,7 +294,7 @@ func ginAddPostings(store *tableStore, term []byte, entries []indexEntry, meter 
 	if err != nil {
 		return false, err
 	}
-	var slots [ginRunMaxBytes/3 + 1][]byte
+	var slots [ginRunMaxKeys][]byte
 	keys := slots[:0]
 	if old != nil {
 		var d ginRunDecoder

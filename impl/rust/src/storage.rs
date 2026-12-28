@@ -373,10 +373,10 @@ pub struct TableStore {
 }
 
 impl TableStore {
-    /// A new empty store for a table whose columns have the given resolved types, serializing at
-    /// page payload `cap` (= `page_size − 16`). In-memory (no paging) until [`attach_paging`].
-    pub(crate) fn new(cap: crate::format::Cap, col_types: Vec<ColType>) -> Self {
-        Self::with_shape(cap, Arc::new(crate::format::LeafShape::plain(col_types)))
+    /// An index stores zero value columns. Its kind determines the leaf
+    /// separator policy, including after a reopen or a rebuild.
+    pub(crate) fn new_index(cap: crate::format::Cap, kind: crate::catalog::IndexKind) -> Self {
+        Self::with_shape(cap, crate::format::LeafShape::index(kind))
     }
 
     /// A new empty store for a **table**'s data tree: `pk` is its primary key's member ordinals in

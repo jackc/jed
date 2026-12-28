@@ -9,9 +9,9 @@
 // (transactions.md §3).
 //
 // This IS the on-disk B+tree, node-for-page (v24). Records live ONLY in leaves; an interior node
-// is a record-free routing skeleton — separator keys + child pointers. A separator is a COPY of a
-// boundary key (a leaf split copies the right half's first key up; an interior split pushes its
-// median separator up) and may go stale after deletes — it keeps routing (left < sep ≤ right holds
+// is a record-free routing skeleton — separator keys + child pointers. A leaf split copies up the
+// right half's first key (just its routing prefix for GIN). An interior split pushes its median
+// separator up. A separator can go stale after deletes and keep routing (left < sep ≤ right holds
 // forever). Fan-out is size-driven: a node holds as many entries as fit a page payload cap
 // (= page_size − 16) and splits when it would overflow, so the node boundaries (and serialized
 // bytes) are a §8 byte contract (format.md). The caller supplies each leaf entry's on-disk weight
@@ -530,6 +530,9 @@ export type LeafShape = {
   bits: number;
   keyLen: number;
   sizer: LeafSizer | null;
+  // Only GIN shortens the key copied up on leaf split. Interior
+  // separators move unchanged, including through a merge and re-split.
+  separator?: (key: Uint8Array) => Uint8Array;
   // memo is the writing store's compression memo, set on the copy a store hands its tree for an
   // insert or delete: classifying a row whose record needs a disposition plan then reuses the
   // outcomes the write already paid for. Absent compresses again, to the same result.
@@ -2021,9 +2024,13 @@ function splitPointRunning(
   return m < mMin ? mMin : m;
 }
 
+function copyUp(shape: LeafShape, key: Uint8Array): Uint8Array {
+  return shape.separator ? shape.separator(key) : key;
+}
+
 // buildLeaf builds a leaf from its parts; if its payload overflows cap, it splits 2-way COPY-UP
 // (format.md "Leaf split"): the left leaf keeps records [0, m), the right leaf [m, N), and the
-// separator handed up is a COPY of keys[m] (the right leaf's first key). edited is the index of
+// separator is the right leaf's first key (its routing prefix for GIN). edited is the index of
 // the just-inserted/replaced record (null for the delete path's merge-overflow, which splits
 // balanced). A leaf with a single over-cap record is left whole (defensive — the oversize surfaces
 // as 0A000 when serialized). group, when set, says the rows come from leaves of one distinct group
@@ -2099,7 +2106,7 @@ function buildLeaf(
         left.sizes = { n: fast, facts: sizer.scanFacts(scan, vals, 0, fast, group) };
         right.sizes = { n: n - fast, facts: sizer.scanFacts(scan, vals, fast, n, group) };
       }
-      fastOut = { whole: null, left, sep: keys[fast]!, right, more: [] };
+      fastOut = { whole: null, left, sep: copyUp(shape, keys[fast]!), right, more: [] };
       if (!leafSizesCheck) return fastOut;
       // Under the check, returned once the tabled rule below agrees.
     }
@@ -2145,12 +2152,12 @@ function buildLeaf(
       edited === null ? null : edited - mMax,
       owner,
     );
-    return joinSplit(left, keys[mMax]!, rest);
+    return joinSplit(left, copyUp(shape, keys[mMax]!), rest);
   }
   return {
     whole: null,
     left: newLeaf(keys.slice(0, m), vals.slice(0, m), weights.slice(0, m), owner),
-    sep: keys[m]!,
+    sep: copyUp(shape, keys[m]!),
     right: newLeaf(keys.slice(m), vals.slice(m), weights.slice(m), owner),
     more: [],
   };

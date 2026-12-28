@@ -12,8 +12,11 @@ import {
   ginDecodeRun,
   ginEncodeRun,
   ginInsert,
+  ginMatchGaps,
   ginPackRuns,
   ginRemove,
+  ginRunPostings,
+  ginRunSeparator,
   type IndexEntry,
 } from "../src/gin_runs.ts";
 import { TableStore } from "../src/storage.ts";
@@ -33,17 +36,17 @@ const file = specPath("encoding/gin_posting_runs.toml");
 
 test("GIN single-run growth splits only when its leaf would overflow", () => {
   // Three singleton records take 42 bytes on a variable-key leaf.
-  // Appending to the middle record adds one three-byte posting.
-  for (const c of [44, 45]) {
-    const store = new TableStore({ c, tag: 0 }, []);
+  // Appending to the middle record adds one single-byte gap.
+  for (const c of [42, 43]) {
+    const store = TableStore.index({ c, tag: 0 }, "gin");
     store.setNetStaging(true);
     const first = new Uint8Array(8);
     const second = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 1);
     for (const tag of [1, 2, 3]) ginInsert(store, Uint8Array.of(tag), first);
     assert.equal(store.height(), 1);
     assert.ok(ginInsert(store, Uint8Array.of(2), second));
-    assert.equal(store.height(), c === 45 ? 1 : 2);
-    assert.equal(store.stagedBytes(), 36);
+    assert.equal(store.height(), c === 43 ? 1 : 2);
+    assert.equal(store.stagedBytes(), 34);
     assert.deepEqual(
       store.entriesInKeyOrder()[1]!.key,
       ginEncodeRun(Uint8Array.of(2), [first, second]),
@@ -51,8 +54,24 @@ test("GIN single-run growth splits only when its leaf would overflow", () => {
   }
 });
 
+test("GIN body changes below a copied boundary stay on the right leaf", () => {
+  // Three 14-byte runs plus their slots fill each leaf exactly. Deleting
+  // key 1 turns gaps [255, 1] into [256], so even with the same maximum
+  // the encoded body now sorts lower (80 02 instead of ff 01 01).
+  const keys = [0, 1, 256].map((n) => Uint8Array.of(0, 0, 0, 0, 0, 0, n >>> 8, n));
+  const store = TableStore.index({ c: 51, tag: 0 }, "gin").clone().truncated();
+  for (let tag = 1; tag <= 6; tag++) store.insert(ginEncodeRun(Uint8Array.of(tag), keys), []);
+  const boundary = Uint8Array.of(4, ...keys[2]!);
+  assert.deepEqual(store.treeRoot()!.keys, [boundary]);
+  const edited = store.clone();
+  assert.ok(ginRemove(edited, Uint8Array.of(4), keys[1]!));
+  assert.deepEqual(edited.treeRoot()!.keys, [boundary]);
+  assert.deepEqual(ginDecodeRun(1, edited.entriesInKeyOrder()[3]!.key), [keys[0], keys[2]]);
+  assert.deepEqual(ginDecodeRun(1, store.entriesInKeyOrder()[3]!.key), keys);
+});
+
 test("fixed-width GIN subtraction reuses scratch without retaining any previous run", () => {
-  const store = new TableStore({ c: 4080, tag: 0 }, []);
+  const store = TableStore.index({ c: 4080, tag: 0 }, "gin");
   store.setNetStaging(true);
   const requests: IndexEntry[] = [];
   const expected: Uint8Array[] = [];
@@ -83,12 +102,13 @@ test("fixed-width GIN subtraction reuses scratch without retaining any previous 
 });
 
 test("GIN subtraction validates the tail after a match before mutating", () => {
-  const store = new TableStore({ c: 4080, tag: 0 }, []);
+  const store = TableStore.index({ c: 4080, tag: 0 }, "gin");
   const term = Uint8Array.of(1);
-  const keys = [0, 1, 3, 2].map((n) => Uint8Array.of(0, 0, 0, 0, 0, 0, 0, n));
+  const keys = [0, 1, 2, 3].map((n) => Uint8Array.of(0, 0, 0, 0, 0, 0, 0, n));
   const run = ginEncodeRun(term, keys);
+  run[run.length - 3] = 0; // the last gap is invalid
   store.insert(run, []);
-  assert.throws(() => ginRemove(store, term, keys[0]!), /XX001/);
+  assert.throws(() => ginRemove(store, term, keys[3]!), /XX001/);
   assert.deepEqual(store.entriesInKeyOrder()[0]!.key, run);
 });
 
@@ -120,7 +140,7 @@ test("incremental GIN packing matches greedy encoding across the 64-byte boundar
 });
 
 test("stale GIN slot hints still edit the intended keys in the current leaf", () => {
-  const store = new TableStore({ c: 4080, tag: 0 }, []);
+  const store = TableStore.index({ c: 4080, tag: 0 }, "gin");
   for (let i = 0; i < 8; i++) ginInsert(store, Uint8Array.of(i), Uint8Array.of(1));
   const before = store.entriesInKeyOrder().map((e) => e.key);
   // A prior rebalance can leave an in-range hint pointing elsewhere or
@@ -145,8 +165,25 @@ test("gin posting runs encode and decode as the shared vectors", () => {
     const keys = r.strs("keys").map(unhex);
     const run = ginEncodeRun(term, keys);
     assert.equal(hex(run), r.str("run"));
+    if (term.length) {
+      assert.equal(ginRunPostings(run), keys.length);
+      assert.equal(hex(ginRunSeparator(run)), hex(term) + hex(keys.at(-1)!));
+    }
     assert.deepStrictEqual(ginDecodeRun(term.length, run).map(hex), r.strs("keys"));
   }
+});
+
+test("GIN probes merge gap runs without materializing postings", () => {
+  const term = Uint8Array.of(1);
+  const keys = ["00000000ffffffff", "0000000100000000", "ffffffffff000001"].map(unhex);
+  const run = ginEncodeRun(term, keys);
+  const probes = [unhex("00"), keys[0]!, unhex("0000000200000000"), keys[2]!];
+  const found = [probes[0]!];
+  assert.equal(ginMatchGaps(1, run, probes, 0, 4, found), false);
+  assert.equal(ginMatchGaps(1, run, probes, 1, 4, found), true);
+  assert.deepEqual(found, [probes[0], keys[0], keys[2]]);
+  run[run.length - 3] = 0;
+  assert.throws(() => ginMatchGaps(1, run, probes, 3, 4, found), /XX001/);
 });
 
 test("gin posting runs pack greedily as the shared vectors", () => {
@@ -163,7 +200,7 @@ test("gin posting run maintenance matches the shared histories", () => {
   assert.ok(rows.length >= 4);
   for (const r of rows) {
     const term = unhex(r.str("term"));
-    const store = new TableStore({ c: 4080, tag: 0 }, []);
+    const store = TableStore.index({ c: 4080, tag: 0 }, "gin");
     for (const op of r.strs("ops")) {
       const key = unhex(op.slice(1));
       if (op.startsWith("+")) ginInsert(store, term, key);
@@ -174,5 +211,18 @@ test("gin posting run maintenance matches the shared histories", () => {
       r.strs("runs"),
       `history ${r.str("name")}`,
     );
+  }
+});
+
+test("malformed GIN posting runs fail decoding", () => {
+  const rows = readTomlTables(file, "invalid");
+  assert.ok(rows.length);
+  for (const r of rows) {
+    const term = unhex(r.str("term"));
+    const run = unhex(r.str("run"));
+    assert.throws(() => ginDecodeRun(term.length, run), /XX001/, hex(run));
+    if (!r.has("needs_term") || !r.bool("needs_term")) {
+      assert.throws(() => ginRunPostings(run), /XX001/, hex(run));
+    }
   }
 });

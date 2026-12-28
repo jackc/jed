@@ -12,7 +12,7 @@ package jed
 //
 // This IS the on-disk B+tree, node-for-page (v24). Records live ONLY in leaves; an interior node is
 // a record-free routing skeleton — separator keys + child pointers. A separator is a COPY of a
-// boundary key (a leaf split copies the right half's first key up; an interior split pushes its
+// boundary key (a leaf split copies the right half's first routing key up; an interior split pushes its
 // median separator up) and may go stale after deletes — it keeps routing (left < sep ≤ right holds
 // forever). Fan-out is size-driven: a node holds as many entries as fit a page payload cap
 // (= page_size − 16) and splits when it would overflow, so the node boundaries (and serialized
@@ -758,8 +758,7 @@ func (n *pnode) search(key []byte) (int, bool) {
 }
 
 // childSlot is the child an INTERIOR descent takes for key: partition_point(sep ≤ key) — a key
-// equal to a separator lies in the RIGHT subtree (the copy-up separator is the right half's first
-// key; format.md "Interior node").
+// equal to a separator lies in the RIGHT subtree (format.md "Interior node").
 func (n *pnode) childSlot(key []byte) int {
 	return sort.Search(len(n.keys), func(i int) bool { return bytes.Compare(n.keys[i], key) > 0 })
 }
@@ -1679,7 +1678,7 @@ func (c *rangeCursor) nextLeaf() (*scanFrame, error) {
 
 // insOut is the result of inserting into a subtree: a whole rebuilt node, or a node that overflowed
 // and split into left, a SEPARATOR key for the parent, and right. A leaf split COPIES the right
-// leaf's first key up (no record leaves the leaf level); an interior split PUSHES its median
+// leaf's first routing key up (no record leaves the leaf level); an interior split PUSHES its median
 // separator up (format.md "Fan-out").
 type insOut struct {
 	whole *pnode // non-nil ⇒ no split
@@ -1985,13 +1984,27 @@ func anyDups(scans []dictScan) bool {
 	return false
 }
 
+// Only the term and maximum determine run order in a GIN entry tree.
+// Copy up that prefix when splitting leaves. Interior splits promote the
+// stored separator unchanged.
+func (shape leafShape) separator(key []byte) ([]byte, error) {
+	if !shape.gin {
+		return key, nil
+	}
+	end, _, err := ginStoredHeader(key)
+	if err != nil {
+		return nil, err
+	}
+	return key[:end:end], nil
+}
+
 // buildLeaf builds a leaf from its parts; if its payload overflows cap, it splits 2-way COPY-UP
 // (format.md "Leaf split"): the left leaf keeps records [0, m), the right leaf [m, N), and the
-// separator handed up is a COPY of keys[m] (the right leaf's first key). edited is the index of the
+// separator is copied up from keys[m] (the right leaf's first key). edited is the index of the
 // just-inserted/replaced record (-1 for the delete path's merge-overflow, which splits balanced). A
 // leaf with a single over-cap record is left whole (defensive — the oversize surfaces as 0A000 when
 // serialized).
-func buildLeaf(keys [][]byte, vals []storedRow, weights []uint32, cap pageCap, shape leafShape, edited int, owner *mutationGeneration, prior []*symTable, group *distinctGroup) insOut {
+func buildLeaf(keys [][]byte, vals []storedRow, weights []uint32, cap pageCap, shape leafShape, edited int, owner *mutationGeneration, prior []*symTable, group *distinctGroup) (insOut, error) {
 	n := len(keys)
 	payload := 0
 	for _, w := range weights {
@@ -2047,7 +2060,7 @@ func buildLeaf(keys [][]byte, vals []storedRow, weights []uint32, cap pageCap, s
 		if leafLazy.Load() {
 			whole.wsum, whole.wsumOK = wsum, true
 		}
-		return insOut{whole: whole}
+		return insOut{whole: whole}, nil
 	}
 	prefix := make([]int, n+1)
 	for i, w := range weights {
@@ -2062,9 +2075,13 @@ func buildLeaf(keys [][]byte, vals []storedRow, weights []uint32, cap pageCap, s
 		m, ok := splitPointRunning(keys, vals, items, scans, prefix, payload, cap, shape, edited == n-1, false)
 		fastM, fastOK = m, ok
 		if ok {
+			sep, err := shape.separator(keys[m])
+			if err != nil {
+				return insOut{}, err
+			}
 			out := insOut{
 				left:  &pnode{keys: cloneKeys(keys[:m]), vals: cloneVals(vals[:m]), weights: cloneWeights(weights[:m]), owner: owner},
-				sep:   keys[m],
+				sep:   sep,
 				right: &pnode{keys: cloneKeys(keys[m:]), vals: cloneVals(vals[m:]), weights: cloneWeights(weights[m:]), owner: owner},
 			}
 			if owner != nil && !anyDups(scans) {
@@ -2076,7 +2093,7 @@ func buildLeaf(keys [][]byte, vals []storedRow, weights []uint32, cap pageCap, s
 				out.left.sizes.group, out.right.sizes.group = group, group
 			}
 			if !leafSizesCheck.Load() {
-				return out
+				return out, nil
 			}
 			fastOut = &out // returned once the tabled rule below agrees
 		}
@@ -2234,7 +2251,7 @@ func buildLeaf(keys [][]byte, vals []storedRow, weights []uint32, cap pageCap, s
 		panic(fmt.Sprintf("BUG: the running split point is %d (%v), the tabled one %d (%v)", fastM, fastOK, m, ok))
 	}
 	if fastOut != nil {
-		return *fastOut
+		return *fastOut, nil
 	}
 	if !ok {
 		// No two fitting halves (format.md "Multi-way split"): one changed record can widen a whole
@@ -2245,17 +2262,28 @@ func buildLeaf(keys [][]byte, vals []storedRow, weights []uint32, cap pageCap, s
 		}
 		if mMax == 0 {
 			// A single record that does not fit: leave the node whole (0A000 at serialize).
-			return insOut{whole: &pnode{keys: keys, vals: vals, weights: weights, owner: owner}}
+			return insOut{whole: &pnode{keys: keys, vals: vals, weights: weights, owner: owner}}, nil
 		}
 		left := &pnode{keys: cloneKeys(keys[:mMax]), vals: cloneVals(vals[:mMax]), weights: cloneWeights(weights[:mMax]), owner: owner, symTabs: halfTabs(0, mMax)}
-		rest := buildLeaf(cloneKeys(keys[mMax:]), cloneVals(vals[mMax:]), cloneWeights(weights[mMax:]), cap, shape, edited-mMax, owner, prior, nil)
-		return joinSplit(left, keys[mMax], rest)
+		sep, err := shape.separator(keys[mMax])
+		if err != nil {
+			return insOut{}, err
+		}
+		rest, err := buildLeaf(cloneKeys(keys[mMax:]), cloneVals(vals[mMax:]), cloneWeights(weights[mMax:]), cap, shape, edited-mMax, owner, prior, nil)
+		if err != nil {
+			return insOut{}, err
+		}
+		return joinSplit(left, sep, rest), nil
+	}
+	sep, err := shape.separator(keys[m])
+	if err != nil {
+		return insOut{}, err
 	}
 	return insOut{
 		left:  &pnode{keys: cloneKeys(keys[:m]), vals: cloneVals(vals[:m]), weights: cloneWeights(weights[:m]), owner: owner, symTabs: halfTabs(0, m)},
-		sep:   keys[m],
+		sep:   sep,
 		right: &pnode{keys: cloneKeys(keys[m:]), vals: cloneVals(vals[m:]), weights: cloneWeights(weights[m:]), owner: owner, symTabs: halfTabs(m, n)},
-	}
+	}, nil
 }
 
 // buildInterior builds an interior node from its parts; if its payload overflows cap, it splits
@@ -2395,7 +2423,7 @@ func nodeInsert(n *pnode, key []byte, val storedRow, weight uint32, old *storedR
 			}
 			// The unchanged builder selects the exact split point/separator. The edited node is
 			// abandoned when the returned halves replace it, so handing it the vectors is safe.
-			return buildLeaf(n.keys, n.vals, n.weights, cap, shape, i, generation, n.symTabs, nil), nil
+			return buildLeaf(n.keys, n.vals, n.weights, cap, shape, i, generation, n.symTabs, nil)
 		}
 		keys, vals, weights, err := n.decodedParts()
 		if err != nil {
@@ -2413,11 +2441,11 @@ func nodeInsert(n *pnode, key []byte, val storedRow, weight uint32, old *storedR
 			vals = insertValAt(vals, i, val)
 			weights = insertWeightAt(weights, i, weight)
 		}
-		out := buildLeaf(keys, vals, weights, cap, shape, i, generation, n.leafTabsPrior(), nil)
+		out, err := buildLeaf(keys, vals, weights, cap, shape, i, generation, n.leafTabsPrior(), nil)
 		if out.whole != nil {
 			out.whole.origin, _ = originOf(n)
 		}
-		return out, nil
+		return out, err
 	}
 	// Fault the target child (a resident interior, or an OnDisk leaf brought in for mutation — it
 	// becomes a dirty resident node on the rebuilt path).
@@ -2746,8 +2774,11 @@ func mergeAt(n *pnode, j int, generation *mutationGeneration, src leafSource, ca
 		// PROTOTYPE (leaf_narrow.go): a leaf's size depends on its keys and rows, so the split decision
 		// needs the merged lists; buildLeaf decides it (merge-overflow splits balanced).
 		mn := len(leftWeights) + len(rightWeights)
-		merged = buildLeaf(concatRange(leftKeys, rightKeys, 0, mn), concatRange(leftRows, rightRows, 0, mn),
+		merged, err = buildLeaf(concatRange(leftKeys, rightKeys, 0, mn), concatRange(leftRows, rightRows, 0, mn),
 			concatRange(leftWeights, rightWeights, 0, mn), cap, shape, -1, generation, nil, sharedGroup(left, right))
+		if err != nil {
+			return nil, err
+		}
 		if len(merged.more) > 0 {
 			// Unreachable: splitting between the two leaves gives two fitting halves. Abandon.
 			return n, nil

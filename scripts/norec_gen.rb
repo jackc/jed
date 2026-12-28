@@ -4794,7 +4794,7 @@ def gen_gin_skip(seed)
 end
 
 # --- scenario: GIN posting runs under churn (maintained runs vs <@ full scan) --------------------
-# A GIN entry tree stores each term's postings as front-coded runs (spec/design/gin.md §4.5) that
+# A GIN entry tree stores each term's postings as bounded runs (spec/design/gin.md §4.5) that
 # maintenance edits or removes: inserts split a full run, deletes shrink or empty one, and an
 # UPDATE moves a row's postings between terms. The table is loaded in a scattered key order (so most
 # inserts land inside existing runs, not at a term's end), then churned by DELETE / UPDATE / INSERT
@@ -5060,9 +5060,8 @@ def gen_packed_array_edits(seed)
   out.join("\n") + "\n"
 end
 
-# The first 16 keys fill a 64-byte run exactly. Retag its endpoints and
-# some interior keys. Later batches extend a partial tail and cross zero
-# and a four-byte carry, changing the prefix shared with the maximum.
+# Nine term bytes, eight maximum bytes and the trailer leave 45 gap bytes.
+# Cross zero and a four-byte carry. Retag endpoints and interior keys.
 def gen_gin_run_edits(seed)
   rng = Random.new(seed)
   stride = rng.rand(3..5)
@@ -5086,12 +5085,12 @@ def gen_gin_run_edits(seed)
     write.call("INSERT INTO docs SELECT (#{base})::bigint + g, g, '{10,11,NULL,10}'::bigint[] " \
                "FROM generate_series(0,90) AS g")
     (0..90).each do |n|
-      change = n % 16 == 0 || n % 16 == 15 || n % stride == offset
+      change = n % 46 == 0 || n % 46 == 45 || n % stride == offset
       (change ? moved : kept) << base + n
     end
     next unless batch.zero?
 
-    # Term 10 ends in an 11-key run between earlier runs and term 11.
+    # Term 10 ends in a 45-key run. One append fills it exactly.
     # Commit each scalar edit separately so disk probes read the new key.
     extra = base + 91
     write.call("INSERT INTO docs VALUES (#{extra},91,'{10}')")
@@ -5100,12 +5099,24 @@ def gen_gin_run_edits(seed)
     probe.call(10, base...extra)
   end
   write.call("UPDATE docs SET tags = '{12,11,12,NULL}'::bigint[] " \
-             "WHERE n % 16 = 0 OR n % 16 = 15 OR n % #{stride} = #{offset}")
+             "WHERE n % 46 = 0 OR n % 46 = 45 OR n % #{stride} = #{offset}")
   probe.call(10, kept)
   probe.call(12, moved)
   write.call("DELETE FROM docs WHERE tags @> '{10}'::bigint[]")
   probe.call(10, [])
   probe.call(11, moved)
+
+  # Form the largest gap, split it by inserting zero, then restore it.
+  # The two extreme keys span the full unsigned 64-bit storage-key range.
+  low = -(1 << 63)
+  high = (1 << 63) - 1
+  write.call("DELETE FROM docs WHERE id = 0")
+  write.call("INSERT INTO docs VALUES ('#{low}'::bigint,0,'{13}'),(#{high},0,'{13}')")
+  probe.call(13, [low, high])
+  write.call("INSERT INTO docs VALUES (0,0,'{13}')")
+  probe.call(13, [low, 0, high])
+  write.call("DELETE FROM docs WHERE id = 0")
+  probe.call(13, [low, high])
   out.join("\n") + "\n"
 end
 

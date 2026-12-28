@@ -428,6 +428,16 @@ func ginArrayTableDB(t *testing.T) *Session {
 	return db
 }
 
+// ginGapTableDB pins both the v93 gap bodies and the term + maximum
+// separators promoted from the 256-byte leaves.
+func ginGapTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TABLE t (id bigint PRIMARY KEY, tags bigint[])")
+	run(t, db, "INSERT INTO t SELECT g, ARRAY[0::bigint, g % 32] FROM generate_series(1,128) g")
+	run(t, db, "CREATE INDEX i_tags_gin ON t USING gin (tags)")
+	return db
+}
+
 // gistRangeTableDB has a GiST index over an i32range column (kind 2, v20 — spec/design/gist.md GX1):
 // pins the index_kind = 2 byte and the persisted R-tree (page types 5/6). 6 bounded [) ranges + one
 // empty range force a median split at GIST_FANOUT = 4, so the on-disk tree is two levels (an interior
@@ -1607,6 +1617,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"hostfunc_generated_table.jed", hostfuncGeneratedTableDB},
 		{"hostfunc_generic_index_table.jed", hostfuncGenericIndexTableDB},
 		{"gin_array_table.jed", ginArrayTableDB},
+		{"gin_gap_table.jed", ginGapTableDB},
 		{"gin_uuid_table.jed", ginUuidTableDB},
 		{"gin_float_table.jed", ginFloatTableDB},
 		{"gin_interval_table.jed", ginIntervalTableDB},
@@ -1722,6 +1733,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"ordered_index_table.jed", orderedIndexTableDB, "t"},
 		{"timezone_index_table.jed", timezoneIndexTableDB, "t"},
 		{"gin_array_table.jed", ginArrayTableDB, "t"},
+		{"gin_gap_table.jed", ginGapTableDB, "t"},
 		{"gin_uuid_table.jed", ginUuidTableDB, "t"},
 		{"gin_float_table.jed", ginFloatTableDB, "t"},
 		{"gin_interval_table.jed", ginIntervalTableDB, "t"},

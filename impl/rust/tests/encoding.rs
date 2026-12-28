@@ -228,7 +228,9 @@ fn hex_list(v: &toml::Value) -> Vec<Vec<u8>> {
 /// the build's greedy packing, and run maintenance over an in-memory index store.
 #[test]
 fn gin_posting_runs_match_vectors() {
-    use jed::gin_runs::{decode_run, encode_run, gin_insert, gin_remove, pack_runs};
+    use jed::gin_runs::{
+        decode_run, encode_run, gin_insert, gin_remove, pack_runs, run_postings, separator,
+    };
     let v: toml::Value = toml::from_str(&spec("encoding/gin_posting_runs.toml")).unwrap();
     let mut checked = 0;
     for case in v["run"].as_array().unwrap() {
@@ -237,6 +239,20 @@ fn gin_posting_runs_match_vectors() {
         let run = encode_run(&term, &keys);
         assert_eq!(hex(&run), case["run"].as_str().unwrap());
         assert_eq!(decode_run(term.len(), &run).unwrap(), keys);
+        if !term.is_empty() {
+            let max = keys.last().unwrap();
+            assert_eq!(separator(&run).unwrap(), [term.as_slice(), max].concat());
+            assert_eq!(run_postings(&run).unwrap(), keys.len() as u64);
+        }
+        checked += 1;
+    }
+    for case in v["invalid"].as_array().unwrap() {
+        let term = unhex(case["term"].as_str().unwrap());
+        let run = unhex(case["run"].as_str().unwrap());
+        assert!(decode_run(term.len(), &run).is_err(), "{case}");
+        if case.get("needs_term").and_then(|v| v.as_bool()) != Some(true) {
+            assert!(run_postings(&run).is_err(), "{case}");
+        }
         checked += 1;
     }
     for case in v["pack"].as_array().unwrap() {
@@ -251,8 +267,10 @@ fn gin_posting_runs_match_vectors() {
     }
     for case in v["history"].as_array().unwrap() {
         let term = unhex(case["term"].as_str().unwrap());
-        let mut store =
-            jed::storage::TableStore::new(jed::format::Cap { c: 4080, tag: 0 }, Vec::new());
+        let mut store = jed::storage::TableStore::new_index(
+            jed::format::Cap { c: 4080, tag: 0 },
+            jed::catalog::IndexKind::Gin,
+        );
         for op in case["ops"].as_array().unwrap() {
             let op = op.as_str().unwrap();
             let key = unhex(&op[1..]);

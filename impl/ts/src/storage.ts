@@ -12,7 +12,8 @@
 
 import type { Unfetched, Value } from "./value.ts";
 import { type Cap, NO_TAG } from "./cap.ts";
-import type { ColType } from "./catalog.ts";
+import type { ColType, IndexDef } from "./catalog.ts";
+import { ginRunSeparator } from "./gin_runs.ts";
 import type { Meter } from "./cost.ts";
 import { engineError } from "./errors.ts";
 import { StagedKeys } from "./staged_keys.ts";
@@ -186,6 +187,14 @@ export class TableStore {
     this.paging = paging;
   }
 
+  // Every index is a zero-column tree. Only GIN posting lists have a
+  // shorter routing key, so install that rule from the catalog kind.
+  static index(cap: Cap, kind: IndexDef["kind"]): TableStore {
+    const store = new TableStore(cap, []);
+    if (kind === "gin") store.shape.separator = ginRunSeparator;
+    return store;
+  }
+
   // clone returns an independent O(1) snapshot of the store. PMap.clone shares the root while
   // invalidating its private mutation generation, so a later INSERT path-copies before it can reuse
   // a dirty suffix (transactions.md §3). The shared paging context is shared, not copied.
@@ -198,6 +207,7 @@ export class TableStore {
       this.paging,
       this.shape.keyLen,
     );
+    store.shape.separator = this.shape.separator;
     store.gist = this.gist;
     store.staged = this.staged;
     store.stagedKeys = this.stagedKeys.clone();
@@ -219,15 +229,23 @@ export class TableStore {
   // an ON COMMIT DELETE ROWS temp table (spec/design/temp-tables.md §5.1). The synthetic rowid counter
   // carries over (it is monotonic, never reused); nothing is staged, since nothing is written.
   truncated(): TableStore {
+    const store = this.forRebuild(this.cap, this.paging);
+    store.net = this.net;
+    return store;
+  }
+
+  // Rekeying and conversion keep the leaf copy-up rule even when
+  // changing the page capacity and rebuilding the whole tree.
+  forRebuild(cap: Cap, paging: SharedPaging | null): TableStore {
     const store = new TableStore(
-      this.cap,
+      cap,
       this.colTypes,
       new PMap(),
       this.nextRowid,
-      this.paging,
+      paging,
       this.shape.keyLen,
     );
-    store.net = this.net;
+    store.shape.separator = this.shape.separator;
     return store;
   }
 

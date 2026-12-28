@@ -59,6 +59,8 @@ pub(crate) struct ItemCol {
 /// Built once per store and shared (`Arc`) with every resident leaf of it.
 #[derive(Debug)]
 pub(crate) struct LeafShape {
+    /// A GIN tree copies only the term and maximum when splitting a leaf.
+    pub(crate) gin: bool,
     /// The value-column types, in declaration order (empty for an index tree).
     pub(crate) col_types: Arc<Vec<ColType>>,
     /// Stored fixed-width columns.
@@ -182,6 +184,20 @@ pub(crate) fn bits_saving(n: usize) -> usize {
 }
 
 impl LeafShape {
+    pub(crate) fn index(kind: crate::catalog::IndexKind) -> Arc<LeafShape> {
+        static GIN: std::sync::LazyLock<Arc<LeafShape>> = std::sync::LazyLock::new(|| {
+            Arc::new(LeafShape {
+                gin: true,
+                ..LeafShape::plain(Vec::new())
+            })
+        });
+        if kind == crate::catalog::IndexKind::Gin {
+            GIN.clone()
+        } else {
+            index_shape().clone()
+        }
+    }
+
     /// The shape of a tree with these value columns and no key facts: keys vary in length and no
     /// column is elided. An index tree (no columns) has this shape.
     pub(crate) fn plain(col_types: Vec<ColType>) -> LeafShape {
@@ -249,6 +265,7 @@ impl LeafShape {
             }
         }
         LeafShape {
+            gin: false,
             fixed,
             var: k - fixed - elided,
             key_len,
@@ -279,7 +296,7 @@ impl LeafShape {
     }
 }
 
-/// The shape of an index tree — and of any in-memory map that is never serialized.
+/// The plain zero-column shape for ordered indexes and in-memory maps.
 pub(crate) fn index_shape() -> &'static Arc<LeafShape> {
     static SHAPE: std::sync::LazyLock<Arc<LeafShape>> =
         std::sync::LazyLock::new(|| Arc::new(LeafShape::plain(Vec::new())));

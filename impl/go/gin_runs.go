@@ -8,47 +8,64 @@ import (
 	"sort"
 )
 
-// GIN posting runs (spec/design/gin.md §4.5, format_version 47). Mirrors impl/rust/src/gin_runs.rs.
+// GIN posting runs (spec/design/gin.md §4.5, format_version 93). Mirrors impl/rust/src/gin_runs.rs.
 //
 // A GIN entry tree stores each term's posting list as runs: one record key holds the term, the run's
-// last (largest) storage key, then the run's earlier storage keys front-coded, then the coded length.
+// last (largest) storage key, then its earlier keys encoded as gaps or front-coded, then the trailer.
 // The record keys of one term sort by their last storage key, so the run that holds — or would hold —
 // a storage key k is the first record at or after term ‖ k, and every term's runs are the prefix range
 // [term, successor(term)). A from-scratch build packs each posting list greedily, and maintenance
 // edits one run at a time by the rules below, so the same statements produce the same records in
 // every core.
 
-// ginRunMaxBytes is the longest run key maintenance builds by adding a storage key to a run
-// (gin.md §4.5). A run of one storage key may be longer.
-const ginRunMaxBytes = 64
+const (
+	// A singleton with a long term or key may exceed this limit.
+	ginRunMaxBytes = 64
+	ginGapFlag     = 0x8000
+	// Even an empty term needs an eight-byte maximum and two-byte trailer.
+	// Every additional posting costs at least one byte.
+	ginRunMaxKeys = 1 + ginRunMaxBytes - 8 - 2
+)
 
 func ginRunCorrupt() error { return newError(DataCorrupted, "a GIN posting run is malformed") }
 
-func ginPutVarint(out []byte, v int) []byte {
-	for {
-		b := byte(v & 0x7F)
-		v >>= 7
-		if v == 0 {
-			return append(out, b)
-		}
-		out = append(out, b|0x80)
+// The trailer covers only the body. A nonempty body always belongs to a
+// bounded run. A gap body must encode at least one difference.
+func ginRunHeader(run []byte) (end int, gaps bool, ok bool) {
+	n := len(run)
+	if n < 3 {
+		return 0, false, false
 	}
+	trailer := binary.BigEndian.Uint16(run[n-2:])
+	gaps = trailer&ginGapFlag != 0
+	size := int(trailer &^ ginGapFlag)
+	end = n - 2 - size
+	if size == 0 {
+		return end, gaps, !gaps
+	}
+	return end, gaps, end > 0 && n <= ginRunMaxBytes
 }
 
-func ginReadVarint(b []byte, at *int) (int, error) {
-	v := 0
-	for shift := 0; shift < 21; shift += 7 {
-		if *at >= len(b) {
-			return 0, ginRunCorrupt()
-		}
-		c := b[*at]
-		*at++
-		v |= int(c&0x7F) << shift
-		if c&0x80 == 0 {
-			return v, nil
+// Structural readers know that stored terms are nonempty but do not
+// know their exact length. Gap runs always carry an eight-byte maximum.
+func ginStoredHeader(run []byte) (end int, gaps bool, err error) {
+	end, gaps, ok := ginRunHeader(run)
+	if !ok || end < 2 || gaps && end < 9 {
+		return 0, false, ginRunCorrupt()
+	}
+	return end, gaps, nil
+}
+
+func ginUseGaps(keys [][]byte) bool {
+	if len(keys) < 2 {
+		return false
+	}
+	for _, k := range keys {
+		if len(k) != 8 {
+			return false
 		}
 	}
-	return 0, ginRunCorrupt()
+	return true
 }
 
 func ginSharedPrefix(a, b []byte) int {
@@ -62,29 +79,38 @@ func ginSharedPrefix(a, b []byte) int {
 	return n
 }
 
-// ginEncodeRun is the run key of term over the ascending, distinct storage keys (non-empty):
-// term ‖ last ‖ body ‖ u16 BE len(body), the body front-coding every key but the last, in ascending
-// order, each as varint(shared) ‖ varint(suffix length) ‖ suffix against the previous key (the first
-// against the last).
+// ginEncodeRun encodes ascending, distinct storage keys. The maximum
+// stays in full for lookups and leaf separators. Eight-byte keys are
+// big-endian words in byte order, regardless of the storage key's type.
 func ginEncodeRun(term []byte, keys [][]byte) []byte {
 	last := keys[len(keys)-1]
-	// Use stack space for the usual bounded body. Only the exact
-	// run bytes are retained by the tree, even for singleton terms.
+	// Oversized trial encodings can spill before the run is split.
 	var buf [ginRunMaxBytes]byte
 	body := buf[:0]
-	prev := last
-	for _, k := range keys[:len(keys)-1] {
-		shared := ginSharedPrefix(prev, k)
-		body = ginPutVarint(body, shared)
-		body = ginPutVarint(body, len(k)-shared)
-		body = append(body, k[shared:]...)
-		prev = k
+	var flag uint16
+	if ginUseGaps(keys) {
+		flag = ginGapFlag
+		word := binary.BigEndian.Uint64(last)
+		for i := len(keys) - 2; i >= 0; i-- {
+			prev := binary.BigEndian.Uint64(keys[i])
+			body = binary.AppendUvarint(body, word-prev)
+			word = prev
+		}
+	} else {
+		prev := last
+		for _, k := range keys[:len(keys)-1] {
+			shared := ginSharedPrefix(prev, k)
+			body = binary.AppendUvarint(body, uint64(shared))
+			body = binary.AppendUvarint(body, uint64(len(k)-shared))
+			body = append(body, k[shared:]...)
+			prev = k
+		}
 	}
 	out := make([]byte, 0, len(term)+len(last)+len(body)+2)
 	out = append(out, term...)
 	out = append(out, last...)
 	out = append(out, body...)
-	return binary.BigEndian.AppendUint16(out, uint16(len(body)))
+	return binary.BigEndian.AppendUint16(out, flag|uint16(len(body)))
 }
 
 // ginDecodeRun is the ascending storage keys of a run key whose term is termLen bytes long. A
@@ -100,48 +126,82 @@ type ginRunDecoder struct {
 	buf []byte
 }
 
+// The common gaps fit in one or two bytes. Longer gaps use the full
+// unsigned decoder. A zero final byte is either zero or nonminimal.
+func ginReadGap(body []byte) (uint64, int) {
+	if body[0] < 128 {
+		return uint64(body[0]), 1
+	}
+	if len(body) >= 2 && body[1] < 128 {
+		return uint64(body[0]&127) | uint64(body[1])<<7, 2
+	}
+	return binary.Uvarint(body)
+}
+
 func (d *ginRunDecoder) appendRun(keys [][]byte, termLen int, run []byte) ([][]byte, error) {
-	n := len(run)
-	if n < termLen+3 {
+	end, gaps, ok := ginRunHeader(run)
+	if !ok || termLen < 0 || end <= termLen {
 		return nil, ginRunCorrupt()
 	}
-	bodyLen := int(binary.BigEndian.Uint16(run[n-2:]))
-	bodyEnd := n - 2
-	lastEnd := bodyEnd - bodyLen
-	if lastEnd <= termLen {
-		return nil, ginRunCorrupt()
-	}
-	last := run[termLen:lastEnd]
-	body := run[lastEnd:bodyEnd]
+	last := run[termLen:end]
+	body := run[end : len(run)-2]
 	start := len(keys)
-	at := 0
-	for at < len(body) {
-		shared, err := ginReadVarint(body, &at)
-		if err != nil {
-			return nil, err
-		}
-		suffix, err := ginReadVarint(body, &at)
-		if err != nil {
-			return nil, err
-		}
-		prev := last
-		if len(keys) > start {
-			prev = keys[len(keys)-1]
-		}
-		if shared > len(prev) || at+suffix > len(body) || shared+suffix == 0 {
+	if gaps {
+		if len(last) != 8 {
 			return nil, ginRunCorrupt()
 		}
-		key := d.copyKey(prev[:shared], body[at:at+suffix])
-		at += suffix
-		if len(keys) > start && bytes.Compare(keys[len(keys)-1], key) >= 0 {
+		// One gap consumes at least one byte. Reserve once per run
+		// so a dense posting list can grow without a series of small copies.
+		count := len(body) + 1
+		keys = slices.Grow(keys, count)
+		d.buf = slices.Grow(d.buf, count*8)
+		word := binary.BigEndian.Uint64(last)
+		keys = append(keys, d.copyKey(nil, last))
+		for len(body) > 0 {
+			delta, n := ginReadGap(body)
+			// Only the shortest positive encoding is legal. Check before
+			// subtracting, including a possible tenth byte at the uint64 limit.
+			if n <= 0 || body[n-1] == 0 || delta > word {
+				return nil, ginRunCorrupt()
+			}
+			word -= delta
+			pos := len(d.buf)
+			d.buf = binary.BigEndian.AppendUint64(d.buf, word)
+			keys = append(keys, d.buf[pos:pos+8:pos+8])
+			body = body[n:]
+		}
+		slices.Reverse(keys[start:])
+		return keys, nil
+	}
+	prev := last
+	for len(body) > 0 {
+		// Both lengths in a bounded front-coded run are single-byte varints.
+		if len(body) < 2 {
+			return nil, ginRunCorrupt()
+		}
+		shared, suffix := int(body[0]), int(body[1])
+		if shared > len(prev) || 2+suffix > len(body) || shared+suffix == 0 {
+			return nil, ginRunCorrupt()
+		}
+		if suffix > 0 && shared < len(prev) && prev[shared] == body[2] {
+			return nil, ginRunCorrupt()
+		}
+		key := d.copyKey(prev[:shared], body[2:2+suffix])
+		body = body[2+suffix:]
+		if len(keys) > start && bytes.Compare(prev, key) >= 0 {
 			return nil, ginRunCorrupt()
 		}
 		keys = append(keys, key)
+		prev = key
 	}
-	if len(keys) > start && bytes.Compare(keys[len(keys)-1], last) >= 0 {
+	if len(keys) > start && bytes.Compare(prev, last) >= 0 {
 		return nil, ginRunCorrupt()
 	}
-	return append(keys, d.copyKey(nil, last)), nil
+	keys = append(keys, d.copyKey(nil, last))
+	if ginUseGaps(keys[start:]) {
+		return nil, ginRunCorrupt()
+	}
+	return keys, nil
 }
 
 func (d *ginRunDecoder) copyKey(prefix, suffix []byte) []byte {
@@ -151,64 +211,40 @@ func (d *ginRunDecoder) copyKey(prefix, suffix []byte) []byte {
 	return d.buf[start:len(d.buf):len(d.buf)]
 }
 
-// In a compact run of eight-byte keys both lengths fit in one byte.
-// Decode into caller scratch, comparing unsigned words in byte order.
-// Any other framing goes through the general validating decoder.
+// Reuse one run's scratch across edits. Leave one slot for an insertion
+// before splitting. Long keys use the decoder's ordinary append fallback.
 type ginRunScratch struct {
-	buf   [4 * ginRunMaxBytes]byte
-	slots [ginRunMaxBytes/3 + 1][]byte
+	buf   [8 * ginRunMaxKeys]byte
+	slots [ginRunMaxKeys + 1][]byte
 }
 
 func (s *ginRunScratch) decode(termLen int, run []byte) ([][]byte, error) {
-	end := len(run) - 2
-	if len(run) <= ginRunMaxBytes && termLen+8 <= end &&
-		int(binary.BigEndian.Uint16(run[end:])) == end-termLen-8 {
-		if keys := s.words(run[termLen:end]); keys != nil {
-			return keys, nil
-		}
-	}
 	d := ginRunDecoder{buf: s.buf[:0]}
 	return d.appendRun(s.slots[:0], termLen, run)
 }
 
-func (s *ginRunScratch) words(data []byte) [][]byte {
-	maximum := binary.BigEndian.Uint64(data)
-	prev := maximum
-	keys := s.slots[:0]
-	for at := 8; at < len(data); {
-		if at+2 > len(data) {
-			return nil
-		}
-		shared, suffix := int(data[at]), int(data[at+1])
-		at += 2 + suffix
-		if shared+suffix != 8 || suffix == 0 || at > len(data) {
-			return nil
-		}
-		// A full maximum precedes the body, so the word ending at
-		// the suffix always lies within data. Keep just its low bytes.
-		mask := ^uint64(0) >> (8 * shared)
-		word := prev&^mask | binary.BigEndian.Uint64(data[at-8:at])&mask
-		if word >= maximum || (len(keys) > 0 && word <= prev) {
-			return nil
-		}
-		pos := 8 * len(keys)
-		key := s.buf[pos : pos+8 : pos+8]
-		binary.BigEndian.PutUint64(key, word)
-		keys = append(keys, key)
-		prev = word
-	}
-	return append(keys, data[:8:8])
-}
-
-// The body for [a,b,...,z] starts with a relative to z, followed by
-// adjacent deltas up to (but excluding) z. Maintain just that adjacent
-// part when appending. A multi-key run can only fit with one-byte lengths.
+// Keep front-coded sizes even while building a gap run. Appending a
+// different-width key switches the entire candidate to front coding.
+// The front-coded body for [a,b,...,z] starts with a relative to z, then
+// adjacent deltas up to (but excluding) z.
 type ginRunSizer struct {
 	adjacent int
+	gaps     int
+	mixed    bool
+}
+
+func ginGapSize(a, b []byte) int {
+	delta := binary.BigEndian.Uint64(b) - binary.BigEndian.Uint64(a)
+	return (bits.Len64(delta) + 6) / 7
 }
 
 func (s *ginRunSizer) addDelta(a, b []byte) {
 	s.adjacent += 2 + len(b) - ginSharedPrefix(a, b)
+	if len(a) == 8 && len(b) == 8 {
+		s.gaps += ginGapSize(a, b)
+	} else {
+		s.mixed = true
+	}
 }
 
 func (s *ginRunSizer) tryAppend(termLen int, keys [][]byte, next []byte) bool {
@@ -218,11 +254,17 @@ func (s *ginRunSizer) tryAppend(termLen int, keys [][]byte, next []byte) bool {
 	if termLen+len(next)+2 > ginRunMaxBytes || len(keys[0]) > ginRunMaxBytes {
 		return false
 	}
-	first := 2 + len(keys[0]) - ginSharedPrefix(next, keys[0])
-	if termLen+len(next)+first+s.adjacent+2 > ginRunMaxBytes {
+	last := keys[len(keys)-1]
+	candidate := *s
+	candidate.addDelta(last, next)
+	body := candidate.gaps
+	if candidate.mixed {
+		body = 2 + len(keys[0]) - ginSharedPrefix(next, keys[0]) + s.adjacent
+	}
+	if termLen+len(next)+body+2 > ginRunMaxBytes {
 		return false
 	}
-	s.addDelta(keys[len(keys)-1], next)
+	*s = candidate
 	return true
 }
 

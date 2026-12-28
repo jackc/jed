@@ -15,7 +15,6 @@ package jed
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -1501,35 +1500,30 @@ func (k *integrityChecker) scanRows(ref pageRef, colTypes []colType, depth int, 
 	}
 }
 
-// ginRunPostings counts a GIN posting run's storage keys from its tail, without the term's length
-// (spec/design/integrity-check.md §3.2): the body (its length in the last two bytes, after at least a
-// term byte and a `last` byte) parses exactly as varint(shared) ‖ varint(suffix length) ‖ suffix
-// triples, each varint at most three bytes, shared + suffix length > 0, the suffix within the body.
-// The count is one (the `last` key) plus the triples.
+// Count postings without an opclass or a term length (integrity-check.md
+// §3.2). A gap run locates the maximum exactly. For front coding only
+// framing is known here. The agreement probe checks the actual keys.
 func ginRunPostings(run []byte) (uint64, error) {
-	n := len(run)
-	if n < 4 {
-		return 0, ginRunCorrupt()
+	end, gaps, err := ginStoredHeader(run)
+	if err != nil {
+		return 0, err
 	}
-	bodyLen := int(binary.BigEndian.Uint16(run[n-2:]))
-	if n-2-bodyLen < 2 {
-		return 0, ginRunCorrupt()
+	if gaps {
+		var scratch ginRunScratch
+		keys, err := scratch.decode(end-8, run)
+		return uint64(len(keys)), err
 	}
-	body := run[n-2-bodyLen : n-2]
+	body := run[end : len(run)-2]
 	count := uint64(1)
-	for at := 0; at < len(body); {
-		shared, err := ginReadVarint(body, &at)
-		if err != nil {
-			return 0, err
-		}
-		suffix, err := ginReadVarint(body, &at)
-		if err != nil {
-			return 0, err
-		}
-		if at+suffix > len(body) || shared+suffix == 0 {
+	for len(body) > 0 {
+		if len(body) < 2 {
 			return 0, ginRunCorrupt()
 		}
-		at += suffix
+		shared, suffix := int(body[0]), int(body[1])
+		if shared >= 128 || 2+suffix > len(body) || shared+suffix == 0 {
+			return 0, ginRunCorrupt()
+		}
+		body = body[2+suffix:]
 		count++
 	}
 	return count, nil

@@ -80,6 +80,19 @@ func TestGinPostingRunVectors(t *testing.T) {
 		}
 		checked++
 	}
+	for _, r := range readTomlTables(t, path, "invalid") {
+		term := ginRunHexes(t, []string{r.str("term")})[0]
+		run := ginRunHexes(t, []string{r.str("run")})[0]
+		if _, err := ginDecodeRun(len(term), run); err == nil {
+			t.Fatalf("accepted invalid run %x for term %x", run, term)
+		}
+		if !r.has("needs_term") || !r.boolVal("needs_term") {
+			if _, err := ginRunPostings(run); err == nil {
+				t.Fatalf("counted malformed run %x", run)
+			}
+		}
+		checked++
+	}
 	for _, r := range readTomlTables(t, path, "pack") {
 		term := ginRunHexes(t, []string{r.str("term")})[0]
 		var got []string
@@ -93,7 +106,7 @@ func TestGinPostingRunVectors(t *testing.T) {
 	}
 	for _, r := range readTomlTables(t, path, "history") {
 		term := ginRunHexes(t, []string{r.str("term")})[0]
-		store := newTableStore(pageCap{c: 4080}, nil)
+		store := newIndexStore(pageCap{c: 4080}, indexGin)
 		for _, op := range r.strs("ops") {
 			key := ginRunHexes(t, []string{op[1:]})[0]
 			var err error
@@ -170,10 +183,10 @@ func TestGinRemovalSlotHints(t *testing.T) {
 
 func TestGinIndividualRunGrowth(t *testing.T) {
 	// Three 11-byte records with leaf overhead total 42 bytes. Adding
-	// one posting to the middle run needs exactly three more bytes.
-	for _, tc := range []struct{ capacity, height int }{{44, 2}, {45, 1}} {
+	// one neighboring posting to the middle run adds one gap byte.
+	for _, tc := range []struct{ capacity, height int }{{42, 2}, {43, 1}} {
 		capacity, height := tc.capacity, tc.height
-		store := newTableStore(pageCap{c: capacity}, nil)
+		store := newIndexStore(pageCap{c: capacity}, indexGin)
 		store.setNetStaging(true)
 		for _, tag := range []byte{1, 2, 3} {
 			if ok, err := ginInsert(store, []byte{tag}, make([]byte, 8)); !ok || err != nil {
@@ -183,8 +196,71 @@ func TestGinIndividualRunGrowth(t *testing.T) {
 		if ok, err := ginInsert(store, []byte{2}, binary.BigEndian.AppendUint64(nil, 1)); !ok || err != nil {
 			t.Fatalf("growth: %v", err)
 		}
-		if store.Height() != height || store.stagedBytes() != 36 {
+		if store.Height() != height || store.stagedBytes() != 34 {
 			t.Fatalf("capacity %d: height %d, staged bytes %d", capacity, store.Height(), store.stagedBytes())
+		}
+	}
+}
+
+// Interior splits promote an already shortened separator. Walking back
+// to each boundary leaf catches accidental double truncation.
+func TestGinPromotedSeparators(t *testing.T) {
+	term := []byte{1}
+	keys := make([][]byte, 4096)
+	for i := range keys {
+		keys[i] = binary.BigEndian.AppendUint64(nil, uint64(i))
+	}
+	store := newIndexStore(pageCap{c: 240}, indexGin)
+	for _, run := range ginPackRuns(term, keys) {
+		if ok, err := store.Insert(run, nil); !ok || err != nil {
+			t.Fatalf("insert run %x: %v", run, err)
+		}
+	}
+	if store.Height() < 3 {
+		t.Fatal("expected interior split")
+	}
+	var check func(*pnode) []byte
+	check = func(n *pnode) []byte {
+		if n.isLeaf() {
+			return n.keyAt(0)[:len(term)+8]
+		}
+		first := check(n.children[0].node)
+		for i, sep := range n.keys {
+			if want := check(n.children[i+1].node); !bytes.Equal(sep, want) {
+				t.Fatalf("separator %x, want %x", sep, want)
+			}
+		}
+		return first
+	}
+	check(store.rows.root)
+}
+
+// Every subset, including deleting the maximum, all but one, and the
+// entire run, must produce the same bytes as rebuilding the survivors.
+func TestGinSubtractGaps(t *testing.T) {
+	term := []byte{2}
+	var keys [][]byte
+	for _, word := range []uint64{0, 1, 127, 128, 16385, 1 << 55, ^uint64(0)} {
+		keys = append(keys, binary.BigEndian.AppendUint64(nil, word))
+	}
+	run := ginEncodeRun(term, keys)
+	for mask := 1; mask < 1<<len(keys); mask++ {
+		var remove []indexEntry
+		var keep [][]byte
+		for i, key := range keys {
+			if mask&(1<<i) == 0 {
+				keep = append(keep, key)
+			} else {
+				remove = append(remove, indexEntry{key: key, skeyLen: 8})
+			}
+		}
+		var want []byte
+		if len(keep) > 0 {
+			want = ginEncodeRun(term, keep)
+		}
+		got, used, err := ginSubtractGaps(term, run, remove)
+		if err != nil || used != len(remove) || !bytes.Equal(got, want) {
+			t.Fatalf("mask %d: got %x used %d, want %x used %d: %v", mask, got, used, want, len(remove), err)
 		}
 	}
 }

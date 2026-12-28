@@ -2744,7 +2744,8 @@ the statement path. Use the durable runs to measure serialization.
 
 **Durable mutation phases.** `mise run bench:mutations` is an opt-in
 companion to the rollback cases. It reuses the leaf, sparse and tag
-DELETEs and the sparse and tag UPDATEs above, including the three sparse
+DELETEs, the sparse and tag UPDATEs (new, existing and unchanged
+terms), and the 1,024-row GIN batch INSERT, including the three sparse
 array controls without GIN and both leaf key patches. Use the original
 SQL and bind the first generated tag (270) for every tag trial. Each
 core gets a fresh, synced private copy of the same closed seed per
@@ -2752,7 +2753,11 @@ sample. An initial small marker commit
 and a prepared run with rollback warm the writer outside the timers.
 Measure BEGIN, prepared statement execution and synchronous COMMIT
 separately. Report the median of each phase and of each sample's sum.
-Keep both cost ceilings and the query memory limit on. Record affected
+Read the newest committed meta after the worker closes the file. Report
+the number of pages published by the timed transaction alongside both
+times. Sum the manifest entry count, manifest overflow page count and
+one alternate meta page. This excludes file growth padding and the
+untimed marker transaction. Keep both cost ceilings and the query memory limit on. Record affected
 rows and statement cost, check committed file bytes across runs and
 cores, and reopen the result to check row counts and tag or ID probes. Fixture
 creation, copying, preparation, warmup, closing and verification are

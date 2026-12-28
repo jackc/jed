@@ -1668,37 +1668,58 @@ end
 
 # --- GIN posting runs and GiST bounds (integrity-check.md §3.2, §3.4) -------------------------------
 
-def gin_read_run_varint(buf, pos)
-  v = 0
-  [0, 7, 14].each do |shift|
-    raise "a GIN posting run is malformed" if pos >= buf.bytesize
+def gin_gap_keys(run, last_end)
+  raise "a GIN posting run is malformed" if last_end < 9 || last_end == run.bytesize - 2
 
-    c = buf.getbyte(pos)
-    pos += 1
-    v |= (c & 0x7F) << shift
-    return [v, pos] if (c & 0x80).zero?
+  value = run.byteslice(last_end - 8, 8).unpack1("Q>")
+  keys = [[value].pack("Q>")]
+  pos = last_end
+  while pos < run.bytesize - 2
+    gap = 0
+    shift = 0
+    loop do
+      raise "a GIN posting run is malformed" if pos >= run.bytesize - 2 || shift >= 64
+
+      byte = run.getbyte(pos)
+      pos += 1
+      gap |= (byte & 0x7f) << shift
+      raise "a GIN posting run is malformed" if byte.zero?
+      break if byte < 128
+
+      shift += 7
+    end
+    raise "a GIN posting run is malformed" if gap > value
+
+    value -= gap
+    keys << [value].pack("Q>")
   end
-  raise "a GIN posting run is malformed"
+  keys.reverse
 end
 
-# A run's posting count from its tail, without the term's length: the body (its length in the last two
-# bytes, after at least a term byte and a `last` byte) parses exactly as shared/suffix triples.
+# Every shared and suffix length fits one byte within a bounded front-coded run.
+def gin_front_lengths(body, at)
+  shared, suffix = body.byteslice(at, 2).bytes
+  raise "a GIN posting run is malformed" unless suffix && shared < 128 && at + 2 + suffix <= body.bytesize && shared + suffix > 0
+
+  [shared, suffix]
+end
+
+# Count the maximum plus the complete entries in the body, without a term decoder.
 def gin_run_postings(run)
   n = run.bytesize
   raise "a GIN posting run is malformed" if n < 4
 
-  body_len = run.byteslice(n - 2, 2).unpack1("n")
-  raise "a GIN posting run is malformed" if n - 2 - body_len < 2
+  trailer = run.byteslice(n - 2, 2).unpack1("n")
+  body_len = trailer & 0x7fff
+  raise "a GIN posting run is malformed" if n - 2 - body_len < 2 || (body_len.positive? && n > GIN_RUN_MAX_BYTES)
+  return gin_gap_keys(run, n - 2 - body_len).size if trailer >= 0x8000
 
   body = run.byteslice(n - 2 - body_len, body_len)
   at = 0
   count = 1
   while at < body.bytesize
-    shared, at = gin_read_run_varint(body, at)
-    suffix, at = gin_read_run_varint(body, at)
-    raise "a GIN posting run is malformed" if at + suffix > body.bytesize || shared + suffix == 0
-
-    at += suffix
+    _, suffix = gin_front_lengths(body, at)
+    at += 2 + suffix
     count += 1
   end
   count
@@ -1709,19 +1730,26 @@ def gin_decode_run(term_len, run)
   n = run.bytesize
   raise "a GIN posting run is malformed" if n < term_len + 3
 
-  body_len = run.byteslice(n - 2, 2).unpack1("n")
+  trailer = run.byteslice(n - 2, 2).unpack1("n")
+  body_len = trailer & 0x7fff
   last_end = n - 2 - body_len
-  raise "a GIN posting run is malformed" if last_end <= term_len
+  raise "a GIN posting run is malformed" if last_end <= term_len || (body_len.positive? && n > GIN_RUN_MAX_BYTES)
+  if trailer >= 0x8000
+    raise "a GIN posting run is malformed" unless last_end - term_len == 8
+
+    return gin_gap_keys(run, last_end)
+  end
 
   last = run.byteslice(term_len, last_end - term_len)
   body = run.byteslice(last_end, body_len)
   keys = []
   at = 0
   while at < body.bytesize
-    shared, at = gin_read_run_varint(body, at)
-    suffix, at = gin_read_run_varint(body, at)
+    shared, suffix = gin_front_lengths(body, at)
+    at += 2
     prev = keys.last || last
-    raise "a GIN posting run is malformed" if shared > prev.bytesize || at + suffix > body.bytesize || shared + suffix == 0
+    raise "a GIN posting run is malformed" if shared > prev.bytesize
+    raise "a GIN posting run is malformed" if suffix.positive? && prev.getbyte(shared) == body.getbyte(at)
 
     key = prev.byteslice(0, shared) + body.byteslice(at, suffix)
     at += suffix
@@ -1730,6 +1758,7 @@ def gin_decode_run(term_len, run)
     keys << key
   end
   raise "a GIN posting run is malformed" if keys.last && keys.last >= last
+  raise "a GIN posting run is malformed" if !keys.empty? && last.bytesize == 8 && keys.all? { |key| key.bytesize == 8 }
 
   keys << last
 end

@@ -616,7 +616,7 @@ func (s *snapshot) upgradeCollations(pageSize uint32) (int, error) {
 				}
 			}
 			sortIndexEntries(ekeys)
-			fresh := newTableStore(c, nil)
+			fresh := newIndexStore(c, def.Kind)
 			if err := indexBuildInsert(fresh, def.Kind, ekeys); err != nil {
 				return 0, err
 			}
@@ -1518,7 +1518,7 @@ func (s *snapshot) indexStore(nameKey string) *tableStore { return s.indexStores
 func (s *snapshot) putIndex(tableKey string, def indexDef, pageSize uint32) {
 	s.bumpCatGen()
 	nameKey := def.Name
-	fresh := newTableStore(s.capFor(pageSize), nil)
+	fresh := newIndexStore(s.capFor(pageSize), def.Kind)
 	if s.storePaging != nil {
 		fresh.attachPaging(s.storePaging) // bind the domain pager, like putTableResolved/putIndexStore
 	}
@@ -1673,7 +1673,7 @@ func (s *snapshot) syncAlterConstraintIndexes(old, next *catTable, entries map[s
 			delete(s.indexStores, key)
 			delete(s.gistTrees, key)
 		}
-		fresh := newTableStore(s.capFor(pageSize), nil)
+		fresh := newIndexStore(s.capFor(pageSize), ix.Kind)
 		if s.storePaging != nil {
 			fresh.attachPaging(s.storePaging)
 		}
@@ -1693,7 +1693,7 @@ func (s *snapshot) rebuildAlterIndexes(old, next *catTable, entries map[string][
 	}
 	for _, ix := range next.Indexes {
 		key := ix.Name
-		fresh := newTableStore(s.capFor(pageSize), nil)
+		fresh := newIndexStore(s.capFor(pageSize), ix.Kind)
 		if s.storePaging != nil {
 			fresh.attachPaging(s.storePaging)
 		}
@@ -1786,6 +1786,7 @@ func (s *snapshot) emptied(cap pageCap, paging *sharedPaging) *snapshot {
 	empty := func(store *tableStore) *tableStore {
 		fresh := newTableStore(cap, store.colTypes)
 		fresh.shape.keyLen = store.shape.keyLen
+		fresh.shape.gin = store.shape.gin
 		fresh.BumpRowidTo(store.nextRowid)
 		fresh.attachPaging(paging)
 		return fresh

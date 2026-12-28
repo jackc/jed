@@ -523,38 +523,60 @@ on every combined column it folds the columns' estimates in key order like a ter
 adds its entries and scales the rows by its `rows / N` — and any column without a term estimate keeps
 the structural default for the whole bound.
 
-### 4.5 Posting runs (`format_version` 47)
+### 4.5 Posting runs (`format_version` 47, revised in 93)
 
-The entry tree does not store one record per `(term, row)` posting. Each term's posting list — its
-storage keys, ascending — is cut into **runs**, and each run is one record whose key is:
+A term's ascending list of distinct storage keys is cut into **runs**. Each run is
+one key in the entry tree with empty payload.
 
 ```
-run_key = term ‖ last ‖ body ‖ u16 BE len(body)
-body    = for each storage key k_i of the run but the last, ascending:
-            varint(shared) ‖ varint(len(k_i) − shared) ‖ k_i[shared ..]
-          where shared = the common-prefix length of k_i and the previous key
-          (k_0's previous key is `last`); varint = unsigned LEB128
+run_key = term ‖ last ‖ body ‖ u16 BE (flags | len(body))
 ```
 
-`term` is the column tag and term of §4/§4.4 (the posting prefix); `last` is the run's largest storage
-key. The records stay empty-payload B-tree keys, so pages, splits, commit, and reclamation are the
-ordinary index machinery ([indexes.md §6](indexes.md)). A term's runs are still exactly the prefix
-range `[term, successor(term))`. They sort by `last` — storage keys are prefix-free, so `term ‖ last`
-decides the order — and the run that holds a storage key `k`, or would hold it, is **the first record
-at or after `term ‖ k`**: a forward lookup, with no predecessor search. A decoder knows the term's
-length (every reader looks up a known term), finds the body length in the last two bytes, and rejects
-a malformed run (lengths out of range, keys not strictly ascending, an empty key) as `XX001`.
+`term` is the posting prefix including any column tag (§4/§4.4). `last` is the
+largest storage key in the run. The high bit of the trailer selects the codec.
+The low 15 bits give the body length in bytes. All varints use minimal unsigned
+LEB128. The choice depends entirely on the current keys' encoded bytes.
 
-**Size.** A run grows to at most `GIN_RUN_MAX_BYTES` = 64 bytes of key, so a separator copied into an
-interior node ([indexes.md §6](indexes.md)) stays short; a run of one storage key may be longer (a long
-term or key alone) and is then its old single entry plus two bytes. Front coding keeps the shared
-prefix of neighbouring storage keys once: an `i64` primary key costs about 3 bytes per posting instead
-of `term + 8` plus a record slot. On 100,000 rows, a GIN over a three-element `i64[]` column shrinks
-from 1,280 to 256 pages, and one over a four-key `jsonb` document from 2,560 to 512 (4 KiB pages).
+- **Gaps** (`flags = 0x8000`). Use exactly when there are at least two keys
+  and every key is eight bytes long. Interpret the ordered bytes as unsigned
+  big-endian integers. For ascending keys `k[0..n)`, append
+  `varint(k[i] − k[i−1])` for `i = n−1, …, 1`, in that order. Decode from
+  `last` by subtraction, then return keys in ascending order. Each gap is
+  positive and fits in 64 bits, so a tenth byte must be 1. Reject underflow.
+  This works across a signed key's zero boundary and requires no type test.
+- **Front coding** (`flags = 0`). For every other run, encode each key except
+  the last in ascending order as
+  `varint(shared) ‖ varint(len(key) − shared) ‖ key[shared..]`. The base is
+  the previous key, or `last` for the first key. `shared` is their longest
+  common prefix in bytes. If the suffix and the remaining base both
+  have a byte at the split, those bytes must differ. Both lengths fit
+  in a single byte under the run limit. A singleton has an empty body
+  and a zero trailer.
+
+A decoder given the term length rejects a bad length, wrong codec, truncated
+or overflowing varint, nonminimal varint, invalid shared prefix, empty key,
+or failure of strict ascending order as `XX001`. Consume the entire body.
+Reject a multi-key run over **64 bytes** (`GIN_RUN_MAX_BYTES`, including
+the term and trailer). A singleton may exceed that limit. A bounded decoder
+must allow one posting per body byte plus the maximum, at most 55 keys even
+with an empty term. Scratch space stays bounded independently of the posting
+list. Cost checkpoints remain per run with one `gin_entry` per decoded
+posting (§6), under both ceilings.
+
+**Routing.** The runs of a term occupy `[term, successor(term))` and have
+disjoint ordered storage-key ranges. The term and storage-key encodings are
+prefix-free within the index, so `term ‖ last` decides their order. A lookup
+for `k` seeks the first record at or after `term ‖ k`. Every GIN leaf
+separator copies just `term ‖ last` from the first run on the right. This
+keeps the boundary stable when an edit changes only the compressed body.
+The same copy-up rule applies during splits and redistribution (§5.2 and
+[format.md](../fileformat/format.md), *Fan-out*). Interior promotions
+carry that separator unchanged.
 
 **Build.** `CREATE INDEX` (and every rebuild — `ALTER TABLE … TYPE`, a re-keying `ALTER`, the
 collation realign) packs each term's sorted storage keys **greedily**: a run takes the next key while
-its key stays within 64 bytes. Runs are inserted in key order, so the from-scratch tree is a function
+its encoded key stays within 64 bytes. Evaluate the codec of the entire
+candidate on each append, including switches to mixed widths. Runs are inserted in key order, so the from-scratch tree is a function
 of the posting set, and that is the image the golden fixtures pin.
 
 **Maintenance.** An individual insert or removal edits one run. Section 5
@@ -572,8 +594,10 @@ specifies how bulk statements combine these edits.
 
 A removal may reuse bounded scratch while decoding and recoding one run.
 Validate the entire run before mutating, including the tail after a match.
-The first key uses the surviving maximum as its base, and the successor
-of the removed key uses its new predecessor. The output must be the
+Choose the codec again for the survivors. In gap coding, dropping
+an interior key joins its two adjacent gaps. In front coding, the first
+key uses the surviving maximum as its base and the successor of a removed
+key uses its new predecessor. The output must be the
 canonical encoding of the survivors. Keep the ordinary split and empty-run
 rules. A replacement for a valid run has a unique key by construction,
 so an insertion may omit a separate existence probe. Use §5.2 for
@@ -712,11 +736,12 @@ canonical survivor encoding. Use the general codec wherever the
 width, framing or size assumptions fail. Width refers to encoded
 bytes, independent of the declared type.
 
-Greedy packing can maintain the sum of the encoded deltas between
-adjacent keys. A candidate append changes that sum by one delta.
-Count the candidate maximum in full and the first key relative to that
-maximum, excluding the delta into the maximum from the sum. Include
-the term and two-byte trailer. Preserve the oversized singleton rule.
+Greedy packing can track the sum of adjacent encoded lengths for each
+codec. Count the term, the candidate maximum in full and the two-byte
+trailer. For gaps include every adjacent gap, including the gap into
+the maximum. For front coding exclude the delta into the maximum and
+count the first key relative to that maximum. Preserve the oversized
+singleton rule.
 These shortcuts change neither the 64-byte boundary nor the work
 charged under either ceiling.
 
@@ -1218,7 +1243,7 @@ rows, `gin_entry` reads, and index pages, and the predicate's logical selectivit
   and `BitmapOr` are. A combined bound takes one conjunct per column. Same rows either way.
 - **Posting storage** — PostgreSQL keeps a short posting list inline in its entry tuple and a long
   one in a separate posting tree, varbyte-coding item pointers; jed keeps every posting list as 64-byte
-  front-coded runs in the one entry tree (§4.5). Storage only; unobservable in results.
+  gap- or front-coded runs in the one entry tree (§4.5). Storage only; unobservable in results.
 - **`<@` IS accelerated as PostgreSQL does** — the union of `Q`'s element postings and the empty
   item, rechecked (§2), PostgreSQL's `GIN_SEARCH_MODE_INCLUDE_EMPTY`. PostgreSQL also records a
   NULL element (`GIN_CAT_NULL_KEY`) and a NULL array (`GIN_CAT_NULL_ITEM`) so a full-index scan can

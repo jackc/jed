@@ -4,7 +4,7 @@
 # once none survive. The rows are the plain intersection (oracle-clean); the `# cost:` assertions pin
 # the term order, the leaf grouping, and the early stop cross-core (CLAUDE.md §8), and are far below
 # reading every list whole when one term is common. The batch INSERT below fixes the leaf
-# boundaries through the posting windows and tail replacements in gin.md §5.1–5.2.
+# boundaries through the v93 gap runs and the posting windows in gin.md §4.5, §5.1–5.2.
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_scan, query.gin_jsonb_ops, dml.insert, dml.insert_select, query.select, query.aggregates, query.set_returning, types.i64, types.array, cast.operator, types.jsonb, func.array_containment, func.jsonb_contains, func.json_builders, expr.arithmetic, resource.cost_metering
 
@@ -29,22 +29,21 @@ SELECT count(*) FROM s WHERE tags @> '{0,1050}'::i64[]
 30
 
 # two selective terms: the rarer drives, the other is probed
-# cost: 383
+# cost: 382
 query I nosort
 SELECT count(*) FROM s WHERE tags @> '{3,1050}'::i64[]
 ----
 5
 
-# Both lists now straddle a leaf boundary. Peeking breaks the span tie.
-# Term 3 drives (429 rows) and term 0 is probed leaf by leaf.
-# cost: 27897
+# Term 3 drives (429 rows) and term 0 is probed in leaf groups.
+# cost: 27892
 query I nosort
 SELECT count(*) FROM s WHERE tags @> '{0,3}'::i64[]
 ----
 429
 
-# an absent term has the smallest span and an empty list: nothing else is read
-# cost: 3
+# The absent term has an empty list. Charge the tied leaf peeks before stopping.
+# cost: 7
 query I nosort
 SELECT count(*) FROM s WHERE tags @> '{0,3,99999}'::i64[]
 ----
@@ -52,13 +51,13 @@ SELECT count(*) FROM s WHERE tags @> '{0,3,99999}'::i64[]
 
 # jsonb_ops: the number term drives; the "n" and "all" key terms are in every document
 # Growing a tail in place changes the leaf boundaries seen by the probes.
-# cost: 2479
+# cost: 2476
 query I nosort
 SELECT count(*) FROM s WHERE doc @> '{"n": 7, "all": true}'
 ----
 60
 
-# cost: 117012
+# cost: 117007
 query I nosort
 SELECT count(*) FROM s WHERE doc ?& '{n,all}'
 ----

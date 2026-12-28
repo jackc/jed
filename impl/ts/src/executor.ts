@@ -968,6 +968,7 @@ import {
   GIN_BATCH_MIN,
   ginBatchSteps,
   ginDecodeRun,
+  ginMatchGaps,
   ginRunAtOrAfterSteps,
   type IndexEntry,
   indexBuildInsert,
@@ -10751,7 +10752,7 @@ export class Engine {
       const aps = this.attachPageSize(attachName);
       ws.putTableResolved(table, colTypes, aps);
       for (const ix of table.indexes) {
-        ws.putIndexStore(ix.name, new TableStore(ws.capFor(aps), []));
+        ws.putIndexStore(ix.name, TableStore.index(ws.capFor(aps), ix.kind));
       }
       return { kind: "statement", cost: 0n, rowsAffected: null };
     }
@@ -10787,7 +10788,7 @@ export class Engine {
       ts.storePaging = this.tempDomainPaging();
       ts.putTableResolved(table, colTypes, this.pageSize);
       for (const ix of table.indexes) {
-        ts.putIndexStore(ix.name, new TableStore(ts.capFor(this.pageSize), []));
+        ts.putIndexStore(ix.name, TableStore.index(ts.capFor(this.pageSize), ix.kind));
       }
       // Stage each serial/IDENTITY column's OWNED sequence into the SAME temp snapshot
       // (spec/design/sequences.md §12, temp-tables.md §8) — never the main image, so the sequence
@@ -10802,7 +10803,7 @@ export class Engine {
     // The table is brand new (no rows), so each backing index store starts empty.
     for (const ix of table.indexes) {
       const working = this.working();
-      working.putIndexStore(ix.name, new TableStore(working.capFor(this.pageSize), []));
+      working.putIndexStore(ix.name, TableStore.index(working.capFor(this.pageSize), ix.kind));
     }
     // Stage each serial column's OWNED sequence now that the table validated
     // (spec/design/sequences.md §12). The names were resolved (collision-free) during the column
@@ -48991,7 +48992,7 @@ class GinGather {
         // candidate when the group is small, else by one scan of the group's runs — the same answer
         // and charges either way.
         const probed =
-          group.length <= GIN_GROUP_LOOKUPS
+          group.length <= (group[0]!.length === 8 ? GIN_WORD_LOOKUPS : GIN_GROUP_LOOKUPS)
             ? yield* ginProbeGroupLookupsSteps(istore, term, group)
             : yield* ginProbeGroupScanSteps(istore, term, group, first, last);
         this.pages += istore.overlapNodeCount(span(first, probed.end ?? last));
@@ -49008,6 +49009,9 @@ class GinGather {
 // by its own lookup; a larger one scans the group's runs once (gin.md §6.2). An implementation choice:
 // both find the same postings and the group's charges do not depend on it.
 const GIN_GROUP_LOOKUPS = 4;
+// With gaps one leaf can cover several thousand eight-byte postings.
+// A handful of widely spaced candidates still favor individual seeks.
+const GIN_WORD_LOOKUPS = 8;
 
 function ginContainsKey(keys: Uint8Array[], key: Uint8Array): boolean {
   let lo = 0;
@@ -49030,17 +49034,23 @@ function* ginProbeGroupLookupsSteps(
 ): Steps<{ end: Uint8Array | null; found: Uint8Array[] }> {
   const found: Uint8Array[] = [];
   let end: Uint8Array | null = null;
-  let decodedRun: Uint8Array | null = null;
-  let keys: Uint8Array[] = [];
-  for (const c of group) {
+  let i = 0;
+  while (i < group.length) {
     if (shouldCooperate()) yield COOPERATE;
-    const run = yield* ginRunAtOrAfterSteps(istore, term, c);
+    const run = yield* ginRunAtOrAfterSteps(istore, term, group[i]!);
     if (run === null) break; // no later candidate has a run either
-    if (decodedRun === null || cmpBytes(decodedRun, run) !== 0) {
-      keys = ginDecodeRun(term.length, run);
-      decodedRun = run;
+    // A seek returns the first possible run. Other candidates at most
+    // its maximum also belong to that same probe (keys are prefix-free).
+    const from = i++;
+    if (i < group.length) {
+      const suffix = run.subarray(term.length);
+      while (i < group.length && cmpBytes(group[i]!, suffix) <= 0) i++;
     }
-    if (ginContainsKey(keys, c)) found.push(c);
+    if (!ginMatchGaps(term.length, run, group, from, i, found)) {
+      const keys = ginDecodeRun(term.length, run);
+      for (let j = from; j < i; j++)
+        if (ginContainsKey(keys, group[j]!)) found.push(group[j]!);
+    }
     end = run;
   }
   return { end, found };
@@ -49068,7 +49078,7 @@ function* ginProbeGroupScanSteps(
       if (shouldCooperate()) yield COOPERATE;
       at++;
     }
-    if (start < at) {
+    if (start < at && !ginMatchGaps(term.length, run, group, start, at, found)) {
       const keys = ginDecodeRun(term.length, run);
       let j = 0;
       for (let i = start; i < at && j < keys.length; i++) {

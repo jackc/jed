@@ -171,9 +171,9 @@ See the [diagnostic protocol](../spec/design/benchmarks.md#join-and-reuse-diagno
 ## Durable mutations
 
 After `mise run bench:setup`, run `mise run bench:mutations` to time
-prepared DELETEs and UPDATEs through synchronous commit on the three
-native Jed cores. The ten cases cover clustered and scattered deletes,
-tag searches, fixed and variable primary keys, sparse replacements
+prepared INSERTs, DELETEs and UPDATEs through synchronous commit on the three
+native Jed cores. The thirteen cases cover batch insertions, clustered and scattered deletes,
+new, existing and unchanged tags, fixed and variable primary keys, sparse replacements
 with and without GIN, and rebasing the offsets of surviving packed
 arrays. Both cost ceilings and a 512 MiB query memory limit apply.
 
@@ -185,6 +185,8 @@ counts and tag or ID lookups. The default is three warmups and 11 measured
 trials per case. Use `--samples 21` for a longer run or `--smoke` for
 one verification pass. Read `medians.tsv` and the raw `samples.tsv` in
 `bench/results/mutations-*/`. Total time uses the sum within each trial.
+`pages_written` counts the timed commit's dirty pages, manifest overflow
+pages and alternate meta page. File growth padding is excluded.
 Repeat with `--preallocate` to give each file one extra seed length
 of space before timing. Compare `seed_bytes` and `final_bytes` in the
 raw samples to check for file growth, including the warmup marker.

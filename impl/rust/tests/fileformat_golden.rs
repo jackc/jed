@@ -792,6 +792,28 @@ fn jsonb_table_db() -> Session {
     db
 }
 
+/// GIN v93. A common term spans multiple runs, and the other terms
+/// force leaf splits with body-free routing keys on small pages.
+fn gin_gap_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE TABLE t (id bigint PRIMARY KEY, tags bigint[])",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t SELECT g, ARRAY[0::bigint, g % 32] FROM generate_series(1,128) g",
+    );
+    run(&mut db, "CREATE INDEX i_tags_gin ON t USING gin (tags)");
+    db
+}
+
 fn gin_array_table_db() -> Session {
     let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
@@ -3388,6 +3410,7 @@ fn write_matches_goldens() {
             hostfunc_generic_index_table_db,
         ),
         ("gin_array_table.jed", gin_array_table_db),
+        ("gin_gap_table.jed", gin_gap_table_db),
         ("gin_uuid_table.jed", gin_uuid_table_db),
         ("gin_float_table.jed", gin_float_table_db),
         ("gin_interval_table.jed", gin_interval_table_db),
@@ -3522,6 +3545,7 @@ fn read_goldens_reproduces_rows() {
         ("partial_index_table.jed", partial_index_table_db, "t"),
         ("timezone_index_table.jed", timezone_index_table_db, "t"),
         ("gin_array_table.jed", gin_array_table_db, "t"),
+        ("gin_gap_table.jed", gin_gap_table_db, "t"),
         ("gin_uuid_table.jed", gin_uuid_table_db, "t"),
         ("gin_float_table.jed", gin_float_table_db, "t"),
         ("gin_interval_table.jed", gin_interval_table_db, "t"),

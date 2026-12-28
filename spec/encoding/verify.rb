@@ -902,6 +902,11 @@ end
 
 def gin_run_encode(term, keys)
   last = keys.last
+  if keys.size > 1 && keys.all? { |key| key.bytesize == 8 }
+    gaps = keys.reverse_each.each_cons(2).map { |hi, lo| gin_run_varint(hi.unpack1("Q>") - lo.unpack1("Q>")) }.join
+    return term + last + gaps + [0x8000 | gaps.bytesize].pack("n")
+  end
+
   body = "".b
   prev = last
   keys[0...-1].each do |k|
@@ -913,30 +918,57 @@ def gin_run_encode(term, keys)
 end
 
 def gin_run_decode(term_len, run)
-  body_len = run.byteslice(-2, 2).unpack1("n")
-  last = run.byteslice(term_len, run.bytesize - 2 - body_len - term_len)
-  body = run.byteslice(run.bytesize - 2 - body_len, body_len)
+  return nil if run.bytesize < term_len + 3
+
+  trailer = run.byteslice(-2, 2).unpack1("n")
+  body_len = trailer & 0x7fff
+  limit = run.bytesize - 2 - body_len
+  return nil if limit <= term_len || (body_len.positive? && run.bytesize > GIN_RUN_MAX_BYTES)
+
+  last = run.byteslice(term_len...limit)
+  body = run.byteslice(limit, body_len)
   keys = []
   at = 0
-  read = lambda do
-    v = 0
-    shift = 0
-    loop do
-      byte = body.getbyte(at)
-      at += 1
-      v |= (byte & 0x7F) << shift
-      shift += 7
-      return v if (byte & 0x80).zero?
+  if trailer >= 0x8000
+    return nil if last.bytesize != 8 || body.empty?
+
+    keys << last
+    value = last.unpack1("Q>")
+    while at < body.bytesize
+      gap = 0
+      shift = 0
+      loop do
+        byte = body.getbyte(at)
+        return nil unless byte && shift < 64
+
+        at += 1
+        gap |= (byte & 0x7f) << shift
+        break if byte < 128
+
+        shift += 7
+      end
+      return nil unless gap.between?(1, value)
+
+      value -= gap
+      keys << [value].pack("Q>")
     end
+    keys.reverse!
+  else
+    while at < body.bytesize
+      shared, suffix = body.byteslice(at, 2).bytes
+      at += 2
+      prev = keys.last || last
+      return nil unless suffix && shared <= prev.bytesize && at + suffix <= body.bytesize
+
+      key = prev.byteslice(0, shared) + body.byteslice(at, suffix)
+      return nil if key.empty? || key >= last || (keys.last && key <= keys.last)
+
+      keys << key
+      at += suffix
+    end
+    keys << last
   end
-  while at < body.bytesize
-    shared = read.call
-    suffix = read.call
-    prev = keys.last || last
-    keys << (prev.byteslice(0, shared) + body.byteslice(at, suffix)).b
-    at += suffix
-  end
-  keys << last
+  keys if gin_run_encode(run.byteslice(0, term_len), keys) == run
 end
 
 def gin_run_pack(term, keys)
@@ -995,6 +1027,10 @@ def check_gin_runs_file(filename)
     got = hex(gin_run_encode(term, keys))
     fail!("gin run #{c['keys']}: #{got} want #{c['run']}") unless got == c["run"]
     fail!("gin run #{c['run']}: decode mismatch") unless gin_run_decode(term.bytesize, unhex.call(c["run"])) == keys
+    checked += 1
+  end
+  data.fetch("invalid").each do |c|
+    fail!("accepted invalid GIN run #{c['run']}") if gin_run_decode(unhex.call(c["term"]).bytesize, unhex.call(c["run"]))
     checked += 1
   end
   (data["pack"] || []).each do |c|

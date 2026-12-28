@@ -194,13 +194,18 @@ Neither page is read. Then:
 - after its tree, a table's persisted row count equals its leaf total (`row_count_mismatch`, format
   v28), unless the tree was unreadable (§5.2);
 - a GIN tree's records are posting runs ([gin.md](gin.md) §4.5). The walk counts each run's
-  postings from its tail, without knowing the term's length: the last two bytes give the body length,
-  at least two bytes (a term and a `last`) precede the body, and the body parses exactly to its end as
-  `varint(shared) ‖ varint(suffix length) ‖ suffix` triples (each varint at most three bytes, `shared
-  + suffix length > 0`, the suffix within the body). A run that does not parse is `page_corrupt` on
-  its leaf. The run's posting count is one plus its triples. Whatever needs the term's length (shared
-  prefixes against `last`, ascending keys) is checked by the run's decoder when agreement probes it
-  (§3.4);
+  postings from its trailer. Mask the codec bit from the body length.
+  A nonempty body requires a run of at most 64 bytes. For front coding,
+  at least a term byte and a maximum byte precede the body. Count one
+  plus the number of complete shared-length, suffix-length and suffix
+  triples, checking single-byte lengths, positive reconstructed length
+  and suffix bounds. For gaps, require at least a term byte and an
+  eight-byte maximum, then count one plus the number of gaps. Validate
+  the nonempty gap body through its end, including minimality, overflow,
+  positive differences and checked subtraction from the maximum.
+  A malformed run is `page_corrupt` on its leaf. Agreement probes (§3.4)
+  also know the term length and check the decoded key widths, codec
+  selection, longest shared prefixes against each base and ascending order.
 - a GiST R-tree's leaves share one depth (`tree_depth_uneven`). Each node must contain one to four
   entries and every bound must decode under the index's opclasses ([gist.md](gist.md) §4.1, §6),
   else `page_corrupt`. Each interior entry's

@@ -1,7 +1,7 @@
-// GIN posting runs (spec/design/gin.md §4.5, format_version 47). Mirrors impl/rust/src/gin_runs.rs.
+// GIN posting runs (spec/design/gin.md §4.5, format_version 93). Mirrors impl/rust/src/gin_runs.rs.
 //
 // A GIN entry tree stores each term's posting list as runs: one record key holds the term, the run's
-// last (largest) storage key, then the run's earlier storage keys front-coded, then the coded length.
+// last (largest) storage key, the earlier keys as reverse gaps or front-coded suffixes, then a trailer.
 // The record keys of one term sort by their last storage key, so the run that holds — or would hold —
 // a storage key k is the first record at or after term ‖ k, and every term's runs are the prefix range
 // [term, successor(term)). A from-scratch build packs each posting list greedily, and maintenance
@@ -45,12 +45,117 @@ function sharedPrefix(a: Uint8Array, b: Uint8Array): number {
   return n;
 }
 
-// ginEncodeRun is the run key of term over the ascending, distinct storage keys (non-empty):
-// term ‖ last ‖ body ‖ u16 BE len(body), the body front-coding every key but the last, in ascending
-// order, each as varint(shared) ‖ varint(suffix length) ‖ suffix against the previous key (the first
-// against the last).
+// Keep storage keys as two unsigned words. A Number cannot represent
+// every 64-bit key, even when the individual gaps fit in one byte.
+function word(b: Uint8Array, i: number): number {
+  return ((b[i]! << 24) | (b[i + 1]! << 16) | (b[i + 2]! << 8) | b[i + 3]!) >>> 0;
+}
+
+function putWord(b: Uint8Array, i: number, v: number): void {
+  b[i] = v >>> 24;
+  b[i + 1] = v >>> 16;
+  b[i + 2] = v >>> 8;
+  b[i + 3] = v;
+}
+
+// Subtract the low words with borrow, then emit the positive difference
+// as unsigned LEB128. A null output measures the same encoding.
+function putGap(out: Uint8Array | null, at: number, high: number, low: number): number {
+  if (low < 0) {
+    low >>>= 0;
+    high--;
+  }
+  if (high < 0 || (high === 0 && low === 0)) throw corrupt();
+  if (!out) return at + Math.ceil((high ? 64 - Math.clz32(high) : 32 - Math.clz32(low)) / 7);
+  while (high || low >= 128) {
+    out[at++] = (low & 127) | 128;
+    low = ((low >>> 7) | (high << 25)) >>> 0;
+    high >>>= 7;
+  }
+  out[at++] = low;
+  return at;
+}
+
+// Gap bodies are always bounded by the 64-byte run limit, except
+// during a trial encode before splitting. A singleton has no flag.
+const GAP_FLAG = 0x80;
+
+function finishGaps(out: Uint8Array, start: number, end: number): Uint8Array {
+  out[end] = end === start ? 0 : GAP_FLAG;
+  out[end + 1] = end - start;
+  return out.slice(0, end + 2);
+}
+
+// A cursor starts at the full maximum and visits the other keys in
+// descending order. Validate before subtracting, including bit 63.
+class GapCursor {
+  high: number;
+  low: number;
+  at: number;
+
+  constructor(run: Uint8Array, start: number) {
+    this.high = word(run, start - 8);
+    this.low = word(run, start - 4);
+    this.at = start;
+  }
+
+  next(run: Uint8Array): void {
+    // Common posting lists have one-byte gaps. All callers begin a
+    // step only while there is another body byte.
+    const first = run[this.at]!;
+    if (first > 0 && first < 128 && first <= this.low) {
+      this.low -= first;
+      this.at++;
+      return;
+    }
+    let high = 0;
+    let low = 0;
+    for (let shift = 0; ; shift += 7) {
+      if (this.at >= run.length - 2) throw corrupt();
+      const byte = run[this.at++]!;
+      if (shift === 63 && byte > 1) throw corrupt();
+      const digit = byte & 127;
+      if (shift < 32) {
+        low |= digit << shift;
+        if (shift === 28) high = digit >>> 4;
+      } else high |= digit << (shift - 32);
+      if (byte < 128) {
+        if (!byte) throw corrupt(); // zero or a redundant final group
+        break;
+      }
+    }
+    low >>>= 0;
+    high >>>= 0;
+    if (this.low < low) high++;
+    if (high > this.high) throw corrupt();
+    this.low = (this.low - low) >>> 0;
+    this.high -= high;
+  }
+}
+
+// ginEncodeRun emits term ‖ last ‖ body ‖ trailer over ascending,
+// distinct keys. Only a run made entirely of eight-byte keys uses
+// gaps. Mixed widths always use the original front coding.
 export function ginEncodeRun(term: Uint8Array, keys: Uint8Array[]): Uint8Array {
   const last = keys[keys.length - 1]!;
+  if (keys.length > 1 && keys.every((k) => k.length === 8)) {
+    const start = term.length + 8;
+    const out = new Uint8Array(start + (keys.length - 1) * 10 + 2);
+    out.set(term);
+    out.set(last, term.length);
+    let at = start;
+    let high = word(last, 0);
+    let low = word(last, 4);
+    for (let i = keys.length - 2; i >= 0; i--) {
+      const k = keys[i]!;
+      const h = word(k, 0);
+      const l = word(k, 4);
+      at = putGap(out, at, high - h, low - l);
+      high = h;
+      low = l;
+    }
+    return finishGaps(out, start, at);
+  }
   const body: number[] = [];
   let prev = last;
   for (let i = 0; i < keys.length - 1; i++) {
@@ -70,14 +175,63 @@ export function ginEncodeRun(term: Uint8Array, keys: Uint8Array[]): Uint8Array {
   return out;
 }
 
-// The body follows the uncompressed maximum. A malformed run is XX001.
-function runBodyStart(termLen: number, run: Uint8Array): number {
+// Without a known term length, require at least one byte each for the
+// term and maximum (eight for a gap run's maximum). All multi-posting
+// runs fit 64 bytes, so the trailer's high byte holds only the flag.
+function runBodyStart(termLen: number | null, run: Uint8Array): number {
   const n = run.length;
-  if (n < termLen + 3) throw corrupt();
-  const bodyLen = (run[n - 2]! << 8) | run[n - 1]!;
-  const lastEnd = n - 2 - bodyLen;
-  if (lastEnd <= termLen) throw corrupt();
-  return lastEnd;
+  const flag = run[n - 2];
+  const bodyLen = run[n - 1]!;
+  if (n < 3 || (flag !== 0 && flag !== GAP_FLAG)) throw corrupt();
+  if (bodyLen && n > GIN_RUN_MAX_BYTES) throw corrupt();
+  const start = n - 2 - bodyLen;
+  if (start <= (termLen ?? 1)) throw corrupt();
+  if (flag && (!bodyLen || (termLen === null ? start < 9 : start !== termLen + 8))) throw corrupt();
+  return start;
+}
+
+// A GIN leaf split copies up term ‖ last. Changes to the body alone
+// cannot move a record across that boundary (gin.md §4.5).
+export function ginRunSeparator(run: Uint8Array): Uint8Array {
+  return run.slice(0, runBodyStart(null, run));
+}
+
+// Skip scans already own the candidate keys. Match them directly
+// against the descending postings instead of materializing a whole
+// dense run for each probe. False leaves the ordinary decoder in charge.
+export function ginMatchGaps(
+  termLen: number,
+  run: Uint8Array,
+  group: Uint8Array[],
+  start: number,
+  end: number,
+  found: Uint8Array[],
+): boolean {
+  if (run[run.length - 2] !== GAP_FLAG) return false;
+  for (let i = start; i < end; i++) if (group[i]!.length !== 8) return false;
+  const cur = new GapCursor(run, runBodyStart(termLen, run));
+  const first = found.length;
+  for (let i = end - 1; i >= start; i--) {
+    const key = group[i]!;
+    const high = word(key, 0);
+    const low = word(key, 4);
+    while (cur.at < run.length - 2 && (cur.high > high || (cur.high === high && cur.low > low)))
+      cur.next(run);
+    if (cur.high === high && cur.low === low) found.push(key);
+  }
+  // Validate the remaining gaps even after the last hit.
+  while (cur.at < run.length - 2) cur.next(run);
+  reverseFrom(found, first);
+  return true;
+}
+
+// Reverse only this run's contribution, preserving earlier runs.
+function reverseFrom(keys: Uint8Array[], first: number): void {
+  for (let i = first, j = keys.length - 1; i < j; i++, j--) {
+    const t = keys[i]!;
+    keys[i] = keys[j]!;
+    keys[j] = t;
+  }
 }
 
 // Append the ascending storage keys of one run. A posting scan can append
@@ -89,16 +243,33 @@ export function ginDecodeRun(
   keys: Uint8Array[] = [],
 ): Uint8Array[] {
   const lastEnd = runBodyStart(termLen, run);
+  if (run[run.length - 2] === GAP_FLAG) {
+    const cur = new GapCursor(run, lastEnd);
+    const first = keys.length;
+    for (;;) {
+      const key = new Uint8Array(8);
+      putWord(key, 0, cur.high);
+      putWord(key, 4, cur.low);
+      keys.push(key);
+      if (cur.at === run.length - 2) break;
+      cur.next(run);
+    }
+    reverseFrom(keys, first);
+    return keys;
+  }
   const last = run.subarray(termLen, lastEnd);
   const body = run.subarray(lastEnd, run.length - 2);
   const first = keys.length;
   const cur = { at: 0 };
   let prev = last;
+  let allEight = last.length === 8;
   while (cur.at < body.length) {
     const shared = readRunVarint(body, cur);
     const suffix = readRunVarint(body, cur);
     const at = cur.at;
     if (shared > prev.length || at + suffix > body.length || shared + suffix === 0) throw corrupt();
+    if (suffix > 0 && prev[shared] === body[at]) throw corrupt();
+    if (shared + suffix !== 8) allEight = false;
     const key = new Uint8Array(shared + suffix);
     // Integer keys have short prefixes and suffixes. Copy them without
     // constructing temporary typed-array views for every posting.
@@ -113,35 +284,34 @@ export function ginDecodeRun(
     keys.push(key);
     prev = key;
   }
-  if (keys.length > first && compareBytes(prev, last) >= 0) throw corrupt();
+  if (keys.length > first && (allEight || compareBytes(prev, last) >= 0)) throw corrupt();
   keys.push(last.slice());
   return keys;
 }
 
-// readRunVarint reads one run-body varint (at most three bytes) at cur.at, advancing it.
+// In a bounded run, every front-coded prefix or suffix length fits
+// a single byte. Longer representations would be non-minimal.
 function readRunVarint(body: Uint8Array, cur: { at: number }): number {
-  let v = 0;
-  for (let shift = 0; shift < 21; shift += 7) {
-    if (cur.at >= body.length) throw corrupt();
-    const c = body[cur.at++]!;
-    v |= (c & 0x7f) << shift;
-    if ((c & 0x80) === 0) return v;
-  }
-  throw corrupt();
+  if (cur.at >= body.length || body[cur.at]! >= 128) throw corrupt();
+  return body[cur.at++]!;
 }
 
-// ginRunPostings is a run key's posting count, counted from its tail without the term's length
-// (spec/design/integrity-check.md §3.2): the body (its length in the last two bytes, after at least a
-// term byte and a `last` byte) parses exactly as shared/suffix triples, each with shared + suffix > 0
-// and the suffix within the body. One plus the triples. A run that does not parse is XX001.
+// Count and structurally validate postings without the term length
+// (integrity-check.md §3.2). The agreement probe also decodes the run
+// with the actual term length and checks its ordering and codec.
 export function ginRunPostings(run: Uint8Array): number {
-  const n = run.length;
-  if (n < 4) throw corrupt();
-  const bodyLen = (run[n - 2]! << 8) | run[n - 1]!;
-  if (n - 2 - bodyLen < 2) throw corrupt();
-  const body = run.subarray(n - 2 - bodyLen, n - 2);
-  const cur = { at: 0 };
+  const start = runBodyStart(null, run);
   let count = 1;
+  if (run[run.length - 2] === GAP_FLAG) {
+    const cur = new GapCursor(run, start);
+    while (cur.at < run.length - 2) {
+      cur.next(run);
+      count++;
+    }
+    return count;
+  }
+  const body = run.subarray(start, run.length - 2);
+  const cur = { at: 0 };
   while (cur.at < body.length) {
     const shared = readRunVarint(body, cur);
     const suffix = readRunVarint(body, cur);
@@ -157,15 +327,36 @@ function deltaSize(prev: Uint8Array, key: Uint8Array): number {
   return 2 + key.length - sharedPrefix(prev, key);
 }
 
-// The new maximum is stored in full. The body is the first key relative
-// to it, then all adjacent deltas among the previous keys (gin.md §5.1).
-function fitsAppend(termLen: number, first: Uint8Array, deltas: number, key: Uint8Array): boolean {
-  const base = termLen + key.length + 2 + deltas;
-  return (
-    base < GIN_RUN_MAX_BYTES &&
-    first.length <= GIN_RUN_MAX_BYTES &&
-    base + deltaSize(key, first) <= GIN_RUN_MAX_BYTES
-  );
+// Maintain both sizes so appending a different-width key can switch
+// from gaps to front coding without rescanning the run. Front coding
+// bases the first key on the new maximum and keeps the old adjacencies.
+class RunSize {
+  deltas = 0;
+  gaps = 0;
+
+  // A stored run need not be a greedy build. Its intermediate prefixes
+  // may be larger than the final run, so count every old adjacency.
+  add(last: Uint8Array, key: Uint8Array): void {
+    this.deltas += deltaSize(last, key);
+    if (this.gaps >= 0 && last.length === 8 && key.length === 8) {
+      this.gaps = putGap(
+        null,
+        this.gaps,
+        word(key, 0) - word(last, 0),
+        word(key, 4) - word(last, 4),
+      );
+    } else this.gaps = -1;
+  }
+
+  // A failed append ends the run and the caller resets the sizer.
+  append(termLen: number, first: Uint8Array, last: Uint8Array, key: Uint8Array): boolean {
+    const base = termLen + key.length + 2;
+    if (base >= GIN_RUN_MAX_BYTES || first.length > GIN_RUN_MAX_BYTES) return false;
+    const prior = this.deltas;
+    this.add(last, key);
+    const body = this.gaps >= 0 ? this.gaps : prior + deltaSize(key, first);
+    return base + body <= GIN_RUN_MAX_BYTES;
+  }
 }
 
 // ginPackRuns is the runs of term over ascending, distinct keys, packed greedily: a run takes each
@@ -175,11 +366,9 @@ export function ginPackRuns(term: Uint8Array, keys: Uint8Array[]): Uint8Array[] 
   let start = 0;
   while (start < keys.length) {
     let end = start + 1;
-    let deltas = 0;
-    while (end < keys.length && fitsAppend(term.length, keys[start]!, deltas, keys[end]!)) {
-      deltas += deltaSize(keys[end - 1]!, keys[end]!);
+    const size = new RunSize();
+    while (end < keys.length && size.append(term.length, keys[start]!, keys[end - 1]!, keys[end]!))
       end++;
-    }
     runs.push(ginEncodeRun(term, keys.slice(start, end)));
     start = end;
   }
@@ -310,7 +499,46 @@ function* insertIntoRunSteps(
   return true;
 }
 
-// A fixed-width key and its shared length use w+1 scratch bytes. Each
+// Removing a key from a gap run can only shorten the body or join
+// two gaps. Walk the whole run to validate it, copying surviving keys
+// into a bounded encoded buffer without allocating per posting.
+function removeGapRun(
+  term: Uint8Array,
+  run: Uint8Array,
+  key: Uint8Array,
+  offset: number,
+  scratch?: Uint8Array,
+): Uint8Array | null {
+  const start = runBodyStart(term.length, run);
+  const cur = new GapCursor(run, start);
+  const high = word(key, offset);
+  const low = word(key, offset + 4);
+  const out = scratch ?? new Uint8Array(run.length);
+  out.set(term);
+  let prevHigh = -1;
+  let prevLow = 0;
+  let at = start;
+  let removed = false;
+  for (;;) {
+    if (cur.high === high && cur.low === low) {
+      removed = true;
+    } else {
+      if (prevHigh < 0) {
+        putWord(out, term.length, cur.high);
+        putWord(out, term.length + 4, cur.low);
+      } else {
+        at = putGap(out, at, prevHigh - cur.high, prevLow - cur.low);
+      }
+      prevHigh = cur.high;
+      prevLow = cur.low;
+    }
+    if (cur.at === run.length - 2) break;
+    cur.next(run);
+  }
+  return removed ? finishGaps(out, start, at) : null;
+}
+
+// A front-coded fixed-width key and its shared length use w+1 scratch bytes. Each
 // body key takes at least three encoded bytes, so at most
 // (w+1) * (1 + (62-w)/3) <= 363 bytes suffice. Reserve a further
 // 64 bytes for the replacement, copying out only the final record.
@@ -328,6 +556,12 @@ function removeFixedRun(
 ): Uint8Array | null | undefined {
   const w = key.length - offset;
   const end = run.length - 2;
+  if (w === 8) {
+    // An eight-byte request can also be part of a mixed-width front
+    // run. Only its general decoder can validate the codec choice.
+    if (run[end] !== GAP_FLAG) return undefined;
+    return removeGapRun(term, run, key, offset, scratch);
+  }
   const start = term.length + w;
   if (
     run.length > GIN_RUN_MAX_BYTES ||
@@ -642,15 +876,14 @@ function* appendTailSteps(
     if (shouldCooperate()) yield COOPERATE;
     meter.guard();
     const oldCount = keys.length;
-    let deltas = 0;
-    for (let j = 1; j < oldCount; j++) deltas += deltaSize(keys[j - 1]!, keys[j]!);
+    const size = new RunSize();
+    for (let j = 1; j < oldCount; j++) size.add(keys[j - 1]!, keys[j]!);
     while (i < end) {
       const key = entries[i]!.key.subarray(term.length);
       if (keys.length) {
         const last = keys[keys.length - 1]!;
         if (compareBytes(last, key) === 0) return false;
-        if (!fitsAppend(term.length, keys[0]!, deltas, key)) break;
-        deltas += deltaSize(last, key);
+        if (!size.append(term.length, keys[0]!, last, key)) break;
       }
       keys.push(key);
       i++;

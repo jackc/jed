@@ -1439,7 +1439,7 @@ module SimGen
       chosen = [@rng.pick(targets)] if chosen.empty?
       sets = chosen.map { |name, type, role| "#{name} = #{update_expr(name, type, role)}" }.join(", ")
       on("UPDATE #{t.name} SET #{sets} WHERE #{range_predicate(t)}")
-      probe = gist_probe_sql(t)
+      probe = index_probe_sql(t)
       read_on(@writer, probe) if probe
     end
 
@@ -1476,7 +1476,7 @@ module SimGen
                   end
       on("DELETE FROM #{t.name} WHERE #{predicate}")
       read_on(@writer, "SELECT count(*) FROM #{t.name} WHERE #{predicate}")
-      probe = gist_probe_sql(t)
+      probe = index_probe_sql(t)
       read_on(@writer, probe) if probe
     end
 
@@ -1766,7 +1766,7 @@ module SimGen
           return read_on(@writer, read_sql(@rng.pick(mvs)))
         end
         t = pick_table or return
-        read_on(@writer, gist_probe_sql(t) || read_sql(t.name))
+        read_on(@writer, index_probe_sql(t) || read_sql(t.name))
         return
       end
       return if @readers.empty?
@@ -1780,8 +1780,11 @@ module SimGen
 
     # Compare an indexed probe with per-row evaluation inside the same writer
     # snapshot, including edits made after reopening a file.
-    def gist_probe_sql(table)
+    def index_probe_sql(table)
       candidates = table.indexes.sort.filter_map do |_, (col, _, am, where)|
+        if am == :gin && table.cols.any? { |name, type, _| name == col && type == "i32[]" }
+          next [col, "i32[]", where]
+        end
         next unless am == true
         next [col, GIST_EXPRESSIONS[col], where] if GIST_EXPRESSIONS.key?(col)
 
@@ -1793,6 +1796,7 @@ module SimGen
       name, type, where = @rng.pick(candidates)
       key = @rng.range(1, 500)
       predicate = case type
+                  when "i32[]" then "#{name} @> '{#{key % 11}}'::i32[]"
                   when "i32range" then "#{name} && i32range(#{key},#{key + 1})"
                   when "band64" then "#{name} = '##{key}'::band64"
                   when "inet", "cidr"
@@ -1802,7 +1806,8 @@ module SimGen
                   when "i64" then "#{name} = #{key}"
                   end
       predicate = "#{where} AND #{predicate}" if where
-      "SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM #{table.name} WHERE #{predicate}) <> " \
+      index = type == "i32[]" ? "gin" : "gist"
+      "SELECT 1 AS #{index}_count_mismatch WHERE (SELECT count(*) FROM #{table.name} WHERE #{predicate}) <> " \
         "(SELECT count(CASE WHEN #{predicate} THEN 1 END) FROM #{table.name})"
     end
 

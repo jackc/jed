@@ -2815,7 +2815,11 @@ impl Engine {
         // Held in ascending name byte order (the catalog's on-disk order — gist.md §8).
         table.exclusions.sort_by_key(|e| e.name.to_string());
 
-        let index_keys: Vec<String> = table.indexes.iter().map(|i| i.name.to_string()).collect();
+        let index_keys: Vec<_> = table
+            .indexes
+            .iter()
+            .map(|i| (i.name.to_string(), i.kind))
+            .collect();
         // The table is brand new (no rows), so each backing index store starts empty.
 
         if let Some(name) = attach_name.clone() {
@@ -2871,8 +2875,8 @@ impl Engine {
             let ws = self.attach_write_snap(&name);
             let acap = ws.cap_for(ps);
             ws.put_table_resolved(table, col_types, ps);
-            for k in index_keys {
-                ws.put_index_store(k, TableStore::new(acap, Vec::new()));
+            for (k, kind) in index_keys {
+                ws.put_index_store(k, TableStore::new_index(acap, kind));
             }
             return Ok(Outcome::Statement {
                 cost: 0,
@@ -2922,8 +2926,8 @@ impl Engine {
             tw.store_paging = store_paging;
             let tcap = tw.cap_for(ps);
             tw.put_table_resolved(table, col_types, ps);
-            for k in index_keys {
-                tw.put_index_store(k, TableStore::new(tcap, Vec::new()));
+            for (k, kind) in index_keys {
+                tw.put_index_store(k, TableStore::new_index(tcap, kind));
             }
             // Stage each `serial`/IDENTITY column's OWNED sequence into the SAME temp snapshot
             // (spec/design/sequences.md §12, temp-tables.md §8) — never the main image, so the
@@ -2942,9 +2946,9 @@ impl Engine {
         self.put_table(table);
         let page_size = self.page_size;
         let cap = self.working_mut().cap_for(page_size);
-        for k in index_keys {
+        for (k, kind) in index_keys {
             self.working_mut()
-                .put_index_store(k, TableStore::new(cap, Vec::new()));
+                .put_index_store(k, TableStore::new_index(cap, kind));
         }
         // Stage each `serial` column's OWNED sequence now that the table validated
         // (spec/design/sequences.md §12). The names were resolved (collision-free) during the column

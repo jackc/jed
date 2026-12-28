@@ -3391,12 +3391,18 @@ func (gb *ginBoundPlan) opclass() ginOpclass {
 // ginGroupLookups: a skip-scan leaf group of at most this many candidates finds each candidate's run
 // by its own lookup; a larger one scans the group's runs once (gin.md §6.2). An implementation
 // choice: both find the same postings and the group's charges do not depend on it.
-const ginGroupLookups = 4
+const (
+	ginGroupLookups = 4
+	// Denser gap runs put more sparse candidates in the same leaf.
+	// Avoid scanning the intervening records for these small groups.
+	ginWordGroupLookups = 8
+)
 
 // ginProbeGroupLookups is one leaf group's surviving candidates by a lookup per candidate — the first
 // run at or after term ‖ c holds c if any run does — and (as a one-element slice, nil when none) the
 // key of the run at or after the last candidate.
 func ginProbeGroupLookups(istore *tableStore, term []byte, group [][]byte) (end, found [][]byte, err error) {
+	var scratch ginRunScratch
 	var decodedRun []byte
 	var keys [][]byte
 	for _, c := range group {
@@ -3408,7 +3414,7 @@ func ginProbeGroupLookups(istore *tableStore, term []byte, group [][]byte) (end,
 			break // no later candidate has a run either
 		}
 		if !bytes.Equal(run, decodedRun) {
-			if keys, err = ginDecodeRun(len(term), run); err != nil {
+			if keys, err = scratch.decode(len(term), run); err != nil {
 				return nil, nil, err
 			}
 			decodedRun = run
@@ -3430,7 +3436,7 @@ func ginProbeGroupScan(istore *tableStore, term []byte, group [][]byte, first, l
 	b.lo = first
 	err = istore.ScanRange(b, func(k []byte, _ storedRow) (bool, error) {
 		// Storage keys are prefix-free. The suffix begins with the
-		// largest key of this run, followed by its front-coded body.
+		// largest key of this run, followed by its encoded body.
 		if bytes.Compare(k, last) > 0 {
 			end = [][]byte{bytes.Clone(k)}
 		}
@@ -5498,7 +5504,7 @@ func (g *ginGatherer) intersect(terms [][]byte) ([][]byte, error) {
 			// answer and charges either way.
 			var end, found [][]byte
 			var err error
-			if len(group) <= ginGroupLookups {
+			if len(group) <= ginGroupLookups || len(group) <= ginWordGroupLookups && len(group[0]) == 8 {
 				end, found, err = ginProbeGroupLookups(g.istore, term, group)
 			} else {
 				end, found, err = ginProbeGroupScan(g.istore, term, group, first, last)

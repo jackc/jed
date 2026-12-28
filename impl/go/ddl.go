@@ -2095,7 +2095,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		aps := db.attachPageSize(attachName)
 		ws.putTableResolved(table, colTypes, aps)
 		for _, ix := range table.Indexes {
-			ws.putIndexStore(ix.Name, newTableStore(ws.capFor(aps), nil))
+			ws.putIndexStore(ix.Name, newIndexStore(ws.capFor(aps), ix.Kind))
 		}
 		return outcome{Kind: outcomeStatement, Cost: 0}, nil
 	}
@@ -2131,7 +2131,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		ts.storePaging = db.tempDomainPaging()
 		ts.putTableResolved(table, colTypes, db.pageSize)
 		for _, ix := range table.Indexes {
-			ts.putIndexStore(ix.Name, newTableStore(ts.capFor(db.pageSize), nil))
+			ts.putIndexStore(ix.Name, newIndexStore(ts.capFor(db.pageSize), ix.Kind))
 		}
 		// Stage each serial/IDENTITY column's OWNED sequence into the SAME temp snapshot
 		// (spec/design/sequences.md §12, temp-tables.md §8) — never the main image, so the sequence
@@ -2147,7 +2147,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 	db.putTable(table)
 	// The table is brand new (no rows), so each backing index store starts empty.
 	for _, ix := range table.Indexes {
-		db.working().putIndexStore(ix.Name, newTableStore(db.working().capFor(db.pageSize), nil))
+		db.working().putIndexStore(ix.Name, newIndexStore(db.working().capFor(db.pageSize), ix.Kind))
 	}
 	// Stage each serial column's OWNED sequence now that the table validated
 	// (spec/design/sequences.md §12). The names were resolved (collision-free) during the column

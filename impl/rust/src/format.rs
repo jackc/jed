@@ -311,7 +311,9 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // (default_is_expr) without bit7, its text (u16 len ‖ UTF-8) after the element descriptor, in the
 // slot a generation expression's text takes and before an array's collation name; an array of a
 // domain takes the same form. Bit2 stays XX001 (spec/fileformat/format.md v92).
-pub(crate) const FORMAT_VERSION: u16 = 92;
+// v93: reverse gaps for eight-byte GIN postings, and term ‖ maximum
+// separators for all GIN leaves (spec/design/gin.md §4.5).
+pub(crate) const FORMAT_VERSION: u16 = 93;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -3214,7 +3216,7 @@ impl Snapshot {
                     match istore.tree_root() {
                         Some(root) => serialize_dirty(
                             root,
-                            index_shape(),
+                            istore.shape(),
                             None,
                             seal,
                             &mut alloc,
@@ -4066,7 +4068,7 @@ impl Engine {
             // keys (spec/design/indexes.md §3); no spillable columns, so no overflow
             // collection is ever needed.
             for (idx, &iroot) in indexes.iter().zip(index_roots) {
-                let mut istore = TableStore::new(cap, Vec::new());
+                let mut istore = TableStore::new_index(cap, idx.kind);
                 if iroot.page != 0 {
                     if idx.kind == IndexKind::Gist {
                         let tree = crate::gist::disk::DiskGist::new(
@@ -4087,7 +4089,7 @@ impl Engine {
                         istore.attach_paging(paging.clone());
                         // An index tree has zero value columns (empty-payload records); its
                         // Packed leaves reconstruct empty rows from a shared empty col-type list.
-                        let root = read_skeleton(&paging, iroot, index_shape(), &remap)?;
+                        let root = read_skeleton(&paging, iroot, istore.shape(), &remap)?;
                         istore.set_skeleton(Some(root), None);
                     }
                 } else {

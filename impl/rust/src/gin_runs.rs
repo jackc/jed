@@ -1,8 +1,8 @@
-//! GIN posting runs (spec/design/gin.md §4.5, `format_version` 47).
+//! GIN posting runs (spec/design/gin.md §4.5, `format_version` 93).
 //!
 //! A GIN entry tree stores each term's posting list as **runs**: one record key holds the term, the
-//! run's last (largest) storage key, then the run's earlier storage keys front-coded, then the coded
-//! length. The record keys of one term sort by their last storage key, so the run that holds — or
+//! run's last (largest) storage key, then the earlier keys as reverse gaps or front-coded bytes,
+//! then the tagged length. The records sort by their last storage key, so the run that holds — or
 //! would hold — a storage key `k` is the first record at or after `term ‖ k`, and every term's runs
 //! are the prefix range `[term, successor(term))` as single entries were. The run layout is part of
 //! the byte contract: a from-scratch build packs each posting list greedily, and maintenance edits
@@ -17,12 +17,19 @@ use crate::storage::TableStore;
 /// The longest run key maintenance builds by adding a storage key to a run (gin.md §4.5). A run of
 /// one storage key may be longer — a long term or storage key alone.
 pub(crate) const GIN_RUN_MAX_BYTES: usize = 64;
+const GAPS: u16 = 0x8000;
+
+// A gap can take just one byte. Reserve room for the stored maximum
+// and an extra key for an insertion before the run is split.
+const MAX_GAPS: usize = GIN_RUN_MAX_BYTES - 8 - 2;
+const WORD_SLOTS: usize = MAX_GAPS + 2;
+type Words = [[u8; 8]; WORD_SLOTS];
 
 fn corrupt() -> EngineError {
     EngineError::data_corrupted("a GIN posting run is malformed")
 }
 
-fn push_varint(out: &mut Vec<u8>, mut v: usize) {
+fn push_varint(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let byte = (v & 0x7F) as u8;
         v >>= 7;
@@ -34,17 +41,101 @@ fn push_varint(out: &mut Vec<u8>, mut v: usize) {
     }
 }
 
-fn read_varint(bytes: &[u8], at: &mut usize) -> Result<usize> {
-    let mut v = 0usize;
-    for shift in (0..).step_by(7).take(3) {
-        let byte = *bytes.get(*at).ok_or_else(corrupt)?;
+// Both front-code lengths fit in one byte under the multi-key run limit.
+fn front_entry<'a>(body: &'a [u8], at: &mut usize) -> Result<(usize, &'a [u8])> {
+    let [shared, suffix] = *body[*at..].first_chunk::<2>().ok_or_else(corrupt)?;
+    if shared >= 128 || (shared == 0 && suffix == 0) {
+        return Err(corrupt());
+    }
+    let start = *at + 2;
+    *at = start + usize::from(suffix);
+    let tail = body.get(start..*at).ok_or_else(corrupt)?;
+    Ok((usize::from(shared), tail))
+}
+
+fn read_gap(body: &[u8], at: &mut usize) -> Result<u64> {
+    let mut gap = 0;
+    for shift in (0..64).step_by(7) {
+        let b = *body.get(*at).ok_or_else(corrupt)?;
         *at += 1;
-        v |= usize::from(byte & 0x7F) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(v);
+        // A tenth byte can contribute only bit 63. A zero final
+        // byte means either a zero gap or an overlong encoding.
+        if b == 0 || (shift == 63 && b != 1) {
+            return Err(corrupt());
+        }
+        gap |= u64::from(b & 0x7f) << shift;
+        if b < 128 {
+            return Ok(gap);
         }
     }
     Err(corrupt())
+}
+
+/// A valid body can never be longer than the run limit. Only
+/// singletons (untagged, empty body) can exceed the limit.
+struct Run<'a> {
+    head: &'a [u8],
+    body: &'a [u8],
+    gaps: bool,
+}
+
+impl<'a> Run<'a> {
+    fn parse(run: &'a [u8]) -> Result<Self> {
+        let (data, trailer) = run.split_last_chunk::<2>().ok_or_else(corrupt)?;
+        let tag = u16::from_be_bytes(*trailer);
+        let gaps = tag & GAPS != 0;
+        let len = usize::from(tag & !GAPS);
+        let end = data.len().checked_sub(len).ok_or_else(corrupt)?;
+        if end == 0
+            || (len != 0 && run.len() > GIN_RUN_MAX_BYTES)
+            || (gaps && (len == 0 || end < 8))
+        {
+            return Err(corrupt());
+        }
+        let (head, body) = data.split_at(end);
+        Ok(Self { head, body, gaps })
+    }
+
+    /// Storage always has at least a category, column tag or term byte.
+    fn stored(run: &'a [u8]) -> Result<Self> {
+        let parsed = Self::parse(run)?;
+        let min_head = if parsed.gaps { 9 } else { 2 };
+        if parsed.head.len() < min_head {
+            return Err(corrupt());
+        }
+        Ok(parsed)
+    }
+
+    fn last(&self, term_len: usize) -> Result<&'a [u8]> {
+        let last = self.head.get(term_len..).ok_or_else(corrupt)?;
+        if last.is_empty() || (self.gaps && last.len() != 8) {
+            return Err(corrupt());
+        }
+        Ok(last)
+    }
+
+    // Fill from the end so the caller can consume the postings in
+    // ascending order directly. Leave the first slot free for insertion.
+    fn decode_gaps(&self, words: &mut Words) -> Result<usize> {
+        let last = self.head.last_chunk::<8>().ok_or_else(corrupt)?;
+        let mut start = words.len() - 1;
+        words[start] = *last;
+        let mut k = u64::from_be_bytes(*last);
+        let mut at = 0;
+        while at < self.body.len() {
+            k = k
+                .checked_sub(read_gap(self.body, &mut at)?)
+                .ok_or_else(corrupt)?;
+            start -= 1;
+            words[start] = k.to_be_bytes();
+        }
+        Ok(start)
+    }
+}
+
+/// Copy up only the prefix which determines the run's position.
+pub(crate) fn separator(run: &[u8]) -> Result<&[u8]> {
+    Ok(Run::stored(run)?.head)
 }
 
 /// The byte-successor of a prefix: the smallest byte string greater than every extension of `p`
@@ -67,10 +158,12 @@ fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// The run key of `term` over the ascending, distinct storage keys `keys` (non-empty):
-/// `term ‖ last ‖ body ‖ u16 BE len(body)`, where the body front-codes every key but the last, in
-/// ascending order, each as `varint(shared) ‖ varint(suffix length) ‖ suffix` against the previous
-/// key (the first against the last).
+fn word(key: &[u8]) -> u64 {
+    u64::from_be_bytes(key.try_into().expect("eight-byte storage key"))
+}
+
+/// The codec depends only on the widths of the actual encoded keys.
+/// In particular, a mixed run can become a gap run after a removal.
 pub(crate) fn encode_run(term: &[u8], keys: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let (last, rest) = keys
         .split_last()
@@ -80,20 +173,27 @@ pub(crate) fn encode_run(term: &[u8], keys: &[impl AsRef<[u8]>]) -> Vec<u8> {
     out.extend_from_slice(term);
     out.extend_from_slice(last);
     let start = out.len();
-    let mut prev = last;
-    for key in rest {
-        let key = key.as_ref();
-        let shared = shared_prefix(prev, key);
-        push_varint(&mut out, shared);
-        push_varint(&mut out, key.len() - shared);
-        out.extend_from_slice(&key[shared..]);
-        prev = key;
+    let gaps = !rest.is_empty() && last.len() == 8 && rest.iter().all(|k| k.as_ref().len() == 8);
+    if gaps {
+        let mut prev = word(last);
+        for key in rest.iter().rev() {
+            let k = word(key.as_ref());
+            push_varint(&mut out, prev - k);
+            prev = k;
+        }
+    } else {
+        let mut prev = last;
+        for key in rest {
+            let key = key.as_ref();
+            let shared = shared_prefix(prev, key);
+            push_varint(&mut out, shared as u64);
+            push_varint(&mut out, (key.len() - shared) as u64);
+            out.extend_from_slice(&key[shared..]);
+            prev = key;
+        }
     }
-    out.extend_from_slice(
-        &u16::try_from(out.len() - start)
-            .expect("a run body fits u16 (runs grow only to GIN_RUN_MAX_BYTES)")
-            .to_be_bytes(),
-    );
+    let len = u16::try_from(out.len() - start).expect("bounded run body");
+    out.extend_from_slice(&(len | if gaps { GAPS } else { 0 }).to_be_bytes());
     out
 }
 
@@ -107,7 +207,7 @@ pub(crate) fn decode_run(term_len: usize, run: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(keys)
 }
 
-/// Decode front-coded keys into one reusable buffer. A probe can compare
+/// Decode the run in ascending order. A probe can compare
 /// the borrowed bytes immediately, retaining only matching postings.
 pub(crate) fn visit_run(
     term_len: usize,
@@ -115,41 +215,41 @@ pub(crate) fn visit_run(
     key: &mut Vec<u8>,
     visit: &mut dyn FnMut(&[u8]),
 ) -> Result<()> {
-    let n = run.len();
-    if n < term_len + 3 {
-        return Err(corrupt());
+    let run = Run::parse(run)?;
+    let last = run.last(term_len)?;
+    if run.gaps {
+        let mut words = [[0; 8]; WORD_SLOTS];
+        let start = run.decode_gaps(&mut words)?;
+        for k in &words[start..] {
+            visit(k);
+        }
+        return Ok(());
     }
-    let body_len = usize::from(u16::from_be_bytes([run[n - 2], run[n - 1]]));
-    let body_end = n - 2;
-    let last_end = body_end.checked_sub(body_len).ok_or_else(corrupt)?;
-    if last_end <= term_len {
-        return Err(corrupt());
-    }
-    let last = &run[term_len..last_end];
-    let body = &run[last_end..body_end];
+    let body = run.body;
+    let mut all_words = last.len() == 8 && !body.is_empty();
     key.clear();
     let mut at = 0;
     while at < body.len() {
-        let shared = read_varint(body, &mut at)?;
-        let suffix = read_varint(body, &mut at)?;
-        if at + suffix > body.len() || shared + suffix == 0 {
+        let (shared, tail) = front_entry(body, &mut at)?;
+        let base = if key.is_empty() { last } else { key.as_slice() };
+        let rest = base.get(shared..).ok_or_else(corrupt)?;
+        if !tail.is_empty() && rest.first() == tail.first() {
             return Err(corrupt());
         }
-        let tail = &body[at..at + suffix];
         if key.is_empty() {
-            key.extend_from_slice(last.get(..shared).ok_or_else(corrupt)?);
+            key.extend_from_slice(&last[..shared]);
         } else {
             // The prefix is identical, so compare suffixes before overwriting.
-            if key.get(shared..).ok_or_else(corrupt)? >= tail {
+            if rest >= tail {
                 return Err(corrupt());
             }
             key.truncate(shared);
         }
         key.extend_from_slice(tail);
-        at += suffix;
+        all_words &= key.len() == 8;
         visit(key);
     }
-    if key.as_slice() >= last {
+    if key.as_slice() >= last || all_words {
         return Err(corrupt());
     }
     visit(last);
@@ -157,30 +257,21 @@ pub(crate) fn visit_run(
 }
 
 /// A run key's posting count, read from its tail without the term's length (integrity-check.md
-/// §3.2): the body (its length in the last two bytes, after at least a term byte and a `last` byte)
-/// parses exactly as `varint(shared) ‖ varint(suffix length) ‖ suffix` triples, each with
-/// `shared + suffix length > 0` and the suffix within the body. The count is one plus the triples.
+/// §3.2). For gaps, the maximum occupies the eight bytes immediately before the body.
+/// For front coding, count the `shared ‖ suffix length ‖ suffix` triples.
 /// What needs the term's length is left to [`decode_run`]. A malformed run is `XX001`.
 pub(crate) fn run_postings(run: &[u8]) -> Result<u64> {
-    let n = run.len();
-    if n < 4 {
-        return Err(corrupt());
+    let run = Run::stored(run)?;
+    if run.gaps {
+        let mut words = [[0; 8]; WORD_SLOTS];
+        let start = run.decode_gaps(&mut words)?;
+        return Ok((words.len() - start) as u64);
     }
-    let body_len = usize::from(u16::from_be_bytes([run[n - 2], run[n - 1]]));
-    let body_end = n - 2;
-    if body_end < body_len + 2 {
-        return Err(corrupt());
-    }
-    let body = &run[body_end - body_len..body_end];
+    let body = run.body;
     let mut at = 0;
     let mut count = 1u64;
     while at < body.len() {
-        let shared = read_varint(body, &mut at)?;
-        let suffix = read_varint(body, &mut at)?;
-        if at + suffix > body.len() || shared + suffix == 0 {
-            return Err(corrupt());
-        }
-        at += suffix;
+        front_entry(body, &mut at)?;
         count += 1;
     }
     Ok(count)
@@ -193,10 +284,8 @@ pub(crate) fn pack_runs(term: &[u8], keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut start = 0;
     while start < keys.len() {
         let mut end = start + 1;
-        let mut deltas = 0;
-        while end < keys.len()
-            && fits_append(term.len(), &keys[start..end], &keys[end], &mut deltas)
-        {
+        let mut size = RunSize::new();
+        while end < keys.len() && size.fits_append(term.len(), &keys[start..end], &keys[end]) {
             end += 1;
         }
         runs.push(encode_run(term, &keys[start..end]));
@@ -208,10 +297,14 @@ pub(crate) fn pack_runs(term: &[u8], keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// The runs of a run's key list after an edit (gin.md §4.5): one run when it fits, else the first
 /// `ceil(n/2)` keys and the rest, each split again the same way until it fits or holds one key.
 fn split_runs(term: &[u8], keys: &[impl AsRef<[u8]>], out: &mut Vec<Vec<u8>>) {
-    let run = encode_run(term, keys);
-    if run.len() <= GIN_RUN_MAX_BYTES || keys.len() == 1 {
-        out.push(run);
-        return;
+    // An insertion can introduce an arbitrarily long singleton. Never
+    // build a transient multi-posting body around such a key.
+    if keys.len() == 1 || keys.iter().all(|k| k.as_ref().len() <= GIN_RUN_MAX_BYTES) {
+        let run = encode_run(term, keys);
+        if run.len() <= GIN_RUN_MAX_BYTES || keys.len() == 1 {
+            out.push(run);
+            return;
+        }
     }
     let mid = keys.len().div_ceil(2);
     split_runs(term, &keys[..mid], out);
@@ -277,10 +370,9 @@ pub(crate) fn gin_insert(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
     }
     if let Some(run) = run_before(store, term, key)? {
         let mut keys = decode_run(term.len(), &run)?;
-        keys.push(key.to_vec());
-        let grown = encode_run(term, &keys);
-        if grown.len() <= GIN_RUN_MAX_BYTES {
-            replace_run(store, run, vec![grown])?;
+        if RunSize::from_keys(&keys).fits_append(term.len(), &keys, key) {
+            keys.push(key.to_vec());
+            replace_run(store, run, vec![encode_run(term, &keys)])?;
             return Ok(true);
         }
     }
@@ -289,17 +381,16 @@ pub(crate) fn gin_insert(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
 
 fn insert_into_run(store: &mut TableStore, term: &[u8], key: &[u8], run: Vec<u8>) -> Result<bool> {
     let mut runs = Vec::new();
-    let mut words = [[0; 8]; SLOTS];
+    let mut words = [[0; 8]; WORD_SLOTS];
     if let Ok(word) = <[u8; 8]>::try_from(key)
-        && let Some(n) = decode_word_run(term.len(), &run, &mut words)
+        && let Some(start) = decode_word_run(term.len(), &run, &mut words)?
     {
-        let Err(at) = words[..n].binary_search(&word) else {
+        let Err(at) = words[start..].binary_search(&word) else {
             return Ok(false);
         };
-        // An eight-byte maximum leaves room for an extra scratch slot.
-        words.copy_within(at..n, at + 1);
-        words[at] = word;
-        split_runs(term, &words[..=n], &mut runs);
+        words.copy_within(start..start + at, start - 1);
+        words[start + at - 1] = word;
+        split_runs(term, &words[start - 1..], &mut runs);
     } else {
         let mut keys = decode_run(term.len(), &run)?;
         let Err(at) = keys.binary_search_by(|k| k.as_slice().cmp(key)) else {
@@ -329,46 +420,16 @@ pub(crate) fn gin_remove(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
 // Each front-coded posting has two varints and a nonempty suffix.
 const SLOTS: usize = GIN_RUN_MAX_BYTES / 3 + 1;
 
-/// Decode a compact run of eight-byte keys (of any type). Check all
-/// framing and ordering before consuming a removal. Mixed widths and
-/// unusual encodings go through the full validating decoder.
-fn decode_word_run(term_len: usize, run: &[u8], keys: &mut [[u8; 8]; SLOTS]) -> Option<usize> {
-    if run.len() > GIN_RUN_MAX_BYTES {
-        return None;
+/// Decode an eight-byte singleton or a gap run into the tail of
+/// `keys`. The general decoder handles front coding and mixed widths.
+fn decode_word_run(term_len: usize, run: &[u8], keys: &mut Words) -> Result<Option<usize>> {
+    let run = Run::parse(run)?;
+    let last = run.last(term_len)?;
+    if run.gaps || (last.len() == 8 && run.body.is_empty()) {
+        Ok(Some(run.decode_gaps(keys)?))
+    } else {
+        Ok(None)
     }
-    let (data, trailer) = run.split_last_chunk::<2>()?;
-    let (last, body) = data.get(term_len..)?.split_first_chunk::<8>()?;
-    if usize::from(u16::from_be_bytes(*trailer)) != body.len() {
-        return None;
-    }
-    let maximum = u64::from_be_bytes(*last);
-    let mut prev = maximum;
-    let mut at = term_len + 8;
-    let mut n = 0;
-    while at < data.len() {
-        let shared = usize::from(data[at]);
-        let suffix = usize::from(*data.get(at + 1)?);
-        if shared + suffix != 8 || suffix == 0 {
-            return None;
-        }
-        at += 2 + suffix;
-        // Read a word ending at the suffix. The full maximum ahead of
-        // the body guarantees room for that read even at the first key.
-        let word = u64::from_be_bytes(data.get(at - 8..at)?.try_into().ok()?);
-        let mask = u64::MAX >> (8 * shared);
-        let next = (prev & !mask) | (word & mask);
-        if n > 0 && next <= prev {
-            return None;
-        }
-        keys[n] = next.to_be_bytes();
-        n += 1;
-        prev = next;
-    }
-    if n > 0 && prev >= maximum {
-        return None;
-    }
-    keys[n] = *last;
-    Some(n + 1)
 }
 
 /// Visit every key in order, including the maximum, before replacing a
@@ -382,17 +443,17 @@ fn filter_run(
 ) -> Result<bool> {
     debug_assert!(runs.is_empty());
     if run.len() <= GIN_RUN_MAX_BYTES {
-        let mut words = [[0; 8]; SLOTS];
-        if let Some(n) = decode_word_run(term.len(), run, &mut words) {
+        let mut words = [[0; 8]; WORD_SLOTS];
+        if let Some(start) = decode_word_run(term.len(), run, &mut words)? {
             let mut kept = 0;
-            for i in 0..n {
+            for i in start..words.len() {
                 let key = words[i];
                 if !remove(&key) {
                     words[kept] = key;
                     kept += 1;
                 }
             }
-            if kept == n {
+            if kept == words.len() - start {
                 return Ok(false);
             }
             if kept > 0 {
@@ -577,18 +638,57 @@ fn delta_size(prev: &[u8], key: &[u8]) -> usize {
     2 + key.len() - shared_prefix(prev, key)
 }
 
-/// The candidate is stored in full, then the first key relative to
-/// it and all adjacent deltas already in the run. Extend the running
-/// sum only on success (gin.md §5.1).
-fn fits_append(term_len: usize, keys: &[impl AsRef<[u8]>], key: &[u8], deltas: &mut usize) -> bool {
-    let first = keys[0].as_ref();
-    if first.len() > GIN_RUN_MAX_BYTES
-        || term_len + key.len() + 2 + *deltas + delta_size(key, first) > GIN_RUN_MAX_BYTES
-    {
-        return false;
+/// Keep the adjacent front-code lengths even while a run uses gaps.
+/// Appending one key of another width switches the entire candidate.
+struct RunSize {
+    adjacent: usize,
+    gaps: Option<usize>,
+}
+
+impl RunSize {
+    fn new() -> Self {
+        Self {
+            adjacent: 0,
+            gaps: Some(0),
+        }
     }
-    *deltas += delta_size(keys[keys.len() - 1].as_ref(), key);
-    true
+
+    fn from_keys(keys: &[impl AsRef<[u8]>]) -> Self {
+        let mut size = Self::new();
+        for pair in keys.windows(2) {
+            let (a, b) = (pair[0].as_ref(), pair[1].as_ref());
+            size.gaps = size.with_gap(a, b);
+            size.adjacent += delta_size(a, b);
+        }
+        size
+    }
+
+    fn with_gap(&self, prev: &[u8], key: &[u8]) -> Option<usize> {
+        let gaps = self.gaps?;
+        if prev.len() != 8 || key.len() != 8 {
+            return None;
+        }
+        let gap = word(key) - word(prev);
+        Some(gaps + (64 - gap.leading_zeros() as usize).div_ceil(7))
+    }
+
+    fn fits_append(&mut self, term_len: usize, keys: &[impl AsRef<[u8]>], key: &[u8]) -> bool {
+        let first = keys[0].as_ref();
+        let last = keys[keys.len() - 1].as_ref();
+        if first.len() > GIN_RUN_MAX_BYTES || term_len + key.len() + 2 > GIN_RUN_MAX_BYTES {
+            return false;
+        }
+        let gaps = self.with_gap(last, key);
+        // The first front-coded key is relative to the candidate
+        // maximum. The adjacent pair ending at that maximum is omitted.
+        let body = gaps.unwrap_or_else(|| self.adjacent + delta_size(key, first));
+        if term_len + key.len() + 2 + body > GIN_RUN_MAX_BYTES {
+            return false;
+        }
+        self.gaps = gaps;
+        self.adjacent += delta_size(last, key);
+        true
+    }
 }
 
 /// Greedily fill the current tail, then emit complete runs directly.
@@ -605,7 +705,7 @@ fn append_postings(
         None => Vec::new(),
     };
     let mut keys: Vec<&[u8]> = existing.iter().map(Vec::as_slice).collect();
-    let mut deltas = keys.windows(2).map(|p| delta_size(p[0], p[1])).sum();
+    let mut size = RunSize::from_keys(&keys);
     while !entries.is_empty() {
         meter.checkpoint()?;
         let start = keys.len();
@@ -614,7 +714,7 @@ fn append_postings(
             if keys.last() == Some(&key) {
                 return Ok(false);
             }
-            if !keys.is_empty() && !fits_append(term.len(), &keys, key, &mut deltas) {
+            if !keys.is_empty() && !size.fits_append(term.len(), &keys, key) {
                 break;
             }
             keys.push(key);
@@ -630,7 +730,7 @@ fn append_postings(
         }
         old = None;
         keys.clear();
-        deltas = 0;
+        size = RunSize::new();
     }
     Ok(true)
 }
@@ -682,16 +782,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incremental_lengths_match_reencoding_across_width_changes() {
+        let keys: Vec<_> = (0..130u64)
+            .map(|i| {
+                let mut bytes = (10 * i).to_be_bytes().to_vec();
+                if i % 64 == 57 {
+                    bytes.push(0);
+                }
+                bytes
+            })
+            .collect();
+        for start in 0..keys.len() {
+            let mut size = RunSize::new();
+            for end in start + 1..keys.len() {
+                let run = encode_run(&[], &keys[start..=end]);
+                let fits = size.fits_append(0, &keys[start..end], &keys[end]);
+                assert_eq!(fits, run.len() <= GIN_RUN_MAX_BYTES);
+                if !fits {
+                    break;
+                }
+                assert_eq!(decode_run(0, &run).unwrap(), keys[start..=end]);
+            }
+        }
+    }
+
+    #[test]
     fn word_edits_validate_the_tail_and_fall_back_before_consuming_requests() {
         let term = b"t";
         let keys = [0, 1, 256, u64::MAX - 1, u64::MAX].map(u64::to_be_bytes);
         let run = encode_run(term, &keys);
-        let mut words = [[0; 8]; SLOTS];
-        assert_eq!(
-            decode_word_run(term.len(), &run, &mut words),
-            Some(keys.len())
-        );
-        assert_eq!(&words[..keys.len()], &keys);
+        let mut words = [[0; 8]; WORD_SLOTS];
+        let start = decode_word_run(term.len(), &run, &mut words)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&words[start..], &keys);
         let mut out = Vec::new();
         filter_run(term, &run, &mut Vec::new(), &mut out, |key| {
             key == keys[1] || key == keys[4]
@@ -713,7 +837,7 @@ mod tests {
         assert_eq!(seen, 3);
         assert_eq!(out, [encode_run(term, &mixed[1..])]);
 
-        // A duplicate maximum follows a valid match. No edit may escape.
+        // A malformed final gap underflows the smallest key. No edit may escape.
         let mut bad = encode_run(term, &[1, 2, 3].map(u64::to_be_bytes));
         let last_suffix = bad.len() - 3;
         bad[last_suffix] = 3;

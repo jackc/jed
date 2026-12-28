@@ -148,6 +148,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     preserving the canonical prefix without expanding every key.
   - [x] Stream surviving packed array runs and interleave eligible private
     arrays during leaf patching, including updates with unchanged keys.
+  - [x] Encode eight-byte posting keys as reverse gaps in bounded runs
+    and route GIN leaves by term and maximum storage key (format 93).
   - [ ] _decide (maintainer):_ add `jsonb_path_ops` for `@>`, `@?` and `@@`. Key elements already
     accept named host opclasses ([host-types.md §7.3–7.4](spec/design/host-types.md)). Built-in
     GIN still infers the class from the type. Persist the choice for `jsonb` keys, specify

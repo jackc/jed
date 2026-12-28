@@ -17,12 +17,22 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 92)
+## Version scope (`format_version` 93)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **93** — **GIN posting gaps and routing keys**
+([gin.md §4.5](../design/gin.md#45-posting-runs-format_version-47-revised-in-93)).
+For multi-key runs of eight-byte storage keys the high bit of the body-length
+trailer signals reverse unsigned LEB128 gaps from the maximum. The remaining
+15 bits give the body length. All other runs keep front coding. The run limit
+remains 64 bytes with the singleton exception. GIN leaf separators now copy
+only the term and maximum, omitting both the body and trailer for both codecs.
+This reduces page writes and prevents splits caused solely by a changed body
+sorting below the old separator. Readers accept only the current version.
 
 `format_version` **92** — **array and range column defaults**
 ([../design/constraints.md §2](../design/constraints.md), [../design/ranges.md §8](../design/ranges.md)). An
@@ -1257,7 +1267,7 @@ including the storage-key suffix, and are admitted by the actual leaf and interi
 ([../design/indexes.md §4](../design/indexes.md)). A one-entry index leaf needs `5 + key_len ≤ C`.
 If later mutations require a separator or a split that cannot fit, that mutation fails `0A000`
 before storage work. Interior nodes have **no record cap**; the separator is a copy of a boundary
-key, and every resulting interior must fit, including a new one-separator root. No index key is
+key (the term and maximum for GIN), and every resulting interior must fit, including a new one-separator root. No index key is
 truncated or spilled to make it fit (*Fan-out* below).
 
 `leafOverhead(N, cols)` is the bytes a leaf's payload carries **beyond** `Σ record_size`, before
@@ -2486,7 +2496,7 @@ It is the on-disk image of the in-memory copy-on-write B+tree (transactions.md �
 node ↔ page, one-to-one. **All records live in leaves** (v24 —
 [../design/bplus-reshape.md](../design/bplus-reshape.md)); an **interior** node is a record-free
 routing skeleton of **separator keys** and child pointers. A separator is a **copy of a boundary
-key** — the first key of the right subtree at the moment of the split (*Fan-out* below) — and may
+key** from the first record of the right subtree at split time (for GIN, just the term and maximum, *Fan-out* below). It may
 go **stale** after later deletes (it keeps routing correctly: every key in the left subtree is
 `< sep` and every key in the right is `≥ sep`, forever). Lookups always descend to a leaf; a key
 **equal** to a separator lies in the **right** subtree.
@@ -2871,7 +2881,7 @@ index leaf with a large entry between two others has the same shape, and through
 
 ```
 left node  = entries [0, m_max)          (the largest fitting left node)
-separator  = leaf: a copy of key[m_max]; interior: sep[m_max], which moves up
+separator  = leaf: copy-up as below for key[m_max]; interior: sep[m_max], which moves up
 remainder  = leaf: entries [m_max, N);   interior: separators (m_max, N) and their children
 ```
 
@@ -2901,7 +2911,15 @@ is a sum, so it splits multi-way only when it received separators too long for t
 
 **Leaf split (copy-up).** Range `m ∈ [1, N−1]`. The left leaf gets records `[0, m)`, the right
 leaf gets `[m, N)` — **no record leaves the leaf level** — and the parent gains a separator that is
-a **copy of `key[m]`** (the right leaf's first key), whole. `leftpayload(m)` is the leaf payload of
+a **copy of the right leaf's first routing key**. For a GIN entry tree this is
+`key[m][0 .. len(key[m]) − 2 − (trailer & 0x7fff))`, including the whole term
+and maximum storage key. For every other B+tree it is the whole `key[m]`.
+Apply this rule on every leaf split, including multi-way splits, evening
+out with a sibling and re-splitting a merged leaf. Use the resulting separator
+length for parent fit. Interior splits and merges use the stored separator
+unchanged. Leaf size calculations always use the complete records.
+
+`leftpayload(m)` is the leaf payload of
 records `[0, m)` — `Σ_{i<m} record_size(i) + leafOverhead(m, cols) − saving` of those records, each
 half with its own prefix, bases, widths and dictionaries; `rightpayload(m)` symmetrically over
 `[m, N)`. Both are nondecreasing in the number of records in the half (a record adds at least its
@@ -3530,6 +3548,7 @@ the interior-node format and the split contract.
 | `timezone_index_table.jed` | v32 timezone dependency pins: two named-zone expression keys (including an alias), a partial predicate, and the exact UTF-8 sorted dependency list |
 | `partial_index_table.jed` | **partial-index predicates** (v27) — the `index_flags` bit1 + the predicate canonical text after `index_root_page`: a plain partial index `t_amt_idx` (`WHERE status = 'active'`) beside a `UNIQUE` partial index `t_uact` (`WHERE status = 'active'`) and a non-partial index `t_status_idx` (bit1 clear, byte-identical to v26) in one catalog; the table is empty, so all three trees are empty (root 0) and the fixture isolates the v27 catalog change ([../design/indexes.md §9](../design/indexes.md)) |
 | `ordered_index_table.jed` | **Ordered index keys** (v46, [../design/indexes.md §11](../design/indexes.md)) — `index_flags` bit4 + the per-element option bytes: a `DESC` text index (present `FF` ‖ the inverted terminated body, NULL `FE`), an `ASC NULLS FIRST` i32 index (NULL `00`, present `01`), a unique `(d DESC NULLS LAST, n)` mixing an ordered decimal element with a default one, and a plain index without options ([../design/encoding.md §2.16](../design/encoding.md)) |
+| `gin_gap_table.jed` | **GIN gap runs and separators** (v93) — 128 eight-byte keys share term 0, alongside 31 shorter lists on 256-byte pages. The index spans multiple leaves and copies the term and maximum into its interior. |
 | `gin_array_table.jed` | **GIN inverted index** (v13) — the per-index `index_kind` byte: a `USING gin` index over an `i32[]` column (rows with multi-element, duplicate-element, empty, and NULL arrays — exercising term dedup and the zero-entry cases; entries are `encode(elem) ‖ storage-key`, empty payload — [../design/gin.md §4](../design/gin.md)) beside one ordinary ordered index (`index_kind = 0`) in the same catalog |
 | `gin_uuid_table.jed` | **GIN over a non-integer element type** (no version bump — `uuid` is a fixed-width key encoding already on disk) — a `USING gin` index over a `uuid[]` column: each GIN term is the element's 16-byte `uuid-raw16` key encoding, so entries are `encode_uuid(elem) ‖ storage-key` (empty payload — [../design/gin.md §3/§4](../design/gin.md)). Same row shape as `gin_array_table` (term dedup, empty/NULL arrays, a NULL element), pinning that a uuid-element GIN serializes byte-identically across cores |
 | `gin_float_table.jed` | **GIN over float elements** (no version bump — the `float-order-preserving` key is already on disk) — `USING gin` indexes over an `f64[]` and an `f32[]` column: each term is the element's canonicalized 8-/4-byte float key ([../design/encoding.md §2.8](../design/encoding.md)), so `-0`/`+0` share one entry and every NaN is one entry (dedup over canonical bytes — [../design/gin.md §2/§4](../design/gin.md)), while the stored array values keep `-0`'s sign bit. Empty/NULL arrays and NULL/duplicate elements as in `gin_array_table` |

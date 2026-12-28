@@ -60,7 +60,10 @@ func evenLeaves(n *pnode, i int, sub insOut, key []byte, generation *mutationGen
 		}
 		// The pair overflows, because the leaf alone does: a whole result means a single record that
 		// fits no leaf, and a multi-way one that no two halves fit. Either way the leaf splits.
-		merged := buildLeaf(keys, vals, weights, cap, shape, -1, generation, nil, nil)
+		merged, err := buildLeaf(keys, vals, weights, cap, shape, -1, generation, nil, nil)
+		if err != nil {
+			return 0, insOut{}, false, err
+		}
 		j := min(i, s)
 		if merged.whole != nil || len(merged.more) > 0 ||
 			interiorPayload(cap, n.keys)-len(n.keys[j])+len(merged.sep) > cap.c {
