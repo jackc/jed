@@ -22,8 +22,9 @@ CREATE INDEX r_c_desc ON r (c DESC)
 
 # --- the tie order ---------------------------------------------------------------------------------
 
-# Without a PK tail, ties still come out PK-ascending: the NULL group, then a = 39 by id.
-# cost: 491
+# The index supplies both a and id. One page and fourteen covered hits
+# cost 239 before projection. Ties still come out PK-ascending.
+# cost: 253
 query II nosort
 SELECT id, a FROM r ORDER BY a DESC LIMIT 14
 ----
@@ -57,7 +58,7 @@ NULL
 39
 
 # The window ends inside a tie group: the group's lowest ids come first.
-# cost: 480
+# cost: 242
 query II nosort
 SELECT id, a FROM r ORDER BY a DESC LIMIT 3 OFFSET 11
 ----
@@ -69,7 +70,7 @@ SELECT id, a FROM r ORDER BY a DESC LIMIT 3 OFFSET 11
 39
 
 # Ties of r_ab's (a, b) key: the NULL-a group's b = 5 rows come out 159, 530; its b = 4 rows 53, 424.
-# cost: 178
+# cost: 93
 query III nosort
 SELECT id, a, b FROM r ORDER BY a DESC, b DESC LIMIT 5
 ----
@@ -90,7 +91,7 @@ NULL
 4
 
 # A bounded backward walk keeps the same tie order.
-# cost: 217
+# cost: 115
 query II nosort
 SELECT id, a FROM r WHERE a >= 37 ORDER BY a DESC LIMIT 6
 ----
@@ -150,12 +151,12 @@ EXPLAIN SELECT id, a FROM r ORDER BY a DESC LIMIT 14
 Limit
 limit=14
 14
-491
+253
 1
 Scan r
 Full scan; touched=2; ordered: index order: r_a (reverse)
 14
-477
+239
 
 query ITTII nosort
 EXPLAIN SELECT id, a FROM r ORDER BY a DESC, id LIMIT 14
@@ -164,12 +165,12 @@ EXPLAIN SELECT id, a FROM r ORDER BY a DESC, id LIMIT 14
 Limit
 limit=14
 14
-491
+253
 1
 Scan r
 Full scan; touched=2; ordered: index order: r_a (reverse)
 14
-477
+239
 
 query ITTII nosort
 EXPLAIN SELECT id, a FROM r ORDER BY a, id LIMIT 5
@@ -178,12 +179,12 @@ EXPLAIN SELECT id, a FROM r ORDER BY a, id LIMIT 5
 Limit
 limit=5
 5
-176
+91
 1
 Scan r
 Full scan; touched=2; ordered: index order: r_a
 5
-171
+86
 
 query ITTII nosort
 EXPLAIN SELECT id, a FROM r ORDER BY a DESC, id DESC LIMIT 3
@@ -211,12 +212,12 @@ EXPLAIN SELECT id, a, b FROM r ORDER BY a DESC, b DESC, id LIMIT 6
 Limit
 limit=6
 6
-213
+111
 1
 Scan r
 Full scan; touched=3; ordered: index order: r_ab (reverse)
 6
-207
+105
 
 query ITTII nosort
 EXPLAIN SELECT id, a FROM r WHERE a BETWEEN 10 AND 12 ORDER BY a DESC, id LIMIT 5
@@ -225,17 +226,17 @@ EXPLAIN SELECT id, a FROM r WHERE a BETWEEN 10 AND 12 ORDER BY a DESC, id LIMIT 
 Limit
 limit=5
 3
-115
+64
 1
 Filter
 conjuncts=2
 3
-112
+61
 2
 Scan r
 Index bound: using r_a; touched=2; ordered: index order: r_a (reverse)
 3
-103
+52
 
 query ITTII nosort
 EXPLAIN SELECT id, a FROM r WHERE a IN (3, 17, 30) ORDER BY a DESC, id LIMIT 5
@@ -263,17 +264,17 @@ EXPLAIN SELECT id, a, b FROM r WHERE a = 5 ORDER BY a DESC, b DESC, id LIMIT 4
 Limit
 limit=4
 3
-110
+59
 1
 Filter
 conjuncts=1
 3
-107
+56
 2
 Scan r
 Index bound: using r_ab; touched=3; ordered: index order: r_ab (reverse)
 3
-104
+53
 
 query ITTII nosort
 EXPLAIN SELECT id, c FROM r ORDER BY c, id LIMIT 6
@@ -282,14 +283,14 @@ EXPLAIN SELECT id, c FROM r ORDER BY c, id LIMIT 6
 Limit
 limit=6
 6
-211
+109
 1
 Scan r
 Full scan; touched=2; ordered: index order: r_c_desc (reverse)
 6
-205
+103
 
-# No LIMIT: the walk is not offered (the eager sort is cheaper than N point lookups).
+# Without a bound or LIMIT the planner sorts a full table scan.
 query ITTII nosort
 EXPLAIN SELECT id, a FROM r ORDER BY a DESC
 ----
@@ -304,7 +305,8 @@ Full scan; touched=2
 600
 601
 
-# Integer endpoints in both directions, then a reverse suffix with a fixed leading key.
+# Integer endpoints in both directions, then a reverse suffix with a
+# fixed leading key. Each successful endpoint pays one covered read.
 query ITTII nosort
 EXPLAIN SELECT MAX(a) FROM r
 ----
@@ -312,12 +314,12 @@ EXPLAIN SELECT MAX(a) FROM r
 Aggregate
 groups=0 aggs=1
 1
-37
+20
 1
 Scan r
 Index endpoint: using r_a; touched=1
 1
-35
+18
 
 query ITTII nosort
 EXPLAIN SELECT MIN(c) FROM r
@@ -326,12 +328,12 @@ EXPLAIN SELECT MIN(c) FROM r
 Aggregate
 groups=0 aggs=1
 1
-37
+20
 1
 Scan r
 Index endpoint: using r_c_desc; touched=1
 1
-35
+18
 
 query ITTII nosort
 EXPLAIN SELECT MAX(b) FROM r WHERE a=5
@@ -340,17 +342,17 @@ EXPLAIN SELECT MAX(b) FROM r WHERE a=5
 Aggregate
 groups=0 aggs=1
 1
-39
+22
 1
 Filter
 conjuncts=1
 1
-37
+20
 2
 Scan r
 Index endpoint: using r_ab; touched=2
 1
-36
+19
 
 query ITTII nosort
 EXPLAIN SELECT id FROM r WHERE a=5 ORDER BY b DESC,id LIMIT 1
@@ -359,14 +361,14 @@ EXPLAIN SELECT id FROM r WHERE a=5 ORDER BY b DESC,id LIMIT 1
 Limit
 limit=1
 1
-38
+21
 1
 Filter
 conjuncts=1
 1
-37
+20
 2
 Scan r
 Index bound: using r_ab; touched=3; ordered: index order: r_ab (reverse)
 1
-36
+19

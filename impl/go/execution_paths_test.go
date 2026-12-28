@@ -66,10 +66,17 @@ func TestExecutionPathsIndexFold(t *testing.T) {
 	s.setMaxCostRaw(10_000)
 	s.setLifetimeMaxCostRaw(100_000)
 	s.setMaxQueryMemoryBytesRaw(512)
-	for _, tc := range []struct{ sql, path string }{
-		{"SELECT max(v) FROM t WHERE k=3", "scan/index"},
-		{"SELECT min(v),max(v),count(v),sum(v),sum(v) FROM t WHERE k=3", "scan/index"},
-		{"SELECT min(id),max(id),count(id),sum(id),count(*) FROM t WHERE k=3", "scan/covering"},
+	for _, tc := range []struct {
+		sql, path             string
+		visited, materialized int64
+	}{
+		{"SELECT max(v) FROM t WHERE k=3", "scan/index", 32, 0},
+		{"SELECT min(v),max(v),count(v),sum(v),sum(v) FROM t WHERE k=3", "scan/index", 32, 0},
+		{"SELECT min(id),max(id),count(id),sum(id),count(*) FROM t WHERE k=3", "scan/covering", 32, 0},
+		{"SELECT min(k) FROM t", "scan/covering", 1, 1},
+		{"SELECT id FROM t WHERE k=3 LIMIT 3", "scan/covering", 3, 3},
+		{"SELECT id FROM t ORDER BY k DESC LIMIT 3", "scan/covering", 3, 3},
+		{"SELECT v FROM t ORDER BY k DESC LIMIT 3", "scan/index", 3, 3},
 	} {
 		stmt := mustPrepare(t, s, tc.sql)
 		run := func(profile bool) ExecutionStats {
@@ -87,7 +94,7 @@ func TestExecutionPathsIndexFold(t *testing.T) {
 		}
 		plain, captured := run(false), run(true)
 		if plain.ActualCost != captured.ActualCost || !slices.ContainsFunc(captured.Paths, func(p ExecutionPath) bool {
-			return p.Path == tc.path && p.Rows == 32 && p.MaterializedRows == 0
+			return p.Path == tc.path && p.Rows == tc.visited && p.MaterializedRows == tc.materialized
 		}) {
 			t.Fatal(tc.sql, plain, captured)
 		}

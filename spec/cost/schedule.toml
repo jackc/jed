@@ -481,3 +481,11 @@ event  = "new grouped or distinct state"
 id     = "nested_pair"
 weight = 2
 event  = "ordinary SELECT nested-loop candidate pair visited before ON, including CROSS and lateral"
+
+[[unit]]
+id     = "index_cover"
+weight = 16
+event  = "one secondary B-tree hit decoded directly from an integer index entry"
+# Replaces the table descent and index_fetch. Keep storage_row_read and
+# downstream work. A count-only interval reads no operand and keeps its
+# block rate. See cost.md §3 for calibration and eligibility.

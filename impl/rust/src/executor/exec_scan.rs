@@ -368,6 +368,23 @@ fn scan_stream_table_interval(
     Ok(more)
 }
 
+impl IntegerCover {
+    /// The scratch row is only borrowed by a streaming consumer. A gather
+    /// transfers ownership of surviving rows to its buffer.
+    fn read_hit(
+        &self,
+        key: &[u8],
+        touched: &[bool],
+        row: &mut Row,
+        meter: &mut Meter,
+    ) -> Result<()> {
+        self.decode(key, touched, row)
+            .ok_or_else(|| EngineError::data_corrupted("invalid covering index entry"))?;
+        meter.charge(COSTS.index_cover);
+        Ok(())
+    }
+}
+
 impl Engine {
     /// The bounded streaming scan path (spec/design/cost.md §3): full/contiguous PK scans,
     /// canonical PK/index interval sets, and compatible ordered-index scans stop at the
@@ -395,6 +412,7 @@ impl Engine {
         let profile_start = meter.accrued;
         let mut actual = StreamingActual::default();
         let mut gin_covering = false;
+        let mut btree_covering = false;
         let mut ahead =
             ReadAhead::for_site(plan.filter.get(), &plan.projections, self.host_registry());
 
@@ -484,22 +502,33 @@ impl Engine {
                 }
             }
             Some(ScanBound::Index(ib)) => {
+                let mask = &plan.rel_masks[0];
+                let cover = snap
+                    .table(&plan.rels[0].table_name)
+                    .and_then(|t| IntegerCover::new(t, &ib.name_key, mask));
+                btree_covering = cover.is_some();
                 if let Some((bound, prefix_len)) = build_index_bound(ib, params, env.outer, &[]) {
                     let istore = snap.index_store(&ib.name_key);
                     let (overlap, slabs) = istore.overlap_scan_units(&bound, &[])?;
                     meter.charge_block(overlap, slabs);
                     if can_pull {
+                        let mut row = Row::new();
                         let mut visit = |entry_key: &[u8], _row: &Row| -> Result<bool> {
                             meter.checkpoint()?;
-                            let row_key = index_entry_row_key(entry_key, prefix_len, &ib.suffix);
-                            let (row, pages, slabs) =
-                                store.get_with_units_touched(row_key, &plan.rel_masks[0])?;
-                            let row = row.ok_or_else(|| {
-                                crate::error::EngineError::data_corrupted(
-                                    "an index entry references a stored row",
-                                )
-                            })?;
-                            meter.charge_fetch_block(pages, slabs, 1);
+                            if let Some(cover) = &cover {
+                                cover.read_hit(entry_key, mask, &mut row, meter)?;
+                            } else {
+                                let row_key =
+                                    index_entry_row_key(entry_key, prefix_len, &ib.suffix);
+                                let (hit, pages, slabs) =
+                                    store.get_with_units_touched(row_key, mask)?;
+                                row = hit.ok_or_else(|| {
+                                    EngineError::data_corrupted(
+                                        "an index entry references a stored row",
+                                    )
+                                })?;
+                                meter.charge_fetch_block(pages, slabs, 1);
+                            }
                             process_streaming_row(
                                 store,
                                 &row,
@@ -738,7 +767,7 @@ impl Engine {
             let label = match &plan.phys.rel_bounds[0] {
                 None => "scan/stream",
                 Some(ScanBound::Pk(_) | ScanBound::PkSet(_)) => "scan/range",
-                Some(ScanBound::Gin(_)) if gin_covering => "scan/covering",
+                Some(_) if gin_covering || btree_covering => "scan/covering",
                 Some(_) => "scan/index",
             };
             let materialized = if gin_covering {
@@ -1840,19 +1869,9 @@ impl Engine {
         ))
     }
 
-    /// Streaming secondary-index-order scan (spec/design/cost.md §3 "secondary-index order"): an
-    /// `ORDER BY` the PK scan does NOT satisfy but a B-tree index does, with a `LIMIT` (the gate —
-    /// `plan.phys.index_order` is `Some`). Walks the index store forward in key order (the indexed
-    /// columns' order), peels the fixed-width PK suffix off the END of each entry key (the
-    /// "key-suffix skip" — sound because `pk_storage_width` confirmed the suffix length), point-looks-
-    /// up the row, applies the residual filter, and STOPS once the LIMIT/OFFSET window is filled — a
-    /// top-N that elides the blocking sort (and, for a collated index, the `collate` units).
-    ///
-    /// Cost: the index tree's `page_read` is charged up front as the full block (like the streaming
-    /// PK scan — only the per-row work short-circuits); each scanned entry then charges its table
-    /// point-lookup's `page_read`/`value_decompress` + one `storage_row_read`, plus `row_produced`
-    /// and projection `operator_eval`s per produced row. The rows match the eager sort exactly (the
-    /// index order IS `ORDER BY <indexed columns> ASC NULLS LAST`, ties by PK — the stable tie-break).
+    /// An order-only secondary-index walk charges the full index page
+    /// block, then decodes or fetches only the hits the window needs.
+    /// A backward walk still preserves ascending PK order within ties.
     #[inline(never)]
     pub(crate) fn exec_index_order_scan(
         &self,
@@ -1867,6 +1886,10 @@ impl Engine {
         let snap = self.relation_snap(plan.rels[0].db.as_deref(), &plan.rels[0].table_name);
         let store = snap.store(&plan.rels[0].table_name);
         let istore = snap.index_store(&io.name_key);
+        let mask = &plan.rel_masks[0];
+        let cover = snap
+            .table(&plan.rels[0].table_name)
+            .and_then(|t| IntegerCover::new(t, &io.name_key, mask));
         // Up-front index-tree page_read (the full block; the index store has no payload, so no slabs).
         meter.charge(COSTS.page_read * istore.node_count() as i64);
 
@@ -1880,27 +1903,28 @@ impl Engine {
                 self.spill.clone(),
                 meter.state_charge(),
             ));
+            let mut row = Row::new();
             let mut visit = |ekey: &[u8], _erow: &Row| -> Result<bool> {
-                meter.checkpoint()?; // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
-                // Peel the fixed-width PK suffix off the END of the index entry key (indexes.md §3):
-                // the entry key is `<index columns> ‖ storage_key`, and `storage_key` is exactly
-                // `io.pk_width` bytes — so the suffix is the row's storage key with no prefix parse.
-                let row_key = ekey
-                    .len()
-                    .checked_sub(io.pk_width)
-                    .map_or(&[][..], |at| &ekey[at..]);
-                let (row, pages, slabs) =
-                    store.get_with_units_touched(row_key, &plan.rel_masks[0])?;
-                let mut row = row.ok_or_else(|| {
-                    crate::error::EngineError::data_corrupted(
-                        "an index entry references a stored row",
-                    )
-                })?;
-                meter.charge(
-                    crate::cost::fetch_block_cost(pages, slabs, 1) + COSTS.storage_row_read,
-                );
-                if TableStore::needs_resolution(&row, &plan.rel_masks[0]) {
-                    store.resolve_columns(&mut row, &plan.rel_masks[0])?;
+                meter.checkpoint()?;
+                if let Some(cover) = &cover {
+                    cover.read_hit(ekey, mask, &mut row, meter)?;
+                    meter.charge(COSTS.storage_row_read);
+                } else {
+                    // The ordering proof guarantees a fixed-width storage key.
+                    let row_key = ekey
+                        .len()
+                        .checked_sub(io.pk_width)
+                        .map_or(&[][..], |at| &ekey[at..]);
+                    let (hit, pages, slabs) = store.get_with_units_touched(row_key, mask)?;
+                    row = hit.ok_or_else(|| {
+                        EngineError::data_corrupted("an index entry references a stored row")
+                    })?;
+                    meter.charge(
+                        crate::cost::fetch_block_cost(pages, slabs, 1) + COSTS.storage_row_read,
+                    );
+                    if TableStore::needs_resolution(&row, mask) {
+                        store.resolve_columns(&mut row, mask)?;
+                    }
                 }
                 let keep = match plan.filter.get() {
                     Some(f) => {
@@ -1951,7 +1975,12 @@ impl Engine {
                 istore.scan_range(&KeyBound::unbounded(), &mut visit)?;
             }
         }
-        self.observe_path("scan/index", visited as i64, visited as i64, -1);
+        let path = if cover.is_some() {
+            "scan/covering"
+        } else {
+            "scan/index"
+        };
+        self.observe_path(path, visited as i64, visited as i64, -1);
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let total_work = meter.accrued - profile_start;
             let scan_work = total_work - filter_work - output_work;
@@ -2868,13 +2897,11 @@ impl Engine {
         meter.charge_block(index.overlap_node_count(&bound), 0);
         index.scan_range(&bound, &mut |key, _| {
             meter.checkpoint()?;
-            let mut pages = height;
-            let mut slabs = 0;
             if let Some(cover) = &cover {
-                cover.decode(key, touched, &mut row).ok_or_else(|| {
-                    crate::error::EngineError::data_corrupted("invalid covering index entry")
-                })?;
+                cover.read_hit(key, touched, &mut row, meter)?;
             } else {
+                let mut pages = height;
+                let mut slabs = 0;
                 let pk = ib.gather_key(key, prefix, store.shape().key_len);
                 let (leaf, slot) = slots.locate(pk)?;
                 if spillable {
@@ -2894,8 +2921,8 @@ impl Engine {
                     row = leaf.row_at_masked(slot, touched)?;
                     store.resolve_columns_buffering(&mut row, touched, buffer)?;
                 }
+                meter.charge_fetch_block(pages, slabs, 1);
             }
-            meter.charge_fetch_block(pages, slabs, 1);
             meter.charge(COSTS.storage_row_read);
             examined += 1;
             if let Some(filter) = pushed
@@ -3381,13 +3408,20 @@ impl Engine {
             for row in &mut rows {
                 store.resolve_columns_buffering(row, &plan.rel_masks[ri], buffer)?;
             }
-            meter
-                .charge(COSTS.value_decompress * slabs as i64 + COSTS.index_fetch * fetches as i64);
+            let endpoint = matches!(bound, Some(ScanBound::Index(ib)) if ib.endpoint.is_some());
+            if endpoint {
+                meter.charge(COSTS.index_cover * rows.len() as i64);
+            } else {
+                meter.charge(
+                    COSTS.value_decompress * slabs as i64 + COSTS.index_fetch * fetches as i64,
+                );
+            }
             if let Some(log) = &self.paths {
                 let path = match bound {
                     None => "scan/row",
                     Some(ScanBound::Pk(_)) if point => "scan/point",
                     Some(ScanBound::Pk(_) | ScanBound::PkSet(_)) => "scan/range",
+                    Some(_) if endpoint => "scan/covering",
                     Some(_) => "scan/index",
                 };
                 log.record(path, rows.len() as i64, rows.len() as i64, -1);

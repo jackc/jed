@@ -38,12 +38,12 @@ EXPLAIN SELECT id, a FROM o ORDER BY a DESC LIMIT 8
 Limit
 limit=8
 8
-281
+145
 1
 Scan o
 Full scan; touched=2; ordered: index order: o_a_desc
 8
-273
+137
 
 # A mismatched NULL placement is not the index order: the blocking top-k sort.
 query ITTII nosort
@@ -74,12 +74,12 @@ EXPLAIN SELECT id, a FROM o ORDER BY a LIMIT 3
 Limit
 limit=3
 3
-106
+55
 1
 Scan o
 Full scan; touched=2; ordered: index order: o_a_desc (reverse)
 3
-103
+52
 
 # Two ordered keys (a NULLS FIRST, b DESC) match o_ab.
 query ITTII nosort
@@ -89,12 +89,12 @@ EXPLAIN SELECT id, a, b FROM o ORDER BY a NULLS FIRST, b DESC LIMIT 9
 Limit
 limit=9
 9
-318
+165
 1
 Scan o
 Full scan; touched=3; ordered: index order: o_ab
 9
-309
+156
 
 # Flipping b's NULL placement no longer matches o_ab.
 query ITTII nosort
@@ -124,12 +124,12 @@ EXPLAIN SELECT id, b FROM o WHERE a = 7 AND b > 8
 Filter
 conjuncts=2
 1
-40
+23
 1
 Scan o
 Index bound: using o_ab; touched=3
 1
-36
+19
 
 # An IN list over the DESC column is an index interval set.
 query ITTII nosort
@@ -174,7 +174,7 @@ EXPLAIN SELECT s.x, o.id FROM s JOIN o ON o.a = s.x WHERE o.id < 150
 Nested Loop
 inner; on:conjuncts=1
 2
-219
+117
 1
 Scan s
 Full scan; touched=1
@@ -184,11 +184,11 @@ Full scan; touched=1
 Scan o
 Index-nested-loop Index bound: using o_a_desc; touched=2; filter:conjuncts=1
 2
-212
+110
 
-# A range over the DESC column seeks o_a_desc. Without statistics a one-sided range estimates a third
-# of the table, which a full scan beats once each index fetch is priced (cost.md §3 "index_fetch"), so
-# the table is analyzed first (last in the file, so the plans above keep their unanalyzed estimates).
+# Without statistics the one-sided range estimates one third of the table,
+# making even a covered walk more expensive than a full scan. Analyze last
+# so the plans above keep their original estimates.
 statement ok
 ANALYZE o
 
@@ -199,9 +199,9 @@ EXPLAIN SELECT id FROM o WHERE a >= 48
 Filter
 conjuncts=1
 24
-865
+457
 1
 Scan o
 Index bound: using o_a_desc; touched=2
 24
-817
+409

@@ -4,9 +4,9 @@
 # corresponding key range instead of a full scan. The range endpoints encode into the index key
 # space; the upper endpoint stops before the range column's NULL slot (a range is never true for
 # NULL, 3VL). A NULL endpoint / contradictory pair is a provably-empty bound. The WHERE stays the
-# residual filter, so rows NEVER change — only cost does. Cost is the cross-core contract: page_read
-# × (index nodes overlapping the range + per admitted entry the table-tree point-lookup nodes) +
-# storage_row_read and index_fetch per fetched row.
+# residual filter. Each covered hit costs 16 for index_cover and 1 for
+# storage_row_read. Add overlapping index pages, filter work, 8 units per
+# row for a full sort when needed and 1 per row produced.
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.comparison_order, query.order_by, query.limit, query.point_lookup, query.index_range, types.i32, null.three_valued, resource.cost_metering, expr.between
 
@@ -30,19 +30,18 @@ SELECT id FROM t WHERE v > 55 ORDER BY id
 statement ok
 CREATE INDEX t_v_idx ON t (v)
 
-# Filler rows with NULL v: no range below admits them (a range is never true for NULL). They make the
-# table large enough that the index range's point fetches beat a full scan (cost.md §3
-# "index_fetch"); ANALYZE shows the one-sided ranges below admit only a few rows.
+# NULL filler rows stay outside every range. ANALYZE shows that the
+# one-sided ranges admit few rows, so the covered scan wins.
 statement ok
 INSERT INTO t SELECT n, NULL, 0 FROM generate_series(1001, 1100) AS n
 
 statement ok
 ANALYZE t
 
-# the same query now index-range-bounds: index node(1) + 5 point lookups(5) + 5 rows
-# + 5 filter evals + 5 produced + 5 index_fetch (160) = 181 — identical rows, and cheaper than the
-# 110-row table's full scan (226)
-# cost: 221
+# The same query reads five covered hits and sorts by id.
+# One index page + 5 × (17 scan + 1 filter + 8 sort + 1 output) = 136.
+# A full scan of the enlarged table costs 226.
+# cost: 136
 query I nosort
 SELECT id FROM t WHERE v > 55 ORDER BY id
 ----
@@ -52,8 +51,8 @@ SELECT id FROM t WHERE v > 55 ORDER BY id
 9
 10
 
-# a two-sided half-open range [30, 70): index(1) + 4 lookups(4) + 4 rows + 4×3 evals + 4 produced + 4 index_fetch (128) = 153
-# cost: 185
+# A half-open range [30, 70) pays 1 + 4 × (17 scan + 3 filter + 8 sort + 1 output) = 117.
+# cost: 117
 query I nosort
 SELECT id FROM t WHERE v >= 30 AND v < 70 ORDER BY id
 ----
@@ -62,8 +61,8 @@ SELECT id FROM t WHERE v >= 30 AND v < 70 ORDER BY id
 5
 6
 
-# BETWEEN desugars to v >= 20 AND v <= 50 (both inclusive): 1 + 4 + 4 + 12 + 4 + 4 index_fetch (128) = 153
-# cost: 185
+# BETWEEN desugars to v >= 20 AND v <= 50. Both endpoints are inclusive.
+# cost: 117
 query I nosort
 SELECT id FROM t WHERE v BETWEEN 20 AND 50 ORDER BY id
 ----
@@ -72,8 +71,8 @@ SELECT id FROM t WHERE v BETWEEN 20 AND 50 ORDER BY id
 4
 5
 
-# an upper-only range: index(1) + 2 lookups(2) + 2 rows + 2 evals + 2 produced + 2 index_fetch (64) = 73
-# cost: 89
+# An upper-only range pays 1 + 2 × (17 scan + 1 filter + 8 sort + 1 output) = 55.
+# cost: 55
 query I nosort
 SELECT id FROM t WHERE v <= 25 ORDER BY id
 ----
@@ -97,19 +96,18 @@ SELECT id FROM t WHERE v > 1000
 statement ok
 UPDATE t SET v = NULL WHERE id = 5
 
-# id=5's v (was 50) is now NULL; the range [40, 60] admits only present values 40, 60 —
-# the NULL is excluded even though its index slot sorts after every present value:
-# index(1) + 2 lookups(2) + 2 rows + 2×3 evals + 2 produced + 2 index_fetch (64) = 77
-# cost: 93
+# The range [40, 60] excludes id 5, whose v is now NULL.
+# The two remaining hits cost 1 + 2 × (17 scan + 3 filter + 8 sort + 1 output) = 59.
+# cost: 59
 query I nosort
 SELECT id FROM t WHERE v >= 40 AND v <= 60 ORDER BY id
 ----
 4
 6
 
-# an unbounded-above range past 45: present v in {60,70,80,90,100}; the NULL (id 5) sorts
-# high but is excluded by the range's NULL-stop upper endpoint: 1 + 5 + 5 + 5 + 5 + 5 index_fetch (160) = 181
-# cost: 226
+# The upper endpoint stops before the NULL slot. The five covered hits
+# have v in {60,70,80,90,100}.
+# cost: 136
 query I nosort
 SELECT id FROM t WHERE v > 45 ORDER BY id
 ----

@@ -829,12 +829,30 @@ proves the filter, so there is no per-entry predicate evaluation. Check
 cost and cancellation before each nonempty leaf window. A window can
 finish before an overage is observed. Never replay it.
 
+A **covered B-tree hit** pays one `index_cover` (16) for reading an
+integer operand or reconstructing a row from an index entry. Replace the
+table descent, `index_fetch` and table overflow work. Keep the index
+pages, one `storage_row_read` and all downstream work. This applies to
+integer folds, successful extremum endpoints, covered SELECT gathers
+(including join inputs), streaming single intervals and ordered walks. Charge once per hit before residual rejection,
+regardless of the number of operands consumed. A missed endpoint pays
+only its index pages. Pure COUNT(*) retains the block rule above.
+
+The weight is a coarse calibration. At 128–512 hits on analyzed integer
+keys, decoding directly typically cost about half as much as fetching
+the same values in Go and Rust. Omitting the table charge alone would
+price five reductions at 6 units per hit versus about 40 fetched, an
+excessive discount. The fixed charge gives 22 versus 40. Small probes
+also pay statement overhead. Use the same price across layouts and
+hosts. A table lookup still incurs the logical descent even when a
+leaf hint succeeds. Never consult timings, caches or hint success.
+
 For an exact integer index fold over a shared operand (MIN, MAX,
 COUNT(column), SUM) the interval also proves the filter.
-Charge each hit one logical table descent (table height in pages), one
-`index_fetch`, one `storage_row_read` and one `aggregate_accumulate` per
-aggregate, including accompanying COUNT(*) calls. This schedule applies
-even when the operand is covered. Only a pure COUNT(*) uses the block
+For each fetched hit charge the logical table descent (table height in
+pages), one `index_fetch` and one `storage_row_read`. For a covered hit
+apply the rule above. Both pay one `aggregate_accumulate` per aggregate,
+including accompanying COUNT(*) calls. Only a pure COUNT(*) uses the block
 rate above. Each exact decimal SUM occurrence adds the ordinary
 `decimal_work` for each non-NULL transition in entry order, even when
 its state is shared. All fold work belongs to Aggregate, including that decimal work.
@@ -847,10 +865,9 @@ Charge the aggregate row as usual, with no materialized input rows.
 A SELECT gather over a single secondary interval (excluding extremum
 probes and the exact aggregates above) charges the index page block once per opened interval. This
 includes join inputs, even when the bound depends on a left row.
-Check the meter at each index entry. Charge its point fetch and
-`storage_row_read` before evaluating a scan-local predicate, and
-admit only survivors. Reconstructing a covered row retains the logical
-point cost (table height, no overflow units). The gather can stop on a
+Check the meter at each index entry. Charge its fetch or covered decode
+and `storage_row_read` before evaluating a scan-local predicate, and
+admit only survivors. The gather can stop on a
 resource limit without fetching the rest of the range.
 
 The index-bounded scan accrues, in place of the full-scan block:
@@ -859,7 +876,7 @@ The index-bounded scan accrues, in place of the full-scan block:
   overlap rule as the PK bound, applied to the index tree — a logical count, never faulted; an
   equality prefix narrows the range, a trailing-column range widens it, exactly as a PK point
   vs. range).
-- **Per admitted entry, the row fetch**: `page_read` × the **table-tree** nodes overlapping
+- **Per admitted entry requiring the table, the row fetch**: `page_read` × the **table-tree** nodes overlapping
   the *point* bound of that entry's row storage key (the root→row descent), plus that row's
   touched-column `value_decompress` slabs, plus one **`index_fetch`** — i.e. each row fetch costs
   what a PK point lookup of that row costs, its one `index_fetch` included (below), even in a
@@ -1674,7 +1691,7 @@ sort / eager path. **Secondary-index order** is the next subsection.
 
 When the PK scan does **not** satisfy an `ORDER BY` but a **B-tree secondary index**'s columns do,
 *and there is a `LIMIT`*, the engine walks that index in key order — which **is** the indexed-column
-order — and **point-looks-up** each row by its primary key, instead of full-scanning + sorting. This
+order — and decodes covered rows directly or looks them up by primary key. This
 is the general non-PK (and collated) `ORDER BY` payoff: a `unicode`-collated index is stored in
 collation order, so `ORDER BY name LIMIT 10` reads only the first ten index entries and looks up only
 those ten rows, with **no** in-memory collated sort and **no** `collate` units. Gated by the
@@ -1701,7 +1718,8 @@ stable sort's tie-break. It engages when:
   than a full scan + sort, so a no-`LIMIT` `ORDER BY` keeps the eager sort.
 
 - **Cost.** The index tree's `page_read` is charged up front as the **full block** (like the streaming
-  PK scan — only the per-row work short-circuits). Each scanned entry then charges its table
+  PK scan — only the per-row work short-circuits). Covered rows pay one `index_cover` and one
+  `storage_row_read`. Each other scanned entry charges its table
   point-lookup's `page_read`/`value_decompress` + one `index_fetch` + one `storage_row_read`, with the
   `LIMIT` stopping the walk once the window is filled — so `storage_row_read`, `index_fetch`, and the
   point-lookup `page_read`s drop to the rows actually looked up. `row_produced` and projection `operator_eval`s accrue per produced row.

@@ -48,11 +48,8 @@ impl Snapshot {
             } else {
                 index.scan_range(&bound, &mut visit)?;
             }
-            let n = rows.len();
-            return Ok((
-                rows,
-                (index.height() + n * self.store(table_name).height(), 0, n),
-            ));
+            // The caller charges one covered decode if the endpoint exists.
+            return Ok((rows, (index.height(), 0, 0)));
         }
         let (entries, units) =
             self.index_bound_entries(table_name, ib, params, outer, mask, left)?;

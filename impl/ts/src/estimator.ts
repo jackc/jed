@@ -129,6 +129,8 @@ export function selectivityClass(classification: string): Selectivity {
 
 export type CandidateEstimate = {
   rows: bigint;
+  // Before adding table descents. The SELECT pipeline may cover the read.
+  accessPages: bigint;
   units: bigint[];
   cost: bigint;
   tieKey: string;
@@ -271,6 +273,7 @@ export function estimateCandidate(input: CandidateEstimateInputs): CandidateEsti
   }
   return {
     rows: outputRows,
+    accessPages: clampEstimate(input.accessPages),
     units,
     cost,
     tieKey: candidateTieKey(input.kind, input.indexName),

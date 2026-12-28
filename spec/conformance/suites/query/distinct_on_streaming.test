@@ -231,24 +231,24 @@ EXPLAIN SELECT DISTINCT ON (k) k, at, id FROM ev WHERE k >= 97 ORDER BY k, at LI
 Limit
 limit=2
 2
-76
+40
 1
 Distinct
 on=1
 2
-74
+38
 2
 Filter
 conjuncts=1
 2
-74
+38
 3
 Scan ev
 Index bound: using ev_k_at; touched=3; ordered: index order: ev_k_at
 2
-72
+36
 
-# cost: 760
+# cost: 382
 query III nosort
 SELECT DISTINCT ON (k) k, at, id FROM ev WHERE k >= 97 ORDER BY k, at LIMIT 2
 ----
@@ -259,7 +259,7 @@ SELECT DISTINCT ON (k) k, at, id FROM ev WHERE k >= 97 ORDER BY k, at LIMIT 2
 263
 198
 
-# cost: 2165
+# cost: 1085
 query III nosort
 SELECT DISTINCT ON (k) k, at, id FROM ev WHERE k >= 97 ORDER BY k, at
 ----
@@ -324,25 +324,25 @@ EXPLAIN (ANALYZE) SELECT DISTINCT ON (k) k, at, id FROM ev ORDER BY k, at LIMIT 
 ----
 0
 Analyze
-cost=1441 rows=2
+cost=703 rows=2
 2
-1441
-1441
+703
+703
 1
 Limit
 limit=2 offset=1
 2
-1441
-1441
+703
+703
 2
 Distinct
 on=1
 3
-1439
-1439
+701
+701
 3
 Scan ev
 Full scan; touched=3; ordered: index order: ev_k_at
 41
-1439
-1439
+701
+701

@@ -64,6 +64,7 @@ type costSchedule struct {
 	OrderWork           int64
 	StateEntry          int64
 	NestedPair          int64
+	IndexCover          int64
 }
 
 // Costs is the canonical cost schedule — weights accrued per unit during query execution.
@@ -104,4 +105,5 @@ var costs = costSchedule{
 	OrderWork:           1,
 	StateEntry:          12,
 	NestedPair:          2,
+	IndexCover:          16,
 }

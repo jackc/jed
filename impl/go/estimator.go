@@ -149,10 +149,11 @@ func estimatorSelectivityClass(class string) selectivityExpr {
 }
 
 type candidateEstimate struct {
-	rows   int64
-	units  [estimatorUnitCount]int64
-	cost   int64
-	tieKey string
+	accessPages int64 // before any table lookups, even if the total saturates
+	rows        int64
+	units       [estimatorUnitCount]int64
+	cost        int64
+	tieKey      string
 	// empty marks a candidate whose access predicate structurally selects no row (estimator.md §9.1):
 	// it wins an exact cost tie, since it reads nothing at run time.
 	empty bool
@@ -304,7 +305,7 @@ func estimateCandidate(input candidateEstimateInputs) candidateEstimate {
 		cost = satEstimateAdd(cost, satEstimateMul(count, estimatorUnitWeights[i]))
 	}
 	return candidateEstimate{
-		rows: outputRows, units: units, cost: cost,
+		rows: outputRows, units: units, cost: cost, accessPages: clampEstimate(input.accessPages),
 		tieKey: candidateTieKey(input.kind, input.indexName),
 	}
 }
@@ -1886,10 +1887,6 @@ func (db *engine) estimateScanInventory(candidates []scanCandidate, rel scopeRel
 			filterNodes: filterNodes, accessWork: accessWork, pointProbes: pkPointProbes(candidate, tableHeight),
 			producesRows: producesRows,
 		})
-		if candidate.bound != nil && candidate.bound.index != nil && candidate.bound.index.countOnly {
-			estimate.units[estimatorUnitPageRead] = accessPages
-			estimate.units[estimatorUnitIndexFetch] = 0
-		}
 		estimate.empty = out[i].empty
 		out[i] = estimate
 	}
@@ -2284,7 +2281,10 @@ func (db *engine) capStreamingScanEstimate(plan *estimatedPlan, sp *selectPlan, 
 		height := int64(store.Height())
 		bound := sp.phys.relBounds[0]
 		indexFetch := bound != nil && (bound.index != nil || bound.gin != nil || bound.gist != nil || bound.indexSet != nil)
-		if indexFetch {
+		if plan.root.units[estimatorUnitIndexCover] > 0 {
+			// The entire overlapping index page block is charged on open.
+			plan.root.units[estimatorUnitIndexCover] = cap
+		} else if indexFetch {
 			reduction := satEstimateMul(delta, height)
 			if reduction > plan.root.units[estimatorUnitPageRead] {
 				reduction = plan.root.units[estimatorUnitPageRead]
@@ -2359,22 +2359,52 @@ func scanCandidateForBound(bound *scanBound, residual *rExpr) scanCandidate {
 }
 
 func (db *engine) estimateSelectedScan(rel scopeRel, bound *scanBound, residual *rExpr) planEstimate {
+	return db.estimateBoundScan(rel, bound, residual, false)
+}
+
+func (db *engine) estimateBoundScan(rel scopeRel, bound *scanBound, residual *rExpr, covered bool) planEstimate {
 	candidate := scanCandidateForBound(bound, residual)
 	inventory := db.estimateScanInventory([]scanCandidate{candidate}, rel, false)
 	if len(inventory.estimates) == 0 {
 		return planEstimate{}
 	}
-	return inventory.estimates[0].scanEstimate(bound, inventory.population)
+	return inventory.estimates[0].scanEstimate(bound, inventory.population, covered)
+}
+
+// Only a complete SELECT determines which B-tree hits skip the table.
+// Endpoint probes prove this separately, even for a non-integer PK.
+func (db *engine) coversIndexRead(sp *selectPlan, ri int, bound *scanBound) bool {
+	if bound == nil || bound.index == nil || bound.index.countOnly {
+		return false
+	}
+	if bound.index.endpoint != nil {
+		return true
+	}
+	if bound.index.foldColumn != nil {
+		return bound.index.foldOperand != nil
+	}
+	if ri >= len(sp.relMasks) {
+		return false
+	}
+	rel := sp.rels[ri]
+	table, ok := db.lkpTableScoped(rel.db, rel.tableName)
+	return ok && integerCover(table, bound.index.nameKey, sp.relMasks[ri]) != nil
 }
 
 // Copy only the access work. Filter and projection are priced at their
 // actual stages in the pipeline, after any streaming prefix adjustment.
-func (e candidateEstimate) scanEstimate(bound *scanBound, logicalRows int64) planEstimate {
+func (e candidateEstimate) scanEstimate(bound *scanBound, logicalRows int64, covered bool) planEstimate {
 	e.units[estimatorUnitOperatorEval] = 0
 	e.units[estimatorUnitRowProduced] = 0
 	rows := e.units[estimatorUnitStorageRowRead]
-	if bound != nil && bound.index != nil && bound.index.countOnly {
-		e.units[estimatorUnitStorageRowRead] = satEstimateAdd(rows, 31) / 32
+	if covered || (bound != nil && bound.index != nil && bound.index.countOnly) {
+		e.units[estimatorUnitPageRead] = e.accessPages
+		e.units[estimatorUnitIndexFetch] = 0
+		if covered {
+			e.units[estimatorUnitIndexCover] = rows
+		} else {
+			e.units[estimatorUnitStorageRowRead] = satEstimateAdd(rows, 31) / 32
+		}
 	}
 	return planEstimate{
 		rows: rows, logicalRows: logicalRows,
@@ -3154,10 +3184,17 @@ func (db *engine) estimateRelationRead(sp *selectPlan, index int, ctx *estimateC
 }
 
 // An unbounded ordered walk starts from the full scan's population but
-// walks the secondary index and point-fetches the table.
-func (db *engine) priceIndexOrder(estimate *planEstimate, rel planRel, order *indexOrderPlan) {
+// walks the secondary index, decoding covered entries directly.
+func (db *engine) priceIndexOrder(estimate *planEstimate, sp *selectPlan) {
+	rel, order := sp.rels[0], sp.phys.indexOrder
 	if store := db.lkpStoreScoped(rel.db, rel.tableName); store != nil {
 		if indexStore := db.relationSnap(rel.db, rel.tableName).indexStore(order.nameKey); indexStore != nil {
+			def, _ := db.lkpTableScoped(rel.db, rel.tableName)
+			if len(sp.relMasks) > 0 && integerCover(def, order.nameKey, sp.relMasks[0]) != nil {
+				estimate.units[estimatorUnitPageRead] = int64(indexStore.NodeCount())
+				estimate.units[estimatorUnitIndexCover] = estimate.rows
+				return
+			}
 			estimate.units[estimatorUnitPageRead] = satEstimateAdd(
 				int64(indexStore.NodeCount()), satEstimateMul(estimate.rows, int64(store.Height())),
 			)
@@ -3219,9 +3256,9 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 		if index < len(sp.phys.relINLBounds) && sp.phys.relINLBounds[index] != nil {
 			bound = sp.phys.relINLBounds[index]
 		}
-		estimate := db.estimateSelectedScan(scopeRel, bound, sp.accessPredicate())
+		estimate := db.estimateBoundScan(scopeRel, bound, sp.accessPredicate(), db.coversIndexRead(sp, index, bound))
 		if index == 0 && bound == nil && sp.phys.indexOrder != nil {
-			db.priceIndexOrder(&estimate, rel, sp.phys.indexOrder)
+			db.priceIndexOrder(&estimate, sp)
 		}
 		// A pushed WHERE filter (planner.md §3.2) runs on every row the access path delivers. Its
 		// logical selectivity applies once to the relation's logical population; the delivered rows
@@ -3418,7 +3455,9 @@ func (p probePopulation) repeat(inner estimatedPlan, calls int64) estimatedPlan 
 	root.rows, root.logicalRows = rows, rows
 	root.units[estimatorUnitStorageRowRead] = reads
 	root.units[estimatorUnitOperatorEval] = satEstimateMul(p.filterNodes, reads)
-	if p.secondary {
+	if p.secondary && unit[estimatorUnitIndexCover] != 0 {
+		root.units[estimatorUnitIndexCover] = reads
+	} else if p.secondary {
 		accessPages := unit[estimatorUnitPageRead] - satEstimateMul(perCall, p.tableHeight)
 		root.units[estimatorUnitPageRead] = satEstimateAdd(satEstimateMul(accessPages, calls), satEstimateMul(reads, p.tableHeight))
 		root.units[estimatorUnitIndexFetch] = reads
@@ -3428,6 +3467,14 @@ func (p probePopulation) repeat(inner estimatedPlan, calls int64) estimatedPlan 
 		inner.nodes[0] = root
 	}
 	return inner
+}
+
+func addProbeFloor(root *planEstimate, inner planEstimate, calls int64) {
+	unit := estimatorUnitIndexFetch
+	if inner.units[estimatorUnitIndexCover] > 0 {
+		unit = estimatorUnitIndexCover
+	}
+	addPlanUnit(root, unit, max(0, calls-inner.units[unit]))
 }
 
 func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) estimatedPlan {
@@ -3566,7 +3613,7 @@ func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECt
 	}
 	root := addPlanEstimates(outer.root, inner.root)
 	if boundByOuter && outerCalls >= repeatedProbeThreshold {
-		addPlanUnit(&root, estimatorUnitIndexFetch, max(0, outerCalls-inner.root.units[estimatorUnitIndexFetch]))
+		addProbeFloor(&root, inner.root, outerCalls)
 	}
 	root.rows, root.logicalRows = deliveredRows, fullLogicalRows
 	invocations := visitedPairs
@@ -3662,7 +3709,7 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 	}
 	root := addPlanEstimates(outer.root, inner.root)
 	if boundByOuter && outerCalls >= repeatedProbeThreshold {
-		addPlanUnit(&root, estimatorUnitIndexFetch, max(0, outerCalls-inner.root.units[estimatorUnitIndexFetch]))
+		addProbeFloor(&root, inner.root, outerCalls)
 	}
 	root.rows, root.logicalRows = deliveredRows, fullLogicalRows
 	invocations := visitedPairs
@@ -3792,9 +3839,9 @@ func (db *engine) estimateSelectPipeline(sp *selectPlan, ctx *estimateCTECtx, in
 		plan = leafEstimatedPlan(ginScan)
 	} else if access != nil && sp.pushdown == nil {
 		bound := sp.phys.relBounds[0]
-		scan := access.scanEstimate(bound, inventory.population)
+		scan := access.scanEstimate(bound, inventory.population, db.coversIndexRead(sp, 0, bound))
 		if bound == nil && sp.phys.indexOrder != nil {
-			db.priceIndexOrder(&scan, sp.rels[0], sp.phys.indexOrder)
+			db.priceIndexOrder(&scan, sp)
 		}
 		plan = leafEstimatedPlan(scan)
 	} else if len(sp.rels) == 0 {

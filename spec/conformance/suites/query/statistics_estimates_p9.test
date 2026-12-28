@@ -244,12 +244,12 @@ EXPLAIN SELECT id FROM p9_orders WHERE customer_id BETWEEN 4000 AND 4100
 Filter
 conjuncts=2
 992
-38690
+20834
 1
 Scan p9_orders
 Index bound: using p9_orders_customer; touched=2
 992
-34722
+16866
 
 # 60 rows match; the step CDF estimated zero.
 query ITTII nosort
@@ -259,12 +259,12 @@ EXPLAIN SELECT id FROM p9_orders WHERE customer_id BETWEEN 4000 AND 4005
 Filter
 conjuncts=2
 49
-1913
+1031
 1
 Scan p9_orders
 Index bound: using p9_orders_customer; touched=2
 49
-1717
+835
 
 # 1,010 rows match (the step CDF: 975).
 query ITTII nosort
@@ -274,12 +274,12 @@ EXPLAIN SELECT id FROM p9_orders WHERE customer_id >= 9900
 Filter
 conjuncts=1
 1004
-37150
+19078
 1
 Scan p9_orders
 Index bound: using p9_orders_customer; touched=2
 1004
-35142
+17070
 
 # 50 rows match, all inside the last bucket; the step CDF estimated zero.
 query ITTII nosort
@@ -289,12 +289,12 @@ EXPLAIN SELECT id FROM p9_orders WHERE customer_id > 9995
 Filter
 conjuncts=1
 50
-1852
+952
 1
 Scan p9_orders
 Index bound: using p9_orders_customer; touched=2
 50
-1752
+852
 
 # 1,000 rows match; the step CDF placed the bound at its bucket's upper edge (2,040).
 query ITTII nosort
@@ -304,12 +304,12 @@ EXPLAIN SELECT id FROM p9_orders WHERE customer_id <= 100
 Filter
 conjuncts=1
 1094
-40480
+20788
 1
 Scan p9_orders
 Index bound: using p9_orders_customer; touched=2
 1094
-38292
+18600
 
 # 490 rows match, inside the first bucket (the step CDF: 1,040).
 query ITTII nosort
@@ -319,12 +319,12 @@ EXPLAIN SELECT id FROM p9_orders WHERE customer_id < 50
 Filter
 conjuncts=1
 562
-20796
+10680
 1
 Scan p9_orders
 Index bound: using p9_orders_customer; touched=2
 562
-19672
+9556
 
 # 49,990 rows match (the step CDF: 50,953): the wide range keeps the full scan.
 query ITTII nosort
@@ -553,10 +553,8 @@ Full scan; touched=2
 # relation's facts throughout candidate selection, including its delivered/logical row estimates.
 # The common value selects a full scan and builds the hash table on the right relation.
 # The rare value selects the index and makes the filtered left relation the smaller build.
-# Filler rows with NULL k (they match no join row and no parameter below) and a fresh ANALYZE: they
-# make the left relation large enough that the index bound's point fetches beat a full scan for the
-# rare value, while the 8 zeros stay a large enough share that the full scan still wins for them
-# (cost.md §3 "index_fetch").
+# After adding NULL filler rows and refreshing statistics, a covered
+# lookup wins for the rare value. The eight zeros still favor a full scan.
 statement ok
 INSERT INTO p9_left SELECT g, NULL FROM generate_series(1001, 1030) g
 
@@ -632,7 +630,7 @@ EXPLAIN SELECT l.id, r.id FROM p9_left l JOIN p9_right r ON l.k = r.k WHERE l.k 
 Hash Join
 inner; keys=1; on:conjuncts=1
 1
-59
+42
 1
 Scan p9_right
 Full scan; touched=2
@@ -642,10 +640,10 @@ Full scan; touched=2
 Scan p9_left
 Index bound: using p9_left_k; touched=2; filter:conjuncts=1
 1
-36
+19
 
 # params: 1
-# cost: 79
+# cost: 62
 query II nosort
 SELECT l.id, r.id FROM p9_left l JOIN p9_right r ON l.k = r.k WHERE l.k = $1 ORDER BY l.id, r.id
 ----

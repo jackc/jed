@@ -83,12 +83,22 @@ pub(super) fn ceil_estimate_mul_div(a: i64, b: i64, d: i64) -> i64 {
 }
 
 /// Full-series counts for a repeated equality lookup (estimator.md §10.1).
-/// A secondary scan pays for one table descent per row it reads.
+/// A secondary scan pays per hit for either a table fetch or a covered decode.
 struct ProbePopulation {
     reads: i64,
     delivered: i64,
     filter_nodes: i64,
     table_height: Option<i64>,
+}
+
+/// A long series pays a ranking floor in the units of its inner access.
+fn price_probe_floor(root: &mut PlanEstimate, inner: &PlanEstimate, calls: i64) {
+    let unit = if inner.units[UNIT_INDEX_COVER] > 0 {
+        UNIT_INDEX_COVER
+    } else {
+        UNIT_INDEX_FETCH
+    };
+    root.add_unit(unit, (calls - inner.units[unit]).max(0));
 }
 
 /// Reprice a repeated input for the calls actually started. Keep seek work
@@ -113,7 +123,9 @@ fn repeat_inner(
         root.logical_rows = root.rows;
         root.units[UNIT_STORAGE_ROW_READ] = reads;
         root.units[UNIT_OPERATOR_EVAL] = sat_mul(probes.filter_nodes, reads);
-        if let Some(height) = probes.table_height {
+        if inner.root.units[UNIT_INDEX_COVER] > 0 {
+            root.units[UNIT_INDEX_COVER] = reads;
+        } else if let Some(height) = probes.table_height {
             let per_call = &inner.root.units;
             let access_pages =
                 per_call[UNIT_PAGE_READ] - sat_mul(per_call[UNIT_STORAGE_ROW_READ], height);
@@ -275,7 +287,10 @@ impl Engine {
                     | ScanBound::IndexSet(_)
             )
         );
-        if index_fetch {
+        if plan.root.units[UNIT_INDEX_COVER] > 0 {
+            // The index page block was charged when the walk opened.
+            plan.root.units[UNIT_INDEX_COVER] = cap;
+        } else if index_fetch {
             let reduction = sat_mul(delta, height).min(plan.root.units[UNIT_PAGE_READ]);
             plan.root.units[UNIT_PAGE_READ] -= reduction;
             plan.root.units[UNIT_INDEX_FETCH] = plan.root.units[UNIT_INDEX_FETCH].min(cap);
@@ -1197,16 +1212,40 @@ impl Engine {
         plan
     }
 
-    fn price_index_order(&self, estimate: &mut PlanEstimate, rel: &PlanRel, order: &IndexOrder) {
-        let table_store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
+    fn price_index_order(&self, estimate: &mut PlanEstimate, sp: &SelectPlan, order: &IndexOrder) {
+        let rel = &sp.rels[0];
         let index_store = self
             .relation_snap(rel.db.as_deref(), &rel.table_name)
             .index_store(&order.name_key);
-        estimate.units[UNIT_PAGE_READ] = sat_add(
-            index_store.node_count() as i64,
-            sat_mul(estimate.rows, table_store.height() as i64),
-        );
-        estimate.units[UNIT_INDEX_FETCH] = estimate.rows;
+        let pages = index_store.node_count() as i64;
+        if self.integer_cover_available(sp, 0, &order.name_key) {
+            estimate.units[UNIT_PAGE_READ] = pages;
+            estimate.units[UNIT_INDEX_COVER] = estimate.rows;
+        } else {
+            let table = self.store_scoped(rel.db.as_deref(), &rel.table_name);
+            estimate.units[UNIT_PAGE_READ] =
+                sat_add(pages, sat_mul(estimate.rows, table.height() as i64));
+            estimate.units[UNIT_INDEX_FETCH] = estimate.rows;
+        }
+    }
+
+    fn integer_cover_available(&self, sp: &SelectPlan, index: usize, name: &str) -> bool {
+        let Some(mask) = sp.rel_masks.get(index) else {
+            return false;
+        };
+        let rel = &sp.rels[index];
+        self.table_scoped(rel.db.as_deref(), &rel.table_name)
+            .and_then(|table| IntegerCover::new(table, name, mask))
+            .is_some()
+    }
+
+    /// An endpoint proves coverage independently of the storage key type.
+    fn covered_index_read(&self, sp: &SelectPlan, index: usize, bound: Option<&ScanBound>) -> bool {
+        let Some(ScanBound::Index(ib)) = bound else {
+            return false;
+        };
+        ib.endpoint.is_some()
+            || (!ib.count_only && self.integer_cover_available(sp, index, &ib.name_key))
     }
 
     fn estimate_relation_produced(
@@ -1273,14 +1312,17 @@ impl Engine {
         let bound = sp.phys.rel_inl_bounds[index]
             .as_ref()
             .or(sp.phys.rel_bounds[index].as_ref());
-        let mut estimate = estimate_selected_scan(bound, sp.filter.access(), &scope, self);
+        let (access, population) =
+            estimate_selected_access(bound, sp.filter.access(), &scope, self);
+        let covered = self.covered_index_read(sp, index, bound);
+        let mut estimate = candidate_scan(&access, population, bound, covered);
         // An unbounded secondary-index ORDER BY walks the index and point-fetches the table; it is
         // physically different from the full-table candidate that supplied the legacy access bound.
         if index == 0
             && bound.is_none()
             && let Some(order) = &sp.phys.index_order
         {
-            self.price_index_order(&mut estimate, rel, order);
+            self.price_index_order(&mut estimate, sp, order);
         }
         // A pushed WHERE filter (planner.md §3.2) runs on every row the access path delivers. Its
         // logical selectivity applies once to the relation's logical population; the delivered rows
@@ -1684,10 +1726,7 @@ impl Engine {
 
         let mut root = outer.root.add(&inner.root);
         if bound_by_outer && outer_calls >= REPEATED_PROBE_THRESHOLD {
-            root.add_unit(
-                UNIT_INDEX_FETCH,
-                (outer_calls - inner.root.units[UNIT_INDEX_FETCH]).max(0),
-            );
+            price_probe_floor(&mut root, &inner.root, outer_calls);
         }
         root.rows = delivered_rows;
         root.logical_rows = full_logical_rows;
@@ -1850,10 +1889,7 @@ impl Engine {
         }
         let mut root = outer.root.add(&inner.root);
         if bound_by_outer && outer_calls >= REPEATED_PROBE_THRESHOLD {
-            root.add_unit(
-                UNIT_INDEX_FETCH,
-                (outer_calls - inner.root.units[UNIT_INDEX_FETCH]).max(0),
-            );
+            price_probe_floor(&mut root, &inner.root, outer_calls);
         }
         root.rows = delivered_rows;
         root.logical_rows = full_logical_rows;
@@ -1961,20 +1997,13 @@ impl Engine {
         let mut plan = if let Some(scan) = covering {
             EstimatedPlan::leaf(scan)
         } else if let Some((access, population)) = scan {
-            // The inventory prices a complete scan plus residual. Keep only
-            // access units, before this trial applies its streaming prefix.
-            let mut units = access.units;
-            units[UNIT_OPERATOR_EVAL] = 0;
-            units[UNIT_ROW_PRODUCED] = 0;
-            let mut estimate = PlanEstimate {
-                rows: units[UNIT_STORAGE_ROW_READ],
-                logical_rows: population,
-                units,
-            };
+            let bound = sp.phys.rel_bounds[0].as_ref();
+            let covered = self.covered_index_read(sp, 0, bound);
+            let mut estimate = candidate_scan(access, population, bound, covered);
             if sp.phys.rel_bounds[0].is_none()
                 && let Some(order) = &sp.phys.index_order
             {
-                self.price_index_order(&mut estimate, &sp.rels[0], order);
+                self.price_index_order(&mut estimate, sp, order);
             }
             EstimatedPlan::leaf(estimate)
         } else if sp.rels.is_empty() {

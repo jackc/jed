@@ -182,7 +182,14 @@ to an operator.
   Compare `indexed_scalar_aggregate_desc` with
   `indexed_scalar_aggregate_desc_fetch` for a nullable DESC slot and
   its identical table copy. Use the same input stream and check both
-  the answer checksum and logical cost within each pair.
+  the answer checksum and the difference in logical cost within each
+  pair. The two `indexed_scalar_aggregate_competing_*` cases put a
+  narrow index first by name and a wider covering index second. They
+  use identical groups with 128 consecutive or strided primary keys.
+  For calibration, vary the group size over powers of two on 16,384
+  rows, holding values and bindings fixed across the two layouts.
+  With a single index on (k, v), compare v against an unindexed copy.
+  Check native paths and report full scans separately at the crossover.
   Compare with `custom_plan_mcv_peers` for a single non-covered MAX.
 - `full_scan_logic_wide` shares a bigint between a compound predicate
   and a reduction. `full_scan_group_pair_expression` groups a checked

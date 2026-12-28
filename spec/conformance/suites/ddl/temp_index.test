@@ -21,8 +21,7 @@ CREATE TEMP TABLE t (id i32 PRIMARY KEY, v i32, w i32)
 statement ok
 INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 0, 5), (6, 1, 6), (7, 2, 7), (8, 3, 8), (9, 4, 9), (10, 0, 10), (11, 1, 11), (12, 2, 12), (13, 3, 13), (14, 4, 14), (15, 0, 15), (16, 1, 16), (17, 2, 17), (18, 3, 18), (19, 4, 19), (20, 0, 20)
 
-# Filler rows with NULL v and w that no predicate below admits: they make the table large enough that the
-# index bound's point fetches (cost.md §3 "index_fetch") really cost less than the full scan.
+# NULL filler rows make the covered read cheaper than scanning the temp table.
 statement ok
 INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1120) g
 
@@ -41,9 +40,9 @@ SELECT id FROM t WHERE v = 3 ORDER BY id
 statement ok
 CREATE INDEX t_v_idx ON t (v)
 
-# the same query now index-bounds: index node(1) + 4 point lookups(4) + 4 index_fetch(4 × 32) + 4 rows
-# + 4 filter evals + 4 produced = 145 — identical rows, lower cost (the planner USES the temp index)
-# cost: 177
+# The temp index supplies v and id. One index page plus four times
+# (17 scan + 1 filter + 8 sort + 1 output) = 109.
+# cost: 109
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----

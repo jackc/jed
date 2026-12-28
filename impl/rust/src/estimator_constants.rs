@@ -88,7 +88,7 @@ pub const ACCESS_PATH_ORDER: [&str; 7] = [
     "full",
 ];
 
-pub const ESTIMATOR_UNIT_COUNT: usize = 36;
+pub const ESTIMATOR_UNIT_COUNT: usize = 37;
 pub const UNIT_STORAGE_ROW_READ: usize = 0;
 pub const UNIT_STATISTICS_VALUE: usize = 1;
 pub const UNIT_PAGE_READ: usize = 2;
@@ -125,6 +125,7 @@ pub const UNIT_VALUE_BLOCK: usize = 32;
 pub const UNIT_ORDER_WORK: usize = 33;
 pub const UNIT_STATE_ENTRY: usize = 34;
 pub const UNIT_NESTED_PAIR: usize = 35;
+pub const UNIT_INDEX_COVER: usize = 36;
 pub const ESTIMATOR_UNIT_IDS: [&str; ESTIMATOR_UNIT_COUNT] = [
     "storage_row_read",
     "statistics_value",
@@ -162,6 +163,7 @@ pub const ESTIMATOR_UNIT_IDS: [&str; ESTIMATOR_UNIT_COUNT] = [
     "order_work",
     "state_entry",
     "nested_pair",
+    "index_cover",
 ];
 #[rustfmt::skip]
 pub const ESTIMATOR_UNIT_WEIGHTS: [i64; ESTIMATOR_UNIT_COUNT] = [
@@ -201,4 +203,5 @@ pub const ESTIMATOR_UNIT_WEIGHTS: [i64; ESTIMATOR_UNIT_COUNT] = [
     1,
     12,
     2,
+    16,
 ];

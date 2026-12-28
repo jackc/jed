@@ -3,9 +3,9 @@
 # after an equality prefix (its inverted terminated body is stepped over by the unified key-slot
 # skipper to recover the storage key), a range and a key set on a DESC text element (endpoints
 # swapped, probes emitted in physical order), a partial DESC index (full partial walk, range, and a
-# bounded UPDATE), and REINDEX, which rebuilds an ordered index with its options. Each cost pins the
-# index engagement (the planner's choice, which carries one index_fetch per fetched row) and is identical to the equivalent ASC index's;
-# the post-REINDEX costs equal the pre-REINDEX ones, so the rebuilt indexes keep their order.
+# bounded UPDATE), and REINDEX. Integer-only covered hits pay index_cover.
+# Text keys and mutation targets still require table fetches. The costs
+# and row order across REINDEX check that key options survive the rebuild.
 # Rows agree with the PostgreSQL oracle.
 # requires: query.constant_folding, ddl.index_key_order, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, ddl.reindex, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.index_prefix, query.index_variable_width_tail, query.index_mutation, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.index_partial_full_scan, query.index_partial_access_paths, query.order_by, query.order_by_keys, query.order_by_index_scan, query.limit, query.set_returning, expr.in_list, func.array_quantified, types.array, types.i32, types.text, resource.cost_metering
 
@@ -23,10 +23,8 @@ SELECT count(*) FROM k WHERE g + 0 = 1 AND name > 'n4' AND name < 'n55'
 ----
 5
 
-# Filler rows with NULL g, name and score: the partial index excludes them and no predicate below
-# admits them (the NULL names sort after every name, so they never enter a LIMIT window). They make
-# the table large enough that the index paths' point fetches beat a full scan (cost.md §3
-# "index_fetch").
+# NULL filler rows stay outside the partial index, bounded probes and
+# LIMIT windows. They make the selective index paths cheaper than full scans.
 statement ok
 INSERT INTO k SELECT n, NULL, NULL, NULL FROM generate_series(1001, 1100) AS n
 
@@ -165,7 +163,7 @@ n86
 
 # the WHERE implies the predicate: the full partial walk serves ORDER BY score DESC; 39, 39, 38, 38
 # are the top four (no tie crosses the LIMIT)
-# cost: 145
+# cost: 77
 query II rowsort
 SELECT id, score FROM k WHERE score > 10 ORDER BY score DESC LIMIT 4
 ----
@@ -179,7 +177,7 @@ SELECT id, score FROM k WHERE score > 10 ORDER BY score DESC LIMIT 4
 39
 
 # a range inside the partial index's predicate
-# cost: 191
+# cost: 106
 query II rowsort
 SELECT id, score FROM k WHERE score > 25 AND score < 29
 ----
@@ -199,7 +197,7 @@ SELECT id, score FROM k WHERE score > 25 AND score < 29
 statement ok
 UPDATE k SET score = score + 1 WHERE score > 30 AND score < 33
 
-# cost: 229
+# cost: 127
 query II rowsort
 SELECT id, score FROM k WHERE score >= 31 AND score <= 33
 ----
@@ -245,7 +243,7 @@ n87
 86
 n86
 
-# cost: 145
+# cost: 77
 query II rowsort
 SELECT id, score FROM k WHERE score > 10 ORDER BY score DESC LIMIT 4
 ----

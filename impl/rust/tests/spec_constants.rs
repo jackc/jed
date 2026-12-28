@@ -575,6 +575,7 @@ fn cost_schedule_matches_spec() {
             "order_work" => COSTS.order_work,
             "state_entry" => COSTS.state_entry,
             "index_fetch" => COSTS.index_fetch,
+            "index_cover" => COSTS.index_cover,
             other => panic!("cost unit {other} has no COSTS field — update this cross-check"),
         }
     };

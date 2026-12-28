@@ -178,7 +178,7 @@ test("single-relation trials agree with independent estimates and keep inventory
   const reused = new Set<string>();
   let orderOnly = false;
   let exactCount = false;
-  let exactFold = false;
+  const foldCosts = new Map<number, bigint>();
   db.estimateSelectPlanCost = (trial, priced, shared) => {
     const before = priced?.units.slice();
     const cost = price(trial, priced, shared);
@@ -191,12 +191,12 @@ test("single-relation trials agree with independent estimates and keep inventory
       orderOnly = true;
     }
     if (bound?.kind === "index" && bound.index.countOnly) {
-      assert.equal(priced, undefined);
+      assert.ok(priced && shared);
       exactCount = true;
     }
     if (bound?.kind === "index" && bound.index.foldColumn !== undefined) {
       assert.ok(priced && shared);
-      exactFold = true;
+      foldCosts.set(bound.index.foldColumn, cost);
     }
     return cost;
   };
@@ -209,7 +209,9 @@ test("single-relation trials agree with independent estimates and keep inventory
   execute(db, "SELECT count(*) FROM t WHERE a = 1");
   assert.ok(exactCount);
   execute(db, "SELECT max(c), count(c) FROM t WHERE a = 1");
-  assert.ok(exactFold);
+  execute(db, "SELECT max(id), count(id) FROM t WHERE a = 1");
+  // The same 32 hits, covered by the PK suffix only for id.
+  assert.ok(foldCosts.get(0)! < foldCosts.get(3)!);
   execute(db, "SELECT id FROM t WHERE a = NULL AND b < 20 ORDER BY id LIMIT 5");
   execute(db, "SELECT id FROM t WHERE a = 1 AND a = 2");
 });

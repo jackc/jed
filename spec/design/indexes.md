@@ -437,9 +437,11 @@ memory limits enabled.
   interleaved keys. Limit retained backing by the pool budget, check the
   whole key on every hit and take the ordinary tree descent on a miss.
   Stop updating hints after a run of misses on scattered storage keys.
-  Keep the logical point fetch for every entry. Fold in entry order and
+  Keep the logical point fetch for every table lookup. Fold in entry order and
   debit each bounded batch without materializing a table row buffer.
-  For a covered operand, resolve its key position once per scan. An
+  For a covered operand, resolve its key position at most once per scan.
+  A prepared plan may keep the immutable layout while its schema and
+  touched columns remain valid. An
   exact equality prefix fixes the lengths and present tags of its slots.
   A range also implies a present slot. Subsequent nullable slots occupy
   just their tag when NULL. Preserve checks on the remaining tags and
@@ -450,13 +452,17 @@ memory limits enabled.
   byte string. Read the requested body from either span or combine only
   its split bytes. This also applies when the prefix contains the entire
   operand. Use the ordinary key interpretation for private entries in
-  edited leaves. The decoder changes no eligibility, cost or checkpoint.
+  edited leaves. The split location changes no charge or checkpoint.
 - A read whose touched columns are all available from plain integer index
   slots and the integer PK suffix may reconstruct them directly from the
   entry in index order. Undo DESC on each present body, preserve NULL slots,
   and read the bare PK components in declared key order (encoding.md §2).
-  Run the normal residual predicate and projection. This substitution keeps
-  the logical fetch schedule so the choice of decoder changes no plan or cost.
+  Run the normal residual predicate and projection. Charge the covered
+  decode in place of a table lookup ([cost.md §3](cost.md)).
+  Use the same decoder for a streaming single interval and an unbounded
+  ordered walk, forward or backward. Keep the complete entry available
+  to determine reverse tie groups. Retain independent row values across
+  visits where consumers may keep them. Interval sets still fetch.
   A non-covered read still resolves the table row. It can reuse the same
   snapshot-local leaf hint. Packed leaves need only the touched columns
   and their stored tags for overflow and decompression charges. Decoded
@@ -518,7 +524,8 @@ Other index-bounded scans accrue the following in place of the full-scan block.
 - `page_read` × the index-tree nodes overlapping the access-predicate range (the same
   overlap-node rule as a PK bounded scan, applied to the index tree — an equality prefix
   narrows it, a range on the trailing column widens it, exactly like a PK point vs. range);
-- per admitted entry: `page_read` × the table-tree nodes overlapping the **point**
+- per covered hit, one `index_cover` instead of a table fetch, or
+  per fetched entry, `page_read` × the table-tree nodes overlapping the **point**
   bound of that row's storage key (the root-to-row descent), plus that row's
   touched-column `value_decompress` slabs (large-values.md §14) and one `index_fetch`;
 - `storage_row_read` per fetched row, and everything downstream (filter,
@@ -1094,8 +1101,7 @@ index by bytewise name. Restrict the last slot to present values and read
 only its winning end, reversing physical direction for a descending key.
 The winner's slots already contain both the operand and any equality
 column. Decode them directly with the covered integer decoder, ignoring
-the storage-key suffix. Keep the logical point fetch charge of a covered
-read. The normal aggregate consumes zero or one reconstructed row, so
+the storage-key suffix. Price the hit as a covered decode. The normal aggregate consumes zero or one reconstructed row, so
 empty, NULL-only and NULL probe results still use SQL's empty aggregate semantics. EXPLAIN
 labels this access `Index endpoint: using NAME`.
 
@@ -1133,7 +1139,7 @@ backward. A bound's endpoints are built from whole leading-element slots, so a b
 tie group. A partial index is walked backward under the same implication rule as forward (§9.3).
 
 **Cost.** Exactly the forward walk's: the index tree's `page_read` block is charged up front, and each
-looked-up row its point lookup, `index_fetch` and `storage_row_read`, stopping at the `LIMIT`
+hit its covered decode or point lookup plus `storage_row_read`, stopping at the `LIMIT`
 window. The second pass over a group's index entries reads within the block already charged. The
 estimate is the forward walk's, so a backward walk adds candidates, never a new cost unit. EXPLAIN
 marks it `ordered: index order: <index> (reverse)`, as the reverse PK scan is `pk ordered (reverse)`.

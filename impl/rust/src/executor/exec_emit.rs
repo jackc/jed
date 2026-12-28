@@ -678,7 +678,6 @@ impl Engine {
                     let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
                     let store = snap.index_store(&ib.name_key);
                     let table = snap.store(&rel.table_name);
-                    let fetch = table.height() as i64 * COSTS.page_read + COSTS.index_fetch;
                     let pk_width = table.shape().key_len;
                     let cover = ib.fold_column.and_then(|_| {
                         IntegerCover::new(
@@ -694,6 +693,11 @@ impl Engine {
                         )
                     });
                     covered = operand.is_some();
+                    let read = if covered {
+                        COSTS.index_cover
+                    } else {
+                        table.height() as i64 * COSTS.page_read + COSTS.index_fetch
+                    };
                     let mut slots =
                         table.integer_index_slots(if ib.fold_column.is_some() && !covered {
                             pk_width
@@ -708,7 +712,7 @@ impl Engine {
                             if let Some(col) = ib.fold_column {
                                 let ty = table.col_types()[col].scalar();
                                 let minimum = prefix + ib.suffix.len() + pk_width;
-                                let unit = fetch + COSTS.storage_row_read + accumulate;
+                                let unit = read + COSTS.storage_row_read + accumulate;
                                 for start in range.clone().step_by(32) {
                                     meter.checkpoint()?;
                                     let mut work = 0;
@@ -903,7 +907,7 @@ impl Engine {
 
         // Streaming secondary-index-order scan (cost.md §3 "secondary-index order"): compatible
         // bounded plans were caught above, so this fallback handles the no-bound LIMIT shape. Walk
-        // the ordering index + point-lookup; the eager sort is elided.
+        // the ordering index, decoding a covered row or fetching its table payload.
         if let Some(io) = &plan.phys.index_order
             && fast
         {

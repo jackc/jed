@@ -511,6 +511,8 @@ func TestCostScheduleMatchesSpec(t *testing.T) {
 			return costs.NestedPair
 		case "state_entry":
 			return costs.StateEntry
+		case "index_cover":
+			return costs.IndexCover
 		case "index_fetch":
 			return costs.IndexFetch
 		default:

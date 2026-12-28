@@ -15,9 +15,8 @@ CREATE TABLE pi (id i32 PRIMARY KEY, status text, amt i32, price decimal, d date
 statement ok
 INSERT INTO pi SELECT g, CASE g % 4 WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' ELSE NULL END, g % 50 - 10, (g % 7) * 0.5, date '2024-01-01' + g FROM generate_series(1, 200) AS g
 
-# Filler rows with NULL in every column but id: no predicate below admits them, and no partial index
-# holds them. They make the table large enough that the index range's point fetches beat a full scan
-# (cost.md §3 "index_fetch"); ANALYZE lets the one-sided `amt > 30` be estimated selective.
+# NULL filler rows stay outside the partial indexes. ANALYZE shows that
+# amt > 30 admits few rows, so the covered range wins.
 statement ok
 INSERT INTO pi SELECT g, NULL, NULL, NULL, NULL FROM generate_series(1001, 2000) AS g
 
@@ -30,14 +29,14 @@ statement ok
 CREATE INDEX pi_amt_pos ON pi (amt) WHERE amt > 0
 
 # `amt > 30` implies `amt > 0`: a range seek of the partial index
-# cost: 1334
+# cost: 686
 query I rowsort
 SELECT count(*) FROM pi WHERE amt > 30
 ----
 36
 
 # `amt = 7` implies `amt > 0`
-# cost: 149
+# cost: 77
 query I rowsort
 SELECT id FROM pi WHERE amt = 7
 ----
@@ -47,7 +46,7 @@ SELECT id FROM pi WHERE amt = 7
 67
 
 # BETWEEN desugars to two comparisons; `amt >= 3` implies `amt > 0`
-# cost: 470
+# cost: 254
 query I rowsort
 SELECT count(*) FROM pi WHERE amt BETWEEN 3 AND 5
 ----

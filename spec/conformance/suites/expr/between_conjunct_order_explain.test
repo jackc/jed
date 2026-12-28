@@ -17,8 +17,8 @@ CREATE INDEX o_a_desc ON o (a DESC)
 statement ok
 CREATE INDEX o_ab ON o (a NULLS FIRST, b DESC)
 
-# Filler rows (negative ids, a = 25, NULL b) outside every predicate below, so the index bounds'
-# fetches beat a full scan (cost.md §3 "index_fetch").
+# Negative filler ids with a = 25 and NULL b stay outside the selective
+# ranges. The composite index covers both comparisons and the PK.
 statement ok
 INSERT INTO o SELECT -i, 25, NULL, 'p' FROM generate_series(1, 600) AS i
 
@@ -55,9 +55,9 @@ EXPLAIN (VERBOSE) SELECT id FROM o WHERE id + id * 2 > 5 AND b BETWEEN 2 AND 3 A
 Filter
 filter=((((#2 >= 2) and (#2 <= 3)) and (#1 = 4)) and ((#0 + (#0 * 2)) > 5)); output=[#0]
 1
-47
+29
 1
 Scan o
 Index bound: using o_ab; touched=3
 1
-37
+19

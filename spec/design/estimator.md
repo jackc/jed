@@ -669,7 +669,19 @@ weight; the owning base unit still counts the operation. Runtime metering remain
 - A table point fetch after a secondary-index hit estimates `table_height` pages and one
   `index_fetch` per fetched row ([cost.md](cost.md) §3 "`index_fetch`"). The fetch count follows the
   candidate's fetched rows: its scan rows, capped by a streaming `OFFSET + LIMIT` prefix exactly as
-  its `storage_row_read` is; an order-only B-tree walk fetches one row per row it reads.
+  its `storage_row_read` is; an order-only B-tree walk fetches one row per hit unless covered.
+- For a covered secondary B-tree read, retain index pages and storage
+  reads and charge one `index_cover` per scanned entry in place of
+  table pages and `index_fetch`. Apply the proof to the complete SELECT
+  pipeline, both during trials and when reporting a selected plan.
+  Extremum endpoints already prove coverage. Integer folds and ordinary
+  single-interval gathers require the integer decoder in [indexes.md
+  §5.1](indexes.md), including its complete touched-column mask. In a
+  join, count decoded hits before any pushed predicate and scale by
+  estimated reads across probes. Include streaming single intervals and unbounded
+  ordered walks. Cap their decodes by the streaming prefix, keeping the
+  index page block. Interval sets and mutation targets retain fetch costs.
+  A raw access inventory without a consumer assumes ordinary fetches.
 - An exact secondary-index COUNT(*) alone ([indexes.md §5.1](indexes.md)) fetches no
   table rows. Keep its estimated index pages and row count, and remove the
   table-height and `index_fetch` terms when comparing complete pipelines.
@@ -778,7 +790,8 @@ The following rules cover additional units:
   COUNT(*) without other aggregates bills visits and folds per 32 entries
   rounded up. Keep logical row counts intact. All [exact index aggregates](indexes.md)
   omit residual filter work. Folds over an integer column retain the
-  per-entry visit, logical fetch and aggregate charges even when covered.
+  per-entry visit and aggregate charges, plus either a covered decode
+  or the logical table fetch.
 - `state_entry` counts estimated keyed groups before HAVING, estimated
   distinct output before slicing, and estimated non-NULL distinct arguments
   per DISTINCT aggregate. A grouped DISTINCT uses the joint grouping and
@@ -1128,7 +1141,7 @@ Each access candidate is composed with the ordering property it naturally provid
 - an incompatible order remains a blocking Sort whose bookkeeping contributes no private weight.
 
 For `ORDER BY ... LIMIT`, every eligible secondary B-tree order that has no same-index access bound
-adds one **order-only B-tree** candidate. It walks that index and point-fetches table rows while
+adds one **order-only B-tree** candidate. It walks that index and decodes or fetches rows while
 retaining the complete WHERE residual. When the same index already supplies a legal bound, its one
 candidate composes the bound and order rather than duplicating the identity. Multiple matching
 ordering indexes are all inventoried and sorted by name byte order; catalog order never chooses one.
@@ -1160,9 +1173,10 @@ of which parameters affected the plan.
   copy. Price changed bounds separately and retain the ordinary
   adjustments for order-only scans, covering paths and contradictions.
   Rebuilding an exact index fold from the same WHERE and index preserves
-  scan work when the fold reads an integer operand. Reuse that scan
-  estimate and omit the proven predicate's evaluation at Filter. Price
-  a pure COUNT(*) separately because it removes logical table fetches.
+  the access pages and rows. Save the original access pages before
+  saturating any sum with table pages. Apply the consumer's decode,
+  fetch or count-block rules to that copy and omit the proven
+  predicate's evaluation at Filter.
 - Share the unmodified predicate selectivity only where the same
   relation-aware rule applies. The inventory can force its output to
   zero when any access proves emptiness. That override belongs to the
@@ -1384,12 +1398,15 @@ Zero population gives zero matches.
    and delivered counts by `ceil(count × A / C)`. Preserve per-call access
    pages and primary point probes for A calls. Charge storage rows and pushed
    predicate work on the scaled reads. Secondary table fetches and their
-   table-height page reads also follow the scaled reads. Report the adjusted
+   table-height page reads or the corresponding covered decodes follow the
+   scaled reads. Report the adjusted
    leaf in EXPLAIN and use the same calculation in every search and replay path.
 
 For a repeated index nested loop, price a series of at least
 `repeated_probe_threshold` outer calls at a minimum of one `index_fetch`
-per call at the join node. A single-leaf inner can otherwise look like a
+per call at the join node. If the inner estimates positive covered hits,
+use one `index_cover` per call as the floor instead. Count the inner’s
+estimated units of the corresponding kind toward the floor. A single-leaf inner can otherwise look like a
 sequential page read even though every probe searches and decodes the leaf
 again. Use the number of calls after LIMIT discounting. This changes the
 ranking estimate only. Runtime still charges the usual access path units.

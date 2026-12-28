@@ -58,8 +58,7 @@ fn db20() -> Session {
             &format!("INSERT INTO t VALUES ({i}, {}, {i})", i % 5),
         );
     }
-    // 60 filler rows (v and w NULL, so no predicate below admits them): with only the 20 rows the
-    // index bound's point fetches (cost.md §3 "index_fetch") would lose to the full scan.
+    // 60 filler rows keep both the covered and fetched bounds cheaper than a full scan.
     run(
         &mut db,
         "INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1060) AS g",
@@ -168,9 +167,10 @@ fn planner_costs_are_pinned() {
     assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 165);
     // The build scan: page_read(1) + 80 storage_row_read = 81.
     assert_eq!(cost(&mut db, "CREATE INDEX t_v_idx ON t (v)"), 81);
-    // Index-bounded: page_read(1 index node) + 4 × (page_read(1 table node point lookup)
-    // + index_fetch(32) + storage_row_read) + 4 filter evals + 4 row_produced = 145.
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 145);
+    // One index node plus four covered hits (16 + one row, filter and output each).
+    // A payload outside the index also needs the table point cost instead of a decode.
+    assert_eq!(cost(&mut db, "SELECT w FROM t WHERE v = 3"), 145);
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 77);
     assert_eq!(
         ids(&mut db, "SELECT id FROM t WHERE v = 3 ORDER BY id"),
         vec![3, 8, 13, 18]
@@ -184,15 +184,14 @@ fn planner_costs_are_pinned() {
     assert_eq!(cost(&mut db, "SELECT id FROM t WHERE id = 7 AND v = 2"), 6);
     // A non-first-column equality cannot use the index: full scan.
     run(&mut db, "CREATE INDEX two ON t (w, v)");
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 145); // t_v_idx still
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 77); // t_v_idx still
     run(&mut db, "DROP INDEX t_v_idx");
     assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 165); // `two` can't serve v
-    // First-column equality on the composite index works (the entry's tail component is
-    // skipped to reach the row key); the lowest lowercased name wins a tie. One admitted
-    // row: index node + point lookup + index_fetch(32) + row read + filter eval + produced = 37.
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 37);
+    // The composite index also covers id through its suffix. One node, one
+    // index_cover, one row read, one filter evaluation and one result row.
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 20);
     run(&mut db, "CREATE INDEX a_first ON t (w)");
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 37); // a_first (same shape)
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 20); // a_first (same shape)
     // DROP INDEX returns the scan to full cost (1 + 80 + 80 + 1 = 162).
     run(&mut db, "DROP INDEX a_first");
     run(&mut db, "DROP INDEX two");
@@ -217,7 +216,7 @@ fn round_trips_through_the_on_disk_image() {
     assert_eq!(t.indexes[0].name, "t_v_idx");
     assert_eq!(t.indexes[0].column_ordinals().unwrap(), vec![1]);
     // The reloaded index serves scans at the same pinned cost and observes mutations.
-    assert_eq!(cost(&mut loaded, "SELECT id FROM t WHERE v = 3"), 145);
+    assert_eq!(cost(&mut loaded, "SELECT id FROM t WHERE v = 3"), 77);
     run(&mut loaded, "UPDATE t SET v = 3 WHERE id = 100");
     assert_eq!(
         ids(&mut loaded, "SELECT id FROM t WHERE v = 3 ORDER BY id"),
@@ -232,14 +231,14 @@ fn index_ddl_is_transactional() {
     let mut db = db20();
     run(&mut db, "BEGIN");
     run(&mut db, "CREATE INDEX t_v_idx ON t (v)");
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 145);
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 77);
     run(&mut db, "ROLLBACK");
     assert!(db.table("t").unwrap().indexes.is_empty());
     assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 165);
     run(&mut db, "BEGIN");
     run(&mut db, "CREATE INDEX t_v_idx ON t (v)");
     run(&mut db, "COMMIT");
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 145);
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 77);
 }
 
 /// File-backed: an index survives the incremental commit + demand-paged reopen

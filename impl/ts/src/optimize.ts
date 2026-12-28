@@ -434,8 +434,8 @@ function ruleCostedSingleRelationPipeline(
       : [];
 
   const orderByName = new Map(indexOrders.map((order) => [order.nameKey, order]));
-  // The shared inventory requires the original WHERE. Rebuilding an exact
-  // operand fold from it preserves scan work. COUNT(*) skips fetches.
+  // Share cardinality and index pages only for the original WHERE.
+  // The trial prices each covered read or count from its own bound.
   const shared = eng.singleRelationEstimates(plan, inventory);
   const pipelines: SingleRelationPipelineCandidate[] = access.map((candidate, i) => {
     const storageOrder = candidate.scanOrder.kind === "storageKey";
@@ -450,7 +450,7 @@ function ruleCostedSingleRelationPipeline(
     return {
       identity: candidate.identity,
       bound: exact ? { kind: "index", index: exact } : candidate.bound,
-      priced: exact?.countOnly ? undefined : shared?.estimates[i],
+      priced: shared?.estimates[i],
       empty: estimates[i]!.empty,
       pkOrdered: storageOrder && pkDir !== null,
       pkReverse: storageOrder && (pkDir?.reverse ?? false),

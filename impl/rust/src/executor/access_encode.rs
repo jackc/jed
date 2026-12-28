@@ -3717,7 +3717,17 @@ pub(crate) fn estimate_selected_scan(
     rel: &ScopeRel<'_>,
     catalog: &Engine,
 ) -> crate::estimator::PlanEstimate {
-    use crate::estimator::{CandidateInputs, PlanEstimate, estimate_candidate, estimate_rows};
+    let (access, population) = estimate_selected_access(bound, residual, rel, catalog);
+    candidate_scan(&access, population, bound, false)
+}
+
+pub(super) fn estimate_selected_access(
+    bound: Option<&ScanBound>,
+    residual: Option<&RExpr>,
+    rel: &ScopeRel<'_>,
+    catalog: &Engine,
+) -> (crate::estimator::CandidateEstimate, i64) {
+    use crate::estimator::{CandidateInputs, estimate_candidate, estimate_rows};
 
     let (kind, index_name) = match bound {
         None => (ScanCandidateKind::Full, ""),
@@ -3791,7 +3801,7 @@ pub(crate) fn estimate_selected_scan(
         bound, residual, rel, catalog,
     )
     .unwrap_or((scan_rows, access_work, access_pages));
-    let mut candidate = estimate_candidate(CandidateInputs {
+    let candidate = estimate_candidate(CandidateInputs {
         kind,
         scan_rows,
         output_rows,
@@ -3807,21 +3817,36 @@ pub(crate) fn estimate_selected_scan(
     if let Some(ScanBound::PkSet(ks)) = bound {
         let _ = readable_key_set_intervals(ks);
     }
-    if matches!(bound, Some(ScanBound::Index(b)) if b.count_only) {
-        candidate.units[crate::estimator_constants::UNIT_PAGE_READ] = access_pages;
-        candidate.units[crate::estimator_constants::UNIT_INDEX_FETCH] = 0;
+    (candidate, row_count)
+}
+
+/// Apply the physical consumer to the original access estimate, both
+/// for a cached trial and a freshly estimated selected scan.
+pub(super) fn candidate_scan(
+    candidate: &crate::estimator::CandidateEstimate,
+    logical_rows: i64,
+    bound: Option<&ScanBound>,
+    covered: bool,
+) -> crate::estimator::PlanEstimate {
+    use crate::estimator_constants::*;
+    let mut units = candidate.units;
+    units[UNIT_OPERATOR_EVAL] = 0;
+    units[UNIT_ROW_PRODUCED] = 0;
+    let rows = units[UNIT_STORAGE_ROW_READ];
+    let count_only = matches!(bound, Some(ScanBound::Index(b)) if b.count_only);
+    if count_only || covered {
+        units[UNIT_PAGE_READ] = candidate.access_pages;
+        units[UNIT_INDEX_FETCH] = 0;
+        if count_only {
+            units[UNIT_STORAGE_ROW_READ] = rows.saturating_add(31) / 32;
+        } else {
+            units[UNIT_INDEX_COVER] = rows;
+        }
     }
-    candidate.units[crate::estimator_constants::UNIT_OPERATOR_EVAL] = 0;
-    candidate.units[crate::estimator_constants::UNIT_ROW_PRODUCED] = 0;
-    let rows = candidate.units[crate::estimator_constants::UNIT_STORAGE_ROW_READ];
-    if matches!(bound, Some(ScanBound::Index(b)) if b.count_only) {
-        candidate.units[crate::estimator_constants::UNIT_STORAGE_ROW_READ] =
-            rows.saturating_add(31) / 32;
-    }
-    PlanEstimate {
+    crate::estimator::PlanEstimate {
         rows,
-        logical_rows: row_count,
-        units: candidate.units,
+        logical_rows,
+        units,
     }
 }
 
@@ -10058,6 +10083,8 @@ mod candidate_inventory_tests {
             (base, false),
             (ordered.as_str(), true),
             ("SELECT max(v), count(v) FROM t WHERE k=1", false),
+            ("SELECT sum(id), count(*) FROM t WHERE k=1", false),
+            ("SELECT count(*) FROM t WHERE k=1", false),
         ] {
             let Statement::Select(select) = db.parse(sql).unwrap() else {
                 unreachable!()

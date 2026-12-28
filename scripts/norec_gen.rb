@@ -43,7 +43,8 @@
 #   candidate_selectivity — a skewed filter admits PK, range, composite and order-only scans.
 #              Compare each LIMIT window with a full scan and a blocking expression sort.
 #   indexed_scalar_aggregate — mixed reductions over fetched values, compressed index
-#              slots and composite PK suffixes. Compare with arithmetic full scans.
+#              slots and composite PK suffixes. Compare competing narrow and covering
+#              indexes with arithmetic full scans.
 #   cost_plan_p6b — mixed GIN/GiST/B-tree predicates, PK/index interval sets, and an order-only
 #              top-N compare P6b's whole-pipeline winner with a deliberately non-accelerated form.
 #   cost_plan_p7 — reverse-orientation INL, hash-vs-nested algorithm selection, and selected-outer
@@ -1917,7 +1918,7 @@ def gen_indexed_scalar_aggregate(seed)
   stmt(out, "CREATE INDEX t_k ON t (k #{seed.even? ? 'ASC' : 'DESC'})")
   stmt(out, "ANALYZE t")
 
-  check = lambda do |params, pred, full, matches, table: "t", slots: { v: 2, id: 0 }|
+  check = lambda do |params, pred, full, matches, table: "t", slots: { v: 2, id: 0 }, ceiling: 2000|
     slots.each do |col, slot|
       values = matches.filter_map { |row| row[slot] }
       exp = [matches.size, values.size, values.empty? ? nil : values.sum, *values.minmax]
@@ -1925,7 +1926,7 @@ def gen_indexed_scalar_aggregate(seed)
       types = col == :wide ? "IIDII" : "IIIII"
       sql = "SELECT count(*), count(#{col}), sum(#{col}), min(#{col}), max(#{col}) FROM #{table} WHERE "
       out << "# params: #{params.map { |v| v || 'NULL' }.join(', ')}"
-      out << "# max_cost: 2000" # Too little to scan even the filler rows.
+      out << "# max_cost: #{ceiling}" # Too little to scan even the filler rows.
       q(out, types, sql + pred, exp)
       q(out, types, sql + full, exp)
     end
@@ -1939,6 +1940,15 @@ def gen_indexed_scalar_aggregate(seed)
              rows.select { |_, k, _| k >= key && k < key + 2 })
   check.call([key], "k = $1 AND v > 0", "k + 1 = #{key + 1} AND v > 0",
              rows.select { |_, k, v| k == key && v && v > 0 })
+
+  # Eight hits. Decoding v fits under 240 units but fetching it through
+  # the earlier-named t_k does not. Compare both mixed and all-NULL inputs.
+  stmt(out, "CREATE INDEX t_kv ON t (k, v DESC NULLS FIRST)")
+  stmt(out, "ANALYZE t")
+  [key, 0].each do |k|
+    check.call([k], "k = $1", "k + 1 = #{k + 1}", rows.select { |_, x, _| x == k },
+               slots: { v: 2 }, ceiling: 240)
+  end
 
   # All entries share bucket and the first three bytes of k. The
   # nullable DESC slot changes the offset of both bare PK components.

@@ -26,11 +26,10 @@ CREATE INDEX o_a_desc ON o (a DESC)
 statement ok
 CREATE INDEX o_ab ON o (a NULLS FIRST, b DESC)
 
-# Filler rows with negative ids (so the `id < N` bounds below still select among them as many rows as
-# the index path does), a = 25 (a value no predicate below tests) and NULL b: they stay out of every
-# bound and sort after every LIMIT window. They make the table large enough that the index bounds' point
-# fetches beat a full scan (cost.md §3 "index_fetch"); ANALYZE lets the one-sided ranges below be
-# estimated selective. The final count includes them.
+# Filler rows with negative ids, a = 25 and NULL b stay outside the
+# secondary bounds and LIMIT windows. Their ids keep the PK ranges broad.
+# ANALYZE makes the selective covered ranges attractive. The final count
+# includes the filler rows.
 statement ok
 INSERT INTO o SELECT -i, 25, NULL, 'p' FROM generate_series(1, 600) AS i
 
@@ -41,7 +40,7 @@ ANALYZE o
 
 # DESC defaults to NULLS FIRST: the index's first entries are the NULL a's (ids 97, 194, ... in PK
 # order), then a = 49 ascending by id.
-# cost: 291
+# cost: 147
 query II nosort
 SELECT id, a FROM o ORDER BY a DESC LIMIT 8
 ----
@@ -63,7 +62,7 @@ NULL
 49
 
 # OFFSET composes with the walk.
-# cost: 321
+# cost: 159
 query II nosort
 SELECT id, a FROM o ORDER BY a DESC LIMIT 3 OFFSET 6
 ----
@@ -88,7 +87,7 @@ SELECT id, a FROM o ORDER BY a DESC NULLS LAST, id LIMIT 3
 49
 
 # Two ordered keys: a ASC NULLS FIRST, b DESC (NULLS FIRST by default) — the o_ab walk.
-# cost: 327
+# cost: 165
 query III nosort
 SELECT id, a, b FROM o ORDER BY a NULLS FIRST, b DESC LIMIT 9
 ----
@@ -123,7 +122,7 @@ NULL
 # --- access bounds over a DESC column -------------------------------------------------------------
 
 # Equality on the DESC column seeks one prefix.
-# cost: 446
+# cost: 230
 query I rowsort
 SELECT id FROM o WHERE a = 7
 ----
@@ -142,7 +141,7 @@ SELECT id FROM o WHERE a = 7
 
 # A range over the DESC column: the byte endpoints swap, and the NULL slot (which sorts FIRST under
 # DESC) stays outside the range.
-# cost: 890
+# cost: 458
 query I rowsort
 SELECT id FROM o WHERE a >= 48
 ----
@@ -171,7 +170,7 @@ SELECT id FROM o WHERE a >= 48
 98
 99
 
-# cost: 446
+# cost: 230
 query I rowsort
 SELECT id FROM o WHERE a < 1
 ----
@@ -188,7 +187,7 @@ SELECT id FROM o WHERE a < 1
 550
 600
 
-# cost: 938
+# cost: 506
 query I rowsort
 SELECT id FROM o WHERE a BETWEEN 20 AND 21
 ----
@@ -219,7 +218,7 @@ SELECT id FROM o WHERE a BETWEEN 20 AND 21
 
 # Equality prefix then a range on the DESC second key (o_ab: a NULLS FIRST, b DESC): the NULL b's
 # sort first in the b slot and are excluded.
-# cost: 119
+# cost: 65
 query II rowsort
 SELECT id, b FROM o WHERE a = 7 AND b > 8
 ----
@@ -231,7 +230,7 @@ SELECT id, b FROM o WHERE a = 7 AND b > 8
 11
 
 # The bound composes with the walk of the same index: a = 7 ORDER BY a NULLS FIRST, b DESC.
-# cost: 150
+# cost: 78
 query II nosort
 SELECT id, b FROM o WHERE a = 7 ORDER BY a NULLS FIRST, b DESC LIMIT 4
 ----
@@ -323,7 +322,7 @@ CREATE TABLE s (x i32 PRIMARY KEY)
 statement ok
 INSERT INTO s VALUES (5), (44)
 
-# cost: 847
+# cost: 433
 query II rowsort
 SELECT s.x, o.id FROM s JOIN o ON o.a = s.x WHERE o.id < 150
 ----

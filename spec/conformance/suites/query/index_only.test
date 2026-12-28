@@ -18,7 +18,7 @@ statement ok
 ANALYZE orders
 
 # Both nullable slots, signed extremes and composite PK suffix.
-# cost: 138
+# cost: 84
 query IIII nosort
 SELECT seq, tenant, k, v FROM orders WHERE k = -2 ORDER BY seq
 ----
@@ -100,7 +100,7 @@ NULL
 # arithmetic is shared but both SUM occurrences owe decimal work.
 # max_cost: 200
 # max_query_memory_bytes: 512
-# cost: 143
+# cost: 89
 query IIIIDD nosort
 SELECT count(*), count(v), min(v), max(v), sum(v), sum(v) FROM orders WHERE k = -2
 ----

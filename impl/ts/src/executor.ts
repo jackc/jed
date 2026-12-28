@@ -418,6 +418,7 @@ import {
   UNIT_GIN_ENTRY,
   UNIT_HASH_BUILD,
   UNIT_HASH_PROBE,
+  UNIT_INDEX_COVER,
   UNIT_INDEX_FETCH,
   UNIT_NESTED_PAIR,
   REPEATED_PROBE_THRESHOLD,
@@ -2944,7 +2945,10 @@ function repeatJoinInner(
   root.logicalRows = root.rows;
   root.units[UNIT_STORAGE_ROW_READ] = reads;
   root.units[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(probe.filterNodes, reads);
-  if (probe.fetchHeight !== null) {
+  if (plan.root.units[UNIT_INDEX_COVER]! > 0n) {
+    // The index descent already repeats with calls. Only hits decode a key.
+    root.units[UNIT_INDEX_COVER] = reads;
+  } else if (probe.fetchHeight !== null) {
     // Only the descent repeats per call. Secondary table pages follow the hit count.
     const perCall = plan.root.units;
     const oldPages = saturatingEstimateMultiply(perCall[UNIT_STORAGE_ROW_READ]!, probe.fetchHeight);
@@ -2956,6 +2960,14 @@ function repeatJoinInner(
     );
   }
   return leafEstimatedPlan(root);
+}
+
+// A repeated search retains its scan's unit even if most probes miss.
+function priceRepeatedProbes(root: PlanEstimate, inner: PlanEstimate, calls: bigint): void {
+  if (calls < REPEATED_PROBE_THRESHOLD) return;
+  const unit = inner.units[UNIT_INDEX_COVER]! > 0n ? UNIT_INDEX_COVER : UNIT_INDEX_FETCH;
+  const hits = inner.units[unit]!;
+  if (hits < calls) addPlanUnit(root, unit, calls - hits);
 }
 
 // Internal selection predicate exported only from this implementation module so the per-core
@@ -6306,7 +6318,10 @@ export class Engine {
     const height = BigInt(store.height());
     const bound = sp.phys.relBounds[0] ?? null;
     const indexFetch = bound !== null && ["index", "gin", "gist", "indexSet"].includes(bound.kind);
-    if (indexFetch) {
+    if (plan.root.units[UNIT_INDEX_COVER]! > 0n) {
+      // The page block covers the interval even when LIMIT cuts the walk short.
+      plan.root.units[UNIT_INDEX_COVER] = cap;
+    } else if (indexFetch) {
       let reduction = saturatingEstimateMultiply(delta, height);
       if (reduction > plan.root.units[UNIT_PAGE_READ]!)
         reduction = plan.root.units[UNIT_PAGE_READ]!;
@@ -6378,6 +6393,8 @@ export class Engine {
     rel: ScopeRel,
     bound: ScanBound | null,
     residual: RExpr | null,
+    plan?: SelectPlan,
+    ordinal = 0,
   ): PlanEstimate {
     const inventory = estimateScanInventory(
       [this.estimateScanCandidate(bound, residual)],
@@ -6385,13 +6402,15 @@ export class Engine {
       this,
       false,
     );
-    return this.scanEstimate(inventory.estimates[0]!, bound, inventory.population);
+    return this.scanEstimate(inventory.estimates[0]!, bound, inventory.population, plan, ordinal);
   }
 
   private scanEstimate(
     estimate: CandidateEstimate,
     bound: ScanBound | null,
     logicalRows: bigint,
+    plan?: SelectPlan,
+    ordinal = 0,
   ): PlanEstimate {
     // A trial owns its units. Its starting population is the complete table,
     // and its fetched rows come from the access, before the logical Filter.
@@ -6399,14 +6418,38 @@ export class Engine {
     units[UNIT_OPERATOR_EVAL] = 0n;
     units[UNIT_ROW_PRODUCED] = 0n;
     const rows = units[UNIT_STORAGE_ROW_READ]!;
-    if (bound?.kind === "index" && bound.index.countOnly) units[UNIT_STORAGE_ROW_READ] = (rows + 31n) / 32n;
+    if (bound?.kind === "index") {
+      const ib = bound.index;
+      if (ib.countOnly) {
+        units[UNIT_PAGE_READ] = estimate.accessPages;
+        units[UNIT_INDEX_FETCH] = 0n;
+        units[UNIT_STORAGE_ROW_READ] = (rows + 31n) / 32n;
+      } else if (ib.endpoint || (plan && this.coveredIndexRead(plan, ordinal, ib.nameKey))) {
+        units[UNIT_PAGE_READ] = estimate.accessPages;
+        units[UNIT_INDEX_FETCH] = 0n;
+        units[UNIT_INDEX_COVER] = rows;
+      }
+    }
     return { rows, logicalRows, units };
   }
 
-  // An unbounded secondary-index ORDER BY walks the index and point-fetches the table.
-  private priceIndexOrder(estimate: PlanEstimate, rel: PlanRel, order: IndexOrder): void {
-    const tableStore = this.estimatorStore(rel.db, rel.tableName);
+  private coveredIndexRead(plan: SelectPlan, ordinal: number, nameKey: string): boolean {
+    const rel = plan.rels[ordinal]!;
+    const mask = plan.relMasks[ordinal];
+    const table = this.lkpTableScoped(rel.db, rel.tableName);
+    return !!table && !!mask && integerCover(table, nameKey, mask) !== null;
+  }
+
+  // The unbounded ordered walk always pays for the entire index up front.
+  private priceIndexOrder(estimate: PlanEstimate, plan: SelectPlan, order: IndexOrder): void {
+    const rel = plan.rels[0]!;
     const indexStore = this.estimatorIndexStore(rel.db, rel.tableName, order.nameKey);
+    if (this.coveredIndexRead(plan, 0, order.nameKey)) {
+      estimate.units[UNIT_PAGE_READ] = BigInt(indexStore.nodeCount());
+      estimate.units[UNIT_INDEX_COVER] = estimate.rows;
+      return;
+    }
+    const tableStore = this.estimatorStore(rel.db, rel.tableName);
     estimate.units[UNIT_PAGE_READ] = saturatingEstimateAdd(
       BigInt(indexStore.nodeCount()),
       saturatingEstimateMultiply(estimate.rows, BigInt(tableStore.height())),
@@ -7314,9 +7357,9 @@ export class Engine {
     if (scopeRel === null) return leafEstimatedPlan(emptyPlanEstimate());
     const inl = sp.phys.relINLBounds[index] ?? null;
     const bound = inl ?? sp.phys.relBounds[index]!;
-    const estimate = this.estimateSelectedScan(scopeRel, bound, accessPredicate(sp));
+    const estimate = this.estimateSelectedScan(scopeRel, bound, accessPredicate(sp), sp, index);
     if (index === 0 && bound === null && sp.phys.indexOrder !== null) {
-      this.priceIndexOrder(estimate, rel, sp.phys.indexOrder);
+      this.priceIndexOrder(estimate, sp, sp.phys.indexOrder);
     }
     // A pushed WHERE filter (planner.md §3.2) runs on every row the access path delivers. Its
     // logical selectivity applies once to the relation's logical population; the delivered rows
@@ -7651,13 +7694,7 @@ export class Engine {
     }
 
     const root = addPlanEstimates(outer.root, inner.root);
-    if (
-      boundByOuter &&
-      outerCalls >= REPEATED_PROBE_THRESHOLD &&
-      inner.root.units[UNIT_INDEX_FETCH]! < outerCalls
-    ) {
-      addPlanUnit(root, UNIT_INDEX_FETCH, outerCalls - inner.root.units[UNIT_INDEX_FETCH]!);
-    }
+    if (boundByOuter) priceRepeatedProbes(root, inner.root, outerCalls);
     root.rows = deliveredRows;
     root.logicalRows = fullLogicalRows;
     let invocations = visitedPairs;
@@ -7795,13 +7832,7 @@ export class Engine {
       outer.nodes[0] = outer.root;
     }
     const root = addPlanEstimates(outer.root, inner.root);
-    if (
-      boundByOuter &&
-      outerCalls >= REPEATED_PROBE_THRESHOLD &&
-      inner.root.units[UNIT_INDEX_FETCH]! < outerCalls
-    ) {
-      addPlanUnit(root, UNIT_INDEX_FETCH, outerCalls - inner.root.units[UNIT_INDEX_FETCH]!);
-    }
+    if (boundByOuter) priceRepeatedProbes(root, inner.root, outerCalls);
     root.rows = deliveredRows;
     root.logicalRows = fullLogicalRows;
     let invocations = visitedPairs;
@@ -7883,9 +7914,9 @@ export class Engine {
       plan = leafEstimatedPlan(coveringGin);
     } else if (priced && shared && sp.pushdown === null) {
       const bound = sp.phys.relBounds[0]!;
-      const scan = this.scanEstimate(priced, bound, shared.population);
+      const scan = this.scanEstimate(priced, bound, shared.population, sp);
       if (bound === null && sp.phys.indexOrder !== null) {
-        this.priceIndexOrder(scan, sp.rels[0]!, sp.phys.indexOrder);
+        this.priceIndexOrder(scan, sp, sp.phys.indexOrder);
       }
       plan = leafEstimatedPlan(scan);
     } else if (sp.rels.length === 0) {
@@ -18522,8 +18553,7 @@ export class Engine {
       }
       if (endpoint.reverse) yield* index.scanRangeRevSteps(built.bound, visit);
       else yield* index.scanRangeSteps(built.bound, visit);
-      const pages = index.height() + rows.length * snap.store(tableName).height();
-      return { rows, pages, slabs: 0, fetches: rows.length };
+      return { rows, pages: index.height(), slabs: 0, fetches: 0 };
     }
     const r = yield* this.indexBoundEntriesSteps(snap, tableName, ib, params, outer, mask, left);
     return {
@@ -33957,6 +33987,12 @@ export class Engine {
         else yield* store.scanRangeSteps(bound, visit);
         return more;
       }.bind(this);
+      const sb = plan.phys.relBounds[0]!;
+      const mask = plan.relMasks[0]!;
+      const indexCover =
+        sb?.kind === "index"
+          ? integerCover(snap.table(plan.rels[0]!.tableName)!, sb.index.nameKey, mask)
+          : null;
       const scanIndex = function* (
         this: Engine,
         nameKey: string,
@@ -33971,6 +34007,11 @@ export class Engine {
         let more = true;
         const visit = function* (this: Engine, entryKey: Uint8Array): Steps<boolean> {
           meter.guard();
+          if (indexCover) {
+            const row = coveredScanRow(entryKey, indexCover, mask, meter);
+            more = yield* processRow(row, true, -1);
+            return more;
+          }
           // A corrupt entry shorter than its components yields an empty storage key (no row).
           const rowKey = indexEntryRowKey(entryKey, prefixLen, suffix) ?? new Uint8Array(0);
           const u = yield* store.getWithUnitsSteps(rowKey, plan.relMasks[0]!);
@@ -34002,7 +34043,6 @@ export class Engine {
 
       let covering = false;
       let materialized = -1;
-      const sb = plan.phys.relBounds[0]!;
       if (sb === null) {
         yield* scanTable(unboundedBound(), plan.phys.pkReverse);
       } else if (sb.kind === "pk") {
@@ -34190,7 +34230,9 @@ export class Engine {
         }
       }
       seen.release(); // the scan ended (memory.md §6.2)
-      if (covering) meter.paths?.record("scan/covering", examined, 0);
+      if (sb?.kind === "index" || sb?.kind === "indexSet")
+        meter.paths?.record(indexCover ? "scan/covering" : "scan/index", examined, examined);
+      else if (covering) meter.paths?.record("scan/covering", examined, 0);
       else meter.paths?.record(sb === null ? "scan/stream" :
         sb.kind === "pk" || sb.kind === "pkSet" ? "scan/range" : "scan/index", examined, materialized);
       const totalWork = meter.accrued - profileStart;
@@ -34396,15 +34438,9 @@ export class Engine {
     return { rows, start: Number(start), end: Number(end), mode: "project" };
   }
 
-  // execIndexOrderScan is the streaming secondary-index-order scan (cost.md §3 "secondary-index
-  // order"): an ORDER BY the PK scan does NOT satisfy but a B-tree index does, with a LIMIT (the gate
-  // — plan.phys.indexOrder non-null). It walks the index store forward in key order, peels the fixed-width
-  // PK suffix off the END of each entry key (the "key-suffix skip"), point-looks-up the row, applies
-  // the residual filter, and STOPS once the LIMIT/OFFSET window is filled — a top-N that elides the
-  // blocking sort (and, for a collated index, the collate units). The index-tree pageRead is charged
-  // up front as the full block (like the streaming PK scan — only the per-row work short-circuits);
-  // each scanned entry then charges its point-lookup's pageRead/valueDecompress + one storageRowRead,
-  // plus rowProduced and projection operator_evals per produced row.
+  // Stream in secondary-index order through LIMIT/OFFSET (cost.md §3).
+  // Charge index pages up front. Decode a covered row from the entry or
+  // use its fixed-width PK suffix for a point lookup, then apply the filter.
   private execIndexOrderScan(
     plan: SelectPlan,
     io: IndexOrder,
@@ -34429,6 +34465,8 @@ export class Engine {
     const snap = this.relationSnap(plan.rels[0]!.db, plan.rels[0]!.tableName);
     const store = snap.store(plan.rels[0]!.tableName);
     const istore = snap.indexStore(io.nameKey);
+    const mask = plan.relMasks[0]!;
+    const cover = integerCover(snap.table(plan.rels[0]!.tableName)!, io.nameKey, mask);
     // Up-front index-tree pageRead (the full block; the index store has no payload, so no slabs).
     meter.charge(COSTS.pageRead * BigInt(istore.nodeCount()));
 
@@ -34440,23 +34478,26 @@ export class Engine {
         plan.distinctOn > 0 ? new DistinctOnRuns(plan.order.slice(0, plan.distinctOn)) : null;
       const visit = function* (this: Engine, ekey: Uint8Array): Steps<boolean> {
           meter.guard(); // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
-          // Peel the fixed-width PK suffix off the END of the index entry key (indexes.md §3): the
-          // entry key is `<index columns> ‖ storage_key`, and storage_key is exactly io.pkWidth bytes.
-          // An entry shorter than the suffix is corrupt: it names no row.
-          if (ekey.length < io.pkWidth)
-            throw engineError("data_corrupted", "an index entry references a stored row");
-          const rowKey = ekey.slice(ekey.length - io.pkWidth);
-          const u = yield* store.getWithUnitsSteps(rowKey, plan.relMasks[0]!);
-          if (u.row === undefined)
-            throw engineError("data_corrupted", "an index entry references a stored row");
-          meter.charge(
-            COSTS.pageRead * BigInt(u.pages) +
-              COSTS.valueDecompress * BigInt(u.slabs) +
-              COSTS.indexFetch +
-              COSTS.storageRowRead,
-          );
+          let row: Row;
+          if (cover) {
+            row = coveredScanRow(ekey, cover, mask, meter);
+            meter.charge(COSTS.storageRowRead);
+          } else {
+            if (ekey.length < io.pkWidth)
+              throw engineError("data_corrupted", "an index entry references a stored row");
+            const rowKey = ekey.slice(ekey.length - io.pkWidth);
+            const u = yield* store.getWithUnitsSteps(rowKey, mask);
+            if (u.row === undefined)
+              throw engineError("data_corrupted", "an index entry references a stored row");
+            meter.charge(
+              COSTS.pageRead * BigInt(u.pages) +
+                COSTS.valueDecompress * BigInt(u.slabs) +
+                COSTS.indexFetch +
+                COSTS.storageRowRead,
+            );
+            row = yield* store.resolveColumnsSteps(u.row, mask);
+          }
           examined++;
-          const row = yield* store.resolveColumnsSteps(u.row, plan.relMasks[0]!);
           if (plan.filter !== null) {
             const before = meter.accrued;
             const keep = yield* evalFilterSteps(plan.filter, row, env, meter);
@@ -34490,6 +34531,7 @@ export class Engine {
         yield* istore.scanRangeSteps(unboundedBound(), visit);
       }
     }
+    meter.paths?.record(cover ? "scan/covering" : "scan/index", examined, examined);
     const totalWork = meter.accrued - profileStart;
     const scanWork = totalWork - filterWork - outputWork;
     const scanNode = selectActualRelNode(plan.rels[0]!);
@@ -35556,11 +35598,11 @@ export class Engine {
     const index = snap.indexStore(ib.nameKey);
     const touched = plan.relMasks[ri]!;
     const cover = integerCover(snap.table(rel.tableName)!, ib.nameKey, touched);
-    // One generator per leaf. For fixed-width hits the logical table
-    // descent always costs the tree height, including a covered hit.
+    // One generator per leaf. Only a fetched hit pays the table descent.
     const readKey = keyChunker(false);
     const fixedCost =
-      COSTS.pageRead * BigInt(store.height()) + COSTS.indexFetch + COSTS.storageRowRead;
+      COSTS.storageRowRead +
+      (cover ? COSTS.indexCover : COSTS.pageRead * BigInt(store.height()) + COSTS.indexFetch);
     const locate = store.indexSlots();
     const spillable = store.anySpillableTouched(touched);
     const width = store.leafKeyLen();
@@ -35741,6 +35783,9 @@ export class Engine {
       nodeCount = r.pages;
       slabs = r.slabs;
       fetches = r.fetches;
+      // All other single-interval B-trees used gatherIndexRowsSteps above.
+      meter.charge(COSTS.indexCover * BigInt(rows.length));
+      meter.paths?.record("scan/covering", rows.length, rows.length);
     } else if (relBound !== null && relBound.kind === "gin") {
       let m: { strategy: GinStrategy; query: RExpr } | null = null;
       if (inl) {
@@ -39039,11 +39084,11 @@ export class Engine {
         covering ||= cover !== null;
         const locate = covering ? null : table.indexSlots();
         const width = table.leafKeyLen();
-        const fetch = BigInt(table.height()) * COSTS.pageRead + COSTS.indexFetch;
+        const read = covering ? COSTS.indexCover : BigInt(table.height()) * COSTS.pageRead + COSTS.indexFetch;
         const readKey = covering ? null : keyChunker(false);
         const hints = covering ? undefined : table.integerIndexHints(width);
         const col = ib.foldColumn!;
-        const unit = fetch + COSTS.storageRowRead + accumulate;
+        const unit = read + COSTS.storageRowRead + accumulate;
         const minimum = built.prefixLen + ib.suffix.length + width;
         const { nodes } = yield* store.foldLeavesMaskedSteps(
           built.bound,
@@ -41987,6 +42032,13 @@ function bindCoveredInteger(parts: IntegerPart[], ib: IndexBound) {
     if (at !== end) throw engineError("data_corrupted", "invalid covering index entry");
     return body < 0 ? null : key.integer(body, ty, width, desc);
   };
+}
+
+function coveredScanRow(key: Uint8Array, parts: IntegerPart[], mask: boolean[], meter: Meter): Row {
+  const row = new Array<Value>(mask.length).fill(nullValue());
+  decodeCoveredRow(key, parts, mask, row);
+  meter.charge(COSTS.indexCover);
+  return row;
 }
 
 function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: boolean[], row: Row): void {
@@ -45586,10 +45638,6 @@ export function estimateScanInventory(
       pointProbes: pkPointProbes(candidate, tableHeight),
       producesRows,
     });
-    if (candidate.bound?.kind === "index" && candidate.bound.index.countOnly) {
-      estimate.units[UNIT_PAGE_READ] = accessPages;
-      estimate.units[UNIT_INDEX_FETCH] = 0n;
-    }
     estimate.empty = empty[i]!;
     return estimate;
   });

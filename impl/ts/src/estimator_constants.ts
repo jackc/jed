@@ -60,7 +60,7 @@ export const ESTIMATOR_ACCESS_PATH_ORDER = [
   "full",
 ] as const;
 
-export const ESTIMATOR_UNIT_COUNT = 36;
+export const ESTIMATOR_UNIT_COUNT = 37;
 export const UNIT_STORAGE_ROW_READ = 0;
 export const UNIT_STATISTICS_VALUE = 1;
 export const UNIT_PAGE_READ = 2;
@@ -97,6 +97,7 @@ export const UNIT_VALUE_BLOCK = 32;
 export const UNIT_ORDER_WORK = 33;
 export const UNIT_STATE_ENTRY = 34;
 export const UNIT_NESTED_PAIR = 35;
+export const UNIT_INDEX_COVER = 36;
 export const ESTIMATOR_UNIT_IDS = [
   "storage_row_read",
   "statistics_value",
@@ -134,6 +135,7 @@ export const ESTIMATOR_UNIT_IDS = [
   "order_work",
   "state_entry",
   "nested_pair",
+  "index_cover",
 ] as const;
 export const ESTIMATOR_UNIT_WEIGHTS = [
   1n,
@@ -172,4 +174,5 @@ export const ESTIMATOR_UNIT_WEIGHTS = [
   1n,
   12n,
   2n,
+  16n,
 ] as const;

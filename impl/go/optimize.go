@@ -395,9 +395,9 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 		if candidate.bound != nil && candidate.bound.index != nil && !rel.isAttachment() {
 			if b := db.exactAggregateBound(plan, rel, candidate.bound.index.nameKey); b != nil {
 				pipeline.bound = &scanBound{index: b}
-				// An operand fold rebuilt from the same predicate still
-				// pays the original scan work. Only COUNT(*) skips fetches.
-				if b.countOnly || candidate.residual != plan.filter {
+				// The pipeline prices the consumer using the original
+				// access pages and rows only for the same predicate.
+				if candidate.residual != plan.filter {
 					pipeline.access = nil
 				}
 			}

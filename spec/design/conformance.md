@@ -865,7 +865,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   spanning the compressed leaf prefix and suffix, a nullable descending
   integer with values beyond ±2⁵³, and both parts of the composite
   primary key that follows it. A cost ceiling below the full scan's
-  row count checks that the selective forms use the index.
+  row count checks that the selective forms use the index. Add a
+  later-named covering index over the same equality prefix and repeat
+  the comparison under a ceiling between decoding and fetching eight
+  hits. The competing indexes must give the same reductions as the scan.
   **interval_set** and
   **bounded_limit** — canonical disjoint
   key intervals and their bounded LIMIT windows match `+ 0` full-scan spellings across PK, ordered

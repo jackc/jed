@@ -214,14 +214,14 @@ EXPLAIN SELECT id FROM p6b_i WHERE x = 1 ORDER BY x
 Filter
 conjuncts=1
 1
-37
+20
 1
 Scan p6b_i
 Index bound: using p6b_i_x; touched=2; ordered: index order: p6b_i_x
 1
-35
+18
 
-# cost: 37
+# cost: 20
 query I nosort
 SELECT id FROM p6b_i WHERE x = 1 ORDER BY x
 ----
@@ -242,7 +242,7 @@ CREATE INDEX a_order ON p6b_o (a)
 statement ok
 INSERT INTO p6b_o VALUES (1, 99)
 
-# At one row the full scan plus unmetered blocking sort remains cheaper.
+# At one row the full scan plus top-K costs less than the covering index walk.
 query ITTII nosort
 EXPLAIN SELECT id FROM p6b_o ORDER BY a LIMIT 1
 ----
@@ -269,7 +269,8 @@ INSERT INTO p6b_o VALUES (2, 98)
 statement ok
 INSERT INTO p6b_o SELECT g, NULL FROM generate_series(1001, 1100) g
 
-# At two real rows plus filler the order-only walk wins; exact cost/name ties retain lowercased a_order.
+# With filler rows, the covered walk wins. One index page and one
+# covered read cost 18 before output. The index name breaks the tie.
 query ITTII nosort
 EXPLAIN SELECT id FROM p6b_o ORDER BY a LIMIT 1
 ----
@@ -277,14 +278,14 @@ EXPLAIN SELECT id FROM p6b_o ORDER BY a LIMIT 1
 Limit
 limit=1
 1
-36
+19
 1
 Scan p6b_o
 Full scan; touched=2; ordered: index order: a_order
 1
-35
+18
 
-# cost: 36
+# cost: 19
 query I nosort
 SELECT id FROM p6b_o ORDER BY a LIMIT 1
 ----

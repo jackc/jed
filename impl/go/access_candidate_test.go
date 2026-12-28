@@ -188,6 +188,9 @@ func TestPipelineInventoryMatchesIndependentPricing(t *testing.T) {
 		"SELECT id FROM choices WHERE k=1 AND k=2",
 		"SELECT id FROM choices WHERE k=NULL AND score<70",
 		"SELECT max(seq), count(seq) FROM choices WHERE k=1 AND score<70",
+		"SELECT count(*) FROM choices WHERE k=1",
+		"SELECT sum(score), max(score) FROM choices WHERE k=1",
+		"SELECT id FROM choices WHERE k=1 LIMIT 3",
 	} {
 		stmt, err := db.parse(sql)
 		if err != nil {

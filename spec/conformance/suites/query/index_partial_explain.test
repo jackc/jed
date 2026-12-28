@@ -81,10 +81,9 @@ Index scan: using ex_live; touched=1
 1
 35
 
-# Filler rows with k <= 10 (outside ex_pos's predicate and the range below) and gone = 1 (outside
-# ex_live's), then ANALYZE: a one-sided range estimates a third of the table without statistics, which
-# a full scan beats once each index fetch is priced; with them `k > 40` is selective enough for the
-# index bound's point fetches to win (cost.md §3 "index_fetch").
+# Filler rows stay outside both partial indexes. Without statistics a
+# one-sided range estimates a third of the table. After ANALYZE the
+# covered k > 40 bound estimates just 36 hits, enough to win.
 statement ok
 INSERT INTO ex SELECT 1000 + g, g % 11, 1 FROM generate_series(1, 600) AS g
 
@@ -101,12 +100,12 @@ EXPLAIN SELECT id FROM ex WHERE k > 40
 Filter
 conjuncts=1
 36
-1297
+685
 1
 Scan ex
 Index bound: using ex_pos; touched=2
 36
-1225
+613
 
 # --- an analyzed table: the predicate's selectivity comes from column statistics -------------------
 

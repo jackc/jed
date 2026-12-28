@@ -21,20 +21,20 @@ statement ok
 CREATE INDEX t_k ON t (k)
 
 # An equality disjunct beside a range.
-# cost: 1523
+# cost: 877
 query I nosort
 SELECT count(*) FROM t WHERE k = 5 AND (k = 1 OR k > 0)
 ----
 38
 
 # Two ranges: the second disjunct has a lower bound and the first has none.
-# cost: 1523
+# cost: 877
 query I nosort
 SELECT count(*) FROM t WHERE k = 5 AND (k < 3 OR k > 4)
 ----
 38
 
-# cost: 1485
+# cost: 839
 query I nosort
 SELECT count(*) FROM t WHERE k = 5 AND (k <= 5 OR k = 9)
 ----
@@ -42,28 +42,28 @@ SELECT count(*) FROM t WHERE k = 5 AND (k <= 5 OR k = 9)
 
 # The conjuncts in the other order, BETWEEN, and a bound equality.
 # params: 5
-# cost: 1561
+# cost: 915
 query I nosort
 SELECT count(*) FROM t WHERE (k BETWEEN 4 AND 6 OR k = 9) AND k = $1
 ----
 38
 
 # The OR still filters: no value satisfies both conjuncts.
-# cost: 1485
+# cost: 839
 query I nosort
 SELECT count(*) FROM t WHERE k = 5 AND (k < 3 OR k > 6)
 ----
 0
 
 # A disjunct that is an equality clipped by a range is not a pure equality either.
-# cost: 1561
+# cost: 915
 query I nosort
 SELECT count(*) FROM t WHERE k = 5 AND ((k = 5 AND k > 2) OR k = 7)
 ----
 38
 
 # A second OR that is all points: the first one is the member's set, and it is dropped.
-# cost: 1637
+# cost: 991
 query I nosort
 SELECT count(*) FROM t WHERE k = 5 AND (k = 1 OR k > 0) AND k IN (5, 6)
 ----
@@ -77,7 +77,7 @@ SELECT count(*) FROM t WHERE k = 5 AND (k = 1 OR k = 5)
 38
 
 # With an array disjunct.
-# cost: 1599
+# cost: 953
 query I nosort
 SELECT count(*) FROM t WHERE k = 5 AND (k = ANY(ARRAY[1, 2]) OR k > 0)
 ----
@@ -170,7 +170,7 @@ statement ok
 INSERT INTO o VALUES (1, 5), (2, 7), (3, 100)
 
 # The equality comes from the outer row, through a secondary index.
-# cost: 3000
+# cost: 1708
 query II rowsort
 SELECT o.id, count(*) FROM o JOIN t ON t.k = o.k AND (t.k = 1 OR t.k > 0) GROUP BY o.id
 ----
@@ -179,7 +179,7 @@ SELECT o.id, count(*) FROM o JOIN t ON t.k = o.k AND (t.k = 1 OR t.k > 0) GROUP 
 2
 38
 
-# cost: 2873
+# cost: 1581
 query II rowsort
 SELECT o.id, count(*) FROM o JOIN t ON t.k = o.k AND (t.k < 6 OR t.k > 90) GROUP BY o.id
 ----

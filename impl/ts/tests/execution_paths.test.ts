@@ -101,6 +101,29 @@ test("GIN integer postings cover the PK through OFFSET with both profiles enable
   db.close();
 });
 
+test("covered B-tree walks report the entries decoded through OFFSET or the endpoint", () => {
+  const db = memDb();
+  const s = db.session({ ...limits, capturePlan: true, capturePaths: true });
+  s.execute("CREATE TABLE t (id i32 PRIMARY KEY, k i32)");
+  s.execute("INSERT INTO t SELECT g, g % 64 FROM generate_series(1,2048) g");
+  s.execute("CREATE INDEX by_k ON t(k)");
+  s.execute("ANALYZE t");
+  for (const [sql, hits] of [
+    ["SELECT id FROM t WHERE k = 1 LIMIT 2 OFFSET 3", 5n],
+    ["SELECT id FROM t ORDER BY k DESC LIMIT 2 OFFSET 3", 5n],
+    ["SELECT min(k) FROM t", 1n],
+  ] as const) {
+    const r = s.query(sql, []);
+    Array.from(r);
+    r.close();
+    const scan = r.stats.paths.find((p) => p.path === "scan/covering");
+    assert.equal(scan?.rows, hits, sql);
+    assert.equal(scan?.materializedRows, hits, sql);
+  }
+  s.close();
+  db.close();
+});
+
 test("exact integer index folds retain no input rows with both profiles enabled", () => {
   const db = memDb();
   const plain = db.session(limits);

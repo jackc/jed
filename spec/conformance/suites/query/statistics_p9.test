@@ -17,9 +17,9 @@ INSERT INTO p9_stats VALUES
   (6, 0, 'ffffff'), (7, 0, 'ggggggg'), (8, 0, 'hhhhhhhh'),
   (9, 1, 'iiiiiiiii'), (10, NULL, NULL)
 
-# Filler rows with NULL skew and label: no predicate below admits them, and they make the table large
-# enough that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"), while the
-# eight zeros stay a large enough share (16%) that the full scan still wins for them after ANALYZE.
+# NULL filler rows make a covered lookup cheaper than a full scan at
+# the default one-hit estimate. The eight zeros still represent 16% of
+# the table, enough for a full scan to win after ANALYZE.
 statement ok
 INSERT INTO p9_stats SELECT g, NULL, NULL FROM generate_series(1001, 1040) g
 
@@ -31,12 +31,12 @@ EXPLAIN SELECT id FROM p9_stats WHERE skew = 0
 Filter
 conjuncts=1
 1
-37
+20
 1
 Scan p9_stats
 Index bound: using p9_stats_skew_idx; touched=2
 1
-35
+18
 
 # Collection is column-selective. For these complete fifty-row populations (forty-one NULLs), skew has
 # two MCVs and label has nine; its C-collation comparison keys average seven bytes.
@@ -71,7 +71,7 @@ false
 2
 0
 
-# The 80% MCV makes a full scan cheaper, while the rare value retains the index path.
+# The eight zeros favor a full scan, while the rare value retains the covered index path.
 query ITTII nosort
 EXPLAIN SELECT id FROM p9_stats WHERE skew = 0
 ----
@@ -93,12 +93,12 @@ EXPLAIN SELECT id FROM p9_stats WHERE skew = 1
 Filter
 conjuncts=1
 1
-37
+20
 1
 Scan p9_stats
 Index bound: using p9_stats_skew_idx; touched=2
 1
-35
+18
 
 # IN de-duplicates canonically, NULL contributes no TRUE rows, and NOT complements inside the
 # nine-row non-NULL population. The NOT BETWEEN NULL case retains the remaining outward bound.

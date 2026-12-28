@@ -98,6 +98,8 @@ pub(crate) fn selectivity_class(class: &str) -> Selectivity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CandidateEstimate {
+    /// The original access pages, before adding possibly saturating table lookups.
+    pub(crate) access_pages: i64,
     pub(crate) rows: i64,
     pub(crate) units: [i64; ESTIMATOR_UNIT_COUNT],
     pub(crate) cost: i64,
@@ -281,6 +283,7 @@ pub(crate) fn estimate_candidate(input: CandidateInputs) -> CandidateEstimate {
             sat_add(total, sat_mul(*count, weight))
         });
     CandidateEstimate {
+        access_pages: input.access_pages.clamp(0, MAX_ESTIMATE),
         rows: output_rows,
         units,
         cost,

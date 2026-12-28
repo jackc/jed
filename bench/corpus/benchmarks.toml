@@ -612,7 +612,7 @@ max = 5100
 # was gathered eagerly, so every admitted row was fetched before LIMIT discarded all but five.
 [[bench]]
 name = "bounded_index_limit"
-description = "Secondary-index range on 100k rows with a compatible ORDER BY and LIMIT 5; stop after five table lookups"
+description = "Secondary-index range on 100k rows with a compatible ORDER BY and LIMIT 5; stop after five covered reads"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT id, x FROM bounded_orders WHERE x BETWEEN $1 AND $2 ORDER BY x LIMIT 5"
@@ -640,7 +640,7 @@ off_min = 64
 off_max = 128
 
 # P6b order-only candidate: no WHERE bound supplies the order, so the planner compares a full scan
-# plus unmetered blocking sort with a secondary-index walk whose LIMIT stops after five lookups.
+# plus unmetered blocking sort with a secondary-index walk whose LIMIT stops after five entries.
 [[bench]]
 name = "order_only_index_limit"
 description = "Order-only secondary-index walk on 100k reverse-PK rows with LIMIT 5"
@@ -15954,6 +15954,56 @@ setup_sql = [
 gen = "int_uniform"
 min = 0
 max = 63
+
+[[bench]]
+name = "indexed_scalar_aggregate_competing_clustered"
+description = "Narrow versus covering index for 128 hits with clustered primary keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(v), sum(v), min(v), max(v) FROM readings WHERE k = $1"
+warmup = 100
+iterations = 10000
+seed = 4382
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO readings SELECT g, (g - 1) / 128, (g - 1) % 128 - 64 + (g - 1) / 128 FROM generate_series(1, 16384) AS g",
+  "CREATE INDEX a_key ON readings (k)",
+  "CREATE INDEX z_cover ON readings (k, v)",
+  "ANALYZE readings"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 127
+
+[[bench]]
+name = "indexed_scalar_aggregate_competing_scattered"
+description = "Narrow versus covering index for 128 hits with scattered primary keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(v), sum(v), min(v), max(v) FROM readings WHERE k = $1"
+warmup = 100
+iterations = 10000
+seed = 4382
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO readings SELECT (g - 1) % 128 * 128 + (g - 1) / 128 + 1, (g - 1) / 128, (g - 1) % 128 - 64 + (g - 1) / 128 FROM generate_series(1, 16384) AS g",
+  "CREATE INDEX a_key ON readings (k)",
+  "CREATE INDEX z_cover ON readings (k, v)",
+  "ANALYZE readings"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 127
 
 [[bench]]
 name = "full_scan_logic_wide"

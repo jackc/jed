@@ -1733,14 +1733,13 @@ impl Engine {
                 && let Some(ScanBound::Index(b)) = &mut candidate.bound
                 && let Some(exact) = exact_aggregate_bound(plan, rel, &b.name_key, self)
             {
-                // Rebuilding from the same WHERE preserves logical scan
-                // work for an operand fold. COUNT(*) skips table fetches.
-                if exact.count_only
-                    || !plan
-                        .filter
-                        .get()
-                        .zip(plan.filter.access())
-                        .is_some_and(|(filter, access)| std::ptr::eq(filter, access))
+                // The complete pipeline prices the scan's actual consumer.
+                // Only a different predicate needs new selectivity work.
+                if !plan
+                    .filter
+                    .get()
+                    .zip(plan.filter.access())
+                    .is_some_and(|(filter, access)| std::ptr::eq(filter, access))
                 {
                     scan = None;
                 }

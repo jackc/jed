@@ -31,7 +31,7 @@ CREATE INDEX r_b_hi ON r (b) WHERE a > 30
 
 # a DESC is NULLS FIRST: the backward walk starts at the NULL group (ids 53, 106, ... ascending),
 # then a = 39 ascending by id.
-# cost: 491
+# cost: 253
 query II nosort
 SELECT id, a FROM r ORDER BY a DESC, id LIMIT 14
 ----
@@ -65,7 +65,7 @@ NULL
 39
 
 # OFFSET composes with the walk; the window starts inside a tie group.
-# cost: 618
+# cost: 312
 query II nosort
 SELECT id, a FROM r ORDER BY a DESC, id LIMIT 5 OFFSET 13
 ----
@@ -81,7 +81,7 @@ SELECT id, a FROM r ORDER BY a DESC, id LIMIT 5 OFFSET 13
 39
 
 # The forward walk also serves a PK tail past the index elements.
-# cost: 176
+# cost: 91
 query II nosort
 SELECT id, a FROM r ORDER BY a, id LIMIT 5
 ----
@@ -121,7 +121,7 @@ NULL
 NULL
 
 # Two elements, both inverted, walk r_ab backward.
-# cost: 213
+# cost: 111
 query III nosort
 SELECT id, a, b FROM r ORDER BY a DESC, b DESC, id LIMIT 6
 ----
@@ -171,7 +171,7 @@ NULL
 # --- with a bound over the same index -------------------------------------------------------------
 
 # A range bound over r_a, walked backward from its high end.
-# cost: 191
+# cost: 106
 query II nosort
 SELECT id, a FROM r WHERE a BETWEEN 10 AND 12 ORDER BY a DESC, id LIMIT 5
 ----
@@ -202,9 +202,9 @@ SELECT id, a FROM r WHERE a IN (3, 17, 30) ORDER BY a DESC, id LIMIT 5
 190
 30
 
-# An equality prefix: the cheaper r_a bound plus a top-k sort wins over r_ab's backward walk (the
-# plan is pinned in query/order_by_index_backward_explain.test).
-# cost: 146
+# The equality on a bounds the backward walk of r_ab. Its key and PK suffix
+# supply all three columns (query/order_by_index_backward_explain.test).
+# cost: 78
 query III nosort
 SELECT id, a, b FROM r WHERE a = 5 ORDER BY a DESC, b DESC, id LIMIT 4
 ----
@@ -224,7 +224,7 @@ SELECT id, a, b FROM r WHERE a = 5 ORDER BY a DESC, b DESC, id LIMIT 4
 # --- a DESC index walked backward for an ASC order ------------------------------------------------
 
 # c ASC is NULLS LAST: the backward walk of c DESC (NULLS FIRST) ends at the NULL group.
-# cost: 211
+# cost: 109
 query II nosort
 SELECT id, c FROM r ORDER BY c, id LIMIT 6
 ----

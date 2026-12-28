@@ -20,8 +20,8 @@ CREATE INDEX o_a_desc ON o (a DESC)
 statement ok
 CREATE INDEX o_ab ON o (a NULLS FIRST, b DESC)
 
-# Filler rows (negative ids, a = 25, NULL b) outside every predicate below, so the index bounds'
-# fetches beat a full scan (cost.md §3 "index_fetch").
+# Negative filler ids with a = 25 and NULL b stay outside the selective
+# ranges. The composite index covers both comparisons and the PK.
 statement ok
 INSERT INTO o SELECT -i, 25, NULL, 'p' FROM generate_series(1, 600) AS i
 
@@ -37,7 +37,7 @@ INSERT INTO f SELECT i, i % 50, i % 13, CASE WHEN i % 7 = 0 THEN 'q' ELSE 'p' EN
 
 # A positive BETWEEN under an index bound: the residual `b = 3` sorts with the bound's two
 # comparisons.
-# cost: 2447
+# cost: 1367
 query I nosort
 SELECT id FROM o WHERE a BETWEEN 5 AND 9 AND b = 3 ORDER BY id
 ----
@@ -49,7 +49,7 @@ SELECT id FROM o WHERE a BETWEEN 5 AND 9 AND b = 3 ORDER BY id
 
 # The other written order: `b = 3`, `a >= 5` and `a <= 9` weigh the same, and the stable sort keeps
 # equal conjuncts in written order, so this chain differs from the one above.
-# cost: 2282
+# cost: 1202
 query I nosort
 SELECT id FROM o WHERE b = 3 AND a BETWEEN 5 AND 9 ORDER BY id
 ----
@@ -60,7 +60,7 @@ SELECT id FROM o WHERE b = 3 AND a BETWEEN 5 AND 9 ORDER BY id
 458
 
 # A LIMIT over the bound: the cap folds the filter selectivities in the sorted order.
-# cost: 884
+# cost: 466
 statement ok
 SELECT id, b FROM o WHERE a BETWEEN 5 AND 9 AND b = 3 LIMIT 2
 
@@ -90,7 +90,7 @@ SELECT count(*) FROM f WHERE a = 4 AND b BETWEEN 2 AND 3
 2
 
 # A heavier conjunct sorts after both halves of the BETWEEN.
-# cost: 8972
+# cost: 4976
 query I nosort
 SELECT count(*) FROM o WHERE id * 2 > 5 AND b BETWEEN 2 AND 3 AND a > 30
 ----

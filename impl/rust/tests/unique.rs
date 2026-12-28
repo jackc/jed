@@ -361,8 +361,7 @@ fn costs_are_unchanged_by_unique() {
             &format!("INSERT INTO t VALUES ({i}, {}, {i})", i % 5),
         );
     }
-    // 60 filler rows (w NULL) so the index bound's point fetch (cost.md §3 "index_fetch") beats
-    // the full scan below.
+    // 60 filler rows (w NULL) keep the full scan expensive.
     run(
         &mut db,
         "INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1060) AS g",
@@ -371,9 +370,9 @@ fn costs_are_unchanged_by_unique() {
     assert_eq!(cost(&mut db, "CREATE UNIQUE INDEX t_w_idx ON t (w)"), 81);
     // INSERT ... VALUES stays zero-cost — the probe is unmetered.
     assert_eq!(cost(&mut db, "INSERT INTO t VALUES (21, 9, 21)"), 16);
-    // The unique index bounds a scan exactly like a plain one: 1 index node + 1 point
-    // lookup + 1 index_fetch (32) + 1 row + 1 filter eval + 1 produced = 37.
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 37);
+    // A unique index covers id like a plain index. One node, one index_cover,
+    // one row read, one filter evaluation and one result row.
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 20);
 }
 
 /// The v6 round-trip: the unique flag survives serialize -> load (and the reloaded

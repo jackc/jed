@@ -465,12 +465,12 @@ EXPLAIN SELECT count(*) FROM sd JOIN sb ON sb.k > sd.x AND sb.k > 38
 Aggregate
 groups=0 aggs=1
 1
-630
+375
 1
 Nested Loop
 inner; on:conjuncts=1
 10
-619
+364
 2
 Scan sd
 Full scan; touched=1
@@ -480,7 +480,7 @@ Full scan; touched=1
 Scan sb
 Index bound: using sb_k; touched=1; filter:conjuncts=1
 15
-526
+271
 
 # --- inside an OR disjunct: the interval set, its cost, and the plan choice ----------------------
 

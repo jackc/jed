@@ -1,0 +1,108 @@
+# The complete SELECT determines whether a secondary B-tree hit is
+# decoded or fetched. Jed-specific plans and units (estimator.md §8.1).
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, query.select, query.set_returning, query.where_eq, query.aggregates, query.index_prefix, query.explain, query.explain_analyze, maintenance.analyze, types.i32, types.i64, expr.arithmetic, harness.params, resource.cost_limit, resource.cost_metering
+
+statement ok
+CREATE TABLE probes (id integer PRIMARY KEY, k integer, v integer, payload integer)
+
+statement ok
+INSERT INTO probes SELECT g, g % 64, g, g FROM generate_series(1,128) g
+
+statement ok
+CREATE INDEX a_key ON probes (k)
+
+statement ok
+CREATE INDEX z_cover ON probes (k, v)
+
+statement ok
+ANALYZE probes
+
+# Both intervals admit two entries. The wider index wins despite its
+# name. One index page plus two decodes and two storage reads costs 35.
+# params: 7
+# max_cost: 50
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT sum(v) FROM probes WHERE k = $1
+----
+0
+Analyze
+cost=38 rows=1
+1
+38
+38
+1
+Aggregate
+groups=0 aggs=1
+1
+38
+38
+2
+Filter
+conjuncts=1
+2
+35
+35
+3
+Scan probes
+Index bound: using z_cover; touched=2
+2
+35
+35
+
+# The unindexed copy requires two table fetches. Both candidates now
+# have the same price and the index name breaks the tie.
+# params: 7
+# max_cost: 100
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT sum(payload) FROM probes WHERE k = $1
+----
+0
+Analyze
+cost=72 rows=1
+1
+72
+72
+1
+Aggregate
+groups=0 aggs=1
+1
+72
+72
+2
+Filter
+conjuncts=1
+2
+69
+69
+3
+Scan probes
+Index bound: using a_key; touched=2
+2
+69
+69
+
+# A covered gather pays the same scan cost, then evaluates the
+# predicate and produces each result row.
+# params: 7
+# max_cost: 50
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT v FROM probes WHERE k = $1
+----
+0
+Analyze
+cost=39 rows=2
+2
+39
+39
+1
+Filter
+conjuncts=1
+2
+39
+39
+2
+Scan probes
+Index bound: using z_cover; touched=2
+2
+35
+35

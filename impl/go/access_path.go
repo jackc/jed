@@ -566,12 +566,13 @@ type indexEqCol struct {
 // each skipped by its self-delimiting encoding so an admitted entry's row-key suffix is recovered
 // past P. An empty eqCols with no range is a FULL partial-index scan (indexes.md §9.2).
 type indexBoundPlan struct {
-	countOnly  bool           // exact interval for a global count(*) (indexes.md §5.1)
-	foldColumn *int           // exact interval with one integer aggregate operand
-	endpoint   *indexEndpoint // covered MIN/MAX probe
-	nameKey    string         // the index store's key — the exact index name
-	eqCols     []indexEqCol
-	rangeType  scalarType // the range column's type (meaningful iff rangeTerms != nil)
+	countOnly   bool            // exact interval for a global count(*) (indexes.md §5.1)
+	foldColumn  *int            // exact interval with one integer aggregate operand
+	foldOperand *coveredOperand // immutable index layout for that operand, nil when fetched
+	endpoint    *indexEndpoint  // covered MIN/MAX probe
+	nameKey     string          // the index store's key — the exact index name
+	eqCols      []indexEqCol
+	rangeType   scalarType // the range column's type (meaningful iff rangeTerms != nil)
 	// rangeColl is the range column's key collation: a collated text column encodes its endpoints
 	// as the column collation's UCA sort key, the stored key form (encoding.md §2.12).
 	rangeColl  *compiledCollation
@@ -2593,7 +2594,7 @@ func (db *engine) indexBoundRows(scope *string, tableName string, ib *indexBound
 		if row == nil {
 			return nil, 0, 0, 0, newError(DataCorrupted, "invalid endpoint index entry")
 		}
-		return []storedRow{row}, pages + snap.store(tableName).Height(), 0, 1, nil
+		return []storedRow{row}, pages, 0, 0, nil
 	}
 	entries, pages, slabs, fetches, err := db.indexBoundEntries(scope, tableName, ib, params, outer, mask, left)
 	if err != nil {

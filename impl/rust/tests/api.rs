@@ -879,9 +879,30 @@ fn execution_paths_index_integer_fold() {
         let path = stats.paths.iter().find(|p| p.path == name).expect(&sql);
         assert_eq!((path.rows, path.materialized_rows), (32, 0));
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
-        costs.push(stats.actual_cost);
+        costs.push((stats.actual_cost, stats.plan[0].estimated_cost));
     }
-    assert_eq!(costs[0], costs[1]);
+    assert!(costs[0].0 < costs[1].0);
+    assert_eq!(costs[1].0 - costs[0].0, costs[1].1 - costs[0].1);
+    for (sql, visited) in [
+        ("SELECT min(a) FROM t WHERE k=1", 1),
+        ("SELECT id FROM t WHERE k=1 LIMIT 3", 3),
+        ("SELECT id FROM t ORDER BY k, a DESC NULLS FIRST LIMIT 3", 3),
+    ] {
+        let mut rows = s.query(sql, &[]).unwrap();
+        let values = rows.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        assert_eq!(values.len(), visited);
+        let stats = rows.stats();
+        let path = stats
+            .paths
+            .iter()
+            .find(|p| p.path == "scan/covering")
+            .expect(sql);
+        assert_eq!(
+            (path.rows, path.materialized_rows),
+            (visited as i64, visited as i64)
+        );
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+    }
     s.execute("ROLLBACK", &[]).unwrap();
 }
 

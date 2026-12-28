@@ -1479,6 +1479,28 @@ func (c *deferredCursor) close() {
 	c.rows = nil
 }
 
+// Both streaming walks consume an index key in place. Give the
+// consumer its own row since a DISTINCT run may retain the last one.
+func (store *tableStore) streamIndexRow(entry, pk []byte, parts []integerKeyPart, touched []bool, m *costMeter) (storedRow, error) {
+	if parts != nil {
+		row := decodeCoveredRow(entry, parts, touched, make(storedRow, len(touched)))
+		if row == nil {
+			return nil, newError(DataCorrupted, "invalid covering index entry")
+		}
+		m.Charge(costs.IndexCover)
+		return row, nil
+	}
+	row, ok, pages, slabs, err := store.GetWithUnits(pk, touched)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, newError(DataCorrupted, "an index entry references a stored row")
+	}
+	m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch)
+	return row, nil
+}
+
 func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costMeter, params []Value, dest *typedRelation) (selectResult, error) {
 	profileStart := meter.Accrued
 	var filterWork, distinctWork, outputWork int64
@@ -1776,6 +1798,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	}
 
 	// A backward secondary-index walk (indexes.md §11.1) over a compatible index bound.
+	var cover []integerKeyPart
 	reverseIndex := plan.phys.indexOrder != nil && plan.phys.indexOrder.reverse
 	scanIndexInterval := func(nameKey string, b keyBound, prefixLen int, suffix []keySlot, charge bool) (bool, error) {
 		istore := snap.indexStore(nameKey)
@@ -1794,15 +1817,14 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if err := meter.Step(); err != nil {
 				return false, err
 			}
-			rowKey := indexEntryRowKey(ekey, prefixLen, suffix)
-			row, ok, pages, slabs, err := store.GetWithUnits(rowKey, plan.relMasks[0])
+			var rowKey []byte
+			if cover == nil {
+				rowKey = indexEntryRowKey(ekey, prefixLen, suffix)
+			}
+			row, err := store.streamIndexRow(ekey, rowKey, cover, plan.relMasks[0], meter)
 			if err != nil {
 				return false, err
 			}
-			if !ok {
-				return false, newError(DataCorrupted, "an index entry references a stored row")
-			}
-			meter.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch)
 			keepGoing, err = visitRow(row, true, -1)
 			return keepGoing, err
 		}
@@ -1849,6 +1871,8 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		}
 	case sb.index != nil:
 		b, prefixLen, empty := db.buildIndexBound(sb.index, params, env.outer, nil)
+		def, _ := snap.table(plan.rels[0].tableName)
+		cover = integerCover(def, sb.index.nameKey, plan.relMasks[0])
 		if !empty {
 			if _, err := scanIndexInterval(sb.index.nameKey, b, prefixLen, sb.index.suffix, true); err != nil {
 				return selectResult{}, err
@@ -1975,6 +1999,8 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	if db.paths != nil {
 		if ginKey != nil {
 			db.paths.add("scan/covering", scanned, 0, -1)
+		} else if cover != nil {
+			db.paths.add("scan/covering", scanned, scanned, -1)
 		} else if gin != nil {
 			db.paths.add("scan/index", scanned, ginMaterialized, -1)
 		} else if sb != nil && (sb.index != nil || sb.indexSet != nil || sb.gin != nil) {
@@ -2126,12 +2152,12 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 // execIndexOrderScan is the streaming secondary-index-order scan (cost.md §3 "secondary-index
 // order"): an ORDER BY the PK scan does NOT satisfy but a B-tree index does, with a LIMIT (the gate
 // — plan.indexOrder non-nil). It walks the index store forward in key order (or backward by tie
-// group for a reverse order — walkIndexReverseGrouped, indexes.md §11.1), peels the fixed-width
-// PK suffix off the END of each entry key (the "key-suffix skip"), point-looks-up the row, applies
+// group for a reverse order — walkIndexReverseGrouped, indexes.md §11.1), decodes covered rows
+// or looks them up by their fixed-width PK suffix, applies
 // the residual filter, and STOPS once the LIMIT/OFFSET window is filled — a top-N that elides the
 // blocking sort (and, for a collated index, the collate units). The index-tree page_read is charged
 // up front as the full block (like the streaming PK scan — only the per-row work short-circuits);
-// each scanned entry then charges its point-lookup's page_read/value_decompress + one
+// each scanned entry then charges its covered decode or point lookup plus one
 // storage_row_read, plus row_produced and projection operator_evals per produced row.
 func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *evalEnv, meter *costMeter) (selectResult, error) {
 	profileStart := meter.Accrued
@@ -2139,6 +2165,8 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 	snap := db.relationSnap(plan.rels[0].db, plan.rels[0].tableName)
 	store := snap.store(plan.rels[0].tableName)
 	istore := snap.indexStore(io.nameKey)
+	def, _ := snap.table(plan.rels[0].tableName)
+	cover := integerCover(def, io.nameKey, plan.relMasks[0])
 	// Up-front index-tree page_read (the full block; the index store has no payload, so no slabs).
 	meter.Charge(costs.PageRead * int64(istore.NodeCount()))
 
@@ -2161,14 +2189,11 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 			if len(ekey) >= io.pkWidth {
 				rowKey = ekey[len(ekey)-io.pkWidth:]
 			}
-			row, ok, n, sl, err := store.GetWithUnits(rowKey, plan.relMasks[0])
+			row, err := store.streamIndexRow(ekey, rowKey, cover, plan.relMasks[0], meter)
 			if err != nil {
 				return false, err
 			}
-			if !ok {
-				return false, newError(DataCorrupted, "an index entry references a stored row")
-			}
-			meter.Charge(costs.PageRead*int64(n) + costs.ValueDecompress*int64(sl) + costs.IndexFetch + costs.StorageRowRead)
+			meter.Charge(costs.StorageRowRead)
 			scanned++
 			row, err = store.resolveColumns(row, plan.relMasks[0])
 			if err != nil {
@@ -2232,7 +2257,11 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 			return selectResult{}, err
 		}
 	}
-	db.paths.add("scan/index", scanned, scanned, -1)
+	if cover != nil {
+		db.paths.add("scan/covering", scanned, scanned, -1)
+	} else {
+		db.paths.add("scan/index", scanned, scanned, -1)
+	}
 	db.explainActual.selection(scanned, passed+duplicates)
 	if plan.distinctOn > 0 {
 		db.explainActual.output("Distinct", passed)
@@ -3219,8 +3248,14 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 			return nil, err
 		}
 	}
-	meter.Charge(costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
-	db.paths.add("scan/row", int64(len(rows)), -1, -1)
+	if sb != nil && sb.index != nil && sb.index.endpoint != nil {
+		hits := int64(len(rows))
+		meter.Charge(costs.IndexCover * hits)
+		db.paths.add("scan/covering", hits, hits, -1)
+	} else {
+		meter.Charge(costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
+		db.paths.add("scan/row", int64(len(rows)), -1, -1)
+	}
 	src := &scanSource{rows: rows, nodeCount: nodeCount}
 	// The relation's pushed WHERE conjuncts (planner.md §3.2) run on each admitted row, after its
 	// storage_row_read and before it is admitted to the join: a failing row never enters it.

@@ -63,6 +63,14 @@ func (db *engine) exactAggregateBound(p *selectPlan, rel scopeRel, name string) 
 			return nil
 		}
 		b.countOnly, b.foldColumn = foldColumn == nil, foldColumn
+		// Schema and the touched mask belong to this plan. The same
+		// layout proves coverage for pricing and decodes every binding.
+		if foldColumn != nil {
+			if parts := integerCover(rel.table, name, p.relMasks[0]); parts != nil {
+				operand := bindCoveredOperand(parts, n, *foldColumn)
+				b.foldOperand = &operand
+			}
+		}
 		return b
 	}
 	return nil
@@ -236,26 +244,19 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 			}
 		}
 	}
-	var operand coveredOperand
+	operand := ib.foldOperand
 	if b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, nil); !empty {
 		snap := db.relationSnap(rel.db, rel.tableName)
-		store, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
-		width := table.shape.keyLen
+		store := snap.indexStore(ib.nameKey)
+		read := costs.IndexCover
+		var width int
 		var locate func([]byte) (*pnode, int, error)
-		if !ib.countOnly {
-			def, _ := snap.table(rel.tableName)
-			if cover := integerCover(def, ib.nameKey, p.relMasks[0]); cover != nil {
-				fixed := len(ib.eqCols)
-				if len(ib.rangeTerms) != 0 {
-					fixed++ // the range is confined to the present tag
-				}
-				operand = bindCoveredOperand(cover, fixed, *ib.foldColumn)
-			}
-			if operand.width == 0 {
-				locate = table.integerIndexSlots(width)
-			}
+		if !ib.countOnly && operand == nil {
+			table := snap.store(rel.tableName)
+			width = table.shape.keyLen
+			locate = table.integerIndexSlots(width)
+			read = int64(table.Height())*costs.PageRead + costs.IndexFetch
 		}
-		fetch := int64(table.Height())*costs.PageRead + costs.IndexFetch
 		visit := func(leaf *pnode, first, last int) (int, error) {
 			if ib.countOnly {
 				if err := m.Checkpoint(); err != nil {
@@ -269,7 +270,7 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 			}
 			var keys keyChunk
 			c := *ib.foldColumn
-			unit := fetch + costs.StorageRowRead + accumulate
+			unit := read + costs.StorageRowRead + accumulate
 			for start := first; start < last; start += 32 {
 				if err := m.Checkpoint(); err != nil {
 					return 0, err
@@ -280,7 +281,7 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 					var x int64
 					var present bool
 					var err error
-					if operand.width != 0 {
+					if operand != nil {
 						x, present, err = operand.read(leaf, i)
 					} else {
 						key := ib.packedRowKey(leaf, i, prefix, width)
@@ -319,7 +320,7 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 	}
 	if ib.countOnly {
 		db.paths.add("scan/covering", count, 0, 0)
-	} else if operand.width != 0 {
+	} else if operand != nil {
 		db.paths.add("scan/covering", count, 0, -1)
 	} else {
 		db.paths.add("scan/index", count, 0, -1)
@@ -577,8 +578,12 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 	index, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
 	def, _ := db.lkpTableScoped(rel.db, rel.tableName)
 	parts := integerCover(def, ib.nameKey, touched)
-	height := table.Height()
-	locate := table.rows.indexSlots(table.leafSrc())
+	read := costs.IndexCover
+	var locate func([]byte) (*pnode, int, error)
+	if parts == nil {
+		read = int64(table.Height())*costs.PageRead + costs.IndexFetch
+		locate = table.rows.indexSlots(table.leafSrc())
+	}
 	unitCols := spillUnitCols(table.colTypes, touched)
 	m.Charge(int64(index.OverlapNodeCount(b)) * costs.PageRead)
 	var rejected, visited, materialized int64
@@ -588,7 +593,7 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 		if err := m.Step(); err != nil {
 			return false, err
 		}
-		pages, slabs := height, 0
+		pages, slabs := 0, 0
 		if (parts != nil || direct) && scratch == nil {
 			scratch = make(storedRow, len(touched))
 		}
@@ -642,7 +647,7 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 				}
 			}
 		}
-		m.Charge(int64(pages)*costs.PageRead + int64(slabs)*costs.ValueDecompress + costs.IndexFetch + costs.StorageRowRead)
+		m.Charge(int64(pages)*costs.PageRead + int64(slabs)*costs.ValueDecompress + read + costs.StorageRowRead)
 		if pushed != nil {
 			keep, err := pushed.evalFilter(row, env, m)
 			if err != nil {

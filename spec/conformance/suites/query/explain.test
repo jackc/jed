@@ -20,8 +20,7 @@ INSERT INTO t VALUES (1, 10, 'a')
 statement ok
 INSERT INTO t VALUES (2, 20, 'b')
 
-# Filler rows with NULL v that no predicate below admits: they make the table large enough that the
-# index bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+# The NULL filler rows make the covered equality cheaper than scanning the table.
 statement ok
 INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1030) g
 
@@ -75,12 +74,12 @@ EXPLAIN SELECT v FROM t WHERE v = 10
 Filter
 conjuncts=1
 1
-37
+20
 1
 Scan t
 Index bound: using t_v_idx; touched=1
 1
-35
+18
 
 # A bind parameter renders symbolically as $N (plan-only — the value is never bound).
 query ITTII nosort
@@ -90,12 +89,12 @@ EXPLAIN SELECT v FROM t WHERE v = $1
 Filter
 conjuncts=1
 1
-37
+20
 1
 Scan t
 Index bound: using t_v_idx; touched=1
 1
-35
+18
 
 # ORDER BY on a non-key column needs a Sort node above the scan.
 query ITTII nosort

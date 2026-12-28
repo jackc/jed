@@ -1,6 +1,6 @@
-# LIMIT streaming over bounded access paths (cost.md §3): the access gather/order remains exact, but
-# table fetch/filter/project work stops once OFFSET+LIMIT survivors are known. Cost pins distinguish
-# this from eager bounded materialization; result rows remain PostgreSQL-comparable.
+# LIMIT streaming over bounded access paths (cost.md §3). Decoding or
+# fetching, filtering and projection stop at OFFSET + LIMIT survivors.
+# The result rows remain PostgreSQL-comparable.
 # requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gin_index, ddl.gist_index, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.limit, query.offset, query.point_lookup, query.index_range, query.or_in_point_lookup, query.interval_set, query.gin_scan, query.gist_scan, query.limit_short_circuit, query.order_by_pk_scan, query.order_by_index_scan, query.bounded_limit_streaming, types.i32, types.array, types.range, func.array_containment, func.range_constructors, func.range_operators, resource.cost_metering
 
 statement ok
@@ -41,8 +41,9 @@ SELECT id FROM t WHERE x >= 20 AND keep = 1 ORDER BY x LIMIT 2 OFFSET 1
 5
 7
 
-# Non-unique index ties retain their storage-key (PK) tie-break while the bounded walk stops.
-# cost: 73
+# The index supplies both x and the PK tie-break. The two hits cost
+# one page + 2 × (17 scan + 1 filter + 1 output) = 39.
+# cost: 39
 query I nosort
 SELECT id FROM t WHERE x = 20 ORDER BY x LIMIT 2
 ----
@@ -100,8 +101,8 @@ SELECT id FROM t WHERE x < 20 OR x >= 60 LIMIT 1
 ----
 2
 
-# A maximal equality prefix plus trailing range on a composite index uses the same bounded walk
-# that satisfies the exact multi-column ORDER BY. Row-key recovery must skip every index component.
+# The equality prefix and trailing range share the walk that provides
+# the requested order. Decode id from the suffix after both slots.
 statement ok
 CREATE TABLE m (id i32 PRIMARY KEY, a i32, b i32)
 
@@ -111,16 +112,15 @@ CREATE INDEX m_ab ON m (a, b)
 statement ok
 INSERT INTO m VALUES (1, 1, 10), (2, 1, 20), (3, 1, 30), (4, 1, 40), (5, 2, 20)
 
-# Filler rows with NULL a and b: the equality prefix and range below never admit them. They make the
-# table large enough that the index bound's point fetches beat a full scan (cost.md §3
-# "index_fetch").
+# NULL filler rows stay outside the range and make the covered walk
+# cheaper than a full scan.
 statement ok
 INSERT INTO m SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
 
 statement ok
 ANALYZE m
 
-# cost: 77
+# cost: 43
 query I nosort
 SELECT id FROM m WHERE a = 1 AND b >= 20 ORDER BY a, b LIMIT 2
 ----

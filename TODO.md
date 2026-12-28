@@ -270,7 +270,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   nullable index slots and composite primary-key suffixes.
 - [x] Cost grouping by key and selector before dimension joins for
   [conditional exact sums](spec/design/planner.md).
-- [ ] Check repeated dimension joins, covering reads and top-K replacements against
+- [x] Measure covered and fetched B-tree reads across fan-out and locality,
+  and price direct integer decodes in the [shared schedule](spec/design/cost.md).
+- [ ] Check repeated dimension joins and top-K replacements against
   paired controls. Recheck crossover points on Go and Rust before changing prices.
 - [x] **Runtime query-compilation investigation.** → [investigation](spec/design/query-compilation-investigation.md), [experiment contract](spec/design/execution-specialization-experiments.md), [Go results](bench/go-specialization/README.md)
   - [ ] **Rust cached typed programs** — [proposal](spec/design/rust-expression-specialization.md).

@@ -44,7 +44,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.id = t.d
 3
 3
 
-# cost: 43
+# cost: 26
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.n = t.d
 ----
@@ -118,7 +118,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.d > t.n
 
 # --- integer source of another width (no conversion needed) --------------------------------------
 
-# cost: 117
+# cost: 66
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.n = t.big
 ----

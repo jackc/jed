@@ -63,12 +63,12 @@ EXPLAIN SELECT id FROM items WHERE cat = $1
 Filter
 conjuncts=1
 1
-38
+20
 1
 Scan items
 Index bound: using items_cat; touched=2
 1
-36
+18
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE cat = 70
@@ -77,21 +77,21 @@ EXPLAIN SELECT id FROM items WHERE cat = 70
 Filter
 conjuncts=1
 1
-38
+20
 1
 Scan items
 Index bound: using items_cat; touched=2
 1
-36
+18
 
 # params: 70
-# cost: 38
+# cost: 20
 query I nosort
 SELECT id FROM items WHERE cat = $1
 ----
 70
 
-# cost: 38
+# cost: 20
 query I nosort
 SELECT id FROM items WHERE cat = 70
 ----
@@ -119,12 +119,12 @@ EXPLAIN SELECT id FROM items WHERE cat > $1
 Filter
 conjuncts=1
 50
-1851
+951
 1
 Scan items
 Index bound: using items_cat; touched=2
 50
-1751
+851
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE cat > 500
@@ -133,12 +133,12 @@ EXPLAIN SELECT id FROM items WHERE cat > 500
 Filter
 conjuncts=1
 50
-1851
+951
 1
 Scan items
 Index bound: using items_cat; touched=2
 50
-1751
+851
 
 # A NULL key proves no row.
 # params: NULL
@@ -617,12 +617,12 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = $1)
 Delete items
 -
 10
-543
+525
 1
 Filter
 conjuncts=1
 10
-383
+365
 2
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=1
@@ -636,12 +636,12 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = 70)
 Delete items
 -
 10
-543
+525
 1
 Filter
 conjuncts=1
 10
-383
+365
 2
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=1
@@ -722,28 +722,28 @@ EXPLAIN ANALYZE INSERT INTO picked SELECT id FROM items WHERE cat = $1
 ----
 0
 Analyze
-cost=54 rows=1
+cost=36 rows=1
 1
-54
-54
+36
+36
 1
 Insert picked
 -
 1
-54
-54
+36
+36
 2
 Filter
 conjuncts=1
 1
-38
-38
+20
+20
 3
 Scan items
 Index bound: using items_cat; touched=2
 1
-36
-36
+18
+18
 
 statement ok
 DELETE FROM picked
@@ -753,28 +753,28 @@ EXPLAIN ANALYZE INSERT INTO picked SELECT id FROM items WHERE cat = 70
 ----
 0
 Analyze
-cost=54 rows=1
+cost=36 rows=1
 1
-54
-54
+36
+36
 1
 Insert picked
 -
 1
-54
-54
+36
+36
 2
 Filter
 conjuncts=1
 1
-38
-38
+20
+20
 3
 Scan items
 Index bound: using items_cat; touched=2
 1
-36
-36
+18
+18
 
 # A subquery in an INSERT ... VALUES slot is planned with the bound value too: the scalar subquery
 # scans items for the most-common value, as its literal twin does, instead of probing items_cat

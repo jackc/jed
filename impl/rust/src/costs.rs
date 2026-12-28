@@ -58,6 +58,7 @@ pub struct CostSchedule {
     pub order_work: i64,
     pub state_entry: i64,
     pub nested_pair: i64,
+    pub index_cover: i64,
 }
 
 /// The canonical cost schedule — weights accrued per unit during query execution.
@@ -98,4 +99,5 @@ pub const COSTS: CostSchedule = CostSchedule {
     order_work: 1,
     state_entry: 12,
     nested_pair: 2,
+    index_cover: 16,
 };
