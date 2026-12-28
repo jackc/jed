@@ -8056,26 +8056,49 @@ func resolveUnfetched(ty colType, u *unfetchedValue, fetch func(pageRef) ([]byte
 			return Value{}, err
 		}
 		return valueFromPayload(ty, payload)
-	case tagInlineComp:
-		payload, err := lz4Decompress(u.Comp, int(u.RawLen))
+	case tagInlineComp, tagExternalComp:
+		// A string carrier takes an owned copy in valueFromPayload, so
+		// neither temporary buffer has to escape the read. Keep larger
+		// values and decoders that may share their input out of the pool.
+		var buf *compressedScratch
+		var raw, chain []byte
+		if stringPayload(ty) && u.RawLen <= decodePreallocCap && u.StoredLen <= decodePreallocCap {
+			buf = compressedScratchPool.Get().(*compressedScratch)
+			defer compressedScratchPool.Put(buf)
+			raw, chain, sink = buf.raw, buf.chain, buf.visited[:0]
+		}
+		comp := u.Comp
+		if u.Form == tagExternalComp {
+			var err error
+			comp, err = readOverflowChainInto(chain, u.first(), int(u.StoredLen), fetch, pcap, &sink)
+			if err != nil {
+				return Value{}, err
+			}
+			if buf != nil {
+				buf.chain = comp
+			}
+		}
+		payload, err := lz4DecompressInto(raw, comp, int(u.RawLen))
 		if err != nil {
 			return Value{}, err
 		}
-		return valueFromPayload(ty, payload)
-	case tagExternalComp:
-		comp, err := readOverflowChain(u.first(), int(u.StoredLen), fetch, pcap, &sink)
-		if err != nil {
-			return Value{}, err
-		}
-		payload, err := lz4Decompress(comp, int(u.RawLen))
-		if err != nil {
-			return Value{}, err
+		if buf != nil {
+			buf.raw = payload
 		}
 		return valueFromPayload(ty, payload)
 	default:
 		return Value{}, newError(DataCorrupted, "invalid unfetched value form")
 	}
 }
+
+// No reference to a page, snapshot or caller survives returning this
+// bounded scratch to the pool. A large chain can outgrow visited locally.
+type compressedScratch struct {
+	raw, chain []byte
+	visited    [8]uint32
+}
+
+var compressedScratchPool = sync.Pool{New: func() any { return new(compressedScratch) }}
 
 // resolveUnfetchedSelf resolves a deferred value FROM ITS OWN CARRIED HANDLES — the B4
 // demand-fault backstop (bplus-reshape.md §5/§6): the evaluator's column access calls this when
@@ -8832,7 +8855,14 @@ func decodeDecimalBody(buf []byte, pos *int, mode decodeMode) (Value, error) {
 // and chains via nextPage (0 terminates). Every visited page is appended to *visited (the free-list
 // reachability walk). fetch returns a page's full block by index.
 func readOverflowChain(first pageRef, length int, fetch func(pageRef) ([]byte, error), pcap pageCap, visited *[]uint32) ([]byte, error) {
-	out := make([]byte, 0, min(length, decodePreallocCap))
+	return readOverflowChainInto(nil, first, length, fetch, pcap, visited)
+}
+
+func readOverflowChainInto(out []byte, first pageRef, length int, fetch func(pageRef) ([]byte, error), pcap pageCap, visited *[]uint32) ([]byte, error) {
+	if initial := min(length, decodePreallocCap); cap(out) < initial {
+		out = make([]byte, 0, initial)
+	}
+	out = out[:0]
 	if err := walkOverflowChain(first, length, fetch, pcap, visited, func(slab []byte) { out = append(out, slab...) }); err != nil {
 		return nil, err
 	}

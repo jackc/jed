@@ -436,7 +436,10 @@ contract, because it decides what a statement reserves:
   length once per group, including when a page dictionary represents
   repeated keys. Charge [hash work](cost.md) per surviving row, even for
   repeats and after hand-over. NULL and empty text are distinct keys with
-  zero payload.
+  zero payload. For [large keys](large-values.md#17-grouping-on-stored-text)
+  this includes equality across inline and out-of-line representations.
+  An index can retain a reference to the owned representative, avoiding
+  a second full copy without changing logical reservations.
 - *Stored byte key.* For a direct base-table grouping key, admit an ordinary
   `bytes(n)` or `varbytes` body with class equality, including a component of
   a tuple. This includes registered types with the same representation and

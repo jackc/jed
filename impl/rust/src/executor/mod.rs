@@ -422,11 +422,14 @@ pub(crate) enum Emitter {
     },
 }
 
-/// Whether an [`Emitter::Buffer`] row still needs projecting on emission (spec/design/streaming.md §4).
+/// Projection at buffer or spool emission (spec/design/streaming.md §4).
 #[derive(Clone, Copy)]
 pub(crate) enum EmitMode {
     /// Evaluate the projection list against the buffer row (charging projection `operator_eval`s).
     Project,
+    /// The spool already owns every column in projection order. Move the
+    /// row at the ordinary projection checkpoint without cloning values.
+    MoveColumns,
     /// The buffer row is already the projected output (DISTINCT pre-projected for its dedup key).
     Identity,
 }

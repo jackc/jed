@@ -1064,7 +1064,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			for j, c := range gset.keyCols {
 				var err error
-				if c < len(mask) {
+				if c < len(mask) && reuse[c] {
+					keys[j], err = scratch.read(n, i, c)
+				} else if c < len(mask) {
 					keys[j], err = n.colAtResolved(i, c)
 				} else {
 					keys[j], err = plan.groupExprs[c-len(mask)].eval(scratch.vals, env, meter)

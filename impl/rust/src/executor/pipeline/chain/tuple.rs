@@ -164,6 +164,27 @@ impl TupleIndex {
         budget: &mut Budget,
         meter: &Meter,
     ) -> std::result::Result<usize, ()> {
+        if let [Key::Text(c, values)] = self.columns.as_slice()
+            && let Some(s) = text[*c]
+        {
+            let payload = s.len() as i64;
+            budget.decoration_payload += payload;
+            *pending += key_meter::hash_work(payload) * COSTS.hash_key;
+            let hash = match self
+                .positions
+                .probe_text(s, |at| values[at].as_deref() == Some(s))
+            {
+                Ok(at) => return Ok(at),
+                Err(hash) => hash,
+            };
+            let at = self.len;
+            if !budget.groups(meter, at as i64 + 1, payload) {
+                return Err(());
+            }
+            self.positions.insert(hash, at);
+            self.retain(integer, text, bytes, fixed);
+            return Ok(at);
+        }
         if let Some((key, payload)) = self.compact_key(&integer, text, bytes, pending) {
             budget.decoration_payload += payload;
             *pending += key_meter::hash_work(payload) * COSTS.hash_key;

@@ -3528,7 +3528,7 @@ impl Engine {
                         EmitMode::Project => {
                             ReadAhead::for_site(None, &plan.projections, self.host_registry())
                         }
-                        EmitMode::Identity => None,
+                        EmitMode::MoveColumns | EmitMode::Identity => None,
                     };
                     let mut out = Vec::new();
                     for k in 0..remaining {
@@ -3571,6 +3571,10 @@ impl Engine {
                         }
                         let o = match mode {
                             EmitMode::Identity => row,
+                            EmitMode::MoveColumns => {
+                                meter.guard()?;
+                                row
+                            }
                             EmitMode::Project => plan
                                 .projections
                                 .iter()
@@ -3695,7 +3699,7 @@ impl Engine {
                         }
                         out
                     }
-                    EmitMode::Project => {
+                    EmitMode::Project | EmitMode::MoveColumns => {
                         let base = EvalEnv {
                             exec: self,
                             params,
@@ -4754,8 +4758,8 @@ impl<'a> GroupTable<'a> {
             return spill.put(&refs, state);
         }
         let gi = match self.index.get(keys, &self.groups) {
-            Some(g) => g,
-            None => {
+            Ok(g) => g,
+            Err(key) => {
                 let entry = self.base + keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
                 if self.bounded {
                     // The bounded table reserves what it measures (memory.md §6.6).
@@ -4765,7 +4769,7 @@ impl<'a> GroupTable<'a> {
                         .reserve(meter, crate::memsize::entry_bytes(keys))?;
                 }
                 let g = self.groups.len();
-                self.index.insert(keys, g);
+                self.index.insert(key, g);
                 self.groups.push((
                     std::mem::take(keys),
                     plan.agg_specs

@@ -737,3 +737,33 @@ over a table whose large values are all corrupt on disk raise `XX001` exactly wh
 a value and succeed when none does, a correlated subquery whose bound reads the column raises it at
 the scan, and the same queries return identical rows and costs on resident
 and on disk-read rows. The query-memory corpus pins the charge.
+
+## 17. Grouping on stored text
+
+For a direct text key, a scan may borrow an inline body or resolve a
+compressed or external body into temporary storage. A predicate and
+group key on the same column can share the fully resolved body for
+that input record. Invalidate the reference on every advance, including
+after a rejected row. Apply the existing
+touch and fault rules, including page integrity, chain length and
+[block decoding](../fileformat/lz4.md#3-the-decoder). Compare the resolved
+text. Equal bodies can have different physical representations. Empty text
+and NULL are separate groups.
+
+The lookup may reject candidates using length or a part of the key.
+Confirm equality over the complete body before merging groups. Bound the
+work of collisions on deliberately similar inputs, for example by switching
+to a keyed hash of the full body after a bounded number of candidates.
+Private lookup order cannot affect the first representative, group order,
+errors or spill. Own each admitted body until the last consumer releases
+it. A [projecting spool](streaming.md) can transfer an owned row
+directly when all its columns are already in output order. This still
+performs the ordinary projection checkpoint on emission. Never keep
+a reference into a released page or reusable decode buffer.
+
+Retain the [scan and decompression charges](cost.md) on the touched
+columns. Charge grouping on the full logical UTF-8 length of **each**
+surviving key. Preserve [group and output reservations](memory.md#54-lanes),
+spill and cancellation checkpoints even when the physical evaluation
+shares a body between the representative, index and output. Bound temporary
+storage independently of the number of input rows.

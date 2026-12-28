@@ -6817,6 +6817,51 @@ seed = 4819
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "text_group_filtered"
+description = "Read the same long text in a prefix predicate and a grouping key"
+dataset = "text"
+kind = "query"
+sql = "SELECT count(*) FROM (SELECT body, count(*) AS n FROM docs WHERE body LIKE 'a%' GROUP BY body) s"
+warmup = 1
+iterations = 5
+seed = 4831
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_group_shared_ends"
+description = "Group repeated long keys differing only in four middle bytes"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM (SELECT body, count(*) AS n FROM long_keys GROUP BY body) s"
+warmup = 1
+iterations = 10
+seed = 4829
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS long_keys",
+  "CREATE TABLE long_keys (id integer PRIMARY KEY, body text)",
+  "INSERT INTO long_keys SELECT g, repeat('abc',1536) || (g%1024+1000)::text || repeat('東京',768) FROM generate_series(1,4096) g"
+]
+
+[[bench]]
+name = "text_group_repeated"
+description = "Group 4096 rows with 31 repeated compressed bodies and NULL"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM (SELECT body, count(*) AS n FROM long_keys GROUP BY body) s"
+warmup = 1
+iterations = 20
+seed = 4830
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS long_keys",
+  "CREATE TABLE long_keys (id integer PRIMARY KEY, body text)",
+  "INSERT INTO long_keys SELECT g, CASE WHEN g%32=0 THEN NULL ELSE (g%32)::text || repeat('abc東京',1024) END FROM generate_series(1,4096) g"
+]
+
+[[bench]]
 name = "text_union"
 description = "UNION of 5k long-text bodies with themselves (both inputs deduplicated by body)"
 dataset = "text"

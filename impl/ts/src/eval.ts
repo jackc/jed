@@ -4233,10 +4233,15 @@ export function quantifiedCmp3(op: BinaryOp, x: Value, e: Value): ThreeValued {
 // pattern must not end with escape character") — data-dependent, since an earlier mismatch
 // returns false first.
 export function likeMatch(subject: string, pattern: string): boolean {
-  if (pattern.length >= 2 && pattern.startsWith("%") && pattern.endsWith("%")) {
-    const literal = pattern.slice(1, -1);
-    if (!literal.includes("%") && !literal.includes("_") && !literal.includes("\\"))
-      return subject.includes(literal);
+  // A literal comparison needs no array of the subject's code points.
+  const leading = pattern.startsWith("%");
+  const trailing = pattern.endsWith("%");
+  const literal = pattern.slice(leading ? 1 : 0, trailing ? -1 : undefined);
+  if (!literal.includes("%") && !literal.includes("_") && !literal.includes("\\")) {
+    if (leading && trailing) return subject.includes(literal);
+    if (leading) return subject.endsWith(literal);
+    if (trailing) return subject.startsWith(literal);
+    return subject === literal;
   }
   const s = Array.from(subject);
   const p = Array.from(pattern);

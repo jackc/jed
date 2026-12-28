@@ -30,9 +30,41 @@ test("LZ4 encoder matches the pinned vectors", () => {
   }
 });
 
+// Exercise every short-copy boundary, including unaligned source and
+// destination words, overlaps and long runs ending mid-period. These
+// legal blocks need not be ones the canonical encoder would produce.
+test("LZ4 matches repeat the entire preceding period", () => {
+  const prefix = Array.from({ length: 37 }, (_, i) => 13 + 5 * i);
+  for (const offset of [1, 2, 3, 4, 5, 7, 8, 9, 14, 31, 37]) {
+    for (const size of [4, 5, 6, 7, 8, 9, 18, 19, 31, 32, 33, 274, 1049]) {
+      const block = [0xf0 | Math.min(size - 4, 15), prefix.length - 15, ...prefix, offset, 0];
+      if (size >= 19) {
+        let extra = size - 19;
+        while (extra >= 255) {
+          block.push(255);
+          extra -= 255;
+        }
+        block.push(extra);
+      }
+      block.push(0x10, 0xff);
+      const expected = [...prefix];
+      for (let i = 0; i < size; i++) expected.push(expected[expected.length - offset]!);
+      expected.push(0xff);
+      const actual = lz4Decompress(Uint8Array.from(block), expected.length);
+      assert.deepEqual(actual, Uint8Array.from(expected), `offset ${offset}, size ${size}`);
+    }
+  }
+});
+
 test("malformed LZ4 blocks are data_corrupted", () => {
   const cases: [string, number[], number][] = [
     ["truncated literals", [0x50], 5],
+    ["truncated literal extension", [0xf0, 0xff], 270],
+    ["truncated offset", [0x10, 0x61, 0x01], 5],
+    ["truncated match extension", [0x1f, 0x61, 0x01, 0x00, 0xff], 275],
+    ["missing final token", [0x40, 1, 2, 3, 4, 4, 0], 8],
+    ["short match too long", [0x44, 1, 2, 3, 4, 4, 0, 0], 11],
+    ["overlap too long", [0x2f, 1, 2, 2, 0, 13, 0], 33],
     ["zero offset", [0x14, 0x61, 0x00, 0x00, 0x00], 10],
     ["offset beyond prefix", [0x14, 0x61, 0x05, 0x00, 0x00], 10],
     ["output overflow", [0x1f, 0x61, 0x01, 0x00, 0xff, 0xff, 0x00], 4],

@@ -719,6 +719,12 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   and materialized projections against an aggregate with a true FILTER
   and independently rendered groups. Exercise lexical order, signed
   division, case conversion, reader predicates and forced spill.
+  **long_text_group** checks direct grouping on long text against the
+  same text concatenated with an empty string and independent groups
+  by exact content. Include shared prefixes and suffixes, empty and NULL
+  values, mixed storage forms, repeated keys after filtering and spill.
+  Compare literal LIKE patterns to escaped equivalents on the same
+  grouping key and check prefix, suffix and exact matches independently.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

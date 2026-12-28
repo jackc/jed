@@ -64,13 +64,16 @@ export function chargeSortKeys(
   for (const k of order) chargeSortKey(m, row[k.idx]!, k.collation);
 }
 
-// chargeHashKey charges one key value a grouping, dedup, or partition table receives: hash_key per
-// payload byte.
-export function chargeHashKey(m: Meter, v: Value): void {
-  const units = hashKeyCost(hashWork(payloadBytes(v)));
-  if (units === 0n) return;
-  m.charge(units);
-  m.guard();
+// Return the measured payload so a new group can reserve the same bytes
+// without a second scan of a long UTF-8 key.
+export function chargeHashKey(m: Meter, v: Value): number {
+  const bytes = payloadBytes(v);
+  const units = hashKeyCost(hashWork(bytes));
+  if (units !== 0n) {
+    m.charge(units);
+    m.guard();
+  }
+  return bytes;
 }
 
 // chargeHashKeys charges a row's key values, in key order.

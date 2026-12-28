@@ -32,6 +32,18 @@ The third uses nullable fixed and variable keys together, a filter, COUNT
 of a key and an integer SUM. Check first occurrences and NULL groups
 separately in the corpus. Record native profiles outside timed calls.
 
+### Long stored text
+
+Compare `text_group_by` (5,000 distinct values of 1,000–16,000 characters)
+with `text_group_filtered` (predicate and grouping on the same body),
+`text_group_repeated` (32 groups including NULL) and
+`text_group_shared_ends` (1,024 equal-length keys differing only in
+the middle). The latter two generate 4,096 rows in scratch tables.
+Check the inner group's cardinality and the full UTF-8 hash charges
+with native profiles. Run `text_scan`, `text_point_read`, `text_distinct`
+and `text_union` alongside them to separate improvements in
+[shared decoding](../fileformat/lz4.md#3-the-decoder) from grouping.
+
 ### Join and reuse diagnostics
 
 Pair `hash_join_where` with `hash_join_equijoin` to measure the same

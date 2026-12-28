@@ -98,7 +98,8 @@ fn corrupt(msg: &str) -> EngineError {
 pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
     // No block expands more than 255x (a match-length extension byte adds at most 255 bytes), so
     // this is raw_len for any valid block and keeps a corrupt raw_len from sizing the buffer.
-    let mut out = Vec::with_capacity(raw_len.min(255 * comp.len() + 16));
+    let bound = comp.len().saturating_mul(255).saturating_add(16);
+    let mut out = Vec::with_capacity(raw_len.min(bound));
     let mut i = 0usize;
     let n = comp.len();
     loop {
@@ -108,6 +109,25 @@ pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
         let token = comp[i];
         i += 1;
         let mut lit = (token >> 4) as usize;
+        // A short, non-overlapping sequence fits two constant-sized
+        // copies. The input guard covers up to 14 literals, two offset
+        // bytes and a following token. The destination needs space for
+        // at most 14 + 18 bytes. Truncate
+        // each speculative tail before the next match can refer to it.
+        let code = (token & 0x0f) as usize;
+        if lit < 15 && code < 15 && n - i >= 17 && raw_len - out.len() >= 32 {
+            let d = u16::from_le_bytes([comp[i + lit], comp[i + lit + 1]]) as usize;
+            let start = out.len() + lit;
+            if d >= 18 && d <= start {
+                out.extend_from_slice(&comp[i..i + 16]);
+                out.truncate(start);
+                let from = start - d;
+                out.extend_from_within(from..from + 18);
+                out.truncate(start + MIN_MATCH + code);
+                i += lit + 2;
+                continue;
+            }
+        }
         if lit == 15 {
             loop {
                 if i >= n {
@@ -115,16 +135,16 @@ pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
                 }
                 let b = comp[i];
                 i += 1;
-                lit += b as usize;
+                lit = lit.saturating_add(b as usize);
                 if b != 255 {
                     break;
                 }
             }
         }
-        if i + lit > n {
+        if lit > n - i {
             return Err(corrupt("truncated compressed block"));
         }
-        if out.len() + lit > raw_len {
+        if lit > raw_len - out.len() {
             return Err(corrupt("decompressed length overflow"));
         }
         out.extend_from_slice(&comp[i..i + lit]);
@@ -140,7 +160,7 @@ pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
         if offset == 0 || offset > out.len() {
             return Err(corrupt("invalid match offset"));
         }
-        let mut ml = (token & 0x0F) as usize;
+        let mut ml = code;
         if ml == 15 {
             loop {
                 if i >= n {
@@ -148,14 +168,14 @@ pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
                 }
                 let b = comp[i];
                 i += 1;
-                ml += b as usize;
+                ml = ml.saturating_add(b as usize);
                 if b != 255 {
                     break;
                 }
             }
         }
-        ml += MIN_MATCH;
-        if out.len() + ml > raw_len {
+        ml = ml.saturating_add(MIN_MATCH);
+        if ml > raw_len - out.len() {
             return Err(corrupt("decompressed length overflow"));
         }
         // An overlapping match (offset < length) replicates the run byte by byte ascending (lz4.md
@@ -304,6 +324,32 @@ mod tests {
         for src in cases {
             let comp = compress(&src);
             assert_eq!(decompress(&comp, src.len()).unwrap(), src);
+        }
+    }
+
+    #[test]
+    fn short_copy_boundaries() {
+        // Construct legal sequences even for alignments that our
+        // encoder would turn into a longer match.
+        let seed = b"abcdefghijklmnopqrstuv";
+        for literal in 0..=15 {
+            for offset in [1, 7, 17, 18, 19, 24] {
+                for length in [4, 17, 18, 19] {
+                    let mut comp = Vec::new();
+                    emit_sequence(&mut comp, seed, 22, 4);
+                    emit_sequence(&mut comp, &seed[..literal], offset, length);
+                    emit_last_literals(&mut comp, &[0xfa; 32]);
+                    let mut expected = seed.to_vec();
+                    expected.extend_from_slice(&seed[..4]);
+                    expected.extend_from_slice(&seed[..literal]);
+                    for _ in 0..length {
+                        expected.push(expected[expected.len() - offset]);
+                    }
+                    expected.extend_from_slice(&[0xfa; 32]);
+                    assert_eq!(decompress(&comp, expected.len()).unwrap(), expected);
+                    assert!(decompress(&comp, expected.len() - 1).is_err());
+                }
+            }
         }
     }
 

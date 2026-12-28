@@ -116,9 +116,20 @@ func lz4CompressInto[S ~string | ~[]byte](out []byte, table *lz4Table, src S) []
 
 // lz4Decompress decodes comp to exactly rawLen bytes or fails data_corrupted (lz4.md §3).
 func lz4Decompress(comp []byte, rawLen int) ([]byte, error) {
-	// No block expands more than 255x (a match-length extension byte adds at most 255 bytes), so this
-	// is rawLen for any valid block and keeps a corrupt rawLen from sizing the buffer.
-	out := make([]byte, 0, min(rawLen, 255*len(comp)+16))
+	return lz4DecompressInto(nil, comp, rawLen)
+}
+
+// The caller owns out and must not alias comp. Only bytes produced by
+// this block may supply a match, even if the buffer has been used before.
+func lz4DecompressInto(out, comp []byte, rawLen int) ([]byte, error) {
+	if rawLen < 0 || uint64(rawLen) > 255*uint64(len(comp))+16 {
+		return nil, newError(DataCorrupted, "decompressed length mismatch")
+	}
+	// Grow large outputs only as the block actually produces their bytes.
+	if initial := min(rawLen, decodePreallocCap); cap(out) < initial {
+		out = make([]byte, 0, initial)
+	}
+	out = out[:0]
 	i := 0
 	n := len(comp)
 	for {
@@ -128,6 +139,24 @@ func lz4Decompress(comp []byte, rawLen int) ([]byte, error) {
 		token := comp[i]
 		i++
 		lit := int(token >> 4)
+		ml := int(token & 0x0F)
+		// Short tokens dominate mildly compressible input. Two fixed
+		// copies cover up to 14 literals and a 16-byte match. Any extra
+		// bytes are inside rawLen and never part of the decoded prefix.
+		pos := len(out)
+		if lit < 15 && ml <= 16-lz4MinMatch && n-i >= 16 && min(rawLen, cap(out))-pos >= 30 {
+			offset := int(binary.LittleEndian.Uint16(comp[i+lit:]))
+			start := pos + lit
+			if offset >= 16 && offset <= start {
+				dst := out[:start+16]
+				copy(dst[pos:pos+16], comp[i:i+16])
+				from := start - offset
+				copy(dst[start:start+16], dst[from:from+16])
+				out = dst[:start+ml+lz4MinMatch]
+				i += lit + 2
+				continue
+			}
+		}
 		if lit == 15 {
 			for {
 				if i >= n {
@@ -135,16 +164,19 @@ func lz4Decompress(comp []byte, rawLen int) ([]byte, error) {
 				}
 				b := comp[i]
 				i++
+				if int(b) > rawLen-lit {
+					return nil, newError(DataCorrupted, "decompressed length overflow")
+				}
 				lit += int(b)
 				if b != 255 {
 					break
 				}
 			}
 		}
-		if i+lit > n {
+		if lit > n-i {
 			return nil, newError(DataCorrupted, "truncated compressed block")
 		}
-		if len(out)+lit > rawLen {
+		if lit > rawLen-len(out) {
 			return nil, newError(DataCorrupted, "decompressed length overflow")
 		}
 		out = append(out, comp[i:i+lit]...)
@@ -152,7 +184,7 @@ func lz4Decompress(comp []byte, rawLen int) ([]byte, error) {
 		if i == n {
 			break // a literals-only tail ends the block
 		}
-		if i+2 > n {
+		if n-i < 2 {
 			return nil, newError(DataCorrupted, "truncated compressed block")
 		}
 		offset := int(binary.LittleEndian.Uint16(comp[i:]))
@@ -160,7 +192,6 @@ func lz4Decompress(comp []byte, rawLen int) ([]byte, error) {
 		if offset == 0 || offset > len(out) {
 			return nil, newError(DataCorrupted, "invalid match offset")
 		}
-		ml := int(token & 0x0F)
 		if ml == 15 {
 			for {
 				if i >= n {
@@ -168,20 +199,26 @@ func lz4Decompress(comp []byte, rawLen int) ([]byte, error) {
 				}
 				b := comp[i]
 				i++
+				if int(b) > rawLen-ml {
+					return nil, newError(DataCorrupted, "decompressed length overflow")
+				}
 				ml += int(b)
 				if b != 255 {
 					break
 				}
 			}
 		}
-		ml += lz4MinMatch
-		if len(out)+ml > rawLen {
+		if ml > rawLen-len(out)-lz4MinMatch {
 			return nil, newError(DataCorrupted, "decompressed length overflow")
 		}
+		ml += lz4MinMatch
+		// Each full copy doubles the initialized run, so the next copy
+		// starts at the same phase even when the match overlaps itself.
 		from := len(out) - offset
-		for k := 0; k < ml; k++ {
-			// Byte-by-byte ascending: an overlapping match replicates the run (lz4.md §3).
-			out = append(out, out[from+k])
+		for ml > 0 {
+			count := min(ml, len(out)-from)
+			out = append(out, out[from:from+count]...)
+			ml -= count
 		}
 	}
 	if len(out) != rawLen {

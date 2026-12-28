@@ -61,3 +61,35 @@ func TestLZ4MalformedBlocksAreDataCorrupted(t *testing.T) {
 		}
 	}
 }
+
+// Exercise both sides of the fixed-copy bounds with a nonempty reusable
+// destination. The encoder need not produce every legal match alignment.
+func TestLZ4ReusableShortSequences(t *testing.T) {
+	t.Parallel()
+	const prefix = "abcdefghijklmnop"
+	const tail = "0123456789abcdefghijklmn"
+	scratch := bytes.Repeat([]byte{0xff}, 96)
+	for lit := 0; lit <= 15; lit++ {
+		for offset := 1; offset <= 20; offset++ {
+			for match := 4; match <= 19; match++ {
+				block := lz4EmitSequence(nil, prefix, 16, 4)
+				block = lz4EmitSequence(block, tail[:lit], offset, match)
+				block = lz4EmitLastLiterals(block, tail)
+				want := []byte(prefix + prefix[:4] + tail[:lit])
+				for range match {
+					want = append(want, want[len(want)-offset])
+				}
+				want = append(want, tail...)
+				got, err := lz4DecompressInto(scratch, block, len(want))
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("literal=%d offset=%d match=%d: %q, %v", lit, offset, match, got, err)
+				}
+			}
+		}
+	}
+	// A legal-looking offset into a previous block cannot supply a match.
+	bad := lz4EmitLastLiterals(lz4EmitSequence(nil, "", 16, 4), tail+tail)
+	if _, err := lz4DecompressInto(scratch, bad, 4+2*len(tail)); err == nil || !strings.Contains(err.Error(), "XX001") {
+		t.Fatalf("expected an invalid match offset, got %v", err)
+	}
+}

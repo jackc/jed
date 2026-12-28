@@ -36876,6 +36876,7 @@ export class Engine {
             let kn = Number.NaN;
             let kv: Value | null = null;
             let tuple: Value[] | null = null;
+            let measured: number | undefined;
             if (plan.groupExprs.length !== 0 || gset.keyCols.length > 1) {
               for (const c of keyReads) {
                 if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
@@ -36895,8 +36896,12 @@ export class Engine {
               else tuple = keys;
             } else if (readKeyValue) {
               // Text can be deferred. The integer slot reader reserves NaN and infinity.
-              kv = colAtNow(n, i, keyCol) ?? (yield* readLeafColumnSteps(n, i, keyCol));
-              if (kv.kind === "text" || kv.kind === "decimal" || kv.kind === "host") chargeHashKey(meter, kv);
+              // A predicate can already own the resolved overflow body.
+              kv = reuse[keyCol]
+                ? (scratch.readNow(n, i, keyCol) ?? (yield* scratch.readSteps(n, i, keyCol)))
+                : (colAtNow(n, i, keyCol) ?? (yield* readLeafColumnSteps(n, i, keyCol)));
+              if (kv.kind === "text" || kv.kind === "decimal" || kv.kind === "host")
+                measured = MEMORY_VALUE + chargeHashKey(meter, kv);
             } else {
               kn = colNumSlot(n, i, keyCol);
               if (Number.isNaN(kn)) kv = colAt(n, i, keyCol);
@@ -36958,7 +36963,7 @@ export class Engine {
               spilled.states.set(
                 k,
                 encodeBlockingAccs([], accs),
-                previous === undefined ? keyBytes(keys) : 0,
+                previous === undefined ? (measured ?? keyBytes(keys)) : 0,
                 packedStateBytes(accs),
               );
               if (settle && meter.accrued !== foldStart) foldLive += meter.accrued - foldStart;
@@ -36972,11 +36977,12 @@ export class Engine {
               : ki === null ? nullGi : (index.get(ki) ?? -1);
             if (gi < 0) {
               const keys = tuple ?? [kv ?? keyValue(BigInt(kn))];
-              const entry = groupBase + keyBytes(keys);
+              const size = measured ?? keyBytes(keys);
+              const entry = groupBase + size;
               if (bounded) {
                 if (!charge.tryReserveDirect(entry)) rejected = true;
               } else if (charge.active()) {
-                charge.reserve(meter, entryBytes(keys));
+                charge.reserve(meter, MEMORY_ENTRY + size);
               }
               gi = groups.length;
               if (!Number.isNaN(kn)) indexN.set(kn, gi);

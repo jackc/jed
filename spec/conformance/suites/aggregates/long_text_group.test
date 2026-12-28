@@ -1,0 +1,81 @@
+# Group identity depends on every byte of the resolved text.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.table_alias, query.derived_table, query.group_by, query.aggregates, query.order_by, query.order_by_expr, query.where_eq, query.comparison_order, query.limit, expr.arithmetic, expr.like, query.logical_connectives, expr.text_concat, cast.operator, types.i32, types.text, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE bodies (id integer PRIMARY KEY, body text, pad text)
+
+# Identical text may have a different disposition when other fields are large.
+# Preserve both the first representative and the distinction between NULL and empty.
+statement ok
+INSERT INTO bodies VALUES
+(1,repeat('abc',500),NULL),
+(2,NULL,NULL),
+(3,'',NULL),
+(4,repeat('abc',500),repeat('x',1400)),
+(5,repeat('abc',499)||'abd',NULL),
+(6,NULL,repeat('x',13000)),
+(7,'',NULL)
+
+# max_cost: 50000
+# max_query_memory_bytes: 131072
+query IIII nosort
+SELECT min(id),length(body),count(*),count(body) FROM bodies GROUP BY body ORDER BY min(id)
+----
+1
+1500
+2
+2
+2
+NULL
+2
+0
+3
+0
+2
+2
+5
+1500
+1
+1
+
+# Each long body has the same byte length, beginning and end. Revisit all
+# the keys after a crowded lookup bucket has switched to full comparisons.
+statement ok
+CREATE TABLE labels (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO labels SELECT g,repeat('abc',512)||(100+g%32)::text||repeat('東京',512) FROM generate_series(1,128) g
+
+# max_cost: 500000
+# max_query_memory_bytes: 1048576
+query I nosort
+SELECT count(*) FROM (SELECT body,count(*) AS n FROM labels GROUP BY body) s
+----
+32
+
+# max_cost: 500000
+# max_query_memory_bytes: 1048576
+query IIIII nosort
+SELECT count(*),min(n),max(n),sum(first_id),sum(width) FROM
+(SELECT body,count(*) AS n,min(id) AS first_id,length(body) AS width FROM labels GROUP BY body) s
+----
+32
+4
+4
+528
+82016
+
+# max_cost: 500000
+# max_query_memory_bytes: 1048576
+query III nosort
+SELECT min(id),max(id),count(body) FROM labels WHERE id>32 AND body LIKE 'abc%' GROUP BY body ORDER BY min(id) LIMIT 3
+----
+33
+97
+3
+34
+98
+3
+35
+99
+3

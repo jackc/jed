@@ -117,6 +117,7 @@ export function lz4Decompress(comp: Uint8Array, rawLen: number): Uint8Array {
   // would decode past it cannot reach rawLen and is caught below.
   const limit = Math.min(rawLen, 255 * comp.length + 16);
   const out = new Uint8Array(limit);
+  const words = new DataView(out.buffer);
   let o = 0; // bytes decoded so far
   let i = 0;
   const n = comp.length;
@@ -136,7 +137,13 @@ export function lz4Decompress(comp: Uint8Array, rawLen: number): Uint8Array {
     }
     if (i + lit > n) throw corrupt("truncated compressed block");
     if (o + lit > limit) throw corrupt("decompressed length overflow");
-    out.set(comp.subarray(i, i + lit), o);
+    // A sequence often has no literals or only a few. Avoid allocating
+    // a subarray for every token in a block of short matches.
+    if (lit < 15) {
+      for (let k = 0; k < lit; k++) out[o + k] = comp[i + k]!;
+    } else {
+      out.set(comp.subarray(i, i + lit), o);
+    }
     o += lit;
     i += lit;
     if (i === n) break; // a literals-only tail ends the block
@@ -157,11 +164,27 @@ export function lz4Decompress(comp: Uint8Array, rawLen: number): Uint8Array {
     ml += MIN_MATCH;
     if (o + ml > limit) throw corrupt("decompressed length overflow");
     const from = o - offset;
-    for (let k = 0; k < ml; k++) {
-      // Byte-by-byte ascending: an overlapping match replicates the run (lz4.md §3).
-      out[o] = out[from + k]!;
-      o++;
+    if (ml <= 8 && offset >= 4) {
+      // Both unaligned words lie inside the match. The first write
+      // also supplies any new bytes the second read might need.
+      words.setUint32(o, words.getUint32(from));
+      if (ml > 4) words.setUint32(o + ml - 4, words.getUint32(from + ml - 4));
+    } else if (ml < 32) {
+      for (let k = 0; k < ml; k++) out[o + k] = out[from + k]!;
+    } else if (offset === 1) {
+      out.fill(out[from]!, o, o + ml);
+    } else {
+      // Copy one period, then double the produced prefix. Every read
+      // uses already decoded bytes, even for an overlapping run.
+      let copied = Math.min(offset, ml);
+      out.copyWithin(o, from, from + copied);
+      while (copied < ml) {
+        const size = Math.min(copied, ml - copied);
+        out.copyWithin(o + copied, o, o + size);
+        copied += size;
+      }
     }
+    o += ml;
   }
   if (o !== rawLen) throw corrupt("decompressed length mismatch");
   return out;

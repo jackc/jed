@@ -1852,6 +1852,13 @@ is the negation. Unlike `IN`/`BETWEEN`, `LIKE` is **not** desugared — it is a 
 operator (one `[[operator]]` catalog row, `name = "like"`, text×text → boolean,
 `null = "propagates"`) with a dedicated resolved node and a hand-written matcher.
 
+For a literal with at most one `%` at either end and no other wildcard
+or escape, the matcher can use equality, prefix, suffix or substring
+comparison on the original text. This applies after any escape rewrite
+and case conversion. Keep the normal operator charge. A prefix test on a
+large value needs no array of code points. The matcher must still preserve
+the data-dependent escape errors below for general patterns.
+
 - **Text only.** Both operands must be `text` (a single-quoted string literal stays text); a
   non-text operand (`5 LIKE '5'`) has no operator, **42883** — `compare.toml` lists only text×text for the
   pattern operator, exactly like the text comparisons. NULL on either side yields NULL

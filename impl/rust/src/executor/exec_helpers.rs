@@ -110,56 +110,53 @@ pub(crate) fn group_lane_key(v: &Value) -> Option<i64> {
 }
 
 // One index holds the key type of this grouping lane. Text equality is
-// exact under every collation. Borrow each probe and own only new keys.
+// exact under every collation. Only the group owns the key body.
 #[derive(Default)]
 pub(crate) struct LaneGroupIndex {
     tuples: RowIndex,
     words: HashMap<i64, usize>,
-    text: HashMap<String, usize>,
     null: Option<usize>,
 }
 
+pub(crate) enum NewGroup {
+    Null,
+    Word(i64),
+    Hashed(u64),
+}
+
 impl LaneGroupIndex {
-    // Decimal and binary keys use the canonical row index. Only the
-    // word and text representations have dedicated single-key maps.
-    fn single(keys: &[Value]) -> Option<&Value> {
-        match keys {
-            [key @ (Value::Null | Value::Text(_))] => Some(key),
-            [key] if group_lane_key(key).is_some() => Some(key),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn get(&self, keys: &[Value], groups: &[(Row, Vec<Acc>)]) -> Option<usize> {
-        if let Some(key) = Self::single(keys) {
-            match key {
-                Value::Text(s) => self.text.get(s).copied(),
-                _ => match group_lane_key(key) {
-                    Some(k) => self.words.get(&k).copied(),
-                    None => self.null,
-                },
+    pub(crate) fn get(
+        &self,
+        keys: &[Value],
+        groups: &[(Row, Vec<Acc>)],
+    ) -> std::result::Result<usize, NewGroup> {
+        if let [key] = keys {
+            if matches!(key, Value::Null) {
+                return self.null.ok_or(NewGroup::Null);
             }
-        } else {
-            self.tuples
-                .find(self.tuples.hash(keys.iter()), |i| groups[i].0 == keys)
+            if let Value::Text(s) = key {
+                return self
+                    .tuples
+                    .probe_text(s, |at| groups[at].0[0] == *key)
+                    .map_err(NewGroup::Hashed);
+            }
+            if let Some(k) = group_lane_key(key) {
+                return self.words.get(&k).copied().ok_or(NewGroup::Word(k));
+            }
         }
+        let hash = self.tuples.hash(keys.iter());
+        self.tuples
+            .find(hash, |i| groups[i].0 == keys)
+            .ok_or(NewGroup::Hashed(hash))
     }
 
-    pub(crate) fn insert(&mut self, keys: &[Value], group: usize) {
-        let Some(key) = Self::single(keys) else {
-            self.tuples.insert(self.tuples.hash(keys.iter()), group);
-            return;
-        };
+    pub(crate) fn insert(&mut self, key: NewGroup, group: usize) {
         match key {
-            Value::Text(s) => {
-                self.text.insert(s.clone(), group);
+            NewGroup::Null => self.null = Some(group),
+            NewGroup::Word(k) => {
+                self.words.insert(k, group);
             }
-            _ => match group_lane_key(key) {
-                Some(k) => {
-                    self.words.insert(k, group);
-                }
-                None => self.null = Some(group),
-            },
+            NewGroup::Hashed(hash) => self.tuples.insert(hash, group),
         }
     }
 }
@@ -205,13 +202,13 @@ pub(crate) fn group_by_lane_key(
         };
         charge_hash_keys(meter, keys)?;
         let gi = match index.get(keys, &groups) {
-            Some(g) => g,
-            None => {
+            Ok(g) => g,
+            Err(key) => {
                 if charge.active() {
                     charge.reserve(meter, crate::memsize::entry_bytes(keys))?;
                 }
                 let g = groups.len();
-                index.insert(keys, g);
+                index.insert(key, g);
                 groups.push((
                     keys.to_vec(),
                     specs.iter().map(|s| Acc::from_spec(s, zone)).collect(),
@@ -653,7 +650,7 @@ pub(crate) enum BufState {
     Spool {
         rows: crate::spill_buffer::SpoolReader,
         remaining: usize,
-        project: bool,
+        mode: EmitMode,
         charged: bool,
         /// The projection's read-ahead window (extensibility.md §4.2.1), if a call in it is eligible.
         ahead: Option<ReadAhead>,
@@ -750,7 +747,7 @@ impl crate::cursor::RowStream for BufferedScan {
                 } => BufState::Spool {
                     rows,
                     remaining,
-                    project: matches!(mode, EmitMode::Project),
+                    mode,
                     charged,
                     ahead: match mode {
                         EmitMode::Project => ReadAhead::for_site(
@@ -758,7 +755,7 @@ impl crate::cursor::RowStream for BufferedScan {
                             &self.plan.projections,
                             self.engine.host_registry(),
                         ),
-                        EmitMode::Identity => None,
+                        EmitMode::MoveColumns | EmitMode::Identity => None,
                     },
                 },
                 Emitter::Buffer {
@@ -770,9 +767,9 @@ impl crate::cursor::RowStream for BufferedScan {
                     rows,
                     idx: start,
                     end,
-                    project: matches!(mode, EmitMode::Project),
+                    project: !matches!(mode, EmitMode::Identity),
                     batch: match mode {
-                        EmitMode::Project => HostBatch::for_exprs(
+                        EmitMode::Project | EmitMode::MoveColumns => HostBatch::for_exprs(
                             &self.plan.projections,
                             self.engine.host_registry(),
                         ),
@@ -831,7 +828,7 @@ impl crate::cursor::RowStream for BufferedScan {
             BufState::Spool {
                 rows,
                 remaining,
-                project,
+                mode,
                 charged,
                 ahead,
             } => {
@@ -839,12 +836,15 @@ impl crate::cursor::RowStream for BufferedScan {
                     self.state = BufState::Done;
                     return Ok(None);
                 }
-                if !*project {
+                if !matches!(mode, EmitMode::Project) {
                     let row = rows.next()?.expect("spool cardinality");
                     *remaining -= 1;
                     if !*charged {
                         self.meter.checkpoint()?;
                         self.meter.charge(COSTS.row_produced);
+                    }
+                    if matches!(mode, EmitMode::MoveColumns) {
+                        self.meter.guard()?;
                     }
                     return Ok(Some(row));
                 }

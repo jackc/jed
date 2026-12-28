@@ -863,6 +863,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with bytewise class equality, including nullable tuples and bounded spill.
   - [x] [Group on computed text over retained columns](spec/design/go-typed-execution.md#computed-text-on-retained-columns)
     with typed integer casts and accounting for every decorated input.
+  - [x] [Reduce decoding and copying for large text groups](spec/design/large-values.md#17-grouping-on-stored-text)
+    while preserving exact key equality, logical charges and spill.
   - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
     through owned text and decimal blocks, joins, ordered projections, scalar
     lanes, distinct and membership, windows and set concatenation.

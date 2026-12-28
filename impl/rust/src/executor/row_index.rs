@@ -35,6 +35,34 @@ impl RowIndex {
         h.finish()
     }
 
+    /// A long text probe first checks a cheap, keyed sample. Only the
+    /// first representative can occupy a vacant sample. On a mismatch
+    /// all further representatives with that sample use the full hash.
+    /// Both probes compare exact bytes against caller-owned keys.
+    /// A miss returns the hash to insert once the group is admitted.
+    pub(crate) fn probe_text(
+        &self,
+        s: &str,
+        mut equal: impl FnMut(usize) -> bool,
+    ) -> Result<usize, u64> {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 256 {
+            let mut h = self.hasher();
+            h.write_usize(bytes.len());
+            h.write(&bytes[..32]);
+            h.write(&bytes[bytes.len() - 32..]);
+            let sample = h.finish();
+            if !self.buckets.contains_key(&sample) {
+                return Err(sample);
+            }
+            if let Some(at) = self.find(sample, &mut equal) {
+                return Ok(at);
+            }
+        }
+        let hash = self.hasher.hash_one(s);
+        self.find(hash, equal).ok_or(hash)
+    }
+
     /// The position of the indexed row with hash `hash` for which `equal` holds.
     pub(crate) fn find(&self, hash: u64, mut equal: impl FnMut(usize) -> bool) -> Option<usize> {
         match self.buckets.get(&hash)? {
@@ -83,6 +111,24 @@ impl ValueSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_text_sample_collisions_use_full_hashes() {
+        let mut index = RowIndex::default();
+        let mut keys = Vec::new();
+        for i in 0..512 {
+            let s = format!("{}{:04}{}", "界".repeat(90), i, "界".repeat(90));
+            let hash = index.probe_text(&s, |at| keys[at] == s).unwrap_err();
+            if i != 0 {
+                assert_eq!(hash, index.hasher.hash_one(&s));
+            }
+            index.insert(hash, i);
+            keys.push(s);
+        }
+        for (i, s) in keys.iter().enumerate() {
+            assert_eq!(index.probe_text(s, |at| &keys[at] == s), Ok(i));
+        }
+    }
 
     // Distinct rows sharing one hash stay distinct, and each probe finds its own row.
     #[test]

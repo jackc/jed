@@ -127,8 +127,18 @@ CLAUDE.md §13). Normative checks:
   copying, so a hostile block cannot balloon memory).
 - After the final (literals-only) sequence the output length must equal `raw_len` exactly, else
   `data_corrupted`.
-- Match copies proceed **byte-by-byte ascending** (an overlapping match replicates the run), the
-  standard LZ4 semantic.
+- Match copies must give the result of **byte-by-byte ascending** copying.
+  A match repeats the preceding `offset` bytes. A block copy may consume
+  an already produced prefix of the match, including a whole number of
+  repetitions, provided the next copy continues at the correct phase.
+  A single overlap-safe move from the original prefix is insufficient
+  when the match is longer than the offset.
+
+Short literal and match runs may use a bounded fast path. Validate
+input and output bounds, offset and length before copying. Keep the
+same checks on extension runs and at the final tail. A reused output
+buffer starts logically empty for each block. A corrupt length alone
+must never size an unbounded allocation.
 
 The decoder accepts any well-formed block — it does not (and must not) reject blocks merely
 because an encoder other than §2 produced them; the §1 end-of-block constraints are encoder
@@ -139,7 +149,8 @@ obligations, not decode-time checks.
 - **[lz4_vectors.toml](lz4_vectors.toml)** pins `input → compressed` byte vectors (hex). Every
   core (and the Ruby reference) must reproduce each `compressed` exactly and decode it back to
   `input`. The vectors cover: empty / 1-byte / sub-13-byte inputs (all-literals), a long
-  single-byte run (overlapping match + length extensions), a repeating multi-byte pattern,
+  single-byte run (overlapping match + length extensions), consecutive short matches,
+  partial repetitions at offsets 7 and 8 around the match extension boundary,
   ≥ 15-literal runs (token extensions), an incompressible high-entropy input, and inputs straddling
   the `MFLIMIT`/`LAST_LITERALS` boundaries.
 - The golden fixtures (`compressed_table.jed` — format.md) pin the codec **in situ**: the

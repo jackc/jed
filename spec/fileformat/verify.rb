@@ -10193,6 +10193,9 @@ LZ4_VECTORS = [
   { name: "thirteen_run", input: ("a" * 13).b },                   # smallest matchable input
   { name: "run_32", input: ("a" * 32).b },                         # overlapping match (offset 1)
   { name: "pattern_abc", input: ("abc" * 40).b },                  # multi-byte period
+  { name: "period_7_partial", input: ("abcdefg" * 3 + "abcd" + "UVWXY").b }, # offset 7, match 18
+  { name: "period_8_extended", input: ("abcdefgh" * 3 + "abc" + "UVWXY").b }, # offset 8, match 19
+  { name: "short_matches", input: "abcdefghijklmnabcdjklmefghefghijklmnabcde12345678".b },
   { name: "long_literals_then_run", input: (filler_text(40) + ("z" * 60)).b }, # lit-extension + match
   { name: "long_run_extension", input: ("y" * 1000).b },           # match-length 255-extensions
   { name: "incompressible_64", input: filler_bytes(64) },          # high entropy: expands

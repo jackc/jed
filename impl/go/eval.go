@@ -4950,9 +4950,20 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 // is the LAST pattern character reached during matching (PostgreSQL's "LIKE pattern must not end
 // with escape character") — data-dependent, since an earlier mismatch returns false first.
 func likeMatch(subject, pattern string) (bool, error) {
-	if n := len(pattern); n >= 2 && pattern[0] == '%' && pattern[n-1] == '%' {
-		if literal := pattern[1 : n-1]; !strings.ContainsAny(literal, "%_\\") {
+	// Test an anchored literal without expanding the subject into runes.
+	rest := strings.TrimPrefix(pattern, "%")
+	literal := strings.TrimSuffix(rest, "%")
+	if !strings.ContainsAny(literal, "%_\\") {
+		leading, trailing := len(rest) < len(pattern), len(literal) < len(rest)
+		switch {
+		case leading && trailing:
 			return strings.Contains(subject, literal), nil
+		case leading:
+			return strings.HasSuffix(subject, literal), nil
+		case trailing:
+			return strings.HasPrefix(subject, literal), nil
+		default:
+			return subject == literal, nil
 		}
 	}
 	s := []rune(subject)

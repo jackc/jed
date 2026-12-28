@@ -270,6 +270,7 @@
 #   leaf_text_group — stored text keys vs keys computed by appending empty text.
 #   leaf_byte_group — stored fixed and variable bytes vs an ordinary aggregate FILTER.
 #   leaf_cast_group — integer text keys over inline and materialized projections.
+#   long_text_group — whole stored keys vs computed text with the same bytes.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
@@ -512,6 +513,7 @@ DISK_SCENARIOS = {
   "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_byte_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_cast_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
+  "long_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_project" => [{}],
   "leaf_whole" => [{}],
   "leaf_stream" => [{}],
@@ -10074,6 +10076,53 @@ def gen_leaf_cast_group(seed)
   out.join("\n") + "\n"
 end
 
+# Long, equal-length strings share both ends. Include hard-to-compress
+# overflow values and mixtures of inline and compressed representatives.
+def gen_long_text_group(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
+           query.where_eq query.comparison_order expr.text_concat expr.like types.i32 types.text
+           resource.cost_limit resource.query_memory]
+  out = header(seed, req, "long text groups, duplicates and equal ends")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32)")
+  keys = [nil, "", "é", "e\u0301", "abcd" * 380, rng.bytes(6000).unpack1("H*")]
+  24.times { |i| keys << "東" * 600 + (100 + i).to_s + "abc" * 600 }
+  rows = (keys * 3).shuffle(random: rng).each_with_index.map do |s, id|
+    [id, s, rng.rand(5).zero? ? nil : rng.rand(-40..90)]
+  end
+  rows.each_slice(12) do |chunk|
+    values = chunk.map { |id, s, v| "(#{id},#{s ? "'#{s}'" : 'NULL'},#{v || 'NULL'})" }
+    stmt(out, "INSERT INTO t VALUES #{values.join(',')}")
+  end
+  [0, rng.rand(7..40)].each do |start|
+    groups = rows.drop(start).group_by { |_, s,| s }
+    expected = groups.values.sort_by { |rs| rs.first.first }.flat_map do |rs|
+      vs = rs.filter_map(&:last)
+      [rs.first.first, rs.last.first, rs.size, rs.first[1] ? rs.size : 0, vs.empty? ? "NULL" : vs.sum].map(&:to_s)
+    end
+    ["k", "k || ''"].each do |expr|
+      sql = "SELECT min(id),max(id),count(*),count(k),sum(v) FROM t WHERE id>=#{start} GROUP BY #{expr} ORDER BY min(id)"
+      out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+      q(out, "IIIII", sql, expected)
+    end
+  end
+  # An escaped literal reaches the general code-point matcher. Compare
+  # it to direct matching, including reuse of the predicate's decoded key.
+  [["東%", "\\東%", ->(s) { s.start_with?("東") }],
+   ["%abc", "%ab\\c", ->(s) { s.end_with?("abc") }],
+   ["é", "\\é", ->(s) { s == "é" }]].each do |pattern, escaped, matches|
+    groups = rows.select { |_, s,| s && matches.call(s) }.group_by { |_, s,| s }
+    expected = groups.values.map { |rs| [rs.first.first, rs.size] }.sort.flatten.map(&:to_s)
+    [pattern, escaped].each do |p|
+      sql = "SELECT min(id),count(*) FROM t WHERE k LIKE '#{p}' GROUP BY k ORDER BY min(id)"
+      out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+      q(out, "II", sql, expected)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # Hex order is byte order, so the expected groups do not need a database
 # comparison function. A true aggregate FILTER forces the general fold.
 def gen_leaf_byte_group(seed)
@@ -12000,6 +12049,7 @@ SCENARIOS = {
   "leaf_text_group" => method(:gen_leaf_text_group),
   "leaf_byte_group" => method(:gen_leaf_byte_group),
   "leaf_cast_group" => method(:gen_leaf_cast_group),
+  "long_text_group" => method(:gen_long_text_group),
   "leaf_project" => method(:gen_leaf_project),
   "leaf_whole" => method(:gen_leaf_whole),
   "leaf_stream" => method(:gen_leaf_stream),

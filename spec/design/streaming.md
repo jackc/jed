@@ -363,8 +363,8 @@ independently — the P6.4 precedent):
   sorter's pull iterator to every blocking shape. The seam is a new `exec_select_emit` extracted from
   `exec_select_plan`: it runs the **blocking part** (scan / join / `WHERE` / window / `ORDER BY` /
   `GROUP BY` / `DISTINCT`) and returns an **`Emitter`** — either a windowed **`Buffer`** (the
-  intermediate rows, with a per-mode `Project` | `Identity` flag: `Project` evaluates the projection
-  list on emission; `Identity` is the already-projected DISTINCT dedup output) or a **`Final`** result
+  intermediate rows with projection on emission, or the already-projected DISTINCT dedup
+  output) or a **`Final`** result
   (the special input-streaming paths — `exec_streaming_scan`/`exec_index_order_scan`/
   `exec_streaming_sort`/`exec_streaming_join` — which already projected + charged). `exec_select_plan`
   **drives the same `Emitter` eagerly** (the materialized `execute()` path the corpus drives — rebuilt

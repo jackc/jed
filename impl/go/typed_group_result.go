@@ -254,7 +254,22 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		n = dense.n
 	}
 	m.Charge(int64(n) * costs.StateEntry)
-	out := typedGroupOutput(p, input, n, env, m, bounded)
+	// A scalar group already owns its immutable key Values. On a direct
+	// projection keep those strings through emission instead of copying
+	// each one into a typed byte column and back out to a string.
+	shareKeys := false
+	if dense == nil && p.having == nil && len(p.order) == 0 && projectsOnlyColumns(p) {
+		for _, j := range p.groupKeys {
+			if j < len(input) && leafTextKey(&input[j]) {
+				shareKeys = true
+				break
+			}
+		}
+	}
+	var out groupOutput
+	if !shareKeys {
+		out = typedGroupOutput(p, input, n, env, m, bounded)
+	}
 	installed := false
 	if out.reader == nil {
 		out.rows = make([]storedRow, n)

@@ -410,11 +410,24 @@ impl GroupOutput {
             && let Some((positions, charge)) = window(&mut cols, n, plan, work, env, meter)?
         {
             let remaining = positions.len();
+            // A positional identity can transfer the owned group keys
+            // directly to the consumer. The original spool reservation
+            // remains live through the last emitted row.
+            let identity = plan.projections.len() == cols.len()
+                && plan
+                    .projections
+                    .iter()
+                    .enumerate()
+                    .all(|(i, e)| matches!(e, RExpr::Column(c) if *c == i));
             let rows = positions.into_iter().map(move |i| take_row(&mut cols, i));
             return Ok(Emitter::Spool {
                 rows: SpoolReader::positions(rows, charge),
                 remaining,
-                mode: EmitMode::Project,
+                mode: if identity {
+                    EmitMode::MoveColumns
+                } else {
+                    EmitMode::Project
+                },
                 charged: false,
             });
         }
