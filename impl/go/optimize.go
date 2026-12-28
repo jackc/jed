@@ -349,8 +349,8 @@ type singleRelationPipelineCandidate struct {
 
 // ruleCostedSingleRelationPipeline composes every legal access path with its natural ordering,
 // adds missing order-only B-tree top-N walks, and selects the minimum cumulative scheduled estimate
-// through LIMIT/OFFSET. Sort bookkeeping remains unmetered: an incompatible order simply leaves the
-// ordinary blocking Sort in the trial plan. Exact ties retain canonical access-kind/name order.
+// through LIMIT/OFFSET. An incompatible order retains the blocking Sort and its scheduled charges.
+// Exact ties retain canonical access-kind/name order.
 func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scopeRel, replay *planReplay, inventory scanInventory) {
 	access := inventory.candidates
 	if len(rels) != 1 || len(plan.rels) != 1 || plan.rels[0].srf != nil || plan.rels[0].cte != nil ||
@@ -372,9 +372,10 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 	if !plan.isAgg && len(plan.order) > 0 && len(plan.orderExprs) == 0 {
 		pkOrdered, pkReverse = db.orderSatisfiedByPK(rel.table, plan.rels[0].offset, plan.order)
 	}
+	canOrderByIndex := !rel.isAttachment() && !plan.isAgg && !plan.hasWindow && !plan.distinct &&
+		len(plan.order) > 0 && len(plan.orderExprs) == 0
 	var indexOrders []indexOrderPlan
-	if !rel.isAttachment() && !plan.isAgg && !plan.hasWindow && !plan.distinct &&
-		len(plan.order) > 0 && len(plan.orderExprs) == 0 && !pkOrdered {
+	if canOrderByIndex && !pkOrdered {
 		indexOrders = db.orderSatisfiedByIndexes(rel.table, plan.rels[0].offset, plan.order, plan.accessPredicate(), &rel)
 	}
 
@@ -408,6 +409,15 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 				pipeline.pkOrdered, pipeline.pkReverse = true, pkReverse
 			}
 		case scanOrderIndexKey:
+			// Within one fully fixed index key, entries already follow the
+			// table's forward PK order. The bound locates the PK suffix, so
+			// this walk doesn't need the fixed width of an order-only scan.
+			if canOrderByIndex && pkOrdered && !pkReverse && plan.distinctOn == 0 {
+				if b := pipeline.bound.index; b != nil && len(b.eqCols) > 0 && len(b.rangeTerms) == 0 && len(b.suffix) == 0 {
+					pipeline.indexOrder = &indexOrderPlan{nameKey: b.nameKey}
+				}
+				break
+			}
 			for i := range indexOrders {
 				if indexOrders[i].nameKey == candidate.scanOrder.indexName {
 					io := indexOrders[i]

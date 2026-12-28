@@ -2067,6 +2067,54 @@ gen = "int_uniform"
 min = 1
 max = 100000
 
+[[bench]]
+name = "secondary_pk_order_covered"
+description = "Skip three of 128 scattered hits, then read the PK suffix for the next five"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM readings WHERE k = $1 ORDER BY id LIMIT 5 OFFSET 3"
+warmup = 100
+iterations = 50000
+seed = 4382
+expect_rows_per_iter = 5
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k bigint, v integer)",
+  "INSERT INTO readings SELECT g, g % 64, g FROM generate_series(1, 8192) AS g",
+  "CREATE INDEX readings_k ON readings (k)",
+  "ANALYZE readings (k)"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 63
+
+[[bench]]
+name = "secondary_pk_order_fetch"
+description = "Skip three of 128 scattered hits, then fetch an identical payload for the next five"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM readings WHERE k = $1 ORDER BY id LIMIT 5 OFFSET 3"
+warmup = 100
+iterations = 50000
+seed = 4382
+expect_rows_per_iter = 5
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k bigint, v integer)",
+  "INSERT INTO readings SELECT g, g % 64, g FROM generate_series(1, 8192) AS g",
+  "CREATE INDEX readings_k ON readings (k)",
+  "ANALYZE readings (k)"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 63
+
 # Ordered-B-tree-bounded UPDATE (spec/design/indexes.md §5.1; query.index_mutation): each iteration
 # gathers the ~10 rows for one customer through orders_customer_idx, rewrites them, then rolls back
 # so every iteration sees the same million-row dataset. Before the mutation-bound slice jed

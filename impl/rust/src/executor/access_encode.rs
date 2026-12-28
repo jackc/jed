@@ -5231,8 +5231,8 @@ pub(crate) fn pk_storage_width(table: &Table) -> Option<usize> {
 pub(crate) struct IndexOrder {
     /// The index store's key — the exact index name.
     pub(crate) name_key: String,
-    /// The fixed byte width of the PK suffix to peel off the END of each index entry key
-    /// ([`pk_storage_width`]) — the row's storage key, fed to the table point lookup.
+    /// Fixed PK suffix width for an order-only walk ([`pk_storage_width`]).
+    /// Bounded walks locate the storage key from the bound and may leave this zero.
     pub(crate) pk_width: usize,
     /// A **backward** walk (indexes.md §11.1): the `ORDER BY` reverses every key element's declared
     /// order, so the walk visits the index's tie groups (entries with equal key bytes) from the high

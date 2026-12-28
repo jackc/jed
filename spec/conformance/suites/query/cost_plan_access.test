@@ -68,24 +68,18 @@ SELECT id FROM p6a WHERE a = 7
 ----
 1
 
-# The selected B-tree emits a_first order, not table-PK order, so ORDER BY id remains a blocking
-# Sort. Scan-order claims are recomputed after cost selection.
+# Equality fixes the whole a_first key. Its suffix supplies id order.
 query ITTII nosort
 EXPLAIN SELECT id FROM p6a WHERE a = 7 ORDER BY id
 ----
 0
-Sort
-keys=1
-1
-28
-1
 Filter
 conjuncts=1
 1
-19
-2
+20
+1
 Scan p6a
-Index bound: using a_first; touched=2
+Index bound: using a_first; touched=2; ordered: index order: a_first
 1
 18
 

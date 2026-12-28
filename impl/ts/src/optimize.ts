@@ -414,14 +414,16 @@ function ruleCostedSingleRelationPipeline(
     !plan.isAgg && plan.order.length > 0 && plan.orderExprs.length === 0
       ? orderSatisfiedByPK(snap, rel.table, plan.rels[0]!.offset, plan.order)
       : null;
-  const indexOrders =
+  const canOrderByIndex =
     !isAttachmentScope(rel.db) &&
     !plan.isAgg &&
     !plan.hasWindow &&
     !plan.distinct &&
     plan.order.length > 0 &&
-    plan.orderExprs.length === 0 &&
-    pkDir === null
+    plan.orderExprs.length === 0;
+  const forwardPK = canOrderByIndex && pkDir?.reverse === false && plan.distinctOn === 0;
+  const indexOrders =
+    canOrderByIndex && pkDir === null
       ? orderSatisfiedByIndexes(
           snap,
           rel.table,
@@ -439,10 +441,17 @@ function ruleCostedSingleRelationPipeline(
   const shared = eng.singleRelationEstimates(plan, inventory);
   const pipelines: SingleRelationPipelineCandidate[] = access.map((candidate, i) => {
     const storageOrder = candidate.scanOrder.kind === "storageKey";
-    const indexOrder =
+    let indexOrder =
       candidate.scanOrder.kind === "indexKey"
         ? (orderByName.get(candidate.scanOrder.indexName) ?? null)
         : null;
+    // A single fixed index key leaves just the ascending storage key.
+    // The bound supplies its byte offset, even for a variable-width PK.
+    if (forwardPK && candidate.bound?.kind === "index") {
+      const key = candidate.bound.index;
+      if (key.eqCols.length > 0 && key.range === null && key.suffix.length === 0)
+        indexOrder = { nameKey: key.nameKey, pkWidth: 0, reverse: false };
+    }
     const exact =
       candidate.bound?.kind === "index" && !isAttachmentScope(rel.db)
         ? exactAggregateBound(plan, rel, candidate.bound.index.nameKey, snap, eng)

@@ -31,8 +31,9 @@ CREATE INDEX t_v_idx ON t (v)
 
 # The planner estimates one hit and chooses the covering index. Four hits
 # actually cost more than the full scan. One index page plus four times
-# (16 decode + 1 read + 1 filter + 8 sort + 1 output) = 109.
-# cost: 109
+# (16 decode + 1 read + 1 filter + 1 output) = 77. All hits share one v
+# so the index already delivers them in id order.
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----
@@ -69,9 +70,9 @@ SELECT id, v FROM t WHERE id = 7 AND v = 2
 7
 2
 
-# Whole-pipeline selection chooses the PK-ordered full scan and stops at the first match (id 3):
-# page(1) + rows(3) + filters(3) + produced(1) = 8.
-# cost: 8
+# The index can stop after the first covered hit. One index page plus
+# one decode, read, filter and output costs 20.
+# cost: 20
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id LIMIT 1
 ----
@@ -82,7 +83,7 @@ SELECT id FROM t WHERE v = 3 ORDER BY id LIMIT 1
 statement ok
 UPDATE t SET v = 9 WHERE id = 3
 
-# cost: 82
+# cost: 58
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----
@@ -100,7 +101,7 @@ statement ok
 UPDATE t SET v = NULL WHERE id = 8
 
 # a NULL entry is never matched by an equality
-# cost: 55
+# cost: 39
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----
@@ -119,7 +120,7 @@ SELECT id FROM t WHERE v = 3
 statement ok
 INSERT INTO t SELECT id + 100, 3, w FROM t WHERE v = 4
 
-# cost: 109
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----

@@ -1448,8 +1448,10 @@ capability.
   charged. GIN/GiST still complete and charge candidate gathering, but stop candidate table fetches.
 - **ORDER BY compatibility is structural.** PK bounds, PK interval sets, and storage-key-sorted
   GIN/GiST candidates can serve matching PK order (including reverse iteration). An ordered-index
-  bound/set can serve only the same index's order, walked forward or backward
-  ([indexes.md §11.1](indexes.md)). Any other ORDER BY is blocking and retains the eager materialize
+  bound/set can serve the same index's order, walked forward or backward.
+  This includes forward PK order when a [single equality prefix fixes every index element](indexes.md#equality-prefixes-and-extrema).
+  The bound pays its usual interval block and per-entry work, with no sort charge.
+  Any other ORDER BY is blocking and retains the eager materialize
   + sort path.
 - **The rows are identical** to the eager path: the `offset..offset+limit` slice of the chosen
   access path's filtered order. With a compatible `ORDER BY`, that is the requested order. Without
@@ -1689,9 +1691,9 @@ sort / eager path. **Secondary-index order** is the next subsection.
 
 ### ORDER BY satisfied by secondary-index order — the top-N index walk
 
-When the PK scan does **not** satisfy an `ORDER BY` but a **B-tree secondary index**'s columns do,
-*and there is a `LIMIT`*, the engine walks that index in key order — which **is** the indexed-column
-order — and decodes covered rows directly or looks them up by primary key. This
+An **order-only** walk is available when a secondary B-tree satisfies an
+`ORDER BY` that the PK scan cannot supply and the query has a `LIMIT`.
+The engine walks the index in key order and decodes covered rows directly or looks them up by primary key. This
 is the general non-PK (and collated) `ORDER BY` payoff: a `unicode`-collated index is stored in
 collation order, so `ORDER BY name LIMIT 10` reads only the first ten index entries and looks up only
 those ten rows, with **no** in-memory collated sort and **no** `collate` units. Gated by the

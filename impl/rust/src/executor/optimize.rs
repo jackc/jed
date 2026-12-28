@@ -1639,8 +1639,8 @@ impl Engine {
 
     /// Compose every legal access path with its natural ordering, add missing order-only B-tree
     /// top-N walks, and choose the minimum cumulative scheduled estimate through LIMIT/OFFSET.
-    /// Blocking-sort bookkeeping remains unmetered. Candidates are sorted by canonical
-    /// access-kind/name identity, so the first exact-cost winner is the P0 tie-break.
+    /// Candidates are sorted by canonical access-kind/name identity, so the first exact-cost
+    /// winner is the P0 tie-break.
     fn rule_costed_single_relation_pipeline(
         &self,
         plan: &mut SelectPlan,
@@ -1683,6 +1683,8 @@ impl Engine {
         } else {
             None
         };
+        let forward_pk_suffix =
+            pk_dir == Some(false) && !plan.has_window && !plan.distinct && plan.distinct_on == 0;
         let index_orders = if !rel.is_attachment()
             && !plan.is_agg
             && !plan.has_window
@@ -1749,14 +1751,28 @@ impl Engine {
                 ScanOrderCapability::StorageKey { .. } => {
                     (pk_dir.is_some(), pk_dir == Some(true), None)
                 }
-                ScanOrderCapability::IndexKey { index_name, .. } => (
-                    false,
-                    false,
-                    index_orders
-                        .iter()
-                        .find(|order| order.name_key == *index_name)
-                        .cloned(),
-                ),
+                ScanOrderCapability::IndexKey { index_name, .. } => {
+                    // With every index element fixed, only the ascending storage key
+                    // varies. The bounded walk knows where that key starts (indexes.md §11).
+                    let order = if forward_pk_suffix
+                        && let Some(ScanBound::Index(b)) = &candidate.bound
+                        && !b.eq_cols.is_empty()
+                        && b.range.is_none()
+                        && b.suffix.is_empty()
+                    {
+                        Some(IndexOrder {
+                            name_key: index_name.clone(),
+                            pk_width: 0,
+                            reverse: false,
+                        })
+                    } else {
+                        index_orders
+                            .iter()
+                            .find(|order| order.name_key == *index_name)
+                            .cloned()
+                    };
+                    (false, false, order)
+                }
             };
             let empty = if scan.is_some() {
                 plan.phys.rel_estimates[0][i].empty

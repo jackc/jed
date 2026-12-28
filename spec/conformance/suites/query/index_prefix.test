@@ -9,7 +9,7 @@
 # entries). A prefix equality against NULL / a disagreement between two equalities on one column is a
 # provably-empty bound.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.update, query.select, query.where_eq, query.comparison_order, query.order_by, query.index_prefix, query.index_range, types.i32, types.text, null.three_valued, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_key_order, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_index_scan, query.limit, query.offset, query.bounded_limit_streaming, query.index_prefix, query.index_range, query.composite_key_set, expr.in_list, cast.explicit, types.i32, types.text, null.three_valued, maintenance.analyze, resource.cost_metering, resource.cost_limit
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32, c i32)
@@ -38,12 +38,29 @@ statement ok
 ANALYZE t
 
 # The prefix (a=1, b=2) narrows four a=1 entries to two matches.
-# One index page + 2 × (17 scan + 3 filter + 8 sort + 1 output) = 59.
-# cost: 59
+# One index page + 2 × (17 scan + 3 filter + 1 output) = 43.
+# cost: 43
 query I nosort
 SELECT id FROM t WHERE a = 1 AND b = 2 ORDER BY id
 ----
 2
+7
+
+# The tie group is ascending even when the index walk goes backward.
+# Descending PK order still needs a sort.
+# cost: 59
+query I nosort
+SELECT id FROM t WHERE a = 1 AND b = 2 ORDER BY id DESC
+----
+7
+2
+
+# Two individually ordered probes do not provide global id order.
+query I nosort
+SELECT id FROM t WHERE a = 1 AND b IN (2, 3) ORDER BY id
+----
+2
+3
 7
 
 # An equality prefix (a=1) and trailing range (b>1) admit three hits.
@@ -169,3 +186,33 @@ SELECT id FROM u WHERE name > 'alice' ORDER BY id
 3
 5
 6
+
+# The secondary key has a declared direction and the primary key is
+# variable-width. The bound supplies the exact start of the PK. Fetch
+# just enough rows to pass the residual and fill the requested window.
+statement ok
+CREATE TABLE labels (id text PRIMARY KEY, k i32, v i32, body text)
+
+statement ok
+INSERT INTO labels VALUES ('a', 2, 7, NULL), ('aa', 2, 0, 'skip'), ('b', 2, 4, repeat('body', 2100)), ('c', 2, 9, 'c'), ('d', 2, 1, NULL)
+
+statement ok
+INSERT INTO labels SELECT CAST(n AS text), 3, n, 'filler' FROM generate_series(1, 120) AS n
+
+statement ok
+CREATE INDEX labels_k ON labels (k DESC)
+
+# max_cost: 140
+query TI nosort
+SELECT id, v FROM labels WHERE k = 2 AND v > 0 ORDER BY id LIMIT 1 OFFSET 1
+----
+b
+4
+
+# The same table lookup now needs the compressed column.
+# max_cost: 160
+query TI nosort
+SELECT id, length(body) FROM labels WHERE k = 2 AND v > 0 ORDER BY id LIMIT 1 OFFSET 1
+----
+b
+8400

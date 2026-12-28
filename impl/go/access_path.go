@@ -5126,7 +5126,7 @@ func pkStorageWidth(table *catTable) (int, bool) {
 // ORDER BY without a sort, point-looking-up each row by its primary key (cost.md §3).
 type indexOrderPlan struct {
 	nameKey string // the index store's key — the exact index name
-	pkWidth int    // the fixed PK-suffix byte width to peel off the END of each index entry key
+	pkWidth int    // only for order-only scans. A bounded walk locates the PK using the bound.
 	// reverse is a BACKWARD walk (indexes.md §11.1): the ORDER BY reverses every key element's
 	// declared order, so the walk visits the index's tie groups (entries with equal key bytes) from
 	// the high end, each group in ascending storage-key order — the eager stable sort's PK-ascending

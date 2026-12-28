@@ -513,21 +513,41 @@ impl Engine {
                     meter.charge_block(overlap, slabs);
                     if can_pull {
                         let mut row = Row::new();
+                        let mut slots = store.index_slots();
+                        let spillable = cover.is_none() && store.any_spillable_touched(mask);
+                        let height = store.height();
                         let mut visit = |entry_key: &[u8], _row: &Row| -> Result<bool> {
                             meter.checkpoint()?;
                             if let Some(cover) = &cover {
                                 cover.read_hit(entry_key, mask, &mut row, meter)?;
                             } else {
-                                let row_key =
-                                    index_entry_row_key(entry_key, prefix_len, &ib.suffix);
-                                let (hit, pages, slabs) =
-                                    store.get_with_units_touched(row_key, mask)?;
-                                row = hit.ok_or_else(|| {
-                                    EngineError::data_corrupted(
-                                        "an index entry references a stored row",
-                                    )
-                                })?;
-                                meter.charge_fetch_block(pages, slabs, 1);
+                                // Nearby PKs can share a leaf. The consumer borrows
+                                // this row for one visit, so reuse its inline slots.
+                                let pk =
+                                    ib.gather_key(entry_key, prefix_len, store.shape().key_len);
+                                let (leaf, slot) = slots.locate(pk)?;
+                                if spillable {
+                                    let units = leaf.record_scan_units(
+                                        slot,
+                                        store.shape(),
+                                        store.cap(),
+                                        mask,
+                                    );
+                                    row = leaf.row_at_masked(slot, mask)?;
+                                    meter.charge_fetch_block(
+                                        height + units.pages,
+                                        units.decompress,
+                                        1,
+                                    );
+                                } else {
+                                    row.resize(mask.len(), Value::Null);
+                                    for (c, &want) in mask.iter().enumerate() {
+                                        if want {
+                                            row[c] = leaf.col_at_resolved(slot, c)?;
+                                        }
+                                    }
+                                    meter.charge_fetch_block(height, 0, 1);
+                                }
                             }
                             process_streaming_row(
                                 store,

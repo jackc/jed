@@ -60,6 +60,8 @@
 #              IN-list; the equivalent `v + 0` predicates defeat the mutation bound. Applied to
 #              identically-seeded tables, both paths must reach the same by-construction end state,
 #              including an indexed-column update and a PK-rekeying update.
+#   index_prefix — a fully fixed index key streams a PK-ordered window under a ceiling.
+#              Compare with a full scan and expression sort, and check partial prefixes too.
 #   index_vartail — a text / decimal range or trailing element of an ordered-index bound skips its
 #              slot by its own terminator (indexes.md §5.1); `a + 0` / `s || ''` / `d + 0` defeat the
 #              bounds. NULLs, prefix strings, '' and negative / zero decimals must match.
@@ -606,6 +608,8 @@ INDEX_MUT_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.inse
 INDEX_PREFIX_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert
                       dml.insert_multi_row query.select query.where_eq query.comparison_order
                       query.order_by query.index_prefix query.index_range expr.arithmetic
+                      query.order_by_index_scan query.order_by_expr query.limit query.offset
+                      harness.params resource.cost_metering resource.cost_limit
                       expr.comparison_value types.i32 null.three_valued].freeze
 INDEX_VARTAIL_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert
                        dml.insert_multi_row query.select query.where_eq query.comparison_order
@@ -2414,12 +2418,11 @@ end
 # has no bare-column term, so it full-scans. Both must return identical rows.
 def gen_index_prefix(seed)
   rng = Random.new(seed)
-  ids = (1..40).to_a.sample(14, random: rng).sort
-  # (id, a, b, w): a, b over a small domain so a prefix admits several rows; one b is NULL (an
-  # equality on b never matches it — 3VL; an a-only prefix still admits it, b being unbounded).
-  rows = ids.map { |id| [id, rng.rand(0..3), rng.rand(0..3), rng.rand(-50..50)] }
-  null_id = ids.sample(random: rng)
-  rows = rows.map { |id, a, b, w| id == null_id ? [id, a, nil, w] : [id, a, b, w] }
+  # Scatter 16 hits per (a, b) across the primary key. One NULL b is
+  # admitted by an a-only bound but never matches an equality on b.
+  rows = (1..256).to_a.shuffle(random: rng).each_with_index.map do |id, i|
+    [id, i % 4, i.zero? ? nil : (i / 4) % 4, rng.rand(-50..50)]
+  end.sort_by(&:first)
   flat = ->(rs) { rs.flat_map { |id, _a, _b, w| [id.to_s, w.to_s] } }
 
   out = header(seed, INDEX_PREFIX_REQ, "secondary-index multi-column prefix bound (prefix fetch vs full scan)")
@@ -2444,6 +2447,18 @@ def gen_index_prefix(seed)
              "a + 0 = #{ka} AND b + 0 > #{kb}", ->(r) { r[1] == ka && r[2] && r[2] > kb })
   ppair.call("a = #{ka} (leading equality only, b unbounded)", "a = #{ka}",
              "a + 0 = #{ka}", ->(r) { r[1] == ka })
+
+  # At most seven covered reads fit comfortably. Consuming every match
+  # before sorting would exceed the ceiling even without the sort charge.
+  limit = rng.rand(2..4)
+  offset = rng.rand(1..3)
+  window = "LIMIT #{limit} OFFSET #{offset}"
+  hits = rows.select { |_, a, b, _| a == ka && b == kb }
+  ids = hits.drop(offset).take(limit).map { |row| row.first.to_s }
+  out << "# params: #{ka}, #{kb}"
+  out << "# max_cost: 200"
+  q(out, "I", "SELECT id FROM t WHERE a = $1 AND b = $2 ORDER BY id #{window}", ids)
+  q(out, "I", "SELECT id FROM t WHERE a + 1 = #{ka + 1} AND b + 1 = #{kb + 1} ORDER BY id + 1 #{window}", ids)
 
   out.join("\n") + "\n"
 end

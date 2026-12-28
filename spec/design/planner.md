@@ -1245,12 +1245,13 @@ matching ordering indexes participate independently in canonical name order. Eli
 multi-relation SELECTs feed the same inventories into §5.3/§5.4's join search; UPDATE/DELETE targets
 use §5.5.
 
-Rules 4 and 5 consume each candidate's explicit scan-order property. A PK ORDER BY is
-elided only for a table-storage-order candidate; a B-tree bound can always elide only the exact same
-index order, while a boundless order-only candidate additionally requires LIMIT. The chosen bound
+Rules 4 and 5 consume each candidate's explicit scan-order property. Table-storage-order
+candidates can satisfy PK order. A B-tree bound can supply its own index order,
+including forward PK order within a single [fully fixed index key](indexes.md#equality-prefixes-and-extrema).
+Report and replay this as a forward ordered walk of the selected index.
+A boundless order-only candidate additionally requires LIMIT. The chosen bound
 always retains the complete WHERE as its residual. A plain or ordered LIMIT may change the winner
-only through scheduled work it avoids; a blocking sort's comparisons remain unmetered and its
-per-row key charge is estimated as zero, so it contributes no private planner weight.
+only through scheduled work it avoids. A blocking sort pays the shared sort charges.
 
 Access-path execution has a common key-preserving result: deterministic `(storage key, row)`
 candidates plus the exact up-front `page_read` / `value_decompress` / access-method work block.

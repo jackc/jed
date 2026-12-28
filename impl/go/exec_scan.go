@@ -1481,7 +1481,7 @@ func (c *deferredCursor) close() {
 
 // Both streaming walks consume an index key in place. Give the
 // consumer its own row since a DISTINCT run may retain the last one.
-func (store *tableStore) streamIndexRow(entry, pk []byte, parts []integerKeyPart, touched []bool, m *costMeter) (storedRow, error) {
+func streamIndexRow(entry, pk []byte, parts []integerKeyPart, touched []bool, lookup *indexTableLookup, m *costMeter) (storedRow, error) {
 	if parts != nil {
 		row := decodeCoveredRow(entry, parts, touched, make(storedRow, len(touched)))
 		if row == nil {
@@ -1490,14 +1490,15 @@ func (store *tableStore) streamIndexRow(entry, pk []byte, parts []integerKeyPart
 		m.Charge(costs.IndexCover)
 		return row, nil
 	}
-	row, ok, pages, slabs, err := store.GetWithUnits(pk, touched)
+	node, slot, charge, err := lookup.hit(pk)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, newError(DataCorrupted, "an index entry references a stored row")
+	row, err := node.maskedRowAt(slot, touched)
+	if err != nil {
+		return nil, err
 	}
-	m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch)
+	m.Charge(charge)
 	return row, nil
 }
 
@@ -1799,6 +1800,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 
 	// A backward secondary-index walk (indexes.md §11.1) over a compatible index bound.
 	var cover []integerKeyPart
+	var lookup indexTableLookup
 	reverseIndex := plan.phys.indexOrder != nil && plan.phys.indexOrder.reverse
 	scanIndexInterval := func(nameKey string, b keyBound, prefixLen int, suffix []keySlot, charge bool) (bool, error) {
 		istore := snap.indexStore(nameKey)
@@ -1821,7 +1823,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if cover == nil {
 				rowKey = indexEntryRowKey(ekey, prefixLen, suffix)
 			}
-			row, err := store.streamIndexRow(ekey, rowKey, cover, plan.relMasks[0], meter)
+			row, err := streamIndexRow(ekey, rowKey, cover, plan.relMasks[0], &lookup, meter)
 			if err != nil {
 				return false, err
 			}
@@ -1874,12 +1876,16 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		def, _ := snap.table(plan.rels[0].tableName)
 		cover = integerCover(def, sb.index.nameKey, plan.relMasks[0])
 		if !empty {
+			if cover == nil {
+				lookup = store.indexLookup(plan.relMasks[0])
+			}
 			if _, err := scanIndexInterval(sb.index.nameKey, b, prefixLen, sb.index.suffix, true); err != nil {
 				return selectResult{}, err
 			}
 		}
 	case sb.indexSet != nil:
 		if canPull {
+			lookup = store.indexLookup(plan.relMasks[0])
 			ks := sb.indexSet
 			probes := ks.probes(params, env.outer, nil)
 			// A backward walk takes the probes (emitted in physical byte order) high to low.
@@ -2176,7 +2182,10 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 	}
 	out := make([][]Value, 0)
 	if plan.limit == nil || *plan.limit > 0 {
-
+		var lookup indexTableLookup
+		if cover == nil {
+			lookup = store.indexLookup(plan.relMasks[0])
+		}
 		var onRun distinctOnRun
 		visit := func(ekey []byte, _ storedRow) (bool, error) {
 			if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
@@ -2189,7 +2198,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 			if len(ekey) >= io.pkWidth {
 				rowKey = ekey[len(ekey)-io.pkWidth:]
 			}
-			row, err := store.streamIndexRow(ekey, rowKey, cover, plan.relMasks[0], meter)
+			row, err := streamIndexRow(ekey, rowKey, cover, plan.relMasks[0], &lookup, meter)
 			if err != nil {
 				return false, err
 			}

@@ -1134,11 +1134,14 @@ SQL NULL from a zero-length array. Other conjuncts, host classes, combined
 bounds, joins and mutations retain their ordinary candidate sets.
 
 The selector compares **complete single-relation physical pipelines**, not isolated base scans.
-Each access candidate is composed with the ordering property it naturally provides:
+Each access candidate is composed with the ordering property it naturally provides.
 
-- a table-storage-order path uses an eligible PK `ORDER BY` direction;
-- a B-tree bound or ordered-index interval set uses an eligible exact same-index `ORDER BY`; and
-- an incompatible order remains a blocking Sort whose bookkeeping contributes no private weight.
+- A table-storage-order path uses an eligible PK `ORDER BY` direction.
+- A B-tree bound or ordered-index interval set uses an eligible exact same-index `ORDER BY`.
+  A single bound fixing every index element by equality also supplies
+  [forward PK order](indexes.md#equality-prefixes-and-extrema).
+  Price that bound with its ordinary covered or fetched reads, no Sort, and the usual streaming LIMIT rule.
+- An incompatible order retains a blocking Sort at its scheduled cost.
 
 For `ORDER BY ... LIMIT`, every eligible secondary B-tree order that has no same-index access bound
 adds one **order-only B-tree** candidate. It walks that index and decodes or fetches rows while

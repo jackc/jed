@@ -272,6 +272,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   [conditional exact sums](spec/design/planner.md).
 - [x] Measure covered and fetched B-tree reads across fan-out and locality,
   and price direct integer decodes in the [shared schedule](spec/design/cost.md).
+- [x] Use [primary-key order within a fixed secondary key](spec/design/indexes.md#equality-prefixes-and-extrema)
+  for covered and fetched reads, including early stopping with LIMIT and OFFSET.
 - [ ] Check repeated dimension joins and top-K replacements against
   paired controls. Recheck crossover points on Go and Rust before changing prices.
 - [x] **Runtime query-compilation investigation.** → [investigation](spec/design/query-compilation-investigation.md), [experiment contract](spec/design/execution-specialization-experiments.md), [Go results](bench/go-specialization/README.md)

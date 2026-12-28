@@ -20,6 +20,7 @@ import {
   evalExprSteps,
   evalFilterMaybeSteps,
   evalFilterSteps,
+  evalExpressionsMaybeSteps,
   evalExpressionsSteps,
   isPendingEval,
   operatorCost,
@@ -33880,6 +33881,17 @@ export class Engine {
       const ra = ReadAhead.forSite(plan.filter, plan.projections, hostFns);
       const filterEnv: EvalEnv = ra?.filter ? { ...env, hostBatch: ra.filter } : env;
       const projectEnv: EvalEnv = ra?.project ? { ...env, hostBatch: ra.project } : env;
+      const sb = plan.phys.relBounds[0]!;
+      const mask = plan.relMasks[0]!;
+      const indexCover =
+        sb?.kind === "index"
+          ? integerCover(snap.table(plan.rels[0]!.tableName)!, sb.index.nameKey, mask)
+          : null;
+      const fetch =
+        !indexCover && (sb?.kind === "index" || sb?.kind === "indexSet")
+          ? streamingIndexFetch(store, mask, meter, sb.kind === "index" && sb.index.suffix.length === 0)
+          : null;
+      const inlineIndexRow = indexCover !== null || fetch?.spillable === false;
       // processRow runs one scanned row through the pipeline; `at` is its read-ahead window index, or -1.
       const processRow = function* (
         this: Engine,
@@ -33892,11 +33904,12 @@ export class Engine {
         examined++;
         // Materialize the touched columns if the lazy load left them unfetched
         // (large-values.md §14) — a fresh copy only when needed (resolveColumns).
-        const row = yield* store.resolveColumnsSteps(rawRow, plan.relMasks[0]!);
+        const row = inlineIndexRow ? rawRow : yield* store.resolveColumnsSteps(rawRow, mask);
         if (plan.filter !== null) {
           if (at >= 0) ra!.setRow(ra!.filter, at, env, meter);
           const before = meter.accrued;
-          const keep = yield* evalFilterSteps(plan.filter, row, filterEnv, meter);
+          const result = evalFilterMaybeSteps(plan.filter, row, filterEnv, meter);
+          const keep = isPendingEval(result) ? yield* result : result;
           filterWork += meter.accrued - before;
           if (!keep) return true;
         }
@@ -33932,7 +33945,8 @@ export class Engine {
           const before = meter.accrued;
           meter.charge(COSTS.rowProduced);
           if (at >= 0) ra!.setRow(ra!.project, at, env, meter);
-          const projected = yield* evalExpressionsSteps(plan.projections, row, projectEnv, meter);
+          const result = evalExpressionsMaybeSteps(plan.projections, row, projectEnv, meter);
+          const projected = isPendingEval(result) ? yield* result : result;
           outputWork += meter.accrued - before;
           meter.admitRow(projected); // the buffered result collector (memory.md §5.1)
           out.push(projected);
@@ -33987,12 +34001,6 @@ export class Engine {
         else yield* store.scanRangeSteps(bound, visit);
         return more;
       }.bind(this);
-      const sb = plan.phys.relBounds[0]!;
-      const mask = plan.relMasks[0]!;
-      const indexCover =
-        sb?.kind === "index"
-          ? integerCover(snap.table(plan.rels[0]!.tableName)!, sb.index.nameKey, mask)
-          : null;
       const scanIndex = function* (
         this: Engine,
         nameKey: string,
@@ -34012,17 +34020,14 @@ export class Engine {
             more = yield* processRow(row, true, -1);
             return more;
           }
-          // A corrupt entry shorter than its components yields an empty storage key (no row).
-          const rowKey = indexEntryRowKey(entryKey, prefixLen, suffix) ?? new Uint8Array(0);
-          const u = yield* store.getWithUnitsSteps(rowKey, plan.relMasks[0]!);
-          if (u.row === undefined)
+          const rowKey =
+            suffix.length === 0 && prefixLen <= entryKey.length
+              ? entryKey.subarray(prefixLen)
+              : indexEntryRowKey(entryKey, prefixLen, suffix);
+          if (rowKey === null)
             throw engineError("data_corrupted", "an index entry references a stored row");
-          meter.charge(
-            COSTS.pageRead * BigInt(u.pages) +
-              COSTS.valueDecompress * BigInt(u.slabs) +
-              COSTS.indexFetch,
-          );
-          more = yield* processRow(u.row, true, -1);
+          const row = yield* fetch!.read(rowKey);
+          more = yield* processRow(row, true, -1);
           return more;
         }.bind(this);
         if (reverseIndex) {
@@ -34033,6 +34038,29 @@ export class Engine {
             (k) => k.length - (indexEntryRowKey(k, prefixLen, suffix)?.length ?? 0),
             visit,
           );
+        } else if (limit === null) {
+          // Consume the complete interval one leaf at a time. A fetched
+          // row often needs only the unshared tail of the packed key.
+          const readKey = keyChunker(false);
+          const width = store.leafKeyLen();
+          const minimum = prefixLen + suffix.length + width;
+          yield* istore.foldLeavesMaskedSteps(bound, function* (leaf, first, last) {
+            for (let i = first; i <= last; i++) {
+              if (shouldCooperate()) yield COOPERATE;
+              meter.guard();
+              let row: Row;
+              if (indexCover) {
+                row = coveredScanRow(readKey(leaf, i), indexCover, mask, meter);
+              } else {
+                const pk =
+                  leaf.packed?.indexSuffix?.(i, width, minimum) ??
+                  gatherKey(readKey(leaf, i), prefixLen, suffix, width);
+                if (!pk) throw engineError("data_corrupted", "invalid index entry");
+                row = yield* fetch!.read(pk);
+              }
+              yield* processRow(row, true, -1);
+            }
+          });
         } else {
           yield* istore.scanRangeSteps(bound, visit);
         }
@@ -34474,6 +34502,7 @@ export class Engine {
     const offset = plan.offset ?? 0n;
     const out: Value[][] = [];
     if (limit !== 0n) {
+      const fetch = cover ? null : streamingIndexFetch(store, mask, meter, false);
       const onRuns =
         plan.distinctOn > 0 ? new DistinctOnRuns(plan.order.slice(0, plan.distinctOn)) : null;
       const visit = function* (this: Engine, ekey: Uint8Array): Steps<boolean> {
@@ -34485,22 +34514,15 @@ export class Engine {
           } else {
             if (ekey.length < io.pkWidth)
               throw engineError("data_corrupted", "an index entry references a stored row");
-            const rowKey = ekey.slice(ekey.length - io.pkWidth);
-            const u = yield* store.getWithUnitsSteps(rowKey, mask);
-            if (u.row === undefined)
-              throw engineError("data_corrupted", "an index entry references a stored row");
-            meter.charge(
-              COSTS.pageRead * BigInt(u.pages) +
-                COSTS.valueDecompress * BigInt(u.slabs) +
-                COSTS.indexFetch +
-                COSTS.storageRowRead,
-            );
-            row = yield* store.resolveColumnsSteps(u.row, mask);
+            row = yield* fetch!.read(ekey.subarray(ekey.length - io.pkWidth));
+            meter.charge(COSTS.storageRowRead);
+            if (fetch!.spillable) row = yield* store.resolveColumnsSteps(row, mask);
           }
           examined++;
           if (plan.filter !== null) {
             const before = meter.accrued;
-            const keep = yield* evalFilterSteps(plan.filter, row, env, meter);
+            const result = evalFilterMaybeSteps(plan.filter, row, env, meter);
+            const keep = isPendingEval(result) ? yield* result : result;
             filterWork += meter.accrued - before;
             if (!keep) return true;
           }
@@ -34510,7 +34532,8 @@ export class Engine {
           if (passed <= offset) return true;
           const before = meter.accrued;
           meter.charge(COSTS.rowProduced);
-          const projected = yield* evalExpressionsSteps(plan.projections, row, env, meter);
+          const result = evalExpressionsMaybeSteps(plan.projections, row, env, meter);
+          const projected = isPendingEval(result) ? yield* result : result;
           outputWork += meter.accrued - before;
           meter.admitRow(projected); // the buffered result collector (memory.md §5.1)
           out.push(projected);
@@ -41808,6 +41831,30 @@ export function indexEntryRowKey(
   return key.slice(at);
 }
 
+// Ordered walks fetch one row at a time, stopping at the LIMIT. Reuse a leaf
+// across probes and decode just the touched slots, with full point charges.
+function streamingIndexFetch(store: TableStore, mask: boolean[], meter: Meter, ascending: boolean) {
+  const locate = store.indexSlots(ascending ? "asc" : undefined);
+  const spillable = store.anySpillableTouched(mask);
+  const units = { pages: 0, decompress: 0 };
+  const point = COSTS.pageRead * BigInt(store.height()) + COSTS.indexFetch;
+  return {
+    spillable,
+    *read(key: Uint8Array): Steps<Row> {
+      const { leaf, index } = yield* locate(key);
+      const row = indexedRowAt(leaf, index, mask);
+      let cost = point;
+      if (spillable) {
+        units.pages = units.decompress = 0;
+        store.laneScanUnits(leaf, index, mask, units);
+        cost += COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.decompress);
+      }
+      meter.charge(cost);
+      return row;
+    },
+  };
+}
+
 // Borrow the fixed-width PK suffix without visiting variable-width slots.
 function gatherKey(entry: Uint8Array, prefix: number, suffix: KeySlot[], width: number) {
   return width > 0 && entry.length >= prefix + suffix.length + width
@@ -46764,6 +46811,7 @@ export function pkStorageWidth(table: Table): number | null {
 // BACKWARD walk (indexes.md §11.1): the ORDER BY reverses every key element's declared order, so the
 // walk visits the index's tie groups (entries with equal key bytes) from the high end, each group in
 // ascending storage-key order — the eager stable sort's PK-ascending tie-break.
+// Unbounded walks need pkWidth. Bounded walks locate the PK from the bound and key slots.
 export type IndexOrder = { nameKey: string; pkWidth: number; reverse: boolean };
 
 // orderSatisfiedByIndexes reports whether a single base relation's ORDER BY is satisfied by walking
@@ -56867,15 +56915,13 @@ export type PhysicalPlan = {
   // LIMIT the scan short-circuits a top-N). True iff the query is a single-table, non-aggregate,
   // non-DISTINCT SELECT whose ORDER BY keys are a prefix of the PK columns, all one direction with
   // the column's stored key collation (spec/design/cost.md §3 "ORDER BY satisfied by primary-key
-  // order"). Secondary-index order is a follow-on.
+  // order").
   pkOrdered: boolean;
   // pkReverse is the PK scan direction when pkOrdered: true ⇒ the order is all-DESC over the full
   // PK, served by a REVERSE scan; false ⇒ all-ASC (forward). Always false when !pkOrdered.
   pkReverse: boolean;
-  // indexOrder reports that ORDER BY is satisfied by walking a B-tree SECONDARY index in key order
-  // (with a LIMIT top-N) — non-null when the PK scan does not satisfy the order but the index does
-  // (cost.md §3 "secondary-index order"). Mutually exclusive with pkOrdered (the PK scan is
-  // cheaper). null keeps the eager/streaming sort.
+  // A B-tree walk supplies the requested order, including forward PK order when every index
+  // element is fixed by equality (indexes.md §11). Mutually exclusive with pkOrdered.
   indexOrder: IndexOrder | null;
   // joinPkOrdered reports that ORDER BY is satisfied by the OUTER relation's PK scan order in a
   // two-table INNER/CROSS join (cost.md §3 "JOIN"): the join drives/probes the outer in PK order, so

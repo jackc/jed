@@ -691,19 +691,16 @@ pub(crate) struct PhysicalPlan {
     pub(crate) hash_join: Option<HashJoinPlan>,
     /// `ORDER BY` is satisfied by the single base relation's **primary-key scan order** — the
     /// table tree already yields rows in this order, so the sort is elided (and with a `LIMIT`
-    /// the scan short-circuits a top-N). True iff the query is a single-table, non-aggregate,
-    /// non-`DISTINCT` `SELECT` whose `ORDER BY` keys are a prefix of the PK columns, all one
-    /// direction, with the column's stored key collation (spec/design/cost.md §3 "ORDER BY
-    /// satisfied by primary-key order"). Secondary-index order is a follow-on.
+    /// the scan short-circuits a top-N). A secondary index delivering this same order
+    /// uses `index_order` instead (spec/design/cost.md §3).
     pub(crate) pk_ordered: bool,
     /// The PK scan direction when `pk_ordered`: `true` ⇒ the order is all-`DESC` over the full PK,
     /// served by a **reverse** scan; `false` ⇒ all-`ASC` (forward). Always `false` when
     /// `!pk_ordered`.
     pub(crate) pk_reverse: bool,
-    /// `ORDER BY` is satisfied by walking a **B-tree secondary index** in key order (with a `LIMIT`
-    /// top-N) — `Some(index)` when the PK scan does not satisfy the order but the index does
-    /// (cost.md §3 "secondary-index order"). Mutually exclusive with `pk_ordered` (the PK scan is
-    /// cheaper). `None` keeps the eager/streaming sort.
+    /// `ORDER BY` is satisfied by a secondary B-tree walk (cost.md §3), including
+    /// forward storage-key order within a fully fixed index key. Mutually exclusive
+    /// with `pk_ordered`.
     pub(crate) index_order: Option<IndexOrder>,
     /// Host GiST distance ordering replacing a blocking top-k (gist.md §6.2).
     pub(crate) nearest: Option<super::gist_nearest::GistNearestPlan>,

@@ -463,8 +463,10 @@ memory limits enabled.
   ordered walk, forward or backward. Keep the complete entry available
   to determine reverse tie groups. Retain independent row values across
   visits where consumers may keep them. Interval sets still fetch.
-  A non-covered read still resolves the table row. It can reuse the same
-  snapshot-local leaf hint. Packed leaves need only the touched columns
+  A non-covered read still resolves the table row. Ordered walks and
+  ordinary gathers can reuse the same snapshot-local leaf hint and
+  touched-column reader. Every hit pays its full logical table descent
+  even if the previous leaf supplies it. Packed leaves need only the touched columns
   and their stored tags for overflow and decompression charges. Decoded
   leaves retain the complete row for determining its storage disposition.
   Mutation gathers always retain the real row and storage key.
@@ -1075,7 +1077,7 @@ their probes through the index's ordered slots.
   over an ordered index still streams that index's order;
 - **index-nested-loop** seeks, `UPDATE`/`DELETE` targets, and the FK reverse match seek ordered slots;
 - an **`ORDER BY` served by an index walk** ([cost.md §3](cost.md) "secondary-index order") requires
-  every `ORDER BY` key to match its index element's **direction and effective NULL placement**
+  each unfixed index element to match its `ORDER BY` key's **direction and effective NULL placement**
   (`ORDER BY a DESC` matches `a DESC` = `DESC NULLS FIRST`, not `a DESC NULLS LAST`), or every key
   to invert it (the backward walk, §11.1). Either walk breaks ties by the ascending storage-key
   suffix — exactly the eager stable sort.
@@ -1090,6 +1092,17 @@ contributes no ordering choice. ORDER BY can start at the next element,
 provided it still matches the entire remaining index and the usual tie
 rule. Compare directions starting at the first unfixed key. Do not skip
 a key fixed only by a range, a list of probes or a sibling join.
+
+When one B-tree bound fixes **all** index elements by equality, the
+remaining entry bytes are exactly the storage key. A single-table SELECT
+without aggregation, windows or DISTINCT can therefore use that index's
+forward order for any ORDER BY satisfied by a forward primary-key scan.
+Use the usual PK prefix, direction and collation checks. The bound supplies
+the byte boundary even for variable-width primary keys. This proof uses
+the actual encoded equality prefix, including expression keys, independent
+of statistics or LIMIT. It excludes sets of probes, ranges, unfixed trailing
+elements and descending PK order. Reversing the usual index walk would
+still visit this single tie group in ascending PK order.
 
 For a single ordinary MIN or MAX of a bare integer column without grouping,
 use a nonpartial column B-tree ending in that column when every earlier

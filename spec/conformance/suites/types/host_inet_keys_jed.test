@@ -161,7 +161,7 @@ Index bound: using hs_a; touched=2
 3
 103
 
-# cost: 107
+# cost: 91
 query I nosort
 SELECT id FROM hs WHERE a = '192.168.3.3' ORDER BY id
 ----

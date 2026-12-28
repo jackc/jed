@@ -565,6 +565,38 @@ func decodeCoveredRow(key []byte, parts []integerKeyPart, touched []bool, row st
 	return row
 }
 
+// Share the slot lookup and logical descent charge between gathers and
+// ordered scans. A packed leaf supplies external value charges from its
+// tags without constructing values for untouched columns.
+type indexTableLookup struct {
+	table   *tableStore
+	touched []bool
+	spill   []int
+	locate  func([]byte) (*pnode, int, error)
+	base    int64
+}
+
+func (t *tableStore) indexLookup(touched []bool) indexTableLookup {
+	return indexTableLookup{
+		table: t, touched: touched, spill: spillUnitCols(t.colTypes, touched),
+		locate: t.rows.indexSlots(t.leafSrc()),
+		base:   int64(t.Height())*costs.PageRead + costs.IndexFetch,
+	}
+}
+
+func (l *indexTableLookup) hit(key []byte) (*pnode, int, int64, error) {
+	n, i, err := l.locate(key)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	cost := l.base
+	if len(l.spill) > 0 {
+		pages, slabs := n.recordScanUnitsCols(i, l.spill, l.table.colTypes, l.table.cap, l.touched)
+		cost += int64(pages)*costs.PageRead + int64(slabs)*costs.ValueDecompress
+	}
+	return n, i, cost, nil
+}
+
 // Consume borrowed entry keys while the leaf is pinned. Only the seek sees
 // the sibling row. The pushed predicate reads relation-local column offsets.
 func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, left storedRow, env *evalEnv, m *costMeter, buffer []bool, emit func(storedRow) error) error {
@@ -578,13 +610,10 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 	index, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
 	def, _ := db.lkpTableScoped(rel.db, rel.tableName)
 	parts := integerCover(def, ib.nameKey, touched)
-	read := costs.IndexCover
-	var locate func([]byte) (*pnode, int, error)
+	var lookup indexTableLookup
 	if parts == nil {
-		read = int64(table.Height())*costs.PageRead + costs.IndexFetch
-		locate = table.rows.indexSlots(table.leafSrc())
+		lookup = table.indexLookup(touched)
 	}
-	unitCols := spillUnitCols(table.colTypes, touched)
 	m.Charge(int64(index.OverlapNodeCount(b)) * costs.PageRead)
 	var rejected, visited, materialized int64
 	var scratch storedRow
@@ -593,7 +622,7 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 		if err := m.Step(); err != nil {
 			return false, err
 		}
-		pages, slabs := 0, 0
+		read := costs.IndexCover
 		if (parts != nil || direct) && scratch == nil {
 			scratch = make(storedRow, len(touched))
 		}
@@ -611,15 +640,11 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 			}
 		} else {
 			rowKey := ib.gatherKey(key, prefix, table.shape.keyLen)
-			node, slot, err := locate(rowKey)
+			node, slot, charge, err := lookup.hit(rowKey)
 			if err != nil {
 				return false, err
 			}
-			if len(unitCols) != 0 {
-				external, decompress := node.recordScanUnitsCols(slot, unitCols, table.colTypes, table.cap, touched)
-				pages += external
-				slabs = decompress
-			}
+			read = charge
 			if direct {
 				// Decode touched bodies straight into a private row. A rejected
 				// row donates its allocation to the next hit of this interval.
@@ -647,7 +672,7 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 				}
 			}
 		}
-		m.Charge(int64(pages)*costs.PageRead + int64(slabs)*costs.ValueDecompress + read + costs.StorageRowRead)
+		m.Charge(read + costs.StorageRowRead)
 		if pushed != nil {
 			keep, err := pushed.evalFilter(row, env, m)
 			if err != nil {

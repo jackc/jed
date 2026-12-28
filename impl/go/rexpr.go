@@ -2280,15 +2280,13 @@ type physicalPlan struct {
 	// LIMIT the scan short-circuits a top-N). True iff the query is a single-table, non-aggregate,
 	// non-DISTINCT SELECT whose ORDER BY keys are a prefix of the PK columns, all one direction with
 	// the column's stored key collation (spec/design/cost.md §3 "ORDER BY satisfied by primary-key
-	// order"). Secondary-index order is a follow-on.
+	// order").
 	pkOrdered bool
 	// pkReverse is the PK scan direction when pkOrdered: true ⇒ the order is all-DESC over the full
 	// PK, served by a REVERSE scan; false ⇒ all-ASC (forward). Always false when !pkOrdered.
 	pkReverse bool
-	// indexOrder reports that ORDER BY is satisfied by walking a B-tree SECONDARY index in key order
-	// (with a LIMIT top-N) — non-nil when the PK scan does not satisfy the order but the index does
-	// (cost.md §3 "secondary-index order"). Mutually exclusive with pkOrdered (the PK scan is
-	// cheaper). nil keeps the eager/streaming sort.
+	// indexOrder marks an ordered B-tree walk, including forward PK order
+	// within a fully fixed secondary key. Mutually exclusive with pkOrdered.
 	indexOrder *indexOrderPlan
 	// A distance order with a LIMIT can use best-first GiST traversal instead of topK.
 	nearest *gistNearestPlan

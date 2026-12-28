@@ -4895,6 +4895,24 @@ from NULL in normalized CSV. Each loader verifies the row count and digest.
 
 ### Secondary-index reads
 
+Compare `secondary_pk_order_covered` and `secondary_pk_order_fetch`
+with `--limited`. Each binding fixes the entire secondary key. The 128
+matching entries are already in primary-key order. Both queries skip
+three entries and return five identical values, one from the key suffix
+and the other from an unindexed copy. Check for eight reads, no Sort and
+equal answer checksums. Use `secondary_lookup` for an unbounded output
+window and `secondary_covered_range` as a control where different customer
+keys can interleave in primary-key order.
+
+To separate a missing statistic from an ordering problem, profile the
+same bindings on a private copy of `large` after `ANALYZE orders (customer_id)`.
+Keep the original dataset as the control. Compare the estimated and observed
+scan rows for each binding, then check the presence of Sort separately.
+The equality proof works with either set of estimates. For a small-table
+control, use the 20 rows in `query/index_scan.test` with the same equality
+before and after `ANALYZE t (v)`. Compare a repeated key with unique values
+and a single value shared by every row.
+
 Compare `secondary_count_range`, `secondary_covered_range` and `index_range`
 with `--limited` to separate counting leaf entries, reconstructing indexed
 values and fetching the order amount from the table. The three cases use the

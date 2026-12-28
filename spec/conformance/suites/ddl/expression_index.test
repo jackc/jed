@@ -38,7 +38,7 @@ CREATE INDEX ON t ((a + b))
 
 # the same query now index-bounds the scan — identical rows, LOWER cost (query.index_expr);
 # a core that ignored the expression index would compute the higher full-scan cost above
-# cost: 136
+# cost: 112
 query I nosort
 SELECT id FROM t WHERE a + b = 10 ORDER BY id
 ----
@@ -145,7 +145,7 @@ CREATE INDEX ON c (lower(email))
 
 # the same case-insensitive lookup now seeks the expression index — identical row, LOWER cost; a core
 # that failed to match the casing node against the key would recompute the higher full-scan cost above
-# cost: 60
+# cost: 52
 query I nosort
 SELECT id FROM c WHERE lower(email) = 'bob@example.com' ORDER BY id
 ----
@@ -155,7 +155,7 @@ SELECT id FROM c WHERE lower(email) = 'bob@example.com' ORDER BY id
 statement ok
 CREATE INDEX ON c (upper(email))
 
-# cost: 60
+# cost: 52
 query I nosort
 SELECT id FROM c WHERE upper(email) = 'BOB@EXAMPLE.COM' ORDER BY id
 ----

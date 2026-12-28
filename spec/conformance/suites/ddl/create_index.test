@@ -135,7 +135,7 @@ INSERT INTO r SELECT g, NULL FROM generate_series(1001, 1050) g
 statement ok
 CREATE INDEX r_v ON r (v)
 
-# cost: 55
+# cost: 39
 query I nosort
 SELECT id FROM r WHERE v = 5 ORDER BY id
 ----

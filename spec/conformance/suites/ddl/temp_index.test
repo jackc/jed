@@ -41,8 +41,8 @@ statement ok
 CREATE INDEX t_v_idx ON t (v)
 
 # The temp index supplies v and id. One index page plus four times
-# (17 scan + 1 filter + 8 sort + 1 output) = 109.
-# cost: 109
+# (17 scan + 1 filter + 1 output) = 77 in ascending id order.
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----
