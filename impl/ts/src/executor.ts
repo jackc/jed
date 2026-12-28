@@ -7975,7 +7975,7 @@ export class Engine {
       const rows = logicalRows > plan.root.rows ? plan.root.rows : logicalRows;
       const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
       const access = sp.phys.relBounds.length === 1 ? sp.phys.relBounds[0] : null;
-      const exact = access?.kind === "index" && (access.index.countOnly || access.index.sumColumn !== undefined);
+      const exact = access?.kind === "index" && (access.index.countOnly || access.index.foldColumn !== undefined);
       if (!exact) {
         const nodes =
           shared && filter === sp.filter ? shared.filterNodes : estimatorOperatorNodes(filter);
@@ -39018,16 +39018,14 @@ export class Engine {
     if (
       fast &&
       sb?.kind === "index" &&
-      (sb.index.countOnly || sb.index.sumColumn !== undefined) &&
+      (sb.index.countOnly || sb.index.foldColumn !== undefined) &&
       exactEndpoints(sb.index, params, env.outer)
     ) {
       const rel = plan.rels[0]!;
       const ib = sb.index;
       const built = buildIndexBound(ib, params, env.outer, []);
-      const decimal = plan.aggSpecs.some((a) => a.plan === "sumDecimal");
-      let small: number | undefined = 0;
-      let total = 0n;
-      let seen = false;
+      const fold = ib.countOnly ? null : new IndexIntegerFold(plan.aggSpecs);
+      let covering = ib.countOnly;
       let extra = 0n;
       let count = 0n;
       const accumulate = COSTS.aggregateAccumulate * BigInt(plan.aggSpecs.length);
@@ -39035,17 +39033,20 @@ export class Engine {
         const snap = this.relationSnap(rel.db, rel.tableName);
         const store = snap.indexStore(ib.nameKey);
         const table = snap.store(rel.tableName);
-        const locate = ib.countOnly ? null : table.indexSlots();
+        const cover = fold && integerCover(snap.table(rel.tableName)!, ib.nameKey, plan.relMasks[0]!);
+        covering ||= cover !== null;
+        const locate = covering ? null : table.indexSlots();
         const width = table.leafKeyLen();
         const fetch = BigInt(table.height()) * COSTS.pageRead + COSTS.indexFetch;
         const readKey = keyChunker(false);
-        const hints = ib.countOnly ? undefined : table.integerIndexHints(width);
+        const hints = covering ? undefined : table.integerIndexHints(width);
+        const col = ib.foldColumn!;
         const unit = fetch + COSTS.storageRowRead + accumulate;
         const minimum = built.prefixLen + ib.suffix.length + width;
         const { nodes } = yield* store.foldLeavesMaskedSteps(
           built.bound,
           function* (leaf, first, last) {
-            if (ib.countOnly) {
+            if (!fold) {
               if (shouldCooperate()) yield COOPERATE;
               meter.guard();
               const n = BigInt(last - first + 1);
@@ -39054,15 +39055,22 @@ export class Engine {
               meter.charge(((count + 31n) / 32n - before) * (COSTS.storageRowRead + accumulate));
               return;
             }
-            const col = ib.sumColumn!;
             for (let start = first; start <= last; start += 32) {
               if (shouldCooperate()) yield COOPERATE;
               meter.guard();
               const stop = Math.min(start + 32, last + 1);
               let groups = 0;
+              let present = 0;
               let i = start;
               try {
                 for (; i < stop; i++) {
+                  if (cover) {
+                    const value = decodeCoveredRow(readKey(leaf, i), cover, col);
+                    if (value === null) continue;
+                    groups += fold.add(value);
+                    present++;
+                    continue;
+                  }
                   const pk =
                     leaf.packed?.indexSuffix?.(i, width, minimum) ??
                     gatherKey(readKey(leaf, i), built.prefixLen, ib.suffix, width);
@@ -39072,31 +39080,21 @@ export class Engine {
                     hit = yield* locate!(pk);
                     hints?.remember(pk, hit.leaf, hit.index);
                   }
-                  // Maintain an exact number until the first wide input or
-                  // sum, then continue in bigint in the same index order.
-                  if (small !== undefined) {
-                    const x = colNumSlot(hit.leaf, hit.index, col);
-                    if (x === Number.POSITIVE_INFINITY) continue;
-                    if (Number.isSafeInteger(small + x)) {
-                      if (decimal) groups += Math.max(1, safeIntegerGroups(small), safeIntegerGroups(x)) - 1;
-                      small += x;
-                      seen = true;
-                      continue;
-                    }
-                    total = BigInt(small);
-                    small = undefined;
+                  const x = colNumSlot(hit.leaf, hit.index, col);
+                  if (x === Number.POSITIVE_INFINITY) continue;
+                  if (Number.isNaN(x)) {
+                    const value = colAt(hit.leaf, hit.index, col);
+                    if (value.kind !== "int") continue;
+                    groups += fold.add(value.int);
+                  } else {
+                    groups += fold.add(x);
                   }
-                  const value = colAt(hit.leaf, hit.index, col);
-                  if (value.kind === "int") {
-                    if (decimal) groups += Math.max(integerSumGroups(total), integerSumGroups(value.int)) - 1;
-                    total += value.int;
-                    if (!decimal && !inRange("i64", total)) throw overflow("i64");
-                    seen = true;
-                  }
+                  present++;
                 }
               } finally {
                 const hits = BigInt(i - start);
-                const work = BigInt(groups) * COSTS.decimalWork;
+                const work = BigInt(groups) * fold.decimalRate;
+                fold.nonnull += BigInt(present);
                 extra += work;
                 count += hits;
                 meter.charge(hits * unit + work);
@@ -39106,18 +39104,15 @@ export class Engine {
         );
         meter.charge(BigInt(nodes) * COSTS.pageRead);
       }
-      if (small !== undefined) total = BigInt(small);
-      meter.paths?.record(ib.countOnly ? "scan/covering" : "scan/index", Number(count), 0);
+      meter.paths?.record(covering ? "scan/covering" : "scan/index", Number(count), 0);
       const billed = ib.countOnly ? (count + 31n) / 32n : count;
       const folds = billed * accumulate + extra;
       const scanCost = meter.accrued > folds ? meter.accrued - folds : 0n;
       this.recordExplainActual(selectActualRelNode(rel), scanCost, count);
       this.recordExplainActualParent("Filter", scanCost, count);
-      const row = plan.aggSpecs.map((a) => {
-        if (a.plan === "countStar") return intValue(count);
-        if (!seen) return nullValue();
-        return decimal ? decimalValue(Decimal.fromBigInt(total)) : intValue(total);
-      });
+      const row = plan.aggSpecs.map((a) =>
+        a.plan === "countStar" ? intValue(count) : fold!.result(a),
+      );
       meter.admitRow(row);
       return yield* this.orderAggregateRowsSteps(plan, [row], env, meter);
     }
@@ -41784,7 +41779,7 @@ function gatherKey(entry: Uint8Array, prefix: number, suffix: KeySlot[], width: 
 // partial-index scan (indexes.md §9.2).
 export type IndexBound = {
   countOnly?: boolean;
-  sumColumn?: number;
+  foldColumn?: number;
   // Width of the present integer slots, excluding the storage key suffix.
   endpoint?: { reverse: boolean; width: number; parts: IntegerPart[] };
   nameKey: string;
@@ -41797,6 +41792,67 @@ export type IndexBound = {
 function integerSumGroups(n: bigint): number {
   const mag = n < 0n ? -n : n;
   return decGroups(mag <= 9007199254740991n ? safeDigitCount(Number(mag)) : mag.toString().length);
+}
+
+// One set of reductions per exact interval. Packed safe integers and
+// bigint values compare exactly, including across the 2^53 boundary.
+class IndexIntegerFold {
+  private wantMin = false;
+  private wantMax = false;
+  private sum?: "sumInt" | "sumDecimal";
+  private min?: number | bigint;
+  private max?: number | bigint;
+  private small: number | undefined = 0;
+  private total = 0n;
+  nonnull = 0n;
+  readonly decimalRate: bigint;
+
+  constructor(specs: AggSpec[]) {
+    let decimals = 0;
+    for (const a of specs) {
+      if (a.plan === "min") this.wantMin = true;
+      if (a.plan === "max") this.wantMax = true;
+      if (a.plan === "sumInt" || a.plan === "sumDecimal") this.sum = a.plan;
+      if (a.plan === "sumDecimal") decimals++;
+    }
+    // Repeated decimal sums share arithmetic but each pays its own work.
+    this.decimalRate = BigInt(decimals) * COSTS.decimalWork;
+  }
+
+  // Return the decimal work groups for one sum. Promote the running
+  // total before the first wide input or sum, preserving entry order.
+  add(x: number | bigint): number {
+    if (this.wantMin && (this.min === undefined || x < this.min)) this.min = x;
+    if (this.wantMax && (this.max === undefined || x > this.max)) this.max = x;
+    if (!this.sum) return 0;
+    if (this.small !== undefined) {
+      if (typeof x === "number" && Number.isSafeInteger(this.small + x)) {
+        const groups = this.sum === "sumDecimal"
+          ? Math.max(1, safeIntegerGroups(this.small), safeIntegerGroups(x)) - 1
+          : 0;
+        this.small += x;
+        return groups;
+      }
+      this.total = BigInt(this.small);
+      this.small = undefined;
+    }
+    const n = BigInt(x);
+    const groups = this.sum === "sumDecimal"
+      ? Math.max(integerSumGroups(this.total), integerSumGroups(n)) - 1
+      : 0;
+    this.total += n;
+    if (this.sum === "sumInt" && !inRange("i64", this.total)) throw overflow("i64");
+    return groups;
+  }
+
+  result(a: AggSpec): Value {
+    if (a.plan === "count") return intValue(this.nonnull);
+    if (!this.nonnull) return nullValue();
+    if (a.plan === "min") return intValue(BigInt(this.min!));
+    if (a.plan === "max") return intValue(BigInt(this.max!));
+    const sum = this.small === undefined ? this.total : BigInt(this.small);
+    return a.plan === "sumDecimal" ? decimalValue(Decimal.fromBigInt(sum)) : intValue(sum);
+  }
 }
 
 // Rebuild from WHERE. A conjunct can supply at most one term on
@@ -41830,25 +41886,26 @@ export function exactAggregateBound(
   for (const a of plan.aggSpecs) {
     if (a.plan === "countStar") continue;
     if (
-      b.sumColumn !== undefined ||
-      (a.plan !== "sumInt" && a.plan !== "sumDecimal") ||
-      a.operand?.kind !== "column"
+      (a.plan !== "sumInt" && a.plan !== "sumDecimal" && a.plan !== "min" &&
+        a.plan !== "max" && a.plan !== "count") ||
+      a.operand?.kind !== "column" ||
+      (b.foldColumn !== undefined && b.foldColumn !== a.operand.index)
     ) return null;
     const col = rel.table.columns[a.operand.index];
     if (col?.type.kind !== "scalar" || !isInteger(col.type.scalar)) return null;
-    b.sumColumn = a.operand.index;
+    b.foldColumn = a.operand.index;
   }
   const seen = new Set<number>();
   for (const c of cols.slice(0, b.eqCols.length + (b.range ? 1 : 0))) {
     const key = rel.table.columns[c]!;
     if (seen.has(c) || key.type.kind !== "scalar") return null;
-    const text = b.sumColumn !== undefined && isText(key.type.scalar) && key.collation === null;
+    const text = b.foldColumn !== undefined && isText(key.type.scalar) && key.collation === null;
     if (!isInteger(key.type.scalar) && !text) return null;
     seen.add(c);
   }
   const terms = b.eqCols.reduce((n, eq) => n + eq.srcs.length, b.range?.terms.length ?? 0);
   if (terms !== flattenConjuncts(plan.filter).length) return null;
-  b.countOnly = b.sumColumn === undefined;
+  b.countOnly = b.foldColumn === undefined;
   return b;
 }
 
@@ -41883,13 +41940,23 @@ function integerCover(table: Table, name: string, mask: boolean[]): IntegerPart[
   return mask.every((want, i) => !want || covered.has(i)) ? parts : null;
 }
 
-function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: boolean[], row: Row): void {
+// A single ordinal returns the raw operand to the index fold. A mask
+// fills the requested row slots for ordinary reads and endpoint probes.
+function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: boolean[], row: Row): void;
+function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: number): bigint | null;
+function decodeCoveredRow(
+  key: Uint8Array,
+  parts: IntegerPart[],
+  touched: boolean[] | number,
+  row?: Row,
+): bigint | null | void {
   let at = 0;
+  let operand: bigint | null = null;
   for (const { col, ty, order } of parts) {
     if (order) {
       const tag = key[at++];
       if (tag === keyOrderNullTag(order)) {
-        row[col] = nullValue();
+        if (row) row[col] = nullValue();
         continue;
       }
       if (tag !== keyOrderPresentTag(order))
@@ -41897,13 +41964,16 @@ function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: boolea
     }
     const w = widthBytes(ty);
     if (at + w > key.length) throw engineError("data_corrupted", "invalid covering index entry");
-    if (touched[col]) {
+    if (typeof touched === "number" ? touched === col : touched[col]) {
       const n = decodeIntAt(ty, key, at);
-      row[col] = intValue(order?.desc ? ~n : n);
+      const x = order?.desc ? ~n : n;
+      if (row) row[col] = intValue(x);
+      else operand = x;
     }
     at += w;
   }
   if (at !== key.length) throw engineError("data_corrupted", "invalid covering index entry");
+  return operand;
 }
 
 // No residual may reject the winning index entry (indexes.md §11).

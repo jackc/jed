@@ -858,6 +858,11 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **candidate_selectivity** adds an order-only index that sorts before
   two bounded secondary indexes. Compare ordered LIMIT/OFFSET results
   against a full scan across common, rare, absent and NULL bindings.
+  **indexed_scalar_aggregate** compares COUNT, SUM, MIN and MAX over a
+  nullable table column and a covered primary key against arithmetic
+  full scans. Exercise equality, paired bounds, a residual predicate,
+  all-NULL inputs and empty matches. A cost ceiling below the full
+  scan's row count checks that the selective forms use the index.
   **interval_set** and
   **bounded_limit** — canonical disjoint
   key intervals and their bounded LIMIT windows match `+ 0` full-scan spellings across PK, ordered

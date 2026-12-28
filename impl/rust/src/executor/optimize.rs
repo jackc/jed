@@ -1733,8 +1733,18 @@ impl Engine {
                 && let Some(ScanBound::Index(b)) = &mut candidate.bound
                 && let Some(exact) = exact_aggregate_bound(plan, rel, &b.name_key, self)
             {
+                // Rebuilding from the same WHERE preserves logical scan
+                // work for an operand fold. COUNT(*) skips table fetches.
+                if exact.count_only
+                    || !plan
+                        .filter
+                        .get()
+                        .zip(plan.filter.access())
+                        .is_some_and(|(filter, access)| std::ptr::eq(filter, access))
+                {
+                    scan = None;
+                }
                 *b = exact;
-                scan = None;
             }
             let (pk_ordered, pk_reverse, index_order) = match &candidate.scan_order {
                 ScanOrderCapability::StorageKey { .. } => {

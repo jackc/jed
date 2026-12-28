@@ -5,6 +5,76 @@
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 
+/// The exact secondary interval supplies a single nullable integer stream.
+/// Share transitions across outputs and charge each decimal SUM separately.
+#[derive(Default)]
+struct IndexFold {
+    nonnull: i64,
+    min: Option<i64>,
+    max: Option<i64>,
+    sum: Option<i64>,
+    decimal: pipeline::IntegerSum,
+    decimal_sums: i64,
+}
+
+impl IndexFold {
+    fn new(specs: &[AggSpec]) -> Self {
+        let mut fold = Self::default();
+        for spec in specs {
+            match spec.plan {
+                AggPlan::Min => fold.min = Some(i64::MAX),
+                AggPlan::Max => fold.max = Some(i64::MIN),
+                AggPlan::SumInt => fold.sum = Some(0),
+                AggPlan::SumDecimal => fold.decimal_sums += 1,
+                AggPlan::Count | AggPlan::CountStar => {}
+                _ => unreachable!("exact index aggregate"),
+            }
+        }
+        fold
+    }
+
+    #[inline]
+    fn add(&mut self, x: i64) -> Result<i64> {
+        self.nonnull += 1;
+        if let Some(min) = &mut self.min {
+            *min = (*min).min(x);
+        }
+        if let Some(max) = &mut self.max {
+            *max = (*max).max(x);
+        }
+        if let Some(sum) = &mut self.sum {
+            *sum = sum
+                .checked_add(x)
+                .ok_or_else(|| overflow(ScalarType::Int64))?;
+        }
+        if self.decimal_sums != 0 {
+            return Ok(self.decimal.add(x)? * self.decimal_sums);
+        }
+        Ok(0)
+    }
+
+    fn finish(self, specs: &[AggSpec], count: i64) -> Result<Row> {
+        let decimal = if self.decimal_sums != 0 {
+            self.decimal.finish()?
+        } else {
+            Value::Null
+        };
+        Ok(specs
+            .iter()
+            .map(|spec| match spec.plan {
+                AggPlan::CountStar => Value::Int(count),
+                AggPlan::Count => Value::Int(self.nonnull),
+                _ if self.nonnull == 0 => Value::Null,
+                AggPlan::Min => Value::Int(self.min.unwrap()),
+                AggPlan::Max => Value::Int(self.max.unwrap()),
+                AggPlan::SumInt => Value::Int(self.sum.unwrap()),
+                AggPlan::SumDecimal => decimal.clone(),
+                _ => unreachable!("exact index aggregate"),
+            })
+            .collect())
+    }
+}
+
 /// Per relation, the touched columns whose large `text`, `bytea`, or `json` values the eager lane's
 /// relation buffer keeps by reference (spec/design/large-values.md §16): every touched column but
 /// the key columns the lane reads without evaluating — a bare grouping slot (of any grouping set)
@@ -594,34 +664,42 @@ impl Engine {
         }
         if fast
             && let [Some(ScanBound::Index(ib))] = plan.phys.rel_bounds.as_slice()
-            && (ib.count_only || ib.sum_column.is_some())
+            && (ib.count_only || ib.fold_column.is_some())
             && exact_endpoints(ib, params, outer)
         {
             return outline(|| {
                 let rel = &plan.rels[0];
                 let mut count = 0i64;
                 let accumulate = COSTS.aggregate_accumulate * plan.agg_specs.len() as i64;
-                let decimal = plan.agg_specs.iter().any(|a| a.plan == AggPlan::SumDecimal);
-                let mut total = pipeline::IntegerSum::default();
+                let mut fold = IndexFold::new(&plan.agg_specs);
                 let mut extra = 0;
-                let mut sum: Option<i64> = None;
+                let mut covered = false;
                 if let Some((bound, prefix)) = build_index_bound(ib, params, outer, &[]) {
                     let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
                     let store = snap.index_store(&ib.name_key);
                     let table = snap.store(&rel.table_name);
                     let fetch = table.height() as i64 * COSTS.page_read + COSTS.index_fetch;
                     let pk_width = table.shape().key_len;
-                    let mut slots = table.integer_index_slots(if ib.sum_column.is_some() {
-                        pk_width
-                    } else {
-                        0
+                    let cover = ib.fold_column.and_then(|_| {
+                        IntegerCover::new(
+                            snap.table(&rel.table_name)?,
+                            &ib.name_key,
+                            &plan.rel_masks[0],
+                        )
                     });
+                    covered = cover.is_some();
+                    let mut slots =
+                        table.integer_index_slots(if ib.fold_column.is_some() && !covered {
+                            pk_width
+                        } else {
+                            0
+                        });
                     let mut key = Vec::new();
                     let nodes = store.overlap_node_count(&bound);
                     store.store_scan(bound, false).fold_prefix(
                         u16::MAX as usize, // A full leaf, including on 32-bit hosts.
                         &mut |leaf, range| {
-                            if let Some(col) = ib.sum_column {
+                            if let Some(col) = ib.fold_column {
                                 let ty = table.col_types()[col].scalar();
                                 let minimum = prefix + ib.suffix.len() + pk_width;
                                 let unit = fetch + COSTS.storage_row_read + accumulate;
@@ -633,29 +711,26 @@ impl Engine {
                                     // even if a point lookup or checked transition fails.
                                     let result = (|| -> Result<()> {
                                         for i in start..range.end.min(start + 32) {
-                                            let pk = leaf
-                                                .packed
-                                                .as_ref()
-                                                .and_then(|p| p.index_suffix(i, pk_width, minimum))
-                                                .unwrap_or_else(|| {
-                                                    ib.gather_key(
-                                                        leaf.key_into(i, &mut key),
-                                                        prefix,
-                                                        pk_width,
-                                                    )
-                                                });
-                                            if let Some(x) = slots.integer(pk, col, ty)? {
-                                                if decimal {
-                                                    work += total.add(x)?;
-                                                } else {
-                                                    sum = Some(
-                                                        sum.unwrap_or(0)
-                                                            .checked_add(x)
-                                                            .ok_or_else(|| {
-                                                                overflow(ScalarType::Int64)
-                                                            })?,
-                                                    );
-                                                }
+                                            let value = if let Some(cover) = &cover {
+                                                cover.integer(leaf.key_into(i, &mut key), col)?
+                                            } else {
+                                                let pk = leaf
+                                                    .packed
+                                                    .as_ref()
+                                                    .and_then(|p| {
+                                                        p.index_suffix(i, pk_width, minimum)
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        ib.gather_key(
+                                                            leaf.key_into(i, &mut key),
+                                                            prefix,
+                                                            pk_width,
+                                                        )
+                                                    });
+                                                slots.integer(pk, col, ty)?
+                                            };
+                                            if let Some(x) = value {
+                                                work += fold.add(x)?;
                                             }
                                             hits += 1;
                                         }
@@ -684,6 +759,8 @@ impl Engine {
                 self.observe_path(
                     if ib.count_only {
                         "scan/metadata"
+                    } else if covered {
+                        "scan/covering"
                     } else {
                         "scan/index"
                     },
@@ -708,18 +785,7 @@ impl Engine {
                         .record_parent("Filter".to_string(), scan)
                         .rows(count as usize, count as usize);
                 }
-                let mut row = vec![Value::Int(count); plan.agg_specs.len()];
-                if let Some(i) = plan
-                    .agg_specs
-                    .iter()
-                    .position(|a| a.plan != AggPlan::CountStar)
-                {
-                    row[i] = if decimal {
-                        total.finish()?
-                    } else {
-                        sum.map_or(Value::Null, Value::Int)
-                    };
-                }
+                let row = fold.finish(&plan.agg_specs, count)?;
                 meter.admit_row(&row)?;
                 self.order_aggregate_rows(plan, vec![row], env, meter)
             })

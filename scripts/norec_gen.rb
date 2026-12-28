@@ -42,6 +42,8 @@
 #              Each bound top-N must match a literal query with the access and order keys wrapped.
 #   candidate_selectivity — a skewed filter admits PK, range, composite and order-only scans.
 #              Compare each LIMIT window with a full scan and a blocking expression sort.
+#   indexed_scalar_aggregate — mixed reductions over a fetched value or the covered PK.
+#              Compare bounded secondary scans with arithmetic full scans.
 #   cost_plan_p6b — mixed GIN/GiST/B-tree predicates, PK/index interval sets, and an order-only
 #              top-N compare P6b's whole-pipeline winner with a deliberately non-accelerated form.
 #   cost_plan_p7 — reverse-orientation INL, hash-vs-nested algorithm selection, and selected-outer
@@ -1891,6 +1893,50 @@ def gen_candidate_selectivity(seed)
                 "AND score + 1 >= #{lo + 1} AND score + 1 < #{hi + 1} AND id + 1 <= #{last + 1} " \
                 "ORDER BY seq + 1 LIMIT 3 OFFSET 1", hits)
   end
+  out.join("\n") + "\n"
+end
+
+# --- scenario: scalar aggregates over secondary-index intervals -------------------------------
+def gen_indexed_scalar_aggregate(seed)
+  rng = Random.new(seed)
+  req = INDEX_RANGE_REQ + %w[ddl.index_key_order harness.params resource.cost_metering resource.cost_limit]
+  out = header(seed, req, "mixed scalar aggregates over covered and non-covered index scans")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
+  # Each key has eight hits in scattered primary-key order. Key zero has
+  # only NULLs, all others have one NULL and both signs of payload.
+  rows = (1..512).to_a.shuffle(random: rng).each_with_index.map do |id, i|
+    k = i % 64
+    value = rng.rand(1..999) * (i < 256 ? -1 : 1) unless k.zero? || i < 64
+    [id, k, value]
+  end
+  rows.each_slice(256) do |batch|
+    stmt(out, "INSERT INTO t VALUES #{batch.map { |id, k, v| "(#{id},#{k},#{v || 'NULL'})" }.join(',')}")
+  end
+  filler(out, "t", "#{FILLER_BASE} + g, 128, g")
+  stmt(out, "CREATE INDEX t_k ON t (k #{seed.even? ? 'ASC' : 'DESC'})")
+  stmt(out, "ANALYZE t")
+
+  check = lambda do |params, pred, full, matches|
+    %w[v id].each do |col|
+      values = matches.map { |row| col == "id" ? row.first : row.last }.compact
+      exp = [matches.size, values.size, values.empty? ? nil : values.sum, *values.minmax]
+            .map { |v| v.nil? ? "NULL" : v.to_s }
+      sql = "SELECT count(*), count(#{col}), sum(#{col}), min(#{col}), max(#{col}) FROM t WHERE "
+      out << "# params: #{params.map { |v| v || 'NULL' }.join(', ')}"
+      out << "# max_cost: 2000" # Too little for a scan of all 3,012 rows.
+      q(out, "IIIII", sql + pred, exp)
+      q(out, "IIIII", sql + full, exp)
+    end
+  end
+
+  key = rng.rand(1..62)
+  [key, 0, 64, nil].each do |k|
+    check.call([k], "k = $1", "k + 1 = #{k ? k + 1 : 'NULL'}", rows.select { |_, x, _| x == k })
+  end
+  check.call([key, key + 2], "k >= $1 AND k < $2", "k + 1 >= #{key + 1} AND k + 1 < #{key + 3}",
+             rows.select { |_, k, _| k >= key && k < key + 2 })
+  check.call([key], "k = $1 AND v > 0", "k + 1 = #{key + 1} AND v > 0",
+             rows.select { |_, k, v| k == key && v && v > 0 })
   out.join("\n") + "\n"
 end
 
@@ -11725,6 +11771,7 @@ SCENARIOS = {
   "cost_plan" => method(:gen_cost_plan),
   "parameter_ranges" => method(:gen_parameter_ranges),
   "candidate_selectivity" => method(:gen_candidate_selectivity),
+  "indexed_scalar_aggregate" => method(:gen_indexed_scalar_aggregate),
   "cost_plan_p6b" => method(:gen_cost_plan_p6b),
   "cost_plan_p7" => method(:gen_cost_plan_p7),
   "cost_plan_p8" => method(:gen_cost_plan_p8),

@@ -173,6 +173,11 @@ to an operator.
   matching text key. Keep the scattered integer-key `secondary_amount_range`
   and `secondary_amount_lookup` cases alongside it to check the cost of
   attempting to reuse a previous leaf.
+- `indexed_scalar_aggregate` and `indexed_scalar_aggregate_covered`
+  use the same prepared equality probes and 128 scattered hits per key.
+  Both compute counts, a sum and extrema. The first reads a nullable
+  integer from the table. The second reads the primary-key suffix.
+  Compare with `custom_plan_mcv_peers` for a single non-covered MAX.
 - `full_scan_logic_wide` shares a bigint between a compound predicate
   and a reduction. `full_scan_group_pair_expression` groups a checked
   expression total by two integer keys, including NULLs.

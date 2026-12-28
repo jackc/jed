@@ -194,6 +194,20 @@ CREATE INDEX counts_k ON indexed_counts (k)
 statement error 54P01
 SELECT count(*) FROM indexed_counts WHERE k = 1
 
+# A covered integer fold checks the budget between batches. A retry
+# with a fresh budget must start from the first key.
+# max_cost: 100
+statement error 54P01
+SELECT count(id), min(id), max(id) FROM indexed_counts WHERE k = 1
+
+# max_cost: 250000
+query III nosort
+SELECT count(id), min(id), max(id) FROM indexed_counts WHERE k = 1
+----
+5000
+1
+5000
+
 # A packed range and exact sum must still stop under a small statement
 # budget. A subsequent run with enough budget sees the full input.
 statement ok

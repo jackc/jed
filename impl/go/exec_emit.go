@@ -531,7 +531,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		}
 	}
 	if fast && len(plan.phys.relBounds) == 1 {
-		if b := plan.phys.relBounds[0]; b != nil && b.index != nil && (b.index.countOnly || b.index.sumColumn != nil) && exactEndpoints(b.index, env) {
+		if b := plan.phys.relBounds[0]; b != nil && b.index != nil && (b.index.countOnly || b.index.foldColumn != nil) && exactEndpoints(b.index, env) {
 			return db.execIndexAggregate(plan, b.index, env, meter)
 		}
 	}

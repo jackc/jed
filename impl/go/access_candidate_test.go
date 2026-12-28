@@ -187,6 +187,7 @@ func TestPipelineInventoryMatchesIndependentPricing(t *testing.T) {
 		"SELECT id FROM choices WHERE k=1 AND score<70",
 		"SELECT id FROM choices WHERE k=1 AND k=2",
 		"SELECT id FROM choices WHERE k=NULL AND score<70",
+		"SELECT max(seq), count(seq) FROM choices WHERE k=1 AND score<70",
 	} {
 		stmt, err := db.parse(sql)
 		if err != nil {
@@ -208,7 +209,13 @@ func TestPipelineInventoryMatchesIndependentPricing(t *testing.T) {
 		before := slices.Clone(inventory.estimates)
 		check := func(i int, order *indexOrderPlan) {
 			t.Helper()
-			sp.phys.relBounds[0] = inventory.candidates[i].bound
+			bound := inventory.candidates[i].bound
+			if bound != nil && bound.index != nil && sp.isAgg {
+				if exact := db.exactAggregateBound(sp, rel, bound.index.nameKey); exact != nil {
+					bound = &scanBound{index: exact}
+				}
+			}
+			sp.phys.relBounds[0] = bound
 			sp.phys.indexOrder = order
 			got := db.estimateSelectPipeline(sp, nil, &inventory, &inventory.estimates[i])
 			want := db.estimateSelectPlan(sp, nil)

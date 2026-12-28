@@ -15830,6 +15830,56 @@ setup_sql = [
   "ANALYZE gathered"
 ]
 
+# The same prepared probes fold 128 scattered rows per key. The first
+# query needs the table payload, the second uses the primary-key suffix.
+[[bench]]
+name = "indexed_scalar_aggregate"
+description = "Count, sum and extrema over a nullable integer fetched through a secondary index"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(v), sum(v), min(v), max(v) FROM readings WHERE k = $1"
+warmup = 100
+iterations = 10000
+seed = 4382
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k bigint, v integer)",
+  "INSERT INTO readings SELECT g, g % 64, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 8192) AS g",
+  "CREATE INDEX readings_k ON readings (k)",
+  "ANALYZE readings"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 63
+
+[[bench]]
+name = "indexed_scalar_aggregate_covered"
+description = "Count, sum and extrema over the primary key stored in the secondary index"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(id), sum(id), min(id), max(id) FROM readings WHERE k = $1"
+warmup = 100
+iterations = 10000
+seed = 4382
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k bigint, v integer)",
+  "INSERT INTO readings SELECT g, g % 64, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 8192) AS g",
+  "CREATE INDEX readings_k ON readings (k)",
+  "ANALYZE readings"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 63
+
 [[bench]]
 name = "full_scan_logic_wide"
 description = "Compressed bigint predicates share values with extrema, with independent NULL masks"

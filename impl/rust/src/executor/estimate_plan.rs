@@ -2083,7 +2083,7 @@ impl Engine {
             let logical_rows = estimate_rows(selectivity, plan.root.logical_rows);
             let rows = logical_rows.min(plan.root.rows);
             let mut local = [0; ESTIMATOR_UNIT_COUNT];
-            if !matches!(sp.phys.rel_bounds.as_slice(),[Some(ScanBound::Index(b))] if b.count_only || b.sum_column.is_some())
+            if !matches!(sp.phys.rel_bounds.as_slice(),[Some(ScanBound::Index(b))] if b.count_only || b.fold_column.is_some())
             {
                 local[UNIT_OPERATOR_EVAL] = sat_mul(filter.operator_nodes(), plan.root.rows);
                 local[UNIT_VALUE_BLOCK] =

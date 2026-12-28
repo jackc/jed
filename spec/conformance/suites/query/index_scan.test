@@ -4,7 +4,7 @@
 # contract: page_read × (index nodes overlapping the prefix range + per admitted entry the
 # table-tree point-lookup nodes) + storage_row_read and index_fetch per fetched row, residual filter and
 # projection unchanged. A provably-empty bound (3VL NULL / contradictory equalities)
-# charges nothing. The WHERE stays the residual filter, so rows NEVER change — only cost
+# charges nothing. Outside exact folds the WHERE stays the residual filter, so rows NEVER change — only cost
 # does. Maintenance (indexes.md §4) keeps the index exact across INSERT/UPDATE/DELETE.
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.limit, query.point_lookup, query.join_inner, query.qualified_column, query.table_alias, query.subquery_scalar, query.subquery_correlated, query.correlated_pushdown, types.i32, null.three_valued, resource.cost_metering
@@ -156,7 +156,8 @@ SELECT s.k, x.id FROM side s JOIN t x ON s.k = 1 WHERE x.v = 3 ORDER BY x.id
 
 # a correlated inner equality on the indexed column bounds the inner re-scan per outer
 # row: for each of side's 2 rows the inner seeks tag's matches through t_v_idx
-# cost: 299
+# The equality proves the filter. MAX reads the eight matching PK suffixes directly.
+# cost: 291
 query II nosort
 SELECT s.k, (SELECT max(x.id) FROM t x WHERE x.v = s.tag) FROM side s ORDER BY s.k
 ----

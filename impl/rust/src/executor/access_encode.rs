@@ -607,7 +607,7 @@ pub(crate) fn index_entry_row_key<'a>(
 #[derive(Clone)]
 pub(crate) struct IndexBound {
     pub(crate) count_only: bool,
-    pub(crate) sum_column: Option<usize>,
+    pub(crate) fold_column: Option<usize>,
     pub(crate) endpoint: Option<Box<IndexEndpoint>>,
     /// The index store's key — the exact index name.
     pub(crate) name_key: String,
@@ -659,7 +659,7 @@ pub(crate) fn exact_aggregate_bound(
     {
         return None;
     }
-    let mut sum_column = None;
+    let mut fold_column = None;
     for spec in &plan.agg_specs {
         if spec.plan == AggPlan::CountStar {
             continue;
@@ -667,13 +667,20 @@ pub(crate) fn exact_aggregate_bound(
         let RExpr::Column(c) = spec.operand.as_ref()? else {
             return None;
         };
-        if sum_column.is_some()
-            || !matches!(spec.plan, AggPlan::SumInt | AggPlan::SumDecimal)
+        if fold_column.is_some_and(|col| col != *c)
+            || !matches!(
+                spec.plan,
+                AggPlan::Min
+                    | AggPlan::Max
+                    | AggPlan::Count
+                    | AggPlan::SumInt
+                    | AggPlan::SumDecimal
+            )
             || !rel.table.columns.get(*c)?.ty.is_integer()
         {
             return None;
         }
-        sum_column = Some(*c);
+        fold_column = Some(*c);
     }
     let filter = plan.filter.get()?;
     let index = rel
@@ -687,7 +694,7 @@ pub(crate) fn exact_aggregate_bound(
     let mut seen = std::collections::HashSet::new();
     for &c in &cols[..n] {
         let key = &rel.table.columns[c];
-        let text = sum_column.is_some() && key.ty.is_text() && key.collation.is_none();
+        let text = fold_column.is_some() && key.ty.is_text() && key.collation.is_none();
         if !seen.insert(c) || !(key.ty.is_integer() || text) {
             return None;
         }
@@ -697,8 +704,8 @@ pub(crate) fn exact_aggregate_bound(
     if terms != flatten_conjuncts(filter).len() {
         return None;
     }
-    bound.count_only = sum_column.is_none();
-    bound.sum_column = sum_column;
+    bound.count_only = fold_column.is_none();
+    bound.fold_column = fold_column;
     Some(bound)
 }
 
@@ -747,14 +754,39 @@ impl IntegerCover {
             .all(|(&want, have)| !want || have)
             .then_some(Self(parts))
     }
-    pub(crate) fn decode(&self, mut key: &[u8], touched: &[bool], row: &mut Row) -> Option<()> {
+    pub(crate) fn decode(&self, key: &[u8], touched: &[bool], row: &mut Row) -> Option<()> {
         row.resize(touched.len(), Value::Null);
+        self.decode_slots(
+            key,
+            |c| touched[c],
+            |c, v| row[c] = v.map_or(Value::Null, Value::Int),
+        )
+    }
+
+    /// Extract one nullable operand without reconstructing a row.
+    pub(super) fn integer(&self, key: &[u8], col: usize) -> Result<Option<i64>> {
+        let mut value = None;
+        self.decode_slots(key, |c| c == col, |_, v| value = v)
+            .ok_or_else(|| {
+                crate::error::EngineError::data_corrupted("invalid covering index entry")
+            })?;
+        Ok(value)
+    }
+
+    fn decode_slots(
+        &self,
+        mut key: &[u8],
+        touched: impl Fn(usize) -> bool,
+        mut emit: impl FnMut(usize, Option<i64>),
+    ) -> Option<()> {
         for &(col, ty, order) in &self.0 {
             if let Some(order) = order {
                 let (tag, rest) = key.split_first()?;
                 key = rest;
                 if *tag == order.null_tag() {
-                    row[col] = Value::Null;
+                    if touched(col) {
+                        emit(col, None);
+                    }
                     continue;
                 }
                 if *tag != order.present_tag() {
@@ -763,9 +795,12 @@ impl IntegerCover {
             }
             let (body, rest) = key.split_at_checked(ty.width_bytes())?;
             key = rest;
-            if touched[col] {
+            if touched(col) {
                 let n = crate::encoding::decode_int(ty, body);
-                row[col] = Value::Int(if order.is_some_and(|o| o.desc) { !n } else { n });
+                emit(
+                    col,
+                    Some(if order.is_some_and(|o| o.desc) { !n } else { n }),
+                );
             }
         }
         key.is_empty().then_some(())
@@ -821,7 +856,7 @@ pub(crate) fn extremum_bound(
                 eq_cols: vec![],
                 range: None,
                 suffix: vec![KeySlot::for_scalar(*ty, false)?.with_order(order)],
-                count_only:false, sum_column: None, endpoint: None,
+                count_only:false, fold_column: None, endpoint: None,
             },
             (Some(f), [first, _]) if matches!(&rel.table.columns[*first].ty, Type::Scalar(t) if t.is_integer()) => {
                 let b = build_index_access_predicate(f, rel, idx, None, catalog)?;
@@ -952,7 +987,7 @@ pub(crate) fn build_index_access_predicate(
     let suffix = index_suffix_slots(rel, &rindex, eq_cols.len(), catalog)?;
     Some(IndexBound {
         count_only: false,
-        sum_column: None,
+        fold_column: None,
         endpoint: None,
         name_key: idx.name.to_string(),
         eq_cols,
@@ -1015,7 +1050,7 @@ pub(crate) fn build_partial_index_full_scan(
     let suffix = index_suffix_slots(rel, &rindex, 0, catalog)?;
     Some(IndexBound {
         count_only: false,
-        sum_column: None,
+        fold_column: None,
         endpoint: None,
         name_key: idx.name.to_string(),
         eq_cols: Vec::new(),
@@ -4722,7 +4757,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                 name_key.clone(),
                 ScanBound::Index(IndexBound {
                     count_only: false,
-                    sum_column: None,
+                    fold_column: None,
                     endpoint: None,
                     name_key,
                     eq_cols: vec![IndexEqCol {
@@ -9934,9 +9969,14 @@ mod candidate_inventory_tests {
         ] {
             crate::execute(&mut db, sql).unwrap();
         }
-        for tail in ["", "ORDER BY id DESC LIMIT 3 OFFSET 2"] {
-            let sql = format!("SELECT id FROM t WHERE k=1 AND v>2 AND id>=20 AND id<430 {tail}");
-            let Statement::Select(select) = db.parse(&sql).unwrap() else {
+        let base = "SELECT id FROM t WHERE k=1 AND v>2 AND id>=20 AND id<430";
+        let ordered = format!("{base} ORDER BY id DESC LIMIT 3 OFFSET 2");
+        for (sql, reverse_pk) in [
+            (base, false),
+            (ordered.as_str(), true),
+            ("SELECT max(v), count(v) FROM t WHERE k=1", false),
+        ] {
+            let Statement::Select(select) = db.parse(sql).unwrap() else {
                 unreachable!()
             };
             let mut plan = db
@@ -9944,13 +9984,19 @@ mod candidate_inventory_tests {
                 .unwrap();
             let rel = db.estimate_plan_rel_scope(&plan.rels[0]).unwrap();
             let paths = inventory_single_relation_candidates(plan.filter.access(), &rel, &db);
-            let inventory = estimate_scan_inventory(&paths, &rel, &db, tail.is_empty());
-            assert_eq!(paths.len(), 4);
+            let inventory = estimate_scan_inventory(&paths, &rel, &db, !reverse_pk && !plan.is_agg);
+            if !plan.is_agg {
+                assert_eq!(paths.len(), 4);
+            }
             assert!(inventory.filter.is_some());
             for (candidate, scan) in paths.iter().zip(&inventory.paths) {
-                let reverse = !tail.is_empty()
+                let reverse = reverse_pk
                     && matches!(candidate.scan_order, ScanOrderCapability::StorageKey { .. });
                 plan.phys.rel_bounds[0] = candidate.bound.clone();
+                if plan.is_agg && candidate.identity.index_name == "by_k" {
+                    let bound = exact_aggregate_bound(&plan, &rel, "by_k", &db).unwrap();
+                    plan.phys.rel_bounds[0] = Some(ScanBound::Index(bound));
+                }
                 plan.phys.pk_ordered = reverse;
                 plan.phys.pk_reverse = reverse;
                 plan.phys.index_order = None;

@@ -42,9 +42,9 @@ of kernel, capture, residency or spill. Use the weights in schedule.toml.
   overlap charge 4(a+b)+ab value_block units before matching, where a and b
   count all elements including nulls. This bounds pairwise comparison work
   without walking elements just to measure them. Keep expression charges.
-- For an exact secondary-index COUNT over a range, count storage visits and
+- For an exact secondary-index COUNT(*) over a range, count storage visits and
   accumulator work once per 32 entries rounded up across the range. Continue
-  to pay for the actual pages. Fetching values for SUM still pays per entry.
+  to pay for the actual pages. Folds that read an operand still pay per entry.
 - Charge three units per materialized buffer row read. For a SELECT's
   blocking ORDER BY charge order_work per input before slicing. Use 8 units
   per row for full ordering, 2 for a planned top-K of up to 32, 4 for larger
@@ -829,12 +829,15 @@ proves the filter, so there is no per-entry predicate evaluation. Check
 cost and cancellation before each nonempty leaf window. A window can
 finish before an overage is observed. Never replay it.
 
-For an exact integer index SUM the interval also proves the filter.
+For an exact integer index fold over a shared operand (MIN, MAX,
+COUNT(column), SUM) the interval also proves the filter.
 Charge each hit one logical table descent (table height in pages), one
 `index_fetch`, one `storage_row_read` and one `aggregate_accumulate` per
-aggregate, including accompanying COUNT(*) calls. Exact decimal SUM
-adds the ordinary `decimal_work` for each non-NULL transition in entry
-order. All fold work belongs to Aggregate, including that decimal work.
+aggregate, including accompanying COUNT(*) calls. This schedule applies
+even when the operand is covered. Only a pure COUNT(*) uses the block
+rate above. Each exact decimal SUM occurrence adds the ordinary
+`decimal_work` for each non-NULL transition in entry order, even when
+its state is shared. All fold work belongs to Aggregate, including that decimal work.
 Check cost and cancellation before each group of up to 32 hits within
 a leaf. The debits within one group can be combined. On an error, debit
 the successful prefix before propagating it. Charge the overlapping
@@ -842,7 +845,7 @@ index pages after the walk as for COUNT.
 Charge the aggregate row as usual, with no materialized input rows.
 
 A SELECT gather over a single secondary interval (excluding extremum
-probes) charges the index page block once per opened interval. This
+probes and the exact aggregates above) charges the index page block once per opened interval. This
 includes join inputs, even when the bound depends on a left row.
 Check the meter at each index entry. Charge its point fetch and
 `storage_row_read` before evaluating a scan-local predicate, and

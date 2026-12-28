@@ -178,6 +178,7 @@ test("single-relation trials agree with independent estimates and keep inventory
   const reused = new Set<string>();
   let orderOnly = false;
   let exactCount = false;
+  let exactFold = false;
   db.estimateSelectPlanCost = (trial, priced, shared) => {
     const before = priced?.units.slice();
     const cost = price(trial, priced, shared);
@@ -193,6 +194,10 @@ test("single-relation trials agree with independent estimates and keep inventory
       assert.equal(priced, undefined);
       exactCount = true;
     }
+    if (bound?.kind === "index" && bound.index.foldColumn !== undefined) {
+      assert.ok(priced && shared);
+      exactFold = true;
+    }
     return cost;
   };
   execute(
@@ -203,6 +208,8 @@ test("single-relation trials agree with independent estimates and keep inventory
   assert.ok(orderOnly);
   execute(db, "SELECT count(*) FROM t WHERE a = 1");
   assert.ok(exactCount);
+  execute(db, "SELECT max(c), count(c) FROM t WHERE a = 1");
+  assert.ok(exactFold);
   execute(db, "SELECT id FROM t WHERE a = NULL AND b < 20 ORDER BY id LIMIT 5");
   execute(db, "SELECT id FROM t WHERE a = 1 AND a = 2");
 });

@@ -3894,7 +3894,7 @@ func (db *engine) estimateSelectPipeline(sp *selectPlan, ctx *estimateCTECtx, in
 			}
 			logicalRows := estimateSelectivity(selectivity, plan.root.logicalRows)
 			var local [estimatorUnitCount]int64
-			if exact == nil || (!exact.countOnly && exact.sumColumn == nil) {
+			if exact == nil || (!exact.countOnly && exact.foldColumn == nil) {
 				local[estimatorUnitOperatorEval] = satEstimateMul(nodes, inputRows)
 				local[estimatorUnitValueBlock] = db.estimateTraversal(sp, filter, inputRows)
 			}

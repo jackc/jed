@@ -101,6 +101,49 @@ test("GIN integer postings cover the PK through OFFSET with both profiles enable
   db.close();
 });
 
+test("exact integer index folds retain no input rows with both profiles enabled", () => {
+  const db = memDb();
+  const plain = db.session(limits);
+  plain.execute("CREATE TABLE t (id bigint PRIMARY KEY, k bigint, v bigint)");
+  plain.execute("INSERT INTO t SELECT g, g % 64, g * 10000 FROM generate_series(1,2048) g");
+  plain.execute("CREATE INDEX by_k ON t(k)");
+  plain.execute("ANALYZE t");
+  const both = db.session({
+    ...limits,
+    maxQueryMemoryBytes: 512n,
+    capturePlan: true,
+    capturePaths: true,
+  });
+  for (const [col, path] of [
+    ["id", "scan/covering"],
+    ["v", "scan/index"],
+  ]) {
+    const stmt = both.prepareStatement(
+      `SELECT count(*),count(${col}),min(${col}),max(${col}),sum(${col}),sum(${col})
+       FROM t WHERE k=$1`,
+    );
+    const args = [intValue(1n)];
+    const baseline = plain.queryPrepared(stmt, args);
+    const values = [...baseline];
+    baseline.close();
+    const before = both.lifetimeCost();
+    const r = both.queryPrepared(stmt, args);
+    assert.deepEqual([...r], values);
+    r.close();
+    assert.equal(r.cost, baseline.cost);
+    assert.equal(r.cost, both.lifetimeCost() - before);
+    const scan = r.stats.paths.find((p) => p.path === path);
+    assert.equal(scan?.rows, 32n);
+    assert.equal(scan?.materializedRows, 0n);
+    const filter = r.stats.plan.find((p) => p.node === "Filter")!;
+    assert.equal(filter.actualRows, 32n);
+    assert.equal(filter.actualCost, r.stats.plan.at(-1)!.actualCost);
+  }
+  both.close();
+  plain.close();
+  db.close();
+});
+
 test("path capture preserves packed execution, plans, charges and results", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-paths-"));
   try {

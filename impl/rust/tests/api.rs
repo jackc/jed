@@ -837,6 +837,44 @@ fn execution_paths() {
 }
 
 #[test]
+fn execution_paths_index_integer_fold() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut s = db.session(SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        max_cost: 1_000_000,
+        lifetime_max_cost: 10_000_000,
+        ..Default::default()
+    });
+    for sql in [
+        "CREATE TABLE t(id bigint PRIMARY KEY, k bigint, a bigint, b bigint)",
+        "INSERT INTO t SELECT g, g%64, -g, -g FROM generate_series(1,2048) AS g",
+        "UPDATE t SET a=NULL, b=NULL WHERE id=1",
+        "CREATE INDEX by_k ON t(k, a DESC NULLS FIRST)",
+        "ANALYZE t",
+    ] {
+        s.execute(sql, &[]).unwrap();
+    }
+    let mut costs = Vec::new();
+    for (col, name) in [("a", "scan/covering"), ("b", "scan/index")] {
+        let sql = format!(
+            "SELECT count(*), count({col}), min({col}), max({col}), sum({col}), sum({col}) \
+             FROM t WHERE k=$1"
+        );
+        let mut rows = s.query(&sql, &[Value::Int(1)]).unwrap();
+        let values = rows.next().unwrap().unwrap();
+        assert_eq!(values[4], values[5]);
+        assert!(rows.next().is_none());
+        let stats = rows.stats();
+        let path = stats.paths.iter().find(|p| p.path == name).expect(&sql);
+        assert_eq!((path.rows, path.materialized_rows), (32, 0));
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        costs.push(stats.actual_cost);
+    }
+    assert_eq!(costs[0], costs[1]);
+}
+
+#[test]
 fn execution_paths_gin_integer_cover() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions {

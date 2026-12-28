@@ -416,13 +416,19 @@ memory limits enabled.
   a widened interval, an implied predicate, a partial index or a dropped endpoint.
   Sum the lengths of the admitted leaf windows. A miss gives the usual one
   aggregate row containing zero. HAVING, projection and window bounds still run.
-- The same proof permits a single plain global SUM of a bare integer
-  column alongside any plain COUNT(*) occurrences. For this gather the
+- The same proof permits any combination of plain global MIN, MAX,
+  COUNT(column) and SUM over **one bare integer column**, alongside
+  any plain COUNT(*) occurrences. The single-extremum endpoint (§11)
+  still takes precedence. For this fold the
   bound columns may also be plain text in C collation, whose escaped
-  order preserves byte comparisons. Count every entry, fetch only the
-  SUM operand from the table by its primary key and fold it in index
-  order. Skip NULL operands and return NULL for an empty sum. Use the
-  aggregate's checked integer or exact decimal transition. Preserve
+  order preserves byte comparisons. Count every entry for COUNT(*).
+  Read the shared operand once per hit in index order, from a covered
+  entry as below or by primary key from the table. Skip NULL operands
+  for all other transitions. With no non-NULL inputs COUNT(column) is
+  zero and extrema and sums are NULL. Maintain only the requested
+  reductions. In particular, extrema and counts never evaluate SUM.
+  Repeated outputs may share state. Use the aggregate's checked
+  integer or exact decimal transition for SUM. Preserve
   overflow, HAVING and projection. A residual, dropped endpoint or
   unsupported aggregate retains the ordinary execution path.
   When the storage key has fixed width it is the final bytes of the entry.

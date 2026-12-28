@@ -566,12 +566,12 @@ type indexEqCol struct {
 // each skipped by its self-delimiting encoding so an admitted entry's row-key suffix is recovered
 // past P. An empty eqCols with no range is a FULL partial-index scan (indexes.md §9.2).
 type indexBoundPlan struct {
-	countOnly bool           // exact interval for a global count(*) (indexes.md §5.1)
-	sumColumn *int           // exact interval for a checked integer SUM
-	endpoint  *indexEndpoint // covered MIN/MAX probe
-	nameKey   string         // the index store's key — the exact index name
-	eqCols    []indexEqCol
-	rangeType scalarType // the range column's type (meaningful iff rangeTerms != nil)
+	countOnly  bool           // exact interval for a global count(*) (indexes.md §5.1)
+	foldColumn *int           // exact interval with one integer aggregate operand
+	endpoint   *indexEndpoint // covered MIN/MAX probe
+	nameKey    string         // the index store's key — the exact index name
+	eqCols     []indexEqCol
+	rangeType  scalarType // the range column's type (meaningful iff rangeTerms != nil)
 	// rangeColl is the range column's key collation: a collated text column encodes its endpoints
 	// as the column collation's UCA sort key, the stored key form (encoding.md §2.12).
 	rangeColl  *compiledCollation

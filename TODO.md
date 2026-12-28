@@ -264,6 +264,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   across [full windows](spec/design/window.md) and plain DISTINCT.
 - [x] Batch [integer index aggregates](spec/design/indexes.md), cover eligible
   extrema and reuse private page metadata for non-retaining Go scans.
+- [x] Fold exact secondary intervals directly for mixed MIN, MAX, COUNT
+  and SUM on one integer operand, including covered reads.
 - [x] Cost grouping by key and selector before dimension joins for
   [conditional exact sums](spec/design/planner.md).
 - [ ] Check repeated dimension joins, covering reads and top-K replacements against

@@ -15,7 +15,7 @@
 ### Work calibration
 
 Price logical writes using estimated affected rows. Scale eligible exact
-secondary count ranges in the same blocks as execution. Include blocking
+secondary COUNT(*) ranges in the same blocks as execution. Include blocking
 order work and group or duplicate elimination state in cumulative estimates.
 Use public cardinality facts and deterministic estimates only. Never sample
 cache residency or timings to select a plan. Check the same query shape on
@@ -670,7 +670,7 @@ weight; the owning base unit still counts the operation. Runtime metering remain
   `index_fetch` per fetched row ([cost.md](cost.md) §3 "`index_fetch`"). The fetch count follows the
   candidate's fetched rows: its scan rows, capped by a streaming `OFFSET + LIMIT` prefix exactly as
   its `storage_row_read` is; an order-only B-tree walk fetches one row per row it reads.
-- An exact secondary-index count ([indexes.md §5.1](indexes.md)) fetches no
+- An exact secondary-index COUNT(*) alone ([indexes.md §5.1](indexes.md)) fetches no
   table rows. Keep its estimated index pages and row count, and remove the
   table-height and `index_fetch` terms when comparing complete pipelines.
   The logical Filter estimate stays conservative. A widened endpoint still
@@ -775,8 +775,10 @@ The following rules cover additional units:
   four-byte frames to the original byte widths, round the whole key once and multiply by
   estimated join candidates;
 - `aggregate_accumulate` is `input_rows × aggregate_count`. An exact secondary
-  COUNT bills visits and folds per 32 entries rounded up. Keep logical row
-  counts intact. An exact index COUNT or SUM has no residual filter work.
+  COUNT(*) without other aggregates bills visits and folds per 32 entries
+  rounded up. Keep logical row counts intact. All [exact index aggregates](indexes.md)
+  omit residual filter work. Folds over an integer column retain the
+  per-entry visit, logical fetch and aggregate charges even when covered.
 - `state_entry` counts estimated keyed groups before HAVING, estimated
   distinct output before slicing, and estimated non-NULL distinct arguments
   per DISTINCT aggregate. A grouped DISTINCT uses the joint grouping and
@@ -1157,6 +1159,10 @@ of which parameters affected the plan.
   population. Remove residual evaluation and output charges from that
   copy. Price changed bounds separately and retain the ordinary
   adjustments for order-only scans, covering paths and contradictions.
+  Rebuilding an exact index fold from the same WHERE and index preserves
+  scan work when the fold reads an integer operand. Reuse that scan
+  estimate and omit the proven predicate's evaluation at Filter. Price
+  a pure COUNT(*) separately because it removes logical table fetches.
 - Share the unmodified predicate selectivity only where the same
   relation-aware rule applies. The inventory can force its output to
   zero when any access proves emptiness. That override belongs to the

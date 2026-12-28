@@ -7,22 +7,28 @@ func (db *engine) exactAggregateBound(p *selectPlan, rel scopeRel, name string) 
 	if !p.isAgg || p.hasWindow || p.distinct || p.distinctOn != 0 || len(p.groupKeys) != 0 || len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 || len(p.aggSpecs) == 0 || p.filter == nil {
 		return nil
 	}
-	var sumColumn *int
+	var foldColumn *int
 	for _, a := range p.aggSpecs {
 		if a.distinct || a.filter != nil || a.order != nil {
 			return nil
 		}
-		if a.plan == planCountStar {
+		switch a.plan {
+		case planCountStar:
 			continue
+		case planMin, planMax, planCount, planSumInt, planSumDecimal:
+		default:
+			return nil
 		}
-		if sumColumn != nil || a.plan != planSumInt && a.plan != planSumDecimal || a.operand == nil || a.operand.kind != reColumn {
+		if a.operand == nil || a.operand.kind != reColumn {
 			return nil
 		}
 		c := a.operand.index
-		if c >= len(rel.table.Columns) || !rel.table.Columns[c].Type.IsInteger() {
+		if c >= len(rel.table.Columns) || !rel.table.Columns[c].Type.IsInteger() || foldColumn != nil && *foldColumn != c {
 			return nil
 		}
-		sumColumn = &c
+		if foldColumn == nil {
+			foldColumn = &c
+		}
 	}
 	for _, idx := range rel.table.Indexes {
 		if idx.Name != name || idx.Predicate != nil {
@@ -43,7 +49,7 @@ func (db *engine) exactAggregateBound(p *selectPlan, rel scopeRel, name string) 
 		seen := make(map[int]bool, n)
 		for _, c := range cols[:n] {
 			key := rel.table.Columns[c]
-			text := sumColumn != nil && key.Type.IsText() && key.Collation == ""
+			text := foldColumn != nil && key.Type.IsText() && key.Collation == ""
 			if seen[c] || !key.Type.IsInteger() && !text {
 				return nil
 			}
@@ -56,7 +62,7 @@ func (db *engine) exactAggregateBound(p *selectPlan, rel scopeRel, name string) 
 		if terms != len(flattenConjuncts(p.filter)) {
 			return nil
 		}
-		b.countOnly, b.sumColumn = sumColumn == nil, sumColumn
+		b.countOnly, b.foldColumn = foldColumn == nil, foldColumn
 		return b
 	}
 	return nil
@@ -164,7 +170,7 @@ func (t *tableStore) integerIndexSlots(width int) func([]byte) (*pnode, int, err
 	}
 }
 
-// A bare integer SUM needs only the null bit and the sign-unbiased slot.
+// A bare integer fold needs only the null bit and the sign-unbiased slot.
 // The fallback includes a writer's private rows in a partially edited leaf.
 func (n *pnode) indexInteger(i, c int) (int64, bool) {
 	p, at := n.stored(i)
@@ -181,24 +187,67 @@ func (n *pnode) indexInteger(i, c int) (int64, bool) {
 	return v.num, !v.IsNull()
 }
 
+// All non-star arguments name the same integer column. Keep one transition
+// per requested operation, even if HAVING repeats an aggregate.
+type indexIntegerFold struct {
+	wantMin, wantMax bool
+	present, lo, hi  int64
+	sum              acc
+	decimalUnit      int64
+}
+
+func (f *indexIntegerFold) add(x int64) (int64, error) {
+	if f.wantMin && (f.present == 0 || x < f.lo) {
+		f.lo = x
+	}
+	if f.wantMax && (f.present == 0 || x > f.hi) {
+		f.hi = x
+	}
+	f.present++
+	switch f.sum.plan {
+	case planSumDecimal:
+		groups, _ := f.sum.sumDec.addInteger(x)
+		return groups * f.decimalUnit, nil
+	case planSumInt:
+		total := f.sum.sumInt + x
+		if x > 0 && total < f.sum.sumInt || x < 0 && total > f.sum.sumInt {
+			return 0, overflowErr(scalarInt64)
+		}
+		f.sum.sumInt = total
+	}
+	return 0, nil
+}
+
 func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *evalEnv, m *costMeter) (emitter, error) {
-	var count int64
+	var count, extra int64
 	accumulate := costs.AggregateAccumulate * int64(len(p.aggSpecs))
 	rel := p.rels[0]
-	var sum acc
-	var extra int64
+	var fold indexIntegerFold
 	for _, a := range p.aggSpecs {
-		if a.plan != planCountStar {
-			sum.plan = a.plan
+		switch a.plan {
+		case planMin:
+			fold.wantMin = true
+		case planMax:
+			fold.wantMax = true
+		case planSumInt, planSumDecimal:
+			fold.sum.plan = a.plan
+			if a.plan == planSumDecimal {
+				fold.decimalUnit += costs.DecimalWork
+			}
 		}
 	}
+	var cover []integerKeyPart
 	if b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, nil); !empty {
 		snap := db.relationSnap(rel.db, rel.tableName)
 		store, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
 		width := table.shape.keyLen
 		var locate func([]byte) (*pnode, int, error)
 		if !ib.countOnly {
-			locate = table.integerIndexSlots(width)
+			def, _ := snap.table(rel.tableName)
+			cover = integerCover(def, ib.nameKey, p.relMasks[0])
+			if cover == nil {
+				locate = table.integerIndexSlots(width)
+			}
 		}
 		fetch := int64(table.Height())*costs.PageRead + costs.IndexFetch
 		visit := func(leaf *pnode, first, last int) (int, error) {
@@ -213,7 +262,7 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 				return last - first, nil
 			}
 			var keys keyChunk
-			c := *ib.sumColumn
+			c := *ib.foldColumn
 			unit := fetch + costs.StorageRowRead + accumulate
 			for start := first; start < last; start += 32 {
 				if err := m.Checkpoint(); err != nil {
@@ -222,28 +271,31 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 				stop := min(start+32, last)
 				var work int64
 				for i := start; i < stop; i++ {
-					key := ib.packedRowKey(leaf, i, prefix, width)
-					if key == nil {
-						key = ib.gatherKey(keys.at(leaf, i, first, last, false), prefix, width)
+					var x int64
+					var present bool
+					var err error
+					if cover != nil {
+						x, present, err = coveredInteger(keys.at(leaf, i, first, last, false), cover, c)
+					} else {
+						key := ib.packedRowKey(leaf, i, prefix, width)
+						if key == nil {
+							key = ib.gatherKey(keys.at(leaf, i, first, last, false), prefix, width)
+						}
+						var node *pnode
+						var slot int
+						node, slot, err = locate(key)
+						if err == nil {
+							x, present = node.indexInteger(slot, c)
+						}
 					}
-					node, slot, err := locate(key)
+					if present {
+						var delta int64
+						delta, err = fold.add(x)
+						work += delta
+					}
 					if err != nil {
 						m.Charge(int64(i-start)*unit + work)
 						return 0, err
-					}
-					if x, ok := node.indexInteger(slot, c); ok {
-						if sum.plan == planSumDecimal {
-							groups, _ := sum.sumDec.addInteger(x)
-							work += groups * costs.DecimalWork
-						} else {
-							total := sum.sumInt + x
-							if (x > 0 && total < sum.sumInt) || (x < 0 && total > sum.sumInt) {
-								m.Charge(int64(i-start)*unit + work)
-								return 0, overflowErr(scalarInt64)
-							}
-							sum.sumInt = total
-						}
-						sum.seen = true
 					}
 				}
 				extra += work
@@ -261,6 +313,8 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 	}
 	if ib.countOnly {
 		db.paths.add("scan/covering", count, 0, 0)
+	} else if cover != nil {
+		db.paths.add("scan/covering", count, 0, -1)
 	} else {
 		db.paths.add("scan/index", count, 0, -1)
 	}
@@ -275,15 +329,31 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 		db.explainActual.recordParent("Filter", scan)
 	}
 	row := make(storedRow, len(p.aggSpecs))
+	sum := NullValue()
+	if fold.present > 0 && (fold.sum.plan == planSumInt || fold.sum.plan == planSumDecimal) {
+		fold.sum.seen = true
+		value, err := fold.sum.finalize(m)
+		if err != nil {
+			return emitter{}, err
+		}
+		sum = value
+	}
 	for i, a := range p.aggSpecs {
-		if a.plan == planCountStar {
+		switch a.plan {
+		case planCountStar:
 			row[i] = IntValue(count)
-		} else {
-			value, err := sum.finalize(m)
-			if err != nil {
-				return emitter{}, err
+		case planCount:
+			row[i] = IntValue(fold.present)
+		case planMin, planMax:
+			if fold.present == 0 {
+				row[i] = NullValue()
+			} else if a.plan == planMin {
+				row[i] = IntValue(fold.lo)
+			} else {
+				row[i] = IntValue(fold.hi)
 			}
-			row[i] = value
+		case planSumInt, planSumDecimal:
+			row[i] = sum
 		}
 	}
 	rows := []storedRow{row}
@@ -343,34 +413,70 @@ func integerCover(t *catTable, name string, mask []bool) []integerKeyPart {
 	return nil
 }
 
+// split reads one tagged index or bare primary-key part. A nil body
+// on a valid entry denotes SQL NULL.
+func (p integerKeyPart) split(key []byte) (body, rest []byte, valid bool) {
+	if p.tagged {
+		if len(key) == 0 {
+			return nil, nil, false
+		}
+		tag := key[0]
+		key = key[1:]
+		if tag == p.order.nullTag() {
+			return nil, key, true
+		}
+		if tag != p.order.presentTag() {
+			return nil, nil, false
+		}
+	}
+	w := p.ty.WidthBytes()
+	if len(key) < w {
+		return nil, nil, false
+	}
+	return key[:w], key[w:], true
+}
+
+func (p integerKeyPart) integer(body []byte) int64 {
+	n := decodeInt(p.ty, body)
+	if p.order.Desc {
+		n = ^n
+	}
+	return n
+}
+
+func coveredInteger(key []byte, parts []integerKeyPart, col int) (int64, bool, error) {
+	var value int64
+	var present bool
+	for _, p := range parts {
+		body, rest, valid := p.split(key)
+		if !valid {
+			return 0, false, newError(DataCorrupted, "invalid covering index entry")
+		}
+		if p.column == col && body != nil {
+			value, present = p.integer(body), true
+		}
+		key = rest
+	}
+	if len(key) != 0 {
+		return 0, false, newError(DataCorrupted, "invalid covering index entry")
+	}
+	return value, present, nil
+}
+
 func decodeCoveredRow(key []byte, parts []integerKeyPart, touched []bool, row storedRow) storedRow {
 	for _, p := range parts {
-		if p.tagged {
-			if len(key) == 0 {
-				return nil
-			}
-			tag := key[0]
-			key = key[1:]
-			if tag == p.order.nullTag() {
-				row[p.column] = NullValue()
-				continue
-			}
-			if tag != p.order.presentTag() {
-				return nil
-			}
-		}
-		w := p.ty.WidthBytes()
-		if len(key) < w {
+		body, rest, valid := p.split(key)
+		if !valid {
 			return nil
 		}
 		if touched[p.column] {
-			n := decodeInt(p.ty, key[:w])
-			if p.order.Desc {
-				n = ^n
+			if body == nil {
+				row[p.column] = NullValue()
+			} else {
+				row[p.column] = IntValue(p.integer(body))
 			}
-			row[p.column] = IntValue(n)
 		}
-		key = key[w:]
+		key = rest
 	}
 	if len(key) != 0 {
 		return nil

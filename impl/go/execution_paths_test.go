@@ -6,6 +6,44 @@ import (
 	"testing"
 )
 
+func TestExecutionPathsIndexFold(t *testing.T) {
+	s := laneSession(t, "index-fold.jed", []string{
+		"CREATE TABLE t (id integer PRIMARY KEY,k integer,v bigint)",
+		"INSERT INTO t SELECT g,g%64,g*12345 FROM generate_series(1,2048) g",
+		"CREATE INDEX t_k ON t(k)",
+		"ANALYZE t",
+	})
+	s.setMaxCostRaw(10_000)
+	s.setLifetimeMaxCostRaw(100_000)
+	s.setMaxQueryMemoryBytesRaw(512)
+	for _, tc := range []struct{ sql, path string }{
+		{"SELECT max(v) FROM t WHERE k=3", "scan/index"},
+		{"SELECT min(v),max(v),count(v),sum(v),sum(v) FROM t WHERE k=3", "scan/index"},
+		{"SELECT min(id),max(id),count(id),sum(id),count(*) FROM t WHERE k=3", "scan/covering"},
+	} {
+		stmt := mustPrepare(t, s, tc.sql)
+		run := func(profile bool) ExecutionStats {
+			t.Helper()
+			s.engine.session.capturePlan = profile
+			s.engine.session.capturePaths = profile
+			rows, err := s.QueryPrepared(context.Background(), stmt)
+			if err != nil {
+				t.Fatal(tc.sql, err)
+			}
+			if _, err := drainOutcome(rows); err != nil {
+				t.Fatal(tc.sql, err)
+			}
+			return rows.Stats()
+		}
+		plain, captured := run(false), run(true)
+		if plain.ActualCost != captured.ActualCost || !slices.ContainsFunc(captured.Paths, func(p ExecutionPath) bool {
+			return p.Path == tc.path && p.Rows == 32 && p.MaterializedRows == 0
+		}) {
+			t.Fatal(tc.sql, plain, captured)
+		}
+	}
+}
+
 func TestExecutionPaths(t *testing.T) {
 	s := laneSession(t, "paths.jed", []string{
 		"CREATE TABLE t(id i32 PRIMARY KEY, amount i32)",

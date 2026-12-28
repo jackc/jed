@@ -370,10 +370,12 @@ No intermediate relation or survivor spool is admitted. A stage can reuse
 its slots when the next stage is done with them. The terminal operator's
 group, spill and output charges are unchanged.
 
-An exact B-tree count ([indexes.md §5.1](indexes.md)) needs only a running
-integer and the usual finalized group row. Admit that row without reserving
-an input buffer. Covered projections retain the ordinary masked row charges.
-An exact indexed integer sum can keep up to 128 verified position hints
+An exact B-tree COUNT(*) ([indexes.md §5.1](indexes.md)) needs only a running
+integer and the usual finalized group row. A fold over one integer column
+can also keep a non-NULL count, extrema and an exact sum. Admit the finalized
+row without reserving an input buffer. Covered projections outside this
+fold retain the ordinary masked row charges.
+An exact indexed integer fold can keep up to 128 verified position hints
 within one scan. These reference immutable table leaves. Limit the extra
 page backing retained by all the hints together to one sixteenth of the
 cursor's starting cache budget. Fall back to the ordinary lookup when a
