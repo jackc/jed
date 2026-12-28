@@ -7720,6 +7720,13 @@ impl PackedLeaf {
         self.dirs.key_into(self.payload(), i, buf)
     }
 
+    /// Borrow the two contiguous parts of a key without joining them.
+    #[inline]
+    pub(crate) fn key_parts(&self, i: usize) -> (&[u8], &[u8]) {
+        let payload = self.payload();
+        (self.dirs.prefix(payload), self.dirs.suffix(payload, i))
+    }
+
     /// Borrow the fixed-width storage key from the tail of an index
     /// entry when even its first byte is outside the shared prefix.
     pub(crate) fn index_suffix(&self, i: usize, width: usize, minimum: usize) -> Option<&[u8]> {

@@ -236,7 +236,7 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 			}
 		}
 	}
-	var cover []integerKeyPart
+	var operand coveredOperand
 	if b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, nil); !empty {
 		snap := db.relationSnap(rel.db, rel.tableName)
 		store, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
@@ -244,8 +244,14 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 		var locate func([]byte) (*pnode, int, error)
 		if !ib.countOnly {
 			def, _ := snap.table(rel.tableName)
-			cover = integerCover(def, ib.nameKey, p.relMasks[0])
-			if cover == nil {
+			if cover := integerCover(def, ib.nameKey, p.relMasks[0]); cover != nil {
+				fixed := len(ib.eqCols)
+				if len(ib.rangeTerms) != 0 {
+					fixed++ // the range is confined to the present tag
+				}
+				operand = bindCoveredOperand(cover, fixed, *ib.foldColumn)
+			}
+			if operand.width == 0 {
 				locate = table.integerIndexSlots(width)
 			}
 		}
@@ -274,8 +280,8 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 					var x int64
 					var present bool
 					var err error
-					if cover != nil {
-						x, present, err = coveredInteger(keys.at(leaf, i, first, last, false), cover, c)
+					if operand.width != 0 {
+						x, present, err = operand.read(leaf, i)
 					} else {
 						key := ib.packedRowKey(leaf, i, prefix, width)
 						if key == nil {
@@ -313,7 +319,7 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 	}
 	if ib.countOnly {
 		db.paths.add("scan/covering", count, 0, 0)
-	} else if cover != nil {
+	} else if operand.width != 0 {
 		db.paths.add("scan/covering", count, 0, -1)
 	} else {
 		db.paths.add("scan/index", count, 0, -1)
@@ -444,23 +450,97 @@ func (p integerKeyPart) integer(body []byte) int64 {
 	return n
 }
 
-func coveredInteger(key []byte, parts []integerKeyPart, col int) (int64, bool, error) {
-	var value int64
-	var present bool
-	for _, p := range parts {
-		body, rest, valid := p.split(key)
-		if !valid {
+// An exact interval fixes the leading present slots. Only the remaining
+// tagged slots have variable lengths. A PK operand always has a fixed
+// offset within the bare suffix, even after a run of NULLs.
+type coveredOperand struct {
+	fixedBytes, pkBytes int
+	nullable            []integerKeyPart
+	offset, width       int // relative to the PK for a bare part, -1 until a nullable part is found
+	part                integerKeyPart
+}
+
+func bindCoveredOperand(parts []integerKeyPart, fixed, col int) coveredOperand {
+	var o coveredOperand
+	end := fixed
+	for i, p := range parts {
+		w := p.ty.WidthBytes()
+		at := -1
+		switch {
+		case i < fixed:
+			at = o.fixedBytes + 1
+			o.fixedBytes += 1 + w
+		case p.tagged:
+			end++
+		default:
+			at = o.pkBytes
+			o.pkBytes += w
+		}
+		if p.column == col {
+			o.part, o.offset, o.width = p, at, w
+		}
+	}
+	o.nullable = parts[fixed:end]
+	return o
+}
+
+func (o *coveredOperand) read(leaf *pnode, i int) (int64, bool, error) {
+	var head, tail []byte
+	if page, slot := leaf.stored(i); page != nil {
+		head, tail = page.dirs.keyPrefix, page.dirs.suffix(slot)
+	} else {
+		tail = leaf.keys[slot]
+	}
+	end := len(head) + len(tail) - o.pkBytes
+	cursor, at := o.fixedBytes, o.offset
+	for _, p := range o.nullable {
+		if cursor >= end {
 			return 0, false, newError(DataCorrupted, "invalid covering index entry")
 		}
-		if p.column == col && body != nil {
-			value, present = p.integer(body), true
+		var tag byte
+		if cursor < len(head) {
+			tag = head[cursor]
+		} else {
+			tag = tail[cursor-len(head)]
 		}
-		key = rest
+		cursor++
+		if tag == p.order.nullTag() {
+			continue
+		}
+		if tag != p.order.presentTag() {
+			return 0, false, newError(DataCorrupted, "invalid covering index entry")
+		}
+		if o.offset < 0 && p.column == o.part.column {
+			at = cursor
+		}
+		cursor += p.ty.WidthBytes()
 	}
-	if len(key) != 0 {
+	if cursor != end {
 		return 0, false, newError(DataCorrupted, "invalid covering index entry")
 	}
-	return value, present, nil
+	if at < 0 {
+		return 0, false, nil
+	}
+	if !o.part.tagged {
+		at += end
+	}
+	// A leaf may share any number of leading bytes, including a prefix
+	// ending inside this integer. Join just those bits in a register.
+	var word uint64
+	switch {
+	case at >= len(head):
+		word = beUintN(tail[at-len(head):], o.width)
+	case at+o.width <= len(head):
+		word = beUintN(head[at:], o.width)
+	default:
+		n := at + o.width - len(head)
+		word = beUint(head[at:])<<(8*n) | beUintN(tail, n)
+	}
+	value := int64(word - (uint64(1) << (8*o.width - 1)))
+	if o.part.order.Desc {
+		value = ^value
+	}
+	return value, true, nil
 }
 
 func decodeCoveredRow(key []byte, parts []integerKeyPart, touched []bool, row storedRow) storedRow {

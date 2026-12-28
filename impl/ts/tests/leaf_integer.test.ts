@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ColType } from "../src/catalog.ts";
 import { encodeInt, encodeTerminated } from "../src/encoding.ts";
-import { decodeLeafNode, encodeLeafPax, makePage, Sealer } from "../src/format.ts";
+import { decodeLeafNode, encodeLeafPax, IndexKeyReader, makePage, Sealer } from "../src/format.ts";
 import { LEAF_FLAG_FIXED_KEY, LEAF_FLAG_PREFIX } from "../src/leaf_compact.ts";
 import { intValue, nullValue, textValue } from "../src/value.ts";
 
@@ -85,8 +85,20 @@ function checkSlots(rows: [bigint, bigint, bigint][], variable: boolean, prefix:
   const shared = payload[0]! & LEAF_FLAG_PREFIX ? (payload[at]! << 8) | payload[at + 1]! : 0;
   assert.equal(shared, prefix);
   const block = makePage(4096, 2 /* PAGE_LEAF */, rows.length, 0, payload);
-  const leaf = decodeLeafNode(block, 1, cols, null).packed!;
+  const node = decodeLeafNode(block, 1, cols, null);
+  const leaf = node.packed!;
+  const key = new IndexKeyReader();
   for (const [i, [a, b, c]] of rows.entries()) {
+    const bytes = keys[i]!;
+    assert.equal(key.open(node, i), bytes.length);
+    for (let at = 0; at < bytes.length; at++) assert.equal(key.byte(at), bytes[at]);
+    assert.equal(key.integer(0, "i16", 2, false), Number(a));
+    assert.equal(key.integer(2, "i32", 4, false), Number(b));
+    const n = key.integer(6, "i64", 8, false);
+    assert.equal(n, Number.isSafeInteger(Number(c)) ? Number(c) : c);
+    const descending = key.integer(6, "i64", 8, true);
+    assert.equal(BigInt(descending), ~c);
+    if (!Number.isSafeInteger(Number(~c))) assert.equal(typeof descending, "bigint");
     for (const [j, n] of [a, b, c, c].entries()) {
       assert.equal(leaf.numSlot(i, j), Number.isSafeInteger(Number(n)) ? Number(n) : Number.NaN);
       assert.deepEqual(leaf.colNow(i, j), intValue(n));

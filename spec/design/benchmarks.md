@@ -177,6 +177,12 @@ to an operator.
   use the same prepared equality probes and 128 scattered hits per key.
   Both compute counts, a sum and extrema. The first reads a nullable
   integer from the table. The second reads the primary-key suffix.
+  To isolate the suffix read, compare the second with
+  `indexed_scalar_aggregate_id_fetch`, which fetches a copy of the ID.
+  Compare `indexed_scalar_aggregate_desc` with
+  `indexed_scalar_aggregate_desc_fetch` for a nullable DESC slot and
+  its identical table copy. Use the same input stream and check both
+  the answer checksum and logical cost within each pair.
   Compare with `custom_plan_mcv_peers` for a single non-covered MAX.
 - `full_scan_logic_wide` shares a bigint between a compound predicate
   and a reduction. `full_scan_group_pair_expression` groups a checked

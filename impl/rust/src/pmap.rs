@@ -721,6 +721,16 @@ impl Node {
         }
     }
 
+    /// A private slot holds a complete key. A lazy slot may still
+    /// borrow both pieces from the original page.
+    #[inline]
+    pub(crate) fn key_parts(&self, i: usize) -> (&[u8], &[u8]) {
+        match self.stored(i) {
+            None => (&[], &self.keys[self.private_slot(i)]),
+            Some((p, at)) => p.key_parts(at),
+        }
+    }
+
     /// `key_at(i).cmp(probe)` without building a prefixed leaf's key.
     pub(crate) fn cmp_key_at(&self, i: usize, probe: &[u8]) -> std::cmp::Ordering {
         match self.stored(i) {

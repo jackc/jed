@@ -42,8 +42,8 @@
 #              Each bound top-N must match a literal query with the access and order keys wrapped.
 #   candidate_selectivity — a skewed filter admits PK, range, composite and order-only scans.
 #              Compare each LIMIT window with a full scan and a blocking expression sort.
-#   indexed_scalar_aggregate — mixed reductions over a fetched value or the covered PK.
-#              Compare bounded secondary scans with arithmetic full scans.
+#   indexed_scalar_aggregate — mixed reductions over fetched values, compressed index
+#              slots and composite PK suffixes. Compare with arithmetic full scans.
 #   cost_plan_p6b — mixed GIN/GiST/B-tree predicates, PK/index interval sets, and an order-only
 #              top-N compare P6b's whole-pipeline winner with a deliberately non-accelerated form.
 #   cost_plan_p7 — reverse-orientation INL, hash-vs-nested algorithm selection, and selected-outer
@@ -1899,7 +1899,8 @@ end
 # --- scenario: scalar aggregates over secondary-index intervals -------------------------------
 def gen_indexed_scalar_aggregate(seed)
   rng = Random.new(seed)
-  req = INDEX_RANGE_REQ + %w[ddl.index_key_order harness.params resource.cost_metering resource.cost_limit]
+  req = INDEX_RANGE_REQ + %w[ddl.index_key_order ddl.composite_primary_key query.index_prefix
+                             types.i64 types.decimal harness.params resource.cost_metering resource.cost_limit]
   out = header(seed, req, "mixed scalar aggregates over covered and non-covered index scans")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
   # Each key has eight hits in scattered primary-key order. Key zero has
@@ -1916,16 +1917,17 @@ def gen_indexed_scalar_aggregate(seed)
   stmt(out, "CREATE INDEX t_k ON t (k #{seed.even? ? 'ASC' : 'DESC'})")
   stmt(out, "ANALYZE t")
 
-  check = lambda do |params, pred, full, matches|
-    %w[v id].each do |col|
-      values = matches.map { |row| col == "id" ? row.first : row.last }.compact
+  check = lambda do |params, pred, full, matches, table: "t", slots: { v: 2, id: 0 }|
+    slots.each do |col, slot|
+      values = matches.filter_map { |row| row[slot] }
       exp = [matches.size, values.size, values.empty? ? nil : values.sum, *values.minmax]
             .map { |v| v.nil? ? "NULL" : v.to_s }
-      sql = "SELECT count(*), count(#{col}), sum(#{col}), min(#{col}), max(#{col}) FROM t WHERE "
+      types = col == :wide ? "IIDII" : "IIIII"
+      sql = "SELECT count(*), count(#{col}), sum(#{col}), min(#{col}), max(#{col}) FROM #{table} WHERE "
       out << "# params: #{params.map { |v| v || 'NULL' }.join(', ')}"
-      out << "# max_cost: 2000" # Too little for a scan of all 3,012 rows.
-      q(out, "IIIII", sql + pred, exp)
-      q(out, "IIIII", sql + full, exp)
+      out << "# max_cost: 2000" # Too little to scan even the filler rows.
+      q(out, types, sql + pred, exp)
+      q(out, types, sql + full, exp)
     end
   end
 
@@ -1937,6 +1939,25 @@ def gen_indexed_scalar_aggregate(seed)
              rows.select { |_, k, _| k >= key && k < key + 2 })
   check.call([key], "k = $1 AND v > 0", "k + 1 = #{key + 1} AND v > 0",
              rows.select { |_, k, v| k == key && v && v > 0 })
+
+  # All entries share bucket and the first three bytes of k. The
+  # nullable DESC slot changes the offset of both bare PK components.
+  # Include exact integers on both sides of the safe-number range.
+  stmt(out, "CREATE TABLE slices (id i32, k i32, wide i64, tenant i32, bucket i32, PRIMARY KEY (tenant, id))")
+  slices = rows.filter_map do |id, k, v|
+    next unless k == key || k.zero?
+    [id, k, v && v * ((1 << 53) + 1), id % 7 - 3, 731]
+  end
+  tuples = slices.map { |row| "(#{row.map { |x| x || 'NULL' }.join(',')})" }
+  stmt(out, "INSERT INTO slices VALUES #{tuples.join(',')}")
+  filler(out, "slices", "#{FILLER_BASE} + g, 128, g, 0, 731")
+  stmt(out, "CREATE INDEX by_bucket ON slices (bucket, k, wide DESC NULLS FIRST)")
+  stmt(out, "ANALYZE slices")
+  [key, 0].each do |k|
+    check.call([k], "bucket = 731 AND k = $1", "bucket + 1 = 732 AND k + 1 = #{k + 1}",
+               slices.select { |row| row[1] == k }, table: "slices",
+               slots: { bucket: 4, k: 1, wide: 2, tenant: 3, id: 0 })
+  end
   out.join("\n") + "\n"
 end
 

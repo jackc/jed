@@ -216,6 +216,8 @@ import {
   onDiskRef,
   residentRef,
   rowAt,
+  storedIndex,
+  storedLeaf,
 } from "./pmap.ts";
 import { rangeElemCmp } from "./range.ts";
 import type {
@@ -10217,26 +10219,78 @@ function paxFixedSpan(
     out.end = w;
     return;
   }
-  // An elided key column: bytes [at, at + w) of key i.
-  const kp = d.prefix === null ? 0 : d.prefix.length;
-  const at = r.src;
-  const lo = paxSuffixLo(payload, d, i);
+  fixedKeySpan(payload, paxSuffixLo(payload, d, i), d.prefix, r.src, w, out, scratch);
+}
+
+// A fixed-width body in a key. Borrow either span unless the shared
+// prefix ends inside the body, in which case join just those bytes.
+function fixedKeySpan(
+  payload: Uint8Array,
+  lo: number,
+  prefix: Uint8Array | null,
+  at: number,
+  w: number,
+  out: Span,
+  scratch: Uint8Array,
+): void {
+  const kp = prefix?.length ?? 0;
   if (at >= kp) {
     out.buf = payload;
     out.start = lo + at - kp;
   } else if (at + w <= kp) {
-    out.buf = d.prefix!;
+    out.buf = prefix!;
     out.start = at;
   } else {
     // Joined byte by byte: no view is allocated per value.
-    const prefix = d.prefix!;
     const head = kp - at;
-    for (let b = 0; b < head; b++) scratch[b] = prefix[at + b]!;
+    for (let b = 0; b < head; b++) scratch[b] = prefix![at + b]!;
     for (let b = head; b < w; b++) scratch[b] = payload[lo + b - head]!;
     out.buf = scratch;
     out.start = 0;
   }
   out.end = out.start + w;
+}
+
+// Borrow one secondary key at a time for an exact index fold. The caller
+// validates the tags and total width before reading the operand.
+export class IndexKeyReader {
+  private prefix: Uint8Array = EMPTY_BYTES;
+  private payload: Uint8Array = EMPTY_BYTES;
+  private lo = 0;
+  private readonly body: Span = { buf: this.payload, start: 0, end: 0 };
+
+  open(n: PNode, i: number): number {
+    const p = storedLeaf(n, i);
+    if (!p) {
+      this.payload = n.keys[i]!;
+      this.lo = 0;
+      this.prefix = EMPTY_BYTES;
+      return this.payload.length;
+    }
+    const d = p.dirs as PaxDirs;
+    const slot = storedIndex(n, i);
+    this.payload = p.payload;
+    this.prefix = d.prefix ?? EMPTY_BYTES;
+    this.lo = paxSuffixLo(p.payload, d, slot);
+    return this.prefix.length + paxSuffixHi(p.payload, d, slot) - this.lo;
+  }
+
+  byte(at: number): number {
+    const kp = this.prefix.length;
+    return at < kp ? this.prefix[at]! : this.payload[this.lo + at - kp]!;
+  }
+
+  integer(at: number, ty: ScalarType, width: number, desc: boolean): number | bigint {
+    fixedKeySpan(this.payload, this.lo, this.prefix, at, width, this.body, FIXED_SPAN_SCRATCH);
+    const { buf, start } = this.body;
+    const x = fixedSlotNum(buf, start, width);
+    // DESC stores the bitwise complement. Its inverse can cross the
+    // safe-integer boundary even when the encoded value fits.
+    const n = desc ? -x - 1 : x;
+    if (Number.isSafeInteger(n)) return n;
+    const wide = decodeIntAt(ty, buf, start);
+    return desc ? ~wide : wide;
+  }
 }
 
 // pfBody is the payload offset of row i's body in a kind 6 region of width w whose exceptions are

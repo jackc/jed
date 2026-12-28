@@ -6,6 +6,56 @@ import (
 	"testing"
 )
 
+// SQL cannot force the shared key prefix to end at a particular byte.
+// Compare each possible split with the ordinary full-key decoder.
+func TestCoveredOperandSplits(t *testing.T) {
+	desc := keyOrder{Desc: true, NullsFirst: true}
+	parts := []integerKeyPart{
+		{column: 0, ty: scalarInt16, tagged: true},
+		{column: 1, ty: scalarInt64, tagged: true, order: desc},
+		{column: 2, ty: scalarInt32, tagged: true},
+		{column: 3, ty: scalarInt16},
+		{column: 4, ty: scalarInt64},
+	}
+	for _, absent := range []bool{false, true} {
+		key := keyOrder{}.pushPresent(nil, encodeInt(scalarInt16, -7))
+		if absent {
+			key = append(key, desc.nullTag())
+		} else {
+			key = desc.pushPresent(key, encodeInt(scalarInt64, -1<<63))
+		}
+		key = keyOrder{}.pushPresent(key, encodeInt(scalarInt32, -123456))
+		key = append(key, encodeInt(scalarInt16, 32)...)
+		key = append(key, encodeInt(scalarInt64, 1<<63-1)...)
+		want := decodeCoveredRow(key, parts, []bool{true, true, true, true, true}, make(storedRow, len(parts)))
+		for c, v := range want {
+			operand := bindCoveredOperand(parts, 1, c)
+			for n := 0; n <= len(key); n++ {
+				page := &packedLeaf{dirs: &paxLeaf{keyLen: len(key), keyPrefix: key[:n], keyBlob: key[n:]}}
+				for _, leaf := range []*pnode{
+					{packed: page},
+					{lazyBase: page, lazy: []int32{0}},
+					{keys: [][]byte{key}},
+				} {
+					x, ok, err := operand.read(leaf, 0)
+					if err != nil || ok == v.IsNull() || ok && x != v.num {
+						t.Fatalf("column %d split %d: got %d %t %v, want %v", c, n, x, ok, err, v)
+					}
+				}
+			}
+		}
+		// A PK read must still reject malformed intervening slots.
+		pk := bindCoveredOperand(parts, 1, 4)
+		bad := slices.Clone(key)
+		bad[3] = 7
+		for _, entry := range [][]byte{bad, key[0:2], key[:len(key)-1], append(key, 1)} {
+			if _, _, err := pk.read(&pnode{keys: [][]byte{entry}}, 0); err == nil {
+				t.Fatalf("accepted invalid key %x", entry)
+			}
+		}
+	}
+}
+
 func TestExecutionPathsIndexFold(t *testing.T) {
 	s := laneSession(t, "index-fold.jed", []string{
 		"CREATE TABLE t (id integer PRIMARY KEY,k integer,v bigint)",

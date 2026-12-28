@@ -754,39 +754,14 @@ impl IntegerCover {
             .all(|(&want, have)| !want || have)
             .then_some(Self(parts))
     }
-    pub(crate) fn decode(&self, key: &[u8], touched: &[bool], row: &mut Row) -> Option<()> {
+    pub(crate) fn decode(&self, mut key: &[u8], touched: &[bool], row: &mut Row) -> Option<()> {
         row.resize(touched.len(), Value::Null);
-        self.decode_slots(
-            key,
-            |c| touched[c],
-            |c, v| row[c] = v.map_or(Value::Null, Value::Int),
-        )
-    }
-
-    /// Extract one nullable operand without reconstructing a row.
-    pub(super) fn integer(&self, key: &[u8], col: usize) -> Result<Option<i64>> {
-        let mut value = None;
-        self.decode_slots(key, |c| c == col, |_, v| value = v)
-            .ok_or_else(|| {
-                crate::error::EngineError::data_corrupted("invalid covering index entry")
-            })?;
-        Ok(value)
-    }
-
-    fn decode_slots(
-        &self,
-        mut key: &[u8],
-        touched: impl Fn(usize) -> bool,
-        mut emit: impl FnMut(usize, Option<i64>),
-    ) -> Option<()> {
         for &(col, ty, order) in &self.0 {
             if let Some(order) = order {
                 let (tag, rest) = key.split_first()?;
                 key = rest;
                 if *tag == order.null_tag() {
-                    if touched(col) {
-                        emit(col, None);
-                    }
+                    row[col] = Value::Null;
                     continue;
                 }
                 if *tag != order.present_tag() {
@@ -795,15 +770,123 @@ impl IntegerCover {
             }
             let (body, rest) = key.split_at_checked(ty.width_bytes())?;
             key = rest;
-            if touched(col) {
+            if touched[col] {
                 let n = crate::encoding::decode_int(ty, body);
-                emit(
-                    col,
-                    Some(if order.is_some_and(|o| o.desc) { !n } else { n }),
-                );
+                row[col] = Value::Int(if order.is_some_and(|o| o.desc) { !n } else { n });
             }
         }
         key.is_empty().then_some(())
+    }
+
+    /// Equality and range slots are present by construction. Prefer the
+    /// fixed-width PK copy when the index repeats a primary key column.
+    pub(super) fn operand(&self, col: usize, present: usize) -> CoveredInteger<'_> {
+        let pk = self.0.partition_point(|part| part.2.is_some());
+        let i = self
+            .0
+            .iter()
+            .rposition(|part| part.0 == col)
+            .expect("covered operand");
+        let bytes = |range: std::ops::Range<usize>| {
+            self.0[range]
+                .iter()
+                .map(|p| p.1.width_bytes())
+                .sum::<usize>()
+        };
+        let position = if i >= pk {
+            IntegerPosition::FromEnd(bytes(i..self.0.len()))
+        } else if i < present {
+            IntegerPosition::Fixed(bytes(0..i) + i + 1)
+        } else {
+            IntegerPosition::Nullable(i - present)
+        };
+        CoveredInteger {
+            position,
+            width: self.0[i].1.width_bytes(),
+            desc: self.0[i].2.is_some_and(|o| o.desc),
+            fixed: bytes(0..present) + present,
+            nullable: &self.0[present..pk],
+            pk_width: bytes(pk..self.0.len()),
+        }
+    }
+}
+
+enum IntegerPosition {
+    Fixed(usize),
+    Nullable(usize),
+    FromEnd(usize),
+}
+
+pub(super) struct CoveredInteger<'a> {
+    position: IntegerPosition,
+    width: usize,
+    desc: bool,
+    fixed: usize,
+    nullable: &'a [(usize, ScalarType, Option<KeyOrder>)],
+    pk_width: usize,
+}
+
+impl CoveredInteger<'_> {
+    /// Check the remaining tags and entry length even for a fixed
+    /// target. A NULL takes only its tag, so later offsets can vary.
+    #[inline]
+    pub(super) fn read(&self, (head, tail): (&[u8], &[u8])) -> Result<Option<i64>> {
+        let invalid = || crate::error::EngineError::data_corrupted("invalid covering index entry");
+        let mut offset = self.fixed;
+        let mut selected = None;
+        for (i, &(_, ty, order)) in self.nullable.iter().enumerate() {
+            let order = order.expect("ordered index slot");
+            let tag = if offset < head.len() {
+                head[offset]
+            } else {
+                *tail.get(offset - head.len()).ok_or_else(invalid)?
+            };
+            offset += 1;
+            if tag == order.present_tag() {
+                if matches!(self.position, IntegerPosition::Nullable(n) if n == i) {
+                    selected = Some(offset);
+                }
+                offset += ty.width_bytes();
+            } else if tag != order.null_tag() {
+                return Err(invalid());
+            }
+        }
+        let len = head.len() + tail.len();
+        if offset + self.pk_width != len {
+            return Err(invalid());
+        }
+        let at = match self.position {
+            IntegerPosition::Fixed(at) => at,
+            IntegerPosition::FromEnd(bytes) => len - bytes,
+            IntegerPosition::Nullable(_) => match selected {
+                Some(at) => at,
+                None => return Ok(None),
+            },
+        };
+        // A split body consumes at most seven bytes from either side.
+        // Combine just those bytes and undo the key's sign bias.
+        let end = at + self.width;
+        let word = if at >= head.len() {
+            Self::word(&tail[at - head.len()..end - head.len()])
+        } else if end <= head.len() {
+            Self::word(&head[at..end])
+        } else {
+            let n = end - head.len();
+            (crate::format::be_uint(&head[at..]) << (n * 8)) | crate::format::be_uint(&tail[..n])
+        };
+        let shift = 64 - self.width * 8;
+        let value = (((word << shift) as i64) ^ i64::MIN) >> shift;
+        Ok(Some(if self.desc { !value } else { value }))
+    }
+
+    #[inline]
+    fn word(bytes: &[u8]) -> u64 {
+        match bytes.len() {
+            2 => u64::from(u16::from_be_bytes(bytes.try_into().unwrap())),
+            4 => u64::from(u32::from_be_bytes(bytes.try_into().unwrap())),
+            8 => u64::from_be_bytes(bytes.try_into().unwrap()),
+            _ => unreachable!("integer width"),
+        }
     }
 }
 
@@ -10209,6 +10292,48 @@ mod candidate_inventory_tests {
 #[cfg(test)]
 mod key_slot_ordered_vector_tests {
     use super::*;
+
+    #[test]
+    fn covered_integer_matches_the_full_decoder_at_every_prefix_split() {
+        use crate::encoding::encode_int;
+        use ScalarType::{Int16, Int32, Int64};
+        let desc = KeyOrder {
+            desc: true,
+            nulls_first: true,
+        };
+        let cover = IntegerCover(vec![
+            (0, Int16, Some(desc)),
+            (1, Int32, Some(KeyOrder::ASC)),
+            (2, Int64, Some(desc)),
+            (3, Int16, None),
+            (4, Int64, None),
+        ]);
+        for nullable in [None, Some(-711)] {
+            for wide in [None, Some(i64::MIN), Some(i64::MAX)] {
+                let mut entry = Vec::new();
+                desc.push_present(&mut entry, &encode_int(Int16, -100));
+                KeyOrder::ASC.push_slot(
+                    &mut entry,
+                    nullable.map(|x| encode_int(Int32, x)).as_deref(),
+                );
+                desc.push_slot(&mut entry, wide.map(|x| encode_int(Int64, x)).as_deref());
+                entry.extend(encode_int(Int16, 42));
+                entry.extend(encode_int(Int64, -(1 << 53) - 17));
+                let mut row = Row::new();
+                cover.decode(&entry, &[true; 5], &mut row).unwrap();
+                for (col, expected) in row.iter().enumerate() {
+                    let op = cover.operand(col, 1);
+                    for split in 0..=entry.len() {
+                        let v = op.read(entry.split_at(split)).unwrap();
+                        assert_eq!(&v.map_or(Value::Null, Value::Int), expected);
+                    }
+                    assert!(op.read((&[], &entry[..entry.len() - 1])).is_err());
+                }
+                entry[3] = 42; // Invalid tag after the fixed target.
+                assert!(cover.operand(0, 1).read(entry.split_at(4)).is_err());
+            }
+        }
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())

@@ -838,7 +838,21 @@ fn execution_paths() {
 
 #[test]
 fn execution_paths_index_integer_fold() {
-    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let path = tmp("paths-index-fold.jed");
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Database::create(&path, CreateOptions::default()).unwrap();
+        let mut s = db.session(SessionOptions::default());
+        for sql in [
+            "CREATE TABLE t(id bigint PRIMARY KEY, k bigint, a bigint, b bigint)",
+            "INSERT INTO t SELECT g, g%64, -g, -g FROM generate_series(1,2048) AS g",
+            "CREATE INDEX by_k ON t(k, a DESC NULLS FIRST)",
+            "ANALYZE t",
+        ] {
+            s.execute(sql, &[]).unwrap();
+        }
+    }
+    let db = Database::open(&path).unwrap();
     let mut s = db.session(SessionOptions {
         capture_paths: true,
         capture_plan: true,
@@ -846,15 +860,10 @@ fn execution_paths_index_integer_fold() {
         lifetime_max_cost: 10_000_000,
         ..Default::default()
     });
-    for sql in [
-        "CREATE TABLE t(id bigint PRIMARY KEY, k bigint, a bigint, b bigint)",
-        "INSERT INTO t SELECT g, g%64, -g, -g FROM generate_series(1,2048) AS g",
-        "UPDATE t SET a=NULL, b=NULL WHERE id=1",
-        "CREATE INDEX by_k ON t(k, a DESC NULLS FIRST)",
-        "ANALYZE t",
-    ] {
-        s.execute(sql, &[]).unwrap();
-    }
+    // The writer sees both the page's original keys and a private replacement.
+    s.execute("BEGIN", &[]).unwrap();
+    s.execute("UPDATE t SET a=NULL, b=NULL WHERE id=1", &[])
+        .unwrap();
     let mut costs = Vec::new();
     for (col, name) in [("a", "scan/covering"), ("b", "scan/index")] {
         let sql = format!(
@@ -863,6 +872,7 @@ fn execution_paths_index_integer_fold() {
         );
         let mut rows = s.query(&sql, &[Value::Int(1)]).unwrap();
         let values = rows.next().unwrap().unwrap();
+        assert_eq!(values[1], Value::Int(31));
         assert_eq!(values[4], values[5]);
         assert!(rows.next().is_none());
         let stats = rows.stats();
@@ -872,6 +882,7 @@ fn execution_paths_index_integer_fold() {
         costs.push(stats.actual_cost);
     }
     assert_eq!(costs[0], costs[1]);
+    s.execute("ROLLBACK", &[]).unwrap();
 }
 
 #[test]

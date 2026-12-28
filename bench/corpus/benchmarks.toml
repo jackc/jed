@@ -15880,6 +15880,81 @@ gen = "int_uniform"
 min = 0
 max = 63
 
+# Match indexed_scalar_aggregate_covered with a fetched copy of id.
+[[bench]]
+name = "indexed_scalar_aggregate_id_fetch"
+description = "Count, sum and extrema over a fetched copy of the primary key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(payload), sum(payload), min(payload), max(payload) FROM readings WHERE k = $1"
+warmup = 100
+iterations = 10000
+seed = 4382
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k bigint, payload integer)",
+  "INSERT INTO readings SELECT g, g % 64, g FROM generate_series(1, 8192) AS g",
+  "CREATE INDEX readings_k ON readings (k)",
+  "ANALYZE readings"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 63
+
+# Identical rows, bindings and entry order. The index stores v and
+# the table supplies its duplicate payload, including the same NULLs.
+[[bench]]
+name = "indexed_scalar_aggregate_desc"
+description = "Mixed reductions over the descending nullable slot of a secondary index"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(v), sum(v), min(v), max(v) FROM readings WHERE k = $1"
+warmup = 100
+iterations = 10000
+seed = 4382
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k bigint, v integer, payload integer)",
+  "INSERT INTO readings SELECT g, g % 64, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 8192) AS g",
+  "CREATE INDEX readings_k ON readings (k, v DESC NULLS FIRST)",
+  "ANALYZE readings"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 63
+
+[[bench]]
+name = "indexed_scalar_aggregate_desc_fetch"
+description = "Mixed reductions over the fetched copy of a descending nullable index slot"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(payload), sum(payload), min(payload), max(payload) FROM readings WHERE k = $1"
+warmup = 100
+iterations = 10000
+seed = 4382
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k bigint, v integer, payload integer)",
+  "INSERT INTO readings SELECT g, g % 64, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 8192) AS g",
+  "CREATE INDEX readings_k ON readings (k, v DESC NULLS FIRST)",
+  "ANALYZE readings"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 63
+
 [[bench]]
 name = "full_scan_logic_wide"
 description = "Compressed bigint predicates share values with extrema, with independent NULL masks"

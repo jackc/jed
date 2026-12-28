@@ -439,6 +439,18 @@ memory limits enabled.
   Stop updating hints after a run of misses on scattered storage keys.
   Keep the logical point fetch for every entry. Fold in entry order and
   debit each bounded batch without materializing a table row buffer.
+  For a covered operand, resolve its key position once per scan. An
+  exact equality prefix fixes the lengths and present tags of its slots.
+  A range also implies a present slot. Subsequent nullable slots occupy
+  just their tag when NULL. Preserve checks on the remaining tags and
+  entry length. A bare primary-key component has a fixed offset from
+  the end, even after nullable index slots. When the same column occurs
+  in both parts of the entry, either occurrence supplies the same value.
+  The leaf's shared key prefix and the individual suffix are one logical
+  byte string. Read the requested body from either span or combine only
+  its split bytes. This also applies when the prefix contains the entire
+  operand. Use the ordinary key interpretation for private entries in
+  edited leaves. The decoder changes no eligibility, cost or checkpoint.
 - A read whose touched columns are all available from plain integer index
   slots and the integer PK suffix may reconstruct them directly from the
   entry in index order. Undo DESC on each present body, preserve NULL slots,

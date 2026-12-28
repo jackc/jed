@@ -434,6 +434,7 @@ import { InputZone, resolveZone, type TimeZoneInfo, type ZoneRef } from "./timez
 import { datumToJson, datumToJsonb, jsonAggBreaksLine, jsonKeyText } from "./row_json.ts";
 import {
   crc32Ieee,
+  IndexKeyReader,
   type LiveCount,
   newTempStorage,
   markKeyColumns,
@@ -39034,11 +39035,12 @@ export class Engine {
         const store = snap.indexStore(ib.nameKey);
         const table = snap.store(rel.tableName);
         const cover = fold && integerCover(snap.table(rel.tableName)!, ib.nameKey, plan.relMasks[0]!);
+        const readOperand = cover && bindCoveredInteger(cover, ib);
         covering ||= cover !== null;
         const locate = covering ? null : table.indexSlots();
         const width = table.leafKeyLen();
         const fetch = BigInt(table.height()) * COSTS.pageRead + COSTS.indexFetch;
-        const readKey = keyChunker(false);
+        const readKey = covering ? null : keyChunker(false);
         const hints = covering ? undefined : table.integerIndexHints(width);
         const col = ib.foldColumn!;
         const unit = fetch + COSTS.storageRowRead + accumulate;
@@ -39064,8 +39066,8 @@ export class Engine {
               let i = start;
               try {
                 for (; i < stop; i++) {
-                  if (cover) {
-                    const value = decodeCoveredRow(readKey(leaf, i), cover, col);
+                  if (readOperand) {
+                    const value = readOperand(leaf, i);
                     if (value === null) continue;
                     groups += fold.add(value);
                     present++;
@@ -39073,7 +39075,7 @@ export class Engine {
                   }
                   const pk =
                     leaf.packed?.indexSuffix?.(i, width, minimum) ??
-                    gatherKey(readKey(leaf, i), built.prefixLen, ib.suffix, width);
+                    gatherKey(readKey!(leaf, i), built.prefixLen, ib.suffix, width);
                   if (!pk) throw engineError("data_corrupted", "invalid index entry");
                   let hit = hints?.lookup(pk);
                   if (!hit) {
@@ -41940,23 +41942,60 @@ function integerCover(table: Table, name: string, mask: boolean[]): IntegerPart[
   return mask.every((want, i) => !want || covered.has(i)) ? parts : null;
 }
 
-// A single ordinal returns the raw operand to the index fold. A mask
-// fills the requested row slots for ordinary reads and endpoint probes.
-function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: boolean[], row: Row): void;
-function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: number): bigint | null;
-function decodeCoveredRow(
-  key: Uint8Array,
-  parts: IntegerPart[],
-  touched: boolean[] | number,
-  row?: Row,
-): bigint | null | void {
+// The equality prefix and range imply present slots. Only trailing
+// nullable slots need a tag walk. Prefer the bare PK occurrence of a
+// repeated column, whose position is fixed relative to the entry end.
+function bindCoveredInteger(parts: IntegerPart[], ib: IndexBound) {
+  const target = parts.findLastIndex((p) => p.col === ib.foldColumn);
+  const { ty, order } = parts[target]!;
+  const width = widthBytes(ty);
+  const desc = order?.desc ?? false;
+  const fixed = ib.eqCols.length + (ib.range ? 1 : 0);
+  const slots: { present: number; absent: number; width: number; operand: boolean }[] = [];
+  let start = 0, pk = 0, offset = -1;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i]!;
+    const w = widthBytes(p.ty);
+    if (!p.order) {
+      if (i === target) offset = pk;
+      pk += w;
+    } else if (i < fixed) {
+      if (i === target) offset = start + 1;
+      start += 1 + w;
+    } else {
+      slots.push({
+        present: keyOrderPresentTag(p.order),
+        absent: keyOrderNullTag(p.order),
+        width: w,
+        operand: i === target,
+      });
+    }
+  }
+  const key = new IndexKeyReader();
+  return (leaf: PNode, i: number): number | bigint | null => {
+    const end = key.open(leaf, i) - pk;
+    let at = start;
+    let body = order ? offset : end + offset;
+    for (const slot of slots) {
+      if (at >= end) throw engineError("data_corrupted", "invalid covering index entry");
+      const tag = key.byte(at++);
+      if (tag === slot.absent) continue;
+      if (tag !== slot.present) throw engineError("data_corrupted", "invalid covering index entry");
+      if (slot.operand) body = at;
+      at += slot.width;
+    }
+    if (at !== end) throw engineError("data_corrupted", "invalid covering index entry");
+    return body < 0 ? null : key.integer(body, ty, width, desc);
+  };
+}
+
+function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: boolean[], row: Row): void {
   let at = 0;
-  let operand: bigint | null = null;
   for (const { col, ty, order } of parts) {
     if (order) {
       const tag = key[at++];
       if (tag === keyOrderNullTag(order)) {
-        if (row) row[col] = nullValue();
+        row[col] = nullValue();
         continue;
       }
       if (tag !== keyOrderPresentTag(order))
@@ -41964,16 +42003,13 @@ function decodeCoveredRow(
     }
     const w = widthBytes(ty);
     if (at + w > key.length) throw engineError("data_corrupted", "invalid covering index entry");
-    if (typeof touched === "number" ? touched === col : touched[col]) {
+    if (touched[col]) {
       const n = decodeIntAt(ty, key, at);
-      const x = order?.desc ? ~n : n;
-      if (row) row[col] = intValue(x);
-      else operand = x;
+      row[col] = intValue(order?.desc ? ~n : n);
     }
     at += w;
   }
   if (at !== key.length) throw engineError("data_corrupted", "invalid covering index entry");
-  return operand;
 }
 
 // No residual may reject the winning index entry (indexes.md §11).

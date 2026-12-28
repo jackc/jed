@@ -687,7 +687,13 @@ impl Engine {
                             &plan.rel_masks[0],
                         )
                     });
-                    covered = cover.is_some();
+                    let operand = cover.as_ref().map(|c| {
+                        c.operand(
+                            ib.fold_column.unwrap(),
+                            ib.eq_cols.len() + usize::from(ib.range.is_some()),
+                        )
+                    });
+                    covered = operand.is_some();
                     let mut slots =
                         table.integer_index_slots(if ib.fold_column.is_some() && !covered {
                             pk_width
@@ -711,8 +717,8 @@ impl Engine {
                                     // even if a point lookup or checked transition fails.
                                     let result = (|| -> Result<()> {
                                         for i in start..range.end.min(start + 32) {
-                                            let value = if let Some(cover) = &cover {
-                                                cover.integer(leaf.key_into(i, &mut key), col)?
+                                            let value = if let Some(operand) = &operand {
+                                                operand.read(leaf.key_parts(i))?
                                             } else {
                                                 let pk = leaf
                                                     .packed

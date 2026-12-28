@@ -266,6 +266,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   extrema and reuse private page metadata for non-retaining Go scans.
 - [x] Fold exact secondary intervals directly for mixed MIN, MAX, COUNT
   and SUM on one integer operand, including covered reads.
+- [x] Read covered aggregate operands directly across shared key prefixes,
+  nullable index slots and composite primary-key suffixes.
 - [x] Cost grouping by key and selector before dimension joins for
   [conditional exact sums](spec/design/planner.md).
 - [ ] Check repeated dimension joins, covering reads and top-K replacements against

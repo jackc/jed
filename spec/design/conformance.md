@@ -861,8 +861,11 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **indexed_scalar_aggregate** compares COUNT, SUM, MIN and MAX over a
   nullable table column and a covered primary key against arithmetic
   full scans. Exercise equality, paired bounds, a residual predicate,
-  all-NULL inputs and empty matches. A cost ceiling below the full
-  scan's row count checks that the selective forms use the index.
+  all-NULL inputs and empty matches. Fold a constant leading slot, a key
+  spanning the compressed leaf prefix and suffix, a nullable descending
+  integer with values beyond ±2⁵³, and both parts of the composite
+  primary key that follows it. A cost ceiling below the full scan's
+  row count checks that the selective forms use the index.
   **interval_set** and
   **bounded_limit** — canonical disjoint
   key intervals and their bounded LIMIT windows match `+ 0` full-scan spellings across PK, ordered
