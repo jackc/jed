@@ -869,6 +869,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with full equality checks, bounded collision handling and unchanged spill accounting.
   - [x] [Share resolved bodies within a record](spec/design/large-values.md#19-sharing-a-resolved-body-within-one-record)
     and reuse bounded overflow-page buffers without changing logical charges.
+  - [x] [Decode consecutive short LZ4 matches](spec/fileformat/lz4.md#3-the-decoder)
+    with bounded word copies and per-token validation of the decoded prefix.
   - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
     through owned text and decimal blocks, joins, ordered projections, scalar
     lanes, distinct and membership, windows and set concatenation.

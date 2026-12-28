@@ -140,6 +140,16 @@ same checks on extension runs and at the final tail. A reused output
 buffer starts logically empty for each block. A corrupt length alone
 must never size an unbounded allocation.
 
+Consecutive matches with zero literals each still have their own
+offset, checked against the prefix produced **at that token**. A decoder
+can copy a fixed width for a short match if its source lies entirely
+in that prefix and its destination fits the bounded output. Advance
+by the encoded length alone. No lookahead byte or excess byte written
+by such a copy can supply later history, satisfy the final token check
+or appear in the result. A short tail or a close offset can use the
+general decoder starting at the current sequence. These choices leave
+the stored bytes and the per-value decompression charge unchanged.
+
 The decoder accepts any well-formed block — it does not (and must not) reject blocks merely
 because an encoder other than §2 produced them; the §1 end-of-block constraints are encoder
 obligations, not decode-time checks.

@@ -123,6 +123,20 @@ export function lz4Decompress(comp: Uint8Array, rawLen: number, scratch?: Uint8A
   let i = 0;
   const n = comp.length;
   for (;;) {
+    // A token in 0..4 copies 4..8 bytes with no literals. Keep a
+    // following token for the tail check. Both words must come from
+    // the decoded prefix and only the encoded length becomes history.
+    while (i + 3 < n && o + 8 <= limit) {
+      const code = comp[i]!;
+      if (code > 4) break;
+      const distance = comp[i + 1]! | (comp[i + 2]! << 8);
+      if (distance < 8 || distance > o) break;
+      const src = o - distance;
+      words.setUint32(o, words.getUint32(src, true), true);
+      words.setUint32(o + 4, words.getUint32(src + 4, true), true);
+      i += 3;
+      o += MIN_MATCH + code;
+    }
     if (i >= n) throw corrupt("truncated compressed block");
     const token = comp[i]!;
     i++;

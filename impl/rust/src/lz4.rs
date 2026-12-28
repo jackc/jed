@@ -96,38 +96,26 @@ fn corrupt(msg: &str) -> EngineError {
 
 /// The decoder (lz4.md §3): decode `comp` to exactly `raw_len` bytes or fail `data_corrupted`.
 pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
-    // No block expands more than 255x (a match-length extension byte adds at most 255 bytes), so
-    // this is raw_len for any valid block and keeps a corrupt raw_len from sizing the buffer.
+    // A match extension adds at most 255 bytes. Reject an impossible
+    // length before using it to size even a bounded window.
     let bound = comp.len().saturating_mul(255).saturating_add(16);
-    let mut out = Vec::with_capacity(raw_len.min(bound));
+    if raw_len > bound || raw_len > isize::MAX as usize {
+        return Err(corrupt("decompressed length mismatch"));
+    }
+    let mut out = Vec::new();
     let mut i = 0usize;
     let n = comp.len();
     loop {
         if i >= n {
             return Err(corrupt("truncated compressed block"));
         }
-        let token = comp[i];
-        i += 1;
-        let mut lit = (token >> 4) as usize;
-        // A short, non-overlapping sequence fits two constant-sized
-        // copies. The input guard covers up to 14 literals, two offset
-        // bytes and a following token. The destination needs space for
-        // at most 14 + 18 bytes. Truncate
-        // each speculative tail before the next match can refer to it.
-        let code = (token & 0x0f) as usize;
-        if lit < 15 && code < 15 && n - i >= 17 && raw_len - out.len() >= 32 {
-            let d = u16::from_le_bytes([comp[i + lit], comp[i + lit + 1]]) as usize;
-            let start = out.len() + lit;
-            if d >= 18 && d <= start {
-                out.extend_from_slice(&comp[i..i + 16]);
-                out.truncate(start);
-                let from = start - d;
-                out.extend_from_within(from..from + 18);
-                out.truncate(start + MIN_MATCH + code);
-                i += lit + 2;
-                continue;
-            }
+        if n - i >= 4 && raw_len - out.len() >= 8 && comp[i] <= 4 {
+            i = short_run(comp, i, &mut out, raw_len);
         }
+        let token = comp[i];
+        let mut lit = (token >> 4) as usize;
+        let code = (token & 0x0f) as usize;
+        i += 1;
         if lit == 15 {
             loop {
                 if i >= n {
@@ -147,17 +135,18 @@ pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
         if lit > raw_len - out.len() {
             return Err(corrupt("decompressed length overflow"));
         }
-        out.extend_from_slice(&comp[i..i + lit]);
+        let literals = &comp[i..i + lit];
         i += lit;
         if i == n {
-            break; // a literals-only tail ends the block
+            out.extend_from_slice(literals);
+            break;
         }
         if i + 2 > n {
             return Err(corrupt("truncated compressed block"));
         }
         let offset = u16::from_le_bytes([comp[i], comp[i + 1]]) as usize;
         i += 2;
-        if offset == 0 || offset > out.len() {
+        if offset == 0 || offset > out.len() + lit {
             return Err(corrupt("invalid match offset"));
         }
         let mut ml = code;
@@ -175,8 +164,20 @@ pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
             }
         }
         ml = ml.saturating_add(MIN_MATCH);
-        if ml > raw_len - out.len() {
+        if ml > raw_len - out.len() - lit {
             return Err(corrupt("decompressed length overflow"));
+        }
+        // Once a long run is validated, leave bounded space for the
+        // tail too. Exact match capacity can force the last literals to
+        // reallocate the entire value.
+        if lit + ml > out.capacity() - out.len() {
+            let tail = raw_len - out.len() - lit - ml;
+            out.reserve(lit + ml + tail.min(crate::format::DECODE_PREALLOC_CAP));
+        }
+        out.extend_from_slice(literals);
+        if offset == 1 {
+            out.resize(out.len() + ml, out[out.len() - 1]);
+            continue;
         }
         // An overlapping match (offset < length) replicates the run byte by byte ascending (lz4.md
         // §3), which is the bytes from `from` repeated with period `offset`. Copying everything
@@ -194,6 +195,58 @@ pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
         return Err(corrupt("decompressed length mismatch"));
     }
     Ok(out)
+}
+
+/// Copy a run of short sequences into a bounded initialized window.
+/// Only out[..pos] is history. Leave the next token (including any
+/// overlap, extension or final sequence) for the ordinary decoder.
+#[inline]
+fn short_run(comp: &[u8], mut i: usize, out: &mut Vec<u8>, raw_len: usize) -> usize {
+    let mut pos = out.len();
+    // Avoid initializing a window for every token in a run of close
+    // matches. The caller has checked that the full offset is present.
+    let first = u16::from_le_bytes([comp[i + 1], comp[i + 2]]) as usize;
+    if first < 8 || first > pos {
+        return i;
+    }
+    out.resize(raw_len.min(pos + 512), 0);
+    loop {
+        // The three-byte sequence has no literals. Require a following
+        // token and validate each distance against its own prefix.
+        while i + 4 <= comp.len() && pos + 8 <= out.len() {
+            let code = comp[i];
+            let d = u16::from_le_bytes([comp[i + 1], comp[i + 2]]) as usize;
+            if (code > 4) | (d < 8) | (d > pos) {
+                break;
+            }
+            let from = pos - d;
+            out.copy_within(from..from + 8, pos);
+            pos += MIN_MATCH + code as usize;
+            i += 3;
+        }
+        // Up to 14 literals and an 18-byte match. The fixed-width
+        // copies may touch extra space but never advance past the match.
+        if comp.len() - i < 18 || out.len() - pos < 32 {
+            break;
+        }
+        let lit = (comp[i] >> 4) as usize;
+        let code = (comp[i] & 15) as usize;
+        if lit == 15 || code == 15 {
+            break;
+        }
+        let d = u16::from_le_bytes([comp[i + 1 + lit], comp[i + 2 + lit]]) as usize;
+        let start = pos + lit;
+        if d < 18 || d > start {
+            break;
+        }
+        out[pos..pos + 16].copy_from_slice(&comp[i + 1..i + 17]);
+        let from = start - d;
+        out.copy_within(from..from + 18, start);
+        pos = start + MIN_MATCH + code;
+        i += lit + 3;
+    }
+    out.truncate(pos);
+    i
 }
 
 /// Whether `comp` is a valid block that decodes ([`decompress`]) to exactly `expected` — checked
@@ -351,6 +404,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn consecutive_matches_use_only_decoded_history() {
+        let seed = b"abcdefgh";
+        let mut block = Vec::new();
+        emit_sequence(&mut block, seed, 8, 4);
+        emit_sequence(&mut block, b"", 8, 4);
+        // Sixteen bytes are history, even after a speculative eight-byte write.
+        let mut bad = block.clone();
+        emit_sequence(&mut bad, b"", 17, 8);
+        emit_last_literals(&mut bad, b"");
+        assert!(decompress(&bad, 24).is_err());
+
+        let mut expected = seed.repeat(2);
+        while expected.len() <= crate::format::DECODE_PREALLOC_CAP {
+            for (d, m) in [(8, 5), (13, 6), (9, 7), (7, 8), (16, 4)] {
+                emit_sequence(&mut block, b"", d, m);
+                for _ in 0..m {
+                    expected.push(expected[expected.len() - d]);
+                }
+            }
+        }
+        emit_sequence(&mut block, b"", 8, 8);
+        expected.extend_from_within(expected.len() - 8..);
+        assert!(decompress(&block, expected.len()).is_err());
+        emit_last_literals(&mut block, b"");
+        assert_eq!(decompress(&block, expected.len()).unwrap(), expected);
     }
 
     #[test]

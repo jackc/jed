@@ -93,3 +93,46 @@ func TestLZ4ReusableShortSequences(t *testing.T) {
 		t.Fatalf("expected an invalid match offset, got %v", err)
 	}
 }
+
+func TestLZ4ConsecutiveShortMatches(t *testing.T) {
+	t.Parallel()
+	const seed = "abcdefghijklm"
+	// Each new offset may reach the end of the previous match. Exercise
+	// both the final word at rawLen and a run that outgrows preallocation.
+	for _, size := range []int{48, decodePreallocCap + 32} {
+		block := lz4EmitSequence(nil, seed, len(seed), 4)
+		want := []byte(seed + seed[:4])
+		for i := 0; len(want) < size; i++ {
+			length := 4 + i%5
+			offset := 8 + i%4
+			block = lz4EmitSequence(block, "", offset, length)
+			start := len(want) - offset
+			want = append(want, want[start:start+length]...)
+		}
+		block = lz4EmitSequence(block, "", 8, 8)
+		want = append(want, want[len(want)-8:]...)
+		block = lz4EmitLastLiterals(block, "")
+		scratch := bytes.Repeat([]byte{0xff}, min(len(want)+8, decodePreallocCap))
+		got, err := lz4DecompressInto(scratch, block, len(want))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("size=%d: wrong match sequence, err=%v", size, err)
+		}
+		for _, bad := range [][]byte{
+			block[:len(block)-1], // missing terminal token
+			block[:len(block)-2], // missing high offset byte
+		} {
+			if _, err := lz4DecompressInto(scratch, bad, len(want)); err == nil || !strings.Contains(err.Error(), "XX001") {
+				t.Fatalf("size=%d: expected corrupt tail, got %v", size, err)
+			}
+		}
+	}
+	// The first short copy may write eight bytes but only four count
+	// toward the prefix used to validate the next offset.
+	block := lz4EmitSequence(nil, seed, len(seed), 4)
+	block = lz4EmitSequence(block, "", 8, 4)
+	block = lz4EmitSequence(block, "", len(seed)+9, 8)
+	block = lz4EmitLastLiterals(block, "")
+	if _, err := lz4Decompress(block, len(seed)+16); err == nil || !strings.Contains(err.Error(), "XX001") {
+		t.Fatalf("expected an invalid match offset, got %v", err)
+	}
+}

@@ -56,8 +56,42 @@ test("LZ4 matches repeat the entire preceding period", () => {
   }
 });
 
+test("short LZ4 matches use only the decoded prefix of a reused buffer", () => {
+  const prefix = Array.from({ length: 257 }, (_, i) => i & 255);
+  const block = [0xf0, prefix.length - 15, ...prefix, 8, 0];
+  const expected = [...prefix, ...prefix.slice(-8, -4)];
+  const matches = [
+    [4, 257],
+    [5, 8],
+    [6, 7],
+    [7, 9],
+    [8, 8],
+    [9, 4],
+    [4, 8],
+  ] as const;
+  for (const [size, distance] of matches) {
+    block.push(size - 4, distance & 255, distance >> 8);
+    for (let i = 0; i < size; i++) expected.push(expected[expected.length - distance]!);
+  }
+  const storage = new Uint8Array(expected.length + 16).fill(0xfe);
+  const actual = lz4Decompress(
+    Uint8Array.from([...block, 0]),
+    expected.length,
+    storage.subarray(1),
+  );
+  assert.deepEqual(actual, Uint8Array.from(expected));
+  assert.equal(storage[0], 0xfe);
+  assert.equal(storage[expected.length + 1], 0xfe);
+});
+
 test("malformed LZ4 blocks are data_corrupted", () => {
+  // After the first two matches exactly 16 bytes are available, even
+  // if the decoder wrote a full eight bytes for the four-byte second one.
+  const short = [0x80, 1, 2, 3, 4, 5, 6, 7, 8, 8, 0, 0, 8, 0];
   const cases: [string, number[], number][] = [
+    ["offset beyond short prefix", [...short, 4, 17, 0, 0], 24],
+    ["missing token after short run", [...short, 4, 8, 0], 24],
+    ["short copy cannot supply tail", [...short, 0], 20],
     ["truncated literals", [0x50], 5],
     ["truncated literal extension", [0xf0, 0xff], 270],
     ["truncated offset", [0x10, 0x61, 0x01], 5],

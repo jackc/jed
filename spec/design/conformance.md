@@ -731,6 +731,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   Exercise repeated reads of the same slot in a predicate, direct extrema
   and computed operands. Check full extrema and both character and byte
   lengths independently, including with an identity expression on the key.
+  Read back a full low-alphabet value both directly and through
+  concatenation. Its many short matches exercise changes of distance
+  and length across consecutive compressed tokens.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

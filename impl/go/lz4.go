@@ -10,6 +10,7 @@ package jed
 
 import (
 	"encoding/binary"
+	"slices"
 	"sync"
 )
 
@@ -133,6 +134,23 @@ func lz4DecompressInto(out, comp []byte, rawLen int) ([]byte, error) {
 	i := 0
 	n := len(comp)
 	for {
+		// Consecutive short matches without literals are three bytes
+		// each. Copy a word from the decoded prefix, advancing only by
+		// the encoded length. Leave a token for the literals-only tail.
+		pos := len(out)
+		limit := min(rawLen, cap(out))
+		for n-i >= 4 && limit-pos >= 8 {
+			token := comp[i]
+			offset := int(binary.LittleEndian.Uint16(comp[i+1:]))
+			if token > 8-lz4MinMatch || offset < 8 || offset > pos {
+				break
+			}
+			from := pos - offset
+			copy(out[pos:pos+8], out[from:from+8])
+			pos += lz4MinMatch + int(token)
+			i += 3
+		}
+		out = out[:pos]
 		if i >= n {
 			return nil, newError(DataCorrupted, "truncated compressed block")
 		}
@@ -143,8 +161,7 @@ func lz4DecompressInto(out, comp []byte, rawLen int) ([]byte, error) {
 		// Short tokens dominate mildly compressible input. Two fixed
 		// copies cover up to 14 literals and a 16-byte match. Any extra
 		// bytes are inside rawLen and never part of the decoded prefix.
-		pos := len(out)
-		if lit < 15 && ml <= 16-lz4MinMatch && n-i >= 16 && min(rawLen, cap(out))-pos >= 30 {
+		if lit < 15 && ml <= 16-lz4MinMatch && n-i >= 16 && limit-pos >= 30 {
 			offset := int(binary.LittleEndian.Uint16(comp[i+lit:]))
 			start := pos + lit
 			if offset >= 16 && offset <= start {
@@ -212,6 +229,12 @@ func lz4DecompressInto(out, comp []byte, rawLen int) ([]byte, error) {
 			return nil, newError(DataCorrupted, "decompressed length overflow")
 		}
 		ml += lz4MinMatch
+		// Grow once for a validated long run. Include bounded space
+		// for the next sequence so a short tail needn't copy the value.
+		if ml > cap(out)-len(out) {
+			tail := rawLen - len(out) - ml
+			out = slices.Grow(out, ml+min(tail, decodePreallocCap))
+		}
 		// Each full copy doubles the initialized run, so the next copy
 		// starts at the same phase even when the match overlaps itself.
 		from := len(out) - offset

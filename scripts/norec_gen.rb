@@ -10089,6 +10089,10 @@ def gen_long_text_group(seed)
   out = header(seed, req, "long text groups, DISTINCT and repeated reads")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32)")
   keys = [nil, "", "é", "e\u0301", "abcd" * 380, rng.bytes(6000).unpack1("H*")]
+  # This alphabet yields consecutive short LZ4 matches at changing
+  # distances. The marker selects exactly the generated body below.
+  short_matches = "z" + Array.new(12_000) { (97 + rng.rand(4)).chr }.join
+  keys << short_matches
   24.times { |i| keys << "東" * 600 + (100 + i).to_s + "abc" * 600 }
   rows = (keys * 3).shuffle(random: rng).each_with_index.map do |s, id|
     [id, s, rng.rand(5).zero? ? nil : rng.rand(-40..90)]
@@ -10118,6 +10122,11 @@ def gen_long_text_group(seed)
       out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
       q(out, "T", "#{distinct} ORDER BY x LIMIT 25 OFFSET #{offset}", survivors.map { |s| s || "NULL" })
     end
+  end
+  # Verify every byte against the source, including the final literals.
+  ["k", "k || ''"].each do |expr|
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "T", "SELECT #{expr} FROM t WHERE k LIKE 'z%' ORDER BY id", [short_matches] * 3)
   end
   # Direct extrema and computed operands share a source column. Check
   # both full winners as well as character and byte counts. Prefix the

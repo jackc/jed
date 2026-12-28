@@ -6777,6 +6777,17 @@ seed = 4290
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "text_octets"
+description = "Sum the UTF-8 byte lengths of long bodies without counting characters"
+dataset = "text"
+kind = "query"
+sql = "SELECT sum(octet_length(body)) FROM docs"
+warmup = 1
+iterations = 7
+seed = 4840
+expect_rows_per_iter = 1
+
+[[bench]]
 name = "text_lengths"
 description = "Measure a long body in both characters and UTF-8 bytes"
 dataset = "text"
