@@ -71,6 +71,36 @@ func (s *sharedPaging) readBody(ref pageRef) ([]byte, error) {
 	return s.openBlock(ref, block)
 }
 
+// An overflow walk consumes each slab and copies the successor tag
+// before its next read. Only this walk may borrow a reusable block.
+// Each concurrent reader owns its scratch until the chain is complete.
+type overflowReader struct {
+	paging *sharedPaging
+	block  []byte
+}
+
+var overflowReaderPool = sync.Pool{New: func() any { return new(overflowReader) }}
+
+func (s *sharedPaging) overflowReader() *overflowReader {
+	r := overflowReaderPool.Get().(*overflowReader)
+	r.paging = s
+	return r
+}
+
+func (r *overflowReader) release() {
+	r.paging = nil
+	clear(r.block)
+	overflowReaderPool.Put(r)
+}
+
+func (r *overflowReader) fetch(ref pageRef) ([]byte, error) {
+	block, err := r.paging.readBlockInto(ref.page, &r.block)
+	if err != nil {
+		return nil, err
+	}
+	return r.paging.openBlock(ref, block)
+}
+
 // readBodyUnlocked is readBody without the pager lock — for the walks that read pager blocks unlocked
 // (the open-time load and the commit-time reachability walks).
 func (s *sharedPaging) readBodyUnlocked(ref pageRef) ([]byte, error) {
@@ -290,8 +320,23 @@ func sameValueCodec(a, b colType) bool {
 // path the scan layer's read-on-touch resolution uses (large-values.md §14). The lock covers only
 // the physical read; leaf checksum/PAX decode happens after it is released.
 func (s *sharedPaging) readBlock(page uint32) ([]byte, error) {
+	return s.readBlockInto(page, nil)
+}
+
+func (s *sharedPaging) readBlockInto(page uint32, reuse *[]byte) ([]byte, error) {
 	s.pagerMu.Lock()
 	defer s.pagerMu.Unlock()
+	// A custom store or page-service client keeps its own read path.
+	if reuse != nil {
+		if f, ok := s.pgr.store.(*fileBlockStore); ok {
+			size := int(s.pgr.pageSize)
+			if cap(*reuse) < size {
+				*reuse = make([]byte, size)
+			}
+			block := (*reuse)[:size:size]
+			return block, f.readInto(int64(page)*int64(size), block)
+		}
+	}
 	return s.pgr.readBlock(page)
 }
 

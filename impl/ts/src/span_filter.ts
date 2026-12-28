@@ -67,6 +67,7 @@ export class ScratchRow {
 
   constructor(width: number) {
     this.vals = new Array(width).fill(nullValue());
+    this.vals.resolveInPlace = true;
     this.stamp = new Array(width).fill(0);
   }
 
@@ -112,19 +113,20 @@ export class ScratchRow {
     return true;
   }
 
-  // read returns record i's resolved column c: the value a predicate already filled for this record,
-  // else read straight from the leaf (not stored). Callers use it only for a variable-width column read
-  // beside a predicate — where reusing the predicate's decode pays — and readLeafColumn otherwise.
+  // A predicate can leave a deferred reference in a short-circuited
+  // slot. Record the resolved value only after a successful read so
+  // later keys and operands of the same record share the body.
   read(n: PNode, i: number, c: number): Value {
     return runSync(this.readSteps(n, i, c));
   }
 
   *readSteps(n: PNode, i: number, c: number): Steps<Value> {
-    if (this.stamp[c] === this.generation) {
-      const v = this.vals[c]!;
-      return v.kind === "unfetched" ? yield* resolveUnfetchedSelfSteps(v.ref) : v;
-    }
-    return colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c));
+    yield* this.ensureSteps(n, i, c);
+    const v = this.vals[c]!;
+    if (v.kind !== "unfetched") return v;
+    const value = yield* resolveUnfetchedSelfSteps(v.ref);
+    this.vals[c] = value;
+    return value;
   }
 
   // readNow is read when it needs no stepping (undefined otherwise).

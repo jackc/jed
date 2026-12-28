@@ -90,6 +90,9 @@ impl ScanWindow {
 /// One database's pager + leaf buffer pool, shared (`Arc`) by all its stores and snapshots.
 pub(crate) struct SharedPaging {
     pager: Mutex<Pager>,
+    /// One reusable input page. Only overflow readers borrow it, and
+    /// only while filling and consuming a chain. Never contains decoded values.
+    overflow_page: Mutex<Vec<u8>>,
     pool: BufferPool<Node>,
     /// The store fetches several pages in one request (a page client): scans read ahead
     /// ([`prefetch_leaves`](Self::prefetch_leaves)).
@@ -127,6 +130,7 @@ impl SharedPaging {
         Arc::new(SharedPaging {
             coalesce: pager.coalesce_reads() && page_size as usize <= SCAN_WINDOW_BYTES / 2,
             pager: Mutex::new(pager),
+            overflow_page: Mutex::new(Vec::new()),
             pool: BufferPool::new(capacity),
             batches,
             codec,
@@ -165,6 +169,40 @@ impl SharedPaging {
             .expect("pager mutex poisoned")
             .read_block(page.page)?;
         self.open_block(page, block)
+    }
+
+    /// A chain owns its page buffer exclusively. Concurrent readers can
+    /// take an empty buffer. Neither checksum nor decompression holds a lock.
+    pub(crate) fn read_overflow(
+        &self,
+        first: PageRef,
+        len: usize,
+        raw_len: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let mut block = std::mem::take(&mut *self.overflow_page.lock().unwrap());
+        let result = crate::format::read_overflow_payload(
+            first,
+            len,
+            raw_len,
+            self.cap,
+            None,
+            &mut block,
+            |page, dst| {
+                if self.codec.is_some() {
+                    *dst = self.read_body(page)?;
+                    return Ok(());
+                }
+                self.pager
+                    .lock()
+                    .expect("pager mutex poisoned")
+                    .read_block_into(page.page, dst)
+            },
+        );
+        // Authenticated reads return a fresh plaintext block. Drop it here.
+        if self.codec.is_none() {
+            *self.overflow_page.lock().unwrap() = block;
+        }
+        result
     }
 
     /// [`read_body`](Self::read_body) as a shared buffer: a plaintext page is the host's own block

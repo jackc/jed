@@ -8116,10 +8116,15 @@ func (u *unfetchedValue) decompressInto(dst []byte, fetch func(pageRef) ([]byte,
 func (u *unfetchedValue) ownedLargeText() ([]byte, error) {
 	var payload []byte
 	var err error
+	var reader *overflowReader
+	if u.Form == tagExternal || u.Form == tagExternalComp {
+		reader = u.paging.overflowReader()
+		defer reader.release()
+	}
 	switch u.Form {
 	case tagExternal:
 		var visited []uint32
-		payload, err = readOverflowChain(u.first(), int(u.StoredLen), u.paging.readBody, u.paging.cap(), &visited)
+		payload, err = readOverflowChain(u.first(), int(u.StoredLen), reader.fetch, u.paging.cap(), &visited)
 	case tagInlineComp:
 		payload, err = lz4Decompress(u.Comp, int(u.RawLen))
 	case tagExternalComp:
@@ -8128,7 +8133,7 @@ func (u *unfetchedValue) ownedLargeText() ([]byte, error) {
 			buf = compressedScratchPool.Get().(*compressedScratch)
 			defer compressedScratchPool.Put(buf)
 		}
-		payload, err = u.decompressInto(nil, u.paging.readBody, u.paging.cap(), buf)
+		payload, err = u.decompressInto(nil, reader.fetch, u.paging.cap(), buf)
 	default:
 		return nil, newError(DataCorrupted, "invalid unfetched value form")
 	}
@@ -8142,6 +8147,17 @@ func (u *unfetchedValue) ownedLargeText() ([]byte, error) {
 		return []byte{}, nil // present empty text
 	}
 	return payload, nil
+}
+
+// Inline values never need a page. Both external forms gather their
+// bytes before the reader releases its private page.
+func (s *sharedPaging) resolveStored(ty colType, u *unfetchedValue, pcap pageCap) (Value, error) {
+	if u.Form != tagExternal && u.Form != tagExternalComp {
+		return resolveUnfetched(ty, u, nil, pcap)
+	}
+	reader := s.overflowReader()
+	defer reader.release()
+	return resolveUnfetched(ty, u, reader.fetch, pcap)
 }
 
 // resolveUnfetchedSelf resolves a deferred value FROM ITS OWN CARRIED HANDLES — the B4
@@ -8167,7 +8183,7 @@ func resolveUnfetchedSelf(u *unfetchedValue) (Value, error) {
 		if u.paging == nil {
 			panic("BUG: deferred external value carries no pager handle")
 		}
-		return resolveUnfetched(ty, u, u.paging.readBody, u.paging.cap())
+		return u.paging.resolveStored(ty, u, u.paging.cap())
 	}
 }
 

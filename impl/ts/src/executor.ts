@@ -36683,10 +36683,14 @@ export class Engine {
 
     try {
       if (doScan) {
-        const reuse = laneReuse(store.columnTypes(), span !== null);
+        // A direct operand can share a deferred column with a filter,
+        // another operand or a grouping key (large-values.md §19).
+        const reuse = laneReuse(
+          store.columnTypes(), span !== null || plan.aggSpecs.length > 1 || grouped,
+        );
         // How each aggregate reads its operand, decided once so the per-record loop allocates nothing
-        // for it: 0 none (COUNT(*)), 1 nullness only (COUNT(col), Track A4), 2 the value the filter
-        // resolved, 3 straight from the leaf, 4 an expression evaluated over the scratch row.
+        // for it: 0 none (COUNT(*)), 1 nullness only (COUNT(col), Track A4), 2 a shared
+        // value, 3 straight from the leaf, 4 an expression evaluated over the scratch row.
         const opCol = plan.aggSpecs.map((spec) => operandCol(spec) ?? 0);
         const opKind = plan.aggSpecs.map((spec) => {
           const oc = operandCol(spec);
@@ -36705,6 +36709,7 @@ export class Engine {
           return cols;
         });
         const exprOps = laneEvaluatesExpressions(plan);
+        const scratchInput = exprOps || opKind.includes(2) || gset.keyCols.some((c) => reuse[c]);
         const metered = meter.hasCeiling();
         // An unmetered run with no expression operand is not an attempt, so a filter error settles
         // to the row path's accrual (cost.md §6.2): what the folds themselves charged (decimal
@@ -36804,8 +36809,8 @@ export class Engine {
               inFilter = false;
               if (this.explainActualProfile) filterCost += meter.accrued - before;
               if (!kept) continue;
-            } else if (exprOps) {
-              // No filter started a scratch record; an expression operand fills one.
+            } else if (scratchInput) {
+              // No filter started a scratch record for this input.
               scratch.nextRecord();
             }
             nsurv++;
@@ -36885,7 +36890,9 @@ export class Engine {
               const keys: Value[] = [];
               for (const c of gset.keyCols) {
                 if (c < mask.length) {
-                  keys.push(colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c)));
+                  keys.push(reuse[c]
+                    ? (scratch.readNow(n, i, c) ?? (yield* scratch.readSteps(n, i, c)))
+                    : (colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c))));
                 } else {
                   const e = plan.groupExprs[c - mask.length]!;
                   const r = evalExprMaybeSteps(e, scratch.vals, env, meter);

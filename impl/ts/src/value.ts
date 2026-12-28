@@ -285,7 +285,10 @@ export function isSentinelTypeRef(t: TypeRef): boolean {
 // handle (the open-time reachability walk, whose values are discarded right after chain-marking).
 export interface UnfetchedPager {
   // readBodySteps reads the body page a (page, tag) pointer names, opened when the file is encrypted.
-  readBodySteps(index: number, tag: Uint8Array): Steps<Uint8Array>;
+  // Only the chain decoder can borrow a page until the next effect.
+  readBodySteps(index: number, tag: Uint8Array, use?: "overflow"): Steps<Uint8Array>;
+  // For immediate text decoding only. Consume before any effect or call out.
+  textScratch?(): Uint8Array | undefined;
   // cap is the database's page capacities (a chain page's successor tag width).
   cap(): Cap;
 }

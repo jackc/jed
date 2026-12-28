@@ -392,13 +392,20 @@ impl MemoryBlockStore {
 
 impl BlockStore for MemoryBlockStore {
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.read_into(offset, len, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn read_into(&mut self, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<()> {
         let end = checked_end(offset, len)?;
         if end > self.len {
             return Err(io_error(std::io::Error::from(
                 std::io::ErrorKind::UnexpectedEof,
             )));
         }
-        let mut out = Vec::with_capacity(len);
+        out.clear();
+        out.reserve_exact(len);
         let mut at = offset as usize;
         while at < end {
             let (i, lo) = (at / self.block, at % self.block);
@@ -406,7 +413,7 @@ impl BlockStore for MemoryBlockStore {
             out.extend_from_slice(&self.blocks[i][lo..hi]);
             at += hi - lo;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn read_shared(&mut self, offset: u64, len: usize) -> Result<Arc<Vec<u8>>> {
@@ -491,10 +498,15 @@ impl ScratchBlockStore {
 
 impl BlockStore for ScratchBlockStore {
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        checked_end(offset, len)?;
-        let mut buf = vec![0u8; len];
-        crate::spillhost::read_exact_at(self.file.as_ref(), offset, &mut buf).map_err(io_error)?;
+        let mut buf = Vec::new();
+        self.read_into(offset, len, &mut buf)?;
         Ok(buf)
+    }
+
+    fn read_into(&mut self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<()> {
+        checked_end(offset, len)?;
+        buf.resize(len, 0);
+        crate::spillhost::read_exact_at(self.file.as_ref(), offset, buf).map_err(io_error)
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {

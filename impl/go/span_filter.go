@@ -51,6 +51,15 @@ func (s *scratchRow) ensure(n *pnode, i, c int) error {
 	return nil
 }
 
+// shared keeps the first read available to subsequent consumers, even
+// when the predicate did not need this column.
+func (s *scratchRow) shared(n *pnode, i, c int) (Value, error) {
+	if err := s.ensure(n, i, c); err != nil {
+		return Value{}, err
+	}
+	return s.vals[c], nil
+}
+
 // read returns record i's resolved column c: the value a predicate already resolved for this record,
 // else read straight from the leaf (not stored). Callers use it only for a variable-width column read
 // beside a predicate — where reusing the predicate's decode pays — and readLeafColumn otherwise.

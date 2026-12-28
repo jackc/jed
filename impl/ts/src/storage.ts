@@ -77,7 +77,9 @@ import { isBool, isDecimal, isFloat, isText } from "./types.ts";
 const LANE_SPAN: Span = { buf: new Uint8Array(0), start: 0, end: 0 };
 
 // Row is a stored row: one value per column, in column order.
-export type Row = Value[];
+// Only a column lane's reusable scratch row owns slots that the evaluator
+// can replace on first use. Stored and buffered rows always stay untouched.
+export type Row = Value[] & { resolveInPlace?: true };
 
 // Entry is one stored (encoded key, row) pair.
 export type Entry = { key: Uint8Array; row: Row };
@@ -964,7 +966,8 @@ export class TableStore {
     if (!row.some((v, i) => mask[i] && v.kind === "unfetched")) return row;
     const paging = this.paging;
     if (paging === null) throw new Error("an unfetched value implies a paged store");
-    const fetch = (p: number, tag: Uint8Array): Steps<Uint8Array> => paging.readBodySteps(p, tag);
+    const fetch = (p: number, tag: Uint8Array): Steps<Uint8Array> =>
+      paging.readBodySteps(p, tag, "overflow");
     const resolved = row.slice();
     for (let i = 0; i < row.length; i++) {
       const value = row[i]!;
@@ -1052,7 +1055,7 @@ export class TableStore {
     return yield* resolveUnfetchedSteps(
       this.colTypes[col]!,
       u,
-      (p, tag) => paging.readBodySteps(p, tag),
+      (p, tag) => paging.readBodySteps(p, tag, "overflow"),
       this.cap.tag,
     );
   }

@@ -4421,7 +4421,7 @@ impl Engine {
         // a variable-width operand reuses the value the filter resolved, if any; any other operand
         // reads straight from the leaf (a fixed-width slot never defers).
         let mut lengths = Vec::<span_filter::ArrayLength>::new();
-        let operands: Vec<OperandRead> = plan
+        let mut operands: Vec<OperandRead> = plan
             .agg_specs
             .iter()
             .enumerate()
@@ -4458,6 +4458,33 @@ impl Engine {
             })
             .collect();
         let expr_ops = lane_evaluates_expressions(plan);
+        // A direct operand can precede another consumer of the same
+        // variable column. Resolve into this record's scratch on demand,
+        // including when no predicate or computed expression runs first.
+        let mut uses = vec![0usize; mask.len()];
+        for &c in operand_cols
+            .iter()
+            .flatten()
+            .chain(&key_reads)
+            .chain(&gset.key_cols)
+        {
+            if c < mask.len() {
+                uses[c] += 1;
+            }
+        }
+        for read in &operands {
+            if let OperandRead::Variable(c) | OperandRead::Reuse(c) = *read {
+                uses[c] += 1;
+            }
+        }
+        let scratch_record = expr_ops || uses.iter().any(|&n| n > 1);
+        for read in &mut operands {
+            if let OperandRead::Variable(c) = *read
+                && uses[c] > 1
+            {
+                *read = OperandRead::Reuse(c);
+            }
+        }
         let mut units = crate::format::ScanUnits {
             pages: 0,
             decompress: 0,
@@ -4523,8 +4550,7 @@ impl Engine {
                             return Err(e);
                         }
                     },
-                    // No filter started a scratch record; an expression operand fills one.
-                    None if expr_ops => scratch.next_record(),
+                    None if scratch_record => scratch.next_record(),
                     None => {}
                 }
                 nsurv += 1;
@@ -4554,12 +4580,35 @@ impl Engine {
                             }
                         }
                         OperandRead::Fixed(c) => node.col_at(i, c)?,
-                        OperandRead::Reuse(c) => scratch.read(node, i, c)?,
+                        OperandRead::Reuse(c) => {
+                            scratch.ensure(node, i, c)?;
+                            scratch.vals[c].clone()
+                        }
                         OperandRead::Variable(c) => node.col_at_resolved(i, c)?,
                     })
                 };
                 if !grouped {
                     for (si, read) in operands.iter().enumerate() {
+                        if let OperandRead::Reuse(c) = *read
+                            && let Acc::MinMax {
+                                cur,
+                                is_min,
+                                collation,
+                            } = &mut whole[si]
+                        {
+                            scratch.ensure(node, i, c)?;
+                            let value = &scratch.vals[c];
+                            if super::aggregate::extreme_wins(
+                                cur.as_ref(),
+                                value,
+                                *is_min,
+                                collation.as_deref(),
+                                meter,
+                            )? {
+                                *cur = Some(value.clone());
+                            }
+                            continue;
+                        }
                         let v = operand(*read, &mut scratch, meter)?;
                         whole[si].fold(v, meter)?;
                     }
@@ -4573,7 +4622,10 @@ impl Engine {
                 }
                 for &c in &gset.key_cols {
                     if c < col_types.len() {
-                        keys.push(node.col_at_resolved(i, c)?);
+                        if uses[c] > 1 {
+                            scratch.ensure(node, i, c)?;
+                        }
+                        keys.push(scratch.read(node, i, c)?);
                     } else {
                         keys.push(plan.group_exprs[c - col_types.len()].eval(
                             &scratch.vals,
@@ -4641,10 +4693,10 @@ impl Engine {
             }
             if packed_rows < row_count || row_count == 0 {
                 let count = (row_count - packed_rows) as i64;
-                // An expression uses a new scratch record per input. A
+                // A shared read uses a new scratch record per input. A
                 // short-circuit span predicate may populate only some.
                 let scratch = match span {
-                    None if expr_ops => count,
+                    None if scratch_record => count,
                     None => 0,
                     Some(LaneFilter::Plain { .. }) => count,
                     Some(LaneFilter::Span(_)) => -1,
@@ -4865,7 +4917,7 @@ enum OperandRead {
     Nullness(usize),
     /// A fixed-width column: its slot, decoded in place (never deferred).
     Fixed(usize),
-    /// A variable-width column beside a filter: the value the filter resolved, if it did.
+    /// A variable-width column shared with a filter, key or operand.
     Reuse(usize),
     /// A variable-width column with no filter: resolved straight from the leaf.
     Variable(usize),

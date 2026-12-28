@@ -1,7 +1,7 @@
 // Host-scheduling invariants beyond corpus reach: the synchronous and asynchronous drivers
 // execute the same SQL algorithms, preserving rows, types, costs, pins, and exactly-once effects.
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, openSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,7 +9,8 @@ import { createDatabase, createMemoryDatabase, openDatabase } from "../src/file.
 import { FileBlockStore } from "../src/fileblockstore.ts";
 import { Environment } from "../src/environment.ts";
 import { EngineError } from "../src/errors.ts";
-import { runAsync, type AsyncExecutionOptions, type Steps } from "../src/execution.ts";
+import { runAsync, runSync, type AsyncExecutionOptions, type Steps } from "../src/execution.ts";
+import { Pager } from "../src/pager.ts";
 import type { Engine } from "../src/executor.ts";
 import { FileSpillSink } from "../src/spillfile.ts";
 import type { Rows } from "../src/api.ts";
@@ -18,6 +19,33 @@ import { intValue, textValue, type Value } from "../src/value.ts";
 import { fillerText } from "./util.ts";
 
 type Result = { names: string[]; types: string[]; values: Value[][]; cost: bigint };
+
+test("overflow scratch is exclusive while suspended and clears short-read tails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jed-overflow-scratch-"));
+  const path = join(dir, "pages");
+  const data = new Uint8Array(513).fill(39);
+  new DataView(data.buffer).setUint32(8, 256);
+  writeFileSync(path, data);
+  const file = new FileBlockStore(openSync(path, "r"));
+  try {
+    const pager = Pager.fromStore(file);
+    const read = (i: number) => pager.readBlockSteps(i, "overflow");
+    const full = runSync(read(1));
+    assert.equal(runSync(read(2)), full);
+    assert.deepEqual(full.subarray(1), new Uint8Array(255));
+    const [a, b] = await Promise.all([runAsync(read(1)), runAsync(read(1))]);
+    assert.notEqual(a, b);
+    assert.equal(a[255], 39);
+    assert.equal(b[255], 39);
+    const tail = await runAsync(read(2));
+    assert.ok(tail === a || tail === b);
+    assert.deepEqual(tail.subarray(1), new Uint8Array(255));
+    assert.notEqual(pager.readBlock(1), tail);
+  } finally {
+    file.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function collectSync(session: Session, sql: string, params: Value[] = []): Result {
   const rows = session.queryPrepared(session.prepareStatement(sql), params);

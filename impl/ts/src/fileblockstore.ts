@@ -37,18 +37,20 @@ export class FileBlockStore implements BlockStore {
     return this.noSync;
   }
 
-  readAt(offset: number, len: number): Uint8Array {
-    const buf = new Uint8Array(len);
-    readSync(this.fd, buf, 0, len, offset);
+  readAt(offset: number, len: number, buf = new Uint8Array(len)): Uint8Array {
+    const n = readSync(this.fd, buf, 0, len, offset);
+    if (n < len) buf.fill(0, n);
     return buf;
   }
 
-  readAtAsync(offset: number, len: number): Promise<Uint8Array> {
-    const buf = new Uint8Array(len);
+  readAtAsync(offset: number, len: number, buf = new Uint8Array(len)): Promise<Uint8Array> {
     return new Promise((resolve, reject) => {
-      read(this.fd, buf, 0, len, offset, (error) => {
+      read(this.fd, buf, 0, len, offset, (error, n) => {
         if (error !== null) reject(error);
-        else resolve(buf);
+        else {
+          if (n < len) buf.fill(0, n);
+          resolve(buf);
+        }
       });
     });
   }

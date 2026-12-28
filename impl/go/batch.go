@@ -549,14 +549,23 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		span = compileLaneFilter(plan.filter, store.colTypes, mask, env)
 	}
 	scratch := newScratchRow(len(mask))
-	// How each aggregate reads its operand, decided once: COUNT(col) reads only nullness (Track A4); a
-	// variable-width operand beside a filter reuses the value the filter resolved, if any; any other
-	// operand reads straight from the leaf.
+	// COUNT(col) reads only nullness. A direct key, a computed argument
+	// and an extremum can all read the same body. Share its first
+	// successful resolution with the filter and the other consumers.
 	reuse := laneReuse(store.colTypes, span != nil)
 	opRead := make([]operandRead, len(plan.aggSpecs))
 	opCol := make([]int, len(plan.aggSpecs))
 	operandCols := make([][]int, len(plan.aggSpecs))
 	exprOps := laneEvaluatesExpressions(plan)
+	stampInputs := exprOps
+	if span == nil && len(gset.keyCols)+len(opRead) > 1 {
+		for c, touched := range mask {
+			if touched && stringPayload(store.colTypes[c]) {
+				reuse[c] = true
+				stampInputs = true
+			}
+		}
+	}
 	var lengths []*arrayLength
 	if !grouped && exprOps {
 		lengths = cardinalityReaders(plan.aggSpecs, store.colTypes, mask)
@@ -627,7 +636,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			case operandLeaf:
 				return n.colAtResolved(i, opCol[s])
 			case operandReuse:
-				return scratch.read(n, i, opCol[s])
+				return scratch.shared(n, i, opCol[s])
 			case operandCardinality:
 				return lengths[s].read(n, i, scratch, meter)
 			case operandExpr:
@@ -1042,8 +1051,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				if !fv {
 					return nil
 				}
-			} else if exprOps {
-				scratch.nextRecord() // no filter started a scratch record; an expression operand fills one
+			} else if stampInputs {
+				scratch.nextRecord() // no filter started a scratch record
 			}
 			nsurv++
 			foldStart := meter.Accrued
@@ -1065,7 +1074,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			for j, c := range gset.keyCols {
 				var err error
 				if c < len(mask) && reuse[c] {
-					keys[j], err = scratch.read(n, i, c)
+					keys[j], err = scratch.shared(n, i, c)
 				} else if c < len(mask) {
 					keys[j], err = n.colAtResolved(i, c)
 				} else {
@@ -1223,7 +1232,7 @@ const (
 	operandNone        operandRead = iota // COUNT(*): no operand
 	operandNullness                       // COUNT(col): only the column's nullness
 	operandLeaf                           // read straight from the leaf (a deferred value resolved)
-	operandReuse                          // a variable-width column beside a filter: reuse its resolved value
+	operandReuse                          // a column shared by a filter, key or another operand
 	operandCardinality                    // cardinality of a stored array
 	operandExpr                           // an expression, evaluated over the scratch row
 )

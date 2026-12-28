@@ -224,4 +224,19 @@ test("columnar predicates suspend on deferred columns and reuse the resumed valu
   assert.deepEqual(reads, [...pages.keys()]);
   assert.deepEqual(await runAsync(scratch.readSteps(node, 0, 0)), textValue(text));
   assert.deepEqual(reads, [...pages.keys()]);
+  // A plain filter fills scratch with a deferred reference. Its ordinary
+  // expression read and subsequent direct operands share one resolution.
+  scratch.nextRecord();
+  scratch.fill(node, 0, [0]);
+  const operand: RExpr = { kind: "column", index: 0 };
+  const value = await runAsync(evalExprSteps(operand, scratch.vals, env, new Meter()));
+  assert.deepEqual(value, textValue(text));
+  assert.equal(scratch.readNow(node, 0, 0), value);
+  assert.deepEqual(reads, [...pages.keys(), ...pages.keys()]);
+  assert.equal(node.vals[0]![0]!.kind, "unfetched");
+  scratch.nextRecord();
+  assert.equal(scratch.readNow(node, 0, 0), undefined);
+  assert.deepEqual(await runAsync(scratch.readSteps(node, 0, 0)), value);
+  assert.equal(scratch.readNow(node, 0, 0)?.kind, "text");
+  assert.equal(reads.length, 3 * pages.size);
 });

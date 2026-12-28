@@ -271,21 +271,8 @@ impl Acc {
                 is_min,
                 collation,
             } => {
-                if !matches!(value, Value::Null) {
-                    let next = match cur.take() {
-                        None => value,
-                        Some(c) => {
-                            min_max_compare_charge(collation.as_deref(), &c, &value, m)?;
-                            let ord = collated_or_value_cmp(collation.as_deref(), &c, &value)?;
-                            let keep_current = if *is_min {
-                                ord != std::cmp::Ordering::Greater
-                            } else {
-                                ord != std::cmp::Ordering::Less
-                            };
-                            if keep_current { c } else { value }
-                        }
-                    };
-                    *cur = Some(next);
+                if extreme_wins(cur.as_ref(), &value, *is_min, collation.as_deref(), m)? {
+                    *cur = Some(value);
                 }
             }
             Acc::Bool { cur, is_and } => {
@@ -1031,6 +1018,27 @@ fn int_or_carrier(v: &Value) -> Option<i64> {
     }
 }
 
+/// Compare by reference so the caller can move an owned winner or copy
+/// a shared one. Keep the first representative on ties.
+#[inline]
+pub(super) fn extreme_wins(
+    current: Option<&Value>,
+    candidate: &Value,
+    is_min: bool,
+    collation: Option<&Collation>,
+    meter: &mut Meter,
+) -> Result<bool> {
+    if matches!(candidate, Value::Null) {
+        return Ok(false);
+    }
+    let Some(cur) = current else {
+        return Ok(true);
+    };
+    min_max_compare_charge(collation, cur, candidate, meter)?;
+    let ord = collated_or_value_cmp(collation, cur, candidate)?;
+    Ok(if is_min { ord.is_gt() } else { ord.is_lt() })
+}
+
 /// Meters one MIN/MAX fold comparison of a variable-length pair as GREATEST/LEAST meters theirs
 /// (spec/design/cost.md §3): a pair of text or bpchar values under a collation charges `collate`
 /// over both operands' code points, any other text, bpchar or bytea pair the size-scaled
@@ -1041,7 +1049,9 @@ fn min_max_compare_charge(
     v: &Value,
     m: &mut Meter,
 ) -> Result<()> {
-    if let (Some(_), Some((x, y))) = (collation, crate::value::string_pair(v, cur)) {
+    if collation.is_some()
+        && let Some((x, y)) = crate::value::string_pair(v, cur)
+    {
         m.charge(COSTS.collate * (x.chars().count() + y.chars().count()) as i64);
     } else {
         let w = varlen_compare_work(v, cur);

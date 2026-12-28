@@ -107,6 +107,10 @@ export class SharedPaging {
     return this.pageCap;
   }
 
+  textScratch(): Uint8Array | undefined {
+    return this.pager.textScratch();
+  }
+
   // openBody returns the plaintext block of the body page index whose stored bytes are stored and
   // whose pointer binds tag: the stored bytes of a plaintext file, or an encrypted page checked
   // against the tag and opened (encrypted.md §4).
@@ -120,7 +124,11 @@ export class SharedPaging {
     return runSync(this.readBodySteps(index, tag));
   }
 
-  *readBodySteps(index: number, tag: Uint8Array = NO_TAG, window?: ScanWindow): Steps<Uint8Array> {
+  *readBodySteps(
+    index: number,
+    tag: Uint8Array = NO_TAG,
+    window?: ScanWindow | "overflow",
+  ): Steps<Uint8Array> {
     const hit = this.prefetched?.get(index);
     if (hit !== undefined) return hit;
     return yield* this.openBodySteps(index, tag, yield* this.pager.readBlockSteps(index, window));

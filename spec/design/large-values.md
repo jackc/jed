@@ -712,8 +712,9 @@ Every other lane resolves as §14 says: the streaming, columnar, and vectorized 
 bounded-spill lane, whose spools and spilled hash tables write rows to scratch files. The eager lane
 never spills.
 
-A buffered reference resolves (unmetered, as §14's demand fault does) each time an expression reads it,
-and the value it yields is the value §14 would have resolved. Grouping, dedup, and sort keys are built
+A buffered reference resolves on demand (unmetered, as §14's demand fault does).
+Reads of the same slot can share a successful resolution within that record (§19).
+The value it yields is the value §14 would have resolved. Grouping, dedup, and sort keys are built
 from evaluated values or from key columns, so a reference never reaches a key; a core fails loudly if
 one does.
 
@@ -728,7 +729,7 @@ one does.
   first reads it, not when the relation is scanned, and a value no expression reads (a `CASE` branch
   never taken, an aggregate `FILTER` that rejects the row) raises nothing. Because every core applies
   the same rule, every core raises the same error at the same point.
-- **CPU** may rise slightly: a value two expressions read is decompressed twice.
+- **CPU** depends on whether consumers share the resolved body (§19).
 
 ### 16.3 Tests
 
@@ -788,3 +789,31 @@ sharing. Keep the usual filter, evaluation, sorting, slicing and emission
 checkpoints. In particular, a set must still be able to migrate to scratch
 without retaining the input as a whole. For a DISTINCT aggregate keep its
 own admission rules, including the exclusion of NULL for COUNT.
+
+## 19. Sharing a resolved body within one record
+
+A scan can use the same resolved value for a predicate, a grouping key,
+direct aggregate operands and computed arguments on the same input slot.
+Resolve it only at the first ordinary read. A fetched reference alone
+does not count as a resolved body. Share only after successful decoding
+and validation, including UTF-8 where required. Preserve the [lazy read
+rules](#161-the-rule), including skipped branches and rejected rows.
+Invalidate temporary slots on **every** record change, including a change
+of leaf or input. A retained result, group representative or extremum
+must remain valid after advancing. Avoid retaining decoded values in
+the shared tree or across the full input.
+
+For overflow reads, an exclusive temporary buffer can receive successive
+pages. Validate the complete page, its type, any authentication tag,
+successor and slab boundaries by the ordinary rules. Preserve chain
+length and cycle checks. Consume the slab and preserve any needed link
+bytes before the next fill. Never lend the same mutable buffer to two
+outstanding operations or return a reference into it. Use the regular
+read when a host, codec or reader cannot guarantee that lifetime. Keep
+temporary space bounded independently of the number of rows, and keep
+the allocation caps for untrusted lengths.
+
+Logical charges still follow §14 on every scan. Account for the complete
+value at each ordinary reservation and retain all expression, aggregate,
+cancellation and spill checkpoints. Reuse of physical reads does not
+eliminate an expression evaluation or change its result, costs or errors.

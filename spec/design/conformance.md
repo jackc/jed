@@ -728,6 +728,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   Compare direct and computed DISTINCT keys to an independently sorted
   slice of the surviving strings and check both SELECT DISTINCT and
   COUNT(DISTINCT) cardinalities with their different NULL rules.
+  Exercise repeated reads of the same slot in a predicate, direct extrema
+  and computed operands. Check full extrema and both character and byte
+  lengths independently, including with an identity expression on the key.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

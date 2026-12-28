@@ -12185,7 +12185,13 @@ export function* resolveUnfetchedSteps(
       tagLen,
       sink,
     );
-    return valueFromPayload(ty, lz4Decompress(comp, ref.rawLen));
+    // Plain text consumes the validated block synchronously and owns its
+    // decoded string. Never expose scratch to a carrier or host decoder.
+    const scratch =
+      ty.kind === "scalar" && !ty.host && isTextLike(ty.scalar) && ref.rawLen <= DECODE_PREALLOC_CAP
+        ? ref.paging?.textScratch?.()
+        : undefined;
+    return valueFromPayload(ty, lz4Decompress(comp, ref.rawLen, scratch));
   }
   throw engineError("data_corrupted", "invalid unfetched value form");
 }
@@ -12223,7 +12229,7 @@ export function* resolveUnfetchedSelfSteps(ref: Unfetched): Steps<Value> {
   return yield* resolveUnfetchedSteps(
     ty,
     ref,
-    (p, tag) => paging.readBodySteps(p, tag),
+    (p, tag) => paging.readBodySteps(p, tag, "overflow"),
     paging.cap().tag,
   );
 }

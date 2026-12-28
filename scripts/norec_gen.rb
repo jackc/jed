@@ -270,7 +270,7 @@
 #   leaf_text_group — stored text keys vs keys computed by appending empty text.
 #   leaf_byte_group — stored fixed and variable bytes vs an ordinary aggregate FILTER.
 #   leaf_cast_group — integer text keys over inline and materialized projections.
-#   long_text_group — stored vs computed keys for grouping and DISTINCT.
+#   long_text_group — stored vs computed keys for grouping, DISTINCT and repeated reads.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
@@ -10086,7 +10086,7 @@ def gen_long_text_group(seed)
            query.derived_table query.table_alias
            query.where_eq query.comparison_order expr.text_concat expr.like types.i32 types.text
            resource.cost_limit resource.query_memory]
-  out = header(seed, req, "long text groups and DISTINCT, duplicates and equal ends")
+  out = header(seed, req, "long text groups, DISTINCT and repeated reads")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32)")
   keys = [nil, "", "é", "e\u0301", "abcd" * 380, rng.bytes(6000).unpack1("H*")]
   24.times { |i| keys << "東" * 600 + (100 + i).to_s + "abc" * 600 }
@@ -10117,6 +10117,18 @@ def gen_long_text_group(seed)
       q(out, "I", "SELECT count(DISTINCT #{expr}) FROM t WHERE id>=#{start}", [groups.keys.compact.size.to_s])
       out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
       q(out, "T", "#{distinct} ORDER BY x LIMIT 25 OFFSET #{offset}", survivors.map { |s| s || "NULL" })
+    end
+  end
+  # Direct extrema and computed operands share a source column. Check
+  # both full winners as well as character and byte counts. Prefix the
+  # results so an empty winner is representable in a test file.
+  [["", rows.map { |r| r[1] }.compact],
+   [" WHERE k LIKE '東%'", rows.filter_map { |_, k,| k if k&.start_with?("東") }]].each do |where, values|
+    expected = ["!#{values.min}", "!#{values.max}", values.sum(&:length).to_s, values.sum(&:bytesize).to_s]
+    ["k", "k || ''"].each do |expr|
+      sql = "SELECT '!'||min(#{expr}), '!'||max(#{expr}), sum(length(k)), sum(octet_length(k)) FROM t#{where}"
+      out << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
+      q(out, "TTII", sql, expected)
     end
   end
   # An escaped literal reaches the general code-point matcher. Compare

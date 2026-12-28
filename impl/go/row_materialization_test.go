@@ -84,6 +84,23 @@ func TestRowReuseDeferredReads(t *testing.T) {
 		t.Fatal("deferred failure did not occur at first pull")
 	}
 	_ = rows.Close()
+
+	// Each scan needs all four overflow pages (three plain, one
+	// compressed). Extra consumers of the same record must not fetch
+	// the body again, regardless of which consumer reads it first.
+	device.failOverflow = false
+	for _, sql := range []string{
+		"SELECT min(body),max(body),sum(length(body)) FROM t",
+		"SELECT sum(length(body)),min(body),max(body) FROM t",
+		"SELECT body,min(body),max(body) FROM t GROUP BY body",
+		"SELECT min(body),max(body) FROM t WHERE body LIKE '%y'",
+	} {
+		device.overflow = 0
+		queryRows(t, db, sql)
+		if device.overflow != 4 {
+			t.Fatalf("%s read %d overflow pages, want 4", sql, device.overflow)
+		}
+	}
 }
 
 func rowReuseDB(t *testing.T, file bool) *Database {

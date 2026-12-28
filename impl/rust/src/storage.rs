@@ -1157,12 +1157,7 @@ impl TableStore {
                 continue;
             }
             if let Value::Unfetched(u) = v {
-                let paging = self
-                    .paging
-                    .as_ref()
-                    .expect("an unfetched value implies a paged store");
-                let fetch = |p: crate::format::PageRef| paging.read_body(p);
-                *v = crate::format::resolve_unfetched(&self.col_types[i], u, &fetch, self.cap)?;
+                *v = self.resolve_value(i, u)?;
             }
         }
         Ok(())
@@ -1195,12 +1190,7 @@ impl TableStore {
                     u.mark_buffered();
                     continue;
                 }
-                let paging = self
-                    .paging
-                    .as_ref()
-                    .expect("an unfetched value implies a paged store");
-                let fetch = |p: crate::format::PageRef| paging.read_body(p);
-                *v = crate::format::resolve_unfetched(&self.col_types[i], u, &fetch, self.cap)?;
+                *v = self.resolve_value(i, u)?;
             }
         }
         Ok(())
@@ -1212,8 +1202,7 @@ impl TableStore {
             .paging
             .as_ref()
             .expect("an unfetched value implies a paged store");
-        let fetch = |p: crate::format::PageRef| paging.read_body(p);
-        crate::format::resolve_unfetched(&self.col_types[col], u, &fetch, self.cap)
+        crate::format::resolve_paged(&self.col_types[col], u, paging)
     }
 
     /// Settle the deferred values an UPDATE's new row carries over (spec/design/large-values.md

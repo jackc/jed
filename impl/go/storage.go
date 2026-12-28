@@ -752,7 +752,7 @@ func (s *tableStore) resolveColumnsBuffering(row storedRow, mask, buffer []bool)
 func (s *tableStore) resolveColumnsInPlace(out storedRow, mask []bool) (storedRow, error) {
 	for i := range out {
 		if mask[i] && out[i].kind == valUnfetched {
-			v, err := resolveUnfetched(s.colTypes[i], out[i].unfetched(), s.paging.readBody, s.cap)
+			v, err := s.paging.resolveStored(s.colTypes[i], out[i].unfetched(), s.cap)
 			if err != nil {
 				return nil, err
 			}
@@ -767,7 +767,7 @@ func (s *tableStore) resolveValue(col int, u *unfetchedValue) (Value, error) {
 	if s.paging == nil {
 		panic("an unfetched value implies a paged store")
 	}
-	return resolveUnfetched(s.colTypes[col], u, s.paging.readBody, s.cap)
+	return s.paging.resolveStored(s.colTypes[col], u, s.cap)
 }
 
 // settleCarried settles the deferred values an UPDATE's new row carries over (large-values.md §15):

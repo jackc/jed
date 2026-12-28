@@ -16,7 +16,7 @@ import type {
 import type { Row } from "./storage.ts";
 import type { ColType } from "./catalog.ts";
 import { type Meter, smallMultiples } from "./cost.ts";
-import type { ThreeValued, Value } from "./value.ts";
+import type { ThreeValued, Unfetched, Value } from "./value.ts";
 import { codePointCount } from "./memsize.ts";
 import { resolveUnfetchedSelfSteps } from "./format.ts";
 import { md5Hex, sha2Digest } from "./digest.ts";
@@ -655,6 +655,12 @@ function applyNot(_e: Of<"not">, value: Value): Value {
   return boolNot(value);
 }
 
+function* resolveScratchSlot(row: Row, index: number, ref: Unfetched): Steps<Value> {
+  const value = yield* resolveUnfetchedSelfSteps(ref);
+  row[index] = value;
+  return value;
+}
+
 export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
   // Enforce the cost ceiling before evaluating this node (CLAUDE.md §13). evalExpr recurses once
   // per expression node, so guarding here bounds a pathological expression to ~O(1) overshoot; it
@@ -666,7 +672,10 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       // demand-fault backstop (spec/design/bplus-reshape.md §5): deterministic rows, never a
       // NULL-fold; deliberately unmetered (§6).
       const v = row[e.index]!;
-      return v.kind === "unfetched" ? resolveUnfetchedSelfSteps(v.ref) : v;
+      if (v.kind !== "unfetched") return v;
+      return row.resolveInPlace
+        ? resolveScratchSlot(row, e.index, v.ref)
+        : resolveUnfetchedSelfSteps(v.ref);
     }
     case "outerColumn": {
       // A correlated reference: column `index` of the enclosing row `level` hops out (§26), with

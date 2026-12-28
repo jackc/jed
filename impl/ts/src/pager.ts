@@ -340,10 +340,41 @@ export class Pager {
     return this.store.coalesceReads === true && this.pageSize * 2 <= SCAN_WINDOW_BYTES;
   }
 
-  *readBlockSteps(index: number, window?: ScanWindow): Steps<Uint8Array> {
+  // Compressed overflow text can use a fixed workspace between the
+  // last read and synchronous UTF-8 decode. Keep decoded plaintext from
+  // encrypted pages or a host transform out of shared scratch.
+  private decodedText?: Uint8Array;
+
+  textScratch(): Uint8Array | undefined {
+    if (this.encrypted || this.transform !== null) return undefined;
+    this.decodedText ??= new Uint8Array(64 * 1024);
+    return this.decodedText;
+  }
+
+  // The overflow decoder checks and copies each plaintext slab before
+  // yielding again. Take the buffer out of circulation throughout any
+  // suspended read. A failed or cancelled read discards its destination.
+  private overflowPage?: Uint8Array;
+
+  *readBlockSteps(index: number, window?: ScanWindow | "overflow"): Steps<Uint8Array> {
     const store = this.store;
     const offset = index * this.pageSize;
     const length = this.pageSize;
+    if (window === "overflow") {
+      if (this.transform === null && !this.encrypted) {
+        const page = this.overflowPage ?? new Uint8Array(length);
+        this.overflowPage = undefined;
+        const bytes = yield* ioSteps(
+          () => store.readAt(offset, length, page),
+          store.readAtAsync === undefined
+            ? undefined
+            : () => store.readAtAsync!(offset, length, page),
+        );
+        this.overflowPage = page;
+        return bytes;
+      }
+      window = undefined;
+    }
     let stored: Uint8Array | undefined;
     if (window && store.coalesceReads) {
       const at = (index - window.first) * length;

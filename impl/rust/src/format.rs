@@ -11153,31 +11153,71 @@ fn read_overflow_chain(
     cap: Cap,
     visited: &mut Vec<u32>,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(len.min(DECODE_PREALLOC_CAP));
+    read_overflow_payload(
+        first,
+        len,
+        None,
+        cap,
+        Some(visited),
+        &mut Vec::new(),
+        |page, dst| {
+            *dst = fetch(page)?;
+            Ok(())
+        },
+    )
+}
+
+/// Decode a single compressed slab directly from the validated page.
+/// For a longer chain gather each slab before the next read overwrites
+/// the buffer. Only the reachability walk needs a list of page numbers.
+pub(crate) fn read_overflow_payload(
+    first: PageRef,
+    len: usize,
+    raw_len: Option<usize>,
+    cap: Cap,
+    mut visited: Option<&mut Vec<u32>>,
+    block: &mut Vec<u8>,
+    mut fetch: impl FnMut(PageRef, &mut Vec<u8>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut p = first;
     while out.len() < len {
         if p.page == 0 {
             return Err(corrupt("overflow chain ended before the value length"));
         }
-        if !seen.insert(p.page) {
+        // The first page id is already available without a hash table.
+        if !out.is_empty() && (p.page == first.page || !seen.insert(p.page)) {
             return Err(corrupt("overflow chain revisits a page"));
         }
-        visited.push(p.page);
-        let block = fetch(p)?;
-        let page = parse_page(&block)?;
+        if let Some(ids) = &mut visited {
+            ids.push(p.page);
+        }
+        fetch(p, block)?;
+        let page = parse_page(block)?;
         if page.page_type != PAGE_OVERFLOW {
             return Err(corrupt("expected an overflow page"));
         }
         let (next, slab) = chain_content(&page, cap)?;
         let take = page.item_count as usize;
-        if take == 0 || take > slab.len() || out.len() + take > len {
+        if take == 0 || take > slab.len() || take > len - out.len() {
             return Err(corrupt("overflow page slab out of range"));
+        }
+        if out.is_empty() {
+            if take == len
+                && let Some(raw) = raw_len
+            {
+                return crate::lz4::decompress(&slab[..take], raw);
+            }
+            out.reserve_exact(len.min(DECODE_PREALLOC_CAP));
         }
         out.extend_from_slice(&slab[..take]);
         p = next;
     }
-    Ok(out)
+    match raw_len {
+        Some(raw) => crate::lz4::decompress(&out, raw),
+        None => Ok(out),
+    }
 }
 
 /// Read one value **lazily** (spec/design/large-values.md §14): inline-plain and NULL decode as
@@ -11295,7 +11335,25 @@ pub(crate) fn resolve_unfetched(
     fetch: &dyn Fn(PageRef) -> Result<Vec<u8>>,
     cap: Cap,
 ) -> Result<Value> {
-    let mut sink = Vec::new();
+    resolve_with(ty, u, |first, len, raw| {
+        read_overflow_payload(first, len, raw, cap, None, &mut Vec::new(), |page, dst| {
+            *dst = fetch(page)?;
+            Ok(())
+        })
+    })
+}
+
+pub(crate) fn resolve_paged(ty: &ColType, u: &Unfetched, paging: &SharedPaging) -> Result<Value> {
+    resolve_with(ty, u, |first, len, raw| {
+        paging.read_overflow(first, len, raw)
+    })
+}
+
+fn resolve_with(
+    ty: &ColType,
+    u: &Unfetched,
+    read: impl FnOnce(PageRef, usize, Option<usize>) -> Result<Vec<u8>>,
+) -> Result<Value> {
     match u {
         // Inline-deferred (lazy-record.md §5a, L3): the bytes are resident in the shared page block —
         // no chain read, no decompression. Re-run the decoder over the captured span
@@ -11319,7 +11377,7 @@ pub(crate) fn resolve_unfetched(
             Ok(v)
         }
         Unfetched::External { first, len, .. } => {
-            let payload = read_overflow_chain(*first, *len as usize, fetch, cap, &mut sink)?;
+            let payload = read(*first, *len as usize, None)?;
             value_from_payload(ty, payload)
         }
         Unfetched::InlineComp { comp, raw_len, .. } => {
@@ -11332,8 +11390,7 @@ pub(crate) fn resolve_unfetched(
             raw_len,
             ..
         } => {
-            let comp = read_overflow_chain(*first, *stored_len as usize, fetch, cap, &mut sink)?;
-            let payload = crate::lz4::decompress(&comp, *raw_len as usize)?;
+            let payload = read(*first, *stored_len as usize, Some(*raw_len as usize))?;
             value_from_payload(ty, payload)
         }
     }
@@ -11371,8 +11428,7 @@ pub(crate) fn resolve_unfetched_self(u: &Unfetched) -> Result<Value> {
             let paging =
                 w.0.upgrade()
                     .expect("a deferred value's database outlives it");
-            let fetch = |p: PageRef| paging.read_body(p);
-            resolve_unfetched(ty, u, &fetch, paging.cap())
+            resolve_paged(ty, u, &paging)
         }
     }
 }

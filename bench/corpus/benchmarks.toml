@@ -6777,6 +6777,39 @@ seed = 4290
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "text_lengths"
+description = "Measure a long body in both characters and UTF-8 bytes"
+dataset = "text"
+kind = "query"
+sql = "SELECT sum(length(body)), sum(octet_length(body)) FROM docs"
+warmup = 1
+iterations = 7
+seed = 4837
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_extrema"
+description = "Use a stored long body in two direct aggregates and a computed argument"
+dataset = "text"
+kind = "query"
+sql = "SELECT min(body), max(body), sum(length(body)) FROM docs"
+warmup = 1
+iterations = 7
+seed = 4838
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_extrema_filtered"
+description = "Filter and aggregate on the same long body"
+dataset = "text"
+kind = "query"
+sql = "SELECT min(body), max(body), sum(length(body)) FROM docs WHERE body LIKE 'a%'"
+warmup = 1
+iterations = 7
+seed = 4839
+expect_rows_per_iter = 1
+
+[[bench]]
 name = "text_point_read"
 description = "PK point read returning one 1,000–16,000-character body (LZ4 decompression + overflow chain)"
 dataset = "text"

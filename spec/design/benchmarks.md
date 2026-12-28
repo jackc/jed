@@ -54,6 +54,14 @@ matches on a partial key. Check short keys and mixed tuples with
 `control_distinct_text`, `control_count_distinct_text` and
 `control_distinct_tuple`.
 
+To measure [repeated reads of a large value](large-values.md#19-sharing-a-resolved-body-within-one-record),
+compare `text_scan` with `text_lengths` (two computed operands),
+`text_extrema` (two direct operands and a computed one) and
+`text_extrema_filtered` (a predicate on that same slot). Use
+`text_group_filtered` to check predicate and grouping reuse. Count
+physical block decodes and overflow reads separately from the logical
+scan charges. Check point reads and single-use scans for overhead.
+
 ### Join and reuse diagnostics
 
 Pair `hash_join_where` with `hash_join_equijoin` to measure the same

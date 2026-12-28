@@ -2302,6 +2302,18 @@ impl RExpr {
             } => outline(|| {
                 // One operator_eval per call (the uniform weight); arguments charge their own.
                 m.charge(COSTS.operator_eval);
+                // Length reads a single resolved argument without cloning
+                // a potentially large body. Keep the column's eval guard.
+                if matches!(
+                    func,
+                    ScalarFunc::Length | ScalarFunc::OctetLength | ScalarFunc::BitLength
+                ) && kreg.is_none()
+                    && let [RExpr::Column(c)] = args.as_slice()
+                    && !matches!(row[*c], Value::Unfetched(_))
+                {
+                    m.guard()?;
+                    return Ok(scalar_length(*func, &row[*c], m));
+                }
                 // quote_nullable is the one NON-STRICT scalar function (null = "none"): a NULL
                 // argument yields the text 'NULL', not a propagated NULL, so it must run before
                 // the strict NULL check below (string-functions.md §3).
@@ -3083,37 +3095,9 @@ impl RExpr {
                         }
                         Ok(out)
                     }
-                    // length(text) → i32 — the number of characters (Unicode code points). Rust
-                    // String is UTF-8, so `chars()` yields one item per code point (string-functions.md §3).
-                    // Over bytea, length is the byte count (string-functions.md §4).
-                    ScalarFunc::Length => {
-                        if let Value::Text(s) | Value::Bpchar(s) = &vals[0] {
-                            m.charge(COSTS.value_block * (s.len() / 8) as i64);
-                        }
-                        match &vals[0] {
-                            Value::Text(s) => Ok(Value::Int(s.chars().count() as i64)),
-                            // length(bpchar) ignores the trailing spaces (bpchar.md §7).
-                            Value::Bpchar(s) => Ok(Value::Int(
-                                crate::value::bpchar_trim(s).chars().count() as i64,
-                            )),
-                            Value::Bytea(b) => Ok(Value::Int(b.len() as i64)),
-                            _ => unreachable!("resolver restricts length to text/bytea"),
-                        }
+                    ScalarFunc::Length | ScalarFunc::OctetLength | ScalarFunc::BitLength => {
+                        Ok(scalar_length(*func, &vals[0], m))
                     }
-                    // octet_length(text) → i32 — the UTF-8 byte count (`len()` of the String's
-                    // bytes), distinct from length's code-point count (string-functions.md §3).
-                    ScalarFunc::OctetLength => match &vals[0] {
-                        // octet_length(bpchar) counts the padding (bpchar.md §7).
-                        Value::Text(s) | Value::Bpchar(s) => Ok(Value::Int(s.len() as i64)),
-                        Value::Bytea(b) => Ok(Value::Int(b.len() as i64)),
-                        _ => unreachable!("resolver restricts octet_length to text/bytea"),
-                    },
-                    // bit_length(text) → i32 — the UTF-8 bit count = byte count × 8.
-                    ScalarFunc::BitLength => match &vals[0] {
-                        Value::Text(s) => Ok(Value::Int(s.len() as i64 * 8)),
-                        Value::Bytea(b) => Ok(Value::Int(b.len() as i64 * 8)),
-                        _ => unreachable!("resolver restricts bit_length to text/bytea"),
-                    },
                     // substr / substring(text, start[, count]) → text — the function form of
                     // SUBSTRING; over bytea the same window over bytes (string-functions.md §4).
                     ScalarFunc::Substr => {
@@ -3990,6 +3974,33 @@ fn json_get_verbatim(op: JsonGetOp, text: &str, arg: &Value) -> Result<Value> {
             Ok(json::verbatim_to_text(sub)?.map_or(Value::Null, Value::Text))
         }
     }
+}
+
+/// Only character length scans code points and ignores bpchar padding.
+/// Byte and bit lengths measure the entire stored string.
+fn scalar_length(func: ScalarFunc, value: &Value, m: &mut Meter) -> Value {
+    let bytes = match value {
+        Value::Null => return Value::Null,
+        Value::Text(s) | Value::Bpchar(s) => {
+            if matches!(func, ScalarFunc::Length) {
+                m.charge(COSTS.value_block * (s.len() / 8) as i64);
+                let text = if matches!(value, Value::Bpchar(_)) {
+                    crate::value::bpchar_trim(s)
+                } else {
+                    s
+                };
+                return Value::Int(text.chars().count() as i64);
+            }
+            s.len()
+        }
+        Value::Bytea(b) => b.len(),
+        _ => unreachable!("resolver restricts length to text/bytea"),
+    };
+    Value::Int(if matches!(func, ScalarFunc::BitLength) {
+        bytes as i64 * 8
+    } else {
+        bytes as i64
+    })
 }
 
 /// The data-type formatting functions (formatting.md §3, §5, §6, §7) over non-NULL arguments.

@@ -1,0 +1,67 @@
+# Reuse a resolved slot only while processing the same input record.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.table_alias, query.aggregates, query.aggregate_order_by, query.aggregate_filter, query.group_by, query.order_by, query.order_by_expr, query.where_eq, query.comparison_order, expr.arithmetic, expr.like, expr.text_concat, cast.operator, types.i32, types.text, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE docs (id integer PRIMARY KEY, body text, other_body text)
+
+statement ok
+INSERT INTO docs VALUES
+(1,'a'||repeat('東京',1024),NULL),
+(2,NULL,'skip'),
+(3,'',NULL),
+(4,'z'||repeat('😀',2048),NULL),
+(5,'a'||repeat('東京',1024),NULL)
+
+# Two large bodies of the same size in one record. Their first and last
+# slabs differ, and both must survive subsequent uses of the page buffer.
+statement ok
+INSERT INTO docs SELECT 6,
+'b'||string_agg((10000+g)::text,',' ORDER BY g),
+'c'||string_agg((10000+g)::text,',' ORDER BY g DESC)
+FROM generate_series(1,6000) g
+
+statement ok
+INSERT INTO docs SELECT 7,other_body,body FROM docs WHERE id=6
+
+# max_cost: 2000000
+# max_query_memory_bytes: 2097152
+query IIII nosort
+SELECT length(min(body)),length(max(body)),sum(length(body)),sum(octet_length(body)) FROM docs
+----
+0
+2049
+78147
+92483
+
+# A rejected row or NULL cannot carry its cached value forward.
+# max_cost: 2000000
+# max_query_memory_bytes: 2097152
+query IIII nosort
+SELECT length(min(body)),octet_length(max(body)),sum(length(body)),count(body) FROM docs WHERE body LIKE 'a%'
+----
+2049
+6145
+4098
+2
+
+# max_cost: 2000000
+# max_query_memory_bytes: 2097152
+query III nosort
+SELECT min(id),length(body),sum(octet_length(body)) FROM docs WHERE body LIKE 'a%' GROUP BY body ORDER BY min(id)
+----
+1
+2049
+12290
+
+# Exercise simultaneous operands, opposite winners and skipped filters.
+# max_cost: 2000000
+# max_query_memory_bytes: 2097152
+query IIII nosort
+SELECT count(*) FILTER (WHERE body<other_body),
+count(*) FILTER (WHERE body>other_body),
+length(max(other_body)),sum(length(body)) FROM docs WHERE id>=6
+----
+1
+1
+36000
+72000

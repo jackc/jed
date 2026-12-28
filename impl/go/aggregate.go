@@ -607,6 +607,14 @@ func (a *acc) clone() *acc {
 func minMaxCompareCharge(coll *compiledCollation, cur, v Value, m *costMeter) error {
 	if x, y, ok := stringPair(v, cur); coll != nil && ok {
 		m.Charge(costs.Collate * int64(utf8.RuneCountInString(x)+utf8.RuneCountInString(y)))
+	} else if cur.kind == ValText && v.kind == ValText && len(x)+len(y) >= 64 && utf8.ValidString(x) && utf8.ValidString(y) {
+		// Count characters in words, bounding the second count by the
+		// shorter input. A host-supplied invalid string keeps the rune path.
+		w := textCompareWidth([]byte(x), []byte(y), nil)
+		if w <= 1 {
+			return nil
+		}
+		m.Charge(costs.VarlenCompare * int64(w-1))
 	} else if w := varlenCompareWork(v, cur); w > 1 {
 		m.Charge(costs.VarlenCompare * (w - 1))
 	} else {
