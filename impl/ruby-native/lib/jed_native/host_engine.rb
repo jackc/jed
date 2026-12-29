@@ -2176,6 +2176,8 @@ module JedNative
         if !operator && @engine.host_text_operator?(op) && [left, right].any? { |arg| @engine.registered_cast(arg.type, 'text')&.context == :implicit }
           return 'boolean'
         end
+        # The array operators over arrays of a host type are the built-in ones.
+        return super if !operator && %w[@> <@ && ||].include?(op) && [left, right].any? { |operand| operand.type.to_s.end_with?('[]') }
         raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}") unless operator
         operator.function.result
       when :call

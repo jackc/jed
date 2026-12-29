@@ -692,6 +692,8 @@ module JedNative
           join.merge(relation: source, on: freeze_view_expression(join[:on], ctes, scope + outer, dependencies))
         end
         query[:columns] = query[:columns].flat_map do |item|
+          relation = RelationFields.label(item[:expr], scope + outer) if item[:expr][:kind] == :field_star
+          item = item.merge(expr: { kind: :star, table: relation }) if relation
           if item[:expr][:kind] == :star
             visible = scope.select { |column| item[:expr][:table] ? column[:table] == item[:expr][:table] : !column[:qualified_only] }
             query[:native_ambiguous_star] = true if visible.group_by { |column| [column[:table], column[:name]] }.any? { |_, fields| fields.length > 1 }
@@ -761,6 +763,8 @@ module JedNative
       when Array then value.map { |item| freeze_view_expression(item, ctes, scope, dependencies) }
       when Hash
         return freeze_view_query(value, ctes, scope, dependencies) if %i[select values set_operation].include?(value[:kind])
+        relation = RelationFields.label(value, scope) if value[:kind] == :field
+        value = RelationFields.column(value, relation, stored: true) if relation
         if value[:kind] == :column
           matches = scope.select { |column| column[:name] == value[:name] && (value[:table] ? column[:table] == value[:table] : !column[:qualified_only]) }
           value = value.merge(view_binding: matches.map { |column| [column[:view_relation], column[:view_column], column[:table]] })
@@ -883,8 +887,13 @@ module JedNative
       end
       if query[:kind] == :table && query[:name] == relation && query[:view_bound_relation]
         columns = @tables[relation] ? @tables[relation][:columns] : view_schema(@views[relation])
-        aliases = columns.each_with_index.map { |column, index| query[:columns]&.[](index) || (column[:name] == new_name ? old_name : column[:name]) }
-        changed = query.merge(columns: aliases, columns_quoted: Array.new(aliases.length, true))
+        aliases = query[:columns] || []
+        # Aliases reach up to the renamed column, which keeps its old name here.
+        renamed = columns.index { |column| column[:name] == new_name }
+        return query if aliases.length > renamed
+        added = columns[aliases.length...renamed].map { |column| column[:name] } << old_name
+        quoted = Array.new(aliases.length) { |index| query[:columns_quoted].is_a?(Array) ? query[:columns_quoted][index] : query[:columns_quoted] }
+        changed = query.merge(columns: aliases + added, columns_quoted: quoted + Array.new(added.length, true))
         changed.merge!(alias: query[:name], alias_quoted: true, alias_explicit: true) unless query[:alias]
         return changed
       end

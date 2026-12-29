@@ -150,7 +150,7 @@ module JedNative
              elsif kind == :exists then 'boolean'
              else metadata[:columns].first[:type]
              end
-      type = 'text' if type == 'unknown'
+      type = 'text' if type == 'unknown' && kind == :array_query
       type += '[]' if kind == :array_query && !type.end_with?('[]')
       if metadata[:correlated] || nested_with_subquery?(query)
         Expression.new(kind: :query_value, type: type, value: query,

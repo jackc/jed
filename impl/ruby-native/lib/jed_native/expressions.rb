@@ -98,7 +98,7 @@ module JedNative
           next if Types::INTEGER_BITS.key?(constant.type) && Types::INTEGER_BITS.key?(other.type)
           next if %w[f32 f64].include?(other.type) && %w[i16 i32 i64 decimal].include?(constant.type)
         end
-        next if %i[literal param].include?(other.kind)
+        next if %i[literal param].include?(other.kind) || other.type == 'unknown'
         numeric = %w[i16 i32 i64 f32 f64 decimal]
         next unless comparison || numeric.include?(constant.type) && numeric.include?(other.type)
         if constant.kind == :literal

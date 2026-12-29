@@ -607,7 +607,7 @@ module JedNative
         plain_distinct = stmt[:distinct] && !distinct_on
         from = stmt[:from] || []
         from = [from] unless from.is_a?(Array)
-        raise Error.new('42601', 'SELECT * requires a FROM relation') if from.empty? && (stmt[:columns] || []).any? { |item| item.dig(:expr, :kind) == :star }
+        raise Error.new('42601', 'SELECT * with no tables specified is not valid') if from.empty? && (stmt[:columns] || []).any? { |item| item.dig(:expr, :kind) == :star }
         rel = Relation.new(columns: [], rows: [[]])
         predicate = nil
         where_node = stmt[:where]
@@ -769,7 +769,7 @@ module JedNative
           [:output, node[:value] - 1, {}]
         elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
           matches = columns.each_index.select { |ordinal| columns[ordinal][:name] == node[:name] }
-          if matches.map { |ordinal| projections[ordinal][:expr] }.uniq.length > 1
+          if matches.map { |ordinal| output_identity(projections[ordinal][:expr], input_columns) }.uniq.length > 1
             raise Error.new('42702', "DISTINCT ON \"#{node[:name]}\" is ambiguous")
           end
           [:output, index, {}]
@@ -1244,7 +1244,7 @@ module JedNative
 
     def expand_stars(projections, columns)
       if columns.empty? && projections.any? { |projection| projection.dig(:expr, :kind) == :star }
-        raise Error.new('42601', 'SELECT * requires a FROM relation')
+        raise Error.new('42601', 'SELECT * with no tables specified is not valid')
       end
       projections.flat_map do |projection|
         expr = projection[:expr]

@@ -62,7 +62,10 @@ module JedNative
       label = source[:alias] || source[:name]
       names = source[:columns] || []
       raise Error.new('42601', 'too many relation column aliases') if names.length > relation.columns.length
-      columns = relation.columns.each_with_index.map { |column, index| column.merge(name: names[index] || column[:name], table: label, source_ordinal: index) }
+      columns = relation.columns.each_with_index.map do |column, index|
+        type = column[:type] == 'unknown' ? 'text' : column[:type]
+        column.merge(name: names[index] || column[:name], type: type, table: label, source_ordinal: index)
+      end
       result = Relation.new(columns: columns, rows: relation.rows)
       query_memory_transfer(relation, result) if @query_memory
       result

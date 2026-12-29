@@ -22,7 +22,9 @@ module JedNative
         stored&.dig(:columns) || view&.dig(:schema) || view&.dig(:columns)&.map { |name| { name: name } }
       end
       columns.each_with_index.map do |column, i|
+        # A relation's column of unknown type is text (types.md §5).
         column.merge(whole_name: catalog&.[](i)&.dig(:name) || column[:name],
+                     type: column[:type] == 'unknown' ? 'text' : column[:type],
                      whole_nullable: false, source_ordinal: i)
       end
     end

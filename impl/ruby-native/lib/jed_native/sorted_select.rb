@@ -169,7 +169,7 @@ module JedNative
           expressions[node[:value] - 1]
         elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
           matches = columns.each_index.select { |ordinal| columns[ordinal][:name] == node[:name] }
-          if matches.map { |ordinal| projections[ordinal][:expr] }.uniq.length > 1
+          if matches.map { |ordinal| output_identity(projections[ordinal][:expr], scope) }.uniq.length > 1
             raise Error.new('42702', 'ORDER BY name is ambiguous')
           end
           expressions[index]

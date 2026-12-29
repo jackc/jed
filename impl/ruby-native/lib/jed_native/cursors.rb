@@ -34,7 +34,7 @@ module JedNative
     end
 
     def cursor_metadata(statement)
-      ast = route_domains(statement)
+      ast = bind_relation_fields(route_domains(statement))
       validate_cte_structure(ast, true)
       @native_cursor_metadata ||= {}.compare_by_identity
       entry = @native_cursor_metadata[ast]

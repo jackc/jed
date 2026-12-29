@@ -38,6 +38,7 @@ module JedNative
           other.merge(constraints: constraints)
         end
         t[:constraints].each { |constraint| constraint[:table] = stmt[:new_name] if constraint[:kind] == :foreign_key && constraint[:table] == t[:name] }
+        rename_table_qualifiers(t, stmt[:new_name])
         t[:name] = stmt[:new_name]
       when :rename_column
         index = t[:columns].index { |c| c[:name] == stmt[:column] }
@@ -350,6 +351,22 @@ module JedNative
           validate_rows(table.merge(constraints: [constraint], indexes: []), table[:rows])
         end
       end
+    end
+
+    # A table's own expressions may qualify its columns by its name.
+    def rename_table_qualifiers(table, new_name)
+      rename = lambda do |node|
+        case node
+        when Array then node.map(&rename)
+        when Hash
+          node = node.merge(table: new_name, table_quoted: true) if node[:kind] == :column && node[:table] == table[:name]
+          node.transform_values(&rename)
+        else node
+        end
+      end
+      table[:columns].each { |column| column[:generated] = rename.call(column[:generated]) if column[:generated] }
+      table[:constraints].each { |constraint| %i[expr where elements].each { |key| constraint[key] = rename.call(constraint[key]) if constraint[key] } }
+      (table[:indexes] || []).each { |index| %i[elements where].each { |key| index[key] = rename.call(index[key]) if index[key] } }
     end
 
     def schema_rename_expression(node, old_name, new_name)

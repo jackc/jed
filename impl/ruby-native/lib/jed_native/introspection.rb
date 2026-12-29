@@ -286,6 +286,9 @@ module JedNative
       return node[:sql] if node[:sql]
       case node[:kind]
       when :column
+        if node[:record_field]
+          return "( #{catalog_identifier(node[:table], node[:table_quoted])} ) . #{catalog_identifier(node[:name], node[:quoted])}"
+        end
         parts = [[node[:table], node[:table_quoted]], [node[:name], node[:quoted]]]
         parts.filter_map do |name, quoted|
           next unless name

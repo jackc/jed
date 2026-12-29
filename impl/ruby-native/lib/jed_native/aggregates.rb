@@ -85,6 +85,13 @@ module JedNative
       nodes
     end
 
+    # Whether two references name one column, however either is written.
+    def same_column?(left, right, columns)
+      return false unless left[:kind] == :column && right[:kind] == :column
+      left, right = compile(left, columns), compile(right, columns)
+      left.kind == right.kind && left.value == right.value && %i[column outer].include?(left.kind)
+    end
+
     def validate_aggregate_scope(statement, columns, grouped)
       [statement[:where], *(statement[:joins] || []).map { |join| join[:on] }].each do |value|
         raise Error.new('42803', 'aggregates are not allowed in this clause') if local_aggregate?(value)
@@ -96,7 +103,7 @@ module JedNative
           key = order[:expr]
           next if key[:kind] == :literal && key[:value].is_a?(Integer)
           key = aliases[key[:name]] if key[:kind] == :column && !key[:table] && aliases[key[:name]]
-          raise Error.new('42P10', 'DISTINCT ORDER BY expressions must appear in the select list') unless projections.any? { |item| item[:expr] == key || item[:expr][:kind] == :star }
+          raise Error.new('42P10', 'DISTINCT ORDER BY expressions must appear in the select list') unless projections.any? { |item| item[:expr] == key || same_column?(item[:expr], key, columns) }
         end
       end
       return unless grouped

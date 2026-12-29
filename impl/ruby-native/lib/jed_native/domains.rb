@@ -96,7 +96,7 @@ module JedNative
     def run(statement, params = [])
       committing = statement[:kind] == :commit && @transaction
       @durable_writer = nil unless @transaction
-      statement = route_domains(statement)
+      statement = bind_relation_fields(route_domains(statement))
       super
     rescue StandardError => error
       if committing

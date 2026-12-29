@@ -290,10 +290,10 @@ module JedNative
         in_clause(4) { select_expression(node[:where], scope, 'boolean') } if node[:where]
         @clause_rank = 2
         output = (node[:columns] || []).each_with_index.flat_map do |projection, output_index|
-          expr = projection[:expr]
+          expr = star_expression(projection, scope, !(node[:group_by] || []).empty?)
           assignment(expr, targets&.[](output_index), scope) if targets
           if expr[:kind] == :star
-            scope.select { |column| !column[:star_hidden] && (expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only] && column[:binding_scope] == @scope_depth) }
+            star_columns(expr, scope)
           elsif expr[:kind] == :field_star
             type = expression(expr[:expr], scope)
             @engine.instance_variable_get(:@types)[type] || record_fields(expr[:expr], scope) || raise(Error.new('42809', 'star requires a composite value'))
@@ -302,7 +302,7 @@ module JedNative
           end
         end
         group_output = output.map { |column| column.merge(binding_scope: @scope_depth - 0.5) }
-        order_output = output.map { |column| column.merge(binding_scope: @scope_depth + 0.5) }
+        order_output = output.map { |column| column.merge(binding_scope: @scope_depth + 0.5, output: true) }
         in_clause(1) { (node[:group_by] || []).each { |expr| expression(expr, scope + group_output) } }
         in_clause(3) { expression(node[:having], scope + group_output, 'boolean') } if node[:having]
         @clause_rank = 5
@@ -351,7 +351,7 @@ module JedNative
           @engine.table_columns(table, aliases[name.to_sym] || name).map { |column| column.merge(binding_scope: @scope_depth, qualified_only: true) }
         end
         (node[:returning] || []).flat_map do |item|
-          expr = item[:expr]
+          expr = star_expression(item, returning_scope, false)
           if expr[:kind] == :star
             returning_scope.select { |column| expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only] }
           else
@@ -478,7 +478,8 @@ module JedNative
         if matches.length > 1
           depth = matches.map { |column| column[:binding_scope] || @scope_depth }.max
           matches = matches.select { |column| (column[:binding_scope] || @scope_depth) == depth }
-          if @validate_names && matches.length > 1 && matches.map { |column| [column[:name], column[:table]] }.uniq.length > 1
+          # The planner decides whether two output columns of one name differ.
+          if @validate_names && matches.length > 1 && !matches.all? { |column| column[:output] } && matches.map { |column| [column[:name], column[:table]] }.uniq.length > 1
             raise Error.new('42702', "ambiguous column #{node[:name]}")
           end
         end
