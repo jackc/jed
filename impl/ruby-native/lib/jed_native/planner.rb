@@ -130,19 +130,21 @@ module JedNative
     end
 
     def statistics_storage_rows(table, codec)
+      primary = primary_ordinals(table)
+      table[:rows].each_with_index.map { |row, index| [resident_storage_key(table, codec, row, index, primary), row] }.sort_by(&:first)
+    end
+
+    def primary_ordinals(table)
       names = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }&.dig(:columns) || []
-      primary = names.map { |name| table[:columns].index { |column| column[:name] == name } }
-      table[:rows].each_with_index.map do |row, index|
-        key = if primary.empty?
-                codec.encode_int(8, table[:rowids]&.at(index) || index)
-              else
-                primary.map do |ordinal|
-                  column = table[:columns][ordinal]
-                  codec.key_body(column[:type], statistics_value(column[:type], row[ordinal]), column[:collation] == 'C' ? nil : column[:collation])
-                end.join.b
-              end
-        [key, row]
-      end.sort_by(&:first)
+      names.map { |name| table[:columns].index { |column| column[:name] == name } }
+    end
+
+    def resident_storage_key(table, codec, row, index, primary = primary_ordinals(table))
+      return codec.encode_int(8, table[:rowids]&.at(index) || index) if primary.empty?
+      primary.map do |ordinal|
+        column = table[:columns][ordinal]
+        codec.key_body(column[:type], statistics_value(column[:type], row[ordinal]), column[:collation] == 'C' ? nil : column[:collation])
+      end.join.b
     end
 
     def statistics_hash(bytes)

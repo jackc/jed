@@ -15,10 +15,16 @@ module JedNative
         end
       end
       visit.call(root)
+      edit_tree(root, records, pairs, capacity)
+    end
+
+    # Replace the entries of `replaced` (key => record) by `pairs`: keys that do not return are deleted
+    # in key order, then each pair that differs is put.
+    def edit_tree(root, replaced, pairs, capacity)
       present = pairs.to_h
-      records.each_key { |key| root = delete_tree_key(root, key, capacity) unless present.key?(key) }
+      replaced.keys.sort.each { |key| root = delete_tree_key(root, key, capacity) unless present.key?(key) }
       pairs.each do |key, record|
-        old = records[key]
+        old = replaced[key]
         next if old && same_tree_record?(old, record)
         singleton = { keys: [key], recs: [record], children: [] }
         unless leaf_fits?(singleton, capacity)
