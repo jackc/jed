@@ -215,12 +215,12 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 			t.Errorf("%s: got %s, want success", sql, got)
 		}
 	}
-	// A leaf bound over 1024 bytes is 54000 at the write.
-	if got := stateOf(exec("INSERT INTO t VALUES (99, $1)", strings.Repeat("x", 1025))); got != "54000" {
+	// A leaf bound over 4044 bytes is 54000 at the write.
+	if got := stateOf(exec("INSERT INTO t VALUES (99, $1)", strings.Repeat("x", 4045))); got != "54000" {
 		t.Errorf("long bound: got %s", got)
 	}
-	if got := stateOf(exec("INSERT INTO t VALUES (99, $1)", strings.Repeat("x", 1024))); got != "" {
-		t.Errorf("1024-byte bound: got %s", got)
+	if got := stateOf(exec("INSERT INTO t VALUES (99, $1)", strings.Repeat("x", 4044))); got != "" {
+		t.Errorf("4044-byte bound: got %s", got)
 	}
 }
 

@@ -9,7 +9,7 @@
 # skip: memory — an in-memory database measures its page high-water instead (storage_memory.test)
 # skip: encrypted — the limit's trip point follows the live page count, which the encrypted
 # variant's smaller page capacity raises (spec/design/encryption.md §7)
-# requires: query.select, query.aggregates, query.set_returning, ddl.create_table, ddl.primary_key, ddl.drop_table, ddl.secondary_index, ddl.gist_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, types.text, types.range, resource.storage_file
+# requires: query.select, query.aggregates, query.set_returning, func.range_constructors, ddl.create_table, ddl.primary_key, ddl.drop_table, ddl.secondary_index, ddl.gist_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, types.text, types.range, resource.storage_file
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v text)
@@ -117,8 +117,8 @@ CREATE INDEX t_v ON t (v)
 statement ok
 DROP TABLE t
 
-# A GiST index's R-tree pages are live too; every commit rewrites the whole tree (seven pages).
-# max_storage_bytes: 57344
+# A GiST index's R-tree pages are live too: splitting its only leaf adds two pages.
+# max_storage_bytes: 32768
 
 statement ok
 CREATE TABLE g (id i32 PRIMARY KEY, r i32range)
@@ -127,21 +127,21 @@ statement ok
 CREATE INDEX g_r ON g USING gist (r)
 
 statement ok
-INSERT INTO g VALUES (0, '[0,3)'), (1, '[1,4)'), (2, '[2,5)'), (3, '[3,6)'), (4, '[4,7)')
+INSERT INTO g SELECT g, i32range(g, g + 3) FROM generate_series(0, 399) g
 
 statement ok
-INSERT INTO g VALUES (5, '[5,8)'), (6, '[6,9)'), (7, '[7,10)'), (8, '[8,11)'), (9, '[9,12)')
+INSERT INTO g SELECT g, i32range(g, g + 3) FROM generate_series(400, 449) g
 
 statement error 54P06
-INSERT INTO g VALUES (10, '[10,13)'), (11, '[11,14)'), (12, '[12,15)'), (13, '[13,16)'), (14, '[14,17)')
+INSERT INTO g SELECT g, i32range(g, g + 3) FROM generate_series(450, 499) g
 
 # Unlimited again: the same rows commit.
 # max_storage_bytes: 0
 
 statement ok
-INSERT INTO g VALUES (10, '[10,13)'), (11, '[11,14)'), (12, '[12,15)'), (13, '[13,16)'), (14, '[14,17)')
+INSERT INTO g SELECT g, i32range(g, g + 3) FROM generate_series(450, 499) g
 
 query I nosort
 SELECT count(*) FROM g
 ----
-15
+500

@@ -10,13 +10,13 @@
             "kind": "page_corrupt",
             "database": "main",
             "object": "u_tags_gin",
-            "page": 37,
+            "page": 12,
             "key": null
           }
         ],
         "truncated": false,
         "skipped": [],
-        "pages": 44,
+        "pages": 19,
         "rows": 42
       }
     },
@@ -29,7 +29,7 @@
             "kind": "page_corrupt",
             "database": "main",
             "object": "u_tags_gin",
-            "page": 37,
+            "page": 12,
             "key": null
           }
         ],
@@ -40,7 +40,7 @@
             "reason": "index_unreadable"
           }
         ],
-        "pages": 44,
+        "pages": 19,
         "rows": 42
       }
     }

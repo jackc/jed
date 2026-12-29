@@ -358,6 +358,11 @@ export class TableStore {
     return this.paging === null ? null : new PagedSource(this.paging, this.colTypes, scan);
   }
 
+  // pageCap is the page capacities this store's entries are sized for.
+  pageCap(): Cap {
+    return this.cap;
+  }
+
   // weight is this row's on-disk record size — the weight the page-backed B-tree splits on. Accounts
   // for out-of-line spill at cap (an externalized value weighs its pointer, not its full body —
   // large-values.md §12), so split points match the serialized pages.
@@ -373,7 +378,7 @@ export class TableStore {
     let tree = this.gist;
     if (tree === null) {
       const keys = (yield* this.entriesInKeyOrderSteps()).map((e) => e.key);
-      tree = buildGistFromLeafKeys(ops, keys);
+      tree = buildGistFromLeafKeys(ops, keys, this.cap);
       if (finish && !gistEmpty(tree)) {
         this.rows = new PMap();
         this.gist = tree;
@@ -396,7 +401,7 @@ export class TableStore {
   // entries for the bulk build, like an ordinary index.
   *insertIndexEntrySteps(key: Uint8Array, meter: Meter): Steps<boolean> {
     if (this.gist === null) return yield* this.insertSteps(key, []);
-    const tree = yield* editGistSteps(this.gist, key, false, this.cap.c, meter);
+    const tree = yield* editGistSteps(this.gist, key, false, this.cap, meter);
     if (tree === null) return false;
     const [, stored] = this.weight(key, []);
     this.stage(key, stored);
@@ -406,7 +411,7 @@ export class TableStore {
 
   *removeIndexEntrySteps(key: Uint8Array, meter: Meter): Steps<boolean> {
     if (this.gist === null) return yield* this.removeSteps(key);
-    const tree = yield* editGistSteps(this.gist, key, true, this.cap.c, meter);
+    const tree = yield* editGistSteps(this.gist, key, true, this.cap, meter);
     if (tree === null) return false;
     this.unstage(key);
     this.gist = tree;

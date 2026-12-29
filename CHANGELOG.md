@@ -12,7 +12,7 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 94** (format.md lists every step). There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 95** (format.md lists every step). There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
@@ -25,7 +25,10 @@ All notable changes to jed are documented here. The format follows
   Format 67 adds host types (type code 25). Format 68 records each host type's layout class. Format
   92 lets an array or range column have a default. Format 94 stores the length of a text, `bytea` or
   `json` value inside an array, a composite or a constant default as a varint, which fixes the data
-  loss described under Fixed.
+  loss described under Fixed. Format 95 fills a GiST node with as many entries as fit its page, where a
+  node held at most four ([gist.md §4.1](spec/design/gist.md)).
+- **A GiST index rejects a key too large for two of its covers to share a page** (`54000`), about 2 KB for
+  a range end at the default page size, or for its entry to fit one page.
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.

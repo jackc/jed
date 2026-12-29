@@ -1865,9 +1865,6 @@ pub(crate) fn missing_gist_err(h: &HostTypeRef) -> EngineError {
     )
 }
 
-/// The longest host GiST bound a row may produce (host-types.md §7.1).
-pub(crate) const MAX_HOST_GIST_BOUND: usize = 1024;
-
 // ---- the built-in types as registrations (builtin-registration.md §3.6 items 1–2, D6) ----------
 
 /// The built-in scalar types are registrations (builtin-registration.md §3.6 items 1–2, D6): each is

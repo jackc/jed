@@ -58,7 +58,7 @@ func openCountingGistImage(t *testing.T, img []byte, pageSize uint32, env *Envir
 func TestGistDiskProbe(t *testing.T) {
 	s := gistScalarTableDB(t)
 	defer s.Close()
-	run(t, s, "INSERT INTO t SELECT i::i32, i::i32 FROM generate_series(100,399) AS s(i)")
+	run(t, s, "INSERT INTO t SELECT i::i32, i::i32 FROM generate_series(200,499) AS s(i)")
 	img, err := s.toImage(goldenPageSize, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func TestGistDiskCoveringUnionWithMergeDepth(t *testing.T) {
 		}
 		return append(previous(a[:16], b[:16]), max(da, db)+1)
 	}
-	db, err := CreateMemory(MemoryOptions{Environment: env})
+	db, err := CreateMemory(MemoryOptions{Environment: env, PageSize: goldenPageSize})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,6 +12,7 @@ import type { Meter } from "./cost.ts";
 import { prefixSuccessor } from "./encoding.ts";
 import { engineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, runSync, type Steps } from "./execution.ts";
+import { checkGistEntry } from "./gist.ts";
 import { compareBytes, type IndexKeyEdit, type KeyBound, type PNode } from "./pmap.ts";
 import type { TableStore } from "./storage.ts";
 
@@ -694,6 +695,7 @@ export function indexEntryInsertSteps(
     const split = entry.length - skeyLen;
     return ginInsertSteps(istore, entry.subarray(0, split), entry.subarray(split));
   }
+  if (kind === "gist") checkGistEntry(entry.length, skeyLen, istore.pageCap());
   return istore.insertIndexEntrySteps(entry, meter);
 }
 
@@ -917,6 +919,7 @@ export function* indexBuildInsertSteps(
   if (kind !== "gin") {
     for (const e of entries) {
       if (shouldCooperate()) yield COOPERATE;
+      if (kind === "gist") checkGistEntry(e.key.length, e.skeyLen, istore.pageCap());
       if (!(yield* istore.insertSteps(e.key, []))) throw dup();
     }
     return;

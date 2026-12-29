@@ -16,6 +16,7 @@ pub const ADDITIONAL_KEY_BUCKETS: i64 = 14;
 pub const DEFAULT_SRF_ROWS: i64 = 1000;
 pub const DEFAULT_VARIABLE_KEY_BYTES: i64 = 1;
 pub const DEFAULT_ARRAY_ELEMENTS: usize = 10;
+pub const DEFAULT_GIST_NODE_ENTRIES: i64 = 100;
 pub const JOIN_DP_LIMIT: usize = 8;
 pub const REPEATED_PROBE_THRESHOLD: i64 = 4096;
 pub const STATISTICS_TARGET: usize = 100;

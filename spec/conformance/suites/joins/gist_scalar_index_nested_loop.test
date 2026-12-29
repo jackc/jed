@@ -26,7 +26,7 @@ INSERT INTO seat VALUES
 statement ok
 INSERT INTO seat SELECT g, NULL FROM generate_series(1001, 1060) g
 
-# cost: 234
+# cost: 228
 query II nosort
 SELECT p.id, s.id
 FROM room_probe p JOIN seat s ON s.room = p.room
@@ -43,7 +43,7 @@ ORDER BY p.id, s.id
 2
 5
 
-# cost: 252
+# cost: 270
 query II nosort
 SELECT p.id, s.id
 FROM room_probe p LEFT JOIN seat s ON s.room = p.room
@@ -80,7 +80,7 @@ ORDER BY p.id, s.id
 2
 5
 
-# cost: 114
+# cost: 195
 query II nosort
 SELECT p.id, s.id
 FROM room_probe p JOIN seat s ON s.room = p.room

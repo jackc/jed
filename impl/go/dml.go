@@ -377,9 +377,6 @@ func gistEntries(columns []catColumn, index *resolvedIndex, storageKey []byte, r
 				return nil, missingGistErr(ty.Host)
 			}
 			hb := g.leafBound(hostGistBody(ty, v))
-			if len(hb) > maxHostGistBound {
-				return nil, newError(ProgramLimitExceeded, fmt.Sprintf("index row size %d exceeds maximum %d for index", len(hb), maxHostGistBound))
-			}
 			bound[i] = gistBound{host: g, hb: hb}
 			continue
 		}

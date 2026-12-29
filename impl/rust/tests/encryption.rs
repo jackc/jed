@@ -748,7 +748,7 @@ fn gist_rekey_stale_named_class() {
     exec(&db, "CREATE TABLE items (id i32 PRIMARY KEY, v i32)");
     exec(
         &db,
-        "INSERT INTO items SELECT i,i FROM generate_series(1,300) s(i)",
+        "INSERT INTO items SELECT i,i FROM generate_series(1,3000) s(i)",
     );
     exec(
         &db,
@@ -787,8 +787,8 @@ fn gist_rekey_stale_named_class() {
             .any(|v| v.render().contains("GiST bound: using projected"))
     );
     assert_eq!(rows(&db, probe), [[Value::Int(12)]]);
-    exec(&db, "INSERT INTO items VALUES (301,12)");
-    assert_eq!(rows(&db, probe), [[Value::Int(12)], [Value::Int(301)]]);
+    exec(&db, "INSERT INTO items VALUES (3001,12)");
+    assert_eq!(rows(&db, probe), [[Value::Int(12)], [Value::Int(3001)]]);
     let report = db.integrity_check("main", &Default::default()).unwrap();
     assert!(report.ok() && report.skipped.is_empty());
     db.close().unwrap();

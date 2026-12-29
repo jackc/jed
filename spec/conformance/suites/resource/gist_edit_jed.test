@@ -1,6 +1,6 @@
 # GiST incremental edit visits and scratch (gist.md §4.1). The budgets and
 # scalar GiST class are jed-specific. Exercise resident and reopened roots.
-# requires: ddl.create_table, ddl.primary_key, ddl.gist_scalar_index, query.gist_scalar_scan, dml.insert, dml.insert_multi_row, dml.insert_on_conflict, dml.update, dml.delete, dml.merge, query.select, query.where_eq, query.point_lookup, query.order_by, query.values, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_scalar_index, query.gist_scalar_scan, dml.insert, dml.insert_multi_row, dml.insert_select, query.set_returning, dml.insert_on_conflict, dml.update, dml.delete, dml.merge, query.select, query.where_eq, query.point_lookup, query.order_by, query.values, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -8,99 +8,96 @@ CREATE TABLE t (id i32 PRIMARY KEY, v i32)
 statement ok
 CREATE INDEX t_g ON t USING gist(v)
 
-# First fill bulk-builds a 3/2 split. Subsequent inserts visit root and leaf.
-# cost: 80
+# A leaf entry takes 20 bytes, so the first fill packs 406 entries into the left
+# leaf and two into the right. Subsequent inserts visit root and leaf.
+# cost: 7344
 statement ok
-INSERT INTO t VALUES (1,1),(2,2),(3,3),(4,4),(5,5)
+INSERT INTO t SELECT i, i FROM generate_series(1,408) i
 
 # max_cost: 3
 statement error 54P01
-INSERT INTO t VALUES (6,6)
+INSERT INTO t VALUES (409,409)
 
 # Two active frames with two visited entries. Plain pages need
 # 2 * (8176 + 36) = 16424 bytes, encrypted pages need 80 less.
 # max_query_memory_bytes: 16343
 statement error 54P05
-INSERT INTO t VALUES (6,6)
+INSERT INTO t VALUES (409,409)
 
 # max_query_memory_bytes: 16424
-# max_cost: 20
-# cost: 19
+# max_cost: 21
+# cost: 20
 statement ok
-INSERT INTO t VALUES (6,6)
+INSERT INTO t VALUES (409,409)
 
-# A point update costs three for the target row and three per descent.
+# A point update costs three for the target row and four per descent.
 # A limit reached during reinsertion must roll back the earlier removal.
 # max_cost: 9
 statement error 54P01
-UPDATE t SET v=7 WHERE id=6
+UPDATE t SET v=410 WHERE id=409
 
 query I nosort
-SELECT id FROM t WHERE v=6
+SELECT id FROM t WHERE v=409
 ----
-6
+409
 
 # cost: 19
 statement ok
-UPDATE t SET v=6 WHERE id=6
-
-# cost: 25
-statement ok
-UPDATE t SET v=7 WHERE id=6
-
-# cost: 25
-statement ok
-UPDATE t SET id=8 WHERE id=6
-
-# cost: 22
-statement ok
-INSERT INTO t VALUES (8,8) ON CONFLICT (id) DO UPDATE SET v=excluded.v
+UPDATE t SET v=409 WHERE id=409
 
 # cost: 27
 statement ok
-MERGE INTO t USING (VALUES (8,9)) AS s(k,w) ON t.id=s.k WHEN MATCHED THEN UPDATE SET v=s.w
+UPDATE t SET v=410 WHERE id=409
+
+# cost: 27
+statement ok
+UPDATE t SET id=411 WHERE id=409
+
+# cost: 24
+statement ok
+INSERT INTO t VALUES (411,411) ON CONFLICT (id) DO UPDATE SET v=excluded.v
+
+# cost: 29
+statement ok
+MERGE INTO t USING (VALUES (411,412)) AS s(k,w) ON t.id=s.k WHEN MATCHED THEN UPDATE SET v=s.w
 
 # A second insertion into a private root fails after the first succeeds.
 # max_cost: 6
 statement error 54P01
-INSERT INTO t VALUES (10,10),(11,11)
+INSERT INTO t VALUES (413,413),(414,414)
 
 query II nosort
-SELECT id,v FROM t ORDER BY id
+SELECT id,v FROM t WHERE id > 405 ORDER BY id
 ----
-1
-1
-2
-2
-3
-3
-4
-4
-5
-5
-8
-9
-
-# cost: 22
-statement ok
-DELETE FROM t WHERE id=8
-
-# cost: 22
-statement ok
-DELETE FROM t WHERE id=5
-
-# Empty the right child. Promotion of the surviving leaf costs one visit.
-# max_cost: 7
-statement error 54P01
-DELETE FROM t WHERE id=4
+406
+406
+407
+407
+408
+408
+411
+412
 
 # cost: 23
 statement ok
-DELETE FROM t WHERE id=4
+DELETE FROM t WHERE id=411
+
+# cost: 23
+statement ok
+DELETE FROM t WHERE id=408
+
+# Empty the right child. Promotion of the surviving leaf costs one visit.
+# max_cost: 8
+statement error 54P01
+DELETE FROM t WHERE id=407
+
+# cost: 24
+statement ok
+DELETE FROM t WHERE id=407
 
 # cost: 20
 statement ok
-DELETE FROM t WHERE id=3
+DELETE FROM t WHERE id=406
 
 query I nosort
 SELECT id FROM t WHERE v=2

@@ -1982,10 +1982,6 @@ export const MISSING_HOST_GIST: HostGistEntry = new HostGistEntry(
   () => true,
 );
 
-// MAX_HOST_GIST_BOUND is the longest host GiST bound a row may produce (host-types.md §7.1): a node
-// of GIST_FANOUT entries must fit a page.
-export const MAX_HOST_GIST_BOUND = 1024;
-
 // HostCastEntry is a registered cast (host-types.md §5.2).
 export type HostCastEntry = {
   source: HostSig;

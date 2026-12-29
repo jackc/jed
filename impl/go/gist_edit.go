@@ -15,8 +15,13 @@ func (s *tableStore) editGist(key []byte, insert bool, meter *costMeter) (bool, 
 	if err != nil {
 		return false, err
 	}
+	if insert {
+		if err := checkGistRow(next.ops, bound, len(skey), s.cap.gistNodeCap()); err != nil {
+			return false, err
+		}
+	}
 	entry := gistLeafEntry{bound: bound, skey: skey}
-	work := gistEditWork{gistProbe: newGistProbe(meter), pageBytes: int64(s.cap.c)}
+	work := gistEditWork{gistProbe: newGistProbe(meter), pageBytes: int64(s.cap.c), ops: next.ops, nodeCap: s.cap.gistNodeCap()}
 	var changed bool
 	if insert {
 		changed, err = next.insert(entry, &work)
@@ -44,6 +49,8 @@ func (s *tableStore) editGist(key []byte, insert bool, meter *costMeter) (bool, 
 type gistEditWork struct {
 	gistProbe
 	pageBytes int64
+	ops       []gistOpclass
+	nodeCap   int
 }
 
 func (w *gistEditWork) visit(ref *gistNode) (*gistNode, error) {
@@ -56,7 +63,7 @@ func (w *gistEditWork) visit(ref *gistNode) (*gistNode, error) {
 	}
 	node, err := w.load(ref)
 	if err == nil && !node.leaf {
-		w.meter.Charge(costs.GistDescent)
+		w.meter.Charge(costs.GistDescent * int64(len(node.children)))
 		err = w.meter.Checkpoint()
 	}
 	if err != nil {
@@ -84,18 +91,13 @@ func (ref *gistNode) writable(node *gistNode) *gistNode {
 	return &out
 }
 
-// A nil workspace denotes the initial, exclusively owned bulk build. It can
-// mutate nodes in place and uses the canonical subtree-minimum tiebreak.
 func (t *gistTree) insert(entry gistLeafEntry, work *gistEditWork) (bool, error) {
-	left, right, err := gistInsertNode(t.root, t.ops, entry, work)
-	if err != nil || left == nil {
+	nodes, err := gistInsertNode(t.root, entry, work, true)
+	if err != nil || nodes == nil {
 		return false, err
 	}
-	t.root = left
-	if right != nil {
-		children := []gistChildEntry{{bound: gistNodeUnion(left), node: left}, *right}
-		gistSortChildren(children, work == nil)
-		t.root = &gistNode{children: children}
+	if t.root, err = gistRoot(work.ops, work.nodeCap, nodes, false); err != nil {
+		return false, err
 	}
 	if t.len >= 0 {
 		t.len++
@@ -103,42 +105,54 @@ func (t *gistTree) insert(entry gistLeafEntry, work *gistEditWork) (bool, error)
 	return true, nil
 }
 
-// Return the changed node plus any new right sibling. A duplicate entry
-// reports no change. The insertion path depends only on the child covers.
-func gistInsertNode(ref *gistNode, ops []gistOpclass, entry gistLeafEntry, work *gistEditWork) (*gistNode, *gistChildEntry, error) {
-	node := ref
-	if work != nil {
-		loaded, err := work.visit(ref)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer work.leave()
-		node = ref.writable(loaded)
+// Return the changed node, followed by any new right siblings, or nil for a
+// duplicate entry. The insertion path depends only on the child covers. edge
+// says the descent has taken the last slot of every node above.
+func gistInsertNode(ref *gistNode, entry gistLeafEntry, work *gistEditWork, edge bool) ([]*gistNode, error) {
+	loaded, err := work.visit(ref)
+	if err != nil {
+		return nil, err
 	}
+	defer work.leave()
+	node := ref.writable(loaded)
 	if node.leaf {
 		i, found := slices.BinarySearchFunc(node.entries, entry, gistLeafCmp)
 		if found {
-			return nil, nil, nil
+			return nil, nil
 		}
 		node.entries = slices.Insert(node.entries, i, entry)
-	} else {
-		i := gistChooseChild(node.children, ops, entry.bound)
-		left, right, err := gistInsertNode(node.children[i].node, ops, entry, work)
-		if err != nil || left == nil {
-			return nil, nil, err
-		}
-		node.children[i] = gistChildEntry{bound: gistNodeUnion(left), node: left}
-		if right != nil {
-			node.children = append(node.children, *right)
-		}
-		gistSortChildren(node.children, work == nil)
+		return node.split(work.ops, work.nodeCap, edge && i == len(node.entries)-1), nil
 	}
-	return node, gistSplitIfOverflow(node), nil
+	i := gistChooseChild(node.children, entry.bound)
+	edge = edge && i == len(node.children)-1
+	nodes, err := gistInsertNode(node.children[i].node, entry, work, edge)
+	if err != nil || nodes == nil {
+		return nil, err
+	}
+	return work.replaceChild(node, i, nodes, edge)
+}
+
+// replaceChild puts an edited child back in its slot, with its new siblings
+// after every other slot, sorts, and splits an overfull node.
+func (w *gistEditWork) replaceChild(node *gistNode, i int, nodes []*gistNode, edge bool) ([]*gistNode, error) {
+	children, err := gistChildren(w.ops, w.nodeCap, nodes)
+	if err != nil {
+		return nil, err
+	}
+	node.children[i] = children[0]
+	node.children = append(node.children, children[1:]...)
+	gistSortChildren(node.children)
+	last := node.children[len(node.children)-1].node
+	return node.split(w.ops, w.nodeCap, edge && len(nodes) > 1 && last == nodes[len(nodes)-1]), nil
 }
 
 func (t *gistTree) remove(entry gistLeafEntry, work *gistEditWork) (bool, error) {
-	root, err := gistRemoveNode(t.root, entry, work)
-	if err != nil || root == nil {
+	nodes, err := gistRemoveNode(t.root, entry, work)
+	if err != nil || nodes == nil {
+		return false, err
+	}
+	root, err := gistRoot(work.ops, work.nodeCap, nodes, false)
+	if err != nil {
 		return false, err
 	}
 	// Empty leaves disappear, but a singleton interior below the root
@@ -187,8 +201,9 @@ func gistMayContainLeaf(cover, leaf []gistBound) bool {
 
 // A nil result means the entry was absent. An empty node asks the caller
 // to drop that slot. Overlapping covers can require multiple descents, but
-// only the successful path acquires private copies.
-func gistRemoveNode(ref *gistNode, entry gistLeafEntry, work *gistEditWork) (*gistNode, error) {
+// only the successful path acquires private copies. A shrunken cover can take
+// more bytes, so a removal can also split interiors.
+func gistRemoveNode(ref *gistNode, entry gistLeafEntry, work *gistEditWork) ([]*gistNode, error) {
 	node, err := work.visit(ref)
 	if err != nil {
 		return nil, err
@@ -201,27 +216,25 @@ func gistRemoveNode(ref *gistNode, entry gistLeafEntry, work *gistEditWork) (*gi
 		}
 		next := ref.writable(node)
 		next.entries = slices.Delete(next.entries, i, i+1)
-		return next, nil
+		return []*gistNode{next}, nil
 	}
 	for i, c := range node.children {
 		if !gistMayContainLeaf(c.bound, entry.bound) {
 			continue
 		}
-		child, err := gistRemoveNode(c.node, entry, work)
+		nodes, err := gistRemoveNode(c.node, entry, work)
 		if err != nil {
 			return nil, err
 		}
-		if child == nil {
+		if nodes == nil {
 			continue
 		}
 		next := ref.writable(node)
-		if len(child.entries) == 0 && len(child.children) == 0 {
+		if len(nodes[0].entries) == 0 && len(nodes[0].children) == 0 {
 			next.children = slices.Delete(next.children, i, i+1)
-		} else {
-			next.children[i] = gistChildEntry{bound: gistNodeUnion(child), node: child}
-			gistSortChildren(next.children, false)
+			return []*gistNode{next}, nil
 		}
-		return next, nil
+		return work.replaceChild(next, i, nodes, false)
 	}
 	return nil, nil
 }

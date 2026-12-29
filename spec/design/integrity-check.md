@@ -206,8 +206,8 @@ Neither page is read. Then:
   A malformed run is `page_corrupt` on its leaf. Agreement probes (§3.4)
   also know the term length and check the decoded key widths, codec
   selection, longest shared prefixes against each base and ascending order.
-- a GiST R-tree's leaves share one depth (`tree_depth_uneven`). Each node must contain one to four
-  entries and every bound must decode under the index's opclasses ([gist.md](gist.md) §4.1, §6),
+- a GiST R-tree's leaves share one depth (`tree_depth_uneven`). Each node must contain at
+  least one entry, its entries must lie within its payload, and every bound must decode under the index's opclasses ([gist.md](gist.md) §4.1, §6),
   else `page_corrupt`. Each interior entry's
   bound contains every bound in the child it names, else one `gist_bounds_violation` naming the child
   page, reported when the child is visited, after its `tree_depth_uneven`. Containment is per

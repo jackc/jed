@@ -406,13 +406,13 @@ test("host type registration errors", () => {
         sql,
       );
     }
-    // A leaf bound over 1024 bytes is 54000 at the write.
+    // A leaf bound over 4044 bytes is 54000 at the write.
     assert.equal(
-      stateOf(() => db.execute("INSERT INTO t VALUES (99, $1)", [textValue("x".repeat(1025))])),
+      stateOf(() => db.execute("INSERT INTO t VALUES (99, $1)", [textValue("x".repeat(4045))])),
       "54000",
     );
     assert.equal(
-      stateOf(() => db.execute("INSERT INTO t VALUES (99, $1)", [textValue("x".repeat(1024))])),
+      stateOf(() => db.execute("INSERT INTO t VALUES (99, $1)", [textValue("x".repeat(4044))])),
       "",
     );
   } finally {

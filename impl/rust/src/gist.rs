@@ -18,40 +18,57 @@
 //! degenerate one-component case, and its on-disk bytes are unchanged by this generalization (a
 //! one-element tuple encodes to exactly the single component's bytes — the GX1/GX2 goldens hold).
 //!
-//! This module is the self-contained core — the in-memory R-tree (build / penalty / median split),
+//! This module is the self-contained core — the in-memory R-tree (build / penalty / split),
 //! the on-disk node codec (the §4.1 byte layout, page types 5/6), and the consistent-descent
 //! search. Catalog/format integration (`IndexKind::Gist`, the grammar, `format_version` 20/21, the
 //! planner gather, the exclusion probe) is wired separately and reuses these primitives.
 //!
 //! Determinism (gist.md §3): every operation is a pure function of its inputs, so the identical
-//! mutation sequence every core replays builds the byte-identical tree. A bulk build breaks
-//! interior ties by minimum storage key. Path copies retain slot order for equal bounds so
-//! an edit never has to fault untouched children to break a tie.
+//! mutation sequence every core replays builds the byte-identical tree. Equal interior bounds keep
+//! their slot order, so an edit never has to fault untouched children to break a tie.
 
 pub(crate) mod disk;
 mod edit;
 pub(crate) mod nearest;
 
 use crate::error::{EngineError, Result};
-use crate::format::{DecodeMode, PageRef, encode_range_body, read_range_body};
+use crate::format::{Cap, DecodeMode, PageRef, encode_range_body, read_range_body};
 use crate::host_type::HostGistEntry;
-use crate::range::{range_contains, range_overlaps, range_total_cmp, range_union};
+use crate::range::{cmp_bound, range_contains, range_overlaps, range_total_cmp};
 use crate::sqlstate::SqlState;
 use crate::types::Type;
 use crate::value::{RangeVal, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Maximum entries per GiST node (gist.md §4.1). A pinned cross-core constant: inserting an
-/// (N+1)-th entry triggers a median `picksplit`. Small enough that a few rows exercise a
-/// multi-level tree; every GX1/GX2 element bound fits a page well within this fan-out.
-pub const GIST_FANOUT: usize = 4;
+/// An interior entry's child pointer, counted at its encrypted width in every file.
+const CHILD_PTR: usize = 4 + crate::crypto::TAG_LEN;
 
-/// An empty tree has no root page. Bound counts before allocating or walking entries.
+impl Cap {
+    /// The bytes of entries a GiST node holds (gist.md §4.1): the payload of an encrypted page, with
+    /// every child pointer counted at its encrypted width. A plaintext tree therefore has the shape of
+    /// its encrypted copy, and a rekey can rewrite it node for node.
+    pub(crate) fn gist_node(self) -> usize {
+        if self.encrypted_variant() {
+            self.c
+        } else {
+            self.c - crate::crypto::RESERVE
+        }
+    }
+}
+
+/// The longest covering bound an interior entry may hold: two entries fit any node, so every level of
+/// a tree is smaller than the one below it.
+pub(crate) fn max_cover(node_cap: usize) -> usize {
+    node_cap / 2 - 2 - CHILD_PTR
+}
+
+/// Every persisted node has an entry. The page's payload bounds the count from above.
 pub(crate) fn check_item_count(n: u32) -> Result<()> {
-    if n == 0 || n as usize > GIST_FANOUT {
-        return Err(corrupt("invalid GiST node fanout"));
+    if n == 0 {
+        return Err(corrupt("a GiST node has no entries"));
     }
     Ok(())
 }
@@ -180,6 +197,19 @@ impl GistOpclass {
         }
     }
 
+    /// The length of [`encode_comp`](Self::encode_comp)'s bytes.
+    fn comp_size(&self, b: &GistBoundKey) -> usize {
+        match (self, b) {
+            (GistOpclass::Range(_), GistBoundKey::Range(rv)) if rv.empty => 1,
+            (GistOpclass::Range(e), GistBoundKey::Range(rv)) => {
+                1 + end_size(*e, rv.lower.as_deref()) + end_size(*e, rv.upper.as_deref())
+            }
+            (GistOpclass::Scalar, GistBoundKey::Scalar { min, max }) => 4 + min.len() + max.len(),
+            (GistOpclass::Host(_), GistBoundKey::Host(_, hb)) => 2 + hb.len(),
+            _ => panic!("BUG: gist opclass / bound-key kind mismatch"),
+        }
+    }
+
     /// Read one self-delimiting component bound starting at `pos`, advancing it past the bound.
     fn read_comp(&self, buf: &[u8], pos: &mut usize) -> Result<GistBoundKey> {
         match self {
@@ -203,6 +233,25 @@ impl GistOpclass {
             }
         }
     }
+}
+
+/// The bytes one finite or infinite end takes in a range body.
+fn end_size(elem: crate::range::RangeElem, v: Option<&Value>) -> usize {
+    let Some(v) = v else { return 0 };
+    crate::format::fixed_value_width(elem.col()).unwrap_or_else(|| {
+        let one = RangeVal {
+            empty: false,
+            lower: Some(Box::new(v.clone())),
+            upper: None,
+            lower_inc: true,
+            upper_inc: false,
+        };
+        encode_range_body(elem.col(), &one).len() - 1
+    })
+}
+
+fn bound_size(ops: &[GistOpclass], bound: &[GistBoundKey]) -> usize {
+    ops.iter().zip(bound).map(|(op, b)| op.comp_size(b)).sum()
 }
 
 /// A host component bound's bytes: `u16 len ‖ bytes` (host-types.md §7.1).
@@ -284,14 +333,6 @@ impl Link {
             .as_deref()
             .expect("GiST node must already be resident")
     }
-
-    fn built_mut(&mut self) -> &mut GistNode {
-        Arc::make_mut(
-            self.node
-                .as_mut()
-                .expect("GiST node must already be resident"),
-        )
-    }
 }
 
 /// A private R-tree over freshly built nodes or path copies of a published tree.
@@ -322,31 +363,11 @@ impl GistTree {
         matches!(self.root.node.as_deref(), Some(GistNode::Leaf(v)) if v.is_empty())
     }
 
-    /// Insert one row's `(tuple bound, storage key)` into the tree under `ops`.
-    fn insert(&mut self, ops: &[GistOpclass], bound: Vec<GistBoundKey>, skey: Vec<u8>) {
-        if let Some(sib) = insert_node(self.root.built_mut(), ops, bound, skey) {
-            // The root split: grow a new interior root over the old root (left) + the sibling.
-            let left =
-                std::mem::replace(&mut self.root, Link::resident(GistNode::Leaf(Vec::new())));
-            let left_bound = node_union(left.resident_node());
-            let mut children = vec![
-                ChildEntry {
-                    bound: left_bound,
-                    node: left,
-                },
-                sib,
-            ];
-            sort_children(&mut children);
-            self.root = Link::resident(GistNode::Interior(children));
-        }
-    }
-
     /// Consistent-descent search: every storage key whose row satisfies the per-column query under
     /// the matching per-column strategy (a conjunction — descend iff EVERY component is consistent;
     /// recheck the exact operators at the leaf). `query` and `strats` are one entry per indexed
-    /// column. Returns `(storage keys, nodes_visited, interior_visited)` — `nodes_visited`
-    /// (interior + leaf) is the `page_read` charge, `interior_visited` the `gist_descent` charge
-    /// (spec/design/gist.md §9).
+    /// column. Returns the storage keys, the nodes visited (the `page_read` charge) and the entry
+    /// bounds tested in them (the `gist_descent` charge, spec/design/gist.md §9).
     #[cfg(test)]
     pub fn search(
         &self,
@@ -384,149 +405,277 @@ fn bound_total_cmp(a: &[GistBoundKey], b: &[GistBoundKey]) -> Ordering {
     Ordering::Equal
 }
 
-/// The covering union of two component bounds — the convex-hull `range_merge` for ranges; the
-/// componentwise `[min(min), max(max)]` (byte-wise, the order-preserving key order) for scalars.
-fn comp_union(a: &GistBoundKey, b: &GistBoundKey) -> GistBoundKey {
-    match (a, b) {
-        (GistBoundKey::Range(x), GistBoundKey::Range(y)) => {
-            GistBoundKey::Range(range_union(x, y, false).expect("range_merge is total"))
+/// The covering union of component bounds, accumulated without copying them: the convex hull for
+/// ranges, `[min(min), max(max)]` over the key bytes for scalars, the class's union for a host type.
+enum Cover<'a> {
+    Range(Hull<'a>),
+    Scalar(&'a [u8], &'a [u8]),
+    Host(&'a Arc<HostGistEntry>, Cow<'a, [u8]>),
+}
+
+#[derive(Clone, Copy)]
+struct Hull<'a> {
+    empty: bool,
+    lower: (Option<&'a Value>, bool),
+    upper: (Option<&'a Value>, bool),
+}
+
+impl<'a> Cover<'a> {
+    fn of(b: &'a GistBoundKey) -> Self {
+        match b {
+            GistBoundKey::Range(r) => Cover::Range(Hull::of(r)),
+            GistBoundKey::Scalar { min, max } => Cover::Scalar(min, max),
+            GistBoundKey::Host(g, hb) => Cover::Host(g, Cow::Borrowed(hb)),
         }
-        (GistBoundKey::Scalar { min: a0, max: a1 }, GistBoundKey::Scalar { min: b0, max: b1 }) => {
-            GistBoundKey::Scalar {
-                min: a0.min(b0).clone(),
-                max: a1.max(b1).clone(),
+    }
+
+    fn add(&mut self, b: &'a GistBoundKey) {
+        match (self, b) {
+            (Cover::Range(hull), GistBoundKey::Range(r)) => {
+                let r = Hull::of(r);
+                if r.empty {
+                } else if hull.empty {
+                    *hull = r;
+                } else {
+                    if cmp_end(r.lower, hull.lower, true).is_lt() {
+                        hull.lower = r.lower;
+                    }
+                    if cmp_end(r.upper, hull.upper, false).is_gt() {
+                        hull.upper = r.upper;
+                    }
+                }
             }
+            (Cover::Scalar(min, max), GistBoundKey::Scalar { min: m, max: x }) => {
+                *min = (*min).min(m);
+                *max = (*max).max(x);
+            }
+            (Cover::Host(g, hb), GistBoundKey::Host(_, b)) => {
+                *hb = Cow::Owned(g.union_bounds(hb, b));
+            }
+            _ => panic!("BUG: gist bound-key kind mismatch"),
         }
-        (GistBoundKey::Host(g, x), GistBoundKey::Host(_, y)) => {
-            GistBoundKey::Host(g.clone(), g.union_bounds(x, y))
+    }
+
+    fn into_bound(self) -> GistBoundKey {
+        match self {
+            Cover::Range(h) => GistBoundKey::Range(RangeVal {
+                empty: h.empty,
+                lower: h.lower.0.map(|v| Box::new(v.clone())),
+                upper: h.upper.0.map(|v| Box::new(v.clone())),
+                lower_inc: h.lower.1,
+                upper_inc: h.upper.1,
+            }),
+            Cover::Scalar(min, max) => GistBoundKey::Scalar {
+                min: min.to_vec(),
+                max: max.to_vec(),
+            },
+            Cover::Host(g, hb) => GistBoundKey::Host(g.clone(), hb.into_owned()),
         }
-        _ => panic!("BUG: gist bound-key kind mismatch"),
+    }
+
+    /// Order two merged covers, the tighter first (gist.md §3): the greater lower end, then the
+    /// lesser upper end, an empty cover the tightest; for a host class, the greater union bytes.
+    fn cmp_tight(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Cover::Range(a), Cover::Range(b)) if a.empty || b.empty => b.empty.cmp(&a.empty),
+            (Cover::Range(a), Cover::Range(b)) => {
+                cmp_end(b.lower, a.lower, true).then_with(|| cmp_end(a.upper, b.upper, false))
+            }
+            (Cover::Scalar(a0, a1), Cover::Scalar(b0, b1)) => b0.cmp(a0).then_with(|| a1.cmp(b1)),
+            (Cover::Host(_, a), Cover::Host(_, b)) => b.cmp(a),
+            _ => panic!("BUG: gist bound-key kind mismatch"),
+        }
     }
 }
 
-/// The componentwise covering union of two tuple bounds.
-fn bound_union(a: &[GistBoundKey], b: &[GistBoundKey]) -> Vec<GistBoundKey> {
-    a.iter().zip(b).map(|(x, y)| comp_union(x, y)).collect()
+impl<'a> Hull<'a> {
+    fn of(r: &'a RangeVal) -> Self {
+        Hull {
+            empty: r.empty,
+            lower: (r.lower.as_deref(), r.lower_inc),
+            upper: (r.upper.as_deref(), r.upper_inc),
+        }
+    }
 }
 
-/// Choose the child to descend on insert: the one whose union, merged with the new entry, has the
-/// lexicographically-smallest serialized bound bytes; ties keep the lower slot (gist.md §3
-/// `penalty`).
-fn choose_child(children: &[ChildEntry], ops: &[GistOpclass], bound: &[GistBoundKey]) -> usize {
-    let mut best = 0usize;
-    let mut best_key: Option<Vec<u8>> = None;
-    for (i, c) in children.iter().enumerate() {
-        let merged = bound_union(&c.bound, bound);
-        let key = encode_bound(ops, &merged);
-        let better = match &best_key {
-            None => true,
-            Some(bk) => &key < bk,
-        };
-        if better {
+fn cmp_end(a: (Option<&Value>, bool), b: (Option<&Value>, bool), lower: bool) -> Ordering {
+    cmp_bound(a.0, a.1, b.0, b.1, lower)
+}
+
+/// Whether a component cover already holds an entry. A host class covers it when the union returns the
+/// old bytes.
+fn comp_covers(cover: &GistBoundKey, entry: &GistBoundKey, merged: &Cover) -> bool {
+    match (cover, merged) {
+        (GistBoundKey::Host(_, old), Cover::Host(_, new)) => old.as_slice() == new.as_ref(),
+        _ => contains_bound(std::slice::from_ref(cover), std::slice::from_ref(entry)),
+    }
+}
+
+/// Choose the child to descend on insert (gist.md §3 `penalty`), comparing the children column by
+/// column: a cover that already holds the entry first, then the tighter merged cover. Ties take the
+/// higher slot, where a split puts its new sibling: a run of equal bounds then grows at its end.
+fn choose_child(children: &[ChildEntry], bound: &[GistBoundKey]) -> usize {
+    let mut best = 0;
+    let mut top: Vec<(bool, Cover)> = Vec::new();
+    let mut next: Vec<(bool, Cover)> = Vec::with_capacity(bound.len());
+    for (i, child) in children.iter().enumerate() {
+        next.clear();
+        let mut order = Ordering::Equal;
+        for (k, (cover, entry)) in child.bound.iter().zip(bound).enumerate() {
+            let mut merged = Cover::of(cover);
+            merged.add(entry);
+            let covers = comp_covers(cover, entry, &merged);
+            if order.is_eq() && i > 0 {
+                order = top[k]
+                    .0
+                    .cmp(&covers)
+                    .then_with(|| merged.cmp_tight(&top[k].1));
+            }
+            next.push((covers, merged));
+        }
+        if order.is_le() {
             best = i;
-            best_key = Some(key);
+            std::mem::swap(&mut top, &mut next);
         }
     }
     best
 }
 
-/// Insert into `node`, returning a new right sibling `ChildEntry` if the node split.
-fn insert_node(
-    node: &mut GistNode,
-    ops: &[GistOpclass],
-    bound: Vec<GistBoundKey>,
-    skey: Vec<u8>,
-) -> Option<ChildEntry> {
-    match node {
-        GistNode::Leaf(entries) => {
-            entries.push(LeafEntry { bound, skey });
-            sort_leaf(entries);
-            split_if_overflow(node)
-        }
-        GistNode::Interior(children) => {
-            let i = choose_child(children, ops, &bound);
-            let split = insert_node(children[i].node.built_mut(), ops, bound, skey);
-            // The chosen child's union may have shrunk (after a split below) or grown; recompute it.
-            children[i].bound = node_union(children[i].node.resident_node());
-            if let Some(sib) = split {
-                children.push(sib);
-            }
-            sort_children(children);
-            split_if_overflow(node)
-        }
-    }
-}
-
-/// If `node` exceeds the fan-out, split it at the median (entries are already in canonical order)
-/// and return the new right sibling; otherwise `None`.
-fn split_if_overflow(node: &mut GistNode) -> Option<ChildEntry> {
-    let over = match node {
-        GistNode::Leaf(e) => e.len() > GIST_FANOUT,
-        GistNode::Interior(c) => c.len() > GIST_FANOUT,
-    };
-    if !over {
-        return None;
-    }
-    let right = match node {
-        GistNode::Leaf(entries) => {
-            let mid = entries.len().div_ceil(2);
-            GistNode::Leaf(entries.split_off(mid))
-        }
-        GistNode::Interior(children) => {
-            let mid = children.len().div_ceil(2);
-            GistNode::Interior(children.split_off(mid))
-        }
-    };
-    let bound = node_union(&right);
-    Some(ChildEntry {
-        bound,
-        node: Link::resident(right),
-    })
-}
-
-/// The covering tuple union of a node's entries. The node must be non-empty (the empty tree's root
-/// leaf is never unioned).
-fn node_union(node: &GistNode) -> Vec<GistBoundKey> {
-    let merge_all = |bounds: &mut dyn Iterator<Item = Vec<GistBoundKey>>| -> Vec<GistBoundKey> {
-        let mut u = bounds.next().expect("node_union of an empty node");
-        for b in bounds {
-            u = bound_union(&u, &b);
-        }
-        u
-    };
-    match node {
-        GistNode::Leaf(entries) => merge_all(&mut entries.iter().map(|e| e.bound.clone())),
-        GistNode::Interior(children) => merge_all(&mut children.iter().map(|c| c.bound.clone())),
-    }
-}
-
-/// The smallest storage key anywhere in the subtree — a deterministic, sibling-unique tiebreak for
-/// canonical interior ordering (a row lives in exactly one leaf, so no two siblings share it).
-fn subtree_min_skey(node: &GistNode) -> Vec<u8> {
-    match node {
+/// Divide an overfull node, in slot order, into nodes that fit (gist.md §4.1, the split point of
+/// format.md's "Fan-out"). `last_edit` marks a new last entry on the tree's right edge, and the bulk
+/// build: each left node then stays full. Otherwise the halves are even.
+fn split(node: GistNode, ops: &[GistOpclass], node_cap: usize, last_edit: bool) -> Vec<GistNode> {
+    // The bytes each entry takes in its page, a child pointer at its encrypted width.
+    let sizes: Vec<usize> = match &node {
         GistNode::Leaf(entries) => entries
             .iter()
-            .map(|e| e.skey.clone())
-            .min()
-            .expect("non-empty leaf"),
+            .map(|e| 4 + bound_size(ops, &e.bound) + e.skey.len())
+            .collect(),
         GistNode::Interior(children) => children
             .iter()
-            .map(|c| subtree_min_skey(c.node.resident_node()))
-            .min()
-            .expect("non-empty interior"),
+            .map(|c| 2 + bound_size(ops, &c.bound) + CHILD_PTR)
+            .collect(),
+    };
+    let mut right: usize = sizes.iter().sum();
+    let mut counts = Vec::new();
+    let mut at = 0;
+    // A lone entry stays: only a damaged file holds one over node_cap.
+    while right > node_cap && at + 1 < sizes.len() {
+        // m entries go left: at least one, and as many as leave the rest one.
+        let (total, mut left, mut m) = (right, 0, 0);
+        while at + m < sizes.len() - 1 {
+            let next = left + sizes[at + m];
+            let even = !last_edit && 2 * left >= total && total - left <= node_cap;
+            if m > 0 && (next > node_cap || even) {
+                break;
+            }
+            left = next;
+            m += 1;
+        }
+        counts.push(m);
+        at += m;
+        right -= left;
     }
+    counts.push(sizes.len() - at);
+    fn cut<T>(items: Vec<T>, counts: &[usize], node: fn(Vec<T>) -> GistNode) -> Vec<GistNode> {
+        let mut items = items.into_iter();
+        let part = |&n| node(items.by_ref().take(n).collect());
+        counts.iter().map(part).collect()
+    }
+    match node {
+        node if counts.len() == 1 => vec![node],
+        GistNode::Leaf(entries) => cut(entries, &counts, GistNode::Leaf),
+        GistNode::Interior(children) => cut(children, &counts, GistNode::Interior),
+    }
+}
+
+/// The covering tuple union of a node's entries, folded in slot order. The node must be non-empty (the
+/// empty tree's root leaf is never unioned).
+fn node_union(node: &GistNode) -> Vec<GistBoundKey> {
+    fn fold<'a>(mut bounds: impl Iterator<Item = &'a Vec<GistBoundKey>>) -> Vec<GistBoundKey> {
+        let first = bounds.next().expect("node_union of an empty node");
+        let mut covers: Vec<Cover> = first.iter().map(Cover::of).collect();
+        for bound in bounds {
+            for (cover, b) in covers.iter_mut().zip(bound) {
+                cover.add(b);
+            }
+        }
+        covers.into_iter().map(Cover::into_bound).collect()
+    }
+    match node {
+        GistNode::Leaf(entries) => fold(entries.iter().map(|e| &e.bound)),
+        GistNode::Interior(children) => fold(children.iter().map(|c| &c.bound)),
+    }
+}
+
+/// Give resident nodes their covers, refusing one so long that a node could not hold two of them.
+fn cover_nodes(ops: &[GistOpclass], node_cap: usize, nodes: Vec<Link>) -> Result<Vec<ChildEntry>> {
+    nodes
+        .into_iter()
+        .map(|node| {
+            let bound = node_union(node.resident_node());
+            check_size(bound_size(ops, &bound), max_cover(node_cap))?;
+            Ok(ChildEntry { bound, node })
+        })
+        .collect()
+}
+
+/// `54000` for a bound of `size` bytes over `limit`.
+pub(crate) fn check_size(size: usize, limit: usize) -> Result<()> {
+    if size > limit {
+        return Err(EngineError::new(
+            SqlState::ProgramLimitExceeded,
+            format!("index row size {size} exceeds maximum {limit} for index"),
+        ));
+    }
+    Ok(())
+}
+
+/// Put interiors over the nodes of one level until a single root is left.
+fn root_over(
+    ops: &[GistOpclass],
+    node_cap: usize,
+    mut nodes: Vec<Link>,
+    bulk: bool,
+) -> Result<Link> {
+    while nodes.len() > 1 {
+        let mut children = cover_nodes(ops, node_cap, nodes)?;
+        sort_children(&mut children);
+        let level = split(GistNode::Interior(children), ops, node_cap, bulk);
+        nodes = level.into_iter().map(Link::resident).collect();
+    }
+    Ok(nodes.remove(0))
+}
+
+/// Admit a row's bound only if no union with other admitted bounds can be too long for an interior
+/// entry, so an edit never fails on a cover: each column has an equal share of the longest cover, and a
+/// range counts its longer end twice. The leaf entry itself must fit a node.
+fn check_row(
+    ops: &[GistOpclass],
+    bound: &[GistBoundKey],
+    skey_len: usize,
+    node_cap: usize,
+) -> Result<()> {
+    let limit = max_cover(node_cap) / ops.len();
+    for (op, b) in ops.iter().zip(bound) {
+        let size = match (op, b) {
+            (GistOpclass::Range(e), GistBoundKey::Range(r)) if !r.empty => {
+                1 + 2 * end_size(*e, r.lower.as_deref()).max(end_size(*e, r.upper.as_deref()))
+            }
+            _ => op.comp_size(b),
+        };
+        check_size(size, limit)?;
+    }
+    check_size(4 + bound_size(ops, bound) + skey_len, node_cap)
 }
 
 fn sort_leaf(entries: &mut [LeafEntry]) {
     entries.sort_by(|a, b| bound_total_cmp(&a.bound, &b.bound).then_with(|| a.skey.cmp(&b.skey)));
 }
 
+/// Slots order by bound, equal bounds keeping their order.
 fn sort_children(children: &mut [ChildEntry]) {
-    children.sort_by(|a, b| {
-        bound_total_cmp(&a.bound, &b.bound).then_with(|| {
-            subtree_min_skey(a.node.resident_node()).cmp(&subtree_min_skey(b.node.resident_node()))
-        })
-    });
+    children.sort_by(|a, b| bound_total_cmp(&a.bound, &b.bound));
 }
 
 /// The conservative interior descend predicate for one column (gist.md §5). For `&&`/`@>`, a
@@ -887,22 +1036,30 @@ fn decode_leaf_key(ops: &[GistOpclass], key: &[u8]) -> Result<(Vec<GistBoundKey>
     Ok((bound, key[pos..].to_vec()))
 }
 
-/// Initial build for a new index, a reindex or a first fill, in canonical leaf order.
-pub fn build_from_leaf_keys<'a, I>(ops: &[GistOpclass], keys: I) -> Result<GistTree>
+/// Initial build for a new index, a reindex or a first fill: sort the leaf entries, then pack each level
+/// full, from the leaves up.
+pub(crate) fn build_from_leaf_keys<'a, I>(
+    ops: &[GistOpclass],
+    node_cap: usize,
+    keys: I,
+) -> Result<GistTree>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let mut entries: Vec<(Vec<GistBoundKey>, Vec<u8>)> = Vec::new();
+    let mut entries = Vec::new();
     for k in keys {
-        entries.push(decode_leaf_key(ops, k)?);
+        let (bound, skey) = decode_leaf_key(ops, k)?;
+        check_row(ops, &bound, skey.len(), node_cap)?;
+        entries.push(LeafEntry { bound, skey });
     }
-    entries.sort_by(|a, b| bound_total_cmp(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut tree = GistTree::new();
-    tree.ops = ops.to_vec();
-    for (bound, skey) in entries {
-        tree.insert(ops, bound, skey);
-    }
-    Ok(tree)
+    sort_leaf(&mut entries);
+    let leaves = split(GistNode::Leaf(entries), ops, node_cap, true);
+    let leaves = leaves.into_iter().map(Link::resident).collect();
+    Ok(GistTree {
+        ops: ops.to_vec(),
+        root: root_over(ops, node_cap, leaves, true)?,
+        source: None,
+    })
 }
 
 /// Flatten a fully resident tree for standalone codec tests.
@@ -988,6 +1145,15 @@ const _: fn() -> Ordering = || Ordering::Equal;
 mod tests {
     use super::*;
 
+    /// A capacity of 100 bytes of entries, so a few rows make several levels.
+    const CAP: Cap = Cap { c: 140, tag: 0 };
+
+    /// Insert or remove one leaf key through the writer's path-copying edit.
+    fn edit(t: &mut GistTree, key: &[u8], insert: bool) -> bool {
+        t.edit(key, insert, &mut crate::cost::Meter::new(), CAP)
+            .unwrap()
+    }
+
     /// The `i32range` element.
     fn i32_elem() -> crate::range::RangeElem {
         crate::range::RangeElem::named("i32").expect("i32 has a range")
@@ -1015,10 +1181,14 @@ mod tests {
     }
 
     fn build(rows: &[(i32, i32, u32)]) -> GistTree {
-        let ops = i32_range_ops();
         let mut t = GistTree::new();
+        t.ops = i32_range_ops();
         for &(lo, hi, id) in rows {
-            t.insert(&ops, vec![GistBoundKey::Range(r(lo, hi))], skey(id));
+            assert!(edit(
+                &mut t,
+                &range_leaf_key(i32_elem(), &r(lo, hi), &skey(id)),
+                true
+            ));
         }
         t
     }
@@ -1085,7 +1255,7 @@ mod tests {
 
     #[test]
     fn single_level_overlap_and_contains() {
-        // Few enough rows to stay a single leaf (<= FANOUT).
+        // Few enough rows to stay a single leaf (five fit).
         let rows = [(1, 5, 1), (10, 20, 2), (3, 8, 3)];
         let t = build(&rows);
         let q = r(4, 6);
@@ -1102,7 +1272,7 @@ mod tests {
 
     #[test]
     fn multi_level_tree_matches_brute_force() {
-        // Enough rows to force several splits (FANOUT = 4), exercising interior descent.
+        // Enough rows to force several splits, exercising interior descent.
         let rows: Vec<(i32, i32, u32)> = (0..40).map(|i| (i, i + 3, i as u32)).collect();
         let t = build(&rows);
         // It must have grown past one node.
@@ -1119,11 +1289,41 @@ mod tests {
         }
     }
 
+    /// Inserts in a scattered order leave covers that hardly overlap, so a probe stays on one path, and
+    /// removing every row again empties the tree.
+    #[test]
+    fn scattered_edits_stay_selective() {
+        let n = 1000;
+        let rows: Vec<(i32, i32, u32)> = (0..n)
+            .map(|i| i * 619 % n)
+            .map(|i| (i * 10, i * 10 + 5, i as u32))
+            .collect();
+        let mut t = build(&rows);
+        for i in (0..n).step_by(37) {
+            let (lo, hi) = (i * 10 + 1, i * 10 + 2);
+            let q = [GistQuery::Range(r(lo, hi))];
+            let (hits, nodes, _) = t.search(&q, &[GistStrategy::Overlaps]);
+            assert_eq!(hits, [skey(i as u32)]);
+            assert!(nodes <= 12, "{nodes} nodes visited for one row");
+        }
+        for &(lo, hi, id) in &rows {
+            assert!(edit(
+                &mut t,
+                &range_leaf_key(i32_elem(), &r(lo, hi), &skey(id)),
+                false
+            ));
+        }
+        assert!(t.is_empty());
+    }
+
     #[test]
     fn empty_range_row_never_matches_overlap_or_contains() {
-        let ops = i32_range_ops();
         let mut t = build(&[(1, 5, 1), (10, 20, 2)]);
-        t.insert(&ops, vec![GistBoundKey::Range(RangeVal::empty())], skey(99)); // an empty-range row
+        edit(
+            &mut t,
+            &range_leaf_key(i32_elem(), &RangeVal::empty(), &skey(99)),
+            true,
+        );
         let hits = rsearch(&t, 0, 100, GistStrategy::Overlaps);
         assert!(!sorted(hits).contains(&skey(99)));
     }
@@ -1210,8 +1410,10 @@ mod tests {
         let mut keys_rev = keys_fwd.clone();
         keys_rev.reverse();
 
-        let t1 = build_from_leaf_keys(&ops, keys_fwd.iter().map(|k| k.as_slice())).unwrap();
-        let t2 = build_from_leaf_keys(&ops, keys_rev.iter().map(|k| k.as_slice())).unwrap();
+        let t1 = build_from_leaf_keys(&ops, CAP.gist_node(), keys_fwd.iter().map(|k| k.as_slice()))
+            .unwrap();
+        let t2 = build_from_leaf_keys(&ops, CAP.gist_node(), keys_rev.iter().map(|k| k.as_slice()))
+            .unwrap();
         let (p1, r1) = serialize_tree(&t1, &ops, &mut contig(0));
         let (p2, r2) = serialize_tree(&t2, &ops, &mut contig(0));
         assert_eq!((r1, &p1), (r2, &p2), "build is not order-independent");
@@ -1245,7 +1447,12 @@ mod tests {
             .iter()
             .map(|&(v, id)| scalar_leaf_key(&i32_key(v), &skey(id)))
             .collect();
-        build_from_leaf_keys(&scalar_ops(), keys.iter().map(|k| k.as_slice())).unwrap()
+        build_from_leaf_keys(
+            &scalar_ops(),
+            CAP.gist_node(),
+            keys.iter().map(|k| k.as_slice()),
+        )
+        .unwrap()
     }
 
     fn scalar_brute(rows: &[(i32, u32)], q: i32) -> Vec<Vec<u8>> {
@@ -1288,8 +1495,10 @@ mod tests {
         let mut keys_rev = keys_fwd.clone();
         keys_rev.reverse();
         let ops = scalar_ops();
-        let t1 = build_from_leaf_keys(&ops, keys_fwd.iter().map(|k| k.as_slice())).unwrap();
-        let t2 = build_from_leaf_keys(&ops, keys_rev.iter().map(|k| k.as_slice())).unwrap();
+        let t1 = build_from_leaf_keys(&ops, CAP.gist_node(), keys_fwd.iter().map(|k| k.as_slice()))
+            .unwrap();
+        let t2 = build_from_leaf_keys(&ops, CAP.gist_node(), keys_rev.iter().map(|k| k.as_slice()))
+            .unwrap();
         let (p1, r1) = serialize_tree(&t1, &ops, &mut contig(0));
         let (p2, r2) = serialize_tree(&t2, &ops, &mut contig(0));
         assert_eq!(
@@ -1349,7 +1558,12 @@ mod tests {
             .iter()
             .map(|&(a, lo, hi, id)| multi_leaf(a, lo, hi, id))
             .collect();
-        build_from_leaf_keys(&multi_ops(), keys.iter().map(|k| k.as_slice())).unwrap()
+        build_from_leaf_keys(
+            &multi_ops(),
+            CAP.gist_node(),
+            keys.iter().map(|k| k.as_slice()),
+        )
+        .unwrap()
     }
 
     /// The conjunction probe: which rows have `a = qa AND [lo,hi) && [qlo,qhi)`?
@@ -1404,8 +1618,10 @@ mod tests {
         let mut keys_rev = keys_fwd.clone();
         keys_rev.reverse();
         let ops = multi_ops();
-        let t1 = build_from_leaf_keys(&ops, keys_fwd.iter().map(|k| k.as_slice())).unwrap();
-        let t2 = build_from_leaf_keys(&ops, keys_rev.iter().map(|k| k.as_slice())).unwrap();
+        let t1 = build_from_leaf_keys(&ops, CAP.gist_node(), keys_fwd.iter().map(|k| k.as_slice()))
+            .unwrap();
+        let t2 = build_from_leaf_keys(&ops, CAP.gist_node(), keys_rev.iter().map(|k| k.as_slice()))
+            .unwrap();
         let (p1, r1) = serialize_tree(&t1, &ops, &mut contig(0));
         let (p2, r2) = serialize_tree(&t2, &ops, &mut contig(0));
         assert_eq!((r1, &p1), (r2, &p2), "multi build is not order-independent");

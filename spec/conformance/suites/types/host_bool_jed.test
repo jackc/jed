@@ -410,17 +410,17 @@ EXPLAIN SELECT count(*) FROM gf WHERE v = 'yes'
 Aggregate
 groups=0 aggs=1
 1
-39
+138
 1
 Filter
 conjuncts=1
 1
-37
+136
 2
 Scan gf
 GiST bound: using gf_v; touched=1
 1
-36
+135
 
 query ITTII nosort
 EXPLAIN SELECT count(*) FROM gb WHERE v = true
@@ -429,25 +429,25 @@ EXPLAIN SELECT count(*) FROM gb WHERE v = true
 Aggregate
 groups=0 aggs=1
 1
-39
+138
 1
 Filter
 conjuncts=1
 1
-37
+136
 2
 Scan gb
 GiST bound: using gb_v; touched=1
 1
-36
+135
 
-# cost: 810
+# cost: 922
 query I nosort
 SELECT count(*) FROM gf WHERE v = 'yes'
 ----
 20
 
-# cost: 810
+# cost: 922
 query I nosort
 SELECT count(*) FROM gb WHERE v = true
 ----
@@ -469,12 +469,12 @@ EXPLAIN SELECT id FROM gf WHERE v = 'no'
 Filter
 conjuncts=1
 1
-38
+137
 1
 Scan gf
 GiST bound: using gf_v; touched=2
 1
-36
+135
 
 query ITTII nosort
 EXPLAIN SELECT id FROM gb WHERE v = false
@@ -483,12 +483,12 @@ EXPLAIN SELECT id FROM gb WHERE v = false
 Filter
 conjuncts=1
 1
-38
+137
 1
 Scan gb
 GiST bound: using gb_v; touched=2
 1
-36
+135
 
 query ITTII nosort
 EXPLAIN SELECT id FROM gf WHERE v <> 'no'

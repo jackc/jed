@@ -26,16 +26,16 @@ EXPLAIN SELECT id FROM booking WHERE room = 3 AND during && int4range(20,60)
 Filter
 conjuncts=2
 1
-41
+140
 1
 Scan booking
 GiST bound: using booking_rd; touched=3
 1
-36
+135
 
 # The second INSERT edits the existing tree. The new empty range changes
 # a covering path without repacking the initial 120 entries.
-# cost: 65
+# cost: 161
 query I nosort
 SELECT id FROM booking WHERE room = 3 AND during && int4range(20,60) ORDER BY id
 ----
@@ -109,17 +109,17 @@ EXPLAIN UPDATE booking SET during = int4range(1,2) WHERE room = 4 AND during && 
 Update booking
 sets=1
 1
-56
+155
 1
 Filter
 conjuncts=2
 1
-40
+139
 2
 Scan booking
 GiST bound: using booking_rd; touched=2
 1
-36
+135
 
 statement ok
 UPDATE booking SET during = int4range(1,2) WHERE room = 4 AND during && int4range(30,40)
@@ -131,17 +131,17 @@ EXPLAIN DELETE FROM booking WHERE room = 4 AND during && int4range(0,3)
 Delete booking
 -
 1
-56
+155
 1
 Filter
 conjuncts=2
 1
-40
+139
 2
 Scan booking
 GiST bound: using booking_rd; touched=2
 1
-36
+135
 
 statement ok
 DELETE FROM booking WHERE room = 4 AND during && int4range(0,3)
@@ -165,12 +165,12 @@ EXPLAIN SELECT id FROM rsv WHERE room = 2 AND during && int4range(100,200)
 Filter
 conjuncts=2
 1
-41
+120
 1
 Scan rsv
 GiST bound: using rsv_room_during_excl; touched=3
 1
-36
+115
 
 query I nosort
 SELECT id FROM rsv WHERE room = 2 AND during && int4range(100,200) ORDER BY id
@@ -195,12 +195,12 @@ EXPLAIN SELECT id FROM ev WHERE live AND room = 2 AND during && int4range(10,20)
 Filter
 conjuncts=3
 1
-42
+121
 1
 Scan ev
 GiST bound: using ev_live; touched=4
 1
-36
+115
 
 query I nosort
 SELECT id FROM ev WHERE live AND room = 2 AND during && int4range(10,20) ORDER BY id

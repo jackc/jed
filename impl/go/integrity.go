@@ -1005,7 +1005,8 @@ func (k *integrityChecker) gistHolds(ops []gistOpclass, root pageRef, boundBytes
 		return false, nil
 	}
 	pos := 0
-	bound, err := readBoundTuple(ops, boundBytes, &pos)
+	bound := make([]gistBound, len(ops))
+	err := readBoundTuple(ops, boundBytes, &pos, bound)
 	if err != nil || pos != len(boundBytes) {
 		return false, nil
 	}
@@ -1615,24 +1616,30 @@ func parseIntegrityGist(pg page, pcap pageCap, ops []gistOpclass) ([]integrityGi
 	if !leaf && pg.pageType != pageGistInterior {
 		return nil, false, nil
 	}
-	if err := checkGistItemCount(pg.itemCount); err != nil {
-		return nil, true, err
+	if pg.itemCount == 0 {
+		return nil, true, newError(DataCorrupted, "a GiST node has no entries")
 	}
-	items := make([]integrityGistItem, 0, pg.itemCount)
+	n := min(int(pg.itemCount), len(payload)/6) // the shortest entry is a leaf's two lengths and one byte of each
+	items := make([]integrityGistItem, 0, n)
+	bounds := make([]gistBound, n*len(ops))
 	for i := uint32(0); i < pg.itemCount; i++ {
 		n, err := gistReadU16(payload, &pos)
 		if err != nil {
 			return nil, true, err
 		}
-		raw, err := gistTakeBytes(payload, &pos, n)
-		if err != nil {
-			return nil, true, err
+		if n > len(payload)-pos {
+			return nil, true, newError(DataCorrupted, "gist: truncated bytes")
 		}
+		raw := payload[pos : pos+n] // the bounds and keys read from it are copies
+		pos += n
 		it := integrityGistItem{raw: raw}
 		if ops != nil {
 			at := 0
-			it.bound, err = readBoundTuple(ops, raw, &at)
-			if err != nil {
+			if len(bounds) < len(ops) {
+				return nil, true, newError(DataCorrupted, "too many GiST node entries")
+			}
+			it.bound, bounds = bounds[:len(ops):len(ops)], bounds[len(ops):]
+			if err = readBoundTuple(ops, raw, &at, it.bound); err != nil {
 				return nil, true, err
 			}
 			if at != len(raw) {
@@ -1685,7 +1692,7 @@ func validGistChildBounds(parent []gistBound, items []integrityGistItem) bool {
 				u.hb = nil
 				break
 			}
-			u = gistCompUnion(u, other.bound[col])
+			u.hb = u.host.union(u.hb, other.bound[col].hb)
 		}
 		if len(u.hb) != 0 && !bytes.Equal(p.hb, u.hb) {
 			return false

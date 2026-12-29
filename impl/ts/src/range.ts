@@ -402,7 +402,7 @@ export function rangeTotalCmp(a: RangeShape, b: RangeShape): number {
 // cmpBound compares two range bounds on the SAME side (lower-vs-lower or upper-vs-upper), PG
 // range_cmp_bounds (-1/0/1). The same-side specialization of cmpBounds (both bounds carry the same
 // isLower), used by the total order; a null value is the unbounded/infinite bound.
-function cmpBound(
+export function cmpBound(
   v1: Value | null,
   inc1: boolean,
   v2: Value | null,

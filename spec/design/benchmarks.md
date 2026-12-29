@@ -1493,6 +1493,21 @@ Set `JED_GIST_WORKLOAD=bench/corpus/gist_expression.toml` to repeat the same mut
 and lookups with a functional key `(v + 1)`. Each probe and verification query uses
 the corresponding shifted value. Both workloads have the same expected row IDs.
 
+Set `JED_GIST_WORKLOAD=bench/corpus/gist_random.toml` for a tree filled by 20,000 scattered single-row
+inserts instead of a bulk build. Page-sized nodes and the v95 insert rule ([gist.md §§3 and 4.1](gist.md))
+moved its medians as follows (milliseconds, 2026-12-26, against `778766942`):
+
+| lane | Go before | Go after | Rust before | Rust after |
+|---|---|---|---|---|
+| `gist_open_probe` | 45.127 | 0.404 | 28.344 | 0.127 |
+| `gist_edit` | 33.771 | 1.521 | 21.679 | 0.376 |
+| `gist_delete` | 3.443 | 0.820 | 2.267 | 0.287 |
+| `gist_insert` | 0.523 | 1.210 | 0.455 | 0.300 |
+
+On the bulk-built `gist.toml` the first probe is about level (Go 0.214 to 0.179, Rust 0.156 to 0.140) and
+updating the highest key is slower (Go 0.183 to 0.286, Rust 0.157 to 0.257), since an edit decodes and
+rewrites a full leaf.
+
 Use `JED_GIST_WORKLOAD=bench/corpus/btree_expression_calls.toml` with the same
 driver to measure a **B-tree** lookup on `band64(abs(v))`. The outer call is
 registered by the layouts extension. With one matching row out of 2,000, the

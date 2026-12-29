@@ -42,17 +42,17 @@ EXPLAIN UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
 Update g
 sets=1
 10
-567
+765
 1
 Filter
 conjuncts=1
 10
-407
+605
 2
 Scan g
 GiST bound: using g_n; touched=2
 10
-354
+552
 
 query ITTII nosort
 EXPLAIN DELETE FROM g WHERE tags @> ARRAY[(SELECT max(n) FROM g WHERE id <= 10)]
@@ -94,11 +94,11 @@ GIN bound: using g_tags; touched=2
 
 # GiST scalar `=`: the literal twin, then the subquery operand (+33). A full scan would cost
 # thousands, so both use the GiST bound.
-# cost: 74
+# cost: 465
 statement ok
 UPDATE g SET id = id WHERE n = 10
 
-# cost: 107
+# cost: 498
 statement ok
 UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
 
@@ -123,7 +123,7 @@ statement ok
 UPDATE g SET id = id WHERE (SELECT max(n) FROM g WHERE id <= 10) = ANY(tags)
 
 # DELETE takes the same scan path (91) and removes one GiST entry (22).
-# cost: 129
+# cost: 505
 statement ok
 DELETE FROM g WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
 

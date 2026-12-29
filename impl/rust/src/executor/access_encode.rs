@@ -3678,7 +3678,9 @@ pub(super) fn estimate_scan_inventory(
             };
             let access_work = match candidate.identity.kind {
                 ScanCandidateKind::Gin => scan_rows,
-                ScanCandidateKind::Gist => access_pages,
+                ScanCandidateKind::Gist => access_pages
+                    .saturating_mul(crate::estimator_constants::DEFAULT_GIST_NODE_ENTRIES)
+                    .min(row_count),
                 _ => 0,
             };
             let (scan_rows, access_work, access_pages) = gin_candidate_term_estimate(
@@ -3795,7 +3797,9 @@ pub(super) fn estimate_selected_access(
     };
     let access_work = match kind {
         ScanCandidateKind::Gin => scan_rows,
-        ScanCandidateKind::Gist => access_pages,
+        ScanCandidateKind::Gist => access_pages
+            .saturating_mul(crate::estimator_constants::DEFAULT_GIST_NODE_ENTRIES)
+            .min(row_count),
         _ => 0,
     };
     let (scan_rows, access_work, access_pages) = gin_candidate_term_estimate(
@@ -6580,16 +6584,6 @@ fn gist_entries<'a>(
                     .expect("an integer or bool key is infallible (no collation)");
                 g.leaf_bound(&k)
             };
-            if hb.len() > crate::host_type::MAX_HOST_GIST_BOUND {
-                return Err(EngineError::new(
-                    SqlState::ProgramLimitExceeded,
-                    format!(
-                        "index row size {} exceeds maximum {} for index",
-                        hb.len(),
-                        crate::host_type::MAX_HOST_GIST_BOUND
-                    ),
-                ));
-            }
             scalar_keys.push(hb);
         } else if ty.range_element().is_none() {
             // scalar `=` opclass: the value's order-preserving KEY bytes (gist.md §6). The column
@@ -7110,8 +7104,18 @@ pub(crate) fn index_entry_insert(
         let split = entry.len() - skey_len;
         crate::gin_runs::gin_insert(istore, &entry[..split], &entry[split..])
     } else {
+        if kind == IndexKind::Gist {
+            check_gist_entry(istore, &entry, skey_len)?;
+        }
         istore.insert_index_entry(entry, meter)
     }
+}
+
+/// A GiST bound or entry over its limit is refused here, before the flat store's own cap can be (gist.md §4.1).
+fn check_gist_entry(istore: &TableStore, entry: &[u8], skey_len: usize) -> Result<()> {
+    let node_cap = istore.cap().gist_node();
+    crate::gist::check_size(entry.len() - skey_len, crate::gist::max_cover(node_cap))?;
+    crate::gist::check_size(4 + entry.len(), node_cap)
 }
 
 /// Fill an empty index store from its complete entry list, sorted by entry key (indexes.md §1): each
@@ -7129,7 +7133,10 @@ pub(crate) fn index_build_insert(
         )
     };
     if kind != IndexKind::Gin {
-        for (ek, _) in entries {
+        for (ek, skey_len) in entries {
+            if kind == IndexKind::Gist {
+                check_gist_entry(istore, &ek, skey_len)?;
+            }
             if !istore.insert(ek, Vec::new())? {
                 return Err(duplicate());
             }

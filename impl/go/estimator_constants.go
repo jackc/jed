@@ -18,6 +18,7 @@ const (
 	defaultSRFRows                int64 = 1000
 	defaultVariableKeyBytes       int64 = 1
 	defaultArrayElements                = 10
+	defaultGistNodeEntries        int64 = 100
 	joinDPLimit                         = 8
 	repeatedProbeThreshold        int64 = 4096
 	statisticsTarget                    = 100

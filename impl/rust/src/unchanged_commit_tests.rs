@@ -77,9 +77,16 @@ fn counting_db(bytes: Vec<u8>) -> (Database, Arc<Mutex<Counts>>) {
     (Database::from_engine(engine), count)
 }
 
+const GIST_PAGE_SIZE: u32 = 256;
+
 fn gist_counting_db() -> (Database, Arc<Mutex<Counts>>, usize) {
     // Serialize from scratch, so no recovery manifest includes index pages.
-    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    // Small pages make a tree of several levels.
+    let db = Database::create_memory(MemoryOptions {
+        page_size: GIST_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap();
     let mut s = db.session(SessionOptions::default());
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32)",
@@ -119,7 +126,7 @@ fn gist_serialization_tracks_private_edits_during_staging() {
     let (db, _, _) = gist_counting_db();
     let snap = db.0.roots.read().unwrap().committed.clone();
     let key = gist_key(240, 240);
-    let before = snap.to_image(4096, 1).unwrap();
+    let before = snap.to_image(GIST_PAGE_SIZE, 1).unwrap();
 
     // The read view still has the original leaf. Serialization must see the
     // writer's deletion before the next statement refresh.
@@ -131,10 +138,10 @@ fn gist_serialization_tracks_private_edits_during_staging() {
             .remove_index_entry(&key, &mut meter)
             .unwrap()
     );
-    let staged = writer.to_image(4096, 1).unwrap();
+    let staged = writer.to_image(GIST_PAGE_SIZE, 1).unwrap();
     assert_ne!(staged, before);
     writer.refresh_gist_trees().unwrap();
-    assert_eq!(writer.to_image(4096, 1).unwrap(), staged);
+    assert_eq!(writer.to_image(GIST_PAGE_SIZE, 1).unwrap(), staged);
     let savepoint = writer.clone();
     assert!(
         writer
@@ -142,9 +149,9 @@ fn gist_serialization_tracks_private_edits_during_staging() {
             .insert_index_entry(key, &mut meter)
             .unwrap()
     );
-    assert_eq!(writer.to_image(4096, 1).unwrap(), before);
-    assert_eq!(savepoint.to_image(4096, 1).unwrap(), staged);
-    assert_eq!(snap.to_image(4096, 1).unwrap(), before);
+    assert_eq!(writer.to_image(GIST_PAGE_SIZE, 1).unwrap(), before);
+    assert_eq!(savepoint.to_image(GIST_PAGE_SIZE, 1).unwrap(), staged);
+    assert_eq!(snap.to_image(GIST_PAGE_SIZE, 1).unwrap(), before);
 
     // The reversed edit can retain every original page, including the
     // root. A fresh serialization alone cannot prove physical reuse.

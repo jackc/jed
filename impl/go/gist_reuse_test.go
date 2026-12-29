@@ -11,7 +11,7 @@ import (
 func TestGistCommitIO(t *testing.T) {
 	s := gistScalarTableDB(t)
 	defer s.Close()
-	run(t, s, "INSERT INTO t SELECT i::i32, i::i32 FROM generate_series(100,398) AS s(i)")
+	run(t, s, "INSERT INTO t SELECT i::i32, i::i32 FROM generate_series(200,498) AS s(i)")
 	img, err := s.toImage(goldenPageSize, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -27,17 +27,17 @@ func TestGistCommitIO(t *testing.T) {
 	}
 	// The cold writer faults a path, then checks that path for retention
 	// and retirement. A canonical rebuild would read every page here.
-	run(t, db, "INSERT INTO t VALUES (400,400)")
+	run(t, db, "INSERT INTO t VALUES (499,499)")
 	if root() == before || io.reads == 0 || io.reads >= io.pages/2 || io.writes == 0 || io.writes >= io.pages/2 {
 		t.Fatalf("append: root %v -> %v, %d reads, %d writes for a %d page index", before, root(), io.reads, io.writes, io.pages)
 	}
 	setVerifyLivePages(true)
-	// This last insertion filled its leaf without splitting it. Restoring
+	// This last insertion did not split its leaf. Restoring
 	// the original path across two statements must also restore its root.
 	before, io.writes = root(), 0
 	run(t, db, "BEGIN")
-	run(t, db, "UPDATE t SET room = 1000 WHERE id = 400")
-	run(t, db, "UPDATE t SET room = 400 WHERE id = 400")
+	run(t, db, "UPDATE t SET room = 1000 WHERE id = 499")
+	run(t, db, "UPDATE t SET room = 499 WHERE id = 499")
 	run(t, db, "COMMIT")
 	if root() != before || io.writes != 0 {
 		t.Fatalf("restored keys: root %v -> %v, %d writes", before, root(), io.writes)
@@ -93,7 +93,7 @@ func TestGistRetainedSubtrees(t *testing.T) {
 			}
 			defer db.Close()
 			run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
-			run(t, db, "INSERT INTO t SELECT i::i32, i::i32 FROM generate_series(1,128) AS s(i)")
+			run(t, db, "INSERT INTO t SELECT i::i32, i::i32 FROM generate_series(1,3000) AS s(i)")
 			run(t, db, "CREATE INDEX g ON t USING gist (v)")
 			store := func() *tableStore { return db.core.roots.Load().committed.indexStore("g") }
 			// Include the authentication tag in the identity. Walking every
@@ -110,7 +110,7 @@ func TestGistRetainedSubtrees(t *testing.T) {
 				return out
 			}
 			before := refs()
-			run(t, db, "INSERT INTO t VALUES (129,129)")
+			run(t, db, "INSERT INTO t VALUES (3001,3001)")
 			after := refs()
 			var leaves, interiors int
 			for ref, leaf := range after {

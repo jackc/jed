@@ -462,7 +462,7 @@ impl Snapshot {
     /// residual WHERE filter (always-recheck, re-applied downstream), so the result is exactly the
     /// full-scan result — the bound only narrows which rows are fetched. Returns the candidate
     /// `(storage_key, row)` pairs + the up-front `(page_read, value_decompress)` block (tree nodes
-    /// visited + each candidate's point-lookup); `gist_descent` (per interior node) is charged on
+    /// visited + each candidate's point-lookup); `gist_descent` (per bound tested) is charged on
     /// `meter` directly here. Degenerate constant queries (gist.md §5): a NULL `Q` and an empty
     /// `&&` query match nothing (read nothing); an empty `@>` query (`col @> 'empty'`) leaves its
     /// column unconstrained, and a bound with no constrained column left matches every
@@ -597,12 +597,12 @@ impl Snapshot {
         }
         // Descend the statement-visible R-tree (gist.md §3/§4.1), so the
         // gather visits only consistent nodes — no per-query build. An index with no tree yet (never
-        // populated) yields no candidates. `page_read` per node touched + `gist_descent` per interior.
-        let (mut skeys, nodes, interior) = match self.gist_tree(&gb.name_key) {
+        // populated) yields no candidates. `page_read` per node touched + `gist_descent` per bound tested.
+        let (mut skeys, nodes, tested) = match self.gist_tree(&gb.name_key) {
             Some(tree) => tree.search(&gquery, &strats, Some(meter))?,
             None => (Vec::new(), 0, 0),
         };
-        meter.charge(COSTS.gist_descent * interior as i64);
+        meter.charge(COSTS.gist_descent * tested as i64);
         let mut pages = nodes;
         // Point-look-up each candidate in storage-key order (the candidates ARE storage keys), so
         // the lookups and emitted rows follow storage order exactly as a full scan would.

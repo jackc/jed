@@ -93,7 +93,7 @@ func TestHostGistNearest(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := b.Build().ToBuilder().Build()
-	db, err := CreateMemory(MemoryOptions{Environment: env})
+	db, err := CreateMemory(MemoryOptions{Environment: env, PageSize: goldenPageSize})
 	if err != nil {
 		t.Fatal(err)
 	}

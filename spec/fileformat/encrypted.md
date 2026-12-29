@@ -72,7 +72,9 @@ Consequences, each a pure function of the variant:
   index_count`: 28 bytes, and 20 more per index. A body of any other length is `XX001`, as the
   plaintext rule (`12 + 4 × index_count`) says of its own. No other catalog body holds a pointer, so
   no other body differs from its plaintext form.
-- **GiST** nodes fit `C`; an interior entry is 16 bytes longer.
+- **GiST** nodes have one capacity in both layouts (gist.md §4.1): `page_size − 56`, which is `C` here,
+  with every child pointer counted at 20 bytes. A plaintext file's GiST nodes therefore always fit an
+  encrypted file's pages.
 
 ## 3. Cryptographic constructions
 
@@ -345,7 +347,8 @@ compaction (api.md §2.6) with three differences:
    the result is the tree that **inserting its records in ascending key order into an empty tree**
    produces at the target's `C` and pointer width, every value fully materialized (so its storage —
    inline, compressed or in an overflow chain — is re-planned at the target capacity).
-   GiST retains its logical shape, including slot order and opaque host bounds, and
+   GiST retains its logical shape, including slot order and opaque host bounds (its nodes fit
+   either layout, §2), and
    rewrites its child pointers and authentication tags in post-order. This preserves
    probe costs and works even without the original host union routine.
    Catalog entries, row counts, rowid counters, statistics and

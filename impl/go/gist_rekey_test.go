@@ -42,7 +42,7 @@ func TestGistRekeyStaleNamedClass(t *testing.T) {
 	}
 	for _, sql := range []string{
 		"CREATE TABLE items (id i32 PRIMARY KEY, v i32)",
-		"INSERT INTO items SELECT i,i FROM generate_series(1,300) s(i)",
+		"INSERT INTO items SELECT i,i FROM generate_series(1,3000) s(i)",
 		"CREATE INDEX projected ON items USING gist (band64(v) copy_ops)",
 	} {
 		if _, err := db.Exec(t.Context(), sql); err != nil {
@@ -78,10 +78,10 @@ func TestGistRekeyStaleNamedClass(t *testing.T) {
 	if got := queryJoined(t, db, probe); got != "12" {
 		t.Fatal(got)
 	}
-	if _, err := db.Exec(t.Context(), "INSERT INTO items VALUES (301,12)"); err != nil {
+	if _, err := db.Exec(t.Context(), "INSERT INTO items VALUES (3001,12)"); err != nil {
 		t.Fatal(err)
 	}
-	if got := queryJoined(t, db, probe); got != "12; 301" {
+	if got := queryJoined(t, db, probe); got != "12; 3001" {
 		t.Fatal(got)
 	}
 	report, err := db.IntegrityCheck(t.Context(), "main", jed.IntegrityCheckOptions{Level: jed.IntegrityFull})

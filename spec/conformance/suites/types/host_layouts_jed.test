@@ -420,17 +420,17 @@ EXPLAIN SELECT count(*) FROM gh WHERE a = '#5'
 Aggregate
 groups=0 aggs=1
 1
-75
+174
 1
 Filter
 conjuncts=1
 2
-72
+171
 2
 Scan gh
 GiST bound: using gh_a; touched=1
 2
-70
+169
 
 query ITTII nosort
 EXPLAIN SELECT count(*) FROM gb WHERE a = 5
@@ -439,25 +439,25 @@ EXPLAIN SELECT count(*) FROM gb WHERE a = 5
 Aggregate
 groups=0 aggs=1
 1
-75
+174
 1
 Filter
 conjuncts=1
 2
-72
+171
 2
 Scan gb
 GiST bound: using gb_a; touched=1
 2
-70
+169
 
-# cost: 334
+# cost: 690
 query I nosort
 SELECT count(*) FROM gh WHERE a = '#5'
 ----
 8
 
-# cost: 334
+# cost: 690
 query I nosort
 SELECT count(*) FROM gb WHERE a = 5
 ----
@@ -470,17 +470,17 @@ EXPLAIN SELECT count(*) FROM gh WHERE e = '00000000000000000000000000000005'
 Aggregate
 groups=0 aggs=1
 1
-75
+174
 1
 Filter
 conjuncts=1
 2
-72
+171
 2
 Scan gh
 GiST bound: using gh_e; touched=1
 2
-70
+169
 
 query ITTII nosort
 EXPLAIN SELECT count(*) FROM gb WHERE e = '00000000-0000-0000-0000-000000000005'
@@ -489,25 +489,25 @@ EXPLAIN SELECT count(*) FROM gb WHERE e = '00000000-0000-0000-0000-000000000005'
 Aggregate
 groups=0 aggs=1
 1
-75
+174
 1
 Filter
 conjuncts=1
 2
-72
+171
 2
 Scan gb
 GiST bound: using gb_e; touched=1
 2
-70
+169
 
-# cost: 411
+# cost: 550
 query I nosort
 SELECT count(*) FROM gh WHERE e = '00000000000000000000000000000005'
 ----
 10
 
-# cost: 411
+# cost: 550
 query I nosort
 SELECT count(*) FROM gb WHERE e = '00000000-0000-0000-0000-000000000005'
 ----

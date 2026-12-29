@@ -10,7 +10,7 @@
 # gist_reuse: h_g all
 open w1 write
 on w1 CREATE TABLE bands (id i32 PRIMARY KEY, h band64, v band64, n i32)
-on w1 INSERT INTO bands SELECT i, band64(i::i64), band64(i::i64), i%4 FROM generate_series(1,96) s(i)
+on w1 INSERT INTO bands SELECT i, band64(i::i64), band64(i::i64), i%4 FROM generate_series(1,600) s(i)
 on w1 CREATE INDEX h_g ON bands USING gist (h band_eq_ops)
 on w1 CREATE INDEX pair_g ON bands USING gist (v band_eq_ops, n, v band_ops)
 on w1 ALTER TABLE bands ADD CONSTRAINT pair_excl EXCLUDE USING gist (id WITH =, v band_eq_ops WITH =)
@@ -24,7 +24,7 @@ crash process
 check
 open w3 write
 on w3 DELETE FROM bands WHERE h='#16'::band64
-on w3 INSERT INTO bands VALUES (100,'#16','#16',0)
+on w3 INSERT INTO bands VALUES (1000,'#16','#16',0)
 on w3 REINDEX TABLE bands
 commit w3
 reopen

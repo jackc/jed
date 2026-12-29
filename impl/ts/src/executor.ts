@@ -413,6 +413,7 @@ import {
   ACCESS_GIST_RANGE,
   ACCESS_UNSUPPORTED,
   DEFAULT_ARRAY_ELEMENTS,
+  DEFAULT_GIST_NODE_ENTRIES,
   SELECTIVITY_OPAQUE,
   UNIT_AGGREGATE_ACCUMULATE,
   UNIT_ROW_WRITE, UNIT_ORDER_WORK, UNIT_STATE_ENTRY,
@@ -656,7 +657,6 @@ import {
   type HostGistEntry,
   type HostOperatorEntry,
   type HostSig,
-  MAX_HOST_GIST_BOUND,
   MISSING_HOST_GIST,
   type HostTypeEntry,
   BYTEA_HOST,
@@ -19131,7 +19131,7 @@ export class Engine {
   // each candidate row is point-looked-up in storage-key order. The original &&/@>/= predicate stays
   // the residual WHERE filter (always-recheck), so the result is exactly the full-scan result — the
   // bound only narrows which rows are fetched. Returns the candidate (key, row) entries + the up-front
-  // (pages, slabs) block; gist_descent (per interior node) is charged on meter directly. Degenerate
+  // (pages, slabs) block; gist_descent (per bound tested) is charged on meter directly. Degenerate
   // constant queries (gist.md §5): a NULL Q and an empty && query match nothing; an empty @> query
   // (col @> 'empty') leaves its column unconstrained, and a bound with no constrained column left
   // matches every row → full-scan fallback (the empty bound is invisible to the overlap-descend).
@@ -19237,7 +19237,7 @@ export class Engine {
       return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
     }
     // Descend the snapshot's R-tree (gist.md §3/§4.1). Charge page_read
-    // per node touched and gist_descent per interior node.
+    // per node touched and gist_descent per bound tested.
     let pages = 0;
     let skeys: Uint8Array[] = [];
     const tree = snap.gistTreeFor(gb.nameKey);
@@ -19245,7 +19245,7 @@ export class Engine {
       const r = yield* gistSearchSteps(tree, gq, strats, meter);
       skeys = r.keys;
       pages += r.nodes;
-      meter.charge(COSTS.gistDescent * BigInt(r.interior));
+      meter.charge(COSTS.gistDescent * BigInt(r.tested));
     }
     // Point-look-up each candidate in storage-key order (the candidates ARE storage keys).
     skeys.sort(cmpBytes);
@@ -45939,11 +45939,12 @@ export function estimateScanInventory(
       if (scanRows > 1n) scanRows = 1n;
       accessPages = accessHeight;
     }
+    const gistTests = accessPages * DEFAULT_GIST_NODE_ENTRIES;
     let accessWork =
       candidate.identity.kind === "gin"
         ? scanRows
         : candidate.identity.kind === "gist"
-          ? accessPages
+          ? (gistTests < rowCount ? gistTests : rowCount)
           : 0n;
     const term = ginCandidateTermEstimate(candidate.bound, candidate.residual, rel, engine);
     if (term !== null) {
@@ -48457,14 +48458,7 @@ function* gistEntriesSteps(
       const h = typeHostEntry(colType);
       const g = h.gistClass(key.gistName);
       if (g === null || v.kind !== "host") throw missingGistErr(h);
-      const hb = g.leafBound(hostGistBody(colType, v));
-      if (hb.length > MAX_HOST_GIST_BOUND) {
-        throw engineError(
-          "program_limit_exceeded",
-          `index row size ${hb.length} exceeds maximum ${MAX_HOST_GIST_BOUND} for index`,
-        );
-      }
-      inputs.push({ host: g, hb });
+      inputs.push({ host: g, hb: g.leafBound(hostGistBody(colType, v)) });
       continue;
     }
     if (colType.kind === "range" && v.kind === "range") {

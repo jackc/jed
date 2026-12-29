@@ -173,7 +173,6 @@ export function* gistNearestSteps(
               frontier.push({ distance, key: leaf.skey });
             }
           } else {
-            meter.charge(COSTS.gistDescent);
             for (const child of node.children) {
               const distance = lower(child.bound, true);
               traversal.reserve(meter, MEMORY_ENTRY);

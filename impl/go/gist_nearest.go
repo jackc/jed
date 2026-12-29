@@ -277,9 +277,6 @@ func (db *engine) execGistNearest(p *selectPlan, env *evalEnv, m *costMeter) (em
 				return out, err
 			}
 			m.Charge(costs.PageRead)
-			if !node.leaf {
-				m.Charge(costs.GistDescent)
-			}
 			for _, child := range node.children {
 				distance := math.Inf(-1)
 				if len(child.bound[0].hb) != 0 {

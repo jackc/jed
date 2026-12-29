@@ -19,9 +19,12 @@ impl GistTree {
         key: &[u8],
         insert: bool,
         meter: &mut Meter,
-        page_bytes: i64,
+        cap: Cap,
     ) -> Result<bool> {
         let (bound, skey) = decode_leaf_key(&self.ops, key)?;
+        if insert {
+            check_row(&self.ops, &bound, skey.len(), cap.gist_node())?;
+        }
         let mut edit = Edit {
             tree: self,
             entry: LeafEntry { bound, skey },
@@ -29,20 +32,13 @@ impl GistTree {
             seen: HashSet::new(),
             seen_charge: meter.state_charge(),
             meter,
-            page_bytes,
+            cap,
         };
-        let Some((mut root, split)) = edit.visit(&self.root, None, 1)? else {
+        let Some(nodes) = edit.visit(&self.root, None, 1, true)? else {
             return Ok(false);
         };
-        if let Some(right) = split {
-            let left = ChildEntry {
-                bound: node_union(root.resident_node()),
-                node: root,
-            };
-            let mut children = vec![left, right];
-            sort_by_bound(&mut children);
-            root = Link::resident(GistNode::Interior(children));
-        } else if !insert {
+        let mut root = root_over(&self.ops, cap.gist_node(), nodes, false)?;
+        if !insert {
             // Unary nodes below the root keep all leaves at the same
             // depth. Promote the only surviving root child until it has
             // siblings or is a leaf. Verify a promoted page's old cover.
@@ -72,12 +68,6 @@ impl GistTree {
     }
 }
 
-/// Equal covers preserve their previous slot order, with a new sibling
-/// appended before sorting. Looking up subtree minima would fault cold pages.
-fn sort_by_bound(children: &mut [ChildEntry]) {
-    children.sort_by(|a, b| bound_total_cmp(&a.bound, &b.bound));
-}
-
 /// Test native components first. A host can also rule out a subtree if
 /// adding any descendant leaf is guaranteed to preserve the cover's bytes.
 fn may_contain_leaf(cover: &[GistBoundKey], leaf: &[GistBoundKey]) -> bool {
@@ -103,7 +93,7 @@ struct Edit<'a> {
     seen: HashSet<u32>,
     seen_charge: StateCharge,
     meter: &'a mut Meter,
-    page_bytes: i64,
+    cap: Cap,
 }
 
 impl Edit<'_> {
@@ -118,24 +108,27 @@ impl Edit<'_> {
         self.meter.charge(COSTS.page_read);
         self.meter.checkpoint()?;
         let mut frame = self.meter.state_charge();
-        frame.reserve(self.meter, self.page_bytes)?;
+        frame.reserve(self.meter, self.cap.c as i64)?;
         self.seen_charge.reserve(self.meter, MEMORY_ENTRY + 4)?;
         let node = at.load(self.tree.source.as_deref(), parent, depth, &mut self.seen)?;
-        if matches!(node.as_ref(), GistNode::Interior(_)) {
-            self.meter.charge(COSTS.gist_descent);
+        if let GistNode::Interior(children) = node.as_ref() {
+            self.meter
+                .charge(COSTS.gist_descent * children.len() as i64);
             self.meter.checkpoint()?;
         }
         Ok((node, frame))
     }
 
     /// None means unchanged. A changed node returns its replacement
-    /// (possibly empty on delete) and any new right sibling.
+    /// (possibly empty on delete) and any new right siblings. `edge` says the
+    /// descent has taken the last slot of every node above.
     fn visit(
         &mut self,
         at: &Link,
         parent: Option<&[GistBoundKey]>,
         depth: usize,
-    ) -> Result<Option<(Link, Option<ChildEntry>)>> {
+        mut edge: bool,
+    ) -> Result<Option<Vec<Link>>> {
         let (mut node, _frame) = self.load(at, parent, depth)?;
         match node.as_ref() {
             GistNode::Leaf(entries) => {
@@ -150,7 +143,10 @@ impl Edit<'_> {
                     unreachable!()
                 };
                 match slot {
-                    Err(i) => entries.insert(i, self.entry.clone()),
+                    Err(i) => {
+                        edge &= i == entries.len();
+                        entries.insert(i, self.entry.clone());
+                    }
                     Ok(i) => {
                         entries.remove(i);
                     }
@@ -159,7 +155,8 @@ impl Edit<'_> {
             GistNode::Interior(children) => {
                 let target = self
                     .insert
-                    .then(|| choose_child(children, &self.tree.ops, &self.entry.bound));
+                    .then(|| choose_child(children, &self.entry.bound));
+                edge &= target == Some(children.len() - 1);
                 // An opaque cover can require several attempts. Keep the
                 // entire search read-only until one child changes.
                 let mut change = None;
@@ -169,39 +166,46 @@ impl Edit<'_> {
                         None => may_contain_leaf(&child.bound, &self.entry.bound),
                     };
                     if candidate
-                        && let Some(result) =
-                            self.visit(&child.node, Some(&child.bound), depth + 1)?
+                        && let Some(nodes) =
+                            self.visit(&child.node, Some(&child.bound), depth + 1, edge)?
                     {
-                        change = Some((i, result));
+                        change = Some((i, nodes));
                         break;
                     }
                 }
-                let Some((i, (replacement, split))) = change else {
+                let Some((i, nodes)) = change else {
                     return Ok(None);
                 };
                 let GistNode::Interior(children) = Arc::make_mut(&mut node) else {
                     unreachable!()
                 };
-                if replacement.resident_node().empty() {
+                if nodes[0].resident_node().empty() {
                     children.remove(i);
                 } else {
-                    children[i].bound = node_union(replacement.resident_node());
-                    children[i].node = replacement;
+                    // The first node keeps the slot. New siblings go after
+                    // every other slot.
+                    edge &= nodes.len() > 1;
+                    let mut nodes =
+                        cover_nodes(&self.tree.ops, self.cap.gist_node(), nodes)?.into_iter();
+                    children[i] = nodes.next().expect("an edit returns a node");
+                    children.extend(nodes);
+                    let last = |c: &[ChildEntry]| {
+                        c.last().and_then(|c| c.node.node.as_ref().map(Arc::as_ptr))
+                    };
+                    let sibling = last(children);
+                    sort_children(children);
+                    edge &= last(children) == sibling;
                 }
-                if let Some(right) = split {
-                    children.push(right);
-                }
-                sort_by_bound(children);
             }
         }
-        let split = split_if_overflow(Arc::make_mut(&mut node));
-        Ok(Some((
-            Link {
-                page: at.page,
-                node: Some(node),
-            },
-            split,
-        )))
+        // A shrunken cover can take more bytes, so a removal can also split.
+        let node = Arc::unwrap_or_clone(node);
+        let mut nodes: Vec<Link> = split(node, &self.tree.ops, self.cap.gist_node(), edge)
+            .into_iter()
+            .map(Link::resident)
+            .collect();
+        nodes[0].page = at.page;
+        Ok(Some(nodes))
     }
 }
 

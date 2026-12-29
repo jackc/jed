@@ -710,10 +710,9 @@ weight; the owning base unit still counts the operation. Runtime metering remain
 - Overflow-chain `page_read` and `value_decompress` are zero until persisted size statistics exist;
   planning never scans leaves to discover them.
 - GIN `gin_entry` defaults to the estimated candidate/posting rows (term facts refine it to the
-  skip-scan's expected entry reads, [statistics.md §6.1](statistics.md)); GiST `gist_descent` uses the
-  admitted resident structural descent count where available, otherwise the estimated non-leaf
-  pages of its bound. Both retain ordinary table-fetch and residual costs
-  outside the exact covering case below.
+  skip-scan's expected entry reads, [statistics.md §6.1](statistics.md)); GiST `gist_descent`, one per
+  bound tested, is `min(table rows, estimated bound pages × default_gist_node_entries)`. Both retain
+  ordinary table-fetch and residual costs outside the exact covering case below.
 - **Covering GIN.** When pricing a complete single-table streaming SELECT
   candidate (§9.1) or reporting its selected plan, use the same structural
   proof as [gin.md §6](gin.md). Assume scalar bindings in those positions

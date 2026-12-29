@@ -315,7 +315,8 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // separators for all GIN leaves (spec/design/gin.md §4.5).
 // v94: a text / bytea / json / jsonpath body in the single-value codec (an array element, a composite
 // field, a constant DEFAULT) is prefixed by a varint length, not a u16.
-pub(crate) const FORMAT_VERSION: u16 = 94;
+// v95: a GiST node holds as many entries as fit its page (spec/design/gist.md §4.1), not four.
+pub(crate) const FORMAT_VERSION: u16 = 95;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]

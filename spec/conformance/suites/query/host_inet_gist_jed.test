@@ -34,12 +34,12 @@ EXPLAIN SELECT id FROM hosts WHERE addr << '10.5.0.0/16'
 Filter
 conjuncts=1
 8
-300
+498
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 8
-284
+482
 
 query ITTII nosort
 EXPLAIN SELECT id FROM hosts WHERE addr <<= '10.5.0.0/16'
@@ -48,12 +48,12 @@ EXPLAIN SELECT id FROM hosts WHERE addr <<= '10.5.0.0/16'
 Filter
 conjuncts=1
 8
-300
+498
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 8
-284
+482
 
 query ITTII nosort
 EXPLAIN SELECT id FROM hosts WHERE addr >> '10.5.1.1'
@@ -62,12 +62,12 @@ EXPLAIN SELECT id FROM hosts WHERE addr >> '10.5.1.1'
 Filter
 conjuncts=1
 8
-300
+498
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 8
-284
+482
 
 query ITTII nosort
 EXPLAIN SELECT id FROM hosts WHERE addr >>= '2001:db8:20::1'
@@ -76,12 +76,12 @@ EXPLAIN SELECT id FROM hosts WHERE addr >>= '2001:db8:20::1'
 Filter
 conjuncts=1
 8
-300
+498
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 8
-284
+482
 
 query ITTII nosort
 EXPLAIN SELECT id FROM hosts WHERE addr && '2001:db8:20::/48'
@@ -90,12 +90,12 @@ EXPLAIN SELECT id FROM hosts WHERE addr && '2001:db8:20::/48'
 Filter
 conjuncts=1
 8
-300
+498
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 8
-284
+482
 
 # = is not one of inet_ops' operators: a full scan.
 query ITTII nosort
@@ -139,12 +139,12 @@ EXPLAIN SELECT id FROM h WHERE live AND a << '10.5.0.0/16'
 Filter
 conjuncts=2
 10
-384
+582
 1
 Scan h
 GiST bound: using h_live; touched=3
 10
-354
+552
 
 # The multi-column index serves a WHERE that constrains both columns, a host and a range component.
 query ITTII nosort
@@ -154,12 +154,12 @@ EXPLAIN SELECT id FROM h WHERE a << '10.5.0.0/16' AND r && int4range(5, 6)
 Filter
 conjuncts=2
 1
-44
+242
 1
 Scan h
 GiST bound: using h_multi; touched=3
 1
-39
+237
 
 query I nosort
 SELECT id FROM h WHERE a << '10.5.0.0/16' AND r && int4range(1, 300) ORDER BY id
@@ -174,17 +174,17 @@ EXPLAIN UPDATE h SET r = int4range(0, 1) WHERE live AND a <<= '10.8.0.0/16'
 Update h
 sets=1
 10
-534
+732
 1
 Filter
 conjuncts=2
 10
-374
+572
 2
 Scan h
 GiST bound: using h_live; touched=2
 10
-354
+552
 
 statement ok
 UPDATE h SET r = int4range(0, 1) WHERE live AND a <<= '10.8.0.0/16'
@@ -201,17 +201,17 @@ EXPLAIN DELETE FROM h WHERE a && '10.9.0.0/16' AND r && int4range(0, 2000)
 Delete h
 -
 1
-59
+257
 1
 Filter
 conjuncts=2
 1
-43
+241
 2
 Scan h
 GiST bound: using h_multi; touched=2
 1
-39
+237
 
 statement ok
 DELETE FROM h WHERE a && '10.9.0.0/16' AND r && int4range(0, 2000)

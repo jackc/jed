@@ -501,8 +501,11 @@ impl TableStore {
             return Ok(tree.clone());
         }
         let entries = self.iter_entries()?;
-        let tree =
-            crate::gist::build_from_leaf_keys(ops, entries.iter().map(|(k, _)| k.as_slice()))?;
+        let tree = crate::gist::build_from_leaf_keys(
+            ops,
+            self.cap.gist_node(),
+            entries.iter().map(|(k, _)| k.as_slice()),
+        )?;
         Ok(Arc::new(tree))
     }
 
@@ -523,7 +526,7 @@ impl TableStore {
                 .expect("GiST edit without a root")
                 .clone()
         };
-        if !tree.edit(key, insert, meter, self.cap.c as i64)? {
+        if !tree.edit(key, insert, meter, self.cap)? {
             return Ok(false);
         }
         self.resident_gist = Some(Arc::new(tree));

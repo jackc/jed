@@ -128,12 +128,12 @@ EXPLAIN SELECT id FROM hosts WHERE addr << network($1)
 Filter
 conjuncts=1
 4
-150
+249
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 4
-138
+237
 
 query ITTII nosort
 EXPLAIN SELECT id FROM hosts WHERE addr << network('10.3.9.9/16')
@@ -142,21 +142,21 @@ EXPLAIN SELECT id FROM hosts WHERE addr << network('10.3.9.9/16')
 Filter
 conjuncts=1
 4
-146
+245
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 4
-138
+237
 
 # params: '10.3.9.9/16'
-# cost: 825
+# cost: 1142
 query I nosort
 SELECT count(*) FROM hosts WHERE addr << network($1)
 ----
 20
 
-# cost: 805
+# cost: 1122
 query I nosort
 SELECT count(*) FROM hosts WHERE addr << network('10.3.9.9/16')
 ----

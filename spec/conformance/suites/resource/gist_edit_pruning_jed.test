@@ -1,31 +1,36 @@
 # Incremental GiST removal (host-types.md §7.1). The layouts extension's
 # band_ops has canonical min/max covers. band_eq_ops has opaque covers.
-# requires: host.types, host.gist_opclass, host.gist_canonical_union, host.int_gist_opclass, host.named_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_multicolumn_index, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.point_lookup, query.where_eq, query.order_by, types.i32, cast.explicit, resource.cost_metering, resource.cost_limit, resource.query_memory
+# requires: host.types, host.gist_opclass, host.gist_canonical_union, host.int_gist_opclass, host.named_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_multicolumn_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.set_returning, dml.update, dml.delete, query.select, query.point_lookup, query.where_eq, query.order_by, types.i32, cast.explicit, resource.cost_metering, resource.cost_limit, resource.query_memory
 # load-extension: layouts
 
 statement ok
 CREATE TABLE b (id i32 PRIMARY KEY, v band64)
 
+# A leaf entry takes 26 bytes: 312 fill the left leaf, and two are left for the right.
 statement ok
-INSERT INTO b VALUES (1,'#1'),(2,'#2'),(3,'#3'),(4,'#4'),(5,'#5')
+INSERT INTO b SELECT i, band64(i) FROM generate_series(1,314) i
 
 statement ok
 CREATE INDEX b_g ON b USING gist(v band_ops)
 
-# Three units for the PK lookup, three to remove the old entry, three to
+# Three units for the PK lookup, four to remove the old entry, four to
 # insert. An unnecessary visit to the left leaf would reach the ceiling.
-# max_cost: 26
-# cost: 25
+# max_cost: 28
+# cost: 27
 statement ok
-UPDATE b SET v='#6' WHERE id=5
+UPDATE b SET v='#315' WHERE id=314
 
 query I nosort
-SELECT id FROM b WHERE v='#6'::band64
+SELECT id FROM b WHERE v='#315'::band64
 ----
-5
+314
 
 statement ok
 DROP INDEX b_g
+
+# An entry of both classes takes 37 bytes, so the left leaf holds 219.
+statement ok
+DELETE FROM b WHERE id > 221
 
 # Either component may disprove containment. The first is opaque, the
 # second rejects [1,3]. A blanket opt-out would visit a third page.
@@ -33,24 +38,24 @@ statement ok
 CREATE INDEX b_pair ON b USING gist(v band_eq_ops, v band_ops)
 
 # max_query_memory_bytes: 16424
-# max_cost: 23
-# cost: 22
+# max_cost: 24
+# cost: 23
 statement ok
-DELETE FROM b WHERE id=5
+DELETE FROM b WHERE id=221
 
 # The remaining right leaf has a single entry. Its first component would
 # reject its own key if the canonical test were applied to the wrong class.
-# cost: 23
+# cost: 24
 statement ok
-DELETE FROM b WHERE id=4
+DELETE FROM b WHERE id=220
 
 # A single visit to the promoted leaf.
 # cost: 20
 statement ok
-DELETE FROM b WHERE id=3
+DELETE FROM b WHERE id=219
 
 query I nosort
-SELECT id FROM b ORDER BY id
+SELECT id FROM b WHERE id > 216 ORDER BY id
 ----
-1
-2
+217
+218

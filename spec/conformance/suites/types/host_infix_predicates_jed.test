@@ -130,12 +130,12 @@ EXPLAIN SELECT id FROM b WHERE v ~ 1
 Filter
 conjuncts=1
 4
-146
+245
 1
 Scan b
 GiST bound: using b_v; touched=2
 4
-138
+237
 
 query I nosort
 SELECT id FROM b WHERE v ~ 1 ORDER BY id
@@ -151,12 +151,12 @@ EXPLAIN SELECT id FROM b WHERE v ~~ 1
 Filter
 conjuncts=1
 4
-146
+245
 1
 Scan b
 GiST bound: using b_v; touched=2
 4
-138
+237
 
 query I nosort
 SELECT id FROM b WHERE v ~~ 1 ORDER BY id

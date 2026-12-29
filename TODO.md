@@ -173,6 +173,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on, needs decisions:_ `DEFERRABLE` constraints and `SET CONSTRAINTS` — designed in
     [deferrable-constraints.md](spec/design/deferrable-constraints.md); §9 lists the four questions
     (deferrable primary key, pending-set granularity, which meter pays at COMMIT, worth it now).
+  - [ ] _follow-on:_ store a scalar leaf bound once instead of as `[v, v]` (a format change), and merge
+    sparse nodes after removals ([gist.md §4.1](spec/design/gist.md)). _(size: M)_
   - [ ] _follow-on:_ a multi-column GiST read that leaves a key column unconstrained (NULL leaf
     components, a format change) and a multi-column index-nested-loop sibling bound (gist.md §5.2,
     §11).

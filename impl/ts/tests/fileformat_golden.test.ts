@@ -496,10 +496,10 @@ function ginGapTableDB(): Engine {
   return db;
 }
 
-// gistRangeTableDB has a GiST index over an i32range column (kind 2, v20 — spec/design/gist.md GX1):
-// pins the index_kind = 2 byte and the persisted R-tree (page types 5/6). 6 bounded [) ranges + one
-// empty range force a median split at GIST_FANOUT = 4, so the on-disk tree is two levels (an interior
-// root over two leaves). Row 8's NULL range is not indexed. Mirrors the Ruby reference GIST_RANGE_TABLE.
+// gistRangeTableDB has a GiST index over an i32range column (kind 2, v20 — spec/design/gist.md
+// GX1): pins the index_kind = 2 byte and the persisted R-tree (page types 5/6). 6 bounded [) ranges
+// + one empty range and 90 more rows take several levels. Row
+// 8's NULL range is not indexed. Mirrors the Ruby reference GIST_RANGE_TABLE.
 function gistRangeTableDB(): Engine {
   const db = goldenDb();
   run(db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
@@ -507,15 +507,19 @@ function gistRangeTableDB(): Engine {
     db,
     "INSERT INTO t VALUES (1, '[1,5)'), (2, '[10,20)'), (3, '[3,8)'), (4, '[100,200)'), (5, '[50,60)'), (6, '[15,25)'), (7, 'empty'), (8, NULL)",
   );
+  run(
+    db,
+    "INSERT INTO t SELECT g::i32, i32range(g::i32 * 10, g::i32 * 10 + 5) FROM generate_series(101, 190) g",
+  );
   run(db, "CREATE INDEX t_r_gist ON t USING gist (r)");
   return db;
 }
 
-// gistScalarTableDB has a GiST index over a SCALAR i32 column — the scalar `=` opclass (kind 2, v20 —
-// spec/design/gist.md GX2): pins the scalar bounding-key bytes ([min,max] over the order-preserving key
-// encoding, distinguished from a range bound by the column's catalog type). 8 rows with duplicate room
-// numbers force a median split at GIST_FANOUT = 4, so the on-disk tree is two levels. Row 9's NULL is
-// not indexed. Mirrors the Ruby reference GIST_SCALAR_TABLE.
+// gistScalarTableDB has a GiST index over a SCALAR i32 column — the scalar `=` opclass (kind 2, v20
+// — spec/design/gist.md GX2): pins the scalar bounding-key bytes ([min,max] over the
+// order-preserving key encoding, distinguished from a range bound by the column's catalog type). 8
+// rows with duplicate room numbers and 90 more rows take several levels. Row 9's NULL is not
+// indexed. Mirrors the Ruby reference GIST_SCALAR_TABLE.
 function gistScalarTableDB(): Engine {
   const db = goldenDb();
   run(db, "CREATE TABLE t (id i32 PRIMARY KEY, room i32)");
@@ -523,6 +527,7 @@ function gistScalarTableDB(): Engine {
     db,
     "INSERT INTO t VALUES (1, 10), (2, 20), (3, 10), (4, 30), (5, 20), (6, 40), (7, 10), (8, 50), (9, NULL)",
   );
+  run(db, "INSERT INTO t SELECT g::i32, (g % 5)::i32 * 10 FROM generate_series(101, 190) g");
   run(db, "CREATE INDEX t_room_gist ON t USING gist (room)");
   return db;
 }
@@ -539,8 +544,9 @@ function gistExpressionTableDB(): Engine {
 // gistExcludeTableDB has an EXCLUDE constraint (v21 — spec/design/gist.md §7/§8, GX3): pins the
 // per-table exclusion catalog list (name + backing index name + the (column, operator) element
 // vector) AND a MULTI-COLUMN GiST index whose leaf bound is a scalar [min,max] room component
-// concatenated with a range during component. 7 indexed rows force a median split at GIST_FANOUT = 4.
-// Row 8's NULL room is exempt (not indexed). Mirrors the Ruby reference GIST_EXCLUDE_TABLE.
+// concatenated with a range during component. 7 indexed rows fill it with a bulk build and 90 more
+// edit it row by row. Row 8's NULL room is exempt (not indexed). Mirrors the Ruby reference
+// GIST_EXCLUDE_TABLE.
 function gistExcludeTableDB(): Engine {
   const db = goldenDb();
   run(
@@ -553,6 +559,11 @@ function gistExcludeTableDB(): Engine {
     "INSERT INTO booking VALUES (1, 101, '[10,20)'), (2, 101, '[20,30)'), " +
       "(3, 102, '[10,20)'), (4, 102, '[30,40)'), (5, 103, '[10,20)'), " +
       "(6, 104, '[50,60)'), (7, 105, '[1,5)'), (8, NULL, '[10,20)')",
+  );
+  run(
+    db,
+    "INSERT INTO booking SELECT g::i32, 100 + (g * 7 % 4)::i32, i32range((g * 37 % 90)::i32 * 10 + 100, " +
+      "(g * 37 % 90)::i32 * 10 + 105) FROM generate_series(101, 190) g",
   );
   return db;
 }

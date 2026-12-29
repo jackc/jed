@@ -8,7 +8,7 @@
 # clock: 1700000000000000
 open w1 write
 on w1 CREATE TABLE spans (id i32 PRIMARY KEY, r i32range)
-on w1 INSERT INTO spans SELECT i, i32range(i,i+4) FROM generate_series(1,96) s(i)
+on w1 INSERT INTO spans SELECT i, i32range(i,i+4) FROM generate_series(1,1500) s(i)
 on w1 CREATE INDEX spans_r ON spans USING gist(r)
 commit w1
 reopen

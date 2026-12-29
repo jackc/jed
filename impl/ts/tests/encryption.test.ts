@@ -710,7 +710,7 @@ test("compaction and rekey preserve a functional GiST under a stale named class"
   const original = { environment: env(1), skipFsync: true };
   let db = createDatabase(path, { ...original, pageSize: PAGE });
   exec(db, "CREATE TABLE items (id i32 PRIMARY KEY, v i32)");
-  exec(db, "INSERT INTO items SELECT i,i FROM generate_series(1,300) s(i)");
+  exec(db, "INSERT INTO items SELECT i,i FROM generate_series(1,3000) s(i)");
   exec(db, "CREATE INDEX projected ON items USING gist (band64(v) copy_ops)");
   db.close();
 
@@ -727,8 +727,8 @@ test("compaction and rekey preserve a functional GiST under a stale named class"
       .some((v) => v.kind === "text" && v.text.includes("GiST bound: using projected")),
   );
   assert.deepEqual(rows(db, probe), [[{ kind: "int", int: 12n }]]);
-  exec(db, "INSERT INTO items VALUES (301,12)");
-  assert.deepEqual(rows(db, probe), [[{ kind: "int", int: 12n }], [{ kind: "int", int: 301n }]]);
+  exec(db, "INSERT INTO items VALUES (3001,12)");
+  assert.deepEqual(rows(db, probe), [[{ kind: "int", int: 12n }], [{ kind: "int", int: 3001n }]]);
   const report = db.integrityCheck("main", { level: "full" });
   assert.deepEqual([report.findings, report.skipped], [[], []]);
   db.close();

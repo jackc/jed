@@ -1060,7 +1060,7 @@ gist_opclass {
 - **`union(a, b)`** must cover both: every value whose leaf key is under `a` or `b` must be under
   the result, in the sense `consistent` uses.
 - **The tree is jed's.** The bound order is the bound's **bytes** (the scalar `=` opclass rule,
-  [gist.md §4](gist.md)); `penalty` is jed's merged-bytes rule and `picksplit` its median split
+  [gist.md §4](gist.md)); `penalty` is jed's merged-bytes rule and `picksplit` its even split by bytes
   ([gist.md §3/§4.1](gist.md)), both computed through the host `union`. The same index edit history and host routines yield the
   same tree across cores. During removal, host covers are opaque unless the selected
   class declares the stronger guarantee below.
@@ -1092,9 +1092,10 @@ gist_opclass {
 ### 7.1 Bound bytes
 
 A host component bound is `u16 len ‖ bytes` — self-delimiting, so it composes in a multi-column
-bound ([gist.md §5.2](gist.md)) like any component. A row whose leaf bound is longer than 1024 bytes is
-`54000` *index row size N exceeds maximum 1024 for index* at the write (the page must hold a node of
-`GIST_FANOUT` entries). A `union` must return a bound no longer than the longer of its inputs — the
+bound ([gist.md §5.2](gist.md)) like any component. A row whose leaf bound is too long for a node to
+hold two covers is `54000` *index row size N exceeds maximum M for index* at the write
+([gist.md §4.1](gist.md): 4044 bytes for a one-column index at the default page size). A `union` must
+return a bound no longer than the longer of its inputs — the
 host's obligation, which inet_ops meets (a union is a common prefix).
 
 **Canonical union.** A class may promise that for every nonempty subtree cover

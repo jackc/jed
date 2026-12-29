@@ -661,3 +661,43 @@ fn exclude_file_backed_round_trip() {
         );
     }
 }
+
+/// A row whose storage key leaves no room for its leaf entry is refused on every path that adds an
+/// entry: a bulk build, an edit of an established tree, and `CREATE INDEX` (gist.md §4.1). The corpus
+/// has no setting for the page size.
+#[test]
+fn an_entry_longer_than_a_node_is_refused() {
+    let database = Database::create_memory(MemoryOptions {
+        page_size: 256,
+        ..MemoryOptions::default()
+    })
+    .unwrap();
+    let mut db = database.session(SessionOptions::default());
+    let insert = |last: u32, length: usize| {
+        format!(
+            "INSERT INTO t SELECT repeat('k', {}) || g, int4range(g, g + 2) \
+             FROM generate_series(1, {last}) g",
+            length - 1
+        )
+    };
+    let longest = 185;
+    run(&mut db, "CREATE TABLE t (id text PRIMARY KEY, r int4range)");
+    run(&mut db, "CREATE INDEX t_r ON t USING gist (r)");
+    assert_eq!(err_code(&mut db, &insert(9, longest + 1)), "54000");
+    run(&mut db, &insert(9, longest));
+    assert_eq!(err_code(&mut db, &insert(9, longest + 1)), "54000");
+    run(&mut db, &insert(9, longest - 1));
+    run(&mut db, "DROP INDEX t_r");
+    run(&mut db, &insert(1, longest + 1));
+    let create = "CREATE INDEX t_r ON t USING gist (r)";
+    assert_eq!(err_code(&mut db, create), "54000");
+    run(
+        &mut db,
+        &format!("DELETE FROM t WHERE length(id) > {longest}"),
+    );
+    run(&mut db, create);
+    let report = database
+        .integrity_check("main", &Default::default())
+        .unwrap();
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}

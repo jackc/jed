@@ -33,12 +33,12 @@ EXPLAIN SELECT id FROM readings WHERE band_near(v,'#20'::band64,1::f32)
 Filter
 conjuncts=1
 7
-254
+353
 1
 Scan readings
 GiST bound: using by_band; touched=2
 7
-240
+339
 
 query I nosort
 SELECT id FROM readings WHERE band_near(v,'#20'::band64,1::f32) ORDER BY id
@@ -111,12 +111,12 @@ EXPLAIN SELECT id FROM readings WHERE live AND band_near('#20'::band64,band64(id
 Filter
 conjuncts=3
 1
-42
+141
 1
 Scan readings
 GiST bound: using grouped; touched=3
 1
-36
+135
 
 query I nosort
 SELECT id FROM readings WHERE live AND band_near('#20'::band64,band64(id),2::f64) AND k=0 ORDER BY id
@@ -133,12 +133,12 @@ EXPLAIN SELECT id FROM readings WHERE band_lt(v,'#3'::band64)
 Filter
 conjuncts=1
 7
-254
+353
 1
 Scan readings
 GiST bound: using by_band; touched=2
 7
-240
+339
 
 query I nosort
 SELECT id FROM readings WHERE band_lt(v,'#3'::band64) ORDER BY id

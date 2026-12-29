@@ -48,7 +48,7 @@ EXPLAIN SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON band_near(s.v,p.q,
 Nested Loop
 left; on:conjuncts=1
 35
-1276
+1771
 1
 Scan probes
 Full scan; touched=3
@@ -58,7 +58,7 @@ Full scan; touched=3
 Scan samples
 Index-nested-loop GiST bound: using band_idx; touched=2
 35
-1200
+1695
 
 query II nosort
 SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON band_near(s.v,p.q,p.r) ORDER BY p.id,s.id
@@ -146,7 +146,7 @@ EXPLAIN SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON s.v ~= p.b
 Nested Loop
 left; on:conjuncts=1
 35
-1276
+1771
 1
 Scan probes
 Full scan; touched=2
@@ -156,7 +156,7 @@ Full scan; touched=2
 Scan samples
 Index-nested-loop GiST bound: using band_idx; touched=2
 35
-1200
+1695
 
 query I nosort
 SELECT count(*) FROM probes p JOIN samples s ON s.v ~= p.b
@@ -190,7 +190,7 @@ EXPLAIN SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON p.q = band64(s.id)
 Nested Loop
 left; on:conjuncts=1
 35
-1311
+1806
 1
 Scan probes
 Full scan; touched=2
@@ -200,7 +200,7 @@ Full scan; touched=2
 Scan samples
 Index-nested-loop GiST bound: using calc_eq; touched=1
 35
-1200
+1695
 
 query II nosort
 SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON p.q = band64(s.id) ORDER BY p.id
@@ -259,7 +259,7 @@ EXPLAIN SELECT d.addr,n.id FROM destinations d LEFT JOIN networks n ON d.addr <<
 Nested Loop
 left; on:conjuncts=1
 18
-658
+955
 1
 Scan destinations
 Full scan; touched=1
@@ -269,7 +269,7 @@ Full scan; touched=1
 Scan networks
 Index-nested-loop GiST bound: using nets; touched=2
 18
-618
+915
 
 query I nosort
 SELECT n.id FROM destinations d JOIN networks n ON d.addr <<= n.net ORDER BY n.id
@@ -302,12 +302,12 @@ EXPLAIN SELECT r.id FROM targets p CROSS JOIN targets t LEFT JOIN readings r ON 
 Filter
 conjuncts=1
 6
-448
+844
 1
 Nested Loop
 left; on:conjuncts=1
 12
-442
+838
 2
 Nested Loop
 cross
@@ -327,7 +327,7 @@ Full scan
 Scan readings
 Index-nested-loop GiST bound: using live_idx; touched=3
 12
-416
+812
 
 query I nosort
 SELECT count(*) FROM targets p CROSS JOIN targets t LEFT JOIN readings r ON band_near(r.v,p.q,1::f64) WHERE r.live

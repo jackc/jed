@@ -39,14 +39,14 @@ EXPLAIN SELECT id FROM f WHERE x = 1.5
 Filter
 conjuncts=1
 1
-38
+105
 1
 Scan f
 GiST bound: using f_x_gist; touched=2
 1
-36
+103
 
-# cost: 75
+# cost: 80
 query I nosort
 SELECT id FROM f WHERE x = 1.5 ORDER BY id
 ----
@@ -136,14 +136,14 @@ EXPLAIN SELECT id FROM iv WHERE d = '1 month'
 Filter
 conjuncts=1
 1
-38
+104
 1
 Scan iv
 GiST bound: using iv_d_gist; touched=2
 1
-36
+102
 
-# cost: 112
+# cost: 115
 query IT nosort
 SELECT id, d FROM iv WHERE d = '1 month' ORDER BY id
 ----

@@ -1,0 +1,129 @@
+# GiST nodes hold as many entries as fit their page (spec/design/gist.md §4.1), and an insert goes to the
+# child whose cover grows least (§3). The costs pin the tree: a probe charges each node it visits and each
+# bound it tests, so a tree that overlapped would cost more. Costs and the size limit are jed's own.
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_scalar_index, ddl.reindex, query.gist_scan, query.gist_scalar_scan, query.set_returning, query.aggregates, query.select, query.order_by, query.where_eq, dml.insert, dml.insert_select, dml.update, dml.delete, types.i32, types.i64, types.range, func.range_constructors, func.range_operators, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, r int4range, k i32)
+
+statement ok
+CREATE INDEX t_r ON t USING gist (r)
+
+statement ok
+CREATE INDEX t_k ON t USING gist (k)
+
+# The first row makes each index a tree, so the rest are inserted one by one, in scattered key order.
+statement ok
+INSERT INTO t VALUES (0, '[0,5)', 0)
+
+statement ok
+INSERT INTO t SELECT g, int4range((g::i64 * 7919 % 5003 * 10)::i32, (g::i64 * 7919 % 5003 * 10)::i32 + 5), g % 25 FROM generate_series(1, 5000) g
+
+# cost: 366
+query I nosort
+SELECT id FROM t WHERE r && int4range(25002, 25003)
+----
+3796
+
+# cost: 8023
+query I nosort
+SELECT count(*) FROM t WHERE k = 7
+----
+200
+
+# Ranges without an upper end, and empty ones, join the same tree.
+statement ok
+INSERT INTO t SELECT g, int4range(g, NULL), -1 FROM generate_series(6001, 6020) g
+
+statement ok
+INSERT INTO t SELECT g, 'empty'::int4range, NULL FROM generate_series(6021, 6040) g
+
+query I nosort
+SELECT id FROM t WHERE r && int4range(60000, 60001) AND id < 6004 ORDER BY id
+----
+6001
+6002
+6003
+
+query I nosort
+SELECT count(*) FROM t WHERE r @> int4range(25001, 25002)
+----
+21
+
+# The bulk build of the same rows.
+statement ok
+REINDEX INDEX t_r
+
+# cost: 1774
+query I nosort
+SELECT count(*) FROM t WHERE r @> int4range(25001, 25002)
+----
+21
+
+# Removals leave the remaining nodes in place.
+statement ok
+DELETE FROM t WHERE id % 3 <> 0
+
+query I nosort
+SELECT count(*) FROM t WHERE r && int4range(0, 60000)
+----
+1673
+
+query I nosort
+SELECT count(*) FROM t WHERE k = 7
+----
+66
+
+statement ok
+UPDATE t SET r = int4range(id, id + 1), k = 3
+
+query I nosort
+SELECT id FROM t WHERE r && int4range(4000, 4004) ORDER BY id
+----
+4002
+
+query I nosort
+SELECT count(*) FROM t WHERE k = 3 AND id > 4000
+----
+346
+
+statement ok
+DELETE FROM t
+
+query I nosort
+SELECT count(*) FROM t WHERE r && int4range(0, 60000)
+----
+0
+
+# An interior node must hold two covers. A cover can pair the longer ends of two rows, so a row's longer end
+# counts twice.
+statement ok
+CREATE TABLE n (id i32 PRIMARY KEY, r numrange)
+
+statement ok
+CREATE INDEX n_r ON n USING gist (r)
+
+statement ok
+INSERT INTO n VALUES (1, numrange(1, repeat('9', 4000)::numeric))
+
+statement error 54000
+INSERT INTO n VALUES (2, numrange(1, repeat('9', 4100)::numeric))
+
+statement error 54000
+INSERT INTO n VALUES (2, numrange(1, repeat('9', 9000)::numeric))
+
+query I nosort
+SELECT id FROM n WHERE r && numrange(5, 6)
+----
+1
+
+statement ok
+INSERT INTO n SELECT g, numrange(-(repeat('9', 4000)::numeric), g) FROM generate_series(2, 40) g
+
+statement ok
+DELETE FROM n WHERE id = 1
+
+query I nosort
+SELECT count(*) FROM n WHERE r && numrange(1, 20)
+----
+39

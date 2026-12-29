@@ -8,7 +8,7 @@
         "findings": [],
         "truncated": false,
         "skipped": [],
-        "pages": 44,
+        "pages": 19,
         "rows": 42
       }
     },
@@ -22,12 +22,12 @@
             "database": "main",
             "object": "u_span_gist",
             "page": null,
-            "key": "8000000a"
+            "key": "8000001c"
           }
         ],
         "truncated": false,
         "skipped": [],
-        "pages": 44,
+        "pages": 19,
         "rows": 42
       }
     }

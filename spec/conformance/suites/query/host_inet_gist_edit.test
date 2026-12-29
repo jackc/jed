@@ -1,6 +1,6 @@
-# IPv4 and IPv6 occupy disjoint children in each five-row tree. Removing
-# the last row visits only the root and right leaf of each index.
-# requires: host.types, host.operators, host.gist_opclass, host.gist_canonical_union, ddl.create_table, ddl.primary_key, ddl.gist_index, query.gist_scan, query.point_lookup, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.where_eq, query.order_by, types.i32, resource.cost_metering
+# The IPv4 rows fill the first leaves of each index, and the two IPv6 rows end up in
+# the last one. Removing an IPv6 row visits only the root and that leaf.
+# requires: host.types, host.operators, host.gist_opclass, host.gist_canonical_union, ddl.create_table, ddl.primary_key, ddl.gist_index, query.gist_scan, query.point_lookup, dml.insert, dml.insert_multi_row, dml.insert_select, query.set_returning, expr.text_concat, cast.explicit, dml.delete, query.select, query.where_eq, query.order_by, types.i32, resource.cost_metering
 # load-extension: inet
 
 statement ok
@@ -15,13 +15,18 @@ INSERT INTO networks VALUES
   (5,'2001:db8:2::b/63','2001:db8:2::/63')
 
 statement ok
+INSERT INTO networks
+  SELECT g, ('10.' || g / 250 || '.' || g % 250 || '.1/24')::inet, ('10.' || g / 250 || '.' || g % 250 || '.0/24')::cidr
+  FROM generate_series(1001, 2200) g
+
+statement ok
 CREATE INDEX addr_g ON networks USING gist(addr inet_ops)
 
 statement ok
 CREATE INDEX net_g ON networks USING gist(net inet_ops)
 
-# PK lookup costs 3. Each index adds 2 page reads and 1 descent.
-# cost: 25
+# PK lookup costs 3. Each index adds 2 page reads and a descent over its root's entries.
+# cost: 62
 statement ok
 DELETE FROM networks WHERE id=5
 
@@ -30,8 +35,7 @@ SELECT id FROM networks WHERE addr && '2001:db8::/32' ORDER BY id
 ----
 4
 
-# Both root collapses add a promotion visit.
-# cost: 27
+# cost: 62
 statement ok
 DELETE FROM networks WHERE id=4
 

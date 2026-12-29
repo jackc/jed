@@ -27,20 +27,25 @@ package jed
 import (
 	"bytes"
 	"encoding/binary"
-	"sort"
+	"fmt"
+	"slices"
 )
 
-// gistFanout is the maximum entries per GiST node (gist.md §4.1); the (N+1)-th triggers a median
-// picksplit. A pinned cross-core constant.
-const gistFanout = 4
+// A node holds as many entries as fit gistNodeCap (gist.md §4.1), the payload of an encrypted page with
+// every child pointer counted at its encrypted width. A plaintext tree therefore has the shape of its
+// encrypted copy, and a rekey can rewrite it node for node.
+const gistChildPtr = 4 + cryptoTagLen
 
-// An empty tree has no root page. Bound counts before allocating or walking entries.
-func checkGistItemCount(n uint32) error {
-	if n == 0 || n > gistFanout {
-		return newError(DataCorrupted, "invalid GiST node fanout")
+func (c pageCap) gistNodeCap() int {
+	if c.encrypted() {
+		return c.c
 	}
-	return nil
+	return c.c - cryptoReserve
 }
+
+// gistMaxCover is the longest covering bound an interior entry may hold: two entries fit any node, so
+// every level of a tree is smaller than the one below it.
+func gistMaxCover(nodeCap int) int { return nodeCap/2 - 2 - gistChildPtr }
 
 // GiST page types (gist.md §4.1, format.md *Page header*).
 const (
@@ -151,6 +156,20 @@ func (op gistOpclass) encodeComp(b gistBound) []byte {
 	return out
 }
 
+// compSize is len(encodeComp(b)).
+func (op gistOpclass) compSize(b gistBound) int {
+	if op.host != nil {
+		return 2 + len(b.hb)
+	}
+	if !op.scalar {
+		if b.rng.Empty {
+			return 1
+		}
+		return 1 + gistEndSize(op.elem, b.rng.Lower) + gistEndSize(op.elem, b.rng.Upper)
+	}
+	return 4 + len(b.smin) + len(b.smax)
+}
+
 // readComp reads one self-delimiting component bound starting at *pos, advancing it past the bound.
 func (op gistOpclass) readComp(buf []byte, pos *int) (gistBound, error) {
 	if op.host != nil {
@@ -203,17 +222,16 @@ func encodeBoundTuple(ops []gistOpclass, bound []gistBound) []byte {
 	return out
 }
 
-// readBoundTuple reads a whole tuple bound (one component per opclass) starting at *pos.
-func readBoundTuple(ops []gistOpclass, buf []byte, pos *int) ([]gistBound, error) {
-	bound := make([]gistBound, len(ops))
+// readBoundTuple reads a whole tuple bound (one component per opclass) starting at *pos into bound.
+func readBoundTuple(ops []gistOpclass, buf []byte, pos *int, bound []gistBound) error {
 	for i := range ops {
 		b, err := ops[i].readComp(buf, pos)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		bound[i] = b
 	}
-	return bound, nil
+	return nil
 }
 
 // gistCompTotalCmp is the canonical total order over one component bound (gist.md §3): rangeTotalCmp
@@ -241,33 +259,54 @@ func gistTupleCmp(a, b []gistBound) int {
 	return 0
 }
 
-// gistCompUnion is the covering union of two component bounds — the convex-hull merge for ranges; the
-// componentwise [min(min), max(max)] (byte-wise, the order-preserving key order) for scalars.
-func gistCompUnion(a, b gistBound) gistBound {
-	if a.host != nil {
-		return gistBound{host: a.host, hb: a.host.union(a.hb, b.hb)}
-	}
-	if a.rng != nil {
-		return gistBound{rng: mustUnion(a.rng, b.rng)}
-	}
-	min := a.smin
-	if bytes.Compare(b.smin, min) < 0 {
-		min = b.smin
-	}
-	max := a.smax
-	if bytes.Compare(b.smax, max) > 0 {
-		max = b.smax
-	}
-	return gistBound{smin: min, smax: max}
+// gistCover accumulates the covering union of component bounds without allocating per bound: the
+// convex hull for ranges, [min(min), max(max)] over the key bytes for scalars, the class's union for a
+// host type.
+type gistCover struct {
+	gistBound
+	hull RangeVal // the union when rng is set
 }
 
-// gistTupleUnion is the componentwise covering union of two tuple bounds.
-func gistTupleUnion(a, b []gistBound) []gistBound {
-	out := make([]gistBound, len(a))
-	for i := range a {
-		out[i] = gistCompUnion(a[i], b[i])
+func (c *gistCover) start(b gistBound) {
+	c.gistBound = b
+	if b.rng != nil {
+		c.hull = *b.rng
 	}
-	return out
+}
+
+func (c *gistCover) add(b gistBound) {
+	switch {
+	case c.host != nil:
+		c.hb = c.host.union(c.hb, b.hb)
+	case c.rng != nil:
+		switch r := b.rng; {
+		case r.Empty:
+		case c.hull.Empty:
+			c.hull = *r
+		default:
+			if cmpBound(r.Lower, r.LowerInc, c.hull.Lower, c.hull.LowerInc, true) < 0 {
+				c.hull.Lower, c.hull.LowerInc = r.Lower, r.LowerInc
+			}
+			if cmpBound(r.Upper, r.UpperInc, c.hull.Upper, c.hull.UpperInc, false) > 0 {
+				c.hull.Upper, c.hull.UpperInc = r.Upper, r.UpperInc
+			}
+		}
+	default:
+		if bytes.Compare(b.smin, c.smin) < 0 {
+			c.smin = b.smin
+		}
+		if bytes.Compare(b.smax, c.smax) > 0 {
+			c.smax = b.smax
+		}
+	}
+}
+
+func (c *gistCover) bound() gistBound {
+	if c.rng == nil {
+		return c.gistBound
+	}
+	r := c.hull
+	return gistBound{rng: &r}
 }
 
 type gistLeafEntry struct {
@@ -301,100 +340,183 @@ func newGistTree() *gistTree { return &gistTree{root: &gistNode{leaf: true}, len
 
 func (t *gistTree) isEmpty() bool { return t.len == 0 }
 
-// mustUnion is rangeUnion(a, b, strict=false) — the convex hull, which never errors.
-func mustUnion(a, b *RangeVal) *RangeVal {
-	u, err := rangeUnion(a, b, false)
-	if err != nil {
-		panic("range_merge is total")
-	}
-	return u
-}
-
 // search is the consistent-descent search: every storage key whose row satisfies the per-column
 // query under the matching per-column strategy (a conjunction — descend iff EVERY component is
 // consistent; recheck the exact operators at the leaf). query and strats are one entry per indexed
-// column. Returns (storage keys, nodesVisited, interiorVisited) — nodesVisited (interior + leaf) is
-// the page_read charge, interiorVisited the gist_descent charge (gist.md §9).
-func (t *gistTree) search(query []gistQuery, strats []gistStrategy, meter *costMeter) (out [][]byte, nodes, interior int, err error) {
+// column. Returns the storage keys, the nodes visited (the page_read charge) and the entry bounds
+// tested in them (the gist_descent charge, gist.md §9).
+func (t *gistTree) search(query []gistQuery, strats []gistStrategy, meter *costMeter) (out [][]byte, nodes, tested int, err error) {
 	probe := newGistProbe(meter)
 	defer probe.charge.releaseAll()
-	err = gistSearchNode(t.root, query, strats, &out, &nodes, &interior, &probe)
+	err = gistSearchNode(t.root, query, strats, &out, &nodes, &tested, &probe)
 	return
 }
 
-// gistChooseChild picks the child to descend on insert: the one whose union, merged with the new
-// entry, has the lexicographically-smallest serialized bound bytes; ties keep the lower slot
-// (penalty).
-func gistChooseChild(children []gistChildEntry, ops []gistOpclass, bound []gistBound) int {
+// gistCandidate is a child's cover merged with a new entry, one column of it.
+type gistCandidate struct {
+	covers bool // the cover holds the entry already
+	merged gistCover
+}
+
+// cmp orders one column of two candidates, the better child first (gist.md §3): a cover that needs no
+// growth, then the tighter merged cover. Tighter is the greater lower end, then the lesser upper end;
+// for a host class, the greater union bytes.
+func (a *gistCandidate) cmp(b *gistCandidate) int {
+	if a.covers != b.covers {
+		if a.covers {
+			return -1
+		}
+		return 1
+	}
+	x, y := &a.merged, &b.merged
+	switch {
+	case x.host != nil:
+		return bytes.Compare(y.hb, x.hb)
+	case x.rng != nil:
+		if x.hull.Empty || y.hull.Empty {
+			return rangeTotalCmp(&x.hull, &y.hull)
+		}
+		if c := cmpBound(y.hull.Lower, y.hull.LowerInc, x.hull.Lower, x.hull.LowerInc, true); c != 0 {
+			return c
+		}
+		return cmpBound(x.hull.Upper, x.hull.UpperInc, y.hull.Upper, y.hull.UpperInc, false)
+	}
+	if c := bytes.Compare(y.smin, x.smin); c != 0 {
+		return c
+	}
+	return bytes.Compare(x.smax, y.smax)
+}
+
+func (c *gistCandidate) set(cover, entry gistBound) {
+	c.merged.start(cover)
+	c.merged.add(entry)
+	switch {
+	case cover.host != nil:
+		c.covers = bytes.Equal(c.merged.hb, cover.hb)
+	case cover.rng != nil:
+		c.covers = rangeContains(cover.rng, entry.rng)
+	default:
+		c.covers = bytes.Compare(cover.smin, entry.smin) <= 0 && bytes.Compare(entry.smax, cover.smax) <= 0
+	}
+}
+
+// gistChooseChild picks the child to descend on insert, comparing the candidates column by column.
+// Ties take the higher slot, where a split puts its new sibling: a run of equal bounds then grows at
+// its end.
+func gistChooseChild(children []gistChildEntry, bound []gistBound) int {
 	best := 0
-	var bestKey []byte
+	cands := make([]gistCandidate, 2*len(bound))
+	top, next := cands[:len(bound)], cands[len(bound):]
 	for i := range children {
-		key := encodeBoundTuple(ops, gistTupleUnion(children[i].bound, bound))
-		if bestKey == nil || bytes.Compare(key, bestKey) < 0 {
+		c := 0
+		for k := range bound {
+			next[k].set(children[i].bound[k], bound[k])
+			if c == 0 && i > 0 {
+				c = next[k].cmp(&top[k])
+			}
+		}
+		if c <= 0 {
 			best = i
-			bestKey = key
+			top, next = next, top
 		}
 	}
 	return best
 }
 
-// gistSplitIfOverflow splits an over-fan-out node at the median (entries already in canonical order)
-// and returns the new right sibling; otherwise nil.
-func gistSplitIfOverflow(node *gistNode) *gistChildEntry {
-	if node.leaf {
-		if len(node.entries) <= gistFanout {
-			return nil
-		}
-		mid := (len(node.entries) + 1) / 2 // ceil(n/2)
-		right := &gistNode{leaf: true, entries: append([]gistLeafEntry(nil), node.entries[mid:]...)}
-		node.entries = node.entries[:mid]
-		return &gistChildEntry{bound: gistNodeUnion(right), node: right}
-	}
-	if len(node.children) <= gistFanout {
-		return nil
-	}
-	mid := (len(node.children) + 1) / 2
-	right := &gistNode{leaf: false, children: append([]gistChildEntry(nil), node.children[mid:]...)}
-	node.children = node.children[:mid]
-	return &gistChildEntry{bound: gistNodeUnion(right), node: right}
+// size is the bytes an entry takes in its page, a child pointer at its encrypted width.
+func (e *gistLeafEntry) size(ops []gistOpclass) int {
+	return 4 + gistTupleSize(ops, e.bound) + len(e.skey)
 }
 
-// gistNodeUnion is the covering union of a node's entries (the convex-hull merge — never errors).
+func (e *gistChildEntry) size(ops []gistOpclass) int {
+	return 2 + gistTupleSize(ops, e.bound) + gistChildPtr
+}
+
+func gistTupleSize(ops []gistOpclass, bound []gistBound) int {
+	n := 0
+	for i := range ops {
+		n += ops[i].compSize(bound[i])
+	}
+	return n
+}
+
+func (n *gistNode) sizes(ops []gistOpclass) (sizes []int, total int) {
+	sizes = make([]int, 0, len(n.entries)+len(n.children))
+	for i := range n.entries {
+		sizes = append(sizes, n.entries[i].size(ops))
+	}
+	for i := range n.children {
+		sizes = append(sizes, n.children[i].size(ops))
+	}
+	for _, s := range sizes {
+		total += s
+	}
+	return sizes, total
+}
+
+// slice is the node of entries [from, to).
+func (n *gistNode) slice(from, to int) *gistNode {
+	if n.leaf {
+		return &gistNode{leaf: true, entries: slices.Clone(n.entries[from:to])}
+	}
+	return &gistNode{children: slices.Clone(n.children[from:to])}
+}
+
+// split divides an overfull node into nodes that fit, in slot order; the first keeps this node's origin
+// (gist.md §4.1, the split point of format.md's "Fan-out"). lastEdit marks a new last entry on the tree's
+// right edge: the left node then stays full. Otherwise the halves are even.
+func (n *gistNode) split(ops []gistOpclass, nodeCap int, lastEdit bool) []*gistNode {
+	sizes, right := n.sizes(ops)
+	if right <= nodeCap {
+		return []*gistNode{n}
+	}
+	var out []*gistNode
+	at := 0
+	// A lone entry stays: only a damaged file holds one over nodeCap.
+	for right > nodeCap && at < len(sizes)-1 {
+		// m entries go left: at least one, and as many as leave the rest one.
+		total, left, m := right, 0, 0
+		for at+m < len(sizes)-1 {
+			next := left + sizes[at+m]
+			if m > 0 && (next > nodeCap || (!lastEdit && 2*left >= total && total-left <= nodeCap)) {
+				break
+			}
+			left = next
+			m++
+		}
+		out = append(out, n.slice(at, at+m))
+		at += m
+		right -= left
+	}
+	out = append(out, n.slice(at, len(sizes)))
+	out[0].origin = n.origin
+	return out
+}
+
+// gistNodeUnion is the covering union of a node's entries, folded in slot order.
 // The node must be non-empty (the empty tree's root leaf is never unioned).
 func gistNodeUnion(node *gistNode) []gistBound {
-	if node.leaf {
-		u := node.entries[0].bound
-		for i := 1; i < len(node.entries); i++ {
-			u = gistTupleUnion(u, node.entries[i].bound)
+	at := func(i int) []gistBound {
+		if node.leaf {
+			return node.entries[i].bound
 		}
-		return u
+		return node.children[i].bound
 	}
-	u := node.children[0].bound
-	for i := 1; i < len(node.children); i++ {
-		u = gistTupleUnion(u, node.children[i].bound)
+	first := at(0)
+	covers := make([]gistCover, len(first))
+	for k, b := range first {
+		covers[k].start(b)
 	}
-	return u
-}
-
-// gistSubtreeMinSkey is the smallest storage key anywhere in the subtree — a deterministic,
-// sibling-unique tiebreak for canonical interior ordering.
-func gistSubtreeMinSkey(node *gistNode) []byte {
-	if node.leaf {
-		min := node.entries[0].skey
-		for i := 1; i < len(node.entries); i++ {
-			if bytes.Compare(node.entries[i].skey, min) < 0 {
-				min = node.entries[i].skey
-			}
-		}
-		return min
-	}
-	min := gistSubtreeMinSkey(node.children[0].node)
-	for i := 1; i < len(node.children); i++ {
-		if s := gistSubtreeMinSkey(node.children[i].node); bytes.Compare(s, min) < 0 {
-			min = s
+	for i := 1; i < len(node.entries)+len(node.children); i++ {
+		for k, b := range at(i) {
+			covers[k].add(b)
 		}
 	}
-	return min
+	out := make([]gistBound, len(first))
+	for k := range covers {
+		out[k] = covers[k].bound()
+	}
+	return out
 }
 
 func gistLeafCmp(a, b gistLeafEntry) int {
@@ -404,15 +526,68 @@ func gistLeafCmp(a, b gistLeafEntry) int {
 	return bytes.Compare(a.skey, b.skey)
 }
 
-func gistSortChildren(children []gistChildEntry, bulk bool) {
-	// Only a fresh bulk build breaks ties by subtree minimum. Subsequent
-	// edits preserve slot order on ties without visiting sibling pages.
-	sort.SliceStable(children, func(i, j int) bool {
-		if c := gistTupleCmp(children[i].bound, children[j].bound); c != 0 {
-			return c < 0
+// gistSortChildren orders slots by bound, equal bounds keeping their order.
+func gistSortChildren(children []gistChildEntry) {
+	slices.SortStableFunc(children, func(a, b gistChildEntry) int { return gistTupleCmp(a.bound, b.bound) })
+}
+
+// gistChildren gives nodes their covers, refusing one so long that a node could not hold two of them.
+func gistChildren(ops []gistOpclass, nodeCap int, nodes []*gistNode) ([]gistChildEntry, error) {
+	out := make([]gistChildEntry, len(nodes))
+	for i, n := range nodes {
+		out[i] = gistChildEntry{bound: gistNodeUnion(n), node: n}
+		if size := gistTupleSize(ops, out[i].bound); size > gistMaxCover(nodeCap) {
+			return nil, gistRowSizeErr(size, gistMaxCover(nodeCap))
 		}
-		return bulk && bytes.Compare(gistSubtreeMinSkey(children[i].node), gistSubtreeMinSkey(children[j].node)) < 0
-	})
+	}
+	return out, nil
+}
+
+func gistRowSizeErr(size, limit int) error {
+	return newError(ProgramLimitExceeded, fmt.Sprintf("index row size %d exceeds maximum %d for index", size, limit))
+}
+
+// gistRoot puts interiors over the nodes of one level until a single root is left.
+func gistRoot(ops []gistOpclass, nodeCap int, nodes []*gistNode, bulk bool) (*gistNode, error) {
+	for len(nodes) > 1 {
+		children, err := gistChildren(ops, nodeCap, nodes)
+		if err != nil {
+			return nil, err
+		}
+		gistSortChildren(children)
+		nodes = (&gistNode{children: children}).split(ops, nodeCap, bulk)
+	}
+	return nodes[0], nil
+}
+
+// checkGistRow admits a row's bound only if no union with other admitted bounds can be too long for
+// an interior entry, so an edit never fails on a cover: each column has an equal share of the longest
+// cover, and a range counts its longer end twice. The leaf entry itself must fit a node.
+func checkGistRow(ops []gistOpclass, bound []gistBound, skeyLen, nodeCap int) error {
+	limit := gistMaxCover(nodeCap) / len(ops)
+	for i := range ops {
+		size := ops[i].compSize(bound[i])
+		if r := bound[i].rng; r != nil && !r.Empty {
+			size = 1 + 2*max(gistEndSize(ops[i].elem, r.Lower), gistEndSize(ops[i].elem, r.Upper))
+		}
+		if size > limit {
+			return gistRowSizeErr(size, limit)
+		}
+	}
+	if size := 4 + gistTupleSize(ops, bound) + skeyLen; size > nodeCap {
+		return gistRowSizeErr(size, nodeCap)
+	}
+	return nil
+}
+
+func gistEndSize(elem colType, v *Value) int {
+	if v == nil {
+		return 0
+	}
+	if w, ok := fixedValueWidth(elem); ok {
+		return w
+	}
+	return len(encodeRangeBody(elem, &RangeVal{Lower: v})) - 1
 }
 
 // gistDescendComp is the conservative interior descend predicate for one column (gist.md §5/§6). For
@@ -487,12 +662,13 @@ func gistLeafMatches(bound []gistBound, query []gistQuery, strats []gistStrategy
 	return true
 }
 
-func gistSearchNode(ref *gistNode, query []gistQuery, strats []gistStrategy, out *[][]byte, nodes, interior *int, probe *gistProbe) error {
+func gistSearchNode(ref *gistNode, query []gistQuery, strats []gistStrategy, out *[][]byte, nodes, tested *int, probe *gistProbe) error {
 	node, err := probe.load(ref)
 	if err != nil {
 		return err
 	}
 	*nodes++
+	*tested += len(node.entries) + len(node.children)
 	if node.leaf {
 		for i := range node.entries {
 			if gistLeafMatches(node.entries[i].bound, query, strats) {
@@ -501,10 +677,9 @@ func gistSearchNode(ref *gistNode, query []gistQuery, strats []gistStrategy, out
 		}
 		return nil
 	}
-	*interior++
 	for i := range node.children {
 		if gistDescend(node.children[i].bound, query, strats) {
-			if err := gistSearchNode(node.children[i].node, query, strats, out, nodes, interior, probe); err != nil {
+			if err := gistSearchNode(node.children[i].node, query, strats, out, nodes, tested, probe); err != nil {
 				return err
 			}
 		}
@@ -648,8 +823,8 @@ func scalarGistLeafKey(valueKey, skey []byte) []byte {
 // gistLeafKey (each component is self-delimiting, so the remainder is the storage key).
 func decodeGistLeafKey(ops []gistOpclass, key []byte) ([]gistBound, []byte, error) {
 	pos := 0
-	b, err := readBoundTuple(ops, key, &pos)
-	if err != nil {
+	b := make([]gistBound, len(ops))
+	if err := readBoundTuple(ops, key, &pos, b); err != nil {
 		return nil, nil, err
 	}
 	return b, append([]byte(nil), key[pos:]...), nil
@@ -664,6 +839,9 @@ func buildGistFromStore(ops []gistOpclass, store *tableStore) (*gistTree, error)
 		// arrays would duplicate the material already held by the leaf store.
 		if err := store.ScanRange(unboundedBound(), func(k []byte, _ storedRow) (bool, error) {
 			bound, skey, err := decodeGistLeafKey(ops, k)
+			if err == nil {
+				err = checkGistRow(ops, bound, len(skey), store.cap.gistNodeCap())
+			}
 			if err != nil {
 				return false, err
 			}
@@ -673,20 +851,24 @@ func buildGistFromStore(ops []gistOpclass, store *tableStore) (*gistTree, error)
 			return nil, err
 		}
 	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		return gistLeafCmp(entries[i], entries[j]) < 0
-	})
 	t := newGistTree()
 	t.ops = ops
-	for _, e := range entries {
-		inserted, err := t.insert(e, nil)
-		if err != nil {
-			return nil, err
-		}
-		if !inserted {
+	if len(entries) == 0 {
+		return t, nil
+	}
+	slices.SortStableFunc(entries, gistLeafCmp)
+	for i := 1; i < len(entries); i++ {
+		if gistLeafCmp(entries[i-1], entries[i]) == 0 {
 			return nil, newError(DataCorrupted, "duplicate GiST leaf key")
 		}
 	}
+	// Pack each level full, from the leaves up.
+	nodeCap := store.cap.gistNodeCap()
+	root, err := gistRoot(ops, nodeCap, (&gistNode{leaf: true, entries: entries}).split(ops, nodeCap, true), true)
+	if err != nil {
+		return nil, err
+	}
+	t.root, t.len = root, len(entries)
 	return t, nil
 }
 

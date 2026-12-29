@@ -96,14 +96,14 @@ EXPLAIN SELECT id FROM p6b_r WHERE span && i32range(5,6)
 Filter
 conjuncts=1
 1
-39
+100
 1
 Scan p6b_r
 GiST bound: using p6b_r_span; touched=2
 1
-36
+97
 
-# cost: 75
+# cost: 77
 query I nosort
 SELECT id FROM p6b_r WHERE span && i32range(5,6) ORDER BY id
 ----
@@ -342,7 +342,8 @@ GIN bound: using p6b_m_tags; touched=3
 1
 36
 
-# GIN and GiST have the same complete-pipeline estimate here. Canonical kind order retains GiST.
+# Both bounds gather the same estimated rows and pages. GiST adds a unit for every bound its probe tests, so
+# GIN wins.
 query ITTII nosort
 EXPLAIN SELECT id FROM p6b_m WHERE tags && ARRAY[1] AND span && i32range(4,5)
 ----
@@ -353,6 +354,6 @@ conjuncts=2
 60
 1
 Scan p6b_m
-GiST bound: using p6b_m_span; touched=3
+GIN bound: using p6b_m_tags; touched=3
 1
 36

@@ -1,46 +1,47 @@
 # A host cover has no containment contract by default. In particular,
 # band_eq_ops.union(leaf, leaf) differs from the leaf. The old key must
 # still be found after shrinking the right child to a single entry.
-# requires: host.types, host.gist_opclass, host.named_gist_opclass, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory
+# requires: host.types, host.gist_opclass, host.named_gist_opclass, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.set_returning, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory
 # load-extension: layouts
 
 statement ok
 CREATE TABLE b (id i32 PRIMARY KEY, v band64)
 
+# A leaf entry takes 19 bytes: 428 fill the left leaf, and two are left for the right.
 statement ok
-INSERT INTO b VALUES (1,'#1'),(2,'#2'),(3,'#3'),(4,'#4'),(5,'#5')
+INSERT INTO b SELECT i, band64(i) FROM generate_series(1,430) i
 
 statement ok
 CREATE INDEX b_g ON b USING gist(v band_eq_ops)
 
-# PK lookup 3, root 2, both leaves 2. The left payload is released before
+# PK lookup 3, root 3, both leaves 2. The left payload is released before
 # visiting the right child, but all three visited entries are still held.
-# max_cost: 7
+# max_cost: 8
 statement error 54P01
-DELETE FROM b WHERE id=5
+DELETE FROM b WHERE id=430
 
 # Peak 2 * C + 3 * 36 = 16460 bytes (16380 when encrypted).
 # max_query_memory_bytes: 16379
 statement error 54P05
-DELETE FROM b WHERE id=5
+DELETE FROM b WHERE id=430
 
 # max_query_memory_bytes: 16460
-# cost: 23
+# cost: 24
 statement ok
-DELETE FROM b WHERE id=5
+DELETE FROM b WHERE id=430
 
 # Slot order puts the 0x00 union before the surviving 0x01-prefixed leaf.
 # Search both children, then promote the previously visited left child.
-# cost: 24
+# cost: 25
 statement ok
-DELETE FROM b WHERE id=4
+DELETE FROM b WHERE id=429
 
 # cost: 20
 statement ok
-DELETE FROM b WHERE id=3
+DELETE FROM b WHERE id=428
 
 query I nosort
-SELECT id FROM b ORDER BY id
+SELECT id FROM b WHERE id > 425 ORDER BY id
 ----
-1
-2
+426
+427

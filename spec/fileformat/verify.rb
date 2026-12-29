@@ -28,7 +28,8 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 94 # A varbytes body in the single-value codec has a varint length.
+VERSION = 95 # A GiST node holds as many entries as fit its page.
+# v94: A varbytes body in the single-value codec has a varint length.
 # v93: GIN posting gaps and term/maximum separators.
 # v92: An array or range column may carry an expression default.
 # v91: each persisted function dependency records its origin and the roles it filled.
@@ -332,7 +333,6 @@ PAGE_INTERIOR = 3
 PAGE_OVERFLOW = 4 # an out-of-line value slab, chained by next_page (large-values.md §12)
 PAGE_GIST_LEAF = 5     # v20: a GiST R-tree leaf (spec/design/gist.md §4.1)
 PAGE_GIST_INTERIOR = 6 # v20: a GiST R-tree interior (one bound per child, not N separators / N+1 children)
-GIST_FANOUT = 4 # v20: max entries per GiST node; the (N+1)-th triggers a median picksplit (gist.md §4.1)
 
 # Value-codec presence tags beyond 0x00 present-inline-plain / 0x01 NULL (large-values.md §12/§13;
 # format.md "Large values"): 0x02 external-plain (u32 first_page + u32 payload_len), 0x03
@@ -359,6 +359,10 @@ require_relative "expr"
 $enc = nil
 RESERVE = 40 # 24-byte nonce + 16-byte tag at the end of every sealed page (§1)
 TAG_LEN = 16
+# v95: a GiST node's capacity is an encrypted page's payload in every file, and an interior entry counts
+# its child pointer at the encrypted width (gist.md §4.1).
+def gist_node_cap(ps) = ps - PAGE_HEADER - RESERVE
+GIST_CHILD_PTR = 4 + TAG_LEN
 ZERO_TAG = ("\x00" * 16).b
 ENC_FIRST_BODY = 4 # pages 2-3 are the key block
 ENC_SEED = 0x4A454442 # the goldens' insecure seeded key-entropy stream (§8)
@@ -3153,15 +3157,15 @@ GIN_UUID_TABLE = {
 
 # A table with a GiST index over an i32range column (v20 — spec/design/gist.md GX1). Pins the
 # per-index index_kind = 2 byte AND a persisted R-tree (page types 5 = GiST leaf, 6 = GiST interior):
-# 6 bounded canonical [) ranges + one empty range (7 leaf entries) force one median split at
-# GIST_FANOUT = 4, so the tree is two levels (an interior root over two leaves) — exercising BOTH
-# page types, the leaf entry layout (bound_len ‖ encode_range_body ‖ skey_len ‖ skey), the interior
-# entry layout (union bound ‖ child_page), least-enlargement choose-subtree (the 6th/7th inserts), and
-# post-order page allocation. Row 8's NULL range is NOT indexed (no leaf entry). The cores build this
-# via
+# 6 bounded canonical [) ranges + one empty range, then 90 more: 97 leaf entries, about ten to a page, so
+# the bulk build packs several leaves under two levels of interiors — exercising BOTH page types, the leaf
+# entry layout (bound_len ‖ encode_range_body ‖ skey_len ‖ skey), the interior entry layout (union bound
+# ‖ child_page), the greedy packing of each level, and post-order page allocation. Row 8's NULL range is
+# NOT indexed (no leaf entry). The cores build this via
 #   CREATE TABLE t (id i32 PRIMARY KEY, r i32range)
 #   INSERT (1,'[1,5)'); (2,'[10,20)'); (3,'[3,8)'); (4,'[100,200)'); (5,'[50,60)'); (6,'[15,25)');
 #          (7,'empty'); (8,NULL)
+#   INSERT INTO t SELECT g::i32, i32range(g::i32 * 10, g::i32 * 10 + 5) FROM generate_series(101, 190) g
 #   CREATE INDEX t_r_gist ON t USING gist (r)
 def rng(lo, hi) = { lower: lo, upper: hi, lower_inc: true, upper_inc: false }
 GIST_RANGE_TABLE = {
@@ -3169,23 +3173,26 @@ GIST_RANGE_TABLE = {
   columns: [col("id", "i32", pk: true), col("r", "i32range")],
   indexes: [{ name: "t_r_gist", cols: [1], kind: "gist" }],
   rows: [[1, rng(1, 5)], [2, rng(10, 20)], [3, rng(3, 8)], [4, rng(100, 200)],
-         [5, rng(50, 60)], [6, rng(15, 25)], [7, :empty], [8, nil]]
+         [5, rng(50, 60)], [6, rng(15, 25)], [7, :empty], [8, nil]] +
+        (101..190).map { |g| [g, rng(g * 10, g * 10 + 5)] }
 }.freeze
 
 # A GiST index over a SCALAR i32 column — the scalar `=` opclass (v20 — spec/design/gist.md GX2).
 # Pins the index_kind = 2 byte AND a persisted R-tree whose bounds are `[min,max]` over the
 # order-preserving KEY encoding (NOT a range body — distinguished from GIST_RANGE_TABLE only by the
-# indexed column's catalog type). 8 rows with duplicate room numbers (> GIST_FANOUT = 4) force a
-# median split, so the tree is two levels, exercising both page types + the scalar bound codec. Row
+# indexed column's catalog type). 98 rows with duplicate room numbers take several levels, exercising
+# both page types + the scalar bound codec, and sibling nodes with equal bounds. Row
 # 9's NULL room is not indexed. The cores build this via
 #   CREATE TABLE t (id i32 PRIMARY KEY, room i32)
 #   INSERT INTO t VALUES (1,10),(2,20),(3,10),(4,30),(5,20),(6,40),(7,10),(8,50),(9,NULL)
+#   INSERT INTO t SELECT g::i32, (g % 5)::i32 * 10 FROM generate_series(101, 190) g
 #   CREATE INDEX t_room_gist ON t USING gist (room)
 GIST_SCALAR_TABLE = {
   name: "t",
   columns: [col("id", "i32", pk: true), col("room", "i32")],
   indexes: [{ name: "t_room_gist", cols: [1], kind: "gist" }],
-  rows: [[1, 10], [2, 20], [3, 10], [4, 30], [5, 20], [6, 40], [7, 10], [8, 50], [9, nil]]
+  rows: [[1, 10], [2, 20], [3, 10], [4, 30], [5, 20], [6, 40], [7, 10], [8, 50], [9, nil]] +
+        (101..190).map { |g| [g, g % 5 * 10] }
 }.freeze
 
 # Functional GiST (v90, gist.md §5.3). Only the two expressions carry result types.
@@ -3213,14 +3220,17 @@ UNPARSABLE_GIST_EXPRESSION = {
 # list (name + backing GiST index name + the (column, operator) element vector) AND a MULTI-COLUMN
 # GiST index whose leaf bound is a scalar `[min,max]` room component concatenated with a range during
 # component. The backing index `booking_room_during_excl` (cols [1, 2], kind gist) enforces
-# `EXCLUDE USING gist (room WITH =, during WITH &&)`. 7 indexed rows (> GIST_FANOUT = 4) force a
-# median split, so the R-tree is two levels, exercising both page types with a two-component bound.
-# Row 8's NULL room is exempt (not indexed). The cores build this via
+# `EXCLUDE USING gist (room WITH =, during WITH &&)`. The first INSERT fills the empty index with a bulk
+# build and the second edits it row by row (gist_bulk_rows), through several levels of splits,
+# exercising both page types with a two-component bound. Row 8's NULL room is exempt (not indexed). The cores build this via
 #   CREATE TABLE booking (id i32 PRIMARY KEY, room i32, during i32range,
 #     EXCLUDE USING gist (room WITH =, during WITH &&))
 #   INSERT INTO booking VALUES (1,101,'[10,20)'),(2,101,'[20,30)'),(3,102,'[10,20)'),
 #     (4,102,'[30,40)'),(5,103,'[10,20)'),(6,104,'[50,60)'),(7,105,'[1,5)'),(8,NULL,'[10,20)')
+#   INSERT INTO booking SELECT g::i32, 100 + (g * 7 % 4)::i32, i32range((g * 37 % 90)::i32 * 10 + 100,
+#     (g * 37 % 90)::i32 * 10 + 105) FROM generate_series(101, 190) g
 GIST_EXCLUDE_TABLE = {
+  gist_bulk_rows: 7,
   name: "booking",
   columns: [col("id", "i32", pk: true), col("room", "i32"), col("during", "i32range")],
   indexes: [{ name: "booking_room_during_excl", cols: [1, 2], kind: "gist" }],
@@ -3228,7 +3238,8 @@ GIST_EXCLUDE_TABLE = {
                  elements: [[1, "="], [2, "&&"]] }],
   rows: [[1, 101, rng(10, 20)], [2, 101, rng(20, 30)], [3, 102, rng(10, 20)],
          [4, 102, rng(30, 40)], [5, 103, rng(10, 20)], [6, 104, rng(50, 60)],
-         [7, 105, rng(1, 5)], [8, nil, rng(10, 20)]]
+         [7, 105, rng(1, 5)], [8, nil, rng(10, 20)]] +
+        (101..190).map { |g| [g, 100 + (g * 7 % 4), rng((g * 37 % 90 * 10) + 100, (g * 37 % 90 * 10) + 105)] }
 }.freeze
 
 # The v45 exclusion follow-ons (spec/design/gist.md §7.1/§7.2): an `EXCLUDE USING btree (a WITH =,
@@ -6211,86 +6222,121 @@ def gist_node_union(ops, node)
   bounds.reduce { |acc, b| gist_union(ops, acc, b) }
 end
 
-def gist_subtree_min_skey(node)
-  if node[:leaf]
-    node[:entries].map { |_, s| s }.min
-  else
-    node[:children].map { |_, c| gist_subtree_min_skey(c) }.min
-  end
-end
-
 # Canonical leaf order: (bound_total_cmp(bound), skey).
 def gist_sort_leaf!(ops, entries)
   entries.sort_by! { |b, s| gist_sortkey(ops, b) + [s] }
 end
 
-# Spell out the original slot for edits because Ruby's sort need not be stable.
-def gist_sort_children!(ops, children, editing)
-  ordered = children.each_with_index.sort_by do |(u, child), slot|
-    gist_sortkey(ops, u) + [editing ? slot : gist_subtree_min_skey(child)]
-  end
+# Slots order by bound. Equal bounds keep their order, which Ruby's sort does not promise by itself.
+def gist_sort_children!(ops, children)
+  ordered = children.each_with_index.sort_by { |(u, _), slot| gist_sortkey(ops, u) + [slot] }
   children.replace(ordered.map(&:first))
 end
 
-# choose-subtree (penalty): the child whose union, MERGED with the new entry, has the
-# lexicographically-smallest serialized bound bytes; ties keep the lower slot (gist.md §3).
+# A sort key whose order is reversed.
+Descending = Struct.new(:key) do
+  include Comparable
+  def <=>(other) = other.key <=> key
+end
+
+# How well a child's cover takes a new entry in one column, the least rank best (gist.md §3): a cover
+# that holds the entry already, then the tighter merged cover.
+def gist_column_rank(op, cover, entry)
+  merged = gist_comp_union(op, cover, entry)
+  grows = merged == cover ? 0 : 1
+  case op[:kind]
+  when :range
+    return [grows] if merged == :empty
+
+    [grows, Descending.new(key_body(op[:elem], merged[:lower])), key_body(op[:elem], merged[:upper])]
+  when :host then [grows, Descending.new(merged)]
+  else [grows, Descending.new(merged[0]), merged[1]]
+  end
+end
+
+# choose-subtree (penalty): the child whose columns rank best, in key order; ties take the higher slot.
 def gist_choose_child(ops, children, bound)
   best = 0
-  best_key = nil
+  best_rank = nil
   children.each_with_index do |(u, _), i|
-    key = gist_encode_bound(ops, gist_union(ops, u, bound))
-    if best_key.nil? || key < best_key
-      best = i
-      best_key = key
-    end
+    rank = ops.each_index.map { |k| gist_column_rank(ops[k], u[k], bound[k]) }
+    best, best_rank = i, rank if best_rank.nil? || (rank <=> best_rank) <= 0
   end
   best
 end
 
-# Insert (bound, skey) into `node` (mutated in place); returns nil or a new right-sibling child
-# [union_bound, node] when the node split.
-def gist_insert_node(ops, node, bound, skey, editing)
+def gist_entry_sizes(ops, node)
   if node[:leaf]
-    node[:entries] << [bound, skey]
-    gist_sort_leaf!(ops, node[:entries])
+    node[:entries].map { |b, s| 4 + gist_encode_bound(ops, b).bytesize + s.bytesize }
   else
-    i = gist_choose_child(ops, node[:children], bound)
-    sib = gist_insert_node(ops, node[:children][i][1], bound, skey, editing)
-    node[:children][i][0] = gist_node_union(ops, node[:children][i][1])
-    node[:children] << sib if sib
-    gist_sort_children!(ops, node[:children], editing)
+    node[:children].map { |u, _| 2 + gist_encode_bound(ops, u).bytesize + GIST_CHILD_PTR }
   end
-  gist_split_if_overflow(ops, node)
 end
 
-# Split an over-FANOUT node at the median (ceil(n/2)); return the new right sibling [union, node].
-def gist_split_if_overflow(ops, node)
+# Divide an overfull node, in slot order, into nodes that fit (gist.md §4.1 "Split"). A right-edge edit
+# and the bulk build fill each left node.
+def gist_split(ops, cap, node, right_edge)
   key = node[:leaf] ? :entries : :children
-  return nil if node[key].size <= GIST_FANOUT
-
-  mid = (node[key].size + 1) / 2 # ceil(n/2) = div_ceil
-  right_items = node[key].slice!(mid..)
-  right = node[:leaf] ? { leaf: true, entries: right_items } : { leaf: false, children: right_items }
-  [gist_node_union(ops, right), right]
+  items = node[key]
+  sizes = gist_entry_sizes(ops, node)
+  parts = []
+  until sizes.sum <= cap
+    total = sizes.sum
+    left = ->(m) { sizes.first(m).sum }
+    cuts = (1...sizes.size)
+    m = cuts.select { |c| left.(c) <= cap }.max
+    unless right_edge
+      m_min = cuts.find { |c| total - left.(c) <= cap } || m
+      m_balanced = cuts.find { |c| 2 * left.(c) >= total } || m
+      m = [[m_balanced, m_min].max, m].min
+    end
+    parts << { leaf: node[:leaf], key => items.first(m) }
+    items = items.drop(m)
+    sizes = sizes.drop(m)
+  end
+  parts << { leaf: node[:leaf], key => items }
 end
 
-# Bulk build or replay a series of single-entry edits (gist.md §4.1).
-def gist_build(ops, entries, order)
-  root = { leaf: true, entries: [] }
-  if order
-    entries.sort_by!(&:last)
-    entries.reverse! if order == :descending
-  else
-    gist_sort_leaf!(ops, entries)
-  end
-  entries.each do |bound, skey|
-    sib = gist_insert_node(ops, root, bound, skey, order)
-    next unless sib
+def gist_children(ops, nodes) = nodes.map { |n| [gist_node_union(ops, n), n] }
 
-    children = [[gist_node_union(ops, root), root], sib]
-    gist_sort_children!(ops, children, order)
-    root = { leaf: false, children: children }
+# Put interiors over the nodes of one level until a single root is left.
+def gist_root(ops, cap, nodes, bulk)
+  while nodes.size > 1
+    children = gist_children(ops, nodes)
+    gist_sort_children!(ops, children)
+    nodes = gist_split(ops, cap, { leaf: false, children: children }, bulk)
   end
+  nodes.first
+end
+
+# Insert one entry; returns the node followed by any new right siblings. `edge`: the descent has taken
+# the last slot of every node above.
+def gist_insert_node(ops, cap, node, entry, edge)
+  if node[:leaf]
+    entries = node[:entries] + [entry]
+    gist_sort_leaf!(ops, entries)
+    return gist_split(ops, cap, { leaf: true, entries: entries }, edge && entries.last.equal?(entry))
+  end
+  children = node[:children].dup
+  i = gist_choose_child(ops, children, entry.first)
+  edge &&= i == children.size - 1
+  children[i], *siblings = gist_children(ops, gist_insert_node(ops, cap, children[i][1], entry, edge))
+  children.concat(siblings)
+  gist_sort_children!(ops, children)
+  edge &&= !siblings.empty? && children.last.equal?(siblings.last)
+  gist_split(ops, cap, { leaf: false, children: children }, edge)
+end
+
+# The canonical bulk build, or a replay of single-entry edits (gist.md §4.1): `order` replays every entry
+# in ascending or descending storage key order, `bulk_rows` all but the first that many.
+def gist_build(ops, cap, entries, order, bulk_rows)
+  entries.sort_by!(&:last)
+  entries.reverse! if order == :descending
+  bulk = entries.first(order ? 1 : (bulk_rows || entries.size))
+  edits = entries.drop(bulk.size)
+  gist_sort_leaf!(ops, bulk)
+  root = gist_root(ops, cap, gist_split(ops, cap, { leaf: true, entries: bulk }, true), true)
+  edits.each { |entry| root = gist_root(ops, cap, gist_insert_node(ops, cap, root, entry, true), false) }
   root
 end
 
@@ -6328,7 +6374,7 @@ end
 # Build + serialize a GiST index's R-tree from a table's rows; returns [root_index, next_index].
 # One leaf entry per row with NO NULL indexed column (any NULL → the row is not indexed, gist.md
 # §4.1/§7). An empty index serializes nothing and returns root 0 (the empty-index convention).
-def serialize_gist_index(table, ix, next_index, pages)
+def serialize_gist_index(table, ix, next_index, pages, ps)
   return [0, next_index] if ix[:forged_empty]
 
   ops = gist_opclasses_for(table, ix)
@@ -6341,7 +6387,8 @@ def serialize_gist_index(table, ix, next_index, pages)
   end
   return [0, next_index] if entries.empty?
 
-  gist_serialize(ops, gist_build(ops, entries, table[:gist_insert_order]), next_index, pages)
+  tree = gist_build(ops, gist_node_cap(ps), entries, table[:gist_insert_order], table[:gist_bulk_rows])
+  gist_serialize(ops, tree, next_index, pages)
 end
 
 # A GiST index's leaf keys (bound ‖ skey), one per fully-non-NULL indexed row, sorted bytewise — the
@@ -6370,7 +6417,7 @@ def read_gist_keys(image, ps, root_page, seen)
     raise "repeated GiST page" unless seen.add?(idx)
     yield idx if block_given?
     pg = read_page(image, ps, idx)
-    raise "invalid GiST node fanout" unless pg[:item_count].between?(1, GIST_FANOUT)
+    raise "a GiST node has no entries" if pg[:item_count].zero?
 
     case pg[:type]
     when PAGE_GIST_LEAF
@@ -7453,7 +7500,7 @@ def build_image(types, sequences, tables, page_size, collations = [], start_page
       r, next_index =
         if ix[:kind] == "gist"
           # The on-disk form is the R-tree (pages 5/6), not the flat leaf B-tree (gist.md §4.1).
-          serialize_gist_index(t, ix, next_index, data_pages)
+          serialize_gist_index(t, ix, next_index, data_pages, ps)
         else
           entries = ix[:kind] == "gin" ? gin_index_entries(t, ix) : index_entries(t, ix)
           serialize_tree(build_tree(entries, cap), next_index, cap, data_pages)
@@ -7900,13 +7947,8 @@ def malformed_fixture_image(fx)
       # An empty interior root would silently suppress every hit during a probe.
       set_page_u32(image, ps, root, 4, 0)
     else
-      # Five well-framed entries fit comfortably on one page but exceed the GiST fanout.
-      leaves = integrity_gist_leaves(image, ps, root)
-      page = leaves.first.first
-      items = leaves.flat_map(&:last).first(GIST_FANOUT + 1)
-      payload = items.map { |bound, skey| u16(bound.bytesize) + bound + u16(skey.bytesize) + skey }.join.b
-      image[page * ps + PAGE_HEADER, payload.bytesize] = payload
-      set_page_u32(image, ps, page, 4, items.size)
+      # The first leaf counts more entries than its payload holds.
+      set_page_u32(image, ps, integrity_gist_leaves(image, ps, root).first.first, 4, 1000)
     end
   when :decimal_group
     # The first base-10^4 group of row 2's d (-12345.6789) is now 65535.

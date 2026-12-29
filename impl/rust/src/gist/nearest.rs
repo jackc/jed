@@ -166,7 +166,6 @@ impl<'a> Frontier<'a> {
                     }
                 }
                 GistNode::Interior(children) => {
-                    meter.charge(COSTS.gist_descent);
                     for c in children {
                         let distance = self.distance(&c.bound, true, meter)?;
                         self.push_node(

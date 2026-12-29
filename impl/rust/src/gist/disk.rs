@@ -96,14 +96,14 @@ impl GistIndex {
             hits: Vec::new(),
             seen: HashSet::new(),
             nodes: 0,
-            interior: 0,
+            tested: 0,
             budget: meter.map(|m| (m.state_charge(), m)),
         };
         match self {
             Self::Resident(tree) => probe.search(&tree.root, tree.source.as_deref(), 1, None)?,
             Self::Paged(tree) => probe.search(&Link::paged(tree.root), Some(tree), 1, None)?,
         }
-        Ok((probe.hits, probe.nodes, probe.interior))
+        Ok((probe.hits, probe.nodes, probe.tested))
     }
 }
 
@@ -113,7 +113,7 @@ struct Probe<'a> {
     hits: Vec<Vec<u8>>,
     seen: HashSet<u32>,
     nodes: usize,
-    interior: usize,
+    tested: usize,
     budget: Option<(crate::cost::StateCharge, &'a mut crate::cost::Meter)>,
 }
 
@@ -139,6 +139,7 @@ impl Probe<'_> {
         let node = link.load(source, parent, depth, &mut self.seen)?;
         match node.as_ref() {
             GistNode::Leaf(entries) => {
+                self.tested += entries.len();
                 for e in entries {
                     if leaf_matches(&e.bound, self.query, self.strats) {
                         self.hits.push(e.skey.clone());
@@ -146,7 +147,7 @@ impl Probe<'_> {
                 }
             }
             GistNode::Interior(children) => {
-                self.interior += 1;
+                self.tested += children.len();
                 for c in children {
                     if descend(&c.bound, self.query, self.strats) {
                         self.search(&c.node, source, depth + 1, Some(&c.bound))?;
@@ -306,11 +307,11 @@ impl DecodedBound {
                 if !g.usable() || bound.is_empty() {
                     continue;
                 }
-                let mut union = items[0].bound.0[col].clone();
+                let mut union = Cover::of(&items[0].bound.0[col]);
                 for item in &items[1..] {
-                    union = comp_union(&union, &item.bound.0[col]);
+                    union.add(&item.bound.0[col]);
                 }
-                if union != *outer {
+                if union.into_bound() != *outer {
                     return false;
                 }
             }
@@ -357,7 +358,9 @@ pub(crate) fn gist_items(
         *pos = at + 2 + len;
         Ok(bytes.to_vec())
     };
-    let mut items: Vec<GistItem> = Vec::with_capacity(raw.item_count as usize);
+    // The shortest entry is a leaf's two lengths and one byte of each.
+    let most = (payload.len() / 6).min(raw.item_count as usize);
+    let mut items: Vec<GistItem> = Vec::with_capacity(most);
     for _ in 0..raw.item_count {
         let bound_raw = take(&mut pos)?;
         let bound = DecodedBound::decode(ops, &bound_raw)?;

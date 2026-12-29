@@ -3962,17 +3962,17 @@ func (db *engine) gistBoundRows(scope *string, tableName string, gb *gistBoundPl
 		entries, p, sl, e := store.ScanWithUnits(mask)
 		return entries, p, sl, 0, e
 	}
-	// Charge page_read per node visited and gist_descent per interior node.
+	// Charge page_read per node visited and gist_descent per bound tested.
 	var skeys [][]byte
 	if tree := snap.gistTreeFor(gb.nameKey); tree != nil {
-		nodes, interior := 0, 0
+		nodes, tested := 0, 0
 		var err error
-		skeys, nodes, interior, err = tree.search(gq, strats, meter)
+		skeys, nodes, tested, err = tree.search(gq, strats, meter)
 		if err != nil {
 			return nil, 0, 0, 0, err
 		}
 		pages += nodes
-		meter.Charge(costs.GistDescent * int64(interior))
+		meter.Charge(costs.GistDescent * int64(tested))
 	}
 	// Point-look-up each candidate in storage-key order (the candidates ARE storage keys).
 	slices.SortFunc(skeys, bytes.Compare)

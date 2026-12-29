@@ -665,12 +665,12 @@ string in the same snapshot. A `text_count_mismatch` row fails the
 trace. Exercise compressed ASCII and multibyte final literals as values
 grow, shrink or move between pages.
 
-In an image-checked regression, `# gist_reuse: index_name all 83 ...` compares
+In an image-checked regression, `# gist_reuse: index_name all 36 ...` compares
 the named tree across consecutive process-crash images of main. The independent
 decoder enumerates reachable GiST page numbers. Each pair must be one commit apart.
 `all` requires all page numbers to match, and an integer specifies the exact
 number of shared pages. Shared pages must be byte-identical, including their original
-stamps. The 96-row regressions change one six-page path in an 89-page tree. Deleting
+stamps. The regressions change one three-page path in a tree of 35 to 45 pages. Deleting
 the first key distinguishes path copying from sorting and rebuilding the remaining keys,
 which shifts the boundaries of every leaf.
 

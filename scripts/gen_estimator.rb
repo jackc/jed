@@ -60,6 +60,7 @@ def rust_file(data, units)
     pub const DEFAULT_SRF_ROWS: i64 = #{data.fetch('default_srf_rows')};
     pub const DEFAULT_VARIABLE_KEY_BYTES: i64 = #{data.fetch('default_variable_key_bytes')};
     pub const DEFAULT_ARRAY_ELEMENTS: usize = #{data.fetch('default_array_elements')};
+    pub const DEFAULT_GIST_NODE_ENTRIES: i64 = #{data.fetch('default_gist_node_entries')};
     pub const JOIN_DP_LIMIT: usize = #{data.fetch('join_dp_limit')};
     pub const REPEATED_PROBE_THRESHOLD: i64 = #{data.fetch('repeated_probe_threshold')};
     pub const STATISTICS_TARGET: usize = #{data.fetch('statistics_target')};
@@ -128,6 +129,7 @@ def go_file(data, units)
     \tdefaultSRFRows          int64 = #{data.fetch('default_srf_rows')}
     \tdefaultVariableKeyBytes int64 = #{data.fetch('default_variable_key_bytes')}
     \tdefaultArrayElements          = #{data.fetch('default_array_elements')}
+    \tdefaultGistNodeEntries int64 = #{data.fetch('default_gist_node_entries')}
     \tjoinDPLimit                   = #{data.fetch('join_dp_limit')}
     \trepeatedProbeThreshold   int64 = #{data.fetch('repeated_probe_threshold')}
     \tstatisticsTarget              = #{data.fetch('statistics_target')}
@@ -195,6 +197,7 @@ def ts_file(data, units)
     export const DEFAULT_SRF_ROWS = #{data.fetch('default_srf_rows')}n;
     export const DEFAULT_VARIABLE_KEY_BYTES = #{data.fetch('default_variable_key_bytes')}n;
     export const DEFAULT_ARRAY_ELEMENTS = #{data.fetch('default_array_elements')};
+    export const DEFAULT_GIST_NODE_ENTRIES = #{data.fetch('default_gist_node_entries')}n;
     export const JOIN_DP_LIMIT = #{data.fetch('join_dp_limit')};
     export const REPEATED_PROBE_THRESHOLD = #{data.fetch('repeated_probe_threshold')}n;
     export const STATISTICS_TARGET = #{data.fetch('statistics_target')};

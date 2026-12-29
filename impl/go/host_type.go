@@ -3704,10 +3704,6 @@ func (s *snapshot) alterHostGate(t *catTable, at *alterTable) error {
 	return nil
 }
 
-// maxHostGistBound is the longest host GiST bound a row may produce (host-types.md §7.1): a node of
-// GIST_FANOUT entries must fit a page.
-const maxHostGistBound = 1024
-
 // leafBound is a row's GiST bound: LeafKey of its body, or the body itself when LeafKey is nil.
 func (g *hostGistEntry) leafBound(body string) []byte {
 	if g.leafKey == nil {

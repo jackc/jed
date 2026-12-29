@@ -581,6 +581,8 @@ result type, drop the index and recreate it after altering the table.
   `USING gist (net inet_ops, gateway gateway_eq_ops)` uses the two classes from the
   [network example](../../api/host-types/). Omit a name to use the type's default.
   The same choice applies to `EXCLUDE USING gist (gateway gateway_eq_ops WITH =)`.
+- **Key size** — a row whose key is too large for the index raises `54000`. At the default page size
+  that is a range end of about 2,000 bytes, which only a very long `numeric` reaches.
 - **No `UNIQUE`** — `CREATE UNIQUE INDEX … USING gist` is `0A000`; express uniqueness as
   `EXCLUDE (col WITH =)`.
 

@@ -7,18 +7,18 @@ statement ok
 CREATE TABLE spans (id i32 PRIMARY KEY, r int4range)
 
 statement ok
-INSERT INTO spans SELECT i, int4range(i,i+1) FROM generate_series(1,100) AS s(i)
+INSERT INTO spans SELECT i, int4range(i,i+1) FROM generate_series(1,1000) AS s(i)
 
 statement ok
 CREATE INDEX spans_r ON spans USING gist(r)
 
 # max_query_memory_bytes: 35
 statement error 54P05
-SELECT id FROM spans WHERE r && int4range(101,102)
+SELECT id FROM spans WHERE r && int4range(1001,1002)
 
 # max_query_memory_bytes: 36
 query I nosort
-SELECT id FROM spans WHERE r && int4range(101,102)
+SELECT id FROM spans WHERE r && int4range(1001,1002)
 ----
 
 # A hit needs another node in the same descent.

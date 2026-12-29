@@ -1,0 +1,20 @@
+# 20,000 keys inserted one by one in scattered order. The probe, the edits and the image size show how
+# selective and how full the tree stays without a bulk build.
+warmup = 3
+samples = 11
+setup = [
+  "CREATE TABLE points (id i32 PRIMARY KEY, v i32)",
+  "CREATE INDEX points_v ON points USING gist(v)",
+  "INSERT INTO points VALUES (1, 7919)",
+  "INSERT INTO points SELECT i, (i::i64 * 7919 % 20011)::i32 FROM generate_series(2, 20000) AS s(i)",
+  "CREATE TABLE notes (id i32 PRIMARY KEY)"
+]
+probe = "SELECT id FROM points WHERE v = 7919"
+unrelated = "INSERT INTO notes VALUES (7)"
+edit = "UPDATE points SET v = 30000 WHERE id = 2"
+check = "SELECT id FROM notes WHERE id = 7 AND (SELECT id FROM points WHERE v = 30000) = 2"
+insert = "INSERT INTO points VALUES (20001, 7919)"
+delete = "DELETE FROM points WHERE id = 1"
+ordered_insert = "INSERT INTO points VALUES (20001, 40000)"
+ordered_check = "SELECT id FROM points WHERE v = 40000 AND (SELECT id FROM points WHERE v = 7919) = 1"
+answer = "1,7,20001,20001"

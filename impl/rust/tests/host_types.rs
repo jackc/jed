@@ -419,17 +419,17 @@ fn host_type_registration_errors() {
     ] {
         assert_eq!(exec_state(&db, sql, &[]), "", "{sql}");
     }
-    // A leaf bound over 1024 bytes is 54000 at the write.
+    // A leaf bound over 4044 bytes is 54000 at the write.
     let long = |n: usize| [Value::Text("x".repeat(n))];
     assert_eq!(
-        exec_state(&db, "INSERT INTO t VALUES (99, $1)", &long(1025)),
+        exec_state(&db, "INSERT INTO t VALUES (99, $1)", &long(4045)),
         "54000",
         "long bound"
     );
     assert_eq!(
-        exec_state(&db, "INSERT INTO t VALUES (99, $1)", &long(1024)),
+        exec_state(&db, "INSERT INTO t VALUES (99, $1)", &long(4044)),
         "",
-        "1024-byte bound"
+        "4044-byte bound"
     );
 }
 

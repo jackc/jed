@@ -15,34 +15,58 @@
 // on-disk bytes are unchanged by this generalization (a one-element tuple encodes to exactly the
 // single component's bytes — the GX1/GX2 goldens hold).
 //
-// Fresh builds use canonical leaf order. On later edits equal covers keep slot order,
+// Fresh builds pack canonical leaf order. Equal covers always keep slot order,
 // so path copying never needs an unchanged child's subtree to break a tie (gist.md §3).
 
 import type { ColType } from "./catalog.ts";
 import { engineError } from "./errors.ts";
 import { COOPERATE, runSync, shouldCooperate, type Steps } from "./execution.ts";
-import { capFirstBody } from "./cap.ts";
+import { type Cap, capEncrypted, capFirstBody, RESERVE, TAG_LEN } from "./cap.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ENTRY } from "./costs.ts";
 import type { SharedPaging } from "./paging.ts";
 import {
   encodeRangeBody,
+  fixedValueWidth,
   MAX_TREE_DEPTH,
   parsePage,
   readRangeBody,
   type TreeRef,
 } from "./format.ts";
-import { rangeContains, rangeOverlaps, rangeTotalCmp, rangeUnion } from "./range.ts";
+import { cmpBound, rangeContains, rangeOverlaps, rangeTotalCmp, rangeUnion } from "./range.ts";
 import type { Value } from "./value.ts";
 import type { HostGistEntry } from "./host_type.ts";
 
-// GIST_FANOUT is the maximum entries per GiST node (gist.md §4.1); the (N+1)-th triggers a median
-// picksplit. A pinned cross-core constant.
-export const GIST_FANOUT = 4;
+// An interior entry's child pointer, counted at its encrypted width in every file.
+const CHILD_PTR = 4 + TAG_LEN;
 
-// An empty tree has no root page. Bound counts before allocating or walking entries.
-export function checkGistItemCount(n: number): void {
-  if (n === 0 || n > GIST_FANOUT) throw engineError("data_corrupted", "invalid GiST node fanout");
+// gistNodeCap is the bytes of entries a GiST node holds (gist.md §4.1): the payload of an encrypted
+// page, with every child pointer counted at its encrypted width. A plaintext tree therefore has the
+// shape of its encrypted copy, and a rekey can rewrite it node for node.
+export function gistNodeCap(cap: Cap): number {
+  return capEncrypted(cap) ? cap.c : cap.c - RESERVE;
+}
+
+// gistMaxCover is the longest covering bound an interior entry may hold: two entries fit any node, so
+// every level of a tree is smaller than the one below it.
+function gistMaxCover(nodeCap: number): number {
+  return Math.floor(nodeCap / 2) - 2 - CHILD_PTR;
+}
+
+function checkSize(size: number, limit: number): void {
+  if (size > limit) {
+    throw engineError(
+      "program_limit_exceeded",
+      `index row size ${size} exceeds maximum ${limit} for index`,
+    );
+  }
+}
+
+// checkGistEntry refuses a bound or entry over its limit, before the flat store's own cap can.
+export function checkGistEntry(entryLen: number, skeyLen: number, cap: Cap): void {
+  const nodeCap = gistNodeCap(cap);
+  checkSize(entryLen - skeyLen, gistMaxCover(nodeCap));
+  checkSize(4 + entryLen, nodeCap);
 }
 
 // GiST page types (gist.md §4.1, format.md *Page header*).
@@ -183,6 +207,39 @@ function encodeComp(op: GistOpclass, b: GistBound): Uint8Array {
   return joinBytes([be16(s.smin.length), s.smin, be16(s.smax.length), s.smax]);
 }
 
+// compSize is encodeComp's length.
+function compSize(op: GistOpclass, b: GistBound): number {
+  if ("host" in b) return 2 + b.hb.length;
+  if ("rng" in b) {
+    if (b.rng.empty) return 1;
+    const elem = (op as { elem: ColType }).elem;
+    return 1 + endSize(elem, b.rng.lower) + endSize(elem, b.rng.upper);
+  }
+  return 4 + b.smin.length + b.smax.length;
+}
+
+// endSize is the bytes one finite or infinite end takes in a range body.
+function endSize(elem: ColType, v: Value | null): number {
+  if (v === null) return 0;
+  const width = fixedValueWidth(elem);
+  if (width !== null) return width;
+  const one: RangeVal = {
+    kind: "range",
+    empty: false,
+    lower: v,
+    upper: null,
+    lowerInc: true,
+    upperInc: false,
+  };
+  return encodeRangeBody(elem, one).length - 1;
+}
+
+function tupleSize(ops: GistOpclass[], bound: GistBound[]): number {
+  let n = 0;
+  for (let i = 0; i < ops.length; i++) n += compSize(ops[i]!, bound[i]!);
+  return n;
+}
+
 // readComp reads one self-delimiting component bound starting at cur.pos, advancing it past the bound.
 function readComp(op: GistOpclass, buf: Uint8Array, cur: { pos: number }): GistBound {
   if (op.host !== undefined) {
@@ -254,36 +311,19 @@ function tupleUnion(a: GistBound[], b: GistBound[]): GistBound[] {
   return out;
 }
 
-// gistInsert one row's (tuple bound, storage key) into the tree under ops.
-export function gistInsert(
-  tree: GistTree,
-  ops: GistOpclass[],
-  bound: GistBound[],
-  skey: Uint8Array,
-): void {
-  const sib = insertNode(tree.root, ops, bound, skey);
-  if (sib !== null) {
-    // The root split: grow a new interior root over the old root (left) + the sibling.
-    const left = tree.root;
-    const children: GistChildEntry[] = [{ bound: nodeUnion(left), node: left }, sib];
-    sortChildren(children);
-    tree.root = { leaf: false, children };
-  }
-}
-
 // gistSearch is the consistent-descent search: every storage key whose row satisfies the per-column
 // query under the matching per-column strategy (a conjunction — descend iff EVERY component is
 // consistent; recheck the exact operators at the leaf). query and strats are one entry per indexed
-// column. Returns { keys, nodes, interior } — nodes (interior + leaf) is the page_read charge,
-// interior the gist_descent charge (spec/design/gist.md §9).
+// column. Returns the keys, the nodes visited (the page_read charge) and the entry bounds tested in
+// them (the gist_descent charge, spec/design/gist.md §9).
 export function* gistSearchSteps(
   tree: ReadGist,
   query: GistQuery[],
   strats: GistStrategy[],
   meter?: Meter,
-): Steps<{ keys: Uint8Array[]; nodes: number; interior: number }> {
+): Steps<{ keys: Uint8Array[]; nodes: number; tested: number }> {
   const keys: Uint8Array[] = [];
-  const counts = { nodes: 0, interior: 0 };
+  const counts = { nodes: 0, tested: 0 };
   const charge = meter?.stateCharge();
   const visit = () => {
     charge?.reserve(meter!, MEMORY_ENTRY + 4);
@@ -297,111 +337,175 @@ export function* gistSearchSteps(
       1,
       null,
     );
-    return { keys, nodes: counts.nodes, interior: counts.interior };
+    return { keys, nodes: counts.nodes, tested: counts.tested };
   } finally {
     charge?.releaseAll();
   }
 }
 
-// chooseChild picks the child to descend on insert: the one whose union, merged with the new entry,
-// has the lexicographically-smallest serialized bound bytes; ties keep the lower slot (penalty).
-function chooseChild(children: GistChildEntry[], ops: GistOpclass[], bound: GistBound[]): number {
+// tighter orders two merged covers, the tighter first (gist.md §3): the greater lower end, then the
+// lesser upper end, an empty cover the tightest; for a host class, the greater union bytes.
+function tighter(a: GistBound, b: GistBound): number {
+  if ("host" in a) return cmpBytes((b as { hb: Uint8Array }).hb, a.hb);
+  if ("rng" in a) {
+    const x = a.rng;
+    const y = (b as { rng: RangeVal }).rng;
+    if (x.empty || y.empty) return Number(y.empty) - Number(x.empty);
+    const c = cmpBound(y.lower, y.lowerInc, x.lower, x.lowerInc, true);
+    return c !== 0 ? c : cmpBound(x.upper, x.upperInc, y.upper, y.upperInc, false);
+  }
+  const bs = b as { smin: Uint8Array; smax: Uint8Array };
+  const c = cmpBytes(bs.smin, a.smin);
+  return c !== 0 ? c : cmpBytes(a.smax, bs.smax);
+}
+
+// chooseChild picks the child to descend on insert (gist.md §3 penalty), comparing the children column
+// by column: a cover that already holds the entry first, then the tighter merged cover. A host class
+// covers an entry when the union returns the old bytes. Ties take the higher slot, where a split puts
+// its new sibling: a run of equal bounds then grows at its end.
+function chooseChild(children: GistChildEntry[], bound: GistBound[]): number {
   let best = 0;
-  let bestKey: Uint8Array | null = null;
+  let top: { covers: boolean; merged: GistBound }[] = [];
   for (let i = 0; i < children.length; i++) {
-    const key = encodeBoundTuple(ops, tupleUnion(children[i]!.bound, bound));
-    if (bestKey === null || cmpBytes(key, bestKey) < 0) {
+    let order = 0;
+    const next: typeof top = [];
+    for (let k = 0; k < bound.length; k++) {
+      const cover = children[i]!.bound[k]!;
+      const merged = compUnion(cover, bound[k]!);
+      const covers =
+        "host" in cover
+          ? cmpBytes((merged as { hb: Uint8Array }).hb, cover.hb) === 0
+          : gistBoundContains([cover], [bound[k]!]);
+      const old = top[k];
+      if (order === 0 && old !== undefined) {
+        order = Number(old.covers) - Number(covers);
+        if (order === 0) order = tighter(merged, old.merged);
+      }
+      next.push({ covers, merged });
+    }
+    if (order <= 0) {
       best = i;
-      bestKey = key;
+      top = next;
     }
   }
   return best;
 }
 
-// insertNode inserts into node, returning a new right-sibling child when the node split.
-function insertNode(
-  node: GistNode,
+// split divides an overfull node, in slot order, into nodes that fit; the first keeps this node's origin
+// (gist.md §4.1, the split point of format.md's "Fan-out"). lastEdit marks a new last entry on the
+// tree's right edge, and the bulk build: each left node then stays full. Otherwise the halves are even.
+function split(
+  node: ResidentNode,
   ops: GistOpclass[],
-  bound: GistBound[],
-  skey: Uint8Array,
-): GistChildEntry | null {
-  if ("paging" in node) throw new Error("bulk build encountered a disk child");
-  if (node.leaf) {
-    node.entries.push({ bound, skey });
-    sortLeaf(node.entries);
-  } else {
-    const i = chooseChild(node.children, ops, bound);
-    const sib = insertNode(node.children[i]!.node, ops, bound, skey);
-    // The chosen child's union may have shrunk (after a split below) or grown; recompute it.
-    node.children[i]!.bound = nodeUnion(node.children[i]!.node);
-    if (sib !== null) node.children.push(sib);
-    sortChildren(node.children);
+  nodeCap: number,
+  lastEdit: boolean,
+): ResidentNode[] {
+  // The bytes each entry takes in its page, a child pointer at its encrypted width.
+  const sizes = node.leaf
+    ? node.entries.map((e) => 4 + tupleSize(ops, e.bound) + e.skey.length)
+    : node.children.map((c) => 2 + tupleSize(ops, c.bound) + CHILD_PTR);
+  let right = 0;
+  for (const s of sizes) right += s;
+  if (right <= nodeCap) return [node];
+  const slice = (from: number, to?: number): ResidentNode =>
+    node.leaf
+      ? { leaf: true, entries: node.entries.slice(from, to) }
+      : { leaf: false, children: node.children.slice(from, to) };
+  const out: ResidentNode[] = [];
+  let at = 0;
+  // A lone entry stays: only a damaged file holds one over nodeCap.
+  while (right > nodeCap && at < sizes.length - 1) {
+    // m entries go left: at least one, and as many as leave the rest one.
+    const total = right;
+    let left = 0;
+    let m = 0;
+    while (at + m < sizes.length - 1) {
+      const next = left + sizes[at + m]!;
+      const even = !lastEdit && 2 * left >= total && total - left <= nodeCap;
+      if (m > 0 && (next > nodeCap || even)) break;
+      left = next;
+      m++;
+    }
+    out.push(slice(at, at + m));
+    at += m;
+    right -= left;
   }
-  return splitIfOverflow(node);
+  out.push(slice(at));
+  out[0]!.origin = node.origin;
+  return out;
 }
 
-// splitIfOverflow splits an over-fan-out node at the median (entries already canonical) and returns
-// the new right sibling; otherwise null.
-function splitIfOverflow(node: ResidentNode): GistChildEntry | null {
-  if (node.leaf) {
-    if (node.entries.length <= GIST_FANOUT) return null;
-    const mid = Math.ceil(node.entries.length / 2);
-    const right: GistNode = { leaf: true, entries: node.entries.splice(mid) };
-    return { bound: nodeUnion(right), node: right };
-  }
-  if (node.children.length <= GIST_FANOUT) return null;
-  const mid = Math.ceil(node.children.length / 2);
-  const right: GistNode = { leaf: false, children: node.children.splice(mid) };
-  return { bound: nodeUnion(right), node: right };
-}
-
-// nodeUnion is the covering union of a node's entries (the convex-hull merge — never errors). The
-// node must be non-empty (the empty tree's root leaf is never unioned).
-function nodeUnion(node: GistNode): GistBound[] {
-  if ("paging" in node) throw new Error("only changed nodes need a new union");
-  if (node.leaf) {
-    let u = node.entries[0]!.bound;
-    for (let i = 1; i < node.entries.length; i++) u = tupleUnion(u, node.entries[i]!.bound);
-    return u;
-  }
-  let u = node.children[0]!.bound;
-  for (let i = 1; i < node.children.length; i++) u = tupleUnion(u, node.children[i]!.bound);
+// nodeUnion is the covering union of a node's entries, folded in slot order. The node must be
+// non-empty (the empty tree's root leaf is never unioned).
+function nodeUnion(node: ResidentNode): GistBound[] {
+  const items: { bound: GistBound[] }[] = node.leaf ? node.entries : node.children;
+  let u = items[0]!.bound;
+  for (let i = 1; i < items.length; i++) u = tupleUnion(u, items[i]!.bound);
   return u;
 }
 
-// subtreeMinSkey is the smallest storage key anywhere in the subtree — a deterministic,
-// sibling-unique tiebreak for canonical interior ordering.
-function subtreeMinSkey(node: GistNode): Uint8Array {
-  if ("paging" in node) throw new Error("only a fresh build computes subtree minima");
-  if (node.leaf) {
-    let min = node.entries[0]!.skey;
-    for (let i = 1; i < node.entries.length; i++) {
-      if (cmpBytes(node.entries[i]!.skey, min) < 0) min = node.entries[i]!.skey;
+// coverNodes gives nodes their covers, refusing one so long that a node could not hold two of them.
+function coverNodes(ops: GistOpclass[], nodeCap: number, nodes: ResidentNode[]): GistChildEntry[] {
+  return nodes.map((node) => {
+    const bound = nodeUnion(node);
+    checkSize(tupleSize(ops, bound), gistMaxCover(nodeCap));
+    return { bound, node };
+  });
+}
+
+// rootOver puts interiors over the nodes of one level until a single root is left.
+function rootOver(
+  ops: GistOpclass[],
+  nodeCap: number,
+  nodes: ResidentNode[],
+  bulk: boolean,
+): ResidentNode {
+  while (nodes.length > 1) {
+    const children = coverNodes(ops, nodeCap, nodes);
+    sortChildren(children);
+    nodes = split({ leaf: false, children }, ops, nodeCap, bulk);
+  }
+  return nodes[0]!;
+}
+
+// checkRow admits a row's bound only if no union with other admitted bounds can be too long for an
+// interior entry, so an edit never fails on a cover: each column has an equal share of the longest
+// cover, and a range counts its longer end twice. The leaf entry itself must fit a node.
+function checkRow(ops: GistOpclass[], { bound, skey }: GistLeafEntry, nodeCap: number): void {
+  const limit = Math.floor(gistMaxCover(nodeCap) / ops.length);
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]!;
+    const b = bound[i]!;
+    let size = compSize(op, b);
+    if ("rng" in b && !b.rng.empty) {
+      const elem = (op as { elem: ColType }).elem;
+      size = 1 + 2 * Math.max(endSize(elem, b.rng.lower), endSize(elem, b.rng.upper));
     }
-    return min;
+    checkSize(size, limit);
   }
-  let min = subtreeMinSkey(node.children[0]!.node);
-  for (let i = 1; i < node.children.length; i++) {
-    const s = subtreeMinSkey(node.children[i]!.node);
-    if (cmpBytes(s, min) < 0) min = s;
-  }
-  return min;
+  checkSize(4 + tupleSize(ops, bound) + skey.length, nodeCap);
 }
 
-function sortLeaf(entries: GistLeafEntry[]): void {
-  entries.sort((a, b) => {
-    const c = tupleTotalCmp(a.bound, b.bound);
-    return c !== 0 ? c : cmpBytes(a.skey, b.skey);
-  });
+function leafCmp(a: GistLeafEntry, b: GistLeafEntry): number {
+  const c = tupleTotalCmp(a.bound, b.bound);
+  return c !== 0 ? c : cmpBytes(a.skey, b.skey);
 }
 
+// leafSlot is the first slot whose entry is not below entry.
+function leafSlot(entries: GistLeafEntry[], entry: GistLeafEntry): number {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (leafCmp(entries[mid]!, entry) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// sortChildren orders slots by bound, equal bounds keeping their order.
 function sortChildren(children: GistChildEntry[]): void {
-  // Recompute the subtree-min tiebreak inside the comparator (fan-out is tiny) so it tracks the live
-  // element under sort's swaps.
-  children.sort((a, b) => {
-    const c = tupleTotalCmp(a.bound, b.bound);
-    return c !== 0 ? c : cmpBytes(subtreeMinSkey(a.node), subtreeMinSkey(b.node));
-  });
+  children.sort((a, b) => tupleTotalCmp(a.bound, b.bound));
 }
 
 // Decode a node without touching its children. Writers and best-first scans
@@ -429,13 +533,6 @@ export function* loadGistNodeSteps(
   };
 }
 
-// Changed slots keep their old relative order for equal bounds. A split
-// appends its new sibling before sorting, including when the root splits.
-function editInterior(children: GistChildEntry[], origin?: DiskGist): ResidentNode {
-  children.sort((a, b) => tupleTotalCmp(a.bound, b.bound));
-  return { leaf: false, children, origin };
-}
-
 // A canonical host union can exclude an old leaf after the native checks.
 // Structural validation still checks host covers by folding the whole child.
 function mayContainLeaf(cover: GistBound[], leaf: GistBound[]): boolean {
@@ -455,11 +552,14 @@ export function* editGistSteps(
   tree: ReadGist,
   key: Uint8Array,
   remove: boolean,
-  pageBytes: number,
+  cap: Cap,
   meter: Meter,
 ): Steps<GistTree | null> {
   const ops = tree.ops;
   const entry = decodeGistLeafKey(ops, key);
+  const pageBytes = cap.c;
+  const nodeCap = gistNodeCap(cap);
+  if (!remove) checkRow(ops, entry, nodeCap);
   const seen = new Set<number>();
   const charge = meter.stateCharge();
 
@@ -472,51 +572,58 @@ export function* editGistSteps(
     charge.reserve(meter, MEMORY_ENTRY + 4);
     const node = yield* loadGistNodeSteps(ref, depth, parent, seen);
     if (!node.leaf) {
-      meter.charge(COSTS.gistDescent);
+      meter.charge(COSTS.gistDescent * BigInt(node.children.length));
       meter.guard();
     }
     return node;
   }
 
+  // The changed node (empty after its last entry is removed), then any new
+  // right siblings. edge says the descent took the last slot of every node above.
   function* edit(
     ref: GistNode,
     depth: number,
     parent: GistBound[] | null,
-  ): Steps<ResidentNode | null> {
+    edge: boolean,
+  ): Steps<ResidentNode[] | null> {
     const node = yield* visit(ref, depth, parent);
     try {
       if (node.leaf) {
-        const i = node.entries.findIndex(
-          (e) => tupleTotalCmp(e.bound, entry.bound) === 0 && cmpBytes(e.skey, entry.skey) === 0,
-        );
-        if (remove ? i < 0 : i >= 0) return null;
+        const i = leafSlot(node.entries, entry);
+        const found = i < node.entries.length && leafCmp(node.entries[i]!, entry) === 0;
+        if (remove !== found) return null;
         const entries = node.entries.slice();
         if (remove) entries.splice(i, 1);
-        else {
-          entries.push(entry);
-          sortLeaf(entries);
-        }
-        return { leaf: true, entries, origin: node.origin };
+        else entries.splice(i, 0, entry);
+        const last = edge && !remove && i === entries.length - 1;
+        return split({ leaf: true, entries, origin: node.origin }, ops, nodeCap, last);
       }
 
       // Insert follows one penalty path. Delete follows every possible path
       // in slot order until it finds the exact leaf.
-      const first = remove ? 0 : chooseChild(node.children, ops, entry.bound);
+      const first = remove ? 0 : chooseChild(node.children, entry.bound);
       const end = remove ? node.children.length : first + 1;
+      edge &&= !remove && end === node.children.length;
       for (let i = first; i < end; i++) {
         const child = node.children[i]!;
         if (remove && !mayContainLeaf(child.bound, entry.bound)) continue;
-        const changed = yield* edit(child.node, depth + 1, child.bound);
-        if (changed === null) continue;
+        const nodes = yield* edit(child.node, depth + 1, child.bound, edge);
+        if (nodes === null) continue;
         const children = node.children.slice();
+        const changed = nodes[0]!;
         if ((changed.leaf ? changed.entries : changed.children).length === 0) {
           children.splice(i, 1);
         } else {
-          const sibling = splitIfOverflow(changed);
-          children[i] = { bound: nodeUnion(changed), node: changed };
-          if (sibling) children.push(sibling);
+          // The first node keeps the slot. New siblings go after every
+          // other slot, and equal bounds keep that order.
+          const [kept, ...siblings] = coverNodes(ops, nodeCap, nodes);
+          children[i] = kept!;
+          children.push(...siblings);
+          sortChildren(children);
+          edge &&= siblings.length > 0 && children.at(-1) === siblings.at(-1);
         }
-        return editInterior(children, node.origin);
+        // A shrunken cover can take more bytes, so a removal can also split.
+        return split({ leaf: false, children, origin: node.origin }, ops, nodeCap, edge);
       }
       return null;
     } finally {
@@ -525,11 +632,9 @@ export function* editGistSteps(
   }
 
   try {
-    const root = yield* edit("paging" in tree ? tree : tree.root, 1, null);
-    if (root === null) return null;
-    const sibling = splitIfOverflow(root);
-    if (sibling)
-      return { ops, root: editInterior([{ bound: nodeUnion(root), node: root }, sibling]) };
+    const nodes = yield* edit("paging" in tree ? tree : tree.root, 1, null, true);
+    if (nodes === null) return null;
+    const root = rootOver(ops, nodeCap, nodes, false);
     if (root.leaf || root.children.length > 1) return { root, ops };
     if (!root.children.length) return newGistTree(ops);
 
@@ -626,13 +731,13 @@ function* probeNodeSteps(
     return;
   }
   probe.visit();
+  probe.counts.tested += node.leaf ? node.entries.length : node.children.length;
   if (node.leaf) {
     for (const e of node.entries) {
       if (tupleLeafMatches(e.bound, probe.query, probe.strats)) probe.keys.push(e.skey);
     }
     return;
   }
-  probe.counts.interior++;
   for (const c of node.children) {
     if (tupleDescend(c.bound, probe.query, probe.strats))
       yield* probeNodeSteps(c.node, probe, seen, depth + 1, c.bound);
@@ -844,17 +949,18 @@ export function gistBoundContains(outer: GistBound[], inner: GistBound[]): boole
   return true;
 }
 
-// A fresh index (including the first fill of an empty index) is built in
-// canonical key order. Later edits preserve the existing tree's shape.
-export function buildGistFromLeafKeys(ops: GistOpclass[], keys: Uint8Array[]): GistTree {
-  const entries = keys.map((k) => decodeGistLeafKey(ops, k));
-  entries.sort((a, b) => {
-    const c = tupleTotalCmp(a.bound, b.bound);
-    return c !== 0 ? c : cmpBytes(a.skey, b.skey);
+// A fresh index (including the first fill of an empty index) sorts its leaf
+// entries and packs each level full. Later edits preserve the existing tree's shape.
+export function buildGistFromLeafKeys(ops: GistOpclass[], keys: Uint8Array[], cap: Cap): GistTree {
+  const nodeCap = gistNodeCap(cap);
+  const entries = keys.map((k) => {
+    const entry = decodeGistLeafKey(ops, k);
+    checkRow(ops, entry, nodeCap);
+    return entry;
   });
-  const tree = newGistTree(ops);
-  for (const e of entries) gistInsert(tree, ops, e.bound, e.skey);
-  return tree;
+  entries.sort(leafCmp);
+  const leaves = split({ leaf: true, entries }, ops, nodeCap, true);
+  return { ops, root: rootOver(ops, nodeCap, leaves, true) };
 }
 
 // The integrity walk and the query/maintenance paths share the node codec.
@@ -876,7 +982,8 @@ export function parseGistNode(
 ): DiskGistNode | null {
   const leaf = pg.pageType === PAGE_GIST_LEAF;
   if (!leaf && pg.pageType !== PAGE_GIST_INTERIOR) return null;
-  checkGistItemCount(pg.itemCount);
+  // An empty tree has no root page, and the payload bounds the count from above.
+  if (pg.itemCount === 0) throw engineError("data_corrupted", "a GiST node has no entries");
   const items: GistItem[] = [];
   const cur = { pos: 0 };
   const buf = pg.payload;
@@ -934,7 +1041,7 @@ type GistProbe = {
   query: GistQuery[];
   strats: GistStrategy[];
   visit: () => void;
-  counts: { interior: number };
+  counts: { tested: number };
   keys: Uint8Array[];
 };
 type GistWalk = {
@@ -996,7 +1103,7 @@ export function* walkDiskGistSteps(
     probe?.visit();
     const node = yield* readGistNodeSteps(tree, ref, depth, parent, seen, mode);
     walk.page?.(ref.page);
-    if (probe && !node.leaf) probe.counts.interior++;
+    if (probe) probe.counts.tested += node.items.length;
     const parts: Uint8Array[] = [];
     for (const it of node.items) {
       if (copy) parts.push(be16(it.raw.length), it.raw);

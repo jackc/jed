@@ -1879,7 +1879,7 @@ func (db *engine) estimateScanInventory(candidates []scanCandidate, rel scopeRel
 		if candidate.identity.kind == scanCandidateGin {
 			accessWork = scanRows
 		} else if candidate.identity.kind == scanCandidateGist {
-			accessWork = accessPages
+			accessWork = min(rowCount, clampEstimate(accessPages*defaultGistNodeEntries))
 		}
 		if estimate, ok := db.ginCandidateTermEstimate(candidate.bound, candidate.residual, rel); ok {
 			scanRows, accessWork, accessPages = estimate.rows, estimate.entries, estimate.pages

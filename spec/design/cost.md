@@ -1018,8 +1018,8 @@ accrues:
 
 - **`page_read` × the tree nodes visited** (interior + leaf) — the logical node-touch count, like a
   B-tree scan's per-node `page_read`;
-- **`gist_descent` × the INTERIOR nodes visited** — the per-node consistent-descent work the bare
-  node count leaves implicit (weight 1, [schedule.toml](../cost/schedule.toml));
+- **`gist_descent` × the entries of the nodes visited** — one per bound tested, the work a bare node
+  count leaves implicit, since a page holds hundreds (weight 1, [schedule.toml](../cost/schedule.toml));
 - per **candidate** leaf hit, the table point-lookup's `page_read` + `index_fetch` +
   `storage_row_read` (+ its touched-column chain/decompress units);
 - the residual `operator_eval` of the always-rechecked `&&`/`@>`/`=` per candidate, and `row_produced`
@@ -1031,7 +1031,7 @@ tree preserve visit counts. A `REINDEX` can change them by repacking the entries
 **Incremental GiST edits** charge separately for each insertion and removal on
 an established tree, including exclusion indexes. An opaque cover or overlapping
 bounds can turn a single removal into an index-wide search. Charge `page_read`
-before visiting each node and `gist_descent` on identifying each interior, with
+before visiting each node and `gist_descent` per entry of each interior, with
 an immediate guard after each charge. Include promoted children during root
 collapse. See [gist.md §4.1](gist.md) for order and [memory.md §5](memory.md)
 for scratch. Building a fresh tree, splitting and serializing pages add no visits.

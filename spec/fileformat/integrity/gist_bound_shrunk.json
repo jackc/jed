@@ -10,13 +10,13 @@
             "kind": "gist_bounds_violation",
             "database": "main",
             "object": "u_span_gist",
-            "page": 21,
+            "page": 7,
             "key": null
           }
         ],
         "truncated": false,
         "skipped": [],
-        "pages": 44,
+        "pages": 19,
         "rows": 42
       }
     },
@@ -29,7 +29,7 @@
             "kind": "gist_bounds_violation",
             "database": "main",
             "object": "u_span_gist",
-            "page": 21,
+            "page": 7,
             "key": null
           }
         ],
@@ -40,7 +40,7 @@
             "reason": "index_unreadable"
           }
         ],
-        "pages": 44,
+        "pages": 19,
         "rows": 42
       }
     }

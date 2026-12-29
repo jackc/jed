@@ -17,12 +17,22 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 94)
+## Version scope (`format_version` 95)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **95** — **page-sized GiST nodes** ([../design/gist.md §4.1](../design/gist.md)). A GiST
+node (`page_type` 5 or 6) holds as many entries as fit `page_size − 56` payload bytes, an interior entry
+counted with a 20-byte child pointer whether or not the file is encrypted. Through v94 a node held at most
+four entries, so an index took a page for every two to four rows. The entry layouts are unchanged; the
+rules that place entries (choose-subtree, split, bulk build) are gist.md §§3 and 4.1. A reader rejects a
+node with no entries or whose entries run past its payload (`XX001`), and no longer has an upper limit on
+the count. An inserted row whose key is too large for two covers to share a node is `54000`. The GiST
+goldens gain rows so that each index has several levels. A file with no GiST index of more than one leaf
+changes only in the version and meta checksum. Readers accept only the current format.
 
 `format_version` **94** — **varint value lengths**
 ([../design/array.md §4](../design/array.md), [../design/composite.md §4](../design/composite.md)). In the
@@ -1311,7 +1321,7 @@ Two slots for torn-write-safe publication, with dirty-page validation since v33
 | offset | size | field |
 |---|---|---|
 | 0  | 4 | `magic` = `4A 45 44 42` (ASCII `JEDB`, for the engine `jed`) |
-| 4  | 2 | `format_version` (u16) — current = **`94`** |
+| 4  | 2 | `format_version` (u16) — current = **`95`** |
 | 6  | 2 | reserved (0) |
 | 8  | 4 | `page_size` (u32) |
 | 12 | 8 | `txid` (u64) — commit counter; the highest valid slot wins on open |
@@ -1514,7 +1524,7 @@ poisoned-handle behavior are part of the durable protocol, not additional on-dis
 | 0 | 1 | `page_type` (u8) — `1` = **retired** (v56; through v55 a catalog chain page, now `XX001`), `2` = B-tree **leaf**, `3` = B-tree **interior**, `4` = overflow; `5` = GiST **leaf**, `6` = GiST **interior**; `7` = **free-list**; `8` = **commit manifest overflow** (v33, above) |
 | 1 | 1 | `page_flags` (u8) — `0` on every page; a set bit is `XX001`, **on every page type from v56** (through v55 the check was made on catalog pages only). v48–v55: bit0 `continued` on a catalog chain page whose entry ran on to the next |
 | 2 | 2 | `stamp` (u16) — **new in v53**: the low 16 bits of the `txid` of the commit that wrote the page (reserved zero through v52). Checked only in manifest validation (*Commit manifest*); a page an ordinary read reaches is checked by its CRC-32 alone |
-| 4 | 4 | `item_count` (u32) — keys `N` (B-tree node) / entries (GiST node, free-list, manifest) on this page. GiST leaf and interior counts must be 1–4 ([gist.md §4.1](../design/gist.md)), otherwise `XX001`. An empty GiST tree has no root page. |
+| 4 | 4 | `item_count` (u32) — keys `N` (B-tree node) / entries (GiST node, free-list, manifest) on this page. A GiST node has at least one entry, and all of them lie within its payload ([gist.md §4.1](../design/gist.md)), otherwise `XX001`. An empty GiST tree has no root page. |
 | 8 | 4 | `next_page` (u32) — overflow / free-list / manifest: next page of the chain, or 0. B-tree nodes write `0` here. |
 | 12 | 4 | `crc32` (u32) — **new in v7**: CRC-32/IEEE over the page bytes *excluding this field* — i.e. `[0, 12)` then `[16, page_size)`, covering the header, the payload, and the zero-fill tail |
 

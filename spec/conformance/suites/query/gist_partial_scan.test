@@ -29,14 +29,14 @@ statement ok
 INSERT INTO t SELECT g, NULL, g % 2 = 0 FROM generate_series(1001, 1060) g
 
 # --- the WHERE implies the predicate: the partial index is descended -------------------------------
-# cost: 41
+# cost: 44
 query I nosort
 SELECT id FROM t WHERE live AND r && int4range(4,6) ORDER BY id
 ----
 1
 
 # `live = true` implies `live` (the prover's bare-column atom)
-# cost: 42
+# cost: 45
 query I nosort
 SELECT id FROM t WHERE r && int4range(4,6) AND live = true ORDER BY id
 ----
@@ -157,7 +157,7 @@ INSERT INTO rsv VALUES (1, '[1,5)', true), (2, '[3,8)', false), (3, '[10,20)', t
 statement ok
 INSERT INTO rsv SELECT g, NULL, false FROM generate_series(1001, 1060) g
 
-# cost: 39
+# cost: 41
 query I nosort
 SELECT id FROM rsv WHERE active AND during && int4range(3,4) ORDER BY id
 ----

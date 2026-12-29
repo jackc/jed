@@ -111,12 +111,12 @@ EXPLAIN SELECT id FROM b WHERE v = '#13'
 Filter
 conjuncts=1
 2
-144
+243
 1
 Scan b
 GiST bound: using b_v_excl; touched=2
 4
-138
+237
 
 statement ok
 DELETE FROM b WHERE id = 5

@@ -1380,7 +1380,7 @@ fn check_reports_findings_and_exits_by_verdict() {
         "{}",
         r.stdout
     );
-    assert_eq!(lines[3], "3 findings: 44 pages, 42 rows checked");
+    assert_eq!(lines[3], "3 findings: 19 pages, 42 rows checked");
     // --quick skips index agreement, so the same file checks clean.
     let r = run(&["check", "--quick", bad.to_str().unwrap()], "");
     assert_eq!(r.code, 0, "{}", r.stdout);

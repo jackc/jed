@@ -98,20 +98,25 @@ TS.
 
 - **`union`, `consistent`, `penalty`, `picksplit`, `same`, and node entry ordering are pure
   deterministic functions** of their inputs (§2). Concretely:
-  - **`penalty`** (choose-subtree): descend into the child whose union, **merged** with the new
-    entry (`range_merge` = `range_union(strict = false)`, the convex hull, [ranges.md](ranges.md)),
-    has the lexicographically-smallest **value-codec bytes** (§4.1); ties broken by **lower child
-    slot index** — a *total* order, never a coin-flip. (A child that already covers the entry merges
-    to itself, so its bytes are unchanged — naturally the least "enlargement.")
-  - **`picksplit`**: when a node exceeds the fan-out (§4.1), **sort its entries by `range_total_cmp`**
-    (the canonical range total order, [ranges.md §6](ranges.md) — a pure deterministic function) and
-    split at the **median** (first ⌈n/2⌉ ‖ the rest); recompute each half's `union`. A deterministic
-    median split — *not* PG's quadratic heuristic. Fan-out balance is a cost concern, never a
+  - **`penalty`** (choose-subtree): merge the new entry into each child's union and take the child
+    with the best merged cover. Compare two children one column at a time, in key order, and stop at
+    the first column that decides:
+    1. a union that already covers the entry beats one that must grow;
+    2. then the tighter merged cover wins. For a range that is the greater lower bound, then the
+       lesser upper bound (`range_total_cmp`'s bound order), an empty cover being the tightest; for a
+       scalar the greater `min` bytes, then the lesser `max` bytes; for a host class, whose bytes are
+       opaque, the greater union bytes.
+
+    Children equal in every column tie to the **higher slot**, where a split puts its new sibling. The
+    rule only compares, so it needs no distance function and is exact for every element type. It
+    clusters entries by lower bound, as PostgreSQL's sorted `range_ops` build does. A host class
+    covers an entry when the union returns the old bytes.
+  - **`picksplit`**: a node that outgrows its page (§4.1) divides in slot order at the point where the
+    halves are even in **bytes**, or, for an append at the tree's right edge, after the last entry
+    that fits on the left. *Not* PG's heuristics. The split point is a cost concern, never a
     correctness one (§9).
-  - **Node entry order** is bound order, then storage key for leaves. For equal
-    interior bounds the bulk build uses the minimum storage key in each subtree.
-    A path edit preserves prior slot order (§4.1). Computing a subtree minimum on
-    demand would require reading unchanged branches.
+  - **Node entry order** is bound order (`range_total_cmp` for a range), then storage key for leaves.
+    Equal interior bounds keep their slot order (§4.1).
 - **Cross-core byte-identity then holds by construction.** Every core replays the **identical
   mutation sequence** (the corpus / a program issues the same statements in the same order), and
   each tree operation is a pure function of `(current tree, the entry)`, so all three cores walk
@@ -131,6 +136,14 @@ query, and *which writes a constraint rejects*, are identical to PG (behavior tr
 the tree *shape*, the plan/cost, and the on-disk bytes are jed's own — ledgered in §10, **not** a
 [determinism.md](determinism.md) exception (the tree is fully deterministic given its inputs; no
 entropy/float/clock relaxation is involved).
+
+> **Why not v94's rules.** Through v94 a node held at most four entries, so an index took a page for
+> each row: 50,000 rows of `i32range` made a 390 MB index. `penalty` took the child whose merged cover
+> had the *smallest* bytes, which for a range is the smallest lower bound, so nearly every insert went
+> to the first child and covers grew until they overlapped everywhere. After 50,000 inserts in random
+> order a one-row probe visited every node: 165 ms, against 0.15 ms on a freshly built index. Under the
+> rules above the index is 106 pages when built and 260 after random inserts, and the probe visits
+> three pages either way.
 
 ## 4. Tree structure & bounding keys
 
@@ -176,26 +189,46 @@ column's catalog type.
   children separated by N keys), a GiST interior carries **N bounds for N children** — this count
   difference is exactly why GiST needs its own page types, not a reuse of `3`.
 
-**Fan-out & split.** Every persisted leaf or interior node holds **1** to `GIST_FANOUT` = **4**
-entries. An empty tree has no root page. Readers reject any count outside this range (`XX001`)
-before allocating or traversing entries. Inserting a fifth entry triggers a `picksplit` (§3)
-and propagates upward, growing a new root when the old root
-splits. Every GX1 element bound is fixed-width or small, so a node always fits its page and the byte
-budget never binds before the fan-out; a bound that would exceed the page payload is `XX001`
-(unreachable at GX1's element set).
+**Node capacity (v95).** A node holds as many entries as fit `G = page_size − 56` bytes: a leaf entry
+weighs `4 + bound_len + skey_len` and an interior entry `2 + bound_len + 20`. That is the payload
+capacity `C` of an *encrypted* page ([encrypted.md §1](../fileformat/encrypted.md)), with each child
+pointer at its encrypted width, and it applies to a plaintext or in-memory database too. An index then
+has one shape, and one probe cost, whether or not its file is encrypted, and a rekey can rewrite it node
+for node, which it must when a host class's `union` is not registered. The cost is 40 bytes of each
+plaintext page. Every persisted node has at least one entry; an empty tree has no root page. A reader
+rejects a node with no entries, or whose entries run past its payload (`XX001`).
 
-**The canonical build ([spec-tiers.md](spec-tiers.md) §4).** A fresh index,
-`REINDEX`, and the first fill of an index empty at statement start use a bulk
-build. Start from an empty root leaf and insert the leaf entries **one at a time**, in
-ascending (bound total order, storage key) order, where the bound total order compares a
-multi-column bound component by component (`range_total_cmp` for a range component, raw key bytes
-for a scalar `=` component, §6). Each insert descends by §3's `penalty` (the child whose union merged
-with the entry has the smallest encoded bound bytes, ties to the lower slot), appends at the leaf,
-re-sorts the node, recomputes the chosen child's union, and splits any node that now holds more than
-`GIST_FANOUT` entries at the median (the first ⌈n/2⌉ stay, the rest move to a new right sibling).
-After each insert a node's entries are in bound total order, leaf ties broken by storage key and
-interior ties by the **smallest storage key in the child's subtree**. This pins
-the bulk build, including the golden images.
+**Entry size.** Every interior node must be able to hold two entries, so that each level is smaller than
+the one below. A cover may therefore be at most `B = ⌊G/2⌋ − 22` bytes. A shrinking cover can take *more*
+bytes than the one it replaces (an infinite bound becomes a finite one), and a `DELETE` must not fail, so
+the limit is checked on each **inserted** row: with `n` key columns, a column's bound may take at most
+`⌊B/n⌋` bytes, a range counting the longer of its two ends twice, since a union can pair two rows' longer
+ends. Over the limit is `54000` *index row size S exceeds maximum M for index*. At the default page size
+`B` is 4046. The row's leaf entry must also fit a node (at most `G`), or it is the same error. Only a
+primary key about as long as a page can exceed that. A `union` whose result breaks the limit, against its class's obligation
+([host-types.md §7.1](host-types.md)), is the same error.
+
+**Split.** A node over `G` is divided in slot order by the split point of
+[format.md](../fileformat/format.md) *Fan-out*, over the entry weights:
+
+```
+m_min      = the smallest m in [1, N−1] whose right part fits
+m_max      = the largest  m in [1, N−1] whose left part fits
+m_balanced = the smallest m whose left part is at least half of the total
+m          = right-edge edit ? m_max : clamp(max(m_balanced, m_min), 1, m_max)
+```
+
+When no single cut gives two fitting nodes, the left node takes `m_max` entries and the rest is divided
+again by the same rule. A **right-edge edit** is an insert whose descent took the last slot at every level
+above the node, and whose new entry (in an interior, the last new sibling) sorts last in it. Appends in key
+order then leave full nodes behind them.
+
+**The canonical build ([spec-tiers.md](spec-tiers.md) §4).** A fresh index, `REINDEX`, and the first fill
+of an index empty at statement start use a bulk build. Sort the leaf entries by bound, component by component
+(`range_total_cmp` for a range, raw key bytes for a scalar `=` component, §6, and bound bytes for a host
+class), then by storage key. Cut them into leaves, each taking the longest run that fits. Give each leaf its
+union, stable-sort the leaves by it, and cut that level into interiors the same way, until one node is
+left. This pins the bulk build, including the golden images.
 
 **Incremental mutation.** A statement that starts with a nonempty tree applies
 the ordinary index entry operations in their existing deterministic DML order.
@@ -207,8 +240,8 @@ entry operations implement partial indexes and exclusion constraints.
 - **Insert** descends one path by §3's penalty. Insert into the selected leaf in
   (bound, storage key) order. Reject an exact duplicate there as in the flat
   store. Each table storage key identifies at most one live entry per index.
-  On overflow split 3/2, keep the left child in its old slot and append its
-  right sibling before sorting. A root split starts with [left, right].
+  On overflow, keep the first part in the old slot and append the others, in
+  order, before sorting the parent. A split root's parts get a new root over them.
 - **Remove** searches for the exact bound and storage key depth first in slot
   order. Skip a child if any native component cannot contain the old bound.
   All range covers contain the empty range. After native checks, consider host
@@ -225,8 +258,9 @@ entry operations implement partial indexes and exclusion constraints.
   in the same statement continues to use path edits.
 - On return from either operation, fold each changed child's union over its
   surviving entries in slot order. Stable-sort the parent's slots by bound,
-  preserving relative order on ties. Apply the same split rule up to the root.
-  The fan-out, minimum count, page codecs and reader invariants stay unchanged.
+  preserving relative order on ties. Apply the split rule up to the root, after
+  a removal too: a shrunken cover can take more bytes. A removal never merges
+  nodes, so a node can become sparse.
   A deletion can search several paths when covers overlap. Only the successful
   path changes.
 
@@ -242,10 +276,11 @@ An unchanged entry or an index with no applicable key starts no descent.
    `ENTRY + 4` for the visited set before loading the node. Charge resident
    nodes, including private copies and a temporarily empty root leaf, exactly
    like disk nodes.
-2. For an interior node, charge `gist_descent` and check the limits before
-   considering its children. This covers all four slots, including containment
-   and penalty checks. A skipped child, a new sibling and a new split root cost
-   no visit. A miss pays for every node examined.
+2. For an interior node, charge `gist_descent` for each of its entries and
+   check the limits before considering its children. This covers the
+   containment and penalty checks of all its slots. A leaf is searched by
+   bisection and charges only its page. A skipped child, a new sibling and a
+   new split root cost no visit. A miss pays for every node examined.
 3. Release the payload on return from each node. Release the whole visited
    set when that entry's search ends. Root collapse starts a fresh set since a
    surviving child may already have been searched. Visit each promoted child
@@ -604,7 +639,7 @@ This pass is unconditional for a short window, independent of whether a row
 count happens to be cached. Project only the final window.
 
 **Accounting.** Before each pop check limits. Charge one `page_read` per
-node, one `gist_descent` per interior, and one `operator_eval` per lower
+node and one `operator_eval` per lower
 bound (including unknown, except an empty interior cover, always unknown).
 Check limits after charging node work. Charge ordinary point fetch units for
 each candidate (including `index_fetch`), filter and exact expression costs.
@@ -831,8 +866,9 @@ version byte + the zero count. Golden: `gist_exclude_table.jed` (`rust == go == 
 
 ## 9. Cost
 
-Search and incremental edits charge `page_read` per visited node and `gist_descent`
-per visited interior ([cost.md §3](cost.md), §4.1 above). The always-recheck residual
+A search charges `page_read` per visited node and `gist_descent` per entry bound in it, since it
+tests every one: a page holds hundreds, so the page alone would under-meter the work. Incremental
+edits charge `gist_descent` per entry of each visited interior ([cost.md §3](cost.md), §4.1 above). The always-recheck residual
 `operator_eval` is metered as today. `CREATE INDEX … USING gist` charges its build scan (`page_read`
 × the table node count + `storage_row_read` per row + the bounding-key `operator_eval`s); an empty
 table charges 0. `DROP INDEX` charges 0. Cost is cross-core identical (§3) and pinned by `# cost:`
@@ -841,7 +877,7 @@ corpus directives.
 ## 10. Divergences from PostgreSQL (documented per CLAUDE.md §1)
 
 - **Structural, not behavioral (the §3 decision).** jed's GiST tree *shape* differs from PG's
-  (deterministic linear split + least-enlargement penalty vs. PG's quadratic heuristics) and is
+  (a split in bound order + a penalty that compares covers, vs. PG's distance heuristics) and is
   insertion-order-sensitive but cross-core byte-identical. Which rows match / which writes are
   rejected is identical to PG. A plan/cost/bytes divergence, never a result divergence.
 - **Result type changes.** PostgreSQL can re-create an expression index under a new
@@ -891,8 +927,9 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
 - **General expression, correlated, same-relation, or later-sibling planner query operands** — the
   bare earlier-sibling form has landed (§6.1); broader operands need their own evaluation-order and
   soundness contract.
-- **Quality / perf refinements** — improved deterministic child selection,
-  packing for `CREATE INDEX`, and space recovery for sparsely populated subtrees.
+- **Quality / perf refinements** — space recovery for sparsely populated subtrees, a separate node
+  for ranges with an infinite end (PostgreSQL's split keeps them apart; here one widens the cover of
+  its whole leaf), a host-supplied penalty, and testing bounds in their encoded form.
 
 ## 12. Slice delivery
 
@@ -902,7 +939,7 @@ the [ranges.md §10](ranges.md) follow-on) before any constraint exists.
 **GX0 + GX1 + GX2 + GX3 have LANDED** across all three cores (Rust/Go/TS) + the Ruby golden reference,
 byte-identical (`rust == go == ts == ruby`). The bulk builder produces the initial tree.
 Writers path-copy subsequent changes (§4.1). A probe descends the resulting tree
-(`page_read` per node and `gist_descent` per interior) on any backing. Pages 5/6
+(`page_read` per node and `gist_descent` per bound tested) on any backing. Pages 5/6
 hold the R-tree itself (`format_version` 20). **GX2** generalized the tree
 core to an opclass seam (the only type-specific part) and added the **scalar `=` opclass** over the
 fixed-width keyables — bounds are `[min, max]` over the order-preserving key encoding, compared as raw

@@ -175,12 +175,12 @@ EXPLAIN SELECT id FROM hosts WHERE '10.5.0.0/16' >> addr
 Filter
 conjuncts=1
 8
-300
+498
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 8
-284
+482
 
 query ITTII nosort
 EXPLAIN SELECT id FROM hosts WHERE '10.5.0.0/16' >>= addr
@@ -189,12 +189,12 @@ EXPLAIN SELECT id FROM hosts WHERE '10.5.0.0/16' >>= addr
 Filter
 conjuncts=1
 8
-300
+498
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 8
-284
+482
 
 query ITTII nosort
 EXPLAIN SELECT id FROM hosts WHERE '2001:db8:300::/40' && addr
@@ -203,12 +203,12 @@ EXPLAIN SELECT id FROM hosts WHERE '2001:db8:300::/40' && addr
 Filter
 conjuncts=1
 8
-300
+498
 1
 Scan hosts
 GiST bound: using hosts_addr; touched=2
 8
-284
+482
 
 # A non-column right operand names no indexed column: a full scan.
 query ITTII nosort

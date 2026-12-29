@@ -172,7 +172,7 @@ SELECT id FROM steps ORDER BY band64(n) <^> '#9'::band64,id LIMIT 3
 statement ok
 CREATE INDEX steps_all ON steps USING gist(band64(n) band_ops)
 
-# cost: 156
+# cost: 312
 query I nosort
 SELECT id FROM steps ORDER BY band64(n) <^> '#9'::band64,id LIMIT 3
 ----
@@ -190,7 +190,7 @@ INSERT INTO more SELECT i, band64(201-i) FROM generate_series(1,200) s(i)
 statement ok
 CREATE INDEX more_v ON more USING gist(v band_eq_ops)
 
-# cost: 7516
+# cost: 7204
 query I nosort
 SELECT id FROM more ORDER BY v <^> '#9'::band64,id LIMIT 3
 ----

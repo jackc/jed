@@ -24,12 +24,12 @@ EXPLAIN SELECT id FROM t WHERE live AND r && int4range(4,6)
 Filter
 conjuncts=2
 1
-40
+129
 1
 Scan t
 GiST bound: using t_r_live; touched=3
 1
-36
+125
 
 query ITTII nosort
 EXPLAIN SELECT id FROM t WHERE r && int4range(4,6)
@@ -52,12 +52,12 @@ EXPLAIN SELECT id FROM t WHERE room = 3
 Filter
 conjuncts=1
 1
-38
+127
 1
 Scan t
 GiST bound: using t_room_pos; touched=2
 1
-36
+125
 
 # The alias live now denotes room. Its equality still implies the stored room > 0.
 query ITTII nosort
@@ -67,12 +67,12 @@ EXPLAIN SELECT x.id FROM t AS x(id, r, live, room) WHERE x.live = 3
 Filter
 conjuncts=1
 1
-38
+127
 1
 Scan t
 GiST bound: using t_room_pos; touched=2
 1
-36
+125
 
 query ITTII nosort
 EXPLAIN SELECT id FROM t WHERE room = -1
@@ -95,17 +95,17 @@ EXPLAIN UPDATE t SET room = room WHERE live AND r && int4range(4,6)
 Update t
 sets=1
 1
-55
+144
 1
 Filter
 conjuncts=2
 1
-39
+128
 2
 Scan t
 GiST bound: using t_r_live; touched=3
 1
-36
+125
 
 query ITTII nosort
 EXPLAIN DELETE FROM t WHERE room = 4
@@ -114,17 +114,17 @@ EXPLAIN DELETE FROM t WHERE room = 4
 Delete t
 -
 1
-53
+142
 1
 Filter
 conjuncts=1
 1
-37
+126
 2
 Scan t
 GiST bound: using t_room_pos; touched=1
 1
-36
+125
 
 statement ok
 CREATE TABLE q (id i32 PRIMARY KEY, w int4range, k i32)
@@ -158,7 +158,7 @@ EXPLAIN SELECT q.id, t.id FROM q JOIN t ON t.r && q.w AND t.live
 Nested Loop
 inner; on:conjuncts=1
 2
-79
+257
 1
 Scan q
 Full scan; touched=2
@@ -168,27 +168,72 @@ Full scan; touched=2
 Scan t
 Index-nested-loop GiST bound: using t_r_live; touched=3; filter:conjuncts=1
 2
-72
+250
 
-# the WHERE implies the NULL-rejecting `room > 0`, so the partial index may be the inner
+# The WHERE implies the NULL-rejecting `room > 0`, so the partial index may be the inner. A larger table
+# makes the probes cheaper than a hash join's scan.
+statement ok
+CREATE TABLE halls (id i32 PRIMARY KEY, room i32)
+
+statement ok
+CREATE INDEX halls_room_pos ON halls USING gist (room) WHERE room > 0
+
+statement ok
+INSERT INTO halls SELECT g, g % 500 - 2 FROM generate_series(1, 3000) g
+
 query ITTII nosort
-EXPLAIN SELECT q.id, t.id FROM q JOIN t ON t.room = q.k WHERE t.room > 0
+EXPLAIN SELECT q.id, h.id FROM q JOIN halls h ON h.room = q.k WHERE h.room > 0
 ----
 0
 Nested Loop
 inner; on:conjuncts=1
-2
-81
+10
+1507
 1
 Scan q
 Full scan; touched=2
 2
 3
 1
+Scan halls
+Index-nested-loop GiST bound: using halls_room_pos; touched=2; filter:conjuncts=1
+10
+1484
+
+query II rowsort
+SELECT q.id, h.id FROM q JOIN halls h ON h.room = q.k WHERE h.room > 0
+----
+1
+5
+1
+505
+1
+1005
+1
+1505
+1
+2005
+1
+2505
+
+query ITTII nosort
+EXPLAIN SELECT q.id, t.id FROM q JOIN t ON t.room = q.k WHERE t.room > 0
+----
+0
+Hash Join
+inner; keys=1; on:conjuncts=1
+1
+230
+1
 Scan t
-Index-nested-loop GiST bound: using t_room_pos; touched=2; filter:conjuncts=1
+Full scan; touched=2; filter:conjuncts=1
+30
+181
+1
+Scan q
+Full scan; touched=2
 2
-74
+3
 
 query II rowsort
 SELECT q.id, t.id FROM q JOIN t ON t.room = q.k WHERE t.room > 0
@@ -233,9 +278,9 @@ EXPLAIN SELECT id FROM rsv WHERE active AND during && int4range(100,120)
 Filter
 conjuncts=2
 1
-40
+99
 1
 Scan rsv
 GiST bound: using rsv_during_excl; touched=3
 1
-36
+95

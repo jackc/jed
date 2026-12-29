@@ -274,9 +274,10 @@ event  = "one GIN posting-list entry visited during a GIN-bounded scan's term ga
 [[unit]]
 id     = "gist_descent"
 weight = 1
-event  = "one GiST interior node visited during a search or incremental edit"
-# Each interior visit costs this unit in addition to page_read. An edit includes
-# the search for an old leaf, insertion and promotion during root collapse.
+event  = "one GiST entry bound tested during a search or incremental edit"
+# A node holds as many entries as fit its page, so page_read alone would under-meter a visit. A search
+# tests every entry of each node it visits. An edit tests every entry of each interior it visits,
+# whether to find an old leaf, insert, or promote a child during root collapse.
 # The shape follows the mutation history, independent of page residency.
 # See ../design/gist.md §§4.1 and 9 for the visit and guard order.
 

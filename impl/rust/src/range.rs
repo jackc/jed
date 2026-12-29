@@ -562,7 +562,7 @@ pub fn range_total_cmp(a: &RangeVal, b: &RangeVal) -> Ordering {
 /// Compare two range bounds on the same side (lower-vs-lower or upper-vs-upper), PG
 /// `range_cmp_bounds`. The same-side specialization of [`cmp_bounds`] (both bounds carry the same
 /// `is_lower`), used by the total order; a `None` value is the unbounded/infinite bound.
-fn cmp_bound(
+pub(crate) fn cmp_bound(
     v1: Option<&Value>,
     inc1: bool,
     v2: Option<&Value>,

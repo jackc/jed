@@ -57,15 +57,18 @@ func (n *gistNode) load() (*gistNode, error) {
 	if d.parent != nil && !validGistChildBounds(d.parent, items) {
 		return nil, newError(DataCorrupted, "GiST child outside parent bound")
 	}
-	out := &gistNode{leaf: pg.pageType == pageGistLeaf}
-	for _, it := range items {
-		if out.leaf {
-			out.entries = append(out.entries, gistLeafEntry{bound: it.bound, skey: it.skey})
-		} else {
-			child := d.source.node(it.child, d.depth+1)
-			child.disk.parent = it.bound
-			out.children = append(out.children, gistChildEntry{bound: it.bound, node: child})
+	if pg.pageType == pageGistLeaf {
+		out := &gistNode{leaf: true, entries: make([]gistLeafEntry, len(items))}
+		for i, it := range items {
+			out.entries[i] = gistLeafEntry{bound: it.bound, skey: it.skey}
 		}
+		return out, nil
+	}
+	out := &gistNode{children: make([]gistChildEntry, len(items))}
+	for i, it := range items {
+		child := d.source.node(it.child, d.depth+1)
+		child.disk.parent = it.bound
+		out.children[i] = gistChildEntry{bound: it.bound, node: child}
 	}
 	return out, nil
 }

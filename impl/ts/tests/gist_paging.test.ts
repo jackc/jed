@@ -49,7 +49,7 @@ function seed(): Uint8Array {
   const engine = new Engine();
   engine.pageSize = PAGE;
   execute(engine, "CREATE TABLE t (id i32 PRIMARY KEY, room i32)");
-  execute(engine, "INSERT INTO t SELECT i, i FROM generate_series(1, 300) i");
+  execute(engine, "INSERT INTO t SELECT i, i FROM generate_series(1, 3000) i");
   execute(engine, "CREATE INDEX rooms ON t USING gist(room)");
   return toImage(engine.committed, PAGE, engine.committed.txid);
 }
@@ -199,4 +199,37 @@ test("staging uses the private path edits before the next statement tree is publ
   runSync(walkDiskGistSteps(copied, { leaf: () => count++ }));
   assert.equal(count, keys.length);
   assert.equal(runSync(store.gistTreeSteps(disk.ops)), tree);
+});
+
+// A row whose storage key leaves no room for its leaf entry is refused on every path that adds an entry: a
+// bulk build, an edit of an established tree, and CREATE INDEX (gist.md §4.1). The corpus has no setting
+// for the page size.
+test("an entry longer than a node is refused", () => {
+  const db = createMemoryDatabase({ pageSize: 256 });
+  const run = (sql: string) => db.session({}).execute(sql);
+  const insert = (first: number, last: number, length: number) =>
+    `INSERT INTO t SELECT repeat('k', ${length - 1}) || g, int4range(g, g + 2) FROM generate_series(${first}, ${last}) g`;
+  const longest = 185;
+  run("CREATE TABLE t (id text PRIMARY KEY, r int4range)");
+  run("CREATE INDEX t_r ON t USING gist (r)");
+  assert.equal(
+    errCode(() => run(insert(1, 9, longest + 1))),
+    "54000",
+  );
+  run(insert(1, 9, longest));
+  assert.equal(
+    errCode(() => run(insert(1, 9, longest + 1))),
+    "54000",
+  );
+  run(insert(1, 9, longest - 1));
+  run("DROP INDEX t_r");
+  run(insert(1, 1, longest + 1));
+  assert.equal(
+    errCode(() => run("CREATE INDEX t_r ON t USING gist (r)")),
+    "54000",
+  );
+  run(`DELETE FROM t WHERE length(id) > ${longest}`);
+  run("CREATE INDEX t_r ON t USING gist (r)");
+  const report = db.integrityCheck("main", { level: "full" });
+  assert.deepEqual([report.findings, report.skipped], [[], []]);
 });

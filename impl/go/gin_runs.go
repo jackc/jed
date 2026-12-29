@@ -432,6 +432,16 @@ func indexEntryInsert(istore *tableStore, kind indexKind, entry []byte, skeyLen 
 		split := len(entry) - skeyLen
 		return ginInsert(istore, entry[:split], entry[split:])
 	}
+	if kind == indexGist {
+		// A bound or entry over its limit is refused here, before the flat store's own cap can be.
+		nodeCap := istore.cap.gistNodeCap()
+		if size, limit := len(entry)-skeyLen, gistMaxCover(nodeCap); size > limit {
+			return false, gistRowSizeErr(size, limit)
+		}
+		if size := 4 + len(entry); size > nodeCap {
+			return false, gistRowSizeErr(size, nodeCap)
+		}
+	}
 	return istore.Insert(entry, nil)
 }
 
@@ -455,7 +465,7 @@ func indexBuildInsert(istore *tableStore, kind indexKind, entries []indexEntry) 
 	dup := func() error { return newError(DataCorrupted, "index entry keys are unique (storage-key suffix)") }
 	if kind != indexGin {
 		for _, e := range entries {
-			ok, err := istore.Insert(e.key, nil)
+			ok, err := indexEntryInsert(istore, kind, e.key, e.skeyLen, nil)
 			if err != nil {
 				return err
 			}

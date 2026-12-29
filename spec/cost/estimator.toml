@@ -41,6 +41,8 @@ default_variable_key_bytes = 1
 # Elements assumed for a `= ANY(array)` operand whose value the estimator cannot read (a probe pass,
 # EXPLAIN without values, a correlated outer column) — PostgreSQL's estimate_array_length default.
 default_array_elements = 10
+# Entry bounds tested per GiST node a bound is estimated to visit (estimator.md §8).
+default_gist_node_entries = 100
 
 # P9 deterministic ANALYZE/statistics limits (statistics.md). These are cross-core mechanical facts,
 # never handle settings: changing work_mem cannot change persisted statistics or a selected plan.
