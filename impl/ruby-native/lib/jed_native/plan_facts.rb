@@ -133,6 +133,7 @@ module JedNative
         total += case node.kind
                  when :host_call, :host_cast then node.value.cost
                  when :composite_literal then node.value.constructors
+                 when :row then nullable_row?(node) ? 3 : 1
                  else 1
                  end
         total += known_array_length(shape.rhs) || 0 if shape.kind == :quantified
@@ -142,6 +143,9 @@ module JedNative
       end
       EstimateMath.clamp(total)
     end
+
+    # A whole row an outer join may omit tests a NOT NULL column of it first.
+    def nullable_row?(node) = node.extra.is_a?(Hash) && !node.extra[:sentinel].nil?
 
     # Rows compared field by field whose integer or decimal fields meet a float:
     # each such row converts once per comparison.

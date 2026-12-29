@@ -578,7 +578,10 @@ module JedNative
       when :json_constructor then "json(#{plan_expression(args[0])}#{' with unique keys' if expression.extra[:unique]})"
       when :date_clock then "date_clock(#{expression.value})"
       when :array then "array[#{args.map { |argument| plan_expression(argument) }.join(', ')}]"
-      when :row, :composite_construct then plan_named_call('row', args)
+      when :row, :composite_construct
+        row = plan_named_call('row', args)
+        sentinel = expression.extra[:sentinel] if expression.extra.is_a?(Hash)
+        sentinel ? "(case when (#{plan_expression(args[sentinel])} is null) then NULL else #{row} end)" : row
       when :composite_literal then plan_composite(expression.value, expression.type)
       when :star then '*'
       when :case then plan_case(*args)
