@@ -69,6 +69,14 @@ and `text_octets_project` cases exercise the same metadata in other consumers.
 decoding. Keep `text_lengths` as a mixed read that needs the real contents.
 `text_octets_then_length` needs the body only for rows passing the size filter.
 
+The `text` dataset has an ASCII alphabet. For [character counts](large-values.md#21-character-counts-on-stored-text),
+also use `text_chars_ascii`, `text_chars_unicode` and `text_chars_tail`.
+They have equal byte lengths and exercise long overlapping matches,
+multibyte characters throughout, and a supplementary code point among
+the final literals. `text_chars_inline` measures overhead for short
+nullable strings. Keep `text_extrema` as a control for sharing a body
+with aggregates that need the full text.
+
 For length predicates, pair `text_octets_filter` with `text_octets_bound`
 (variable threshold on the left), `text_octets_range` (two comparisons)
 and `text_octets_reject` (no survivors). Compare `text_octets_filter_group`

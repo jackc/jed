@@ -3643,11 +3643,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			if vals[0].kind == ValBpchar {
 				return IntValue(int64(utf8.RuneCountInString(bpcharTrim(vals[0].str())))), nil
 			}
-			body := vals[0].str()
-			if len(body) >= 64 && utf8.ValidString(body) {
-				return IntValue(int64(textCodePoints([]byte(body)))), nil
-			}
-			return IntValue(int64(utf8.RuneCountInString(body))), nil
+			return IntValue(int64(textLength(vals[0].str()))), nil
 		case sfOctetLength:
 			// octet_length(text) → i32 — the UTF-8 byte count (len of the Go string's bytes),
 			// distinct from length's code-point count (string-functions.md §3). A bytea holds its

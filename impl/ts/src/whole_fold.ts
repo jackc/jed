@@ -4,6 +4,7 @@ import type { ColType } from "./catalog.ts";
 import { bindSelection, wordRange, decodeWindow } from "./integer_selection.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
+import type { Steps } from "./execution.ts";
 import {
   type Acc,
   foldSmallCoefficient,
@@ -11,13 +12,13 @@ import {
   type SelectPlan,
   type SmallSum,
 } from "./executor.ts";
-import { fixedValueWidth, narrowSlot } from "./format.ts";
+import { fixedValueWidth, narrowSlot, textCharactersSteps } from "./format.ts";
 import { INTEGER_BATCH, integerPredicate, NULL_INTEGER } from "./integer_pipeline.ts";
 import { classBodyWidth } from "./layout.ts";
 import { colIsNull, type PackedLeaf, type PNode, storedIndex, storedLeaf } from "./pmap.ts";
 import { arrayElementCodec, type ElemCodec, inlineArrayLength } from "./span_filter.ts";
 import { isInteger, maxOf, minOf } from "./types.ts";
-import { intValue, nullValue, type Value } from "./value.ts";
+import { bufferedPayloadLen, intValue, nullValue, type Unfetched, type Value } from "./value.ts";
 
 type Test = NonNullable<ReturnType<typeof integerPredicate>>;
 
@@ -99,6 +100,36 @@ export function bindCardinalities(plan: SelectPlan, types: ColType[]) {
     if (reader) bindings[s] = bindings.find((b) => b?.index === reader.index) ?? reader;
   }
   return bindings;
+}
+
+// Direct length(text) aggregate operands can share a validated count for
+// this record only. Keep every scalar and column guard and charge the full
+// uncompressed byte cost on each use (large-values.md §21).
+export class TextLength {
+  readonly index: number;
+  private row = -1;
+  private value = nullValue();
+
+  constructor(index: number) {
+    this.index = index;
+  }
+
+  read(values: Value[], row: number, meter: Meter): Steps<Value> | undefined {
+    const v = values[this.index]!;
+    return v.kind === "unfetched" ? this.count(v.ref, row, meter) : undefined;
+  }
+
+  private *count(ref: Unfetched, row: number, meter: Meter): Steps<Value> {
+    meter.guard();
+    meter.charge(COSTS.operatorEval);
+    meter.guard();
+    if (this.row !== row) {
+      this.value = intValue(BigInt(yield* textCharactersSteps(ref)));
+      this.row = row;
+    }
+    meter.charge(COSTS.valueBlock * BigInt(Math.floor(bufferedPayloadLen(ref) / 8)));
+    return this.value;
+  }
 }
 
 class Column {

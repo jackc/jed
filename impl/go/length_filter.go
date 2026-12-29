@@ -23,12 +23,8 @@ func bindLengthTest(e *rExpr, types []colType, mask []bool, env *evalEnv) *lengt
 	if length.kind != reScalarFunc {
 		length, bound, op = bound, length, flipCompare(op)
 	}
-	if length.kind != reScalarFunc {
-		return nil
-	}
-	arg := length.metadataArg()
-	if arg == nil || arg.index < 0 || arg.index >= len(types) || arg.index >= len(mask) ||
-		!mask[arg.index] || !length.readsMetadata(types[arg.index]) {
+	arg := length.storedLengthArg(types, mask)
+	if arg == nil {
 		return nil
 	}
 	// Bind once per execution. Leave failing conversions and non-integral

@@ -38,7 +38,10 @@ of kernel, capture, residency or spill. Use the weights in schedule.toml.
   encodings or tree rewrites adds no units. Incremental GiST work is separate.
   Commit and durability remain outside this deterministic charge.
 - For length(text) and length(bpchar) charge one value_block per eight
-  complete UTF-8 bytes before trimming. For non-null array containment or
+  complete UTF-8 bytes before trimming. Use the uncompressed input size
+  even when [counting characters directly](large-values.md#21-character-counts-on-stored-text)
+  and keep the scan's logical overflow and decompression charges.
+  For non-null array containment or
   overlap charge 4(a+b)+ab value_block units before matching, where a and b
   count all elements including nulls. This bounds pairwise comparison work
   without walking elements just to measure them. Keep expression charges.

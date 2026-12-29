@@ -120,6 +120,90 @@ func lz4Decompress(comp []byte, rawLen int) ([]byte, error) {
 	return lz4DecompressInto(nil, comp, rawLen)
 }
 
+// lz4ASCII proves that the entire block decodes to rawLen ASCII bytes
+// (lz4.md §3). Matches only repeat bytes from the validated prefix, so
+// even an overlapping match needs no copy. On false the caller runs
+// the ordinary decoder, which handles both Unicode and corrupt data.
+func lz4ASCII(comp []byte, rawLen int) bool {
+	if rawLen < 0 || uint64(rawLen) > 255*uint64(len(comp))+16 {
+		return false
+	}
+	produced := 0
+	for len(comp) > 0 {
+		// Runs of three-byte sequences with no literals or extensions.
+		// Each offset is bounded by the prefix at that exact sequence.
+		for len(comp) >= 4 && comp[0] < 15 {
+			offset := int(binary.LittleEndian.Uint16(comp[1:]))
+			length := lz4MinMatch + int(comp[0])
+			if offset == 0 || offset > produced || length > rawLen-produced {
+				return false
+			}
+			produced += length
+			comp = comp[3:]
+		}
+		token := comp[0]
+		comp = comp[1:]
+		lit := int(token >> 4)
+		if lit == 15 {
+			comp, lit = lz4ExtendedLength(comp, rawLen-produced)
+		}
+		if lit < 0 || lit > len(comp) || lit > rawLen-produced || !allASCII(comp[:lit]) {
+			return false
+		}
+		produced += lit
+		comp = comp[lit:]
+		if len(comp) == 0 {
+			return produced == rawLen // final literals-only sequence
+		}
+		if len(comp) < 2 {
+			return false
+		}
+		offset := int(binary.LittleEndian.Uint16(comp))
+		if offset == 0 || offset > produced {
+			return false
+		}
+		comp = comp[2:]
+		match := int(token & 15)
+		if match == 15 {
+			comp, match = lz4ExtendedLength(comp, rawLen-produced-lz4MinMatch)
+		}
+		if match < 0 || match > rawLen-produced-lz4MinMatch {
+			return false
+		}
+		produced += match + lz4MinMatch
+	}
+	return false // missing terminal token
+}
+
+func lz4ExtendedLength(comp []byte, limit int) ([]byte, int) {
+	length := 15
+	for i, b := range comp {
+		if int(b) > limit-length {
+			break
+		}
+		length += int(b)
+		if b != 255 {
+			return comp[i+1:], length
+		}
+	}
+	return nil, -1
+}
+
+func allASCII(b []byte) bool {
+	for len(b) >= 8 {
+		if binary.LittleEndian.Uint64(b)&0x8080808080808080 != 0 {
+			return false
+		}
+		b = b[8:]
+	}
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 // The caller owns out and must not alias comp. Only bytes produced by
 // this block may supply a match, even if the buffer has been used before.
 func lz4DecompressInto(out, comp []byte, rawLen int) ([]byte, error) {

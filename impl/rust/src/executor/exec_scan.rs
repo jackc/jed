@@ -4421,20 +4421,32 @@ impl Engine {
         // a variable-width operand reuses the value the filter resolved, if any; any other operand
         // reads straight from the leaf (a fixed-width slot never defers).
         let mut lengths = Vec::<span_filter::ArrayLength>::new();
+        let mut characters = Vec::<span_filter::CharacterLength>::new();
         let mut operands: Vec<OperandRead> = plan
             .agg_specs
             .iter()
             .enumerate()
             .map(|(si, spec)| match operand_col(spec) {
-                // A mixed expression already reads this body into scratch.
-                // Share that slot instead of reading the record a second time.
                 None if let Some(length) = spec
                     .operand
                     .as_ref()
-                    .and_then(|e| span_filter::StringLength::bind(e, col_types, mask))
-                    && !plan.body_mask()[length.col] =>
+                    .and_then(|e| span_filter::StringLength::bind(e, col_types, mask)) =>
                 {
                     OperandRead::Length(length)
+                }
+                None if let Some(count) = spec
+                    .operand
+                    .as_ref()
+                    .and_then(|e| span_filter::CharacterLength::bind(e, col_types, mask)) =>
+                {
+                    let slot = characters
+                        .iter()
+                        .position(|s| s.col == count.col)
+                        .unwrap_or_else(|| {
+                            characters.push(count);
+                            characters.len() - 1
+                        });
+                    OperandRead::Characters(slot)
                 }
                 None if let Some(c) = cardinality_col(spec).filter(|&c| need(c)) => {
                     let slot = lengths.iter().position(|a| a.col == c).unwrap_or_else(|| {
@@ -4455,7 +4467,7 @@ impl Engine {
             .collect();
         // An expression operand is evaluated over the scratch row: the columns it reads, resolved
         // once per record (shared with a filter that read them).
-        let operand_cols: Vec<Vec<usize>> = plan
+        let mut operand_cols: Vec<Vec<usize>> = plan
             .agg_specs
             .iter()
             .zip(&operands)
@@ -4488,9 +4500,24 @@ impl Engine {
                 uses[c] += 1;
             }
         }
-        // Direct length readers need no scratch tuple. Array cardinality
-        // uses the generation counter to share a result within each row.
+        // Direct length operands can share a count. If another expression
+        // or a key needs the full value, share that decoded body instead.
+        for (si, read) in operands.iter_mut().enumerate() {
+            let c = match *read {
+                OperandRead::Length(length) => length.col,
+                OperandRead::Characters(slot) => characters[slot].col,
+                _ => continue,
+            };
+            if uses[c] != 0 && plan.body_mask()[c] {
+                *read = OperandRead::Expr(si);
+                operand_cols[si].push(c);
+                uses[c] += 1;
+            }
+        }
+        // Character counts and array cardinality use the generation
+        // counter to share a result within each row.
         let scratch_record = !plan.group_exprs.is_empty()
+            || !characters.is_empty()
             || operands
                 .iter()
                 .any(|r| matches!(r, OperandRead::Expr(_) | OperandRead::Cardinality(_)))
@@ -4606,6 +4633,9 @@ impl Engine {
                     Ok(match read {
                         OperandRead::Cardinality(slot) => {
                             lengths[slot].read(node, i, scratch, meter)?
+                        }
+                        OperandRead::Characters(slot) => {
+                            characters[slot].read(node, i, scratch, meter)?
                         }
                         OperandRead::Length(length) => {
                             length.read(node, i, meter)?.map_or(Value::Null, Value::Int)
@@ -4959,6 +4989,8 @@ enum OperandRead {
     Cardinality(usize),
     /// A direct byte/bit length from the uncompressed size in the record.
     Length(span_filter::StringLength),
+    /// A character count from the validated body, shared within a row.
+    Characters(usize),
     /// An expression: aggregate `si`'s operand, evaluated over the scratch row.
     Expr(usize),
     /// `COUNT(col)`: only the column's nullness.

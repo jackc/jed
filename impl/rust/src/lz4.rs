@@ -257,8 +257,24 @@ fn short_run(comp: &[u8], mut i: usize, out: &mut Vec<u8>, raw_len: usize) -> us
 /// check decodes to `expected`, and any other block fails one (or a bound) — the exact test the
 /// compression memo verifies a hit with ([`crate::compress_memo`]).
 pub fn decodes_to(comp: &[u8], expected: &[u8]) -> bool {
+    check_block(comp, expected.len(), Some(expected))
+}
+
+/// Every byte copied by a match comes from earlier literals. Prove ASCII
+/// by checking those literals and the complete block structure (lz4.md §3).
+/// On failure the caller uses normal decompression and UTF-8 validation.
+pub(crate) fn decodes_ascii(comp: &[u8], raw_len: usize) -> bool {
+    check_block(comp, raw_len, None)
+}
+
+/// Specialize the inner match loop for the two callers. The ASCII
+/// check never compares a match against a supplied output buffer.
+#[inline(always)]
+fn check_block(comp: &[u8], raw_len: usize, expected: Option<&[u8]>) -> bool {
     let n = comp.len();
-    let raw_len = expected.len();
+    if raw_len > isize::MAX as usize {
+        return false;
+    }
     let mut i = 0usize;
     let mut pos = 0usize;
     // A length nibble of 15 continues in `255`* + a final byte (lz4.md §1); `None` when truncated.
@@ -266,13 +282,25 @@ pub fn decodes_to(comp: &[u8], expected: &[u8]) -> bool {
         loop {
             let b = *comp.get(*i)?;
             *i += 1;
-            len += b as usize;
+            len = len.checked_add(b as usize)?;
             if b != 255 {
                 return Some(len);
             }
         }
     };
     loop {
+        // A run of short matches with no intervening literals requires
+        // only advancing the prefix. Each distance must refer to that
+        // token's own history. Leave the final token for the tail check.
+        while expected.is_none() && n - i >= 4 && comp[i] < 15 {
+            let d = u16::from_le_bytes([comp[i + 1], comp[i + 2]]) as usize;
+            let ml = MIN_MATCH + comp[i] as usize;
+            if (d == 0) | (d > pos) | (ml > raw_len - pos) {
+                return false;
+            }
+            pos += ml;
+            i += 3;
+        }
         let Some(&token) = comp.get(i) else {
             return false;
         };
@@ -284,7 +312,14 @@ pub fn decodes_to(comp: &[u8], expected: &[u8]) -> bool {
                 None => return false,
             }
         }
-        if i + lit > n || pos + lit > raw_len || comp[i..i + lit] != expected[pos..pos + lit] {
+        if lit > n - i || lit > raw_len - pos {
+            return false;
+        }
+        let literals = &comp[i..i + lit];
+        if match expected {
+            Some(bytes) => literals != &bytes[pos..pos + lit],
+            None => !literals.is_ascii(),
+        } {
             return false;
         }
         i += lit;
@@ -307,9 +342,10 @@ pub fn decodes_to(comp: &[u8], expected: &[u8]) -> bool {
                 None => return false,
             }
         }
-        ml += MIN_MATCH;
-        if pos + ml > raw_len
-            || expected[pos..pos + ml] != expected[pos - offset..pos - offset + ml]
+        ml = ml.saturating_add(MIN_MATCH);
+        if ml > raw_len - pos
+            || expected
+                .is_some_and(|bytes| bytes[pos..pos + ml] != bytes[pos - offset..pos - offset + ml])
         {
             return false;
         }
@@ -417,6 +453,7 @@ mod tests {
         emit_sequence(&mut bad, b"", 17, 8);
         emit_last_literals(&mut bad, b"");
         assert!(decompress(&bad, 24).is_err());
+        assert!(!decodes_ascii(&bad, 24));
 
         let mut expected = seed.repeat(2);
         while expected.len() <= crate::format::DECODE_PREALLOC_CAP {
@@ -430,8 +467,46 @@ mod tests {
         emit_sequence(&mut block, b"", 8, 8);
         expected.extend_from_within(expected.len() - 8..);
         assert!(decompress(&block, expected.len()).is_err());
+        assert!(!decodes_ascii(&block, expected.len()));
         emit_last_literals(&mut block, b"");
         assert_eq!(decompress(&block, expected.len()).unwrap(), expected);
+        assert!(decodes_ascii(&block, expected.len()));
+    }
+
+    #[test]
+    fn ascii_proof_matches_decoding() {
+        let mut block = Vec::new();
+        // Extended literals, a long overlapping match and a run of short
+        // matches. Mutating any byte must preserve agreement with decoding.
+        emit_sequence(&mut block, &[b'x'; 283], 1, 561);
+        emit_sequence(&mut block, b"", 2, 18);
+        emit_sequence(&mut block, b"", 862, 5);
+        emit_last_literals(&mut block, b"end");
+        let len = 283 + 561 + 18 + 5 + 3;
+        let check = |bytes: &[u8], n| {
+            assert_eq!(
+                decodes_ascii(bytes, n),
+                decompress(bytes, n).is_ok_and(|body| body.is_ascii())
+            );
+        };
+        assert!(decodes_ascii(&block, len));
+        for n in [0, len - 1, len + 1, usize::MAX] {
+            check(&block, n);
+        }
+        for i in 0..block.len() {
+            check(&block[..i], len);
+            let saved = block[i];
+            for byte in [0, 1, 0x80, 0xff] {
+                block[i] = byte;
+                check(&block, len);
+            }
+            block[i] = saved;
+        }
+        check(&[0], 0);
+        check(&[], 0);
+        check(&[0x10, 0x7f], 1);
+        check(&[0xf0, 0xff], 300);
+        check(&[0x1f, b'x', 1, 0, 0xff], 280);
     }
 
     #[test]

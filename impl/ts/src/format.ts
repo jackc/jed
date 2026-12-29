@@ -176,7 +176,7 @@ import {
   walkDiskGistSteps,
   serializeGistTreeSteps,
 } from "./gist.ts";
-import { lz4CompressScratch, lz4Decompress } from "./lz4.ts";
+import { lz4Ascii, lz4CompressScratch, lz4Decompress } from "./lz4.ts";
 import {
   type HostSig,
   HOST_CLASS_OF_CODE,
@@ -203,7 +203,7 @@ import { TYPE_REF_SCALAR, TypeDirLoad, type TypeDirWriter } from "./type_directo
 import { bindTypeHosts } from "./extension.ts";
 import { NO_SIG } from "./host_signature.ts";
 import { MemoryBlockStore } from "./memoryblockstore.ts";
-import { utf8Length } from "./memsize.ts";
+import { codePointCount, utf8Length } from "./memsize.ts";
 import { Pager } from "./pager.ts";
 import {
   colAt,
@@ -4001,17 +4001,20 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
   }
   const s = ty.scalar;
   if (isTextLike(s)) {
-    let str: string;
-    try {
-      str = UTF8_DECODE.decode(payload);
-    } catch {
-      throw engineError("data_corrupted", "non-UTF-8 text value");
-    }
+    const str = decodeStoredText(payload);
     return isBpchar(s) ? bpcharValue(str) : textValue(str);
   }
   if (isVarbytesCarrier(s)) return byteaValue(payload.slice());
   if (s === "decimal") return decodeDecimalBody(payload, { pos: 0 }, "construct");
   throw engineError("data_corrupted", "a non-spillable type was stored external");
+}
+
+function decodeStoredText(payload: Uint8Array): string {
+  try {
+    return UTF8_DECODE.decode(payload);
+  } catch {
+    throw engineError("data_corrupted", "non-UTF-8 text value");
+  }
 }
 
 // OverflowPageOut is one overflow page produced (built and sealed) while serializing a record's
@@ -12244,6 +12247,37 @@ export function* resolveUnfetchedSteps(
     return valueFromPayload(ty, lz4Decompress(comp, ref.rawLen, scratch));
   }
   throw engineError("data_corrupted", "invalid unfetched value form");
+}
+
+// A direct unpadded text length still consumes the entire value (§21).
+// Fetch the chain once even if a non-ASCII literal requires expansion.
+export function* textCharactersSteps(ref: Unfetched): Steps<number> {
+  if (isSentinelTypeRef(ref.ty)) {
+    throw new Error("BUG: unfetched large value escaped the storage layer (spill pass-through)");
+  }
+  let bytes: Uint8Array;
+  if (ref.form === TAG_EXTERNAL || ref.form === TAG_EXTERNAL_COMP) {
+    const paging = ref.paging;
+    if (!paging) throw new Error("a deferred external value carries no paging handle");
+    bytes = yield* readOverflowChainSteps(
+      ref.firstPage,
+      ref.firstTag ?? NO_TAG,
+      ref.storedLen,
+      (p, tag) => paging.readBodySteps(p, tag, "overflow"),
+      paging.cap().tag,
+      [],
+    );
+  } else if (ref.form === 0x00 || ref.form === TAG_INLINE_COMP) {
+    bytes = ref.comp!;
+  } else {
+    throw engineError("data_corrupted", "invalid unfetched value form");
+  }
+  if (ref.form === TAG_INLINE_COMP || ref.form === TAG_EXTERNAL_COMP) {
+    if (lz4Ascii(bytes, ref.rawLen)) return ref.rawLen;
+    const scratch = ref.rawLen <= DECODE_PREALLOC_CAP ? ref.paging?.textScratch?.() : undefined;
+    bytes = lz4Decompress(bytes, ref.rawLen, scratch);
+  }
+  return codePointCount(decodeStoredText(bytes));
 }
 
 // resolveUnfetchedSelf resolves a deferred value FROM ITS OWN CARRIED HANDLES — the B4 demand-fault

@@ -36,6 +36,11 @@ const CASES: { sql: string; ok: string[] | null }[] = [
   },
   { sql: "SELECT octet_length(body) FROM t WHERE id = 1", ok: ["600"] },
   { sql: "SELECT sum(length(body)) FROM t WHERE octet_length(body) < 100", ok: ["4"] },
+  {
+    sql: "SELECT min(length(body)), max(length(body)), sum(length(body)), count(body) FROM t WHERE id > 2",
+    ok: ["4|600|604|2"],
+  },
+  { sql: "SELECT sum(length(body)) FROM t WHERE id = 2", ok: null },
   { sql: "SELECT sum(octet_length(body)) FILTER (WHERE body IS NOT NULL) FROM t", ok: ["1604"] },
   {
     sql: "SELECT octet_length(body), sum(bit_length(body)) FROM t GROUP BY octet_length(body)",

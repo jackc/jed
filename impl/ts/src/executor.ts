@@ -327,7 +327,7 @@ import {
   type RowCounts, type Observation, type Checkpoint,
 } from "./actual_rows.ts";
 import { bindSelection } from "./integer_selection.ts";
-import { bindCardinalities, bindCardinality, bindWholeFold } from "./whole_fold.ts";
+import { bindCardinalities, bindCardinality, bindWholeFold, TextLength } from "./whole_fold.ts";
 import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipeline.ts";
 import { mutationFilter } from "./mutation_scan.ts";
 import { BatchDeadline } from "./idle_flush.ts";
@@ -871,6 +871,7 @@ import {
 } from "./pmap.ts";
 import {
   bindLengthCount,
+  bindStringLength,
   compileLaneFilter,
   laneKeepMaybe,
   laneReuse,
@@ -36675,7 +36676,9 @@ export class Engine {
     const resources: { close(): void }[] = [];
     const span =
       plan.filter === null ? null : compileLaneFilter(plan.filter, store.columnTypes(), mask, env);
-    const scratch = new ScratchRow(mask.length, spillable ? metadataColumns(plan, store.columnTypes()) : undefined);
+    const textLengths: (TextLength | undefined)[] = [];
+    const scratch = new ScratchRow(mask.length,
+      spillable ? metadataColumns(plan, store.columnTypes(), true, textLengths) : undefined);
     const units = { pages: 0, decompress: 0 };
     let filterCost = 0n;
     let nsurv = 0;
@@ -36754,6 +36757,8 @@ export class Engine {
         };
         let inFilter = false;
         const cardinalities = !grouped && exprOps ? bindCardinalities(plan, colTypes) : [];
+        const stringLengths = spillable && exprOps
+          ? plan.aggSpecs.map((s) => bindStringLength(s.operand, colTypes, mask)) : [];
         const lengthCount = !grouped && span ? bindLengthCount(span, mask, plan.aggSpecs) : null;
         const batch = !grouped && !lengthCount ? bindWholeFold(plan, colTypes, params, cardinalities) : null;
         let packedRows = 0;
@@ -36858,7 +36863,8 @@ export class Engine {
                 }
                 let v: Value;
                 if (k === 4) {
-                  const length = cardinalities[s]?.read(n, i, visited, meter);
+                  const length = stringLengths[s]?.(n, i, meter) ??
+                    cardinalities[s]?.read(n, i, visited, meter);
                   if (length !== undefined) {
                     foldAcc(whole[s]!, length, meter);
                     continue;
@@ -36878,7 +36884,8 @@ export class Engine {
                     if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
                   }
                   const e = plan.aggSpecs[s]!.operand!;
-                  const r = evalExprMaybeSteps(e, scratch.vals, env, meter);
+                  const r = textLengths[s]?.read(scratch.vals, visited, meter) ??
+                    evalExprMaybeSteps(e, scratch.vals, env, meter);
                   v = isPendingEval(r) ? yield* r : r;
                 } else {
                   v =
@@ -36969,14 +36976,17 @@ export class Engine {
                 const k = opKind[s]!;
                 const oc = opCol[s]!;
                 let v: Value;
-                if (k === 4) {
+                const length = k === 4 ? stringLengths[s]?.(n, i, meter) : undefined;
+                if (length !== undefined) v = length;
+                else if (k === 4) {
                   const reads = opReads[s]!;
                   for (let x = 0; x < reads.length; x++) {
                     const c = reads[x]!;
                     if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
                   }
                   const e = plan.aggSpecs[s]!.operand!;
-                  const r = evalExprMaybeSteps(e, scratch.vals, env, meter);
+                  const r = textLengths[s]?.read(scratch.vals, visited, meter) ??
+                    evalExprMaybeSteps(e, scratch.vals, env, meter);
                   v = isPendingEval(r) ? yield* r : r;
                 } else {
                   v =
@@ -37053,14 +37063,17 @@ export class Engine {
                 }
               }
               let v: Value;
-              if (k === 4) {
+              const length = k === 4 ? stringLengths[s]?.(n, i, meter) : undefined;
+              if (length !== undefined) v = length;
+              else if (k === 4) {
                 const reads = opReads[s]!;
                 for (let x = 0; x < reads.length; x++) {
                   const c = reads[x]!;
                   if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
                 }
                 const e = plan.aggSpecs[s]!.operand!;
-                const r = evalExprMaybeSteps(e, scratch.vals, env, meter);
+                const r = textLengths[s]?.read(scratch.vals, visited, meter) ??
+                  evalExprMaybeSteps(e, scratch.vals, env, meter);
                 v = isPendingEval(r) ? yield* r : r;
               } else {
                 v =
@@ -52263,11 +52276,17 @@ function computeRelMasks(plan: SelectPlan): boolean[][] {
 // A scratch lane can also defer mixed uses: the filter can reject a row
 // by length, then the survivor's operand resolves the body on demand.
 // This is only a physical read decision, never a cost mask.
-function metadataColumns(plan: SelectPlan, types: ColType[], scratch = true): boolean[] | undefined {
+function metadataColumns(
+  plan: SelectPlan, types: ColType[], scratch = true, textLengths?: (TextLength | undefined)[],
+): boolean[] | undefined {
   const body = new Array<boolean>(types.length).fill(false);
+  const otherReads: boolean[] = [];
   let metadata: boolean[] | undefined;
   function visit(e: RExpr): void {
-    if (e.kind === "column" && scratch) return;
+    if (e.kind === "column" && scratch) {
+      if (textLengths) otherReads[e.index] = true;
+      return;
+    }
     if (e.kind === "column" || e.kind === "subquery" || e.kind === "initPlan") {
       collectTouched(e, 0, body);
       return;
@@ -52288,9 +52307,33 @@ function metadataColumns(plan: SelectPlan, types: ColType[], scratch = true): bo
   if (plan.isAgg) {
     for (const key of plan.groupKeys) if (key < types.length) body[key] = true;
     for (const e of plan.groupExprs) visit(e);
-    for (const spec of plan.aggSpecs) {
+    const byColumn: TextLength[] = [];
+    for (let s = 0; s < plan.aggSpecs.length; s++) {
+      const spec = plan.aggSpecs[s]!;
       if (spec.filter) visit(spec.filter);
-      if (spec.operand) visit(spec.operand);
+      const e = spec.operand;
+      if (!e) continue;
+      if (textLengths && e.kind === "scalarFunc" && e.func === "length" && e.kreg === undefined &&
+          e.args.length === 1 && e.args[0]?.kind === "column") {
+        const c = e.args[0].index;
+        const ty = types[c];
+        if (ty?.kind === "scalar" && ty.host === undefined && isText(ty.scalar)) {
+          byColumn[c] ??= new TextLength(c);
+          textLengths[s] = byColumn[c];
+          continue;
+        }
+      }
+      if (textLengths && spec.plan === "count" && e.kind === "column") continue;
+      visit(e);
+    }
+    // Keep a deferred reference for a direct character count only when
+    // no other consumer needs the decoded body. Mixed uses continue to
+    // share the resolved value in the ordinary scratch slot (§19).
+    if (textLengths) for (let s = 0; s < textLengths.length; s++) {
+      const reader = textLengths[s];
+      if (!reader) continue;
+      if (body[reader.index] || otherReads[reader.index]) textLengths[s] = undefined;
+      else (metadata ??= [])[reader.index] = true;
     }
   } else {
     for (const key of plan.order) if (key.idx < types.length) body[key.idx] = true;

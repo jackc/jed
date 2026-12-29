@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { lz4Compress, lz4Decompress } from "../src/lz4.ts";
+import { lz4Ascii, lz4Compress, lz4Decompress } from "../src/lz4.ts";
 import { readTomlTables, specPath } from "./tomlmini.ts";
 import { bytesEqual, bytesToHex } from "./util.ts";
 
@@ -27,7 +27,43 @@ test("LZ4 encoder matches the pinned vectors", () => {
     const comp = lz4Compress(input);
     assert.equal(bytesToHex(comp), row.str("compressed_hex"), `${name}: compressed bytes`);
     assert.ok(bytesEqual(lz4Decompress(comp, input.length), input), `${name}: round-trip`);
+    assert.equal(
+      lz4Ascii(comp, input.length),
+      input.every((b) => b < 128),
+      name,
+    );
   }
+});
+
+test("ASCII proofs follow extended literals and overlapping match history", () => {
+  const block = Uint8Array.from([
+    0xff,
+    255,
+    2,
+    ...new Uint8Array(272).fill(65),
+    1,
+    0,
+    255,
+    1,
+    0,
+    35,
+    2,
+    14,
+    39,
+    2,
+    0x10,
+    66,
+  ]);
+  const length = 272 + 275 + 4 + 18 + 1;
+  assert.ok(lz4Decompress(block, length).every((b) => b < 128));
+  assert.ok(lz4Ascii(block, length));
+  for (const index of [3, 274, block.length - 1]) {
+    const bad = block.slice();
+    bad[index] = 0x80;
+    assert.equal(lz4Ascii(bad, length), false);
+  }
+  for (let n = 0; n < block.length; n++)
+    assert.equal(lz4Ascii(block.subarray(0, n), length), false);
 });
 
 // Exercise every short-copy boundary, including unaligned source and
@@ -105,6 +141,7 @@ test("malformed LZ4 blocks are data_corrupted", () => {
     ["length mismatch", [0x10, 0x61], 2],
   ];
   for (const [name, comp, rawLen] of cases) {
+    assert.equal(lz4Ascii(Uint8Array.from(comp), rawLen), false, name);
     assert.throws(
       () => lz4Decompress(Uint8Array.from(comp), rawLen),
       (e: Error) => e.message.includes("XX001") || /corrupt/.test(String(e)),

@@ -1714,6 +1714,7 @@ module SimGen
       case @rng.weighted(@p["values"])
       when "short" then "md5(#{x}::text)"
       when "long_compressible" then "repeat(md5(#{x}::text), #{@rng.range(4, 60)})"
+      when "long_unicode_tail" then "repeat(md5(#{x}::text), #{@rng.range(32, 128)}) || '😀'"
       when "long_incompressible"
         salt = @rng.range(0, 999)
         (1..@rng.range(4, 24)).map { |i| "md5(#{x}::text || '#{salt}.#{i}')" }.join(" || ")
@@ -1766,7 +1767,7 @@ module SimGen
           return read_on(@writer, read_sql(@rng.pick(mvs)))
         end
         t = pick_table or return
-        read_on(@writer, index_probe_sql(t) || read_sql(t.name))
+        read_on(@writer, index_probe_sql(t) || text_count_probe_sql(t) || read_sql(t.name))
         return
       end
       return if @readers.empty?
@@ -1776,6 +1777,19 @@ module SimGen
       return if names.empty?
 
       read_on(sid, read_sql(@rng.pick(names)))
+    end
+
+    # Compare a direct aggregate operand with the same input forced
+    # through ordinary text decoding in the same writer snapshot.
+    def text_count_probe_sql(table)
+      return unless @p["name"] == "large-values"
+
+      columns = table.cols.filter_map { |name, type, _| name if type == "text" }
+      return if columns.empty? || !@rng.chance(500)
+
+      col = @rng.pick(columns)
+      "SELECT 1 AS text_count_mismatch WHERE (SELECT sum(length(#{col})) FROM #{table.name}) " \
+        "IS DISTINCT FROM (SELECT sum(length(#{col} || '')) FROM #{table.name})"
     end
 
     # Compare an indexed probe with per-row evaluation inside the same writer

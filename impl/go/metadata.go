@@ -27,6 +27,39 @@ func (e *rExpr) readsMetadata(ty colType) bool {
 	return stringPayload(ty) && (e.sfunc != sfLength || ty.Host == byteaHostType)
 }
 
+// A bound, direct string length can use the same record header in a
+// predicate and as an aggregate argument (large-values.md §20).
+func (e *rExpr) storedLengthArg(types []colType, mask []bool) *rExpr {
+	if e.kind != reScalarFunc {
+		return nil
+	}
+	arg := e.metadataArg()
+	if arg == nil || arg.level != 0 || arg.index < 0 || arg.index >= len(types) || arg.index >= len(mask) ||
+		!mask[arg.index] || !e.readsMetadata(types[arg.index]) {
+		return nil
+	}
+	return arg
+}
+
+func (e *rExpr) lengthFromBytes(n int64) Value {
+	if n < 0 {
+		return NullValue()
+	}
+	if e.sfunc == sfBitLength {
+		n *= 8
+	}
+	return IntValue(n)
+}
+
+// Match the ordinary guards for both the call and its direct argument.
+func guardLength(m *costMeter) error {
+	if err := m.Guard(); err != nil {
+		return err
+	}
+	m.Charge(costs.OperatorEval)
+	return m.Guard()
+}
+
 // deferredMetadata runs after the parent's guard and operator charge. A
 // reference is a present value; a NULL or resident value takes ordinary eval.
 func (e *rExpr) deferredMetadata(v Value, m *costMeter) (Value, bool, error) {
@@ -48,10 +81,7 @@ func (e *rExpr) deferredMetadata(v Value, m *costMeter) (Value, bool, error) {
 		}
 		n = int64(len(body))
 	}
-	if e.sfunc == sfBitLength {
-		n *= 8
-	}
-	return IntValue(n), true, nil
+	return e.lengthFromBytes(n), true, nil
 }
 
 // Distinguish a direct metadata read from an ordinary column use, even

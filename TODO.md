@@ -875,6 +875,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     for direct byte and bit counts, with lazy payload validation and unchanged scan charges.
   - [x] [Compare stored lengths](spec/design/packed-leaf.md) with literal and bound
     integer thresholds and share header reads with scan accounting in count reductions.
+  - [x] [Count characters in stored text](spec/design/large-values.md#21-character-counts-on-stored-text)
+    for direct aggregate operands, validating compressed ASCII without expanding matches.
   - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
     through owned text and decimal blocks, joins, ordered projections, scalar
     lanes, distinct and membership, windows and set concatenation.

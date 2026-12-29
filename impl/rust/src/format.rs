@@ -7074,6 +7074,52 @@ enum VarSpan<'a> {
     Owned(Vec<u8>),
 }
 
+/// The string payload, with its original size if compressed. A byte
+/// count only needs framing. A character count must examine the body.
+enum StringSpan<'a> {
+    Inline(&'a [u8], Option<usize>),
+    External(PageRef, usize, Option<usize>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextLengths {
+    pub bytes: usize,
+    pub chars: usize,
+}
+
+impl TextLengths {
+    pub(crate) fn from_str(text: &str) -> Self {
+        Self {
+            bytes: text.len(),
+            chars: text.chars().count(),
+        }
+    }
+
+    fn from_payload(stored: &[u8], raw_len: Option<usize>) -> Result<Self> {
+        let decoded;
+        let bytes = if let Some(raw) = raw_len {
+            if crate::lz4::decodes_ascii(stored, raw) {
+                return Ok(Self {
+                    bytes: raw,
+                    chars: raw,
+                });
+            }
+            decoded = crate::lz4::decompress(stored, raw)?;
+            &decoded[..]
+        } else {
+            if stored.is_ascii() {
+                return Ok(Self {
+                    bytes: stored.len(),
+                    chars: stored.len(),
+                });
+            }
+            stored
+        };
+        let text = std::str::from_utf8(bytes).map_err(|_| corrupt("non-UTF-8 text value"))?;
+        Ok(Self::from_str(text))
+    }
+}
+
 impl VarSpan<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
@@ -8173,48 +8219,32 @@ impl PackedLeaf {
         self.dirs.chain_span(self.payload(), c, i)
     }
 
-    /// A bound byte/bit length reads only a string's framing. A reduction
-    /// over this column alone can collect its scan units in the same pass.
-    #[inline]
-    pub(crate) fn string_octets(
-        &self,
-        c: usize,
-        i: usize,
-        units: Option<&mut ScanUnits>,
-    ) -> Result<Option<i64>> {
+    // Fold the span into each reader. Metadata-only scans must not build
+    // a StringSpan or move a page tag just to consume the length.
+    #[inline(always)]
+    fn string_span(&self, c: usize, i: usize) -> Result<Option<StringSpan<'_>>> {
         let VarSpan::Page(_, span) = self.dirs.var_span(self.payload(), c, i) else {
             unreachable!("string column in a packed array region")
         };
         let mut pos = 1;
-        let len = match span.first() {
+        let body = match span.first() {
             None | Some(0x01) => return Ok(None),
-            Some(&TAG_INLINE_BARE) => span.len() - 1,
+            Some(&TAG_INLINE_BARE) => StringSpan::Inline(&span[1..], None),
             Some(&TAG_INLINE_COMP) => {
                 let raw = read_u32(span, &mut pos)? as usize;
                 let len = read_u16(span, &mut pos)?;
-                take(span, &mut pos, len as usize)?;
-                if let Some(u) = units {
-                    u.decompress += raw.div_ceil(self.cap.c);
-                }
-                raw
+                StringSpan::Inline(take(span, &mut pos, len as usize)?, Some(raw))
             }
             Some(&TAG_EXTERNAL | &TAG_EXTERNAL_COMP) => {
                 let page = read_u32(span, &mut pos)?;
                 let stored = read_u32(span, &mut pos)? as usize;
-                let compressed = span[0] == TAG_EXTERNAL_COMP;
-                let raw = if compressed {
-                    read_u32(span, &mut pos)? as usize
+                let raw = if span[0] == TAG_EXTERNAL_COMP {
+                    Some(read_u32(span, &mut pos)? as usize)
                 } else {
-                    stored
+                    None
                 };
-                read_pointer_tag(span, &mut pos, page, self.cap)?;
-                if let Some(u) = units {
-                    u.pages += stored.div_ceil(self.cap.chain());
-                    if compressed {
-                        u.decompress += raw.div_ceil(self.cap.c);
-                    }
-                }
-                raw
+                let first = read_pointer_tag(span, &mut pos, page, self.cap)?;
+                StringSpan::External(first, stored, raw)
             }
             Some(0x00) => {
                 return Err(corrupt(
@@ -8223,7 +8253,48 @@ impl PackedLeaf {
             }
             _ => return Err(corrupt("invalid value presence tag")),
         };
-        Ok(Some(len as i64))
+        Ok(Some(body))
+    }
+
+    /// A bound byte/bit length reads only a string's framing. A reduction
+    /// over this column alone can collect its scan units in the same pass.
+    #[inline(always)]
+    pub(crate) fn string_octets(
+        &self,
+        c: usize,
+        i: usize,
+        units: Option<&mut ScanUnits>,
+    ) -> Result<Option<i64>> {
+        let (stored, raw, external) = match self.string_span(c, i)? {
+            None => return Ok(None),
+            Some(StringSpan::Inline(bytes, raw)) => (bytes.len(), raw, false),
+            Some(StringSpan::External(_, len, raw)) => (len, raw, true),
+        };
+        if let Some(u) = units {
+            if external {
+                u.pages += stored.div_ceil(self.cap.chain());
+            }
+            if let Some(raw) = raw {
+                u.decompress += raw.div_ceil(self.cap.c);
+            }
+        }
+        Ok(Some(raw.unwrap_or(stored) as i64))
+    }
+
+    pub(crate) fn text_lengths(&self, c: usize, i: usize) -> Result<Option<TextLengths>> {
+        match self.string_span(c, i)? {
+            None => Ok(None),
+            Some(StringSpan::Inline(bytes, raw)) => TextLengths::from_payload(bytes, raw).map(Some),
+            Some(StringSpan::External(first, len, raw)) => {
+                let paging = self
+                    .paging
+                    .upgrade()
+                    .expect("a packed leaf outlives its scan");
+                paging
+                    .read_overflow(first, len, |bytes| TextLengths::from_payload(&bytes, raw))
+                    .map(Some)
+            }
+        }
     }
 
     /// [`row`](Self::row) into a caller-owned buffer, reusing its allocation. On error `out` holds a
@@ -11209,7 +11280,6 @@ fn read_overflow_chain(
     read_overflow_payload(
         first,
         len,
-        None,
         cap,
         Some(visited),
         &mut Vec::new(),
@@ -11217,21 +11287,22 @@ fn read_overflow_chain(
             *dst = fetch(page)?;
             Ok(())
         },
+        |bytes| Ok(bytes.into_owned()),
     )
 }
 
-/// Decode a single compressed slab directly from the validated page.
+/// Consume a single slab directly from the validated page.
 /// For a longer chain gather each slab before the next read overwrites
 /// the buffer. Only the reachability walk needs a list of page numbers.
-pub(crate) fn read_overflow_payload(
+pub(crate) fn read_overflow_payload<T>(
     first: PageRef,
     len: usize,
-    raw_len: Option<usize>,
     cap: Cap,
     mut visited: Option<&mut Vec<u32>>,
     block: &mut Vec<u8>,
     mut fetch: impl FnMut(PageRef, &mut Vec<u8>) -> Result<()>,
-) -> Result<Vec<u8>> {
+    consume: impl FnOnce(Cow<'_, [u8]>) -> Result<T>,
+) -> Result<T> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut p = first;
@@ -11257,19 +11328,21 @@ pub(crate) fn read_overflow_payload(
             return Err(corrupt("overflow page slab out of range"));
         }
         if out.is_empty() {
-            if take == len
-                && let Some(raw) = raw_len
-            {
-                return crate::lz4::decompress(&slab[..take], raw);
+            if take == len {
+                return consume(Cow::Borrowed(&slab[..take]));
             }
             out.reserve_exact(len.min(DECODE_PREALLOC_CAP));
         }
         out.extend_from_slice(&slab[..take]);
         p = next;
     }
+    consume(Cow::Owned(out))
+}
+
+fn decode_payload(bytes: Cow<'_, [u8]>, raw_len: Option<usize>) -> Result<Vec<u8>> {
     match raw_len {
-        Some(raw) => crate::lz4::decompress(&out, raw),
-        None => Ok(out),
+        Some(raw) => crate::lz4::decompress(&bytes, raw),
+        None => Ok(bytes.into_owned()),
     }
 }
 
@@ -11389,16 +11462,24 @@ pub(crate) fn resolve_unfetched(
     cap: Cap,
 ) -> Result<Value> {
     resolve_with(ty, u, |first, len, raw| {
-        read_overflow_payload(first, len, raw, cap, None, &mut Vec::new(), |page, dst| {
-            *dst = fetch(page)?;
-            Ok(())
-        })
+        read_overflow_payload(
+            first,
+            len,
+            cap,
+            None,
+            &mut Vec::new(),
+            |page, dst| {
+                *dst = fetch(page)?;
+                Ok(())
+            },
+            |bytes| decode_payload(bytes, raw),
+        )
     })
 }
 
 pub(crate) fn resolve_paged(ty: &ColType, u: &Unfetched, paging: &SharedPaging) -> Result<Value> {
     resolve_with(ty, u, |first, len, raw| {
-        paging.read_overflow(first, len, raw)
+        paging.read_overflow(first, len, |bytes| decode_payload(bytes, raw))
     })
 }
 
@@ -13256,6 +13337,32 @@ mod tests {
     }
 
     // --- large values / overflow pages (spec/design/large-values.md §12) ---
+
+    #[test]
+    fn text_length_checks_the_entire_payload() {
+        for text in ["", "ASCII\0", "naïve", "e\u{301}🦏"] {
+            let text = text.repeat(300);
+            let packed = crate::lz4::compress(text.as_bytes());
+            for result in [
+                TextLengths::from_payload(text.as_bytes(), None),
+                TextLengths::from_payload(&packed, Some(text.len())),
+            ] {
+                let lengths = result.unwrap();
+                assert_eq!(lengths.chars, text.chars().count());
+                assert_eq!(lengths.bytes, text.len());
+            }
+        }
+        let bad = [b'a', 0xf0, 0x9f, 0x9f];
+        let packed = crate::lz4::compress(&bad);
+        for result in [
+            TextLengths::from_payload(&bad, None),
+            TextLengths::from_payload(&packed, Some(bad.len())),
+            TextLengths::from_payload(&[0x10, b'x', 0, 0, 0], Some(5)),
+            TextLengths::from_payload(&[0x10, b'x', 1, 0], Some(5)),
+        ] {
+            assert_eq!(result.unwrap_err().code(), "XX001");
+        }
+    }
 
     /// Count the body pages of a given `page_type` in an image (meta slots start with the magic, so
     /// they never collide with a small `page_type` byte).

@@ -566,6 +566,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 	}
 	var lengths []*arrayLength
+	var characters []*characterLength
+	if exprOps {
+		characters = characterLengthReaders(plan.aggSpecs, store.colTypes, mask)
+	}
 	if !grouped && exprOps {
 		lengths = cardinalityReaders(plan.aggSpecs, store.colTypes, mask)
 	}
@@ -576,6 +580,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			opRead[s] = operandNone
 		case lengths != nil && lengths[s] != nil:
 			opRead[s], opCol[s] = operandCardinality, lengths[s].col
+		case characters != nil && characters[s] != nil:
+			opRead[s], opCol[s] = operandCharacters, characters[s].col
 		case op.kind != reColumn:
 			// Evaluated over the scratch row: the columns it reads, resolved once per record (shared
 			// with a filter that read them).
@@ -583,6 +589,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			reads := newColumnReads(store.colTypes)
 			reads.collect(op)
 			operandInputs[s] = reads.inputs(mask)
+			if arg := op.storedLengthArg(store.colTypes, mask); arg != nil {
+				opRead[s], opCol[s] = operandLength, arg.index
+			}
 		case plan.aggSpecs[s].plan == planCount:
 			opRead[s], opCol[s] = operandNullness, op.index
 		case reuse[op.index]:
@@ -634,6 +643,19 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return scratch.shared(n, i, opCol[s])
 			case operandCardinality:
 				return lengths[s].read(n, i, scratch, meter)
+			case operandCharacters:
+				return characters[s].read(n, i, scratch, meter)
+			case operandLength:
+				if p, at := n.stored(i); p != nil {
+					if size, ok := p.stringLength(at, opCol[s]); ok {
+						if err := guardLength(meter); err != nil {
+							return Value{}, err
+						}
+						return plan.aggSpecs[s].operand.lengthFromBytes(size), nil
+					}
+				}
+				// Dirty records and suspect headers use ordinary deferred evaluation.
+				fallthrough
 			case operandExpr:
 				if err := operandInputs[s].fill(n, i, scratch); err != nil {
 					return v, err
@@ -1263,6 +1285,8 @@ const (
 	operandLeaf                           // read straight from the leaf (a deferred value resolved)
 	operandReuse                          // a column shared by a filter, key or another operand
 	operandCardinality                    // cardinality of a stored array
+	operandCharacters                     // character count of unpadded text
+	operandLength                         // direct byte or bit length from the record header
 	operandExpr                           // an expression, evaluated over the scratch row
 )
 

@@ -6893,6 +6893,74 @@ seed = 4845
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "text_chars_ascii"
+description = "Count characters in compressed ASCII with long overlapping matches"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs"
+warmup = 2
+iterations = 200
+seed = 4852
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g, repeat('abcd',2048+g%128) FROM generate_series(1,1024) g"
+]
+
+[[bench]]
+name = "text_chars_unicode"
+description = "Count supplementary characters in compressed UTF-8 of the same byte length"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs"
+warmup = 2
+iterations = 200
+seed = 4853
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g, repeat('😀',2048+g%128) FROM generate_series(1,1024) g"
+]
+
+[[bench]]
+name = "text_chars_tail"
+description = "Count characters when the first multibyte character is in the final literals"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs"
+warmup = 2
+iterations = 200
+seed = 4854
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g, repeat('abcd',2047+g%128)||'😀' FROM generate_series(1,1024) g"
+]
+
+[[bench]]
+name = "text_chars_inline"
+description = "Count characters in short nullable UTF-8 including empty strings"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs"
+warmup = 2
+iterations = 100
+seed = 4855
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g, CASE WHEN g%7=0 THEN NULL ELSE repeat('é',g%8) END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
 name = "text_octets_group"
 description = "Group byte lengths by document bucket, including the NULL-sensitive count"
 dataset = "text"

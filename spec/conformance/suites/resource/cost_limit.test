@@ -288,6 +288,21 @@ SELECT count(*) FROM messages WHERE octet_length(body)>=6144 AND bit_length(body
 ----
 384
 
+# Counting characters without expanding ASCII matches must still pay
+# the full uncompressed byte charge under a ceiling.
+statement ok
+INSERT INTO messages SELECT g, repeat('abcd',1536) FROM generate_series(385,768) AS g
+
+# max_cost: 50000
+statement error 54P01
+SELECT sum(length(body)) FROM messages WHERE id>384
+
+# max_cost: 1000000
+query I nosort
+SELECT sum(length(body)) FROM messages WHERE octet_length(body)=6144
+----
+3145728
+
 # Disjoint posting lists. Decoding the driver and probing the other list
 # must respect the ceiling even if no candidate ever reaches projection.
 statement ok

@@ -419,6 +419,71 @@ impl ElemCodec {
     }
 }
 
+/// A count belongs to one input record. Reuse the filter's resolved
+/// string if present, otherwise inspect the packed body directly.
+#[derive(Default)]
+pub(super) struct CharacterLength {
+    pub(super) col: usize,
+    generation: u64,
+    lengths: Option<crate::format::TextLengths>,
+}
+
+impl CharacterLength {
+    pub(super) fn bind(expr: &RExpr, types: &[ColType], mask: &[bool]) -> Option<Self> {
+        let RExpr::ScalarFunc {
+            func: ScalarFunc::Length,
+            args,
+            kreg: None,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let [RExpr::Column(col)] = args.as_slice() else {
+            return None;
+        };
+        (*mask.get(*col)? && matches!(types.get(*col)?, ColType::Scalar(s) if s.is_text()))
+            .then_some(Self {
+                col: *col,
+                ..Self::default()
+            })
+    }
+
+    pub(super) fn read(
+        &mut self,
+        node: &Node,
+        i: usize,
+        scratch: &mut ScratchRow,
+        meter: &mut Meter,
+    ) -> Result<Value> {
+        meter.guard()?;
+        meter.charge(COSTS.operator_eval);
+        meter.guard()?;
+        if self.generation != scratch.generation {
+            self.lengths = if scratch.stamp[self.col] != scratch.generation
+                && let Some(packed) = &node.packed
+            {
+                packed.text_lengths(self.col, i)?
+            } else {
+                scratch.ensure(node, i, self.col)?;
+                match &scratch.vals[self.col] {
+                    Value::Text(text) => Some(crate::format::TextLengths::from_str(text)),
+                    Value::Null => None,
+                    _ => unreachable!("bound character length requires plain text"),
+                }
+            };
+            self.generation = scratch.generation;
+        }
+        // As in scalar_length, the original bytes are charged at every
+        // occurrence even when we already counted this column.
+        let Some(lengths) = self.lengths else {
+            return Ok(Value::Null);
+        };
+        meter.charge(COSTS.value_block * (lengths.bytes / 8) as i64);
+        Ok(Value::Int(lengths.chars as i64))
+    }
+}
+
 /// One length per source column and record, shared by aggregate operands.
 /// The occurrence still owns both its operator charge and the column guard.
 pub(super) struct ArrayLength {

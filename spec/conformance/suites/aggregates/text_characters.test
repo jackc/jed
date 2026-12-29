@@ -1,0 +1,89 @@
+# Unicode scalar counts over nullable text, compressed runs and final literals.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.set_returning, query.where_eq, query.comparison_order, query.aggregates, expr.text_concat, expr.case, expr.arithmetic, types.i32, types.text, types.bpchar, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE docs (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO docs VALUES
+(1,NULL),(2,''),(3,'café'),(4,'東京😀'),(5,'é'),
+(6,repeat('abcd',2048)),
+(7,repeat('😀',2048)),
+(8,repeat('abcd',2047)||'😀'),
+(9,'é'||repeat('a',8190))
+
+# max_cost: 50000
+# max_query_memory_bytes: 131072
+query III nosort
+SELECT count(*),sum(length(body)),sum(octet_length(body)) FROM docs
+----
+9
+26629
+32786
+
+# Four values of identical byte size have different character counts.
+# max_cost: 50000
+query IIII nosort
+SELECT min(length(body)),max(length(body)),sum(length(body)),count(length(body))
+FROM docs WHERE octet_length(body)=8192
+----
+2048
+8192
+26620
+4
+
+# max_cost: 50000
+query I nosort
+SELECT sum(length(body || '')) FROM docs WHERE octet_length(body)=8192
+----
+26620
+
+# max_cost: 50000
+query I nosort
+SELECT sum(length(body)) FROM docs WHERE octet_length(body)>8192
+----
+NULL
+
+# max_cost: 50000
+query I nosort
+SELECT sum(length(body)) FROM docs WHERE octet_length(body)=0
+----
+0
+
+statement ok
+UPDATE docs SET body=repeat('語',2730)||'é' WHERE id=6
+
+# max_cost: 50000
+query I nosort
+SELECT sum(length(body)) FROM docs WHERE octet_length(body)=8192
+----
+21159
+
+# Cross scan checkpoints. The ASCII prefix of every odd value is
+# followed by a multibyte literal at the end of the block.
+statement ok
+CREATE TABLE pages (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO pages SELECT g,repeat('a',8192)||CASE WHEN g%2=1 THEN '😀' ELSE 'bbbb' END
+FROM generate_series(1,513) g
+
+# max_cost: 1000000
+query II nosort
+SELECT count(*),sum(length(body)) FROM pages WHERE octet_length(body)=8196
+----
+513
+4203777
+
+# Blank padding uses the bound character function's trimming rules.
+statement ok
+CREATE TABLE padded (id integer PRIMARY KEY, body char(8))
+
+statement ok
+INSERT INTO padded VALUES (1,'é  '),(2,'😀x'),(3,NULL),(4,' ')
+
+# max_cost: 1000
+query I nosort
+SELECT sum(length(body)) FROM padded
+----
+3

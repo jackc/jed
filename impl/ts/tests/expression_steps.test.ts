@@ -11,6 +11,9 @@ import {
 } from "../src/executor.ts";
 import { ioSteps, runAsync, type Steps } from "../src/execution.ts";
 import { makePage, resolveUnfetchedSelfSteps } from "../src/format.ts";
+import { lz4Compress } from "../src/lz4.ts";
+import { TextLength } from "../src/whole_fold.ts";
+import { COSTS } from "../src/costs.ts";
 import { compileLaneFilter, laneKeepSteps, ScratchRow } from "../src/span_filter.ts";
 import type { PNode } from "../src/pmap.ts";
 import { StmtRng } from "../src/seam.ts";
@@ -145,6 +148,59 @@ test("short-circuit expressions do not issue reads for an untouched deferred val
     await runAsync(evalExprSteps(expr, [externalText("later", pager)], environment(), new Meter())),
     textValue("first"),
   );
+});
+
+test("deferred character counts share one read per record and expand only non-ASCII blocks", async () => {
+  let reads = 0;
+  let expansions = 0;
+  let block = new Uint8Array(0);
+  const pager: UnfetchedPager = {
+    cap: () => PLAIN_CAP,
+    *readBodySteps(): Steps<Uint8Array> {
+      reads++;
+      return yield* ioSteps(() => makePage(256, 4, block.length, 0, block));
+    },
+    textScratch() {
+      expansions++;
+      return new Uint8Array(4096);
+    },
+  };
+  function input(bytes: Uint8Array): Value {
+    block = new Uint8Array(lz4Compress(bytes));
+    return {
+      kind: "unfetched",
+      ref: {
+        form: 4,
+        firstPage: 7,
+        storedLen: block.length,
+        rawLen: bytes.length,
+        comp: undefined,
+        ty: { cols: [{ kind: "scalar", scalar: "text" }], idx: 0 },
+        paging: pager,
+      },
+    };
+  }
+  const reader = new TextLength(0);
+  const m = new Meter(10000n);
+  let row = 0;
+  for (const text of ["abcd".repeat(300), "\uFEFF世🐈a".repeat(200)]) {
+    const bytes = new TextEncoder().encode(text);
+    const values = [input(bytes)];
+    const cost = COSTS.operatorEval + COSTS.valueBlock * BigInt(Math.floor(bytes.length / 8));
+    for (let i = 0; i < 2; i++) {
+      const before = m.accrued;
+      const value = await runAsync(reader.read(values, row, m)!);
+      assert.deepEqual(value, intValue(BigInt([...text].length)));
+      assert.equal(m.accrued - before, cost);
+    }
+    assert.equal(reads, row + 1);
+    assert.equal(expansions, row);
+    row++;
+  }
+  const invalid = input(Uint8Array.of(0x41, 0xed, 0xa0, 0x80));
+  await assert.rejects(runAsync(reader.read([invalid], row, m)!), /XX001/);
+  block = Uint8Array.of(0x10, 65, 0, 0, 0);
+  await assert.rejects(runAsync(reader.read([invalid], row, m)!), /XX001/);
 });
 
 test("cancellation after an awaited overflow page prevents later page reads", async () => {

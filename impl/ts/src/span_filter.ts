@@ -53,7 +53,7 @@ import type { Row } from "./storage.ts";
 import { classBodyWidth, classInteger, isClass, usesClassEquality } from "./layout.ts";
 import { inRange, isVarbytesCarrier, isInteger, isText } from "./types.ts";
 import { isByteaValue } from "./host_type.ts";
-import { isTrue, nullValue, type Value } from "./value.ts";
+import { intValue, isTrue, nullValue, type Value } from "./value.ts";
 import { Decimal, safeDigitCount } from "./decimal.ts";
 
 const UTF8 = new TextEncoder();
@@ -248,6 +248,26 @@ function* plainResolveSteps(
 function hasAtom(p: SpanPred): boolean {
   if (p.kind === "and") return hasAtom(p.lhs) || hasAtom(p.rhs);
   return p.kind === "atom";
+}
+
+// Direct byte/bit aggregate operands use the same header as a length
+// predicate. A dirty row or unsupported span uses ordinary evaluation,
+// with no charge taken here and no change to a shared scratch slot.
+export function bindStringLength(e: RExpr | null, types: ColType[], mask: boolean[]) {
+  if (e?.kind !== "scalarFunc" || e.args[0]?.kind !== "column") return undefined;
+  const col = e.args[0].index;
+  if (!mask[col] || !storedLength(e, types[col])) return undefined;
+  const bits = e.func === "bit_length";
+  return (n: PNode, i: number, m: Meter): Value | undefined => {
+    const leaf = storedLeaf(n, i);
+    if (!leaf) return undefined;
+    const bytes = leaf.stringOctets(storedIndex(n, i), col);
+    if (Number.isNaN(bytes)) return undefined;
+    m.guard();
+    m.charge(COSTS.operatorEval);
+    m.guard();
+    return bytes < 0 ? nullValue() : intValue(BigInt(bits ? bytes * 8 : bytes));
+  };
 }
 
 // A conjunction of length comparisons on one column only needs one

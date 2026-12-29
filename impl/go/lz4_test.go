@@ -37,6 +37,9 @@ func TestLZ4EncoderMatchesThePinnedVectors(t *testing.T) {
 		if !bytes.Equal(round, input) {
 			t.Errorf("%s: round-trip mismatch", name)
 		}
+		if lz4ASCII(comp, len(input)) != (bytes.IndexFunc(input, func(r rune) bool { return r >= 128 }) < 0) {
+			t.Errorf("%s: wrong ASCII proof", name)
+		}
 	}
 }
 
@@ -47,13 +50,19 @@ func TestLZ4MalformedBlocksAreDataCorrupted(t *testing.T) {
 		comp   []byte
 		rawLen int
 	}{
+		{"empty block", nil, 0},
 		{"truncated literals", []byte{0x50}, 5},
+		{"truncated literal extension", []byte{0xf0, 255}, 270},
+		{"truncated match extension", []byte{0x1f, 'a', 1, 0, 255}, 275},
 		{"zero offset", []byte{0x14, 'a', 0x00, 0x00, 0x00}, 10},
 		{"offset beyond prefix", []byte{0x14, 'a', 0x05, 0x00, 0x00}, 10},
 		{"output overflow", []byte{0x1F, 'a', 0x01, 0x00, 0xFF, 0xFF, 0x00}, 4},
 		{"length mismatch", []byte{0x10, 'a'}, 2},
 	}
 	for _, c := range cases {
+		if lz4ASCII(c.comp, c.rawLen) {
+			t.Errorf("%s: accepted corrupt block as ASCII", c.name)
+		}
 		if _, err := lz4Decompress(c.comp, c.rawLen); err == nil {
 			t.Errorf("%s: expected data_corrupted", c.name)
 		} else if !strings.Contains(err.Error(), "XX001") {
@@ -81,7 +90,7 @@ func TestLZ4ReusableShortSequences(t *testing.T) {
 				}
 				want = append(want, tail...)
 				got, err := lz4DecompressInto(scratch, block, len(want))
-				if err != nil || !bytes.Equal(got, want) {
+				if err != nil || !bytes.Equal(got, want) || !lz4ASCII(block, len(want)) {
 					t.Fatalf("literal=%d offset=%d match=%d: %q, %v", lit, offset, match, got, err)
 				}
 			}
@@ -114,13 +123,16 @@ func TestLZ4ConsecutiveShortMatches(t *testing.T) {
 		block = lz4EmitLastLiterals(block, "")
 		scratch := bytes.Repeat([]byte{0xff}, min(len(want)+8, decodePreallocCap))
 		got, err := lz4DecompressInto(scratch, block, len(want))
-		if err != nil || !bytes.Equal(got, want) {
+		if err != nil || !bytes.Equal(got, want) || !lz4ASCII(block, len(want)) {
 			t.Fatalf("size=%d: wrong match sequence, err=%v", size, err)
 		}
 		for _, bad := range [][]byte{
 			block[:len(block)-1], // missing terminal token
 			block[:len(block)-2], // missing high offset byte
 		} {
+			if lz4ASCII(bad, len(want)) {
+				t.Fatalf("size=%d: accepted a corrupt tail as ASCII", size)
+			}
 			if _, err := lz4DecompressInto(scratch, bad, len(want)); err == nil || !strings.Contains(err.Error(), "XX001") {
 				t.Fatalf("size=%d: expected corrupt tail, got %v", size, err)
 			}
@@ -132,6 +144,9 @@ func TestLZ4ConsecutiveShortMatches(t *testing.T) {
 	block = lz4EmitSequence(block, "", 8, 4)
 	block = lz4EmitSequence(block, "", len(seed)+9, 8)
 	block = lz4EmitLastLiterals(block, "")
+	if lz4ASCII(block, len(seed)+16) {
+		t.Fatal("accepted an offset beyond the decoded prefix")
+	}
 	if _, err := lz4Decompress(block, len(seed)+16); err == nil || !strings.Contains(err.Error(), "XX001") {
 		t.Fatalf("expected an invalid match offset, got %v", err)
 	}

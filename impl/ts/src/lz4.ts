@@ -110,6 +110,57 @@ function corrupt(msg: string): Error {
   return engineError("data_corrupted", msg);
 }
 
+// Every match repeats bytes of an ASCII prefix, even if it overlaps. Prove
+// this for the entire block without forming the output (lz4.md §3). False
+// delegates both non-ASCII text and malformed blocks to the normal decoder.
+export function lz4Ascii(comp: Uint8Array, rawLen: number): boolean {
+  const n = comp.length;
+  let i = 0;
+  let decoded = 0;
+  while (i < n) {
+    // Consecutive matches without literals or extensions are common.
+    // Leave at least one token for the required literals-only tail.
+    while (i + 3 < n && comp[i]! < 15) {
+      const offset = comp[i + 1]! | (comp[i + 2]! << 8);
+      if (offset === 0 || offset > decoded) return false;
+      decoded += MIN_MATCH + comp[i]!;
+      if (decoded > rawLen) return false;
+      i += 3;
+    }
+    const token = comp[i++]!;
+    let lit = token >> 4;
+    if (lit === 15) {
+      let b: number;
+      do {
+        if (i === n) return false;
+        b = comp[i++]!;
+        lit += b;
+      } while (b === 255);
+    }
+    decoded += lit;
+    const end = i + lit;
+    if (end > n || decoded > rawLen) return false;
+    while (i < end) if (comp[i++]! >= 128) return false;
+    if (i === n) return decoded === rawLen;
+    if (i + 2 > n) return false;
+    const offset = comp[i]! | (comp[i + 1]! << 8);
+    if (offset === 0 || offset > decoded) return false;
+    i += 2;
+    let match = token & 15;
+    if (match === 15) {
+      let b: number;
+      do {
+        if (i === n) return false;
+        b = comp[i++]!;
+        match += b;
+      } while (b === 255);
+    }
+    decoded += MIN_MATCH + match;
+    if (decoded > rawLen) return false;
+  }
+  return false;
+}
+
 // lz4Decompress decodes comp to exactly rawLen bytes or fails data_corrupted (lz4.md §3).
 export function lz4Decompress(comp: Uint8Array, rawLen: number, scratch?: Uint8Array): Uint8Array {
   // No block expands more than 255x (a match-length extension byte adds at most 255 bytes), so this

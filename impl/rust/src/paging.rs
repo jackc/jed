@@ -173,17 +173,16 @@ impl SharedPaging {
 
     /// A chain owns its page buffer exclusively. Concurrent readers can
     /// take an empty buffer. Neither checksum nor decompression holds a lock.
-    pub(crate) fn read_overflow(
+    pub(crate) fn read_overflow<T>(
         &self,
         first: PageRef,
         len: usize,
-        raw_len: Option<usize>,
-    ) -> Result<Vec<u8>> {
+        consume: impl FnOnce(std::borrow::Cow<'_, [u8]>) -> Result<T>,
+    ) -> Result<T> {
         let mut block = std::mem::take(&mut *self.overflow_page.lock().unwrap());
         let result = crate::format::read_overflow_payload(
             first,
             len,
-            raw_len,
             self.cap,
             None,
             &mut block,
@@ -197,6 +196,7 @@ impl SharedPaging {
                     .expect("pager mutex poisoned")
                     .read_block_into(page.page, dst)
             },
+            consume,
         );
         // Authenticated reads return a fresh plaintext block. Drop it here.
         if self.codec.is_none() {

@@ -10094,6 +10094,8 @@ def gen_long_text_group(seed)
   # distances. The marker selects exactly the generated body below.
   short_matches = "z" + Array.new(12_000) { (97 + rng.rand(4)).chr }.join
   keys << short_matches
+  keys << "x#{short_matches[1..]}😀"
+  keys << "a" * 8192
   24.times { |i| keys << "東" * 600 + (100 + i).to_s + "abc" * 600 }
   rows = (keys * 3).shuffle(random: rng).each_with_index.map do |s, id|
     [id, s, rng.rand(5).zero? ? nil : rng.rand(-40..90)]
@@ -10147,6 +10149,16 @@ def gen_long_text_group(seed)
   end
   sizes = rows.map { |id, s,| [id.to_s, s&.bytesize&.to_s || "NULL", s.nil?.to_s] }.flatten
   large = rows.filter_map { |_, s,| s if s && s.bytesize >= threshold }
+  # Force one side to read and construct each survivor, leaving the
+  # other free to count from a validated compressed block. A late
+  # multibyte literal invalidates an otherwise all-ASCII prefix.
+  cutoff = [0, 1, 4096, 8192, 12_001, 12_005, 16_000].sample(random: rng)
+  selected = rows.filter_map { |_, s,| s if s && s.bytesize >= cutoff }
+  expected = selected.empty? ? %w[NULL NULL] : [selected.sum(&:length).to_s, selected.sum(&:bytesize).to_s]
+  ["k", "(k || '')"].each do |arg|
+    out << "# params: #{cutoff}" << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "II", "SELECT sum(length(#{arg})),sum(octet_length(#{arg})) FROM t WHERE octet_length(k)>=$1", expected)
+  end
   ["k", "(k || '')"].each do |arg|
     test = "octet_length(#{arg}) >= #{threshold}"
     out << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"

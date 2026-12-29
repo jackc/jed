@@ -8111,23 +8111,28 @@ type compressedScratch struct {
 
 var compressedScratchPool = sync.Pool{New: func() any { return new(compressedScratch) }}
 
+func (u *unfetchedValue) readChain(fetch func(pageRef) ([]byte, error), pcap pageCap, buf *compressedScratch) ([]byte, error) {
+	var chain []byte
+	var visited []uint32
+	if buf != nil {
+		chain, visited = buf.chain, buf.visited[:0]
+	}
+	payload, err := readOverflowChainInto(chain, u.first(), int(u.StoredLen), fetch, pcap, &visited)
+	if buf != nil && err == nil {
+		buf.chain = payload
+	}
+	return payload, err
+}
+
 // Only the compressed input uses buf. A retained column can own the
 // decompressed output by supplying a nil destination.
 func (u *unfetchedValue) decompressInto(dst []byte, fetch func(pageRef) ([]byte, error), pcap pageCap, buf *compressedScratch) ([]byte, error) {
 	comp := u.Comp
 	if u.Form == tagExternalComp {
-		var chain []byte
-		var visited []uint32
-		if buf != nil {
-			chain, visited = buf.chain, buf.visited[:0]
-		}
 		var err error
-		comp, err = readOverflowChainInto(chain, u.first(), int(u.StoredLen), fetch, pcap, &visited)
+		comp, err = u.readChain(fetch, pcap, buf)
 		if err != nil {
 			return nil, err
-		}
-		if buf != nil {
-			buf.chain = comp
 		}
 	}
 	return lz4DecompressInto(dst, comp, int(u.RawLen))

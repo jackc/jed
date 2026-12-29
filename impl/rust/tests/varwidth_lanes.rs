@@ -795,6 +795,7 @@ fn ct_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
 /// Lane-shaped statements whose filters are safe to discard: whole-table and grouped folds, ordered
 /// groups, a window, no survivors, and filters that raise part-way through the scan.
 const CEILING_QUERIES: &[&str] = &[
+    "SELECT sum(length(s)),max(length(s)),sum(octet_length(s)) FROM ct WHERE octet_length(s) < 24",
     "SELECT count(*) FROM ct WHERE octet_length(s) > 10 AND bit_length(s) < 240",
     "SELECT count(*), sum(d), min(s) FROM ct",
     "SELECT sum(big), avg(d) FROM ct WHERE n > 1 AND d <> 0",

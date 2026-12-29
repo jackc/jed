@@ -156,6 +156,9 @@ func TestLazyChainsAreReadOnlyWhenTouched(t *testing.T) {
 	// Touching the spilled column reads the chain: the corruption surfaces as XX001 —
 	// non-UTF-8 for the external-plain text, a malformed LZ4 block for external-compressed.
 	for _, id := range []int{1, 2} {
+		if got := fkErr(t, db, fmt.Sprintf("SELECT sum(length(body)) FROM t WHERE id = %d", id)); got != "XX001" {
+			t.Fatalf("id %d character count: got %s, want XX001", id, got)
+		}
 		_, err := queryOutcome(db, fmt.Sprintf("SELECT body FROM t WHERE id = %d", id), nil)
 		if err == nil {
 			t.Fatalf("id %d: a corrupted chain must fail when touched", id)
@@ -171,6 +174,54 @@ func TestLazyChainsAreReadOnlyWhenTouched(t *testing.T) {
 	}
 	if rows := queryRows(t, db, "SELECT body FROM t WHERE id = 4"); rows[0][0].String() != "tiny" {
 		t.Fatal("plain inline value should decode from the leaf")
+	}
+}
+
+func TestCharacterLengthReaders(t *testing.T) {
+	t.Parallel()
+	types := []colType{{Scalar: scalarText}}
+	col := &rExpr{kind: reColumn}
+	call := &rExpr{kind: reScalarFunc, sfunc: sfLength, sargs: []*rExpr{col}}
+	specs := []aggSpec{{plan: planSumInt, operand: call}, {plan: planMax, operand: call}}
+	readers := characterLengthReaders(specs, types, []bool{true})
+	if len(readers) != 2 || readers[0] == nil || readers[0] != readers[1] {
+		t.Fatal("two character counts should use one reader")
+	}
+	// An ordinary body consumer must still share one resolved string.
+	specs[1].operand = col
+	if r := characterLengthReaders(specs, types, []bool{true}); r != nil && r[0] != nil {
+		t.Fatal("specialized count would read the body twice")
+	}
+
+	compressed := func(text string) Value {
+		return deferredValue(nil, unfetchedValue{Form: tagInlineComp, types: types, RawLen: uint32(len(text)), Comp: lz4Compress(text)})
+	}
+	n := &pnode{vals: []storedRow{
+		{compressed(strings.Repeat("a", 900))},
+		{compressed(strings.Repeat("é😀", 120))},
+		{compressed("valid prefix\xff")},
+	}}
+	scratch := newScratchRow(1)
+	m := newMeter()
+	for i, want := range []int64{900, 240} {
+		scratch.nextRecord()
+		for _, r := range readers {
+			got, err := r.read(n, i, scratch, m)
+			if err != nil || got != IntValue(want) || scratch.stamp[0] == scratch.generation {
+				t.Fatalf("row %d: expected length %d without a resolved body, got %v (%v)", i, want, got, err)
+			}
+		}
+	}
+	if want := 4*costs.OperatorEval + 2*costs.ValueBlock*(900/8+720/8); m.Accrued != want {
+		t.Fatalf("two calls per record cost %d, want %d", m.Accrued, want)
+	}
+	scratch.nextRecord()
+	_, err := readers[0].read(n, 2, scratch, newMeterWithLimit(costs.OperatorEval))
+	if e, ok := err.(*EngineError); !ok || e.State != CostLimitExceeded {
+		t.Fatalf("expected the column guard before reading invalid text, got %v", err)
+	}
+	if _, err := readers[0].read(n, 2, scratch, m); err == nil || !strings.Contains(err.Error(), "XX001") {
+		t.Fatalf("expected corrupt compressed UTF-8, got %v", err)
 	}
 }
 

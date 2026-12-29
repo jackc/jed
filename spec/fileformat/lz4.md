@@ -154,6 +154,24 @@ The decoder accepts any well-formed block — it does not (and must not) reject 
 because an encoder other than §2 produced them; the §1 end-of-block constraints are encoder
 obligations, not decode-time checks.
 
+### Proving ASCII without copying matches
+
+For a character count, a reader can establish that every output byte is
+ASCII by checking just the literals **and validating the entire block**.
+Each match repeats bytes of the preceding decoded prefix, even when
+it overlaps its output. If that prefix and the next literals are ASCII,
+the extended prefix is ASCII too.
+
+Track the logical output length. Check the same extension, input and
+output bounds as the decoder and each offset against the length reached
+at that match. Require a final literals-only sequence and exactly
+`raw_len` output bytes. Only then is `raw_len` also the character count.
+An empty block without a token fails. A high bit in any literal makes
+the proof inconclusive. Use the ordinary decoder and UTF-8 validation
+on the same input in that case. Invalid blocks must still report
+`data_corrupted`. A reader may delegate errors to the ordinary decoder.
+This requires no new flag or change to the encoded bytes.
+
 ## 4. Conformance
 
 - **[lz4_vectors.toml](lz4_vectors.toml)** pins `input → compressed` byte vectors (hex). Every

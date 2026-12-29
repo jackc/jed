@@ -740,6 +740,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   For a bound range with a reversed byte comparison and a bit comparison,
   compare the count with conditional aggregation on computed strings.
   Include byte-aligned and unaligned bit thresholds and empty intervals.
+  Count characters after filtering, comparing direct aggregate operands
+  against concatenation and the source strings. Include long ASCII runs,
+  multibyte literals near the end of compressed text and empty results.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

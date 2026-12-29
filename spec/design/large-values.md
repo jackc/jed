@@ -873,6 +873,33 @@ and decompression slabs. Charge the original expression, guard, filter,
 aggregate and result work, and preserve the memory reservations for
 any retained rows. This conservative rule keeps resident and paged
 costs identical and covers any subsequent demand for the same value.
+Direct byte and bit aggregate operands can use the same validated
+framing as predicates. Keep these reads independent of character
+counting, even when both kinds occur in one query. A metadata-only
+operand needs neither a character reader nor a decoded value.
 The [packed predicate rules](packed-leaf.md) allow a direct length
 comparison to collect the logical charges and the uncompressed length
 from the same record header, even when the record fails the filter.
+
+## 21. Character counts on stored text
+
+For a direct built-in character count of unpadded UTF-8 text, a consumer
+can count validated code points without constructing a SQL string. This
+still reads the body. Follow the same overflow chain and validate every
+page and the record framing. For compressed text a successful
+[ASCII proof](../fileformat/lz4.md#proving-ascii-without-copying-matches)
+can replace expansion. For other text, validate UTF-8 and count Unicode
+scalar values, including supplementary characters. Errors remain
+`XX001` for invalid data. Keep NULL distinct from the empty string.
+Computed inputs, padding semantics and custom functions retain their
+normal evaluation.
+
+An aggregate can do this after filtering, sharing counts within a row.
+Do not read a rejected payload for a later aggregate. If another
+expression needs the full value, preserve sharing of the ordinary
+decoded value. A count alone cannot satisfy a request for the body.
+Reuse bounded scratch only within its lifetime. No decoded payload or
+count is cached across records or executions. Preserve expression
+guards, scan charges, the character function's charge on uncompressed
+bytes at every occurrence and ordinary cost and cancellation checks,
+including when native instrumentation is enabled.

@@ -20,4 +20,6 @@ insert = 10
 short = 4
 long_compressible = 6
 long_incompressible = 6
+long_repeated = 2
+long_unicode_tail = 2
 null = 2

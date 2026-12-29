@@ -659,6 +659,12 @@ page-identical backup after the first commit and a compacted backup after the se
 A probe using a named class must return the original keys for that reader and each
 commit's own keys after restore.
 
+In `large-values`, a writer reading a text column can compare the sum
+of direct character counts with the sum after concatenating an empty
+string in the same snapshot. A `text_count_mismatch` row fails the
+trace. Exercise compressed ASCII and multibyte final literals as values
+grow, shrink or move between pages.
+
 In an image-checked regression, `# gist_reuse: index_name all 83 ...` compares
 the named tree across consecutive process-crash images of main. The independent
 decoder enumerates reachable GiST page numbers. Each pair must be one commit apart.
