@@ -64,7 +64,11 @@ module JedNative
     end
 
     def binary_type(operator, left, right)
-      if %w[+ - *].include?(operator) && (Types::RANGES.key?(left) || Types::RANGES.key?(right))
+      if %w[/ %].include?(operator) && (Types::RANGES.key?(left) || Types::RANGES.key?(right))
+        raise Error.new('42883', "operator does not exist: #{left} #{operator} #{right}")
+      elsif operator == '||' && (Types::RANGES.key?(left) || Types::RANGES.key?(right)) && [left, right].any? { |type| %w[text bpchar null unknown].include?(type) }
+        raise Error.new('0A000', 'casting a range to text is not supported yet')
+      elsif %w[+ - *].include?(operator) && (Types::RANGES.key?(left) || Types::RANGES.key?(right))
         raise Error.new('42883', 'range operators require identical range types') unless left == right
       elsif operator == '||' && !left.end_with?('[]') && !right.end_with?('[]')
         return 'bytea' if [left, right].include?('bytea') && [left, right].all? { |type| %w[bytea null unknown].include?(type) }

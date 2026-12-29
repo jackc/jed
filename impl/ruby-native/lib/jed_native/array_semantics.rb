@@ -63,6 +63,7 @@ module JedNative
         left, right = expression.args
         left.type = expression.type if %w[null unknown].include?(left.type)
         right.type = expression.type if %w[null unknown].include?(right.type)
+        enum_check_concatenation(left, right)
         name = left.type.end_with?('[]') ? (right.type.end_with?('[]') ? 'array_cat' : 'array_append') : 'array_prepend'
         expression.kind, expression.value, expression.extra = :call, name, { array_operator: true }
       end
@@ -154,7 +155,9 @@ module JedNative
     def binary_type(operator, left, right)
       if [left, right].any? { |type| type.end_with?('[]') }
         if %w[@> <@ &&].include?(operator)
-          raise Error.new('42883', 'array operands must have the same element type') unless left == right
+          unless left == right || %w[unknown null].include?(left) || %w[unknown null].include?(right)
+            raise Error.new('42883', 'array operands must have the same element type')
+          end
           return 'boolean'
         elsif operator == '||'
           begin

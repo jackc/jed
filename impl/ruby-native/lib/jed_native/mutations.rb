@@ -48,7 +48,7 @@ module JedNative
             if stmt[:default_values] || node[:kind] == :default || column[:identity] && stmt[:overriding] == 'user'
               nil
             else
-              fold_constants(compile(node, []))
+              fold_constants(compile(node, [])).tap { |expression| require_assignable(expression, column) }
             end
           end
         end
@@ -278,6 +278,7 @@ module JedNative
           expr = fold_constants(compile(node, []))
         else
           expr = fold_constants(compile(node, scope))
+          require_assignable(expr, t[:columns][target])
         end
         if expr.kind == :literal && expr.value.is_a?(String)
           column = t[:columns][target]
@@ -289,6 +290,22 @@ module JedNative
         end
         [target, expr]
       end
+    end
+
+    # Assignment admission is static: it holds for a statement that writes no row.
+    def require_assignable(expression, column)
+      return if %w[unknown null].include?(expression.type)
+
+      validate_composite_assignment(expression, column[:type]) if composite_type?(column[:type])
+      if context_assignable?(expression, Types.normalize(column[:type]))
+        # A string literal is read when the statement resolves; its type modifier applies at the store.
+        if site_bare_literal?(expression) && !(column[:type] == 'date' && date_clock_offset(expression.value))
+          cast_value(expression.value, column[:type], source_type: 'text')
+        end
+        return
+      end
+
+      raise Error.new('42804', "column #{column[:name]} is of type #{column[:type]} but expression is of type #{expression.type}")
     end
 
     def mutation_copy_row(table, original)

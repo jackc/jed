@@ -402,7 +402,7 @@ module JedNative
       end
       expression = super
       types = expression.args.map { |arg| Types.base(arg.type) }
-      if (%w[sum avg] + MOMENTS + PAIRS).include?(name) && types.any? { |type| !NUMERIC.include?(type) && !(type == 'interval' && %w[sum avg].include?(name)) }
+      if (%w[sum avg] + MOMENTS + PAIRS).include?(name) && types.any? { |type| !NUMERIC.include?(type) }
         raise Error.new('42883', "#{name} requires numeric arguments")
       elsif %w[bool_and bool_or every].include?(name) && types.any? { |type| !%w[boolean unknown null].include?(type) }
         raise Error.new('42883', "#{name} requires boolean arguments")

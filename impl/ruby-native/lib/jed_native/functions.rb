@@ -32,7 +32,12 @@ module JedNative
         return integers.max_by { |type| Types::INTEGER_BITS.fetch(type) } || 'i64'
       end
       return 'i32' if name == 'width_bucket'
-      return 'decimal' if name == 'extract'
+      if name == 'extract'
+        unless %w[date time timestamp timestamptz interval unknown null].include?(arg_types[1])
+          raise Error.new('42883', "function extract(text, #{arg_types[1]}) does not exist")
+        end
+        return 'decimal'
+      end
       return 'text[]' if name == 'regexp_matches'
       return 'text' if name == 'regexp_split_to_table'
       return JsonPathFunctions.result_type(name) if defined?(JsonPathFunctions) && JsonPathFunctions.function?(name)

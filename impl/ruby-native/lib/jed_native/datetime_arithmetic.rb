@@ -35,7 +35,7 @@ module JedNative
       if %w[+ -].include?(operator)
         [[left, right, true], [right, left, false]].each do |literal, other, first|
           next unless literal.kind == :literal && literal.extra&.dig(:untyped) && literal.value.is_a?(String)
-          next unless %w[timestamp timestamptz].include?(other.type)
+          next unless %w[timestamp timestamptz interval].include?(other.type)
           target = operator == '+' ? 'interval' : other.type
           literal.value = cast_value(literal.value, target)
           literal.type = target

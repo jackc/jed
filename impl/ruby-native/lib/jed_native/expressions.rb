@@ -134,13 +134,38 @@ module JedNative
       !bound_width || !target_width || bound_width <= target_width
     end
 
+    RANGE_POSITION_OPERATORS = %w[-|- << >> &< &>].freeze
+    CONTAINER_OPERATORS = (%w[@> <@ &&] + RANGE_POSITION_OPERATORS).freeze
+
+    # A containment, overlap or position operator takes two values of one range type, a range and
+    # one of its elements (@> and <@), or two jsonb values; arrays are checked before this.
+    def container_operands?(op, left, right)
+      types = [left, right].reject { |type| %w[unknown null].include?(type) }
+      return true if types.empty?
+      return types.uniq == ['jsonb'] && %w[@> <@].include?(op) if types.include?('jsonb')
+
+      ranges = types.select { |type| Types::RANGES.key?(type) }
+      return ranges.uniq.length == 1 if types.length == 1 || ranges.length == 2
+      return false if ranges.empty?
+
+      range, element = op == '@>' ? [left, right] : [right, left]
+      %w[@> <@].include?(op) && Types::RANGES.key?(range) &&
+        (Types::RANGES[range] == element || FunctionCatalog::CAST_MODES[[element, Types::RANGES[range]]] == 'implicit')
+    end
+
     def binary_type(op, left, right)
+      if CONTAINER_OPERATORS.include?(op) && !container_operands?(op, left, right) || JsonOperations::JSON_ONLY_OPERATORS.include?(op) && !%w[unknown json jsonb].include?(left)
+        raise Error.new('42883', "operator does not exist: #{left} #{op} #{right}")
+      end
       return 'boolean' if %w[= <> != < <= > >= and or like ilike not\ like not\ ilike ~ ~* !~ !~* is\ distinct\ from is\ not\ distinct\ from @> <@ && ? ?| ?& -|- << >> &< &> @? @@].include?(op)
       return 'text' if %w[->> #>>].include?(op)
       return left if %w[-> #> #-].include?(op)
       if op == '||' && (left.end_with?('[]') || right.end_with?('[]'))
         a = left.end_with?('[]') ? left[0...-2] : left
         b = right.end_with?('[]') ? right[0...-2] : right
+        # A string element converts to the array's element type.
+        return left.end_with?('[]') ? left : right if left.end_with?('[]') != right.end_with?('[]') && [a, b].sort == %w[bpchar text]
+
         return "#{common_type(a, b)}[]"
       end
       return 'text' if op == '||' && (left == 'text' || right == 'text')

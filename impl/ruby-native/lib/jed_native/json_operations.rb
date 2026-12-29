@@ -75,18 +75,22 @@ module JedNative
 
   module JsonOperations
     JSON_OPERATORS = %w[-> ->> #> #>> ? ?| ?& @> <@ || - #-].freeze
+    JSON_ONLY_OPERATORS = %w[-> ->> #> #>> ? ?| ?& #-].freeze
     JSON_MUTATORS = %w[jsonb_set jsonb_set_lax jsonb_insert].freeze
 
     def compile(node, columns)
       if node[:kind] == :binary && JSON_OPERATORS.include?(node[:op])
         left = compile(node[:left], columns)
         right = nil
-        if node[:op] == '<@' && left.kind == :literal && left.extra&.dig(:untyped)
+        if left.kind == :literal && (left.value.nil? && %w[unknown null].include?(left.type) && JSON_ONLY_OPERATORS.include?(node[:op]) || left.extra&.dig(:untyped) && %w[? ?| ?& #-].include?(node[:op]))
+          left = json_adapt_argument(left, 'jsonb')
+        elsif %w[@> <@].include?(node[:op]) && left.kind == :literal && left.extra&.dig(:untyped)
           right = compile(node[:right], columns)
           left = json_adapt_argument(left, 'jsonb') if right.type == 'jsonb'
         end
         if node[:op] == '||'
           right ||= compile(node[:right], columns)
+          left = json_adapt_argument(left, 'jsonb') if right.type == 'jsonb' && left.kind == :literal && (%w[unknown null].include?(left.type) || left.extra&.dig(:untyped))
           text_concat = left.type == 'json' || right.type == 'json' ||
             [left, right].any? { |argument| argument.type == 'text' && !(argument.kind == :literal && argument.extra&.dig(:untyped)) }
         end
@@ -98,7 +102,8 @@ module JedNative
           when '@>', '<@', '||' then 'jsonb'
           when '?' then 'text'
           end
-          right = json_adapt_argument(right, wanted) if wanted
+          right = json_adapt_argument(right, wanted) if wanted && !(wanted == 'text' && right.type == 'bpchar')
+          require_json_operands(op, left.type, right)
           type = %w[? ?| ?& @> <@].include?(op) ? 'boolean' : %w[->> #>>].include?(op) ? 'text' : left.type
           return Expression.new(kind: :json_operator, value: op, type: type, args: [left, right])
         end
@@ -123,6 +128,21 @@ module JedNative
         return Expression.new(kind: :json_mutator, type: 'jsonb', value: name, args: args)
       end
       super
+    end
+
+    JSON_TEXT_OPERATORS = %w[-> ->> #> #>>].freeze
+
+    # json has the accessors alone; an accessor's or a deletion's key is a text, an integer or, for
+    # jsonb deletion, a text[] (json.md).
+    def require_json_operands(op, left, right)
+      keys = right.type
+      found = left == 'jsonb' || JSON_TEXT_OPERATORS.include?(op) || op == '||'
+      found &&= case op
+                when '->', '->>' then %w[text unknown null].include?(keys) || Types::INTEGER_BITS.key?(keys)
+                when '-' then %w[text text[] unknown null].include?(keys) || Types::INTEGER_BITS.key?(keys)
+                else true
+                end
+      raise Error.new('42883', "operator does not exist: #{left} #{op} #{keys}") unless found
     end
 
     def json_adapt_argument(argument, type)

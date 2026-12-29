@@ -35,7 +35,7 @@ module JedNative
     GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date time timestamp timestamptz f32 f64 interval text bpchar bytea decimal].freeze
     # Every class with a constant key width has the scalar `=` opclass
     # (gist.md §6): the floats and interval key as equality keys.
-    GIST_SCALAR_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz f32 f64 interval].freeze
+    GIST_SCALAR_TYPES = %w[i16 i32 i64 boolean uuid date time timestamp timestamptz f32 f64 interval].freeze
 
     def create_index(statement)
       method = statement[:method] || 'btree'
@@ -474,7 +474,7 @@ module JedNative
         raise Error.new('42883', "could not identify a comparison function for type #{element}") if element == 'json'
         raise Error.new('0A000', "#{type} has no supported GIN element class") unless statistics_codec.gin_element_admitted?(element)
       elsif !Types::RANGES.key?(type) && !GIST_SCALAR_TYPES.include?(type)
-        deferred = %w[text bytea decimal].include?(type)
+        deferred = %w[text bpchar bytea decimal].include?(type)
         raise Error.new(deferred ? '0A000' : '42704', "#{type} has no supported GiST operator class")
       end
     end
