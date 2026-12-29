@@ -10,12 +10,10 @@ func (s *typedScan) keepForFold(i, end int, m *costMeter) (keep, handled bool) {
 			return false, false
 		}
 	}
-	cost := s.charges[i-s.first]
-	if m.pendingTrips(cost) {
+	if !m.tryCharge(s.charges[i-s.first]) {
 		// Let WHERE observe its own guards on a boundary row.
 		return false, false
 	}
-	m.Charge(cost)
 	return s.selectedAt(i), true
 }
 
@@ -91,11 +89,7 @@ func (slot *hostBatchSlot) takeForFold(f *hostFuncEntry, row int, m *costMeter) 
 		return -1, nil
 	}
 	slot.member[i] = -1
-	if err := m.Guard(); err != nil {
-		return -1, err
-	}
-	m.Charge(f.cost)
-	if err := m.Checkpoint(); err != nil {
+	if err := m.chargeCheckpoint(f.cost); err != nil {
 		return -1, err
 	}
 	var size int64
@@ -181,7 +175,21 @@ func (out *hostFoldOutput) fold(a *acc, n *pnode, row int, m *costMeter) (bool, 
 				return false, nil
 			}
 		}
-		v, present, err := out.root.read(n, row, m)
+		// A fixed operand can settle all reached work together. Dynamic
+		// charges and boundary rows keep their regular checks. Never
+		// restart after consuming even one callback result.
+		var pending int64
+		var debit *int64
+		if out.fixed && !m.pendingTrips(out.units) {
+			debit = &pending
+		}
+		v, present, err := out.root.read(n, row, m, debit)
+		if debit != nil {
+			m.Charge(pending)
+			if err == nil && m.cancel != nil {
+				err = m.Poll()
+			}
+		}
 		if err != nil || !present {
 			return true, err
 		}
@@ -194,9 +202,8 @@ func (out *hostFoldOutput) fold(a *acc, n *pnode, row int, m *costMeter) (bool, 
 		return true, a.addInt(x)
 	case planSumDecimal, planAvg:
 		work, _ := a.sumDec.addInteger(x)
-		m.Charge(costs.DecimalWork * work)
 		a.markDecimal()
-		return true, m.Step()
+		return true, m.chargeStep(costs.DecimalWork * work)
 	case planMin, planMax:
 		if !a.hasCur || a.plan == planMin && x < a.cur.num || a.plan == planMax && x > a.cur.num {
 			a.cur, a.hasCur = IntValue(x), true

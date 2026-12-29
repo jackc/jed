@@ -2621,8 +2621,7 @@ func (a *acc) addDecimal(in Decimal, m *costMeter) error {
 // Once admitted, uncapped addition cannot fail.
 func (s *decimalSum) begin(digits, scale uint32, unitCost int64, m *costMeter) error {
 	work := workLinearDigits(s.precision(), s.scale, digits, scale)
-	m.Charge(unitCost * (work - 1))
-	return m.Step()
+	return m.chargeStep(unitCost * (work - 1))
 }
 
 func (a *acc) markDecimal() {

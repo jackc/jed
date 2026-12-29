@@ -5963,8 +5963,7 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 	// The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge
 	// their own. Guard immediately after (the size-scaled-charge discipline) so a large declared
 	// weight aborts BEFORE the kernel runs.
-	m.Charge(hf.cost)
-	if err := m.Checkpoint(); err != nil {
+	if err := m.chargeCheckpoint(hf.cost); err != nil {
 		return Value{}, err
 	}
 	// The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative

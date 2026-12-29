@@ -140,6 +140,12 @@ operand. Keep the matching SQL, row and boxed variants wherever the
 same function exists. Changing the consumer must preserve checksums,
 cardinalities and cost for each individual query.
 
+The `meter_chain` family applies several fixed-price operations to an
+already selected input. `COUNT` keeps the comparison independent of
+decimal accumulation. Compare against `filtered` and the direct sums
+with both ceilings active. A separate low-budget corpus check covers
+interruption. Never mix interrupted queries into completed-query timings.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

@@ -8,6 +8,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { LifetimeBudget, Meter } from "../src/cost.ts";
 import { EngineError, PrivilegeSet } from "../src/tooling.ts";
 import { memDb } from "./mem_db.ts";
 
@@ -24,6 +25,76 @@ function code(fn: () => unknown): string {
 // COST5 costs 5: the uncorrelated subquery's 1 row_produced, 3 operator_eval for the `+`s, and 1
 // row_produced. The subquery keeps the chain from folding to a constant at plan time (planner.md §3.7).
 const COST5 = "SELECT (SELECT 1) + 1 + 1 + 1";
+
+test("crossing the number boundary preserves exact debits, saturation and rewinds", () => {
+  const safe = BigInt(Number.MAX_SAFE_INTEGER);
+  const max = (1n << 63n) - 1n;
+  const life = new LifetimeBudget(safe + 4n);
+  const meter = new Meter(life.limit, life);
+  meter.charge(safe);
+  meter.guard();
+  const mark = meter.mark();
+  meter.chargeGuard(2n);
+  assert.equal(meter.accrued, safe + 2n);
+  assert.equal(life.total, safe + 2n);
+  assert.equal(meter.headroom(), 2n);
+  assert.equal(meter.pendingTrips(1n), false);
+  assert.equal(meter.pendingTrips(2n), true);
+  assert.equal(
+    code(() => meter.chargeGuard(3n)),
+    "54P01",
+  );
+  assert.equal(meter.accrued, safe + 4n);
+  assert.equal(life.total, safe + 4n);
+  meter.rewind(mark);
+  meter.charge(1n);
+  assert.equal(meter.accrued, safe + 1n);
+  assert.equal(life.total, safe + 1n);
+
+  const unlimited = new Meter(0n, new LifetimeBudget());
+  unlimited.charge(safe + 2n);
+  assert.equal(unlimited.accrued, safe + 2n);
+  unlimited.refund(3n);
+  assert.equal(unlimited.accrued, safe - 1n);
+  unlimited.charge(max);
+  assert.equal(unlimited.accrued, max);
+  assert.equal(unlimited.lifetime!.total, max);
+  unlimited.guard();
+});
+
+test("other meters, nested work and changes to a shared limit are visible immediately", () => {
+  const safe = BigInt(Number.MAX_SAFE_INTEGER);
+  const life = new LifetimeBudget(safe + 5n);
+  const outer = new Meter(10n, life);
+  const other = new Meter(0n, life);
+  other.charge(safe);
+  outer.charge(1n);
+  other.charge(1n);
+  outer.chargeNested(1n);
+  assert.equal(outer.accrued, 2n);
+  assert.equal(life.total, safe + 2n);
+  assert.equal(outer.headroom(), 3n);
+  life.limit = safe + 3n;
+  assert.equal(outer.pendingTrips(1n), true);
+  assert.equal(
+    code(() => outer.chargeGuard(2n)),
+    "54P02",
+  );
+  assert.equal(outer.accrued, 3n);
+  assert.equal(
+    code(() => other.guard()),
+    "54P02",
+  );
+  life.limit = 0n;
+  outer.guard();
+  outer.limit = 4n;
+  outer.charge(2n);
+  assert.equal(life.total, safe + 4n);
+  assert.equal(
+    code(() => outer.guard()),
+    "54P01",
+  );
+});
 
 test("default session has no budget but tracks the cumulative", () => {
   // A fresh session is unlimited (budget 0) yet still TRACKS the cumulative cost — the gauge is

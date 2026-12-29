@@ -9440,6 +9440,15 @@ def gen_host_fold(seed)
   products = rows.filter_map { |_, k, v, *| v * k if k && k < cutoff && v }
   totals = [products, products.map { |v| v + 1 }].map { |vs| vs.empty? ? "NULL" : vs.sum.to_s }
   pred = "k<#{cutoff}"
+  # Fixed operator and callback costs can share one debit in the direct
+  # form. Vary strict NULLs and compare to a separately filtered fold.
+  chain = "(((lane_scale(v,k)+v)*3-v)/2+v)"
+  ["count(#{chain}) FROM t WHERE #{pred}",
+   "count(#{chain}) FILTER (WHERE #{pred}) FROM t",
+   "count(v*k) FROM t WHERE #{pred}"].each do |expr|
+    out << "# max_cost: 20000"
+    q(out, "I", "SELECT #{expr}", [products.size.to_s])
+  end
   [["lane_scale(v,k)", false], ["v*k", false], ["lane_scale(v,k)", true]].each do |expr, filter|
     ops = ["count(#{expr})", "sum(#{expr})", "sum((#{expr})+1)"]
     ops.map! { |op| "#{op} FILTER (WHERE #{pred})" } if filter

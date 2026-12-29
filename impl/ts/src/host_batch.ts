@@ -361,9 +361,7 @@ export class HostBatch {
   }
 
   private consumeFold(slot: Slot, m: Meter): number {
-    m.guard();
-    m.charge(slot.node.fn.cost);
-    m.guard();
+    m.chargeGuard(slot.node.fn.cost);
     return this.consume(slot, m);
   }
 
@@ -382,18 +380,28 @@ export class HostBatch {
   private bindArithmetic(root: RExpr, calls: Slot[], types: ColType[], params: Value[]): void {
     let next = 0;
     let remaining = 64;
+    // Prefixes follow the evaluator's entry order. On an error the last
+    // entered node gives the debit without revisiting any operands.
+    const fixed = calls.every(({ node }) => node.fn.perByte === 0n && !node.info?.prep);
+    let total = 0n;
+    let reached = 0n;
     const bind = (e: RExpr): IntegerRead | null => {
       if (--remaining < 0) return null;
       switch (e.kind) {
         case "arith": {
           if (!isInteger(e.result) || e.kreg?.hostResult?.valueKind) return null;
+          const cost = operatorCost(e.op);
+          total += cost;
+          const prefix = total;
           const left = bind(e.lhs);
           const right = bind(e.rhs);
           if (!left || !right) return null;
-          const cost = operatorCost(e.op);
           return (m, at, leaf) => {
-            m.guard();
-            m.charge(cost);
+            if (fixed) reached = prefix;
+            else {
+              m.guard();
+              m.charge(cost);
+            }
             const a = left(m, at, leaf);
             const b = right(m, at, leaf);
             return a === null || b === null ? null : checkedIntegerArith(e, a, b);
@@ -401,12 +409,17 @@ export class HostBatch {
         }
         case "neg": {
           if (!isInteger(e.result) || e.kreg?.hostResult?.valueKind) return null;
+          const cost = operatorCost("neg");
+          total += cost;
+          const prefix = total;
           const child = bind(e.operand);
           if (!child) return null;
-          const cost = operatorCost("neg");
           return (m, at, leaf) => {
-            m.guard();
-            m.charge(cost);
+            if (fixed) reached = prefix;
+            else {
+              m.guard();
+              m.charge(cost);
+            }
             const x = child(m, at, leaf);
             return x === null ? null : checkedIntegerNeg(e, x);
           };
@@ -415,7 +428,7 @@ export class HostBatch {
           const c = e.index;
           if (!integerColumn(types[c])) return null;
           return (m, at, leaf) => {
-            m.guard();
+            if (!fixed) m.guard();
             if (leaf) {
               const x = leaf.numSlot(this.row, c);
               if (!Number.isNaN(x)) return x === Infinity ? null : BigInt(x);
@@ -439,7 +452,7 @@ export class HostBatch {
             return null;
           const x = v ? integerValue(v) : e.kind === "constInt" ? e.value : null;
           return (m) => {
-            m.guard();
+            if (!fixed) m.guard();
             return x;
           };
         }
@@ -449,8 +462,11 @@ export class HostBatch {
           const result = e.fn.result;
           if (typeof result === "string" ? !isInteger(result) : !result.isInt || result.valueKind)
             return null;
+          total += e.fn.cost;
+          const prefix = total;
           return (m) => {
-            const b = this.consumeFold(slot, m);
+            if (fixed) reached = prefix;
+            const b = fixed ? this.consume(slot, m) : this.consumeFold(slot, m);
             const typed = slot.lanes.numeric;
             if (typed) return BigInt(typed.values![b]!);
             return integerValue(hostCallResult(e, e.fn, slot.results[b]!));
@@ -468,7 +484,14 @@ export class HostBatch {
       // Decline before the first debit on a strict NULL, deferred argument
       // or context miss. Ordinary evaluation can still take the other slots.
       for (const slot of calls) if (!this.ready(slot)) return undefined;
-      return read(m, at, leaf);
+      if (!fixed) return read(m, at, leaf);
+      if (m.pendingTrips(total)) return undefined;
+      m.guard();
+      try {
+        return read(m, at, leaf);
+      } finally {
+        m.charge(reached);
+      }
     });
   }
 
@@ -476,10 +499,7 @@ export class HostBatch {
     const i = this.row - slot.base;
     const b = slot.member[i]!;
     slot.member[i] = -1;
-    if (b < slot.sizes.length) {
-      m.charge(slot.sizes[b]!);
-      m.guard();
-    }
+    if (b < slot.sizes.length) m.chargeGuard(slot.sizes[b]!);
     // A prepared call's prepare is charged at its first kernel call, where the batch-of-one call
     // charges it (a call whose prepare failed is never prefetched).
     const prep = slot.node.info?.prep ?? null;

@@ -363,6 +363,21 @@ CREATE TABLE branches(id i32 PRIMARY KEY, v i64, k i32, w i64, o ord64, p ord16)
 statement ok
 INSERT INTO branches VALUES (1,1,1,1,NULL,'#1'),(2,NULL,2,9223372036854775807,'#9223372036854775807','#-32767')
 
+# Two rows, one strict NULL. A composed debit and a row with no
+# prefetched answer owe the same five operators and one call.
+# max_cost: 500
+# cost: 18
+query I nosort
+SELECT count((((lane_scale(v,k)+v)*3-v)/2+v)) FROM branches
+----
+1
+
+# A deep expression still stops under a small budget before scanning
+# all the selected records. No division by a data-dependent value.
+# max_cost: 512
+statement error 54P01
+SELECT count((((lane_scale(v,k)+v)*3-v)/2+v)) FROM picked WHERE k<2
+
 # max_cost: 500
 statement error 22003 lane_scale out of range
 SELECT sum(lane_scale(v,k)+lane_scale(w,k)) FROM branches

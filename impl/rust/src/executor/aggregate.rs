@@ -16,8 +16,7 @@ fn add_integer(sum: &mut i64, seen: &mut bool, n: i64) -> Result<()> {
 
 #[inline]
 fn add_decimal(sum: &mut Decimal, d: Decimal, m: &mut Meter) -> Result<()> {
-    m.charge(COSTS.decimal_work * ((decimal::work_linear(sum, &d) - 1) as i64));
-    m.checkpoint()?;
+    m.charge_checkpoint(COSTS.decimal_work * ((decimal::work_linear(sum, &d) - 1) as i64))?;
     // SUM and AVG keep an uncapped numerator until finalization.
     *sum = sum.add_uncapped(&d);
     Ok(())

@@ -4224,8 +4224,7 @@ fn eval_host_func(
     // The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge their
     // own. Guard immediately after (the size-scaled-charge discipline, cost.md §3) so a large
     // declared weight aborts BEFORE the kernel runs.
-    m.charge(hf.cost);
-    m.checkpoint()?;
+    m.charge_checkpoint(hf.cost)?;
     // The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative batch,
     // scalar replay), or a batch-of-one call when it has none. A prefetched outcome proves every
     // argument is trivially evaluable (free, cannot raise), and non-NULL on this row for a strict
@@ -4280,8 +4279,7 @@ pub(super) fn settle_prefetch(
     m: &mut Meter,
 ) -> Result<()> {
     if hf.per_byte > 0 {
-        m.charge(size);
-        m.guard()?;
+        m.charge_guard(size)?;
     }
     if let Some(p) = info.and_then(|i| i.prep.as_deref()) {
         p.settle(m)?;

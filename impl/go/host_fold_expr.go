@@ -1,5 +1,7 @@
 package jed
 
+import "math"
+
 // Bind the calls to one aggregate once. A bare lane feeds the accumulator
 // directly. Arithmetic consumes each prefetched result at its position in
 // the tree, so a later failing lane cannot mask an earlier arithmetic trap.
@@ -7,6 +9,8 @@ type hostFoldOutput struct {
 	direct *hostBatchSlot
 	root   *hostFoldExpr
 	calls  []hostBatchSlot
+	units  int64
+	fixed  bool
 }
 
 type hostFoldExpr struct {
@@ -44,6 +48,7 @@ func bindHostFoldOutput(spec *aggSpec, calls []hostBatchSlot, ext *hostRegistry,
 	// Keep scalar intermediates in registers, using the same slot bound,
 	// packed integer reader and checked arithmetic as other typed folds.
 	used, next := 0, 0
+	out := hostFoldOutput{calls: calls, fixed: true}
 	var bind func(*rExpr) *hostFoldExpr
 	bind = func(e *rExpr) *hostFoldExpr {
 		if used == maxTypedSlots {
@@ -58,6 +63,10 @@ func bindHostFoldOutput(spec *aggSpec, calls []hostBatchSlot, ext *hostRegistry,
 			}
 			x.call, x.fn = &calls[next], e.hostEntry(ext)
 			next++
+			x.charge = x.fn.cost
+			if x.fn.perByte > 0 || e.hostInfo != nil && e.hostInfo.prep != nil {
+				out.fixed = false
+			}
 			t := x.fn.result.colType()
 			if !foldIntegerType(&t) || x.fn.laneKernel != nil && !x.fn.typedResult(e) {
 				return nil
@@ -97,6 +106,13 @@ func bindHostFoldOutput(spec *aggSpec, calls []hostBatchSlot, ext *hostRegistry,
 		default:
 			return nil
 		}
+		// A host can declare an arbitrarily large fixed cost. Use the
+		// ordinary saturating meter when the sum will not fit.
+		if x.charge > math.MaxInt64-out.units {
+			out.fixed = false
+		} else {
+			out.units += x.charge
+		}
 		return x
 	}
 	root := bind(op)
@@ -109,7 +125,8 @@ func bindHostFoldOutput(spec *aggSpec, calls []hostBatchSlot, ext *hostRegistry,
 			calls[i].typed = f
 		}
 	}
-	return hostFoldOutput{root: root, calls: calls}, true
+	out.root = root
+	return out, true
 }
 
 // A date can also be stored in an integer slot. Its arithmetic and
@@ -119,11 +136,27 @@ func foldIntegerType(t *colType) bool {
 		(t.Host == nil || t.Host.valueKind == 0 && t.Host.stringInput == nil)
 }
 
-func (x *hostFoldExpr) read(n *pnode, row int, m *costMeter) (int64, bool, error) {
+// A non-nil debit means the complete operand fits both ceilings. Accrue
+// in evaluation order so an error before the right subtree pays only for
+// the reached prefix. Each call slot was checked before entering read.
+func (x *hostFoldExpr) read(n *pnode, row int, m *costMeter, debit *int64) (int64, bool, error) {
+	if debit != nil {
+		*debit += x.charge
+	}
 	if s := x.call; s != nil {
-		k, err := s.takeForFold(x.fn, row, m)
-		if err != nil {
-			return 0, false, err
+		var k int
+		if debit != nil {
+			i := row - s.base
+			k, s.member[i] = int(s.member[i]), -1
+			if k == s.answered {
+				return 0, false, s.err
+			}
+		} else {
+			var err error
+			k, err = s.takeForFold(x.fn, row, m)
+			if err != nil {
+				return 0, false, err
+			}
 		}
 		if s.typed != nil {
 			return s.integer(k), true, nil
@@ -131,8 +164,11 @@ func (x *hostFoldExpr) read(n *pnode, row int, m *costMeter) (int64, bool, error
 		v, err := s.node.checkHostOut(x.fn, s.results[k])
 		return v.num, !v.IsNull(), err
 	}
-	if err := m.Guard(); err != nil {
-		return 0, false, err
+	if debit == nil {
+		if err := m.Guard(); err != nil {
+			return 0, false, err
+		}
+		m.Charge(x.charge)
 	}
 	e := x.node
 	if e.kind == reColumn {
@@ -142,8 +178,7 @@ func (x *hostFoldExpr) read(n *pnode, row int, m *costMeter) (int64, bool, error
 	if x.left == nil {
 		return x.constant, x.present, nil
 	}
-	m.Charge(x.charge)
-	l, present, err := x.left.read(n, row, m)
+	l, present, err := x.left.read(n, row, m, debit)
 	if err != nil {
 		return 0, false, err
 	}
@@ -152,7 +187,7 @@ func (x *hostFoldExpr) read(n *pnode, row int, m *costMeter) (int64, bool, error
 		op, l = opSub, 0
 	} else {
 		var have bool
-		r, have, err = x.right.read(n, row, m)
+		r, have, err = x.right.read(n, row, m, debit)
 		if err != nil {
 			return 0, false, err
 		}

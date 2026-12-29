@@ -600,6 +600,20 @@ test("direct folds consume primitive results and submit only surviving positions
     assert.deepEqual(submitted, ids);
     assert.deepEqual(boxed, ids);
   }
+  // The first kept row has k=0, so its left branch traps before the
+  // right sibling. Prefetching that sibling cannot add it to the debit.
+  let prefixCost: bigint | undefined;
+  for (const rhs of ["1", "picked_batch(id)"]) {
+    fold.mock.resetCalls();
+    const before = s.lifetimeCost();
+    const sql = `SELECT sum(picked(id,v)/k + ${rhs}) FROM t WHERE keep`;
+    assert.equal(errOf(() => oneVal(s, sql))?.code(), "22012");
+    assert.equal(fold.mock.calls.length, 1);
+    assert.ok(fold.mock.calls[0]?.error instanceof EngineError);
+    const charged = s.lifetimeCost() - before;
+    prefixCost ??= charged;
+    assert.equal(charged, prefixCost);
+  }
   const e = errOf(() => oneVal(s, "SELECT sum(picked(id,v)) FROM t WHERE k=2"));
   assert.equal(e?.message, "22023: picked 557");
   // A safe key and two adjacent wide keys must retain the declared type.

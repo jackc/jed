@@ -202,24 +202,43 @@ export function newQueryAccount(bytes: bigint): QueryAccount {
   );
 }
 
-// LifetimeBudget is the session lifetime-budget handle a Meter carries (spec/design/session.md
-// §5.4): a SHARED object holding the session's cumulative cost total plus the budget. The meter
-// charges every unit into `total` (live), so the cumulative is always current — partial cost of an
-// aborted statement is already folded in, with no separate end-of-statement step. `limit <= 0` ⇒
-// the cumulative is still TRACKED (the gauge stays readable) but NEVER aborts. It is an object (not
-// a bare bigint) so the meter and the Session share the same mutable counter by reference.
-export class LifetimeBudget {
-  // The session's running cumulative cost (spec/design/session.md §5.4). Shared with the Session:
-  // the meter live-charges into it, the session reads it back as the lifetimeCost() gauge and checks
-  // it at statement admission. A bigint for i64 parity (CLAUDE.md §8).
-  total: bigint = 0n;
-  // The session's cumulative cost budget, or 0 for unlimited (track-only).
-  limit: bigint;
-
+// Stay in the exact integer range of number while possible (cost.md §4).
+// Beyond it small = Infinity forces all checks through the original bigint
+// counters, including when just one of the shared and statement totals is wide.
+class CostCounter {
+  small = 0;
+  cap = Number.MAX_SAFE_INTEGER;
+  private wide = 0n;
+  private ceiling = 0n;
   constructor(limit: bigint = 0n) {
     this.limit = limit;
   }
+
+  get total(): bigint {
+    return this.small === Infinity ? this.wide : BigInt(this.small);
+  }
+  set total(value: bigint) {
+    const n = Number(value);
+    if (Number.isSafeInteger(n)) this.small = n;
+    else {
+      this.wide = value;
+      this.small = Infinity;
+    }
+  }
+
+  get limit(): bigint {
+    return this.ceiling;
+  }
+  set limit(limit: bigint) {
+    this.ceiling = limit;
+    this.cap =
+      limit > 0n ? Math.min(Number(limit), Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+  }
 }
+
+// The session shares its live counter across all meters, including cursors
+// and nested statements. Changes to the limit take effect immediately.
+export { CostCounter as LifetimeBudget };
 
 // Cost and cancellation errors must also stop a speculative executor.
 export function executionStopped(error: unknown): boolean {
@@ -243,9 +262,7 @@ export type MeterMark = {
 // Meter accrues deterministic execution cost and enforces an optional per-statement ceiling AND an
 // optional per-session budget (CLAUDE.md §13; spec/design/session.md §5.4). Threaded through the
 // executor and the recursive expression evaluator; the accrued (per-statement) total is reported on
-// Outcome, while the session cumulative is updated live through LifetimeBudget. The counters are
-// bigint for i64 parity with the Rust/Go cores — a number is f64, which loses integer precision
-// above 2^53 and would silently diverge (CLAUDE.md §8).
+// Outcome, while the session cumulative is updated live through LifetimeBudget.
 export class Meter {
   // Observations survive a discarded execution attempt. Never inspect
   // them when choosing kernels or deciding resource admission.
@@ -356,24 +373,62 @@ export class Meter {
 
   // Total cost accrued so far FOR THIS STATEMENT (CLAUDE.md §13) — the figure reported on Outcome
   // and asserted by the `# cost:` directive.
-  accrued: bigint = 0n;
+  private readonly statement: CostCounter;
+  get accrued(): bigint {
+    return this.statement.total;
+  }
+  set accrued(value: bigint) {
+    this.statement.total = value;
+  }
   // The caller-set per-statement cost ceiling, or 0 (the default) for unlimited. A positive value
   // bounds an untrusted query: once accrued cost reaches it, the next guard() throws 54P01
   // (spec/design/cost.md §6). Carried from the session's maxCost setting (spec/design/api.md §8).
-  limit: bigint;
+  get limit(): bigint {
+    return this.statement.limit;
+  }
+  set limit(limit: bigint) {
+    this.statement.limit = limit;
+  }
   // The session lifetime budget (spec/design/session.md §5.4), or undefined for a meter with no
   // session context (the unit-test / scratch-meter path). When present, every charge() also accrues
   // into the session's cumulative total, and guard() throws 54P02 once it reaches the budget.
-  lifetime: LifetimeBudget | undefined;
+  lifetime: CostCounter | undefined;
 
-  constructor(limit: bigint = 0n, lifetime?: LifetimeBudget) {
-    this.limit = limit;
+  constructor(limit: bigint = 0n, lifetime?: CostCounter) {
+    this.statement = new CostCounter(limit);
     this.lifetime = lifetime;
   }
 
   // Debit only the available budget. Further charges in the same batch
   // debit zero until guard reports the exhausted ceiling (cost.md §6).
   charge(units: bigint): void {
+    if (!this.tryCharge(units)) this.chargeWide(units);
+  }
+
+  // Fused charge and guard. The common case proves that neither ceiling
+  // was reached, leaving only the cancellation check.
+  chargeGuard(units: bigint): void {
+    if (this.tryCharge(units)) return cancellationCheckpoint();
+    this.chargeWide(units);
+    this.guard();
+  }
+
+  private tryCharge(units: bigint): boolean {
+    const n = Number(units);
+    const s = this.statement;
+    const l = this.lifetime;
+    // Both increments are nonnegative. Any unsafe sum exceeds cap.
+    // Never derive the slow debit from a rounded value.
+    const next = s.small + n;
+    if (n >= 0 && next < s.cap && (!l || l.small + n < l.cap)) {
+      s.small = next;
+      if (l) l.small += n;
+      return true;
+    }
+    return false;
+  }
+
+  private chargeWide(units: bigint): void {
     const l = this.lifetime;
     if (this.limit > 0n && units > this.limit - this.accrued) units = this.limit - this.accrued;
     if (l !== undefined && l.limit > 0n && units > l.limit - l.total) units = l.limit - l.total;
@@ -433,6 +488,10 @@ export class Meter {
   // pendingTrips reports whether `pending` cost a lane has earned but not yet charged would trip a
   // ceiling (cost.md §6.1): the lane stops its attempt there, within one batch of the ceiling.
   pendingTrips(pending: bigint): boolean {
+    const s = this.statement;
+    const l = this.lifetime;
+    const n = Number(pending);
+    if (s.small + n < s.cap && (!l || l.small + n < l.cap)) return false;
     const h = this.headroom();
     return h !== undefined && pending >= h;
   }
@@ -461,6 +520,13 @@ export class Meter {
   // Direct charges stop at the first ceiling. Statement wins a tie.
   guard(): void {
     cancellationCheckpoint();
+    const s = this.statement;
+    const l = this.lifetime;
+    if (s.small < s.cap && (!l || l.small < l.cap)) return;
+    this.guardWide();
+  }
+
+  private guardWide(): void {
     const stmtOver = this.limit > 0n && this.accrued >= this.limit;
     const l = this.lifetime;
     const lifeOver = l !== undefined && l.limit > 0n && l.total >= l.limit;

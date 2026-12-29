@@ -184,4 +184,22 @@ func TestHostFoldComposedInteger(t *testing.T) {
 	if want := typed.cost + boxed.cost + operatorCost(opAdd.catalogName()) + operatorCost(opMul.catalogName()); m.Accrued != want || lifetime != want {
 		t.Fatalf("cost %d, lifetime %d, want %d", m.Accrued, lifetime, want)
 	}
+
+	// A fault in the left branch leaves the prefetched right result
+	// untouched. Only reached work belongs to the combined debit.
+	divide := &rExpr{kind: reArith, op: opDiv, result: scalarInt32, lhs: l, rhs: &rExpr{kind: reConstInt}}
+	sum.lhs = divide
+	b = newFoldBatch(nil, []aggSpec{{plan: planSumInt, operand: sum}}, nil, []colType{sig.colType(), sig.colType()}, env)
+	want := operatorCost(opAdd.catalogName()) + operatorCost(opDiv.catalogName()) + typed.cost
+	if !b.outputs[0].fixed || b.outputs[0].units != want+boxed.cost {
+		t.Fatal("expected one fixed debit")
+	}
+	b.setInput(1, nil, node, 2, env, m)
+	before := m.Accrued
+	if ok, err := b.outputs[0].fold(a, node, 1, m); !ok || err == nil || err.(*EngineError).Code() != "22012" {
+		t.Fatalf("expected a division error, got %v", err)
+	}
+	if m.Accrued != before+want || lifetime != m.Accrued || b.ready(r) == nil {
+		t.Fatal("an arithmetic failure consumed or charged its right sibling")
+	}
 }

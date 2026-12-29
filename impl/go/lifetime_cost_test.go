@@ -8,7 +8,39 @@ package jed
 // exact partial cost an aborted statement leaves, the precise 54P01-vs-54P02 precedence (and its
 // exact tie), and an additional session's independent budget. Mirrors impl/rust/tests/lifetime_cost.rs.
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
+
+// Two independent meters can hold references to the same session.
+// Failed fast debits must leave both balances untouched before the
+// caller chooses the boundary operation.
+func TestMeterSharedDebits(t *testing.T) {
+	t.Parallel()
+	total := int64(1)
+	a := costMeter{Limit: 12, lifetimeTotal: &total, lifetimeLimit: 15}
+	b := a
+	if !a.tryCharge(5) || !b.tryCharge(7) {
+		t.Fatal("debit with room in both budgets declined")
+	}
+	if a.tryCharge(2) || a.Accrued != 5 || total != 13 {
+		t.Fatal("boundary debit spent the other cursor's budget")
+	}
+	if err := a.chargeStep(3); err == nil || err.(*EngineError).Code() != "54P02" || a.Accrued != 7 || total != 15 {
+		t.Fatalf("late debit: got %v, statement %d, lifetime %d", err, a.Accrued, total)
+	}
+	if err := b.Guard(); err == nil || err.(*EngineError).Code() != "54P02" {
+		t.Fatalf("exhausted shared balance: %v", err)
+	}
+
+	// Saturation of an unlimited counter never shortens the other debit.
+	total = math.MaxInt64 - 2
+	b = costMeter{Limit: 9, lifetimeTotal: &total}
+	if err := b.chargeCheckpoint(7); err != nil || total != math.MaxInt64 || b.Accrued != 7 {
+		t.Fatalf("saturation: got %v, statement %d, lifetime %d", err, b.Accrued, total)
+	}
+}
 
 // cost5 costs 5: the uncorrelated subquery's 1 row_produced, 3 operator_eval for the `+`s, and 1
 // row_produced. The subquery keeps the chain from folding to a constant at plan time (planner.md §3.7).

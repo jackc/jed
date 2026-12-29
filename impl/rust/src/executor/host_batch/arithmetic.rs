@@ -8,6 +8,7 @@ use pipeline::IntegerInput;
 
 pub(in crate::executor) struct ArithmeticFold<'a> {
     root: IntegerExpr<'a>,
+    units: Option<i64>,
     calls: Vec<&'a Slot>,
     batch: &'a HostBatch,
     registry: &'a ExtensionRegistry,
@@ -16,12 +17,13 @@ pub(in crate::executor) struct ArithmeticFold<'a> {
 enum IntegerExpr<'a> {
     Input(IntegerInput),
     Null,
-    Call(&'a Slot, &'a HostFunction),
+    Call(&'a Slot, &'a HostFunction, i64),
     Operation {
         op: ArithOp,
         result: ScalarType,
         host: Option<&'a HostEntry>,
         cost: i64,
+        prefix: i64,
         args: Box<[Self; 2]>,
     },
 }
@@ -33,6 +35,9 @@ struct Binder<'a, 'b> {
     params: &'b [Value],
     calls: Vec<&'a Slot>,
     remaining: usize,
+    // Cumulative charge in evaluation order. A trap at this node
+    // owes only the prefix through that point, never its siblings.
+    units: Option<i64>,
 }
 
 impl<'a> Binder<'a, '_> {
@@ -45,23 +50,26 @@ impl<'a> Binder<'a, '_> {
                 rhs,
                 result,
                 ..
-            } if result.is_integer() => (
-                *op,
-                *result,
-                operator_cost(op.op_name()),
-                [self.bind(lhs)?, self.bind(rhs)?],
-            ),
+            } if result.is_integer() => {
+                let cost = operator_cost(op.op_name());
+                self.units = self.units.and_then(|u| u.checked_add(cost));
+                (*op, *result, cost, [self.bind(lhs)?, self.bind(rhs)?])
+            }
             RExpr::Neg {
                 operand, result, ..
-            } if result.is_integer() => (
-                ArithOp::Sub,
-                *result,
-                operator_cost("neg"),
-                [
-                    IntegerExpr::Input(IntegerInput::Literal(0)),
-                    self.bind(operand)?,
-                ],
-            ),
+            } if result.is_integer() => {
+                let cost = operator_cost("neg");
+                self.units = self.units.and_then(|u| u.checked_add(cost));
+                (
+                    ArithOp::Sub,
+                    *result,
+                    cost,
+                    [
+                        IntegerExpr::Input(IntegerInput::Literal(0)),
+                        self.bind(operand)?,
+                    ],
+                )
+            }
             RExpr::HostFunc {
                 result,
                 generic: None,
@@ -75,8 +83,15 @@ impl<'a> Binder<'a, '_> {
                     return None;
                 }
                 let slot = self.batch.slot(e)?;
+                let hf = e.host_entry(self.registry);
+                if hf.per_byte > 0 || slot.info.as_ref().is_some_and(|info| info.prep.is_some()) {
+                    // Size and first-use work need their own checks.
+                    self.units = None;
+                } else {
+                    self.units = self.units.and_then(|u| u.checked_add(hf.cost));
+                }
                 self.calls.push(slot);
-                return Some(IntegerExpr::Call(slot, e.host_entry(self.registry)));
+                return Some(IntegerExpr::Call(slot, hf, self.units.unwrap_or_default()));
             }
             RExpr::Param(i) => {
                 let value = self.params.get(*i)?;
@@ -94,6 +109,7 @@ impl<'a> Binder<'a, '_> {
             result,
             host: e.kreg().and_then(|k| k.host_result.as_ref()),
             cost,
+            prefix: self.units.unwrap_or_default(),
             args: Box::new(args),
         })
     }
@@ -132,6 +148,7 @@ impl<'a> ArithmeticFold<'a> {
                 calls: Vec::new(),
                 // Bound both temporary plan size and recursion depth.
                 remaining: 64,
+                units: Some(0),
             };
             let Some(root) = binder.bind(expr) else {
                 continue;
@@ -140,6 +157,7 @@ impl<'a> ArithmeticFold<'a> {
                 folds.resize_with(si + 1, || None);
                 folds[si] = Some(Self {
                     root,
+                    units: binder.units,
                     calls: binder.calls,
                     batch,
                     registry,
@@ -165,7 +183,19 @@ impl<'a> ArithmeticFold<'a> {
         }) {
             return Ok(false);
         }
-        if let Some(n) = self.root.eval(node, i, row, self.registry, meter)? {
+        // One admission covers the bounded tree. No host invocation,
+        // contextual charge or nested execution can occur inside it.
+        let value = if let Some(units) = self.units.filter(|&u| !meter.pending_trips(u)) {
+            meter.poll()?;
+            let value = self.root.eval::<true>(node, i, row, self.registry, meter)?;
+            meter.charge(units);
+            value
+        } else {
+            // Keep typed execution for dynamic costs and near a ceiling.
+            self.root
+                .eval::<false>(node, i, row, self.registry, meter)?
+        };
+        if let Some(n) = value {
             if acc.accepts_scalar() {
                 acc.fold_scalar(LaneScalar::Integer(n), meter)?;
             } else {
@@ -184,7 +214,7 @@ impl<'a> ArithmeticFold<'a> {
 }
 
 impl IntegerExpr<'_> {
-    fn eval(
+    fn eval<const FIXED: bool>(
         &self,
         node: &crate::pmap::Node,
         i: usize,
@@ -193,43 +223,45 @@ impl IntegerExpr<'_> {
         meter: &mut Meter,
     ) -> Result<Option<i64>> {
         match self {
-            Self::Call(slot, hf) => {
+            Self::Call(slot, hf, prefix) => {
                 let at = row - slot.base.get();
                 let j = std::mem::replace(&mut slot.positions.borrow_mut()[at], usize::MAX);
-                slot.settle(hf, at, meter)?;
+                if !FIXED {
+                    slot.settle(hf, at, meter)?;
+                }
                 if slot.typed.get()
                     && let Some(LaneScalar::Integer(n)) =
                         slot.lanes.borrow().scalar(hf.lane.as_ref().unwrap(), j)
                 {
-                    meter.poll()?;
                     #[cfg(test)]
                     FOLDED_ROWS.set(FOLDED_ROWS.get() + 1);
                     return Ok(Some(n));
                 }
-                let value = slot.value(hf, j)?;
-                meter.poll()?;
-                let checked = eval::check_host_out(registry, hf, slot.id, None, value)?;
+                let checked = slot
+                    .value(hf, j)
+                    .and_then(|value| eval::check_host_out(registry, hf, slot.id, None, value))
+                    .inspect_err(|_| {
+                        if FIXED {
+                            meter.charge(*prefix);
+                        }
+                    })?;
                 Ok(kernel_int_arg(&checked))
             }
-            Self::Input(input) => {
-                meter.guard()?;
-                Ok(input.read(node, i))
-            }
-            Self::Null => {
-                meter.guard()?;
-                Ok(None)
-            }
+            Self::Input(input) => Ok(input.read(node, i)),
+            Self::Null => Ok(None),
             Self::Operation {
                 op,
                 result,
                 host,
                 cost,
+                prefix,
                 args,
             } => {
-                meter.guard()?;
-                meter.charge(*cost);
-                let left = args[0].eval(node, i, row, registry, meter)?;
-                let right = args[1].eval(node, i, row, registry, meter)?;
+                if !FIXED {
+                    meter.charge_guard(*cost)?;
+                }
+                let left = args[0].eval::<FIXED>(node, i, row, registry, meter)?;
+                let right = args[1].eval::<FIXED>(node, i, row, registry, meter)?;
                 let (Some(x), Some(y)) = (left, right) else {
                     return Ok(None);
                 };
@@ -239,6 +271,11 @@ impl IntegerExpr<'_> {
                     }
                     (_, answer) => answer.map(Some),
                 }
+                .inspect_err(|_| {
+                    if FIXED {
+                        meter.charge(*prefix);
+                    }
+                })
             }
         }
     }

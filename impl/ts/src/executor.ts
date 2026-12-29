@@ -36874,7 +36874,7 @@ export class Engine {
             if (spillable) store.laneScanUnits(n, i, mask, units);
             if (span !== null) {
               inFilter = true;
-              const before = meter.accrued;
+              const before = this.explainActualProfile ? meter.accrued : 0n;
               if (selection && n.packed && i >= selectionEnd) {
                 selectionEnd = Math.min(last + 1, i + INTEGER_BATCH);
                 selected = selection.select(n.packed, i, selectionEnd) ? selection : null;
@@ -36882,11 +36882,8 @@ export class Engine {
               let kept: boolean;
               if (selected) {
                 scratch.nextRecord();
-                meter.guard();
-                if (selected.cost) {
-                  meter.charge(selected.cost);
-                  meter.guard();
-                }
+                if (selected.cost) meter.chargeGuard(selected.cost);
+                else meter.guard();
                 kept = !!selected.keep[i - selected.first];
               } else {
                 const keep = laneKeepMaybe(span, n, i, scratch, env, meter);
@@ -36901,7 +36898,7 @@ export class Engine {
             }
             nsurv++;
             callbacks?.setRow(i, at!, selection && n.packed ? selectionEnd : last + 1, env, meter, n.packed, selected ?? undefined);
-            const foldStart = meter.accrued;
+            const foldStart = settle ? meter.accrued : 0n;
             if (!grouped) {
               for (let s = 0; s < plan.aggSpecs.length; s++) {
                 if (shouldCooperate()) yield COOPERATE;

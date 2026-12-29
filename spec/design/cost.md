@@ -1270,7 +1270,9 @@ Define `hashWork(n)` as n through eight payload bytes, then
 `8 + ceil((n-8)/8)`. Apply independently to each value. Memory reservations
 continue to use full payload sizes.
 
-**Grouping and dedup tables.** Every row a table **receives** charges **`hash_key` × `hashWork(payload(v))`**
+**Grouping and dedup tables.** A key known to have no logical payload needs
+neither a size calculation nor a meter call. This includes inline host scalars.
+Every row a table **receives** charges **`hash_key` × `hashWork(payload(v))`**
 for each of its key values, in key order, before the row is inserted or checked, each nonzero charge
 guarded at once:
 
@@ -2633,21 +2635,22 @@ evaluation. It deliberately does **not** meter:
 
 ## 4. Counter representation — exactness across cores (CLAUDE.md §8)
 
-The accrued cost is carried as a signed 64-bit integer: `i64` (Rust), `i64` (Go),
-**`bigint` (TS)**. TS must use `bigint`, not `number`: a `number` is an IEEE-754 `f64`,
-and a large scan crosses 2^53 where `f64` loses integer precision, silently diverging
-from the Rust/Go `i64` totals — exactly the §8 hotspot the type system exists to kill.
-The TS core already carries i64 values as `bigint`, so this is consistent. Cost renders
-as a plain shortest-decimal integer, matching the `# cost: N` corpus directive.
+Cost counters have signed 64-bit integer semantics. Use `i64` in Rust and Go,
+and expose `bigint` in TypeScript. Internally a core may use a cheaper exact
+representation over a proven range. For example, TypeScript may use `number`
+for safe integers and switch to `bigint` before losing precision. Never recover
+an integer from a rounded sum. Apply the same rule to remaining budgets and
+batch totals. Cost renders as a plain shortest-decimal integer, matching the
+`# cost: N` corpus directive.
 
 ## 5. The seam shape (so enforcement is additive)
 
-Every accrual routes through a single `Meter::charge(units)` chokepoint per core (a tiny
-`Meter` struct threaded by `&mut`/pointer/mutable-object through the executors and the
-recursive evaluator). The accrued total is exposed on `Outcome` (both the statement and
-query variants — a `DELETE` still accrues scan + filter cost). Centralizing accrual in
-`charge`, with the ceiling check factored into `Meter::guard()`, is what kept enforcement a
-local change (§6).
+The statement meter owns the execution counters and budget checks. A single
+debit can cover several units of work. Implementations may fuse a debit and
+check, and keep saturation and error construction off the common path.
+Read the live session balance whenever admitting work. A nested execution
+or another cursor can have spent part of the shared budget. Expose the
+accrued total on both statement and query outcomes.
 
 ## 6. Enforcement — the cost ceiling (landed)
 
@@ -2717,6 +2720,23 @@ already count toward the limit. Settle deferred charges once at completion or
 when the checkpoint trips. A final partial batch pays its charge even when no
 more work follows. A cost failure is terminal, including one raised inside a kernel. Release temporary state and propagate the error directly.
 Never rewind a meter or fall back to find a finer crossing.
+
+**Fixed work inside a checkpoint.** The planner still prices each operation
+using the shared schedule. The executor need not update two counters or
+test two ceilings at every node to deliver that protection. In a bounded
+[integer fold expression](layout-classes.md#74-host-lane-kernels), bind the
+fixed charges once. If the selected row has ready callback results and the
+combined work fits the live budgets, one debit can cover all reached
+operators and declared call costs. Include both operands of eager arithmetic.
+On a SQL failure charge only reached work, using the expression's ordinary
+progress. Never repeat the calculation to determine a debit.
+
+Keep size charges, first-use preparation, context-dependent work and actual
+host invocation behind their own safeguards. A combined debit consumes
+already prefetched outcomes and cannot authorize extra calls. If the bound
+cannot be established, choose the ordinary checks before consuming anything.
+Keep cancellation, memory admission, profile attribution and the surrounding
+scan checkpoints independent. This optimization changes no planner weights.
 
 **Stored-length filters.** A [length predicate](packed-leaf.md) may share
 the header read used to compute overflow and decompression units. Keep

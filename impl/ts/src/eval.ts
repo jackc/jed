@@ -2431,8 +2431,7 @@ function evalHostFuncNode(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Meter): 
   // The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge
   // their own. Guard immediately after (the size-scaled-charge discipline) so a large declared
   // weight aborts BEFORE the kernel runs.
-  m.charge(hf.cost);
-  m.guard();
+  m.chargeGuard(hf.cost);
   // The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative
   // batch, scalar replay; a prefetched error is thrown by take, after the row's size-scaled cost,
   // measured by the prefetch, is charged and guarded where the batch-of-one call charges it), or a

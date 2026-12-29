@@ -16,10 +16,8 @@ import (
 // evaluator / storage line charges which unit) are hand-written here and in executor.go;
 // only the weights are shared data. See spec/design/cost.md.
 //
-// Every unit routes through the single Charge chokepoint, which enforces TWO independent
-// ceilings (Guard, consulted at the unbounded-work points — per scanned row, per produced
-// row, per expression node, per size-scaled decimal_work charge (immediately after it —
-// cost.md §3), and per aggregate fold):
+// A debit can cover several units of bounded work. The meter enforces two
+// independent ceilings at execution checkpoints (spec/design/cost.md §6):
 //
 //   - Per-statement max_cost → 54P01 (spec/design/cost.md §6): the statement's own accrued
 //     cost reaching the caller-set ceiling.
@@ -176,9 +174,35 @@ func newMeterWithLimit(limit int64) *costMeter {
 	return &costMeter{Limit: limit, scalarLimit: defaultScalarBytes}
 }
 
+// tryCharge combines a nonnegative debit and a check. Both counters
+// stay unchanged on a miss. Read the live session balance each time:
+// a sibling cursor may have spent part of the budget. A negative sum
+// means signed overflow and requires the saturating path.
+func (m *costMeter) tryCharge(units int64) bool {
+	stmt := m.Accrued + units
+	if stmt < 0 || m.Limit > 0 && stmt >= m.Limit {
+		return false
+	}
+	if p := m.lifetimeTotal; p != nil {
+		total := *p + units
+		if total < 0 || m.lifetimeLimit > 0 && total >= m.lifetimeLimit {
+			return false
+		}
+		*p = total
+	}
+	m.Accrued = stmt
+	return true
+}
+
 // Charge debits only the available budget. Once a batch crosses either
 // ceiling, further charges debit zero until Guard reports it (cost.md §6).
 func (m *costMeter) Charge(units int64) {
+	if !m.tryCharge(units) {
+		m.chargeBoundary(units)
+	}
+}
+
+func (m *costMeter) chargeBoundary(units int64) {
 	if m.Limit > 0 {
 		units = min(units, max(0, m.Limit-m.Accrued))
 	}
@@ -189,6 +213,25 @@ func (m *costMeter) Charge(units int64) {
 	if m.lifetimeTotal != nil {
 		*m.lifetimeTotal = saturatingCostAdd(*m.lifetimeTotal, units)
 	}
+}
+
+// chargeStep fuses Charge and Step while preserving the cancellation
+// sampling phase and the order of cancellation and exhaustion errors.
+func (m *costMeter) chargeStep(units int64) error {
+	if m.tryCharge(units) {
+		return m.PollStep()
+	}
+	m.chargeBoundary(units)
+	return m.Step()
+}
+
+// chargeCheckpoint fuses Charge and Checkpoint at host-call boundaries.
+func (m *costMeter) chargeCheckpoint(units int64) error {
+	if m.tryCharge(units) {
+		return m.Poll()
+	}
+	m.chargeBoundary(units)
+	return m.Checkpoint()
 }
 
 // Checkpoint checks cancellation immediately at a batch or host-call boundary,
@@ -318,21 +361,15 @@ func executionStopped(err error) bool {
 // Guard reports the exhausted budget. Direct charges stop at the first
 // ceiling, so both counters reach their limits only on a tie.
 func (m *costMeter) Guard() error {
-	// Keep the common unlimited path small enough to inline into expression
-	// evaluation and execution steps. Finite limits retain the exact comparisons.
-	if m.Limit <= 0 && m.lifetimeLimit <= 0 {
-		return nil
+	if m.Limit > 0 && m.Accrued >= m.Limit ||
+		m.lifetimeLimit > 0 && m.lifetimeTotal != nil && *m.lifetimeTotal >= m.lifetimeLimit {
+		return m.exhausted()
 	}
-	return m.guardLimits()
+	return nil
 }
 
-func (m *costMeter) guardLimits() error {
-	stmtOver := m.Limit > 0 && m.Accrued >= m.Limit
-	lifeOver := m.lifetimeTotal != nil && m.lifetimeLimit > 0 && *m.lifetimeTotal >= m.lifetimeLimit
-	if !stmtOver && !lifeOver {
-		return nil
-	}
-	if !stmtOver {
+func (m *costMeter) exhausted() error {
+	if m.Limit <= 0 || m.Accrued < m.Limit {
 		return newError(SessionCostLimitExceeded, fmt.Sprintf(
 			"session exceeded the lifetime cost limit of %d (accrued %d)", m.lifetimeLimit, *m.lifetimeTotal,
 		))

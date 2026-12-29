@@ -55,6 +55,11 @@ func collatedCodePoints(v Value) int64 {
 // hash_key per payload byte of each, in key order.
 func chargeHashKeys(m *costMeter, keys []Value) error {
 	for _, v := range keys {
+		// An inline scalar carries just its bits and possibly a host
+		// type entry. Neither contributes any logical payload bytes.
+		if v.ref == nil || v.hostInline() {
+			continue
+		}
 		if err := chargeHashKey(m, v); err != nil {
 			return err
 		}

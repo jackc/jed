@@ -429,12 +429,14 @@ Consume typed outputs in place and validate boxed outputs before using
 their integers. A shared layout alone never authorizes an operation.
 Use the resolved operation, result type and width at **each** node.
 
-Evaluate a selected row in expression order. Charge the operator on
+Evaluate a selected row in expression order. Count the operator on
 entry, evaluate both children from left to right even when the first
 is NULL, and apply the operation only to present operands. Preserve
 intermediate overflow and division errors, including under `COUNT`.
-Settle each callback at its own leaf. This keeps the first visible
-error in row and expression order across independent output lanes.
+Account for each callback at its own leaf. A single
+[bounded debit](cost.md#61-the-columnar-lanes-under-a-ceiling) may
+cover the fixed costs of the tree. Keep the first visible error in
+row and expression order across independent output lanes.
 Do not reassociate arithmetic or invoke a callback again after consuming
 its result. An unavailable leaf may use ordinary evaluation, or the
 whole expression can decline before its first charge or consumption.

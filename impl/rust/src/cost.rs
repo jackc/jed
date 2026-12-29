@@ -7,10 +7,9 @@
 //! *sites* (which executor / evaluator / storage line charges which unit) are hand-written
 //! here and in `executor.rs`; only the weights are shared data. See spec/design/cost.md.
 //!
-//! Every unit routes through the single [`Meter::charge`] chokepoint, which enforces **two**
-//! independent ceilings ([`Meter::guard`], consulted at the unbounded-work points — per scanned
-//! row, per produced row, per expression node, per aggregate fold, and immediately after each
-//! size-scaled `decimal_work` charge, cost.md §3):
+//! The meter enforces **two** independent ceilings at bounded checkpoints.
+//! A debit can pay for several operations. A checked debit can use the same
+//! comparisons to enforce the limits (cost.md §6).
 //!
 //! - **Per-statement** `max_cost` → `54P01` (spec/design/cost.md §6): the statement's own accrued
 //!   cost reaching the caller-set ceiling.
@@ -509,10 +508,60 @@ impl Meter {
         self.charge(fetch_block_cost(pages, slabs, fetches));
     }
 
+    /// Commit both additions together when strictly inside the limits.
+    /// Always use the live session value, including other cursors' work.
+    #[inline]
+    fn try_charge(&mut self, units: i64) -> bool {
+        let Some(statement) = self.accrued.checked_add(units) else {
+            return false;
+        };
+        if self.limit > 0 && statement >= self.limit {
+            return false;
+        }
+        if let Some(l) = &self.lifetime {
+            let Some(total) = l.total.get().checked_add(units) else {
+                return false;
+            };
+            if l.limit > 0 && total >= l.limit {
+                return false;
+            }
+            l.total.set(total);
+        }
+        self.accrued = statement;
+        true
+    }
+
     /// Debit only the available budget. Further charges in the same batch
     /// debit zero until guard reports the exhausted ceiling (cost.md §6).
     #[inline]
-    pub fn charge(&mut self, mut units: i64) {
+    pub fn charge(&mut self, units: i64) {
+        if !self.try_charge(units) {
+            self.charge_boundary(units);
+        }
+    }
+
+    /// Fused charge and guard for sites with a deterministic cost check.
+    #[inline]
+    pub(crate) fn charge_guard(&mut self, units: i64) -> Result<()> {
+        if self.try_charge(units) {
+            return Ok(());
+        }
+        self.charge_boundary(units);
+        self.guard()
+    }
+
+    /// Fused charge and checkpoint. Cancellation still takes precedence.
+    #[inline]
+    pub(crate) fn charge_checkpoint(&mut self, units: i64) -> Result<()> {
+        if self.try_charge(units) {
+            return self.poll();
+        }
+        self.charge_boundary(units);
+        self.checkpoint()
+    }
+
+    #[cold]
+    fn charge_boundary(&mut self, mut units: i64) {
         if self.limit > 0 {
             units = units.min((self.limit - self.accrued).max(0));
         }
@@ -651,30 +700,32 @@ impl Meter {
     /// Direct charges stop at the first ceiling. Statement wins a tie.
     #[inline]
     pub fn guard(&self) -> Result<()> {
-        let stmt_over = self.limit > 0 && self.accrued >= self.limit;
-        let life = match &self.lifetime {
-            Some(l) if l.limit > 0 => Some((l.total.get(), l.limit)),
-            _ => None,
-        };
-        let life_over = matches!(life, Some((total, limit)) if total >= limit);
-        if !stmt_over && !life_over {
-            return Ok(());
+        if self.limit > 0 && self.accrued >= self.limit {
+            return Err(Self::statement_exhausted(self.limit, self.accrued));
         }
-        if !stmt_over {
-            let (total, limit) = life.expect("exhausted lifetime budget");
-            Err(EngineError::new(
-                SqlState::SessionCostLimitExceeded,
-                format!("session exceeded the lifetime cost limit of {limit} (accrued {total})"),
-            ))
-        } else {
-            Err(EngineError::new(
-                SqlState::CostLimitExceeded,
-                format!(
-                    "query exceeded the cost limit of {} (accrued {})",
-                    self.limit, self.accrued
-                ),
-            ))
+        if let Some(l) = &self.lifetime
+            && l.limit > 0
+            && l.total.get() >= l.limit
+        {
+            return Err(Self::session_exhausted(l.limit, l.total.get()));
         }
+        Ok(())
+    }
+
+    #[cold]
+    fn statement_exhausted(limit: i64, total: i64) -> EngineError {
+        EngineError::new(
+            SqlState::CostLimitExceeded,
+            format!("query exceeded the cost limit of {limit} (accrued {total})"),
+        )
+    }
+
+    #[cold]
+    fn session_exhausted(limit: i64, total: i64) -> EngineError {
+        EngineError::new(
+            SqlState::SessionCostLimitExceeded,
+            format!("session exceeded the lifetime cost limit of {limit} (accrued {total})"),
+        )
     }
 }
 
@@ -718,5 +769,41 @@ mod resource_tests {
         assert_eq!(m.guard().unwrap_err().code(), "54P02");
         m.charge(10);
         assert_eq!(m.accrued, 1);
+    }
+
+    #[test]
+    fn checked_debits_observe_another_cursors_spending() {
+        let lifetime = Lifetime {
+            total: Rc::new(Cell::new(0)),
+            limit: 20,
+        };
+        let mut a = Meter::for_session(16, lifetime.clone(), None);
+        let mut b = Meter::for_session(0, lifetime.clone(), None);
+        a.charge_guard(7).unwrap();
+        b.charge(5);
+        assert_eq!(a.charge_checkpoint(12).unwrap_err().code(), "54P02");
+        assert_eq!(a.accrued, 15);
+        assert_eq!(lifetime.total.get(), 20);
+        assert_eq!(b.charge_guard(1).unwrap_err().code(), "54P02");
+        assert_eq!(b.accrued, 5);
+    }
+
+    #[test]
+    fn checked_debits_saturate_unlimited_counters() {
+        let total = Rc::new(Cell::new(i64::MAX - 1));
+        let mut meter = Meter::for_session(
+            0,
+            Lifetime {
+                total: total.clone(),
+                limit: 0,
+            },
+            None,
+        );
+        meter.charge_guard(2).unwrap();
+        assert_eq!(meter.accrued, 2);
+        assert_eq!(total.get(), i64::MAX);
+        meter.charge_checkpoint(i64::MAX).unwrap();
+        assert_eq!(meter.accrued, i64::MAX);
+        assert_eq!(total.get(), i64::MAX);
     }
 }

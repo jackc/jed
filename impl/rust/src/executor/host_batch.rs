@@ -116,15 +116,13 @@ impl Slot {
         i: usize,
         meter: &mut Meter,
     ) -> Result<()> {
-        meter.guard()?;
-        meter.charge(hf.cost);
-        meter.checkpoint()?;
-        super::eval::settle_prefetch(
-            hf,
-            self.info.as_ref(),
-            self.sizes.borrow().get(i).copied().unwrap_or(0),
-            meter,
-        )
+        meter.charge_checkpoint(hf.cost)?;
+        let size = if hf.per_byte > 0 {
+            self.sizes.borrow().get(i).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        super::eval::settle_prefetch(hf, self.info.as_ref(), size, meter)
     }
 }
 
@@ -448,7 +446,6 @@ impl HostBatch {
         };
         positions[i] = usize::MAX;
         slot.settle(hf, i, meter)?;
-        meter.poll()?;
         #[cfg(test)]
         FOLDED_ROWS.set(FOLDED_ROWS.get() + 1);
         Ok(Some(hit))
@@ -1257,6 +1254,21 @@ fn selected_rows_reach_fold_callbacks() {
         let n = if groups.is_empty() { 160 } else { 80 };
         assert_eq!(rows, vec![vec![Value::Int(n); 2]; 160 / n as usize]);
         assert_eq!(FOLDED_ROWS.get(), 480);
+    }
+    // Row one fails before the right sibling. A prefetched result on
+    // that side must not enter the fixed expression's failure debit.
+    let mut prefix_cost = None;
+    for rhs in ["1", "batch_probe(id)"] {
+        FOLDED_ROWS.set(0);
+        let before = db.lifetime_cost();
+        let sql = format!("SELECT sum(lane_probe(id,v,false) / (k-1) + {rhs}) FROM t WHERE keep");
+        let Err(err) = db.query_outcome(&sql, &[]) else {
+            panic!("expected division by zero")
+        };
+        assert_eq!(err.code(), "22012");
+        assert_eq!(FOLDED_ROWS.get(), 1);
+        let charged = db.lifetime_cost() - before;
+        assert_eq!(*prefix_cost.get_or_insert(charged), charged);
     }
     FOLDED_ROWS.set(0);
     let Outcome::Query { rows, .. } = db
