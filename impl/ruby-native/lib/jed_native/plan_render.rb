@@ -244,7 +244,8 @@ module JedNative
       when :const
         value = expression.value
         return expression_text(expression) if value.is_a?(Integer) || value == true || value == false || value.is_a?(Decimal) || value.is_a?(Float)
-        return expression_text(literal('text', value)) if %w[text bpchar].include?(expression.type) && value.is_a?(String)
+        return expression_text(literal('text', value)) if expression.type == 'text' && value.is_a?(String)
+        return expression_text(literal('text', value.to_s.sub(/ +\z/, ''))) if expression.type == 'bpchar'
 
         '<value>'
       else '<value>'

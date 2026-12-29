@@ -120,7 +120,7 @@ module JedNative
 
     # Key bounds ----------------------------------------------------------
 
-    def seekable_type?(type) = @engine.send(:tuple_scalar_key?, type)
+    def seekable_type?(type) = type == 'bpchar' || @engine.send(:tuple_scalar_key?, type)
 
     def column_expression(table, ordinal)
       Expression.new(kind: :column, type: table.column_type(ordinal), value: ordinal)

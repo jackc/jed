@@ -537,7 +537,7 @@ module JedNative
     }.freeze
     PLAN_CALL_NAMES = {
       'substring' => 'substr', 'position' => 'strpos', 'power' => 'pow', 'ceiling' => 'ceil', 'substring_regex' => 'substring', 'substring_similar' => 'substring',
-      'char_length' => 'length', 'character_length' => 'length'
+      'char_length' => 'length', 'character_length' => 'length', 'gen_random_uuid' => 'uuidv4'
     }.freeze
     PLAN_NUMBER_TYPES = %w[i16 i32 i64 decimal f32 f64 boolean].freeze
 
@@ -548,7 +548,7 @@ module JedNative
       when :literal then plan_literal(expression)
       when :column then "##{expression.value}"
       when :param then "$#{expression.value + 1}"
-      when :outer then "outer(#{Array(expression.value).join(',')})"
+      when :outer then "outer(#{expression.value[0] + 1},#{expression.value[1]})"
       when :binary then plan_binary(expression, args)
       when :json_operator
         # Containment has one direction once resolved.

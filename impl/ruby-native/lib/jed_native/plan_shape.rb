@@ -21,13 +21,19 @@ module JedNative
       @kind = kind
       @type = type
       @op = op
-      @lhs = lhs
-      @rhs = rhs
+      @lhs = bare(lhs)
+      @rhs = bare(rhs)
       @args = args
       @value = value
     end
 
     def index = @value
+
+    # COLLATE labels a comparison, which already carries the label.
+    def bare(node)
+      node = node.args[0] while node.is_a?(Expression) && node.kind == :collate
+      node
+    end
 
     def self.of(node)
       args = node.args || []
@@ -49,6 +55,7 @@ module JedNative
         shape.level = node.value[0]
         shape
       when :binary then of_binary(node, args)
+      when :row_query_compare then new(:compare, node.type, op: COMPARISONS[node.value], lhs: args[0], rhs: args[1])
       when :unary then of_unary(node, args)
       when :regex_operator
         shape = new(:regex, node.type, lhs: args[0], rhs: args[1], op: node.value)
@@ -78,7 +85,7 @@ module JedNative
       when :case then new(:case, node.type, args: args)
       when :cast then new(:cast, node.type, lhs: args[0])
       when :date_clock then new(:clock, node.type)
-      when :numeric_context, :aggregate_lane then of(args[0])
+      when :numeric_context, :aggregate_lane, :collate then of(args[0])
       else new(:other, node.type, args: args)
       end
     end
