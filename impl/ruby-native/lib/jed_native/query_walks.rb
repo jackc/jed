@@ -23,14 +23,11 @@ module JedNative
 
     def contains_aggregate?(node)
       return super if @native_query_walks_disabled
+      return node.any? { |child| contains_aggregate?(child) } if node.is_a?(Array)
       return false unless node.is_a?(Hash)
       return true if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
       node.each_value do |child|
-        if child.is_a?(Array)
-          child.each { |item| return true if item.is_a?(Hash) && contains_aggregate?(item) }
-        elsif child.is_a?(Hash)
-          return true if contains_aggregate?(child)
-        end
+        return true if (child.is_a?(Hash) || child.is_a?(Array)) && contains_aggregate?(child)
       end
       false
     end

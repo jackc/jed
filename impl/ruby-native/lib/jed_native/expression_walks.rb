@@ -10,6 +10,8 @@ module JedNative
       pending = [expression]
       until pending.empty?
         current = pending.pop
+        # A CASE holds its branches as nested pairs.
+        next pending.concat(current) if current.is_a?(Array)
         next unless current.is_a?(Expression)
         return true if current.kind == :call && Functions.aggregate?(current.value) && !current.extra&.dig(:over)
         return true if current.extra.is_a?(Hash) && current.extra[:over] && contains_aggregate?(current.extra[:over])

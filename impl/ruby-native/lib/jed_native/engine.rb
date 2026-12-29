@@ -1482,9 +1482,10 @@ module JedNative
     end
 
     def contains_aggregate?(node)
+      return node.any? { |child| contains_aggregate?(child) } if node.is_a?(Array)
       return false unless node.is_a?(Hash)
       return true if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
-      node.values.any? { |v| v.is_a?(Array) ? v.any? { |e| contains_aggregate?(e) } : contains_aggregate?(v) }
+      node.each_value.any? { |child| contains_aggregate?(child) }
     end
 
     def evaluate(expr, row, group = nil)
