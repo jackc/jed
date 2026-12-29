@@ -2,7 +2,7 @@
 //! replay. An evaluation site that holds a chunk of rows asks [`HostBatch::set_row`] to call each
 //! eligible host function ONCE over the chunk's argument columns, then replays its ordinary
 //! row-at-a-time evaluation with the batch installed on the [`EvalEnv`]. The evaluator or direct fold
-//! charges, guards, and type-checks per row exactly as before, and evaluates its arguments and
+//! accounts for each row (in bounded groups where possible), and evaluates its arguments and
 //! short-circuits NULL for any row the batch cannot answer; for a prefetched row it takes the kernel's
 //! outcome from the cache, skipping the argument evaluation that would charge nothing, raise nothing,
 //! and not short-circuit. So rows, cost, abort points, and errors are identical to batch-of-one by
@@ -17,7 +17,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 mod arithmetic;
-pub(super) use arithmetic::ArithmeticFold;
+pub(super) use arithmetic::{ArithmeticFold, FoldWindow};
 
 /// The largest chunk a site prefetches (extensibility.md §4.2.1).
 pub(crate) const HOST_BATCH_ROWS: usize = 1024;
@@ -106,6 +106,29 @@ impl Slot {
                 Value::Null,
             ))
         }
+    }
+
+    #[inline]
+    fn probe_scalar<T>(
+        &self,
+        hf: &crate::extension::HostFunction,
+        i: usize,
+        probe: impl FnOnce(crate::extension::LaneScalar) -> Option<T>,
+    ) -> Option<T> {
+        if !self.typed.get() {
+            return None;
+        }
+        let mut positions = self.positions.borrow_mut();
+        let j = positions[i];
+        if j == usize::MAX {
+            return None;
+        }
+        let value = self.lanes.borrow().scalar(hf.lane.as_ref().unwrap(), j)?;
+        let hit = probe(value)?;
+        positions[i] = usize::MAX;
+        #[cfg(test)]
+        FOLDED_ROWS.set(FOLDED_ROWS.get() + 1);
+        Some(hit)
     }
 
     /// Charge a prefetched call at its expression position.
@@ -341,6 +364,19 @@ impl HostBatch {
         );
     }
 
+    /// No slot can require another prefetch before the window ends.
+    /// Strict NULLs and suppressed arguments are checked at consumption.
+    pub(super) fn covers_window(&self, start: usize, len: usize) -> bool {
+        self.slots.iter().all(|slot| {
+            slot.offset(start)
+                .is_some_and(|at| slot.valid.get() - at >= len)
+        })
+    }
+
+    pub(super) fn advance(&self, row: usize) {
+        self.row.set(row);
+    }
+
     fn set_source_row(
         &self,
         i: usize,
@@ -398,20 +434,37 @@ impl HostBatch {
     /// Consume a fixed scalar at its aggregate, when the lane's form
     /// proves the result would pass the usual result checks. Other
     /// consumers use `take`, including groups that have spilled.
+    #[inline]
     pub(super) fn fold_lane(
         &self,
         expr: &RExpr,
         acc: &mut Acc,
         db: &Engine,
         meter: &mut Meter,
+        window: &mut FoldWindow,
+        si: usize,
     ) -> Result<bool> {
         if !acc.accepts_scalar() {
             return Ok(false);
         }
-        let Some(value) = self.take_scalar(expr, db, meter, Some)? else {
-            return Ok(false);
+        let value = if let Some(pending) = &mut window.pending {
+            // The window covers the current row. Both slot and function
+            // are bound once, including in a multi-aggregate fold.
+            let (slot, hf) = window.direct[si].expect("bound direct call");
+            let i = self.row.get() - slot.base.get();
+            let Some(value) = slot.probe_scalar(hf, i, Some) else {
+                return Ok(false);
+            };
+            *pending += hf.cost;
+            meter.poll()?;
+            value
+        } else {
+            let Some(value) = self.take_scalar(expr, db, meter, Some)? else {
+                return Ok(false);
+            };
+            value
         };
-        acc.fold_scalar(value, meter)?;
+        acc.fold_scalar(value, meter, window.pending.as_mut())?;
         Ok(true)
     }
 
@@ -429,25 +482,11 @@ impl HostBatch {
         let Some((slot, i)) = self.current(expr) else {
             return Ok(None);
         };
-        if !slot.typed.get() {
-            return Ok(None);
-        }
-        let mut positions = slot.positions.borrow_mut();
-        let j = positions[i];
-        if j == usize::MAX {
-            return Ok(None);
-        }
         let hf = expr.host_entry(db.host_registry());
-        let Some(value) = slot.lanes.borrow().scalar(hf.lane.as_ref().unwrap(), j) else {
+        let Some(hit) = slot.probe_scalar(hf, i, probe) else {
             return Ok(None);
         };
-        let Some(hit) = probe(value) else {
-            return Ok(None);
-        };
-        positions[i] = usize::MAX;
         slot.settle(hf, i, meter)?;
-        #[cfg(test)]
-        FOLDED_ROWS.set(FOLDED_ROWS.get() + 1);
         Ok(Some(hit))
     }
 
@@ -1088,7 +1127,7 @@ fn packed_lane_inputs_reach_the_kernel() {
         )
         .unwrap();
     }
-    for strict in [false, true] {
+    for (strict, per_byte) in [(false, 7), (true, 7), (true, 0)] {
         let f = HostFunction::lanes(
             "packed_input",
             vec!["i64", "i64", "f64", "bool", "text", "uuid", "text"],
@@ -1117,7 +1156,7 @@ fn packed_lane_inputs_reach_the_kernel() {
         )
         .volatility(Volatility::Immutable)
         .strict(strict)
-        .size_cost(7);
+        .size_cost(per_byte);
         let environment = Environment::builder().register_function(f).unwrap().build();
         let mut db = Database::open_with_options(
             &path,
@@ -1130,6 +1169,7 @@ fn packed_lane_inputs_reach_the_kernel() {
         .session(Default::default());
         db.set_max_cost(100_000);
         db.set_lifetime_max_cost(200_000);
+        arithmetic::FOLD_DEBITS.set(0);
         PACKED_ROWS.set(0);
         FOLDED_ROWS.set(0);
         let Outcome::Query { rows, .. } = db
@@ -1145,6 +1185,12 @@ fn packed_lane_inputs_reach_the_kernel() {
         assert_eq!(rows, vec![vec![Value::Int(n)]]);
         assert_eq!(PACKED_ROWS.get(), n as usize);
         assert_eq!(FOLDED_ROWS.get(), n as usize);
+        // With a fixed price the strict NULL on row two ends the
+        // first run. Row three can still use its prefetched result.
+        assert_eq!(
+            arithmetic::FOLD_DEBITS.get(),
+            if per_byte == 0 { 2 } else { 0 }
+        );
     }
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
@@ -1227,6 +1273,7 @@ fn selected_rows_reach_fold_callbacks() {
     db.set_max_cost(100_000);
     db.set_lifetime_max_cost(1_000_000);
     for predicate in ["k<2", "keep", "z IS NOT NULL"] {
+        arithmetic::FOLD_DEBITS.set(0);
         PACKED_ROWS.set(0);
         FOLDED_ROWS.set(0);
         let sql = format!(
@@ -1238,6 +1285,9 @@ fn selected_rows_reach_fold_callbacks() {
         assert_eq!(rows, vec![vec![Value::Int(80), Value::Int(240)]; 2]);
         assert_eq!(PACKED_ROWS.get(), 240);
         assert_eq!(FOLDED_ROWS.get(), 240);
+        // Both operands share the same debit per leaf/checkpoint
+        // window. The reduced output alone cannot prove batching.
+        assert!((3..240).contains(&arithmetic::FOLD_DEBITS.get()));
     }
     // A callback on the right of a NULL input must still be consumed.
     // The second expression mixes checked boxed and typed siblings.
@@ -1259,6 +1309,7 @@ fn selected_rows_reach_fold_callbacks() {
     // that side must not enter the fixed expression's failure debit.
     let mut prefix_cost = None;
     for rhs in ["1", "batch_probe(id)"] {
+        arithmetic::FOLD_DEBITS.set(0);
         FOLDED_ROWS.set(0);
         let before = db.lifetime_cost();
         let sql = format!("SELECT sum(lane_probe(id,v,false) / (k-1) + {rhs}) FROM t WHERE keep");
@@ -1267,6 +1318,7 @@ fn selected_rows_reach_fold_callbacks() {
         };
         assert_eq!(err.code(), "22012");
         assert_eq!(FOLDED_ROWS.get(), 1);
+        assert_eq!(arithmetic::FOLD_DEBITS.get(), 1);
         let charged = db.lifetime_cost() - before;
         assert_eq!(*prefix_cost.get_or_insert(charged), charged);
     }

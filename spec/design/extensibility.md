@@ -571,13 +571,16 @@ allocation choice, invisible to rows, cost, and errors.
 - **aggregate operands** on the grouped path: the operand of every aggregate without a `FILTER`,
   over the post-`WHERE` rows, prefetched afresh for each grouping set;
 - **aggregate operands and computed grouping keys in a direct base-table
-  fold** ([memory.md §5.4](memory.md)). Start on a surviving row and
-  prefetch eligible calls within a bounded window of the current leaf,
+  fold** ([memory.md §5.4](memory.md)). Prefetch eligible calls
+  within a bounded window of the current leaf,
   at most 256 rows and subject to the same remaining-budget cap.
   When a packed predicate can determine membership in advance, use
-  the same selection for the scan and the callback arguments. See
+  the same selection for the scan and the callback arguments. Leading
+  rejections can occupy input positions in that window. Only surviving
+  rows supply arguments and an empty selection invokes no callback. See
   [layout-classes.md §7.4](layout-classes.md#74-host-lane-kernels).
-  Otherwise a later row can still fail `WHERE`. A speculative result or error only takes
+  Otherwise start on a surviving row. A later row can still fail `WHERE`.
+  A speculative result or error only takes
   effect when evaluation reaches that call. Gather only already available
   arguments, without forcing lazy reads, and retire the window before
   reusing storage or changing scans. Never use a batch outcome to skip
@@ -684,9 +687,10 @@ intermediate SQL value. The same declared result type, prefix length,
 row mapping, charges and errors apply. An output that needs a per-value
 check still goes through that check at the call's evaluation point.
 The same rules apply when [arithmetic within the aggregate](layout-classes.md#74-host-lane-kernels)
-combines several prefetched results with ordinary columns. This changes
-how a result is consumed. The eligibility rules for prefetch and the
-host callback interface stay the same.
+combines several prefetched results with ordinary columns. A fold may
+[combine costs across rows](cost.md#61-the-columnar-lanes-under-a-ceiling)
+within a checked window. This does not grant permission to call a kernel
+on more inputs or change the host callback interface.
 
 ### 4.2.2 Host operators — overloads of the built-in symbols and new symbols (decided 2026-12-05; new symbols decided 2026-12-09, builtin-registration.md D11)
 

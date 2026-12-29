@@ -30,7 +30,8 @@ func bindHostFoldOutput(spec *aggSpec, calls []hostBatchSlot, ext *hostRegistry,
 		f := op.hostEntry(ext)
 		if f.canFoldLane(op, spec.plan) {
 			calls[0].typed = f
-			return hostFoldOutput{direct: &calls[0]}, true
+			fixed := f.perByte == 0 && (op.hostInfo == nil || op.hostInfo.prep == nil)
+			return hostFoldOutput{direct: &calls[0], fixed: fixed, units: f.cost}, true
 		}
 		return hostFoldOutput{}, false
 	}

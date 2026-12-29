@@ -6,6 +6,86 @@ use super::*;
 use crate::extension::{ExtensionRegistry, HostFunction, LaneScalar};
 use pipeline::IntegerInput;
 
+/// Fixed prices for one scan window (cost.md §6.1). The bound is only
+/// for admission. The debit counts actual predicate, expression and
+/// accumulator work, including partial windows and failed statements.
+#[derive(Default)]
+pub(in crate::executor) struct FoldWindow<'a> {
+    pub(super) direct: Vec<Option<(&'a Slot, &'a HostFunction)>>,
+    bound: Option<i64>,
+    pub(in crate::executor) pending: Option<i64>,
+}
+
+impl<'a> FoldWindow<'a> {
+    pub(in crate::executor) fn bind(
+        batch: &'a HostBatch,
+        arithmetic: &[Option<ArithmeticFold<'_>>],
+        plan: &'a SelectPlan,
+        keys: &[usize],
+        types: &[ColType],
+        env: &'a EvalEnv,
+    ) -> Option<Self> {
+        // Only stored integer keys are known here to have no live
+        // expression or hash-payload charges.
+        for &key in keys {
+            pipeline::integer_slot(types.get(key)?)?;
+        }
+        let mut units = 0i64;
+        let mut direct = Vec::new();
+        for (i, spec) in plan.agg_specs.iter().enumerate() {
+            let cost = if let Some(Some(expr)) = arithmetic.get(i) {
+                expr.units?
+            } else {
+                let expr = spec.operand.as_ref()?;
+                let slot = batch.slot(expr)?;
+                let hf = expr.host_entry(env.exec.host_registry());
+                if hf.lane.is_none()
+                    || hf.per_byte > 0
+                    || slot.info.as_ref().is_some_and(|info| info.prep.is_some())
+                {
+                    return None;
+                }
+                direct.resize(i + 1, None);
+                direct[i] = Some((slot, hf));
+                hf.cost
+            };
+            units = units.checked_add(cost)?;
+            if matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg) {
+                // i64::MAX i64 inputs fit in ten base-10^4 groups.
+                units = units.checked_add(9 * COSTS.decimal_work)?;
+            }
+        }
+        Some(Self {
+            bound: Some(units),
+            direct,
+            pending: None,
+        })
+    }
+
+    pub(in crate::executor) fn admits(&self, n: usize, filter: i64, meter: &Meter) -> bool {
+        self.bound
+            .and_then(|units| units.checked_add(filter))
+            .and_then(|units| units.checked_mul(n as i64))
+            .is_some_and(|max| {
+                meter.accrued.checked_add(max).is_some() && !meter.pending_trips(max)
+            })
+    }
+
+    #[inline]
+    pub(in crate::executor) fn finish(&mut self, meter: &mut Meter) {
+        if let Some(cost) = self.pending.take() {
+            meter.charge(cost);
+            #[cfg(test)]
+            FOLD_DEBITS.set(FOLD_DEBITS.get() + 1);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FOLD_DEBITS: Cell<usize> = const { Cell::new(0) };
+}
+
 pub(in crate::executor) struct ArithmeticFold<'a> {
     root: IntegerExpr<'a>,
     units: Option<i64>,
@@ -173,6 +253,7 @@ impl<'a> ArithmeticFold<'a> {
         i: usize,
         acc: &mut Acc,
         meter: &mut Meter,
+        window: &mut FoldWindow,
     ) -> Result<bool> {
         // Missing arguments, prefix failures and disabled slots all
         // decline BEFORE any operator charge or call consumption.
@@ -185,10 +266,17 @@ impl<'a> ArithmeticFold<'a> {
         }
         // One admission covers the bounded tree. No host invocation,
         // contextual charge or nested execution can occur inside it.
-        let value = if let Some(units) = self.units.filter(|&u| !meter.pending_trips(u)) {
+        let value = if let Some(units) = self
+            .units
+            .filter(|&u| window.pending.is_some() || !meter.pending_trips(u))
+        {
             meter.poll()?;
             let value = self.root.eval::<true>(node, i, row, self.registry, meter)?;
-            meter.charge(units);
+            if let Some(pending) = &mut window.pending {
+                *pending += units;
+            } else {
+                meter.charge(units);
+            }
             value
         } else {
             // Keep typed execution for dynamic costs and near a ceiling.
@@ -197,7 +285,7 @@ impl<'a> ArithmeticFold<'a> {
         };
         if let Some(n) = value {
             if acc.accepts_scalar() {
-                acc.fold_scalar(LaneScalar::Integer(n), meter)?;
+                acc.fold_scalar(LaneScalar::Integer(n), meter, window.pending.as_mut())?;
             } else {
                 // MIN/MAX can retain the result beyond the window.
                 let v = match self.root {

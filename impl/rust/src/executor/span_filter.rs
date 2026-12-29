@@ -221,6 +221,14 @@ impl FoldFilter {
         Some(())
     }
 
+    pub(super) fn cost(&self) -> i64 {
+        match self {
+            Self::Integer(_, unit) => *unit,
+            Self::Null(..) => COSTS.operator_eval,
+            Self::Boolean(_) => 0,
+        }
+    }
+
     pub(super) fn charge(&self, m: &mut Meter) -> Result<()> {
         match self {
             Self::Integer(_, unit) => m.charge_guard(*unit),

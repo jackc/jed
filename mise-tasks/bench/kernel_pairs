@@ -54,6 +54,9 @@ mix_id = ["(id*2654435761::i64)%1000003::i64", "bench_mix_row(id)", "bench_mix_b
 callbacks["composed_pair"] = mix.zip(mix_id).map { |x, y| "sum((#{x})-(#{y}))::i64 FROM s WHERE k<32" }
 # Keep the arithmetic live (it may trap) without measuring a decimal SUM.
 callbacks["meter_chain"] = mix.map { |x| "count((((#{x})+v)*3-v)/2+v) FROM s WHERE k<32" }
+# Isolate the per-row debit, then combine two consumers and a filter.
+callbacks["meter_count"] = mix.map { |x| "count(#{x})" }
+callbacks["meter_multi"] = mix.map { |x| "count(#{x}),sum((#{x})+v)::i64 FROM s WHERE k<47" }
 # Each expression partitions the same 4,096 rows. SUM(k) distinguishes
 # the groups without depending on a host type's output spelling.
 layouts = {

@@ -630,6 +630,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	if scan {
 		var batch *hostBatch
 		var outputs []hostFoldOutput
+		var run hostFoldRun
 		var keySlot *hostBatchSlot
 		var keyFunc *hostFuncEntry
 		if exprOps {
@@ -645,6 +646,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				if span != nil {
 					batch.filter = compileTypedWhere(plan, store.colTypes, env)
+				}
+				if len(plan.groupExprs) == 0 {
+					run.bound = batch.foldBound(plan.aggSpecs, store.colTypes, gset.keyCols, span != nil)
 				}
 			}
 		}
@@ -689,7 +693,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		// foldOperand folds record i's operand of aggregate s into a.
 		foldOperand := func(a *acc, n *pnode, i, s int) error {
 			if outputs != nil {
-				if used, err := outputs[s].fold(a, n, i, meter); used {
+				var pending *int64
+				if run.end != 0 {
+					pending = &run.fold
+				}
+				if used, err := outputs[s].fold(a, n, i, meter, pending); used {
 					return err
 				}
 			}
@@ -1108,6 +1116,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			// Packed expressions exclude callbacks, so this site always
 			// folds through the record visitor, including after spill.
 			leaf = func(n *pnode, first, last int) (int, error) {
+				if run.end != 0 {
+					run.settle(meter, &foldLive)
+				}
 				batch.reset()
 				batchEnd = last
 				if selected != nil {
@@ -1120,6 +1131,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		var werr error
 		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.integerFoldSrc(mask), leaf, func(n *pnode, i int) error {
+			if run.end != 0 && i == run.end {
+				run.settle(meter, &foldLive)
+			}
 			if groupedFold != nil && groupedFold.dense != nil {
 				// A record can add groups or hand the table over to spill.
 				// Materialize all compact states before either can happen.
@@ -1142,7 +1156,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if span != nil {
 				var fv, handled bool
-				if selected != nil && selected.bound {
+				if run.end != 0 {
+					run.filter += selected.charges[i-selected.first]
+					fv, handled = selected.selectedAt(i), true
+				} else if selected != nil && selected.bound {
 					fv, handled = selected.keepForFold(i, batchEnd, meter)
 				}
 				if handled {
@@ -1163,7 +1180,14 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			nsurv++
 			if batch != nil {
-				batch.setInput(i, nil, n, min(batchEnd, i+typedBatchRows), env, meter)
+				if run.end == 0 {
+					batch.setInput(i, nil, n, min(batchEnd, i+typedBatchRows), env, meter)
+					run.start(batch, i, visited, meter)
+				}
+				if run.end != 0 && !batch.foldReady(i) {
+					run.settle(meter, &foldLive)
+					batch.row = i
+				}
 			}
 			foldStart := meter.Accrued
 			if !grouped {
@@ -1264,6 +1288,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			// Past work_mem, or once the account turns a reservation away, the table hands over like
 			// any spill structure: its whole charge is returned first.
 			if bounded && (resident > budget || rejected) {
+				if run.end != 0 {
+					run.settle(meter, &foldLive)
+				}
+				run.bound = 0
 				charge.releaseAll()
 				sp, e := db.laneGroupHandover(groups, own)
 				if e != nil {
@@ -1275,6 +1303,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return nil
 		})
+		if run.end != 0 {
+			run.settle(meter, &foldLive)
+		}
 		env.hostBatch = nil
 		coverage.publish(db.paths)
 		if coverage != nil && plan.filter != nil && coverage.packed > 0 {
@@ -1307,8 +1338,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	// Charge the identical cost totals: the scan block (page_read × (nodes + chain pages) — the same
 	// node visits; value_decompress × slabs; storage_row_read × rowCount) and aggregate_accumulate once
 	// per (survivor × spec), in bulk (charge order is invisible: the caller accepts the lane's result
-	// only where the totals decide — cost.md §6.1). The filter's operator_eval was charged per scanned
-	// row inside foldScan.
+	// only where the totals decide — cost.md §6.1). Filter work was settled inside the scan,
+	// either by the predicate itself or together with the callback run.
 	scanCost := costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount)
 	meter.Charge(scanCost)
 	if db.explainActual != nil {

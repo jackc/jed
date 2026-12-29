@@ -1,12 +1,8 @@
 // Host-function batch prefetch (spec/design/extensibility.md §4.2.1) — speculative batch, scalar
-// replay. An evaluation site that already holds a chunk of rows asks HostBatch.setRow to call each
-// eligible host function ONCE over the chunk's argument columns, then replays its ordinary
-// row-at-a-time evaluation with the batch installed on the EvalEnv (env.hostBatch). The hostFunc eval
-// case still charges, guards, and type-checks per row exactly as before, and evaluates its arguments
-// and short-circuits NULL for any row the batch cannot answer; for a prefetched row it takes the
-// kernel's outcome from the cache, skipping the argument evaluation that would charge nothing, raise
-// nothing, and not short-circuit. So rows, cost, abort points, and errors are identical to
-// batch-of-one by construction.
+// replay. HostBatch.setRow calls each eligible function over a bounded chunk's
+// argument columns. Evaluation consumes the outcomes in row order. Missing
+// outcomes still evaluate their arguments and observe strict NULL handling.
+// A direct fold may accumulate fixed charges across ready rows (cost.md §6.1).
 //
 // A site that holds its rows (the "project" buffer) prefetches from them directly. A site that PULLS
 // its rows (the streaming scan, the streaming sort / spool) first fills a ReadAhead window from its
@@ -15,7 +11,9 @@
 // impl/rust/src/executor/host_batch.rs.
 
 import type { ColType } from "./catalog.ts";
+import { cancellationCheckpoint } from "./cancel.ts";
 import { Meter } from "./cost.ts";
+import { COSTS } from "./costs.ts";
 import {
   checkedIntegerArith,
   checkedIntegerNeg,
@@ -47,6 +45,32 @@ export const HOST_BATCH_ROWS = 1024;
 // The direct aggregate window also bounds new scratch on packed leaves.
 const FOLD_BATCH_ROWS = 256;
 
+// A local debit for one bounded run of already prefetched work (cost.md §6.1).
+// Its maximum fits an exact number. Actual charges, including a failed
+// expression's reached prefix, are written to both counters together.
+export class FoldCharges {
+  active = false;
+  pending = 0;
+  readonly filter: number;
+  readonly decimal = Number(COSTS.decimalWork);
+  private readonly bound: bigint;
+
+  constructor(bound: bigint, filter: bigint) {
+    this.filter = Number(filter);
+    this.bound = bound;
+  }
+
+  begin(m: Meter): void {
+    this.active = !m.pendingTrips(this.bound);
+  }
+
+  flush(m: Meter): void {
+    if (this.pending) m.charge(BigInt(this.pending));
+    this.pending = 0;
+    this.active = false;
+  }
+}
+
 // The largest read-ahead window a pulled site fills (extensibility.md §4.2.1): every pulled row is a
 // fresh allocation the window keeps alive only to batch, so the window stays small — still 64× fewer
 // kernel crossings.
@@ -73,6 +97,8 @@ type Slot = {
   // The call node itself (in the site's expression tree) — compared by identity. A node outside this
   // site's expression list (a subquery's) never matches.
   node: HostFuncNode;
+  // Used only after the entire window is known to fit a safe integer.
+  foldPrice: number;
   // The site row index of outcomes[0].
   base: number;
   // How many chunk rows the prefetch settled: the whole chunk, or through the row the kernel reported
@@ -193,6 +219,7 @@ function collect(e: RExpr, registry: HostFunctions, out: Slot[]): void {
       ) {
         out.push({
           node: e,
+          foldPrice: Number(e.fn.cost),
           base: 0,
           valid: 0,
           member: [],
@@ -229,6 +256,8 @@ export class HostBatch {
   private row = 0;
   private readonly slots: Slot[];
   private readonly registry: HostFunctions;
+  private arithmeticCost = 0n;
+  private charges?: FoldCharges;
   private composed?: Map<
     RExpr,
     (m: Meter, at: ColumnAt, leaf?: PackedLeaf) => bigint | null | undefined
@@ -280,6 +309,26 @@ export class HostBatch {
     return slots.length === 0 ? null : (batch ?? new HostBatch(slots, registry));
   }
 
+  // Only complete, fixed-price operands can share the budget proof.
+  // An i64 input summed over an i64 row count spans at most ten
+  // base-10000 groups. Use the actual work at each transition.
+  bindCharges(specs: AggSpec[], filter: bigint, grouped: boolean): FoldCharges | undefined {
+    if (this.slots.some(({ node }) => node.fn.perByte !== 0n || node.info?.prep)) return;
+    let bound = this.arithmeticCost + (grouped ? COSTS.stateEntry : 0n);
+    for (const spec of specs) {
+      const e = spec.operand;
+      if (!e) continue;
+      if (e.kind === "hostFunc" && this.slots.some((s) => s.node === e && s.lanes.numeric))
+        bound += e.fn.cost;
+      else if (!this.composed?.has(e)) return;
+      if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
+    }
+    const window = (bound + filter) * BigInt(FOLD_BATCH_ROWS);
+    if (window > BigInt(Number.MAX_SAFE_INTEGER)) return;
+    this.charges = new FoldCharges(window, filter);
+    return this.charges;
+  }
+
   // Make row `i` of the site current. When a slot's chunk does not settle it, prefetch a new chunk
   // starting at `i` over rows[i..end) (at most HOST_BATCH_ROWS rows, further capped by the meter's
   // headroom).
@@ -295,8 +344,12 @@ export class HostBatch {
     this.row = i;
     for (const slot of this.slots) {
       if (slot.disabled) continue;
-      if (i < slot.base || i >= slot.base + slot.valid)
+      if (i < slot.base || i >= slot.base + slot.valid) {
+        const active = this.charges?.active;
+        if (active) this.charges!.flush(meter);
         this.prefetch(slot, i, rows, end, env, meter, meter.headroom(), leaf, selected);
+        if (active) this.charges!.begin(meter);
+      }
     }
   }
 
@@ -361,7 +414,10 @@ export class HostBatch {
   }
 
   private consumeFold(slot: Slot, m: Meter): number {
-    m.chargeGuard(slot.node.fn.cost);
+    if (this.charges?.active) {
+      this.charges.pending += slot.foldPrice;
+      cancellationCheckpoint();
+    } else m.chargeGuard(slot.node.fn.cost);
     return this.consume(slot, m);
   }
 
@@ -371,8 +427,11 @@ export class HostBatch {
     at: ColumnAt,
     leaf?: PackedLeaf,
   ): number | bigint | null | undefined {
-    if (node.kind === "hostFunc") return this.takeNumber(node, m);
-    return this.composed?.get(node)?.(m, at, leaf);
+    const result =
+      node.kind === "hostFunc" ? this.takeNumber(node, m) : this.composed?.get(node)?.(m, at, leaf);
+    // A missing slot may require ordinary evaluation, including I/O.
+    if (result === undefined) this.charges?.flush(m);
+    return result;
   }
 
   // Bind a small expression tree once. Each call has its own prefetched
@@ -478,6 +537,8 @@ export class HostBatch {
     };
     const read = bind(root);
     if (!read || next !== calls.length) return;
+    this.arithmeticCost += total;
+    const price = Number(total);
     for (const slot of calls) if (numericOperand(slot.node)) slot.lanes.numeric = { answered: 0 };
     this.composed ??= new Map();
     this.composed.set(root, (m, at, leaf) => {
@@ -485,6 +546,17 @@ export class HostBatch {
       // or context miss. Ordinary evaluation can still take the other slots.
       for (const slot of calls) if (!this.ready(slot)) return undefined;
       if (!fixed) return read(m, at, leaf);
+      if (this.charges?.active) {
+        cancellationCheckpoint();
+        try {
+          const x = read(m, at, leaf);
+          this.charges.pending += price;
+          return x;
+        } catch (error) {
+          this.charges.pending += Number(reached);
+          throw error;
+        }
+      }
       if (m.pendingTrips(total)) return undefined;
       m.guard();
       try {

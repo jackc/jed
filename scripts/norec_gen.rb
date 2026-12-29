@@ -9386,7 +9386,7 @@ def gen_host_fold(seed)
            query.select query.group_by query.group_by_expr query.where_eq query.order_by
            query.order_by_expr query.aggregates query.aggregate_filter query.comparison_order expr.arithmetic
            host.types host.lane_kernels host.class_lanes types.i32 types.i64 types.boolean types.decimal
-           types.f32 types.f64 cast.string_literal
+           types.f32 types.f64 cast.string_literal cast.explicit
            null.three_valued resource.cost_limit resource.query_memory]
   out = header(seed, req, "host kernels over surviving rows in a direct fold")
   out.insert(-2, "# load-extension: layouts")
@@ -9440,6 +9440,16 @@ def gen_host_fold(seed)
   products = rows.filter_map { |_, k, v, *| v * k if k && k < cutoff && v }
   totals = [products, products.map { |v| v + 1 }].map { |vs| vs.empty? ? "NULL" : vs.sum.to_s }
   pred = "k<#{cutoff}"
+  # Stop on either side of a scan checkpoint. Compare a combined debit
+  # over non-null inputs to a separate aggregate FILTER and plain SQL.
+  stop = [255, 256, 257, 511, 512, 513, 819].sample(random: rng)
+  sum = stop.times.sum { |i| i * 2 + 1 }
+  [["lane_scale(2::i64,id)", false], ["lane_scale(2::i64,id)", true], ["id::i64*2", false]].each do |x, filtered|
+    filter = filtered ? " FILTER (WHERE id<#{stop})" : ""
+    where = filtered ? "" : " WHERE id<#{stop}"
+    out << "# max_cost: 20000"
+    q(out, "IT", "SELECT count(#{x})#{filter},sum(#{x}+1)#{filter} FROM t#{where}", [stop.to_s, sum.to_s])
+  end
   # Fixed operator and callback costs can share one debit in the direct
   # form. Vary strict NULLs and compare to a separately filtered fold.
   chain = "(((lane_scale(v,k)+v)*3-v)/2+v)"

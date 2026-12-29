@@ -2738,6 +2738,27 @@ cannot be established, choose the ordinary checks before consuming anything.
 Keep cancellation, memory admission, profile attribution and the surrounding
 scan checkpoints independent. This optimization changes no planner weights.
 
+**Accumulating across rows.** Within a scan checkpoint an executor can
+keep a local total for a run of bounded work. This includes selection,
+consumption of prefetched results, fixed arithmetic and the work of
+adding integer inputs to a scale-zero decimal sum. The latter has at
+most ten groups of four digits even for a sum of 64-bit inputs over
+a signed 64-bit row count. Use the actual transition work for the debit.
+The upper bound is only for admission.
+
+Check once that a conservative bound for the run fits both live budgets
+and the counter representation. Count at most 256 input rows, including
+rejections, and never cross the scan's next global checkpoint. Count a
+predicate only where reached and attribute its units to the filter.
+Account for each reached operand even when it produces NULL. A missed
+prefetch or an unbounded charge can end a run early. Settle before
+admitting another prefetch, entering ordinary evaluation, yielding control
+to a different budget user, or checking the scan budget. Settle the
+reached prefix on any exit, including SQL errors and cancellation. Keep
+the existing memory checks, ordered transitions and cancellation polling.
+If the proof fails, use the usual checks from the next unconsumed input.
+No reservation, refund, replay or additional callback invocation is needed.
+
 **Stored-length filters.** A [length predicate](packed-leaf.md) may share
 the header read used to compute overflow and decompression units. Keep
 the full touched-column charge even on a miss. A bounded count reduction

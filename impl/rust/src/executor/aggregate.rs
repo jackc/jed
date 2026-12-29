@@ -15,8 +15,19 @@ fn add_integer(sum: &mut i64, seen: &mut bool, n: i64) -> Result<()> {
 }
 
 #[inline]
-fn add_decimal(sum: &mut Decimal, d: Decimal, m: &mut Meter) -> Result<()> {
-    m.charge_checkpoint(COSTS.decimal_work * ((decimal::work_linear(sum, &d) - 1) as i64))?;
+fn add_decimal(
+    sum: &mut Decimal,
+    d: Decimal,
+    m: &mut Meter,
+    pending: Option<&mut i64>,
+) -> Result<()> {
+    let cost = COSTS.decimal_work * ((decimal::work_linear(sum, &d) - 1) as i64);
+    if let Some(units) = pending {
+        *units += cost;
+        m.poll()?;
+    } else {
+        m.charge_checkpoint(cost)?;
+    }
     // SUM and AVG keep an uncapped numerator until finalization.
     *sum = sum.add_uncapped(&d);
     Ok(())
@@ -245,16 +256,21 @@ impl Acc {
         )
     }
 
-    pub(super) fn fold_scalar(&mut self, value: LaneScalar, m: &mut Meter) -> Result<()> {
+    pub(super) fn fold_scalar(
+        &mut self,
+        value: LaneScalar,
+        m: &mut Meter,
+        pending: Option<&mut i64>,
+    ) -> Result<()> {
         match (self, value) {
             (Acc::Count(n), _) => *n += 1,
             (Acc::SumInt { sum, seen }, LaneScalar::Integer(n)) => add_integer(sum, seen, n)?,
             (Acc::SumDecimal { sum, seen }, LaneScalar::Integer(n)) => {
-                add_decimal(sum, Decimal::from_i64(n), m)?;
+                add_decimal(sum, Decimal::from_i64(n), m, pending)?;
                 *seen = true;
             }
             (Acc::Avg { sum, count }, LaneScalar::Integer(n)) => {
-                add_decimal(sum, Decimal::from_i64(n), m)?;
+                add_decimal(sum, Decimal::from_i64(n), m, pending)?;
                 *count += 1;
             }
             (Acc::FloatFold { width, state, .. }, LaneScalar::Float(f)) => state.add(*width, f),
@@ -288,13 +304,13 @@ impl Acc {
             }
             Acc::SumDecimal { sum, seen } => {
                 if !matches!(value, Value::Null) {
-                    add_decimal(sum, to_decimal(value), m)?;
+                    add_decimal(sum, to_decimal(value), m, None)?;
                     *seen = true;
                 }
             }
             Acc::Avg { sum, count } => {
                 if !matches!(value, Value::Null) {
-                    add_decimal(sum, to_decimal(value), m)?;
+                    add_decimal(sum, to_decimal(value), m, None)?;
                     *count += 1;
                 }
             }

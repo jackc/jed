@@ -435,7 +435,8 @@ is NULL, and apply the operation only to present operands. Preserve
 intermediate overflow and division errors, including under `COUNT`.
 Account for each callback at its own leaf. A single
 [bounded debit](cost.md#61-the-columnar-lanes-under-a-ceiling) may
-cover the fixed costs of the tree. Keep the first visible error in
+cover the fixed costs of the tree across several rows. Settle consumed
+results before a refill uses the shared budget. Keep the first visible error in
 row and expression order across independent output lanes.
 Do not reassociate arithmetic or invoke a callback again after consuming
 its result. An unavailable leaf may use ordinary evaluation, or the

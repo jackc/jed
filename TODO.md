@@ -569,6 +569,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     in whole-table and grouped folds. See [layout-classes.md §7.4](spec/design/layout-classes.md).
   - [x] Combine fixed operator and callback charges within a bounded fold
     under both budgets. See [cost.md §6.1](spec/design/cost.md#61-the-columnar-lanes-under-a-ceiling).
+  - [x] Accumulate selection and callback costs across rows within the
+    scan's checkpoints, including integer contributions to decimal sums.
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
     `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments

@@ -1,5 +1,87 @@
 package jed
 
+import "math"
+
+// Fixed-cost folds can share a single meter update across the common
+// prefetched prefix. The scan still owns its row and page charges.
+type hostFoldRun struct {
+	bound  int64 // maximum units per input row, zero disables this run
+	end    int   // exclusive, zero while inactive
+	filter int64
+	fold   int64
+}
+
+// Every key must be a stored word with no payload charge. Every
+// transition must consume an already prepared result, with no dynamic
+// work except the bounded integer-to-decimal addition (cost.md §6.1).
+func (b *hostBatch) foldBound(specs []aggSpec, types []colType, keys []int, filtered bool) int64 {
+	if len(b.outputs) == 0 || filtered && b.filter == nil {
+		return 0
+	}
+	for _, c := range keys {
+		if c >= len(types) || !(leafIntegerLayout(&types[c]) || leafBool(&types[c]) || leafFloatType(&types[c])) {
+			return 0
+		}
+	}
+	var bound int64
+	if b.filter != nil {
+		bound = satAddInt64(b.filter.maxCost, b.filter.branchBound)
+	}
+	for i := range b.outputs {
+		out := &b.outputs[i]
+		if !out.fixed {
+			return 0
+		}
+		bound = satAddInt64(bound, out.units)
+		if specs[i].plan == planSumDecimal || specs[i].plan == planAvg {
+			// At most ten coefficient groups, with one included.
+			bound = satAddInt64(bound, 9*costs.DecimalWork)
+		}
+	}
+	if bound > math.MaxInt64/typedBatchRows {
+		return 0
+	}
+	return bound
+}
+
+// Start after the prefetch, never across a refill or scan checkpoint.
+// A disabled slot can invoke host code, so it cannot be in this run.
+func (r *hostFoldRun) start(b *hostBatch, row, visited int, m *costMeter) {
+	if r.bound == 0 || b.filter != nil && !b.filter.bound {
+		return
+	}
+	end := row + typedBatchRows - (visited-1)%typedBatchRows
+	for i := range b.slots {
+		s := &b.slots[i]
+		if s.disabled {
+			r.bound = 0
+			return
+		}
+		end = min(end, s.base+s.valid)
+	}
+	if !m.pendingTrips(int64(end-row) * r.bound) {
+		r.end = end
+	}
+}
+
+// Strict NULLs and deferred arguments must enter ordinary evaluation
+// before any of the sibling results are consumed.
+func (b *hostBatch) foldReady(row int) bool {
+	for j := range b.slots {
+		s := &b.slots[j]
+		if s.member[row-s.base] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *hostFoldRun) settle(m *costMeter, foldLive *int64) {
+	m.Charge(r.fold + r.filter)
+	*foldLive += r.fold
+	r.end, r.fold, r.filter = 0, 0, 0
+}
+
 // A direct fold prepares WHERE once per packed window. The scan consumes
 // the predicate costs in order, and every callback sees the same true bits.
 // On a failed probe the row evaluator retains responsibility for errors.
@@ -133,13 +215,29 @@ func (slot *hostBatchSlot) integer(k int) int64 {
 
 // Keep direct and composed results on the same accumulator update.
 // A direct call needs only its slot lookup and the update per row.
-func (out *hostFoldOutput) fold(a *acc, n *pnode, row int, m *costMeter) (bool, error) {
+func (out *hostFoldOutput) fold(a *acc, n *pnode, row int, m *costMeter, run *int64) (bool, error) {
 	var x int64
 	var host *hostTypeEntry
 	if slot := out.direct; slot != nil {
-		k, err := slot.takeForFold(slot.typed, row, m)
-		if err != nil || k < 0 {
-			return err != nil, err
+		var k int
+		if run != nil {
+			i := row - slot.base
+			k, slot.member[i] = int(slot.member[i]), -1
+			*run += slot.typed.cost
+			if m.cancel != nil {
+				if err := m.Poll(); err != nil {
+					return true, err
+				}
+			}
+			if k == slot.answered {
+				return true, slot.err
+			}
+		} else {
+			var err error
+			k, err = slot.takeForFold(slot.typed, row, m)
+			if err != nil || k < 0 {
+				return err != nil, err
+			}
 		}
 		if a.plan == planCount {
 			a.count++
@@ -169,23 +267,27 @@ func (out *hostFoldOutput) fold(a *acc, n *pnode, row int, m *costMeter) (bool, 
 		}
 		// A strict NULL, deferred argument or abandoned prefetch requires
 		// ordinary evaluation. Decline before consuming any sibling or cost.
-		for i := range out.calls {
-			s := &out.calls[i]
-			if s.disabled || s.member[row-s.base] < 0 {
-				return false, nil
+		if run == nil {
+			for i := range out.calls {
+				s := &out.calls[i]
+				if s.disabled || s.member[row-s.base] < 0 {
+					return false, nil
+				}
 			}
 		}
 		// A fixed operand can settle all reached work together. Dynamic
 		// charges and boundary rows keep their regular checks. Never
 		// restart after consuming even one callback result.
 		var pending int64
-		var debit *int64
-		if out.fixed && !m.pendingTrips(out.units) {
+		debit := run
+		if debit == nil && out.fixed && !m.pendingTrips(out.units) {
 			debit = &pending
 		}
 		v, present, err := out.root.read(n, row, m, debit)
 		if debit != nil {
-			m.Charge(pending)
+			if run == nil {
+				m.Charge(pending)
+			}
 			if err == nil && m.cancel != nil {
 				err = m.Poll()
 			}
@@ -203,6 +305,10 @@ func (out *hostFoldOutput) fold(a *acc, n *pnode, row int, m *costMeter) (bool, 
 	case planSumDecimal, planAvg:
 		work, _ := a.sumDec.addInteger(x)
 		a.markDecimal()
+		if run != nil {
+			*run += costs.DecimalWork * work
+			return true, m.PollStep()
+		}
 		return true, m.chargeStep(costs.DecimalWork * work)
 	case planMin, planMax:
 		if !a.hasCur || a.plan == planMin && x < a.cur.num || a.plan == planMax && x > a.cur.num {

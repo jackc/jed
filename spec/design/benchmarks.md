@@ -146,6 +146,12 @@ decimal accumulation. Compare against `filtered` and the direct sums
 with both ceilings active. A separate low-budget corpus check covers
 interruption. Never mix interrupted queries into completed-query timings.
 
+For cross-row accounting, `meter_count` isolates the cost of consuming
+ready results without arithmetic or decimal transitions. `meter_multi`
+combines two operands with a selection and an integer sum. Run each
+calculation as SQL, a row callback, a boxed batch and a typed batch.
+Check the per-operator profiles as well as the totals.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

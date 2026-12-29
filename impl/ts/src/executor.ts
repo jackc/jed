@@ -268,7 +268,7 @@ import {
   typeHasComposite,
 } from "./domain.ts";
 import { executionStopped, Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
-import { HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
+import { type FoldCharges, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
 import {
   classInteger,
   classKeyWidth,
@@ -36744,6 +36744,11 @@ export class Engine {
         const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env, colTypes) : null;
         const selection = callbacks && plan.filter
           ? bindFoldSelection(plan.filter, colTypes, params) : null;
+        // An integer key owes only the possible insertion charge. More
+        // general keys may perform variable-size work or call host code.
+        const charges = callbacks && (!span || selection) &&
+          (!grouped || (gset.keyCols.length === 1 && integerColumn(keyType) && !plan.groupExprs.length))
+          ? callbacks.bindCharges(plan.aggSpecs, selection?.cost ?? 0n, grouped) : undefined;
         const foldEnv = callbacks ? { ...env, hostBatch: callbacks } : env;
         // A prefetched call already gathered every argument. Keep ordinary
         // scratch reads for unsupported expressions, misses and context users.
@@ -36816,6 +36821,7 @@ export class Engine {
           callbacks?.reset();
           for (let i = first; i <= last; i++) {
             if ((visited & 255) === 0) {
+              charges?.flush(meter);
               flushDecWork();
               // Cancellation and the ceilings, at most every 256 records (the Rust core's cadence).
               meter.guard();
@@ -36831,6 +36837,9 @@ export class Engine {
                 }
               }
             }
+            // A strict NULL can settle a prefix early. Admit the next
+            // row against the live balances without refilling its lanes.
+            if (charges && !charges.active && !spilled) charges.begin(meter);
             if (lengthCount && n.packed && i >= nextBatch) {
               const end = Math.min(last + 1, i + 256 - (visited & 255));
               const stop = lengthCount.reduce(n.packed, i, end, units, meter);
@@ -36874,7 +36883,6 @@ export class Engine {
             if (spillable) store.laneScanUnits(n, i, mask, units);
             if (span !== null) {
               inFilter = true;
-              const before = this.explainActualProfile ? meter.accrued : 0n;
               if (selection && n.packed && i >= selectionEnd) {
                 selectionEnd = Math.min(last + 1, i + INTEGER_BATCH);
                 selected = selection.select(n.packed, i, selectionEnd) ? selection : null;
@@ -36882,15 +36890,21 @@ export class Engine {
               let kept: boolean;
               if (selected) {
                 scratch.nextRecord();
-                if (selected.cost) meter.chargeGuard(selected.cost);
+                if (charges?.active) {
+                  charges.pending += charges.filter;
+                  cancellationCheckpoint();
+                } else if (selected.cost) meter.chargeGuard(selected.cost);
                 else meter.guard();
+                if (this.explainActualProfile) filterCost += selected.cost;
                 kept = !!selected.keep[i - selected.first];
               } else {
+                charges?.flush(meter);
+                const before = this.explainActualProfile ? meter.accrued : 0n;
                 const keep = laneKeepMaybe(span, n, i, scratch, env, meter);
                 kept = isPendingEval(keep) ? yield* keep : keep;
+                if (this.explainActualProfile) filterCost += meter.accrued - before;
               }
               inFilter = false;
-              if (this.explainActualProfile) filterCost += meter.accrued - before;
               if (!kept) continue;
             } else if (scratchInput) {
               // No filter started a scratch record for this input.
@@ -36901,7 +36915,10 @@ export class Engine {
             const foldStart = settle ? meter.accrued : 0n;
             if (!grouped) {
               for (let s = 0; s < plan.aggSpecs.length; s++) {
-                if (shouldCooperate()) yield COOPERATE;
+                if (shouldCooperate()) {
+                  charges?.flush(meter);
+                  yield COOPERATE;
+                }
                 const k = opKind[s]!;
                 const oc = opCol[s]!;
                 const ds = decScale[s]!;
@@ -36936,7 +36953,7 @@ export class Engine {
                   const e = plan.aggSpecs[s]!.operand!;
                   const x = callbacks?.takeFold(e, meter, at!, n.packed);
                   if (x !== undefined) {
-                    foldNumber(whole[s]!, x, meter, plan.aggSpecs[s]!);
+                    foldNumber(whole[s]!, x, meter, plan.aggSpecs[s]!, charges);
                     continue;
                   }
                   const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
@@ -37111,7 +37128,10 @@ export class Engine {
             }
             const accs = groups[gi]!.accs;
             for (let s = 0; s < plan.aggSpecs.length; s++) {
-              if (shouldCooperate()) yield COOPERATE;
+              if (shouldCooperate()) {
+                charges?.flush(meter);
+                yield COOPERATE;
+              }
               const k = opKind[s]!;
               const oc = opCol[s]!;
               const ds = decScale[s]!;
@@ -37138,7 +37158,7 @@ export class Engine {
                 if (x !== undefined) {
                   const a = accs[s]!;
                   const before = variable[s] ? accVariableBytes(a) : 0;
-                  foldNumber(a, x, meter, plan.aggSpecs[s]!);
+                  foldNumber(a, x, meter, plan.aggSpecs[s]!, charges);
                   if (variable[s]) accountGrowth(a, before);
                   continue;
                 }
@@ -37174,6 +37194,7 @@ export class Engine {
             // Past work_mem, or once the account turns a reservation away, the table hands over
             // like any spill structure: its whole charge is returned first.
             if (bounded && (resident > budget || rejected)) {
+              charges?.flush(meter);
               charge.releaseAll();
               spilled = this.laneGroupHandover(groups, resources);
               groups = [];
@@ -37182,6 +37203,7 @@ export class Engine {
               nullGi = -1;
             }
           }
+          charges?.flush(meter);
         }.bind(this);
         const progress = { nodes: 0 };
         try {
@@ -37192,6 +37214,7 @@ export class Engine {
           pages = r.nodes;
           flushDecWork();
         } catch (error) {
+          charges?.flush(meter);
           flushDecWork();
           // Preserve consumed work even though successful scans charge in bulk.
           if (error instanceof EngineError && error.state === "query_canceled") {
@@ -58766,12 +58789,17 @@ export function foldSmallDecimal(a: Acc, u: number, s: number): number {
 
 // An exact carrier can enter the same accumulation as an ordinary
 // expression. Keep wide integers exact through the Decimal promotion.
-function foldDecimalInput(a: Acc, v: bigint | Decimal, m: Meter): void {
+function foldDecimalInput(a: Acc, v: bigint | Decimal, m: Meter, charges?: FoldCharges): void {
   const integer = typeof v === "bigint";
   const u = integer ? Number(v) : v.unscaledNumber();
   if (Number.isSafeInteger(u)) {
     const w = foldSmallDecimal(a, u, integer ? 0 : v.scale);
     if (w >= 0) {
+      if (charges?.active) {
+        charges.pending += charges.decimal * w;
+        cancellationCheckpoint();
+        return;
+      }
       if (w > 0) m.charge(COSTS.decimalWork * BigInt(w));
       m.guard();
       return;
@@ -58780,8 +58808,13 @@ function foldDecimalInput(a: Acc, v: bigint | Decimal, m: Meter): void {
   if (a.sumNS >= 0) settleSmallSum(a);
   const inc = integer ? Decimal.fromBigInt(v) : v;
   const w = workLinear(a.sumDec, inc);
-  if (w > 1) m.charge(COSTS.decimalWork * BigInt(w - 1));
-  m.guard();
+  if (charges?.active) {
+    charges.pending += charges.decimal * (w - 1);
+    cancellationCheckpoint();
+  } else {
+    if (w > 1) m.charge(COSTS.decimalWork * BigInt(w - 1));
+    m.guard();
+  }
   // Keep the uncapped running numerator until the final SUM or AVG.
   a.sumDec = a.sumDec.addUncapped(inc);
   if (a.plan === "avg") a.count += 1n;
@@ -58810,7 +58843,7 @@ function foldFloatInput(a: Acc, n: number): void {
 
 // Direct callbacks and composed integer expressions share the normal
 // accumulator updates. A composed expression may yield SQL NULL.
-export function foldNumber(a: Acc, x: bigint | number | null, m: Meter, spec: AggSpec): void {
+export function foldNumber(a: Acc, x: bigint | number | null, m: Meter, spec: AggSpec, charges?: FoldCharges): void {
   if (x === null) return;
   switch (a.plan) {
     case "count":
@@ -58821,7 +58854,7 @@ export function foldNumber(a: Acc, x: bigint | number | null, m: Meter, spec: Ag
       break;
     case "sumDecimal":
     case "avg":
-      foldDecimalInput(a, BigInt(x), m);
+      foldDecimalInput(a, BigInt(x), m, charges);
       break;
     case "sumFloat":
     case "avgFloat":

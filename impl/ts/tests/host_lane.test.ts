@@ -7,7 +7,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HostBatch } from "../src/host_batch.ts";
+import type { Meter } from "../src/cost.ts";
+import { FoldCharges, HostBatch } from "../src/host_batch.ts";
 import { HostLaneScratch } from "../src/host_lane.ts";
 import {
   createMemoryDatabase,
@@ -493,6 +494,43 @@ test("packed fold inputs are compacted together and independent of storage and o
     assert.equal(cost(`${fn}_sized`) - cost(fn), 5n * 3n * BigInt(count));
   }
   assert.equal(show(oneVal(s, "SELECT count(*) FROM t WHERE v='A' AND f='deadbeef'")), "600");
+  s.close();
+  db.close();
+});
+
+test("a fold settles multiple rows at once and flushes through a failing callback", (t) => {
+  const b = Environment.builder();
+  b.registerFunction(twiceLane([], 300n));
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n });
+  s.execute("CREATE TABLE t(id i64 PRIMARY KEY, k i32)");
+  s.execute("INSERT INTO t SELECT g, g%2 FROM generate_series(1,513) g");
+  const debits: number[] = [];
+  const flush = FoldCharges.prototype.flush;
+  t.mock.method(FoldCharges.prototype, "flush", function (this: FoldCharges, meter: Meter) {
+    if (this.pending) debits.push(this.pending);
+    flush.call(this, meter);
+  });
+  // Filter each input. Only survivors pay for host_twice and addition.
+  const count = (k: number) => oneVal(s, `SELECT count(host_twice(id)+1) FROM t WHERE k=${k}`);
+  assert.equal(show(count(1)), "257");
+  assert.ok(largest(debits) > 7);
+  assert.equal(
+    debits.reduce((a, b) => a + b),
+    513 + 257 * 6,
+  );
+  debits.length = 0;
+  assert.equal(errOf(() => count(0))?.code(), "22023");
+  assert.equal(
+    debits.reduce((a, b) => a + b),
+    300 + 150 * 6,
+  );
+  s.execute("CREATE TABLE gaps(id i32 PRIMARY KEY, v i64)");
+  s.execute("INSERT INTO gaps VALUES (1,1),(2,NULL),(3,3),(4,4)");
+  debits.length = 0;
+  assert.equal(show(oneVal(s, "SELECT count(host_twice(v)) FROM gaps")), "3");
+  // The NULL itself takes the ordinary checks. The suffix still batches.
+  assert.deepEqual(debits, [5, 10]);
   s.close();
   db.close();
 });

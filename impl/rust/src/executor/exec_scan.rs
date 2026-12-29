@@ -4434,6 +4434,22 @@ impl Engine {
         let mut fold_filter = host
             .as_ref()
             .and_then(|_| span_filter::FoldFilter::bind(span.as_ref()?, col_types, env.params));
+        let mut window = host
+            .as_ref()
+            .and_then(|batch| {
+                host_batch::FoldWindow::bind(
+                    batch,
+                    arithmetic.as_deref()?,
+                    plan,
+                    &gset.key_cols,
+                    col_types,
+                    env,
+                )
+            })
+            .unwrap_or_default();
+        let filter_units = fold_filter
+            .as_ref()
+            .map_or(0, span_filter::FoldFilter::cost);
         let mut selected = [false; 256];
         let mut selection_base = None;
         let mut scratch = ScratchRow::new(mask.len());
@@ -4582,6 +4598,11 @@ impl Engine {
             };
             let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
+                if window.pending.is_some()
+                    && (visited >= retry_at || table.as_ref().is_some_and(|g| g.spilled.is_some()))
+                {
+                    window.finish(meter);
+                }
                 if visited & 255 == 0 {
                     meter.checkpoint()?;
                     let pending = COSTS.storage_row_read * visited as i64
@@ -4647,7 +4668,12 @@ impl Engine {
                 let passes = match (&span, &fold_filter, keep) {
                     (_, Some(filter), Some(bits)) => {
                         scratch.next_record();
-                        filter.charge(meter).map(|()| bits[0])
+                        if let Some(pending) = &mut window.pending {
+                            *pending += filter_units;
+                            Ok(bits[0])
+                        } else {
+                            filter.charge(meter).map(|()| bits[0])
+                        }
                     }
                     (Some(filter), _, _) => filter.keep(node, i, &mut scratch, env, meter),
                     _ => {
@@ -4661,21 +4687,40 @@ impl Engine {
                     return Ok(1);
                 }
                 nsurv += 1;
-                let fold_start = meter.accrued;
+                let fold_start = meter.accrued + window.pending.unwrap_or_default();
                 if let Some(batch) = &host {
-                    batch.set_leaf_row(visited - 1, node, i..stop, keep, env, meter);
+                    if window.pending.is_some() {
+                        batch.advance(visited - 1);
+                    } else {
+                        batch.set_leaf_row(visited - 1, node, i..stop, keep, env, meter);
+                        // A strict NULL can interrupt a run without invalidating
+                        // the remaining prefetched rows. Check the live budgets
+                        // again before admitting the suffix up to this checkpoint.
+                        if (span.is_none() || keep.is_some())
+                            && table.as_ref().is_none_or(|g| g.spilled.is_none())
+                            && window.admits(stop - i, filter_units, meter)
+                            && batch.covers_window(visited - 1, stop - i)
+                        {
+                            window.pending = Some(0);
+                        }
+                    }
                 }
-                let direct = |si: usize, acc: &mut Acc, meter: &mut Meter| -> Result<bool> {
+                let mut direct = |si: usize, acc: &mut Acc, meter: &mut Meter| -> Result<bool> {
                     let Some(batch) = &host else {
                         return Ok(false);
                     };
-                    if let Some(Some(expr)) = arithmetic.as_ref().and_then(|v| v.get(si)) {
-                        return expr.fold(node, i, acc, meter);
+                    let handled =
+                        if let Some(Some(expr)) = arithmetic.as_ref().and_then(|v| v.get(si)) {
+                            expr.fold(node, i, acc, meter, &mut window)?
+                        } else if let Some(expr) = &plan.agg_specs[si].operand {
+                            batch.fold_lane(expr, acc, self, meter, &mut window, si)?
+                        } else {
+                            false
+                        };
+                    if !handled {
+                        window.finish(meter);
                     }
-                    match &plan.agg_specs[si].operand {
-                        Some(expr) => batch.fold_lane(expr, acc, self, meter),
-                        None => Ok(false),
-                    }
+                    Ok(handled)
                 };
                 // Aggregate `si`'s operand for this record.
                 let mut operand = |read: OperandRead,
@@ -4745,7 +4790,7 @@ impl Engine {
                         let v = operand(*read, &mut scratch, meter)?;
                         whole[si].fold(v, meter)?;
                     }
-                    fold_live += meter.accrued - fold_start;
+                    fold_live += meter.accrued + window.pending.unwrap_or_default() - fold_start;
                     return Ok(1);
                 }
                 // Read keys in grouping order, before any operands.
@@ -4790,10 +4835,11 @@ impl Engine {
                 groups.fold(&mut keys, hit, meter, direct, |si, m| {
                     operand(operands[si], &mut scratch, m)
                 })?;
-                fold_live += meter.accrued - fold_start;
+                fold_live += meter.accrued + window.pending.unwrap_or_default() - fold_start;
                 Ok(1)
             };
             let (rows, pages, result) = store.fold_ranges(&b, &mut visit);
+            window.finish(meter);
             if let Err(e) = result {
                 if e.state == SqlState::QueryCanceled {
                     // Preserve consumed work even though successful scans charge in bulk.
@@ -4939,7 +4985,7 @@ impl<'a> GroupTable<'a> {
         keys: &mut Row,
         hit: Option<usize>,
         meter: &mut Meter,
-        direct: impl Fn(usize, &mut Acc, &mut Meter) -> Result<bool>,
+        mut direct: impl FnMut(usize, &mut Acc, &mut Meter) -> Result<bool>,
         mut operand: impl FnMut(usize, &mut Meter) -> Result<Value>,
     ) -> Result<()> {
         let plan = self.plan;

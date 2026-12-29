@@ -129,7 +129,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 	}
 	a := &acc{plan: planSumInt}
 	for _, row := range []int{1, 3} {
-		if ok, err := b.outputs[0].fold(a, node, row, m); !ok || err != nil {
+		if ok, err := b.outputs[0].fold(a, node, row, m, nil); !ok || err != nil {
 			t.Fatalf("row %d: used %t, err %v", row, ok, err)
 		}
 	}
@@ -140,7 +140,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 	if v, ok, _, err := b.take(call); !ok || err != nil || v.num != 5 {
 		t.Fatalf("spill result %v, used %t, err %v", v, ok, err)
 	}
-	if ok, err := b.outputs[0].fold(a, node, 7, m); !ok || err == nil || err != slot.err {
+	if ok, err := b.outputs[0].fold(a, node, 7, m, nil); !ok || err == nil || err != slot.err {
 		t.Fatalf("expected selected prefix error: used %t, err %v", ok, err)
 	}
 }
@@ -175,10 +175,10 @@ func TestHostFoldComposedInteger(t *testing.T) {
 		t.Fatal("expected a typed prefix and a boxed prefix in one expression")
 	}
 	a := &acc{plan: planSumInt}
-	if ok, err := b.outputs[0].fold(a, node, 0, m); ok || err != nil || m.Accrued != 0 || b.ready(l) == nil {
+	if ok, err := b.outputs[0].fold(a, node, 0, m, nil); ok || err != nil || m.Accrued != 0 || b.ready(l) == nil {
 		t.Fatal("strict miss consumed its sibling or charged the expression")
 	}
-	if ok, err := b.outputs[0].fold(a, node, 1, m); !ok || err != nil || a.sumInt != 30 {
+	if ok, err := b.outputs[0].fold(a, node, 1, m, nil); !ok || err != nil || a.sumInt != 30 {
 		t.Fatalf("composed SUM: used %t, err %v, result %d", ok, err, a.sumInt)
 	}
 	if want := typed.cost + boxed.cost + operatorCost(opAdd.catalogName()) + operatorCost(opMul.catalogName()); m.Accrued != want || lifetime != want {
@@ -196,10 +196,61 @@ func TestHostFoldComposedInteger(t *testing.T) {
 	}
 	b.setInput(1, nil, node, 2, env, m)
 	before := m.Accrued
-	if ok, err := b.outputs[0].fold(a, node, 1, m); !ok || err == nil || err.(*EngineError).Code() != "22012" {
+	if ok, err := b.outputs[0].fold(a, node, 1, m, nil); !ok || err == nil || err.(*EngineError).Code() != "22012" {
 		t.Fatalf("expected a division error, got %v", err)
 	}
 	if m.Accrued != before+want || lifetime != m.Accrued || b.ready(r) == nil {
 		t.Fatal("an arithmetic failure consumed or charged its right sibling")
+	}
+}
+
+// Only the internal meters distinguish one debit per run from per-row
+// charges. An error settles the reached prefix, including the failed call.
+func TestHostFoldRun(t *testing.T) {
+	t.Parallel()
+	sig := scalarSig(scalarInt64)
+	hf := &hostFuncEntry{result: sig, cost: 3, strict: true, laneKernel: func(_ *HostContext, args []Lane, out *LaneOut) error {
+		copy(out.Int64, args[0].Int64)
+		return &LaneError{Row: 2, Err: newError(DataException, "prefix")}
+	}}
+	hf.laneArgs, hf.laneResult, _ = resolveLaneForms("identity", []hostSigType{sig}, sig)
+	call := &rExpr{kind: reHostFunc, hostFn: hf, result: scalarInt64, hostArgs: []hostSigType{sig}, sargs: []*rExpr{{kind: reColumn}}}
+	specs := []aggSpec{{plan: planSumDecimal, operand: call}}
+	cols := []colType{sig.colType()}
+	env := &evalEnv{exec: &engine{session: sessionState{env: &Environment{}}}}
+	b := newFoldBatch(nil, specs, nil, cols, env)
+	node := &pnode{vals: []storedRow{{IntValue(12345)}, {IntValue(2)}, {IntValue(3)}, {IntValue(4)}}}
+	var lifetime, foldLive int64
+	m := &costMeter{Limit: 10000, lifetimeTotal: &lifetime, lifetimeLimit: 20000}
+	b.setInput(0, nil, node, 4, env, m)
+	run := hostFoldRun{bound: b.foldBound(specs, cols, nil, false)}
+	m.lifetimeLimit = run.bound * 3
+	run.start(b, 0, 1, m)
+	if run.bound == 0 || run.end != 0 {
+		t.Fatal("a tight shared limit must keep the normal checks")
+	}
+	m.lifetimeLimit++
+	run.start(b, 0, 255, m)
+	if run.end != 2 {
+		t.Fatal("a new leaf must still respect the global scan checkpoint")
+	}
+	run.settle(m, &foldLive)
+	run.start(b, 0, 1, m)
+	if run.end != 3 {
+		t.Fatal("a run must stop at the prefetched failure")
+	}
+	a := &acc{plan: planSumDecimal}
+	for i := range run.end {
+		if !b.foldReady(i) {
+			t.Fatal("missing prefetched result")
+		}
+		used, err := b.outputs[0].fold(a, node, i, m, &run.fold)
+		if !used || (err != nil) != (i == 2) || m.Accrued != 0 || lifetime != 0 {
+			t.Fatalf("row %d: used %t, err %v, cost %d, lifetime %d", i, used, err, m.Accrued, lifetime)
+		}
+	}
+	run.settle(m, &foldLive)
+	if want := 3*hf.cost + 2*costs.DecimalWork; foldLive != want || m.Accrued != want || lifetime != want || run.end != 0 {
+		t.Fatalf("fold %d, statement %d, lifetime %d, want %d", foldLive, m.Accrued, lifetime, want)
 	}
 }
