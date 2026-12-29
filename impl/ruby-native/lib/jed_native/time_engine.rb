@@ -19,6 +19,18 @@ module JedNative
       super
     end
 
+    # EXTRACT's field is checked against its source type while resolving (grammar.md §50); date_part's
+    # unit is a value, read per row.
+    EXTRACT_SAMPLES = {
+      'date' => DateValue.new(0), 'time' => TimeValue.new(0), 'interval' => IntervalValue.new(0, 0, 0), 'timestamp' => TimestampValue.new(0)
+    }.freeze
+
+    def validate_extract_field(args)
+      field, source = args
+      sample = EXTRACT_SAMPLES[source.type]
+      Functions.call('extract', [field.value, sample]) if sample && field.kind == :literal
+    end
+
     def binary_type(op, left, right)
       if %w[+ - * / %].include?(op) && [left, right].include?('time')
         return 'interval' if op == '-' && left == 'time' && right == 'time'

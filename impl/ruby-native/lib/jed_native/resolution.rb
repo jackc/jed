@@ -28,6 +28,8 @@ module JedNative
         high = { kind: :binary, op: '<=', left: left, right: node[:high] || node[:upper] }
         body = { kind: :binary, op: 'and', left: low, right: high }
         return compile(node[:negated] ? { kind: :unary, op: 'not', expr: body } : body, columns)
+      elsif node[:kind] == :cast
+        reject_range_array(Types.normalize(node[:type]))
       end
       expression = super
       case expression.kind
@@ -140,7 +142,7 @@ module JedNative
       end
       if expression.kind == :cast && expression.extra&.dig(:type_mod)
         charge_checked
-        value = cast_value(evaluate(expression.args.first, row, group), expression.type, source_type: expression.args.first.type)
+        value = runtime_cast(evaluate(expression.args.first, row, group), expression.type, expression.args.first.type)
         source = expression.args.first.type
         if !constant_expression?(expression) && expression.type == 'text' && (source.end_with?('[]') || %w[bytea jsonb].include?(source))
           charge_checked(LogicalMemory.payload(value, expression.type))
@@ -239,19 +241,62 @@ module JedNative
       source = arg.type
       return if source == target || %w[unknown null record].include?(source) || arg.kind == :param
       return if source == 'text' && arg.kind == :literal && arg.extra&.dig(:untyped)
+
       from, to = source.delete_suffix('[]'), target.delete_suffix('[]')
-      builtins = TypeDirectory::PRELOADED
-      return unless (builtins.key?(from) || Types::RANGES.key?(from)) && (builtins.key?(to) || Types::RANGES.key?(to))
-      if target.end_with?('[]') != source.end_with?('[]')
-        return if source == 'text' || target == 'text'
+      return unless [from, to].all? { |type| TypeDirectory::PRELOADED.key?(type) || Types::RANGES.key?(type) || composite_type?(type) }
+
+      arrays = source.end_with?('[]') && target.end_with?('[]')
+      if arrays
+        return if from == to || element_castable?(from, to)
+
+        deferred = composite_type?(from) || composite_type?(to) || FunctionCatalog::CAST_MODES.key?([from, to])
+      elsif source.end_with?('[]')
+        return if STRING_CAST_TYPES.include?(target)
+      elsif target.end_with?('[]')
+        return if source == 'text'
+      elsif composite_type?(from) || composite_type?(to)
+        return if source == 'text' || STRING_CAST_TYPES.include?(target)
       else
-        return if from == to || FunctionCatalog::CAST_MODES.key?([from, to])
-        return if Types::RANGES.key?(from) && to == 'text'
-        deferred = from == 'bytea' && Types::INTEGER_BITS.key?(to) || to == 'bytea' && Types::INTEGER_BITS.key?(from) ||
-                   from == 'jsonb' && %w[boolean i16 i32 i64 decimal f32 f64].include?(to) || from == 'text' && Types::RANGES.key?(to)
-        raise Error.new('0A000', "cast from #{source} to #{target} is not implemented") if deferred
+        return if FunctionCatalog::CAST_MODES.key?([from, to])
       end
-      raise Error.new('42846', "cannot cast type #{source} to #{target}")
+      source, target = from, to if arrays
+      if deferred || postgresql_cast_unbuilt?(source, target)
+        raise Error.new('0A000', "casting #{arg.type} to #{expression_type_name(target, arrays)} is not supported yet")
+      end
+      raise Error.new('42846', "cannot cast type #{arg.type} to #{expression_type_name(target, arrays)}")
+    end
+
+    # A range type has no array type.
+    def reject_range_array(type)
+      return unless type.end_with?('[]') && Types::RANGES.key?(type.delete_suffix('[]'))
+
+      raise Error.new('42704', "type does not exist: #{type.delete_suffix('[]')}")
+    end
+
+    STRING_CAST_TYPES = %w[text bpchar].freeze
+    NUMERIC_CAST_TYPES = %w[i16 i32 i64 decimal f32 f64].freeze
+    JSON_CAST_TYPES = %w[json jsonb jsonpath].freeze
+
+    def composite_type?(type) = @types.key?(type) && !@enums.key?(type) && !host_type(type)
+
+    def expression_type_name(type, array) = array ? "#{type}[]" : type
+
+    # The element pairs an array cast runs (array.md §7); any other pair with a scalar cast is a
+    # deferral.
+    def element_castable?(from, to)
+      return false if composite_type?(from) || composite_type?(to) || Types::RANGES.key?(from) || Types::RANGES.key?(to)
+      return !JSON_CAST_TYPES.include?(from) if STRING_CAST_TYPES.include?(to)
+      return true if NUMERIC_CAST_TYPES.include?(from) && NUMERIC_CAST_TYPES.include?(to)
+      return NUMERIC_CAST_TYPES.include?(to) || %w[boolean uuid].include?(to) if STRING_CAST_TYPES.include?(from)
+
+      [%w[boolean i32], %w[i32 boolean], %w[uuid bytea], %w[bytea uuid]].include?([from, to])
+    end
+
+    # PostgreSQL has these casts and jed has not built them: 0A000, not a missing cast.
+    def postgresql_cast_unbuilt?(source, target)
+      STRING_CAST_TYPES.include?(source) && !composite_type?(target) || STRING_CAST_TYPES.include?(target) ||
+        source == 'bytea' && Types::INTEGER_BITS.key?(target) || target == 'bytea' && Types::INTEGER_BITS.key?(source) ||
+        source == 'jsonb' && (target == 'boolean' || NUMERIC_CAST_TYPES.include?(target))
     end
 
     def validate_comparison(left, right)

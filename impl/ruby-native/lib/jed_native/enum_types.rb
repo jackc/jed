@@ -381,14 +381,13 @@ module JedNative
       source_enum = @enums.key?(source) || @enums.key?(element.(source).to_s)
       return unless target_enum || source_enum
 
-      return if target == 'text' || (source == 'text' && target_enum)
+      return if %w[text bpchar].include?(target) || (source == 'text' && target_enum)
       if element.(target) || element.(source)
         return if element.(target) && element.(source) &&
                   [[element.(source), element.(target)]].all? { |s, t| (@enums.key?(t) && s == 'text') || (@enums.key?(s) && t == 'text') }
-      elsif target_enum
-        return if source == 'text'
-      elsif target == 'text'
-        return
+      end
+      if [source, target].any? { |type| type.delete_suffix('[]') == 'bpchar' }
+        raise Error.new('0A000', "casting #{source} to #{target} is not supported yet")
       end
       raise Error.new('42846', "cannot cast type #{source} to #{target}")
     end
@@ -455,6 +454,15 @@ module JedNative
       when :array
         enum_adapt_literals(expression.args, type.delete_suffix('[]')) if type.end_with?('[]')
       end
+    end
+
+    # An enum array concatenates with itself and with values of its enum.
+    def enum_check_concatenation(left, right)
+      element = [left, right].map { |arg| arg.type.delete_suffix('[]') }.find { |type| @enums.key?(type) }
+      return unless element
+      return if [left, right].all? { |arg| [element, "#{element}[]", 'unknown', 'null'].include?(arg.type) || site_bare_literal?(arg) }
+
+      raise Error.new('42883', "operator does not exist: #{left.type} || #{right.type}")
     end
 
     def enum_adapt_literals(args, type)

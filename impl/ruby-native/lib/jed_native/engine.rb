@@ -318,7 +318,8 @@ module JedNative
       source_type = source&.type || Types.infer(value)
       literal = source && %i[literal param].include?(source.kind)
       numeric = %w[i16 i32 i64 decimal f32 f64]
-      unless source_type == target || literal || source_type == 'record' || (source_type.end_with?('[]') && target.end_with?('[]')) || (numeric.include?(source_type) && numeric.include?(target)) || %w[null unknown].include?(source_type) || source_type == 'jsonb' && target == 'json'
+      unless source_type == target || literal || source_type == 'record' || (source_type.end_with?('[]') && target.end_with?('[]')) || (numeric.include?(source_type) && numeric.include?(target)) || %w[null unknown].include?(source_type) || source_type == 'jsonb' && target == 'json' ||
+             source_type == 'bpchar' && target == 'text'
         raise Error.new('42804', "cannot assign #{source_type} to #{target}")
       end
       if value.nil?
@@ -341,6 +342,7 @@ module JedNative
     def validate_type(type, modifier = nil)
       scalar = %w[i16 i32 i64 f32 f64 decimal boolean text bpchar bytea uuid date time timestamp timestamptz interval json jsonb jsonpath]
       if type.end_with?('[]')
+        reject_range_array(type)
         validate_type(type[0...-2])
       elsif !scalar.include?(type) && !Types::RANGES.key?(type) && !@types.key?(type)
         raise Error.new('42704', "type #{type} does not exist")
@@ -1133,7 +1135,7 @@ module JedNative
     def select_values(stmt)
       compiled = stmt[:rows].map { |row| row.map { |e| compile(e, []) } }
       width = compiled.first&.length || 0
-      raise Error.new('42601', 'VALUES width mismatch') unless compiled.all? { |row| row.length == width }
+      raise Error.new('42601', 'VALUES lists must all be the same length') unless compiled.all? { |row| row.length == width }
       columns = width.times.map do |i|
         type = compiled.map { |row| row[i].type }.reduce('unknown') { |a, b| common_type(a, b) }
         { name: "column#{i + 1}", type: type }
@@ -1281,7 +1283,7 @@ module JedNative
       return false unless stmt.is_a?(Hash) && stmt[:kind] == :select && !stmt[:group_by]&.any? && !stmt[:distinct]
       item = stmt[:columns]&.[](index)
       expr = item && item[:expr]
-      expr.is_a?(Hash) && expr[:kind] == :literal && expr[:untyped] && expr[:value].is_a?(String) &&
+      Types.untyped_string?(expr) &&
         stmt[:columns].none? { |column| column[:expr].is_a?(Hash) && column[:expr][:kind] == :star }
     end
 
@@ -1425,7 +1427,7 @@ module JedNative
         type = case name
         when 'count' then 'i64'
         when 'sum' then %w[i16 i32].include?(args[0]&.type) ? 'i64' : (args[0]&.type == 'i64' ? 'decimal' : args[0]&.type)
-        when 'avg' then %w[f32 f64].include?(args[0]&.type) ? 'f64' : 'decimal'
+        when 'avg' then %w[f32 f64].include?(args[0]&.type) ? args[0].type : 'decimal'
         when 'min', 'max' then args[0]&.type
         when 'nextval', 'currval', 'setval', 'lastval' then 'i64'
         when 'coalesce', 'greatest', 'least', 'nullif'
@@ -1445,6 +1447,7 @@ module JedNative
         else Functions.return_type(name, args.map(&:type))
         end
         extra = node.merge(filter_expr: compile_boolean_value(node[:filter], columns))
+        validate_extract_field(args) if name == 'extract'
         Expression.new(kind: kind, type: type || 'unknown', value: name, args: args, extra: extra)
       when :case
         operand = node[:operand] ? compile(node[:operand], columns) : nil
@@ -1496,7 +1499,7 @@ module JedNative
       when :param then expr.extra&.dig(:context_type) ? cast_value(@params[expr.value], expr.type) : @params[expr.value]
       when :cast
         charge_checked
-        cast_value(evaluate(expr.args[0], row, group), expr.type, source_type: expr.args[0].type)
+        runtime_cast(evaluate(expr.args[0], row, group), expr.type, expr.args[0].type)
       when :unary
         charge_checked
         value = evaluate(expr.args[0], row, group)

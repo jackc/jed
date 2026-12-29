@@ -33,7 +33,7 @@ module JedNative
           end
           return Expression.new(kind: :composite_construct, type: target, args: args)
         end
-        if @types[target] && (source_type == 'record' || @types[source_type] && source_type != target) || (@types[source_type] || source_type == 'record') && !(@types[target] || target == 'text' || target == source_type)
+        if @types[target] && (source_type == 'record' || @types[source_type] && source_type != target) || (@types[source_type] || source_type == 'record') && !(@types[target] || %w[text bpchar].include?(target) || target == source_type)
           raise Error.new('42846', 'composite cast is not supported for these types')
         end
         if @types[target] && child[:kind] == :literal && child[:value].is_a?(String)
@@ -58,7 +58,7 @@ module JedNative
         values = expression.args.map { |argument| evaluate(argument, row, group) }
         return CompositeValue.new(values, type_name: expression.type, field_names: @types[expression.type].map { |field| field[:name] })
       elsif expression.kind == :row
-        charge_checked
+        charge_checked unless @native_literal_container
         return CompositeValue.new(expression.args.map { |argument| evaluate(argument, row, group) })
       elsif expression.kind == :unary && %w[is\ null is\ not\ null].include?(expression.value) && (@types[expression.args[0].type] || expression.args[0].type == 'record')
         charge_checked
@@ -129,6 +129,8 @@ module JedNative
           validate_record_fields(record, @types[named.type].map { |field| field[:type] })
           record.type = named.type
         elsif record.kind == :literal && record.extra&.dig(:untyped) && !record.value.nil? && !record.value.is_a?(String) && !@types[record.type]
+          raise Error.new('42883', "operator does not exist: #{left.type} #{operator} #{right.type}") unless Resolution::COMPARISONS.include?(operator)
+
           raise Error.new('42804', 'composite and scalar are not comparable')
         end
       end

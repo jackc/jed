@@ -24,8 +24,8 @@ module JedNative
       if name == 'timezone'
         return nil if args.any?(&:nil?)
         zone, value = args
-        return TimestampValue.new(value.micros, zoned: !value.zoned) if value.micros.is_a?(Float)
         context.charge_checked
+        return TimestampValue.new(value.micros, zoned: !value.zoned) if value.micros.is_a?(Float)
         resolved = context.resolve_timezone(zone)
         micros = value.zoned ? resolved.instant_to_local(value.micros) : resolved.local_to_instant(value.micros)
         return TimestampValue.new(micros, zoned: !value.zoned)
@@ -56,7 +56,6 @@ module JedNative
         context.charge_checked
         wall = TimestampValue.new(zone.instant_to_local(value.micros))
         truncated = super(name, [unit, wall], context: context, arg_types: ['text', 'timestamp'])
-        context.charge_checked
         return TimestampValue.new(zone.local_to_instant(truncated.micros), zoned: true)
       elsif %w[extract date_part].include?(name) && args[1].is_a?(TimestampValue) && args[1].zoned
         return nil if args.any?(&:nil?)
@@ -103,13 +102,19 @@ module JedNative
       result
     end
 
-    def compile(node, columns)
-      previous = @timezone_literal
-      @timezone_literal = true if node[:kind] == :cast && node.dig(:expr, :kind) == :literal && node.dig(:expr, :value).is_a?(String)
-      super
-    ensure
-      @timezone_literal = previous
+    # A cast evaluated for a row. Text without an offset is read in the session zone and charges
+    # that lookup; a literal read while resolving or assigning charges nothing (timezones.md §9.3).
+    def runtime_cast(value, type, source)
+      return cast_value(value, type, source_type: source) unless type == 'timestamptz' && source == 'text'
+
+      begin
+        @zone_metered = true
+        cast_value(value, type, source_type: source)
+      ensure
+        @zone_metered = false
+      end
     end
+
     def timezone = @timezone || 'UTC'
     def timezone=(name)
       resolve_timezone(name)
@@ -201,7 +206,7 @@ module JedNative
         text = DatetimeText.new(value, 'timestamptz')
         parsed = TimestampValue.parse(text, zoned: true)
         return parsed if text.offset
-        charge_checked if source_type == 'text' && !@timezone_literal
+        charge_checked if @zone_metered
         return TimestampValue.new(local_to_instant(parsed.micros), zoned: true)
       elsif type == 'timestamptz' && value.is_a?(DateValue)
         return TimestampValue.new(value.days, zoned: true) if value.days.is_a?(Float)

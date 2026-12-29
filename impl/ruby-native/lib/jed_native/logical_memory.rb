@@ -91,7 +91,12 @@ module JedNative
     private
 
     def literal_container?(expression)
-      %i[literal param].include?(expression.kind) || %i[array row].include?(expression.kind) && expression.args.all? { |arg| literal_container?(arg) }
+      return true if %i[literal param].include?(expression.kind)
+      return false unless %i[array row].include?(expression.kind)
+      # A ROW is free only over fields written as literals; an ARRAY's folded elements are constants.
+      return false if expression.kind == :row && expression.args.any? { |arg| arg.extra.is_a?(Hash) && arg.extra[:folded_from] }
+
+      expression.args.all? { |arg| literal_container?(arg) }
     end
   end
   Engine.prepend(ScalarGrowth)
