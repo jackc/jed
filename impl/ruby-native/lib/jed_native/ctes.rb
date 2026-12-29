@@ -559,54 +559,19 @@ module JedNative
         @tables[name] = working
         return
       end
-      if working[:rows].is_a?(PagedRows) || working[:rows].is_a?(PendingRows)
-        rows = working[:rows].is_a?(PendingRows) ? working[:rows].dup : PendingRows.new(working)
-        next_id = working[:next_rowid]
-        changes.each do |old_row, new_row|
-          if old_row
-            if old_row.is_a?(PagedRow)
-              rows.replace(old_row, new_row)
-            else
-              key = query_memory_storage_key(before, old_row, before[:rows].rowid_for(old_row), statistics_codec)
-              original = rows.base_table[:rows].point(key)
-              rows.replace(original, new_row) if original
-            end
-          else
-            rows.append(new_row, next_id)
-            next_id += 1
-          end
-        end
-        result = @tables[name].merge(rows: rows, rowids: rows.rowids, next_rowid: next_id)
-        validate_rows(result.merge(constraints: result[:constraints].reject { |constraint| constraint[:kind] == :check }), rows)
-        @tables[name] = result
-        @cte_working_tables = @tables
-        return
-      end
-      rows, rowids = working[:rows].dup, working[:rowids].dup
+      rows = pending_rows(working)
       next_id = working[:next_rowid]
-      before_ids = before[:rows].each_with_index.to_h { |row, index| [row.object_id, before[:rowids][index]] }
       changes.each do |old_row, new_row|
         if old_row
-          id = before_ids.fetch(old_row.object_id)
-          index = rowids.index(id)
-          if new_row
-            if index
-              rows[index] = new_row
-            else
-              rows << new_row
-              rowids << id
-            end
-          elsif index
-            rows.delete_at(index)
-            rowids.delete_at(index)
-          end
+          key = before[:rows].is_a?(PendingRows) ? before[:rows].storage_key(old_row) : stored_row_key(before, old_row)
+          original = rows.stored(key)
+          rows.replace(original, new_row) if original
         else
-          rows << new_row
-          rowids << next_id
+          rows.append(new_row, next_id)
           next_id += 1
         end
       end
-      result = @tables[name].merge(rows: rows, rowids: rowids, next_rowid: next_id)
+      result = @tables[name].merge(rows: rows, rowids: rows.rowids, next_rowid: next_id)
       validate_rows(result.merge(constraints: result[:constraints].reject { |constraint| constraint[:kind] == :check }), rows)
       @tables[name] = result
       @cte_working_tables = @tables

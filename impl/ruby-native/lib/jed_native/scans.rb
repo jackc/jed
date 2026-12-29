@@ -54,7 +54,7 @@ module JedNative
             charge((stored.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH)
             charge_scan_payload(stored, [ordinal])
           end
-          output << stored[:rows][ordinal]
+          output << storage_row(stored, ordinal)
         end
       end
       @native_stream_scan ? iterator : iterator.to_a

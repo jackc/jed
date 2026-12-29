@@ -13,14 +13,14 @@ module JedNative
       def moved? = old_key != new_key
     end
 
-    # The private trees of a table this statement has written. `writes` lists every written row in order.
+    # The private trees of a table this statement has written.
     class StagedTable
       attr_accessor :primary
-      attr_reader :base, :indexes, :writes
+      attr_reader :base, :indexes
       # `current`: the base's trees hold its rows. Otherwise a TRUNCATE or REFRESH emptied the table
       # earlier in the statement.
       def initialize(base, current)
-        @base, @indexes, @writes, @current = base, {}, [], current
+        @base, @indexes, @current = base, {}, current
         @primary = base[:native_primary_tree] if current
       end
 
@@ -53,7 +53,7 @@ module JedNative
       capacity = storage_capacity(table)
       shape = table.slice(:name, :columns, :constraints)
       primary = primary_ordinals(table)
-      rowid_of = primary.empty? && changes.any?(&:first) ? existing_rowids(table, codec) : nil
+      rowid_of = existing_rowids(table) if primary.empty?
       next_id = primary.empty? && changes.any? { |before, _| before.nil? } ? next_written_rowid(table) : 0
       changes.map do |before, after|
         rowid = 0
@@ -84,12 +84,10 @@ module JedNative
     end
 
     # Row → rowid for the stored rows of a table without a primary key.
-    def existing_rowids(table, codec)
+    def existing_rowids(table)
       rows = table[:rows]
       return ->(row) { rows.rowid_for(row) } if rows.is_a?(PendingRows)
-      return ->(row) { codec.decode_int(8, row.storage_key) } if rows.is_a?(PagedRows)
-      positions = rows.each_with_index.to_h { |row, index| [row.object_id, index] }
-      ->(row) { table[:rowids][positions.fetch(row.object_id)] }
+      ->(row) { stored_rowid(stored_row_key(table, row)) }
     end
 
     # A record's bytes with its out-of-line values (memory.md §7).
@@ -112,7 +110,6 @@ module JedNative
       return if writes.empty?
       if @tables.dig(table[:name], :native_primary_metadata) || table[:native_primary_metadata]
         staged = @staged_tables[table[:name]] ||= StagedTable.new(table, trees_hold_rows?(table))
-        staged.writes.concat(writes)
         stage_table_rows(staged, table, writes, operation)
         staged_index_metadata(staged.base).each { |name, metadata| stage_index_writes(staged, table, name, metadata, writes, operation) }
       elsif !table[:temporary]
@@ -161,8 +158,7 @@ module JedNative
     end
 
     def trees_hold_rows?(table)
-      return true if table[:native_paged_rows].equal?(table[:rows]) || table[:native_page_signature]&.first == table[:rows].object_id
-      return true if table[:rows].is_a?(PendingRows)
+      return true if trees_current?(table) || table[:rows].is_a?(PendingRows)
       raise Error.new('XX001', 'a written table has no tree') unless table[:rows].empty?
       false
     end
@@ -218,8 +214,7 @@ module JedNative
       if metadata[:kind] == 'gist'
         moves = index_moves(writes) { |row, key| gist_index_entry(staged.base, metadata, row, key) }
         return if moves.empty?
-        root = staged.indexes.key?(name) ? staged.indexes[name][:tree] : staged.index_root(name, metadata)
-        staged.indexes[name] = stage_gist_writes(table, name, metadata.merge(tree: root), moves, operation)
+        staged.indexes[name] = stage_gist_writes(table, name, metadata.merge(tree: staged.index_root(name, metadata)), moves, operation)
         return
       end
       gin = metadata[:kind] == 'gin'
@@ -340,7 +335,7 @@ module JedNative
           staged.call(action, bound, key)
         end
       end
-      gist_profile(codec, tree, operations)
+      tree unless tree.nil? || codec.gist_empty_node?(tree)
     end
 
     def edit_gist_path(codec, operations, tree, capacity, action, bound, key)
@@ -364,19 +359,6 @@ module JedNative
       end
     ensure
       query_memory_release(visited)
-    end
-
-    def gist_profile(codec, tree, operations)
-      tree = nil if tree && codec.gist_empty_node?(tree)
-      count = height = 0
-      walk = lambda do |node, depth|
-        next if !node || node.is_a?(PagedGistNode)
-        count += 1
-        height = [height, depth].max
-        node[:children].each { |_, child| walk.call(child, depth + 1) } unless node[:leaf]
-      end
-      walk.call(tree, 1)
-      { tree: tree, node_count: count, height: height, opclasses: operations }
     end
   end
   Engine.prepend(TableWrites)

@@ -67,20 +67,21 @@ module JedNative
   # immutable and can still serve pinned readers while this overlay is staged.
   class PendingRows
     include Enumerable
-    attr_reader :base_table, :changes, :additions
+    attr_reader :base_table
 
-    def initialize(table)
-      @base_table, @base = table, table[:rows]
-      @changes, @additions = {}, []
-      @replacement_keys = {}.compare_by_identity
+    # `engine` keys the rows of a resident table, which do not carry their storage keys.
+    def initialize(table, engine)
+      @base_table, @base, @engine = table, table[:rows], engine
+      @keyed = table[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
+      # Stored key => the row that took its place, or nil; and each such row => that stored key.
+      @changes, @replaced = {}, {}.compare_by_identity
+      # New row => its rowid.
+      @additions = {}.compare_by_identity
     end
 
-    def dup
-      copy = super
-      copy.instance_variable_set(:@changes, @changes.dup)
-      copy.instance_variable_set(:@additions, @additions.map(&:dup))
-      copy.instance_variable_set(:@replacement_keys, @replacement_keys.dup)
-      copy
+    def initialize_copy(source)
+      super
+      @changes, @replaced, @additions = @changes.dup, @replaced.dup, @additions.dup
     end
 
     def length = @base.length - @changes.count { |_, row| row.nil? } + @additions.length
@@ -88,60 +89,78 @@ module JedNative
     def empty? = length.zero?
     def each
       return enum_for(:each) unless block_given?
-      @base.each do |row|
-        key = row.storage_key
+      each_stored do |key, row|
         row = @changes.fetch(key, row)
         yield row if row
       end
-      @additions.each { |row, _| yield row }
+      @additions.each_key { |row| yield row }
       self
     end
     def each_unchanged
       return enum_for(:each_unchanged) unless block_given?
-      @base.each { |row| yield row unless @changes.key?(row.storage_key) }
+      each_stored { |key, row| yield row unless @changes.key?(key) }
     end
-    def changed_rows = @changes.values.compact + @additions.map(&:first)
-    def [](index)
-      each_with_index { |row, position| return row if position == index }
-      nil
-    end
-    def []=(index, replacement)
-      replace(self[index], replacement)
-    end
+    def changed_rows = @changes.values.compact + @additions.keys
+    # Whether the statement writes the row stored under `key`.
+    def changed?(key) = @changes.key?(key)
+    # The row stored under `key` before the statement.
+    def stored(key) = @engine.stored_point(@base_table, key)
+    def [](index) = each_with_index { |row, position| return row if position == index } && nil
+
     def replace(row, replacement)
-      key = row.is_a?(PagedRow) ? row.storage_key : @replacement_keys[row]
-      if key
-        @changes[key] = replacement
-        @replacement_keys[replacement] = key if replacement
+      if (rowid = @additions.delete(row))
+        @additions[replacement] = rowid if replacement
       else
-        index = @additions.index { |item, _| item.equal?(row) }
-        raise IndexError, 'pending row is absent' unless index
-        replacement ? @additions[index][0] = replacement : @additions.delete_at(index)
+        key = stored_key(row)
+        @changes[key] = replacement
+        @replaced[replacement] = key if replacement
       end
       replacement
     end
     def append(row, rowid)
-      @additions << [row, rowid]
+      @additions[row] = rowid
       self
     end
-    def each_change
-      return enum_for(:each_change) unless block_given?
-      codec = @base.pool.codec
-      keyed = @base_table[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
-      @changes.each { |key, after| yield @base.point(key), after, keyed ? 0 : codec.decode_int(8, key) }
-      @additions.each { |row, rowid| yield nil, row, rowid }
+
+    # The storage key of a row the statement sees.
+    def storage_key(row)
+      return stored_key(row) unless @additions.key?(row) || @keyed && @replaced.key?(row)
+      @engine.written_storage_key(@base_table, row, @additions[row] || 0)
     end
+
+    # What the statement leaves under each storage key it touches: [key, row or nil], ascending.
+    def edits
+      edits = @changes.transform_values { nil }
+      @changes.each { |key, row| edits[@keyed ? @engine.written_storage_key(@base_table, row, 0) : key] = row if row }
+      @additions.each { |row, rowid| edits[@engine.written_storage_key(@base_table, row, rowid)] = row }
+      edits.sort_by(&:first)
+    end
+
+    # Every row the statement leaves with its storage key, ascending.
+    def entries_by_key
+      kept = []
+      each_stored { |key, row| kept << [key, row].freeze unless @changes.key?(key) }
+      kept.concat(edits.select(&:last)).sort_by(&:first)
+    end
+
     def rowids
       PageSequence.new(-> { length }, ->(index) { rowid_for(self[index]) },
         ->(&block) { each { |row| block.call(rowid_for(row)) } })
     end
     def rowid_for(row)
-      return 0 if @base_table[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
-      key = row.is_a?(PagedRow) ? row.storage_key : @replacement_keys[row]
-      return @base.pool.codec.decode_int(8, key) if key
-      @additions.find { |item, _| item.equal?(row) }&.last
+      return 0 if @keyed
+      @additions[row] || @engine.stored_rowid(stored_key(row))
     end
     def +(rows) = to_a + rows.to_a
+
+    private
+
+    def stored_key(row) = @replaced[row] || @engine.stored_row_key(@base_table, row)
+
+    def each_stored
+      return @base.each { |row| yield row.storage_key, row } if @base.is_a?(PagedRows)
+      @engine.resident_entries(@base_table).each { |key, row| yield key, row }
+    end
   end
 
   # New leaves use the same cursor interface as decoded file leaves, but their

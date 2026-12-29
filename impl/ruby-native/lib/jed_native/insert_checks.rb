@@ -5,14 +5,10 @@ module JedNative
   # candidate's primary key and unique indexes before the next candidate is
   # built, and its foreign keys before the statement pays for its writes.
   module InsertChecks
-    # One probe per unique key of a table. Its +admit+ raises 23505 when a
+    # One probe per unique key of a table. Calling it raises 23505 when a
     # candidate repeats the key of a stored row or of an earlier candidate.
     def unique_key_probes(table)
       unique_key_specs(table).map { |spec| unique_key_probe(table, spec) }
-    end
-
-    def close_unique_keys(probes)
-      probes.each { |probe| probe.seen.close if probe.seen.is_a?(SpillStateMap) }
     end
 
     # The foreign keys of the rows a statement writes, against the +rows+ it
@@ -20,7 +16,7 @@ module JedNative
     def check_written_references(table, rows, changes)
       foreign = table[:constraints].select { |constraint| constraint[:kind] == :foreign_key }
       return if foreign.empty?
-      return @foreign_key_checks[table[:name]] = true if @cte_mutation
+      return if @cte_mutation
       columns = table_columns(table)
       stored = table.merge(rows: rows)
       foreign.sort_by { |constraint| constraint[:name].to_s.b }.each do |constraint|
@@ -35,7 +31,6 @@ module JedNative
     private
 
     UniqueKeySpec = Struct.new(:primary, :name, :ordinals, :expressions, :predicate)
-    UniqueKeyProbe = Struct.new(:admit, :seen)
 
     def unique_key_specs(table)
       columns = table_columns(table)
@@ -53,32 +48,18 @@ module JedNative
       specs.sort_by { |spec| [spec.primary ? 0 : 1, spec.name.b] }
     end
 
-    # A table on disk is probed by key where an index holds it. Otherwise the
-    # stored keys are collected once.
     def unique_key_probe(table, spec)
-      stored = table[:rows]
-      if spec.ordinals && stored.is_a?(PagedRows)
-        seen = {}
-        admit = lambda do |row|
-          key = unique_key(spec, row) or next
-          encoded = paged_constraint_key(table, spec.ordinals, key)
-          raise Error.new('23505', 'duplicate key') if seen.key?(encoded) ||
-                                                       paged_key_exists?(table, stored, spec.ordinals, key, index_name: spec.primary ? nil : spec.name)
-          seen[encoded] = true
+      index = spec.name unless spec.primary
+      raise Error.new('XX001', "key #{spec.name} has no index") unless indexed_key?(table, index) || !table[:native_primary_metadata]
+      seen = {}
+      lambda do |row|
+        unmetered_index_entries do
+          values = unique_key(spec, row) or next
+          key = table[:native_primary_metadata] ? ordered_key(table, index, values) : grouping_key(values)
+          raise Error.new('23505', 'duplicate key') if seen.key?(key) || !stored_key_rows(table, index, values).none?
+          seen[key] = true
         end
-        return UniqueKeyProbe.new(admit, seen)
       end
-      seen = stored.is_a?(Array) ? {} : SpillStateMap.new(self)
-      add = lambda do |key|
-        next seen.insert(key) if seen.is_a?(SpillStateMap)
-        !seen.key?(key) && seen[key] = true
-      end
-      stored.each { |row| (key = unique_key(spec, row)) && add.call(grouping_key(key)) }
-      admit = lambda do |row|
-        key = unique_key(spec, row) or next
-        raise Error.new('23505', 'duplicate key') unless add.call(grouping_key(key))
-      end
-      UniqueKeyProbe.new(admit, seen)
     end
 
     # Nil when the row takes no key: a NULL part, or outside the index predicate.

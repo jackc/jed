@@ -655,41 +655,12 @@ module JedNative
 
     def merge_apply(statement, prepared, actions, view_context)
       t, return_exprs, return_columns, source_width = prepared.values_at(:t, :return_exprs, :return_columns, :source_width)
-      paged = t[:rows].is_a?(PagedRows) || t[:rows].is_a?(PendingRows)
       next_id = t[:next_rowid]
-      if paged
-        rows = t[:rows].is_a?(PendingRows) ? t[:rows].dup : PendingRows.new(t)
-        actions.each do |kind, old_row, new_row, _|
-          case kind
-          when :insert
-            rows.append(new_row, next_id)
-            next_id += 1
-          else rows.replace(old_row, new_row)
-          end
-        end
-        rowids = rows.rowids
-      else
-        positions = t[:rows].each_with_index.to_h { |row, index| [row.object_id, index] }
-        current, ids, removed = t[:rows].dup, t[:rowids].dup, {}
-        appended, appended_ids = [], []
-        actions.each do |kind, old_row, new_row, _|
-          case kind
-          when :insert
-            appended << new_row
-            appended_ids << next_id
-            next_id += 1
-          when :update then current[positions.fetch(old_row.object_id)] = new_row
-          when :delete then removed[positions.fetch(old_row.object_id)] = true
-          end
-        end
-        rows, rowids = [], []
-        current.each_with_index do |row, index|
-          next if removed[index]
-          rows << row
-          rowids << ids[index]
-        end
-        rows.concat(appended)
-        rowids.concat(appended_ids)
+      rows = pending_rows(t)
+      actions.each do |kind, old_row, new_row, _|
+        next rows.replace(old_row, new_row) unless kind == :insert
+        rows.append(new_row, next_id)
+        next_id += 1
       end
       validate_rows(t.merge(constraints: t[:constraints].reject { |constraint| %i[check foreign_key].include?(constraint[:kind]) }), rows)
       if view_context
@@ -719,7 +690,7 @@ module JedNative
         Result.new(columns: return_columns.map { |c| c[:name] }, column_types: return_columns.map { |c| c[:type] }, rows: output, rows_affected: actions.length)
       end
       unless actions.empty?
-        @tables[t[:name]] = t.merge(rows: rows, rowids: rowids, next_rowid: next_id)
+        @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids, next_rowid: next_id)
         enforce_references(t, actions.select { |kind, *| kind == :delete }.map { |_, old_row, *| [old_row, nil] }, :delete)
         enforce_references(t, actions.select { |kind, *| kind == :update }.map { |_, old_row, new_row, _| [old_row, new_row] }, :update)
         @dirty = true

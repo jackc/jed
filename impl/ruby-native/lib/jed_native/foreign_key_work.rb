@@ -29,7 +29,6 @@ module JedNative
       checked.each do |name, foreign|
         transitions = reference_transitions(parent, foreign, changes)
         next if transitions.empty?
-        @foreign_key_checks[name] = true
         remote = referenced_columns(parent, foreign)
         transitions.each { |key, _| @reverse_checks << [name, foreign[:name], parent[:name], remote, key] }
       end
@@ -44,7 +43,7 @@ module JedNative
           foreign = child[:constraints].find { |constraint| constraint[:name] == constraint_name }
           next unless foreign
           indices = remote.map { |name| parent[:columns].index { |column| column[:name] == name } }
-          next if parent[:rows].any? { |row| fk_tuple_equal?(indices.map { |index| row[index] }, key) }
+          next if holds_key?(parent, indices, key)
           fk_reverse_check(child, parent, foreign, remote, key)
         end
         @reverse_checks.clear
@@ -108,36 +107,19 @@ module JedNative
         write = :update
       end
       return if changes.empty?
-      rows, rowids = replaced_rows(child, changes)
+      rows = pending_rows(child)
+      changes.each { |before, after| rows.replace(before, after) }
       if write == :update
         validate_rows(child.merge(constraints: child[:constraints].reject { |constraint| constraint[:kind] == :check }), rows)
       end
       written = written_rows(child, changes)
       charge_row_writes(changes, written)
       stage_table_writes(child, written, write)
-      @tables[child[:name]] = child.merge(rows: rows, rowids: rowids)
+      @tables[child[:name]] = child.merge(rows: rows, rowids: rows.rowids)
       enforce_references(child, changes, write)
       guard
     ensure
       @reference_action_depth = depth if depth
-    end
-
-    def replaced_rows(table, changes)
-      if table[:rows].is_a?(PagedRows)
-        rows = PendingRows.new(table)
-        changes.each { |before, after| rows.replace(before, after) }
-        return [rows, rows.rowids]
-      end
-      replacements = {}.compare_by_identity
-      changes.each { |before, after| replacements[before] = after }
-      rows, rowids = [], []
-      table[:rows].each_with_index do |row, index|
-        row = replacements[row] if replacements.key?(row)
-        next unless row
-        rows << row
-        rowids << table[:rowids]&.dig(index)
-      end
-      [rows, rowids]
     end
 
     def fk_tuple_equal?(left, right)
@@ -184,35 +166,27 @@ module JedNative
       if path[:kind] == :primary
         prefix = primary_prefix_key(child, values)
         pages = primary_page_count(child, prefix, prefix_successor(prefix))
-        entries = child[:native_primary_entries]
+        name = nil
       else
         prefix = secondary_prefix_key(child, path[:name], values)
         pages = secondary_page_count(child, path[:name], prefix, prefix_successor(prefix))
-        entries = child[:native_secondary_indexes][path[:name]]
+        name = path[:name]
       end
-      upper = prefix_successor(prefix)
-      if child[:rows].is_a?(PagedRows)
-        name = path[:kind] == :secondary ? path[:name] : nil
-        return [pages, storage_scan_entries(child, name, lower: prefix, upper: upper).map(&:last)]
-      end
-      first = entries.bsearch_index { |entry, _| entry >= prefix } || entries.length
-      last = upper ? entries.bsearch_index { |entry, _| entry >= upper } || entries.length : entries.length
-      [pages, entries[first...last].map(&:last)]
+      [pages, stored_key_prefix_rows(child, name, prefix).to_a]
     end
 
     def fk_reverse_check(child, parent, foreign, remote, key)
       path, locals = fk_access_path(child, parent, foreign, remote)
       if path
-        pages, ordinals = fk_probe(child, path, locals, key)
+        pages, rows = fk_probe(child, path, locals, key)
         debit(pages)
-        raise Error.new('23503', 'referencing row still exists') unless ordinals.empty?
+        raise Error.new('23503', 'referencing row still exists') unless rows.empty?
       else
         debit(full_scan_pages(child))
         charge_scan_payload(child, nil, locals)
-        entries = child[:native_primary_entries] || child[:rows].each_index.map { |index| [nil, index] }
-        entries.each do |_, ordinal|
+        child[:rows].each do |row|
           charge
-          raise Error.new('23503', 'referencing row still exists') if fk_tuple_equal?(locals.map { |index| child[:rows][ordinal][index] }, key)
+          raise Error.new('23503', 'referencing row still exists') if fk_tuple_equal?(locals.map { |index| row[index] }, key)
         end
       end
     end
@@ -222,22 +196,21 @@ module JedNative
     def fk_gather(child, parent, foreign, transitions)
       path, locals = fk_access_path(child, parent, foreign, referenced_columns(parent, foreign))
       if path
-        ordinals = []
+        found_rows = []
         transitions.each do |key, _|
           pages, found = fk_probe(child, path, locals, key)
           pages += found.length * ((child.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH) if path[:kind] == :secondary
           debit(pages)
           charge_scan_payload(child, found, locals)
-          ordinals.concat(found)
+          found_rows.concat(found)
         end
-        ordinals = ordinals.uniq { |ordinal| auxiliary_row_identity(ordinal) }
-        charge_each(ordinals.length)
-        rows = fk_storage_order(child, ordinals)
+        rows = found_rows.to_h { |row| [stored_row_key(child, row), row] }.sort_by(&:first).map(&:last)
+        charge_each(rows.length)
       else
         debit(full_scan_pages(child))
         charge_scan_payload(child, nil, locals)
         charge_each(child[:rows].length)
-        rows = fk_storage_order(child, nil)
+        rows = child[:rows]
       end
       replacements = transitions.to_h
       targets = []
@@ -250,17 +223,6 @@ module JedNative
       targets
     end
 
-    def fk_storage_order(child, ordinals)
-      return ordinals.sort_by(&:storage_key) if ordinals&.first.is_a?(PagedRow)
-      return child[:rows] if !ordinals && child[:rows].is_a?(PagedRows)
-      return ordinals.map { |ordinal| child[:rows][ordinal] } if ordinals && ordinals.length < 2
-      order = child[:native_primary_entries]&.map(&:last) || child[:rows].each_index.to_a
-      if ordinals
-        wanted = ordinals.to_h { |ordinal| [ordinal, true] }
-        order = order.select { |ordinal| wanted[ordinal] }
-      end
-      order.map { |ordinal| child[:rows][ordinal] }
-    end
   end
   Engine.prepend(ForeignKeyWork)
 end

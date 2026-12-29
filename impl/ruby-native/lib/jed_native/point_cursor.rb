@@ -136,13 +136,12 @@ module JedNative
       row = point.index[@key]
       return finish unless row
       stored = @plan.table
-      ordinal = row.is_a?(PagedRow) ? row : stored[:native_row_positions]&.[](row.object_id)
-      if ordinal && stored[:native_primary_metadata]
+      if stored[:native_primary_metadata]
         selected = @plan.read.scan_columns[stored[:name]]
         units = if row.is_a?(PagedRow) && stored[:rows].is_a?(PagedRows)
                   row.storage_leaf.units(row.storage_slot, selected)
                 else
-                  @meter.primary_scan_units(stored, [ordinal], selected)
+                  @meter.primary_scan_units(stored, [row], selected)
                 end
         payload_cost = units.sum
         charge_checked(payload_cost) unless payload_cost.zero?

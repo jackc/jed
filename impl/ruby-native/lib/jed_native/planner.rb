@@ -129,6 +129,7 @@ module JedNative
 
     def statistics_storage_rows(table, codec)
       primary = primary_ordinals(table)
+      return table[:native_primary_entries] if table[:native_page_signature]&.first == table[:rows].object_id
       table[:rows].each_with_index.map { |row, index| [resident_storage_key(table, codec, row, index, primary), row] }.sort_by(&:first)
     end
 
@@ -191,10 +192,8 @@ module JedNative
       null_count, width_sum, occurrences = 0, 0, 0
       terms, pruned, oversized_terms = {}, false, false
       debit(primary_page_count(stored))
-      positions = stored[:rows].each_with_index.to_h { |row, index| [row.object_id, index] } unless stored[:rows].is_a?(PagedRows)
       rows.each_with_index do |(storage_key, row), position|
-        location = positions ? positions.fetch(row.object_id) : row
-        charge(1 + primary_scan_units(stored, [location], [ordinal]).sum)
+        charge(1 + primary_scan_units(stored, [row], [ordinal]).sum)
         value = statistics_value(type, row[ordinal])
         priority = statistics_hash(storage_key)
         if value.nil?

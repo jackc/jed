@@ -111,7 +111,7 @@ module JedNative
         unless rows
           debit(full_scan_pages(plan[:stored]))
           charge_scan_payload(plan[:stored])
-          rows = plan[:stored][:native_primary_entries].map { |_, index| plan[:stored][:rows][index] }
+          rows = plan[:stored][:rows]
         end
         if spool
           rows.each { |candidate| spool.push(candidate.to_a) }

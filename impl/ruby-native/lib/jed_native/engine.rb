@@ -813,7 +813,7 @@ module JedNative
           unless input
             debit(full_scan_pages(t))
             charge_scan_payload(t)
-            input = t[:native_primary_entries] ? t[:native_primary_entries].map { |_, index| t[:rows][index] } : t[:rows]
+            input = t[:rows]
           end
           charge_each(input.length)
           rel = Relation.new(columns: table_columns(t), rows: input)

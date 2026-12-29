@@ -84,11 +84,9 @@ module JedNative
       end
       checks = mutation_checks(t)
       generation = generation_plan(t)
-      paged = t[:rows].is_a?(PagedRows)
-      rows = paged ? PendingRows.new(t) : t[:rows].dup
-      rowids = paged ? rows.rowids : t[:rowids].dup
+      rows = pending_rows(t)
       next_id = t[:next_rowid]
-      changes, affected = [], {}
+      changes, affected = [], {}.compare_by_identity
       # A batch pays each row's write as the row is validated; a single VALUES
       # row and ON CONFLICT pay after every check (cost.md §2 "Calibration").
       per_row_write = !conflict && (source || candidates.length > 1)
@@ -104,30 +102,26 @@ module JedNative
         end
         compute_generated(t, candidate, generation)
         validate_candidate(t, candidate, checks)
-        target = conflict && conflict_row(arbiters, candidate, rows, affected)
-        if target
+        existing = conflict && conflict_row(arbiters, candidate, rows)
+        if existing
           next if conflict[:action] == :nothing
-          raise Error.new('21000', 'ON CONFLICT cannot affect a row twice') if affected[target]
-          existing = rows[target]
+          raise Error.new('21000', 'ON CONFLICT cannot affect a row twice') if affected[existing]
           validate_view_conflict_visibility(existing) if respond_to?(:validate_view_conflict_visibility, true)
           context = existing + candidate
           next if predicate && evaluate(predicate, context) != true
           replacement = apply_assignments(t, existing, context, assignments)
           validate_candidate(t, replacement, checks)
           validate_view_candidate(t, replacement) if respond_to?(:validate_view_candidate, true)
-          rows[target] = replacement
-          affected[target] = true
+          rows.replace(existing, replacement)
+          affected[replacement] = true
+          note_conflict_keys(t, arbiters, replacement)
           changes << [existing, replacement]
         else
-          key_probes&.each { |probe| probe.admit.call(candidate) }
+          key_probes&.each { |probe| probe.call(candidate) }
           validate_view_candidate(t, candidate) if respond_to?(:validate_view_candidate, true)
-          affected[rows.length] = true
-          if paged
-            rows.append(candidate, next_id)
-          else
-            rows << candidate
-            rowids << next_id
-          end
+          affected[candidate] = true
+          rows.append(candidate, next_id)
+          note_conflict_keys(t, arbiters, candidate) if conflict
           next_id += 1
           changes << [nil, candidate]
           charge_checked(CostSchedule::ROW_WRITE) if per_row_write
@@ -138,13 +132,11 @@ module JedNative
       check_written_references(t, rows, changes)
       result = project_mutation(stmt, t, :insert, changes, return_scope, return_exprs, return_columns, rows_paid: per_row_write)
       unless changes.empty?
-        @tables[t[:name]] = t.merge(rows: rows, rowids: rowids, next_rowid: next_id)
+        @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids, next_rowid: next_id)
         enforce_references(t, changes.select(&:first), :update)
         @dirty = true
       end
       result
-    ensure
-      close_unique_keys(key_probes) if key_probes
     end
 
     def update(stmt)
@@ -160,11 +152,9 @@ module JedNative
         debit(full_scan_pages(t))
         charge_scan_payload(t)
       end
-      paged = t[:rows].is_a?(PagedRows)
-      positions = !paged && candidates && t[:rows].each_with_index.to_h { |row, index| [row.object_id, index] }
       profile_checkpoint(:scan) if @explain_profile_frames
-      rows = paged ? PendingRows.new(t) : t[:rows].dup
-      (candidates || t[:rows]).each_with_index do |row, index|
+      rows = pending_rows(t)
+      (candidates || t[:rows]).each do |row|
         predicate ? charge_checked : charge
         profile_accumulate(:scan, 1) if @explain_profile_frames
         filter_start = @cost if @explain_profile_frames
@@ -174,11 +164,7 @@ module JedNative
         replacement = apply_assignments(t, row, row, assignments, retain: true)
         validate_candidate(t, replacement, checks)
         changes << [row, replacement]
-        if paged
-          rows.replace(row, replacement)
-        else
-          rows[positions ? positions.fetch(row.object_id) : index] = replacement
-        end
+        rows.replace(row, replacement)
       end
       profile_inherit(:filter, :scan) if @explain_profile_frames
       validate_rows(t.merge(constraints: t[:constraints].reject { |c| %i[check foreign_key].include?(c[:kind]) }), rows)
@@ -186,7 +172,7 @@ module JedNative
       check_written_references(t, rows, changes)
       result = project_mutation(stmt, t, :update, changes, return_scope, return_exprs, return_columns)
       unless changes.empty?
-        @tables[t[:name]] = t.merge(rows: rows)
+        @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids)
         enforce_references(t, changes, :update)
         @dirty = true
       end
@@ -205,42 +191,27 @@ module JedNative
       scope = table_columns(t, stmt[:alias] || t[:name])
       predicate = compile_filter(stmt[:where], scope)
       return_scope, return_exprs, return_columns = mutation_returning(stmt, t, :delete)
-      changes, removed = [], {}
+      changes = []
       candidates = dml_target_scan(t, predicate)
       unless candidates
         debit(full_scan_pages(t))
         charge_scan_payload(t)
       end
-      paged = t[:rows].is_a?(PagedRows)
-      positions = !paged && candidates && t[:rows].each_with_index.to_h { |row, index| [row.object_id, index] }
       profile_checkpoint(:scan) if @explain_profile_frames
-      (candidates || t[:rows]).each_with_index do |row, index|
+      (candidates || t[:rows]).each do |row|
         predicate ? charge_checked : charge
         profile_accumulate(:scan, 1) if @explain_profile_frames
         filter_start = @cost if @explain_profile_frames
         accepted = !predicate || evaluate(predicate, row) == true
         profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
-        if accepted
-          changes << [row, nil]
-          removed[positions ? positions.fetch(row.object_id) : index] = true
-        end
+        changes << [row, nil] if accepted
       end
       profile_inherit(:filter, :scan) if @explain_profile_frames
       result = project_mutation(stmt, t, :delete, changes, return_scope, return_exprs, return_columns)
       unless changes.empty?
-        if paged
-          rows = PendingRows.new(t)
-          changes.each { |row, _| rows.replace(row, nil) }
-          rowids = rows.rowids
-        else
-          rows, rowids = [], []
-          t[:rows].each_with_index do |row, index|
-            next if removed[index]
-            rows << row
-            rowids << t[:rowids][index]
-          end
-        end
-        @tables[t[:name]] = t.merge(rows: rows, rowids: rowids)
+        rows = pending_rows(t)
+        changes.each { |row, _| rows.replace(row, nil) }
+        @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids)
         enforce_references(t, changes, :delete)
         @dirty = true
       end
@@ -427,7 +398,9 @@ module JedNative
         raise Error.new('42601', 'DO UPDATE requires a conflict target')
       end
       arbiters.map do |arbiter|
-        arbiter.merge(expressions: arbiter[:elements].map { |element| compile_bound(element[:expr], scope, arbiter[:host_deps]) },
+        written = arbiter[:kind] == :exclude ? [] : {}
+        arbiter.merge(check: (exclusion_check(arbiter, scope) if arbiter[:kind] == :exclude), written: written,
+                      expressions: arbiter[:elements].map { |element| compile_bound(element[:expr], scope, arbiter[:host_deps]) },
                       predicate: compile_bound_predicate(arbiter, scope))
       end
     end
@@ -497,28 +470,45 @@ module JedNative
       false
     end
 
-    def conflict_row(arbiters, candidate, rows, affected = {})
-      arbiters.each do |arbiter|
-        next if arbiter[:predicate] && evaluate(arbiter[:predicate], candidate) != true
-        key = arbiter[:expressions].map { |expr| evaluate(expr, candidate) }
-        next if key.any?(&:nil?)
-        # Probe unaffected committed rows before the overlay: a new key may
-        # temporarily coincide with a committed key that this statement moves.
-        [false, true].each do |already_affected|
-        rows.each_with_index do |row, index|
-          next unless !!affected[index] == already_affected
-          next if arbiter[:predicate] && evaluate(arbiter[:predicate], row) != true
-          other = arbiter[:expressions].map { |expr| evaluate(expr, row) }
-          next if other.any?(&:nil?)
-          matches = key.each_index.all? do |position|
-            op = arbiter[:elements][position][:op] || '='
-            exclusion_match?(op, key[position], other[position])
+    # The row a candidate conflicts with under the first arbiter that has one. A row this statement
+    # has not written comes before those it has: a new key may equal a key that the statement moves.
+    def conflict_row(arbiters, candidate, rows)
+      base = rows.base_table
+      unmetered_index_entries do
+        arbiters.each do |arbiter|
+          values = conflict_values(arbiter, candidate) or next
+          if arbiter[:kind] == :exclude
+            row = stored_exclusion_row(arbiter[:check], rows, values)
+            row ||= arbiter[:written].find { |other, _| exclusion_conflict?(arbiter[:check], values, other) }&.last
+          else
+            index = conflict_index(arbiter)
+            row = stored_key_rows(base, index, values).find { |stored| !rows.changed?(stored_row_key(base, stored)) }
+            row ||= arbiter[:written][ordered_key(base, index, values)]
           end
-          return index if matches
-        end
+          return row if row
         end
       end
       nil
+    end
+
+    # Later candidates conflict with a row this one wrote.
+    def note_conflict_keys(table, arbiters, row)
+      unmetered_index_entries do
+        arbiters.each do |arbiter|
+          values = conflict_values(arbiter, row) or next
+          next arbiter[:written] << [values, row] if arbiter[:kind] == :exclude
+          arbiter[:written][ordered_key(table, conflict_index(arbiter), values)] ||= row
+        end
+      end
+    end
+
+    def conflict_index(arbiter) = (arbiter[:name] unless arbiter[:kind] == :primary_key)
+
+    def conflict_values(arbiter, row)
+      return exclusion_values(arbiter[:check], row) if arbiter[:kind] == :exclude
+      return if arbiter[:predicate] && evaluate(arbiter[:predicate], row) != true
+      values = arbiter[:expressions].map { |expression| evaluate(expression, row) }
+      values unless values.any?(&:nil?)
     end
   end
   Engine.prepend(Mutations)

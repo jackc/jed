@@ -264,8 +264,7 @@ module JedNative
       debit(point.pages) unless point.pages.zero?
       row = point.index[value]
       return [] unless row
-      ordinal = row.is_a?(PagedRow) ? row : stored[:native_row_positions]&.[](row.object_id)
-      charge_scan_payload(stored, [ordinal]) if ordinal
+      charge_scan_payload(stored, [row])
       [row]
     end
 

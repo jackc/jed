@@ -26,7 +26,6 @@ module JedNative
     end
 
     def refresh_primary_indexes
-      super
       refresh_primary_pages
       refresh_secondary_indexes
       refresh_auxiliary_indexes
@@ -87,134 +86,62 @@ module JedNative
       Result.new
     end
 
+    # Derive what a resident table keeps beside its rows. A statement's own edits have already
+    # published theirs (publish_resident_rows); this is for a table that is new or was rewritten.
     def refresh_primary_pages
       @tables.each do |name, stored|
         page_size = storage_page_size(stored)
-        signature = [stored[:rows].object_id, stored[:columns].object_id, stored[:constraints].object_id, page_size, storage_capacity(stored)]
-        next if stored[:native_page_signature] == signature
-        rows = distinct_row_objects(stored[:rows])
-        unless rows.equal?(stored[:rows])
-          stored = stored.merge(rows: rows)
-          signature[0] = rows.object_id
-        end
-        codec = statistics_codec
-        names = stored[:constraints].find { |constraint| constraint[:kind] == :primary_key }&.dig(:columns) || []
-        ordinals = names.map { |column| stored[:columns].index { |item| item[:name] == column } }
-        types = ordinals.map { |ordinal| stored[:columns][ordinal][:type] }
-        cap = storage_capacity(stored)
+        next if stored[:native_page_signature] == resident_signatures(stored, page_size)[:native_page_signature]
+        stored = stored.merge(rows: distinct_row_objects(stored[:rows]))
+        codec, capacity = statistics_codec, storage_capacity(stored)
         shape = stored.slice(:name, :columns, :constraints)
-        collations = ordinals.map { |ordinal| stored[:columns][ordinal][:collation] == 'C' ? nil : stored[:columns][ordinal][:collation] }
-        plans = ResidentPlans.new(stored[:rows], [stored[:columns], stored[:constraints], @types, @enums, @domains, HostRegistry.current, cap,
-                                                  *collations.compact.map { |collation| resolve_collation(collation) }])
-        known = stored[:native_row_plans]
-        known = nil unless known&.planned_under?(plans)
-        imported = stored[:storage_tree_rows].equal?(stored[:rows])
-        fresh = resident_row_plans(stored, codec, shape, cap, plans, known, imported && stored[:storage_keys])
-        entries = plans.by_row.values.each_with_index.map { |plan, index| [plan.key, index].freeze }
-        entries.sort_by!(&:first) unless entries.each_cons(2).all? { |left, right| (left.first <=> right.first).negative? }
-        entries.freeze
-        row_positions = {}
-        scan_units = {}
-        plans.by_row.each_with_index do |(row, plan), index|
-          row_positions[row.object_id] = index
-          scan_units[index] = plan.units if plan.units
+        ordinals = primary_ordinals(stored)
+        imported = stored[:storage_tree_profile] && stored[:storage_tree_rows].equal?(stored[:rows]) && stored[:storage_keys]
+        records = stored[:rows].each_with_index.map do |row, index|
+          key = imported ? stored[:storage_keys][index] : resident_storage_key(stored, codec, row, index, ordinals)
+          values, forms, comps, size = storage_record_plan(shape, key.freeze, row, codec, capacity)
+          { key: key, row: values, table: shape, forms: forms, comps: comps, size: size, pointer_tag: codec.cap_tag(capacity) }
         end
-        tree = if stored[:rows].empty?
+        order = records.each_index.to_a
+        order.sort_by! { |index| records[index][:key] } unless records.each_cons(2).all? { |left, right| left[:key] < right[:key] }
+        entries = order.map { |index| [records[index][:key], stored[:rows][index]].freeze }
+        scan_units = {}.compare_by_identity
+        records.each_with_index { |record, index| (units = record_scan_units(record, capacity)) && scan_units[stored[:rows][index]] = units }
+        tree = if records.empty?
           nil
-        elsif stored[:storage_tree_profile] && imported
-          codec.tree_from_profile(stored[:storage_tree_profile], entries.map { |key, index| [key, plans.by_row[stored[:rows][index]].record] })
+        elsif imported
+          codec.tree_from_profile(stored[:storage_tree_profile], records.map { |record| [record[:key], record] })
+        elsif (staged = @staged_tables&.[](name))
+          staged.primary
         else
-          # Scans use sorted storage keys, but page splits follow the
-          # writer's row order, as they do for paged inserts.
-          fresh.sort_by!(&:key) if ordinals.empty?
-          pairs = fresh.map { |plan| [plan.key, plan.record] }
-          if (staged = @staged_tables&.[](name))
-            staged.primary
-          elsif known
-            replaced = {}
-            known.by_row.each { |row, plan| replaced[plan.key] = plan.record unless plans.by_row[row].equal?(plan) }
-            codec.edit_tree(stored[:native_primary_tree], replaced, pairs, cap)
-          else
-            codec.patch_tree(stored[:native_primary_tree], pairs, cap)
-          end
+          # Page splits follow the order in which the rows were written, except by row id.
+          records = order.map { |index| records[index] } if ordinals.empty?
+          codec.patch_tree(stored[:native_primary_tree], records.map { |record| [record[:key], record] }, capacity)
         end
-        profile = compact_tree_profile(tree).merge(scan_units: scan_units.freeze)
-        metadata = profile.merge(columns: ordinals.freeze, types: types.freeze, collations: collations.freeze).freeze
-        @tables[name] = stored.merge(native_page_signature: signature, native_primary_metadata: metadata,
-                                    native_primary_entries: entries, native_primary_codec: codec, native_row_positions: row_positions.freeze,
-                                    native_primary_tree: tree, native_row_plans: plans)
+        types = ordinals.map { |ordinal| stored[:columns][ordinal][:type] }
+        collations = ordinals.map { |ordinal| stored[:columns][ordinal][:collation] == 'C' ? nil : stored[:columns][ordinal][:collation] }
+        metadata = tree_profile(tree).merge(scan_units: scan_units.freeze, columns: ordinals.freeze, types: types.freeze, collations: collations.freeze).freeze
+        integer = ordinals.first if ordinals.length == 1 && Types::INTEGER_BITS.key?(types.first)
+        rows = entries.map(&:last)
+        rows = stored[:rows] if imported
+        stored = stored.merge(rows: rows, native_primary_metadata: metadata, native_primary_entries: entries, native_primary_codec: codec, native_primary_tree: tree,
+                              native_primary_ordinal: integer, native_primary_index: integer && ResidentTables::IntegerLookup.new(rows, integer))
+        stored[:native_row_keys] = ordinals.empty? ? entries.to_h { |key, row| [row, key] }.compare_by_identity : nil
+        stored[:rowids] = PageSequence.new(rows.length, ordinals.empty? ? ->(index) { codec.decode_int(8, entries[index][0]) } : ->(index) { index })
+        stored[:native_page_signature] = resident_signatures(stored, page_size)[:native_page_signature]
+        @tables[name] = stored
       end
     rescue RuntimeError, KeyError => error
       raise Error.new('54000', error.message)
     end
 
-    # What refresh_primary_pages derived from each resident row. A row array is never changed once its
-    # table holds it, so an edit plans only the rows it brought in.
-    ResidentPlan = Struct.new(:key, :record, :units)
-    class ResidentPlans
-      attr_reader :rows, :inputs, :by_row
-      def initialize(rows, inputs)
-        @rows, @inputs, @by_row = rows, inputs, {}.compare_by_identity
-      end
-      # A statement works on copies of the type registries, whose entries are the same objects.
-      def planned_under?(other)
-        @inputs.length == other.inputs.length && @inputs.each_with_index.all? do |input, index|
-          input.equal?(other.inputs[index]) || input.is_a?(Hash) && input == other.inputs[index]
-        end
-      end
-      def keys_by_row = @by_row.to_h { |row, plan| [row.object_id, plan.key] }
-    end
-
-    # Plans go by row identity, so a row object stored twice (a query may return one twice) is copied.
+    # A row's identity names it, so a row object stored twice (a query may return one twice) is copied.
     def distinct_row_objects(rows)
       seen = {}.compare_by_identity
       rows.each { |row| seen[row] = true }
       return rows if seen.length == rows.length
       seen.clear
       rows.map { |row| seen.key?(row) ? row.dup : (seen[row] = true) && row }
-    end
-
-    # Fill `plans` in row order from the `known` ones where they still hold; returns the new plans.
-    def resident_row_plans(stored, codec, shape, cap, plans, known, imported_keys)
-      primary = stored[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
-      missing = []
-      stored[:rows].each_with_index do |row, index|
-        plan = known&.by_row&.[](row)
-        plan = nil if plan && !primary && plan.key != codec.encode_int(8, stored[:rowids]&.at(index) || index)
-        missing << [row, index] unless plan
-        plans.by_row[row] = plan
-      end
-      slab = codec.chain_capacity(cap)
-      missing.map do |row, index|
-        key = imported_keys ? imported_keys[index] : resident_storage_key(stored, codec, row, index)
-        plans.by_row[row] = resident_row_plan(stored, codec, shape, cap, slab, key.freeze, row)
-      end
-    end
-
-    def resident_row_plan(stored, codec, shape, cap, slab, key, row)
-      values = row.each_with_index.map { |value, index| statistics_value(stored[:columns][index][:type], value) }
-      forms, comps, size = codec.plan_record(shape, key, values, cap)
-      units = {}
-      forms.each_with_index do |form, index|
-        next if form == :inline
-        payload = codec.value_payload(stored[:columns][index][:type], values[index])
-        pages = case form
-                when :external then (payload.bytesize + slab - 1) / slab
-                when :external_comp then (comps[index].bytesize + slab - 1) / slab
-                else 0
-                end
-        slabs = %i[inline_comp external_comp].include?(form) ? (payload.bytesize + cap - 1) / cap : 0
-        units[index] = [pages, slabs].freeze unless pages.zero? && slabs.zero?
-      end
-      record = { key: key, row: values, table: shape, forms: forms, comps: comps, size: size, pointer_tag: codec.cap_tag(cap) }
-      ResidentPlan.new(key, record, units.empty? ? nil : units.freeze).freeze
-    end
-
-    # Each resident row's storage key by object id, from the current plans when they describe `table`.
-    def resident_storage_keys(table, codec)
-      plans = table[:native_row_plans]
-      return plans.keys_by_row if plans && plans.rows.equal?(table[:rows])
-      statistics_storage_rows(table, codec).to_h { |key, row| [row.object_id, key] }
     end
 
     def primary_prefix_key(table, values)
@@ -261,7 +188,7 @@ module JedNative
       units = table.fetch(:native_primary_metadata)[:scan_units]
       return ZERO_SCAN_UNITS unless units && !units.empty?
       pages, slabs = 0, 0
-      selected = row_ordinals ? row_ordinals.filter_map { |ordinal| units[ordinal] } : units.values
+      selected = row_ordinals ? row_ordinals.filter_map { |row| units[row] } : units.values
       selected.each do |row|
         row.each do |column, (extra_pages, extra_slabs)|
           next if columns && !columns.include?(column)
@@ -486,7 +413,7 @@ module JedNative
       @max_cost, @lifetime_max_cost = 0, 0
       result = {}
       return result if definitions.empty?
-      row_keys = resident_storage_keys(table, codec)
+      rows = resident_entries(table)
       definitions.each do |definition|
         details = secondary_metadata(table, definition)
         if details[:kind] == 'gin' && details[:columns].any?(&:nil?)
@@ -497,10 +424,10 @@ module JedNative
         if details[:kind] == 'gin'
           prior = table[:native_auxiliary_indexes]&.[](definition[:name]) unless fresh
           staged = @staged_tables&.[](table[:name]) if prior
-          postings = staged ? {} : gin_table_postings(table, codec, definition[:name], details, row_keys)
+          postings = staged ? {} : gin_table_postings(table, codec, definition[:name], details, rows)
           if staged || prior && gin_tree_holds?(codec, prior[:physical_tree], postings)
             tree = staged ? staged.index_root(definition[:name], prior) : prior[:physical_tree]
-            profile = compact_tree_profile(tree).merge(physical_tree: tree)
+            profile = tree_profile(tree).merge(physical_tree: tree)
           else
             postings.each { |term, keys| codec.gin_pack_runs(term, keys).each { |run| entries << [run.freeze, nil] } }
             imported = definition[:storage_tree_profile] if !fresh && table[:storage_tree_rows].equal?(table[:rows])
@@ -510,35 +437,22 @@ module JedNative
         else
           shape = { columns: table[:columns] }
           ops = codec.gist_opclasses_for(shape, cols: gist_key_descriptors(details), opclass_deps: gist_bindings(definition, details[:types]))
-          table[:rows].each do |row|
+          rows.each do |key, row|
             bound = gist_row_bound(codec, ops, details, row)
-            entries << [bound, row_keys.fetch(row.object_id)] if bound
+            entries << [bound, key] if bound
           end
-          prior = !fresh && table.dig(:native_auxiliary_indexes, definition[:name])
-          tree = if prior && (edited = @staged_tables&.dig(table[:name])&.indexes&.[](definition[:name]))
-            edited[:tree]
-          elsif prior && prior[:definition] == definition && prior[:entries] == entries
+          prior = table.dig(:native_auxiliary_indexes, definition[:name]) unless fresh
+          staged = @staged_tables&.[](table[:name]) if prior
+          tree = if staged
+            staged.index_root(definition[:name], prior)
+          elsif prior && prior[:definition] == definition && gist_tree_holds?(codec, ops, prior[:tree], entries)
             # A metadata refresh (including after rollback) preserves the
             # physical edit history and the committed page identities.
             prior[:tree]
           elsif !entries.empty?
             codec.gist_build(ops, entries, storage_capacity(table))
           end
-          count, height = 0, 0
-          freeze_node = lambda do |node, depth|
-            count += 1
-            height = [height, depth].max
-            if node[:leaf]
-              node[:entries].each(&:freeze)
-              node[:entries].freeze
-            else
-              node[:children].each { |entry| freeze_node.call(entry[1], depth + 1); entry.freeze }
-              node[:children].freeze
-            end
-            node.freeze
-          end
-          freeze_node.call(tree, 1) if tree
-          details.merge!(tree: tree, node_count: count, height: height, entries: entries.freeze, opclasses: ops.freeze)
+          details.merge!(tree: tree, opclasses: ops.freeze)
         end
         result[definition[:name]] = details.freeze
       end
@@ -549,21 +463,25 @@ module JedNative
     end
 
     # Every term of a table's rows with its storage keys, both ascending.
-    def gin_table_postings(table, codec, name, details, row_keys)
+    def gin_table_postings(table, codec, name, details, rows)
       shape = table.merge(native_auxiliary_indexes: { name => details }, native_auxiliary_codec: codec)
       postings = Hash.new { |hash, term| hash[term] = [] }
-      table[:rows].each do |row|
+      rows.each do |key, row|
         next if details[:predicate] && evaluate(details[:predicate], row) != true
-        key = row_keys.fetch(row.object_id)
         details[:columns].each_with_index do |column, position|
           gin_terms(shape, name, position, row[column], empty_item: true).each { |term| postings[term] << key }
         end
       end
-      postings.each_value(&:sort!)
       postings.sort.to_h
     end
 
     # Whether a GIN tree holds exactly these postings, however its runs divide them.
+    def gist_tree_holds?(codec, ops, tree, entries)
+      held = []
+      each_gist_entry(tree) { |bound, key| held << codec.gist_encode_bound(ops, bound) + key }
+      held.sort == entries.map { |bound, key| codec.gist_encode_bound(ops, bound) + key }.sort
+    end
+
     def gin_tree_holds?(codec, tree, postings)
       runs = BTreeRange.each_key(tree, nil, nil).to_a
       position = 0
@@ -629,19 +547,7 @@ module JedNative
       end
       page_size = storage_page_size(table)
       tree = imported ? codec.tree_from_profile(imported, pairs, gin: gin) : codec.patch_tree(previous, pairs, storage_capacity(table))
-      compact_tree_profile(tree).merge(physical_tree: tree)
-    end
-
-    def compact_tree_profile(root)
-      count, height = 0, 0
-      compact = lambda do |node, depth|
-        return nil unless node
-        count += 1
-        height = [height, depth].max
-        { keys: node[:keys].freeze, children: node[:children].map { |child| compact.call(child, depth + 1) }.freeze }.freeze
-      end
-      tree = compact.call(root, 1)
-      { tree: tree, node_count: count, height: height }
+      tree_profile(tree).merge(physical_tree: tree)
     end
 
     def build_secondary_indexes(table, codec, definitions = nil, fresh: false)
@@ -652,14 +558,14 @@ module JedNative
       metadata, indexes = {}, {}
       definitions ||= catalog_indexes(table).select { |index| !index[:method] || index[:method] == 'btree' }
       return [metadata, indexes] if definitions.empty?
-      row_keys = resident_storage_keys(table, codec)
+      rows = resident_entries(table)
       definitions.each do |index|
         details = secondary_metadata(table, index)
         metadata[index[:name]] = details
         shape = table.merge(native_secondary_metadata: metadata, native_secondary_codec: codec)
         seen = {}
         entries = []
-        table[:rows].each_with_index do |row, ordinal|
+        rows.each do |storage_key, row|
           next if details[:predicate] && evaluate(details[:predicate], row) != true
           values = details[:expressions].map { |expression| evaluate(expression, row) }
           prefix = secondary_prefix_key(shape, index[:name], values)
@@ -667,12 +573,12 @@ module JedNative
             raise Error.new('23505', 'duplicate unique index key') if seen[prefix]
             seen[prefix] = true
           end
-          entries << [(prefix + row_keys.fetch(row.object_id)).freeze, ordinal].freeze
+          entries << [(prefix + storage_key).freeze, row].freeze
         end
         indexes[index[:name]] = entries.sort_by(&:first).freeze
         imported = index[:storage_tree_profile] if !fresh && table[:storage_tree_rows].equal?(table[:rows])
         profile = if !fresh && (tree = staged_index_tree(table, index[:name]))
-          compact_tree_profile(tree).merge(physical_tree: tree)
+          tree_profile(tree).merge(physical_tree: tree)
         else
           previous = table[:native_secondary_metadata]&.dig(index[:name], :physical_tree) unless fresh
           secondary_tree_profile(codec, indexes[index[:name]], table, previous: previous, imported: imported)

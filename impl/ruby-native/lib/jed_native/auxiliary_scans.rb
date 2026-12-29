@@ -73,10 +73,10 @@ module JedNative
       height = stored.dig(:native_primary_metadata, :height) || 1
       rows = Enumerator.new do |output|
         (@native_reverse_scan ? keys.reverse_each : keys.each).each do |key|
-          ordinal = storage_key_ordinal(stored, key)
+          row = stored_point(stored, key) || raise(Error.new('XX001', 'index entry references absent row'))
           charge(height + CostSchedule::INDEX_FETCH)
-          charge_scan_payload(stored, [ordinal])
-          output << storage_row(stored, ordinal)
+          charge_scan_payload(stored, [row])
+          output << row
         end
       end
       @native_stream_scan ? rows : rows.to_a
@@ -127,19 +127,6 @@ module JedNative
       end
     end
 
-    # Where a table holds the row stored under `key`: its ordinal, or the paged row itself.
-    def storage_key_ordinal(stored, key)
-      if stored[:rows].is_a?(PagedRows)
-        row = stored[:rows].point(key)
-        return row if row
-      else
-        entry = stored[:native_primary_entries].bsearch { |stored_key, _| stored_key >= key }
-        return entry[1] if entry && entry[0] == key
-      end
-      raise Error.new('XX001', 'index entry references absent row')
-    end
-
-    # The plan inventory uses this same structural matcher.
     # The plan inventory uses this same structural matcher. It reads no rows,
     # evaluates no operands, and keeps their expression identities for execution.
     def auxiliary_scan_bound(stored, predicate)
@@ -235,7 +222,7 @@ module JedNative
 
     private
 
-    def auxiliary_row_identity(row) = row.is_a?(PagedRow) ? row.storage_key : row
+    def auxiliary_row_identity(row) = row.is_a?(PagedRow) ? row.storage_key : row.object_id
 
     # A combined multi-column gather (gin.md §4.4): each column's terms in key
     # order; a provably-empty column empties the bound, a full-scan-fallback

@@ -92,8 +92,8 @@ module JedNative
         end
         @tables[name] = table.merge(native_paged_signature: signature, native_paged_rows: rows, native_primary_ordinal: ordinal,
           native_primary_index: ordinal && PagedIntegerLookup.new(rows, codec, types.first),
-          native_primary_sorted: nil, native_primary_metadata: metadata, native_primary_entries: rows.entries,
-          native_primary_codec: codec, native_primary_tree: rows.tree, native_row_positions: nil,
+          native_primary_metadata: metadata, native_primary_entries: rows.entries,
+          native_primary_codec: codec, native_primary_tree: rows.tree,
           native_secondary_metadata: secondary, native_secondary_indexes: entries, native_secondary_codec: codec,
           native_auxiliary_indexes: auxiliary, native_auxiliary_codec: codec)
       end
@@ -164,7 +164,6 @@ module JedNative
       end
     end
 
-    def storage_row(table, ordinal) = table[:rows][ordinal]
     def storage_tree_page_count(table, index_name = nil, lower: nil, upper: nil)
       index_name ? secondary_page_count(table, index_name, lower, upper) : primary_page_count(table, lower, upper)
     end
@@ -224,15 +223,7 @@ module JedNative
             [bound, key] if bound
           end
           tree = entries.empty? ? nil : codec.gist_build(operations, entries, capacity)
-          count = height = 0
-          visit = lambda do |node, depth|
-            next unless node
-            count += 1
-            height = [height, depth].max
-            node[:children].each { |_, child| visit.call(child, depth + 1) } unless node[:leaf]
-          end
-          visit.call(tree, 1)
-          index.merge(storage_gist_profile: { tree: tree, node_count: count, height: height, opclasses: operations })
+          index.merge(storage_gist_profile: { tree: tree, opclasses: operations })
         else
           next index if index[:storage_tree_profile]
           entries = index[:method] == 'gin' ? codec.gin_index_entries(stored, definition) : codec.index_entries(stored, definition)

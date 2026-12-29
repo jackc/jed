@@ -16,79 +16,6 @@ module JedNative
                             current_date current_time localtime localtimestamp
                             clock_timestamp uuidv4 gen_random_uuid uuidv7 random].freeze
 
-    # Build one lookup map per published table, at the write/import boundary.
-    # Plans share it; preparing another SQL string must not scan the table or
-    # retain another full copy of the same index.
-    def refresh_primary_indexes
-      @tables.each do |name, stored|
-        signature = [stored[:rows].object_id, stored[:columns].object_id, stored[:constraints].object_id]
-        next if stored[:native_primary_signature] == signature
-        primary = stored[:constraints].find { |constraint| constraint[:kind] == :primary_key }
-        ordinal = if primary && primary[:columns].length == 1
-          stored[:columns].index { |column| column[:name] == primary[:columns][0] }
-        end
-        ordinal = nil unless ordinal && Types::INTEGER_BITS.key?(stored[:columns][ordinal][:type])
-        index = ordinal && stored[:rows].to_h { |row| [row[ordinal], row] }.freeze
-        @tables[name] = stored.merge(native_primary_signature: signature,
-                                    native_primary_ordinal: ordinal, native_primary_index: index,
-                                    native_primary_sorted: index && index.sort_by(&:first).freeze)
-      end
-      # PagedAccess validates plans after restoring both resident and paged
-      # tables; paged tables are temporarily absent during this method.
-    end
-
-    # A resolved integer primary-key bound is safe to test before reading any
-    # stored row. Residual expressions are still evaluated on every candidate.
-    def primary_scan(stored, predicate)
-      ordinal = stored[:native_primary_ordinal]
-      return nil unless ordinal && predicate
-      bounds = []
-      visit = lambda do |expression|
-        if expression.kind == :binary && expression.value == 'and'
-          expression.args.each { |arg| visit.call(arg) }
-        elsif expression.kind == :binary && %w[= < <= > >=].include?(expression.value)
-          left, right = expression.args
-          operator = expression.value
-          if right.kind == :column
-            left, right = right, left
-            operator = { '<' => '>', '<=' => '>=', '>' => '<', '>=' => '<=', '=' => '=' }.fetch(operator)
-          end
-          if left.kind == :column && left.value == ordinal && %i[literal param outer].include?(right.kind) && Types::INTEGER_BITS.key?(right.type)
-            bounds << [operator, evaluate(right, [])]
-          end
-        end
-      end
-      visit.call(predicate)
-      return nil if bounds.empty?
-      return [] if bounds.any? { |_, value| value.nil? }
-      minimum, maximum, equal = nil, nil, nil
-      bounds.each do |operator, value|
-        case operator
-        when '='
-          return [] if equal && equal != value
-          equal = value
-        when '>', '>='
-          value += 1 if operator == '>'
-          minimum = minimum ? [minimum, value].max : value
-        when '<', '<='
-          value -= 1 if operator == '<'
-          maximum = maximum ? [maximum, value].min : value
-        end
-      end
-      return [] if minimum && maximum && minimum > maximum
-      return [] if equal && (minimum && equal < minimum || maximum && equal > maximum)
-      debit unless stored[:rows].empty?
-      if equal
-        row = stored[:native_primary_index][equal]
-        row ? [row] : []
-      else
-        sorted = stored[:native_primary_sorted]
-        first = minimum ? sorted.bsearch_index { |key, _| key >= minimum } || sorted.length : 0
-        last = maximum ? sorted.bsearch_index { |key, _| key > maximum } || sorted.length : sorted.length
-        sorted[first...last].map(&:last)
-      end
-    end
-
     # All read lanes can retain a bound overload. A catalog change can
     # replace it without changing the table or the prepared statement.
     def read_plan_context
@@ -131,11 +58,7 @@ module JedNative
         end
         debit((stored.dig(:native_primary_metadata, :height) || 1) + primary_point_fetch(stored, point: true)) unless key.nil? || stored[:rows].empty?
         row = key.nil? ? nil : plan.index[key]
-        if row.is_a?(PagedRow)
-          charge_scan_payload(stored, [row])
-        elsif row && stored[:native_row_positions]
-          charge_scan_payload(stored, [stored[:native_row_positions][row.object_id]])
-        end
+        charge_scan_payload(stored, [row]) if row
         row ? [row] : []
       elsif stored
         candidates = primary_scan(stored, plan.predicate)
@@ -143,7 +66,7 @@ module JedNative
           debit(full_scan_pages(stored))
           charge_scan_payload(stored)
         end
-        candidates || (stored[:native_primary_entries] ? stored[:native_primary_entries].map { |_, ordinal| stored[:rows][ordinal] } : stored[:rows])
+        candidates || stored[:rows]
       else
         [[]]
       end

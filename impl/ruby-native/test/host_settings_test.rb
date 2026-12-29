@@ -139,7 +139,7 @@ module NativeHostSettingsTests
         database.path.clear
         assert(database.path == path, 'path getter exposed mutable internal storage identity')
         database.execute('CREATE TABLE gauge_test(id i32 PRIMARY KEY)')
-        database.execute('INSERT INTO gauge_test VALUES(1)')
+        database.execute('INSERT INTO gauge_test SELECT g::i32 FROM generate_series(1, 1000) g')
         database.execute('SELECT id FROM gauge_test')
         assert(database.resident_leaves.between?(1, 1), 'file leaf gauge exceeds the one-leaf cache')
       end
@@ -150,7 +150,7 @@ module NativeHostSettingsTests
         error('25006') { session.begin(true) }
         session.begin
         error('25001') { session.begin(true) }
-        assert(session.execute('SELECT id FROM gauge_test').rows == [[1]], 'read-only transaction cannot read')
+        assert(session.execute('SELECT min(id) FROM gauge_test').rows == [[1]], 'read-only transaction cannot read')
         session.rollback
         error('25006') { session.execute('INSERT INTO gauge_test VALUES(2)') }
         session.close
