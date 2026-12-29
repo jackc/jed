@@ -430,12 +430,12 @@ module JedNative
         raise Error.new('2D000', 'cannot end a transaction closure')
       end
       if @session_read_only && kind == :begin && !was_open
-        raise Error.new('25006', 'read-only session') if ast[:mode] == :read_write
+        raise Error.new('25006', 'cannot set transaction read-write mode on a read-only database') if ast[:mode] == :read_write
         ast = ast.merge(mode: :read_only, read_only: true)
       end
       writing = statement_writes?(ast)
       if @session_read_only && writing && !@engine.temporary_statement?(ast)
-        raise Error.new('25006', 'read-only session')
+        raise StatementTags.read_only_error(ast)
       end
       if !was_open && !@pinned
         if writing || kind == :begin && ast[:mode] == :read_write

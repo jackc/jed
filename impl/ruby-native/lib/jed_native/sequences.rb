@@ -15,7 +15,7 @@ module JedNative
 
     def dispatch(stmt)
       if @read_only && !temporary_statement?(stmt) && !%i[select values set_operation setop with commit rollback rollback_to savepoint release].include?(stmt[:kind])
-        raise Error.new('25006', 'read-only transaction')
+        raise StatementTags.read_only_error(@running_statement || stmt)
       end
       case stmt[:kind]
       when :alter_sequence then alter_sequence(stmt)
@@ -135,7 +135,7 @@ module JedNative
       @sequence_session ||= {}
       case operation.to_s
       when 'nextval'
-        raise Error.new('25006', 'read-only transaction') if @read_only
+        raise StatementTags.read_only_error(@running_statement) if @read_only
         charge_checked
         value = sequence[:called] ? sequence[:value] + sequence[:increment] : sequence[:value]
         unless value.between?(sequence[:min_value], sequence[:max_value])
@@ -151,7 +151,7 @@ module JedNative
         raise Error.new('55000', 'sequence has not been used in this session') unless @sequence_session.key?(name)
         @sequence_session[name]
       when 'setval'
-        raise Error.new('25006', 'read-only transaction') if @read_only
+        raise StatementTags.read_only_error(@running_statement) if @read_only
         charge_checked
         raise Error.new('22003', 'sequence value is outside bounds') unless value.between?(sequence[:min_value], sequence[:max_value])
         @sequences[name] = sequence.merge(value: value, called: called)

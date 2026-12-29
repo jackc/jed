@@ -35,6 +35,7 @@ module JedNative
       cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
       @cost, @scalar_bytes, @params = 0, 0, params
       @statement_clock, @uuid_counter = nil, 0
+      @running_statement = statement
       @foreign_key_checks = {}
       if @failed && !%i[rollback rollback_to commit].include?(statement[:kind])
         raise Error.new('25P02', 'transaction is aborted')
@@ -44,7 +45,7 @@ module JedNative
       previous_dirty = @dirty
       begin
         if @read_only && !(statement[:kind] == :explain && !statement[:analyze]) && !temporary_statement?(statement) && !%i[select values set_operation setop with commit rollback rollback_to savepoint release].include?(statement[:kind])
-          raise Error.new('25006', 'read-only transaction')
+          raise StatementTags.read_only_error(statement)
         end
         result = dispatch(statement)
         flush_foreign_keys

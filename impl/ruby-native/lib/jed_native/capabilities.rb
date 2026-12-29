@@ -139,7 +139,7 @@ module JedNative
             name = argument && argument[:kind] == :literal && argument[:value]
             sequence = name.is_a?(String) && @sequences[sequence_name(name)]
             temp = sequence && (sequence[:temporary] || @tables[sequence[:owned_by]&.first]&.dig(:temporary))
-            raise Error.new('25006', 'read-only transaction') unless temp
+            raise StatementTags.read_only_error(@running_statement || node) unless temp
           end
         end
         node.each do |key, child|

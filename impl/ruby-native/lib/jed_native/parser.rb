@@ -496,7 +496,7 @@ module JedNative
           name = identifier
           expect('as')
           expect('(')
-          raise Error.new('42P20', "window #{name} is already defined") if result[:windows].key?(name)
+          raise Error.new('42P20', "window \"#{name}\" is already defined") if result[:windows].key?(name)
           result[:windows][name] = window_definition
           expect(')')
         end

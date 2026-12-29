@@ -29,7 +29,7 @@ module JedNative
     def resolve_drop_index(target, dropping)
       database = target[:native_database] || target[:database]
       name = target[:native_local_name] || target[:name]
-      raise Error.new('25006', 'attachment is read-only') if target[:native_database] && @attachments.fetch(database)[:read_only]
+      raise Error.new('25006', "cannot write to read-only database \"#{database}\"") if target[:native_database] && @attachments.fetch(database)[:read_only]
       tables = @tables.values.select { |table| drop_index_scope?(table[:database], table[:temporary], database) }
       relation = tables.any? { |table| (table[:local_name] || table[:name]) == name }
       relation ||= [@views[name], @sequences[name]].compact.any? { |object| drop_index_scope?(nil, object[:temporary], database) }

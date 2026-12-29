@@ -331,7 +331,7 @@ module JedNative
       # row DML) must not reserve the durable writer slot.
       return unless domain
       attachment = @attachments.fetch(domain)
-      raise Error.new('25006', 'attachment is read-only') if attachment[:read_only]
+      raise Error.new('25006', "cannot write to read-only database \"#{domain}\"") if attachment[:read_only]
       if %i[create_view alter_view drop_view create_sequence alter_sequence drop_sequence create_type alter_type drop_type].include?(kind)
         raise Error.new('0A000', 'attachment catalog operation is not supported')
       end
