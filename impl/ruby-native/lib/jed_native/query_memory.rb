@@ -208,7 +208,7 @@ module JedNative
     def select(statement)
       return super unless @query_memory
       context = { statement: statement, depth: @query_memory_contexts.length, owners: [] }
-      context[:vector_group] = fold_lane?(statement)
+      context[:vector_group] = fold_lane?(statement) || index_fold?(statement)
       @query_memory_contexts << context
       result = super
       result

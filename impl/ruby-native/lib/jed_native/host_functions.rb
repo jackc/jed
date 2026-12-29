@@ -549,9 +549,6 @@ module JedNative
       end
     end
     def validate_rows(table, rows)
-      if @host_cascade_deletes&.include?(table[:name])
-        return super(table.merge(constraints: table[:constraints].reject { |item| item[:kind] == :check }), rows)
-      end
       scope = table_columns(table)
       table[:constraints].each do |constraint|
         next unless constraint[:kind] == :check
@@ -586,36 +583,6 @@ module JedNative
         verify_host_dependencies(item[:host_deps], "check #{item[:name]}")
       end
       super
-    end
-    def enforce_references(parent, changes, operation, visited = {})
-      previous = @host_cascade_deletes
-      @host_cascade_deletes = []
-      unless changes.empty?
-        @tables.each_value do |child|
-          child[:constraints].each do |foreign|
-            next unless foreign[:kind] == :foreign_key && foreign[:table] == parent[:name]
-            names = foreign[:ref_columns] || parent[:constraints].find { |item| item[:kind] == :primary_key }&.dig(:columns)
-            next unless names
-            ordinals = names.map { |name| parent[:columns].index { |column| column[:name] == name } }
-            next unless changes.any? { |before, after| !after || ordinals.any? { |ordinal| before[ordinal] != after[ordinal] } }
-            action = foreign[operation == :delete ? :on_delete : :on_update]
-            if operation == :delete && action == :cascade
-              @host_cascade_deletes << child[:name]
-            elsif %i[cascade set_null set_default].include?(action)
-              mutation_checks(child)
-              if action == :set_default
-                foreign[:columns].each do |name|
-                  column = child[:columns].find { |item| item[:name] == name }
-                  compile(column[:default], []) if column[:default]
-                end
-              end
-            end
-          end
-        end
-      end
-      super
-    ensure
-      @host_cascade_deletes = previous
     end
     def reindex(statement)
       reindex_targets(statement).each do |stored, indexes|

@@ -43,6 +43,31 @@ module JedNative
       false
     end
 
+    # A whole-table COUNT(*), or a fold of one integer column, over an index
+    # interval that proves its whole WHERE holds no input rows either.
+    def index_fold?(statement)
+      return false unless statement[:kind] == :select && !statement[:with] && !statement[:ctes] && !statement[:distinct] && !statement[:distinct_on]
+      sources = statement[:from] || []
+      return false unless statement[:where] && sources.is_a?(Array) && sources.length == 1 && (statement[:joins] || []).empty? && (statement[:group_by] || []).empty?
+      source = sources.first
+      return false unless source[:kind] == :table && !@ctes.key?(source[:name]) && (stored = @tables[source[:name]])
+      windowed, nodes = spill_query_shape(statement)
+      return false if windowed || nodes.empty? || !(statement[:windows] || {}).empty?
+      scope = scan_source_columns(stored, source)
+      aggregates = nodes.map { |node| compile(node, scope) }
+      return false unless aggregates.all? do |aggregate|
+        operand = aggregate.args[0]
+        lane_aggregate?(aggregate) && aggregate.value != 'avg' &&
+          (operand.kind == :star || operand.kind == :column && Types::INTEGER_BITS.key?(operand.type))
+      end
+      return false if aggregates.map { |aggregate| aggregate.args[0] }.reject { |operand| operand.kind == :star }.map(&:value).uniq.length > 1
+      predicate = compile(statement[:where], scope)
+      access = scan_access_plan(stored, predicate, statement)
+      access[:kind] == :secondary && !access[:partial] && access[:terms].length == conjunctions(predicate).length
+    rescue Error
+      false
+    end
+
     def lane_aggregate?(aggregate)
       extra = aggregate.extra
       return false if !AGGREGATES.include?(aggregate.value) || extra[:host_aggregate] || extra[:distinct] || extra[:filter_expr] ||
