@@ -59,7 +59,7 @@ module JedNative
         CompositeValue.new(values, type_name: 'record', field_names: values.each_index.map { |index| "f#{index + 1}" })
       when :initplan then initplan_value(expression)
       when :query_value
-        charge_checked
+        charge
         relation = correlated(expression.extra[:scope], row) { nested_execution { select(expression.value) } }
         begin
           query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
@@ -88,7 +88,7 @@ module JedNative
         end
         unknown ? nil : all
       when :query_membership
-        charge_checked
+        charge
         data = expression.extra
         # An uncorrelated source runs on first use, before its left operand.
         choices = if data[:correlated]

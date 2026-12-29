@@ -351,7 +351,7 @@ module JedNative
           segments << ((group.first[:row_version] == :old ? before : after) || null_row)
         end
         context = MutationFrame.new(segments)
-        charge
+        charge_checked
         values = expressions.map { |expression| evaluate(expression, context) }
         query_memory_add_row(memory_owner, values, columns) if @query_memory
         values

@@ -709,7 +709,7 @@ module JedNative
           current = kind == :delete ? old_row : new_row
           pair = prepared[:origin] ? [current, source_row] : [source_row || null_source, current]
           context = MutationFrame.new([*pair, old_row || null_target, new_row || null_target, [kind.to_s.upcase]])
-          charge
+          charge_checked
           values = return_exprs.map { |expression| evaluate(expression, context) }
           query_memory_add_row(memory_owner, values, return_columns) if @query_memory
           values

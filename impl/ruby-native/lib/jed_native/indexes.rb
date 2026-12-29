@@ -272,15 +272,22 @@ module JedNative
       [pages, slabs]
     end
 
+    # Everything outside a table that its index entries are built from. A
+    # statement works on copies of the registries, so they are compared by content.
+    def index_build_inputs
+      [@types, @enums, @domains, HostRegistry.current, @environment&.collations&.dup]
+    end
+
     def refresh_secondary_indexes
+      inputs = index_build_inputs
       @tables.each do |name, stored|
         next if !stored.key?(:native_secondary_indexes) && stored[:indexes].empty? && stored[:constraints].none? { |constraint| constraint[:kind] == :unique }
         signature = [stored[:rows].object_id, stored[:columns].object_id, stored[:indexes].object_id,
-                     stored[:constraints].object_id, @types.object_id]
-        next if stored[:native_secondary_signature] == signature
+                     stored[:constraints].object_id]
+        next if stored[:native_secondary_signature] == signature && stored[:native_secondary_inputs] == inputs
         codec = statistics_codec
         metadata, indexes = build_secondary_indexes(stored, codec)
-        @tables[name] = stored.merge(native_secondary_signature: signature, native_secondary_metadata: metadata.freeze,
+        @tables[name] = stored.merge(native_secondary_signature: signature, native_secondary_inputs: inputs, native_secondary_metadata: metadata.freeze,
                                     native_secondary_indexes: indexes.freeze, native_secondary_codec: codec)
       end
     rescue RuntimeError, KeyError => error
@@ -312,15 +319,16 @@ module JedNative
     end
 
     def refresh_auxiliary_indexes
+      inputs = index_build_inputs
       @tables.each do |name, stored|
         definitions = catalog_indexes(stored).select { |index| %w[gin gist].include?(index[:method]) }
         next if definitions.empty? && !stored.key?(:native_auxiliary_indexes)
         signature = [stored[:rows].object_id, stored[:columns].object_id, stored[:indexes].object_id,
-                     stored[:constraints].object_id, @types.object_id]
-        next if stored[:native_auxiliary_signature] == signature
+                     stored[:constraints].object_id]
+        next if stored[:native_auxiliary_signature] == signature && stored[:native_auxiliary_inputs] == inputs
         codec = statistics_codec
         indexes = build_auxiliary_indexes(stored, codec, definitions)
-        @tables[name] = stored.merge(native_auxiliary_signature: signature, native_auxiliary_indexes: indexes.freeze,
+        @tables[name] = stored.merge(native_auxiliary_signature: signature, native_auxiliary_inputs: inputs, native_auxiliary_indexes: indexes.freeze,
                                     native_auxiliary_codec: codec)
       end
     rescue RuntimeError, KeyError => error

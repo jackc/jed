@@ -59,8 +59,8 @@ module JedNative
     end
 
     def select_set(stmt)
-      left = nested_execution { select(stmt[:left]) }
-      right = nested_execution { select(stmt[:right]) }
+      left = nested_execution(whole: true) { select(stmt[:left]) }
+      right = nested_execution(whole: true) { select(stmt[:right]) }
       raise Error.new('42601', 'set-operation width mismatch') unless left.columns.length == right.columns.length
       literal_sides = {}
       columns = left.columns.each_with_index.map do |column, index|

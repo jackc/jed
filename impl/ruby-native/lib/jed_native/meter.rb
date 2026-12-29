@@ -77,12 +77,14 @@ module JedNative
     # own statement counter under the same ceiling. The session pays as it runs.
     # The enclosing statement takes the total in one debit, for its next
     # checkpoint to test (cost.md §6).
-    def nested_execution
+    # The arms of a set operation (+whole+) add their full totals instead: the
+    # combining step starts from their sum, which can be above the ceiling.
+    def nested_execution(whole: false)
       outer, @cost = @cost, 0
       yield
     ensure
       inner = @cost
-      inner = [inner, [@max_cost - outer, 0].max].min if @max_cost > 0
+      inner = [inner, [@max_cost - outer, 0].max].min if @max_cost > 0 && !whole
       @cost = [outer + inner, MAX_COST].min
     end
 
