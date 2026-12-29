@@ -8,7 +8,7 @@ module JedNative
     COLLECTION_SPILL_AGGREGATES = %w[array_agg string_agg json_agg jsonb_agg json_agg_strict jsonb_agg_strict].freeze
 
     def select(statement)
-      return super unless spill_select_shape?(statement)
+      return super if !spill_select_shape?(statement) || limited_table_fold?(statement)
       profile_select(statement) { spill_select(statement) }
     end
 
@@ -325,14 +325,14 @@ module JedNative
     def spill_stream_aggregate(source, expressions, columns, aggregates, predicate, contradiction, offset, limit)
       stored = @tables.fetch(source[:name])
       states = aggregates.map { |aggregate| spill_accumulator(aggregate) }
-      scanned = survivors = scan_units = 0
+      survivors = 0
       unless contradiction
         scan_units = full_scan_pages(stored)
         scan_units += primary_scan_units(stored, nil, @native_scan_columns&.[](stored[:name])).sum if stored[:native_primary_metadata]
+        debit(scan_units + stored[:rows].length)
         ordinals = stored[:native_primary_entries]&.lazy&.map(&:last) || stored[:rows].each_index
         input = scan_rows(stored, ordinals)
         input.each do |row|
-          scanned += 1
           next if predicate && evaluate(predicate, row) != true
           survivors += 1
           aggregates.each_with_index do |aggregate, index|
@@ -346,7 +346,7 @@ module JedNative
           end
         end
       end
-      charge_checked(scan_units + scanned + survivors * aggregates.length)
+      charge_checked(survivors * aggregates.length)
       row = aggregates.each_with_index.map { |aggregate, index| spill_finalize(aggregate, states[index], nil, index) }
       output = cursor_output(columns)
       if offset.zero? && limit != 0

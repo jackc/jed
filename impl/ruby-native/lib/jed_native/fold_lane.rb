@@ -172,6 +172,16 @@ module JedNative
       [scan_rows(stored, ordinals), units]
     end
 
+    # A whole-table fold that a file database leaves to limited_fold: its state is
+    # one accumulator per aggregate, so it needs no spill files.
+    def limited_table_fold?(statement)
+      return false unless cost_limited? && (statement[:group_by] || []).empty? && fold_lane?(statement)
+      source = statement[:from].first
+      scope = scan_source_columns(@tables[source[:name]], source)
+      aggregates = spill_query_shape(statement).last.map { |node| compile(node, scope) }
+      [compile_filter(statement[:where], scope), *fold_inputs(aggregates)].compact.any? { |expression| !trap_free?(expression) }
+    end
+
     # Runs the lane when its checkpoints can decide which error wins: something it
     # evaluates may fail while a ceiling is armed. Answers the plan with its
     # finished groups, or nil when the ordinary stages must run.
