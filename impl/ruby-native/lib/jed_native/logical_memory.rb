@@ -88,6 +88,15 @@ module JedNative
       @native_literal_container = previous
     end
 
+    # A column's DEFAULT, or NULL without one. A constant composite is a ROW node
+    # of its fields' constants here, unlike a VALUES slot's.
+    def default_value(expression, column)
+      return assign(nil, column) unless expression
+      value = assign(assignment_value(expression), column, expression)
+      charge_checked(composite_nodes(value)) if value.is_a?(CompositeValue) && literal_container?(expression)
+      value
+    end
+
     private
 
     def literal_container?(expression)

@@ -403,8 +403,7 @@ module JedNative
       end
       plan[:defaults].each_with_index do |expression, ordinal|
         next if plan[:provided][ordinal]
-        value = expression && assignment_value(expression)
-        candidate[ordinal] = assign(value, assignment_columns[ordinal], expression)
+        candidate[ordinal] = default_value(expression, assignment_columns[ordinal])
       end
       compute_generated(t, candidate, plan[:generation] || [])
       validate_candidate(t, candidate, checks)

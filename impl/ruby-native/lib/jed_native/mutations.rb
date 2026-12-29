@@ -97,8 +97,7 @@ module JedNative
         candidate.each_index do |ordinal|
           next unless candidate[ordinal].equal?(INSERT_DEFAULT)
           expr = defaults[ordinal]
-          value = expr && assignment_value(expr)
-          candidate[ordinal] = assign(value, assignment_columns[ordinal], expr)
+          candidate[ordinal] = default_value(expr, assignment_columns[ordinal])
         end
         compute_generated(t, candidate, generation)
         validate_candidate(t, candidate, checks)
