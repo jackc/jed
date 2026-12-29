@@ -697,7 +697,7 @@ module JedNative
             if aggregate.extra[:within_group]
               aggregate = aggregate.dup
               direct = (aggregate.extra[:direct_args] || aggregate.args).map do |argument|
-                Expression.new(kind: :literal, type: argument.type, value: evaluate(spill_rewrite(argument, keys, []), values))
+                Expression.new(kind: :literal, type: argument.type, value: direct_argument(spill_rewrite(argument, keys, []), values))
               end
               if aggregate.extra[:host_aggregate]
                 aggregate.extra = aggregate.extra.merge(direct_args: direct)

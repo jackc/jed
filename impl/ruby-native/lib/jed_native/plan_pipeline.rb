@@ -223,8 +223,15 @@ module JedNative
     # [argument read per row, expressions computed once per group]. An
     # ordered-set aggregate's direct arguments are per group; its input is the
     # ordering key.
+    # The operator nodes one input row evaluates for an aggregate's operands. Two
+    # operands travel as one row, which is a node of its own.
+    def operand_nodes(operands) = nodes_of(operands) + (operands.length > 1 ? 1 : 0)
+
     def aggregate_operands(call)
       arguments = (call.args || []).reject { |argument| argument.kind == :star }
+      # A registered one keeps its keys as arguments, and the direct ones apart.
+      return [arguments, call.extra[:direct_args]] if call.extra[:direct_args].is_a?(Array)
+
       call.extra[:within_group] ? [[], arguments] : [arguments, []]
     end
 
@@ -244,7 +251,7 @@ module JedNative
           next unless call.extra[:distinct]
 
           entries = [input, EstimateMath.mul(groups, EstimatorData::DEFAULT_DISTINCT_VALUES)].min
-          argument = call.args.first
+          argument = call.args.first if call.args.length == 1
           if argument && shape(argument).kind == :column
             entries = key_buckets(plan, keys + [argument.value], input, argument.value)
             add.call(PlanUnits::HASH_KEY, payload(plan, argument.value, input, PlanUnits::HASH_KEY))
@@ -257,9 +264,9 @@ module JedNative
       plan.aggregates.each do |call|
         read, direct = aggregate_operands(call)
         filter = call.extra[:filter_expr]
-        add.call(PlanUnits::VALUE_BLOCK, aggregate_traversal(plan, read.first, input))
+        add.call(PlanUnits::VALUE_BLOCK, aggregate_traversal(plan, read.length == 1 ? read.first : nil, input))
         add.call(PlanUnits::VALUE_BLOCK, traversal(plan, filter, input))
-        add.call(PlanUnits::OPERATOR_EVAL, EstimateMath.mul(nodes_of(read) + nodes(filter) + nodes_of(aggregate_order(call)), input))
+        add.call(PlanUnits::OPERATOR_EVAL, EstimateMath.mul(operand_nodes(read) + nodes(filter) + nodes_of(aggregate_order(call)), input))
         add.call(PlanUnits::OPERATOR_EVAL, EstimateMath.mul(nodes_of(direct), groups))
       end
       access = plan.physical.accesses.first if plan.relations.length == 1
@@ -284,8 +291,9 @@ module JedNative
       rows = tree.root.rows
       count = nodes_of(plan.window_keys)
       plan.windows.each do |window|
-        count += nodes_of(window.arguments) + nodes(window.filter)
-        host = window.call.extra[:host_window] || window.call.extra[:host_aggregate]
+        aggregate = Functions.aggregate?(window.call.value) || window.call.extra[:host_aggregate]
+        count += (aggregate ? operand_nodes(window.arguments) : nodes_of(window.arguments)) + nodes(window.filter)
+        host = window.call.extra[:host_window]
         count += host.cost if host
       end
       tree = tree.wrap(rows, tree.root.logical, PlanUnits::OPERATOR_EVAL => EstimateMath.mul(count, rows),

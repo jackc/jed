@@ -15,16 +15,16 @@ module JedNative
 
       case statement[:kind]
       when :select then plan_select(statement, pushed)
-      when :values
-        tail = !(statement[:order_by] || []).empty? || statement[:limit] || statement[:offset]
-        tail ? plan_select(values_select(statement), pushed) : plan_values(statement)
+      when :values then statement[:native_relation] ? plan_values(statement) : plan_select(values_select(statement), pushed)
       when :set_operation, :setop then plan_set(statement, pushed)
       else raise Error.new('42601', 'statement has no query plan')
       end
     end
 
+    # A VALUES query is SELECT * over a VALUES relation (grammar.md §25), which
+    # a FROM item without ORDER BY or LIMIT is already.
     def values_select(statement)
-      body = statement.reject { |key, _| %i[order_by limit offset].include?(key) }
+      body = statement.reject { |key, _| %i[order_by limit offset].include?(key) }.merge(native_relation: true)
       { kind: :select, from: [{ kind: :subquery, query: body, alias: '*VALUES*' }], joins: [], columns: [{ expr: { kind: :star } }],
         order_by: statement[:order_by], limit: statement[:limit], offset: statement[:offset] }
     end
@@ -53,8 +53,15 @@ module JedNative
     def query_columns(statement) = @engine.send(:query_metadata, statement, outer_columns)[:columns]
 
     def plan_values(statement)
-      rows = statement[:rows].map { |row| row.map { |expression| resolve(expression, []) } }
-      ValuesPlan.new(statement: statement, rows: rows, columns: query_columns(statement))
+      columns = query_columns(statement)
+      rows = statement[:rows].map do |row|
+        row.each_with_index.map do |expression, index|
+          value = resolve(expression, [])
+          type = columns[index][:type]
+          type.to_s.end_with?('[]') ? @engine.send(:convert_to_common, value, type) : value
+        end
+      end
+      ValuesPlan.new(statement: statement, rows: rows, columns: columns)
     end
 
     def plan_set(statement, pushed)
@@ -124,8 +131,8 @@ module JedNative
         sources = chain.first(index)
         relation = plan_relation(source, scope, right_side: %i[right full].include?(kind), first: index.zero?)
         relation.offset = scope.length
-        relation.nullable = %i[left full].include?(kind)
-        plan.relations.each { |prior| prior.nullable = true } if %i[right full].include?(kind)
+        relation.nullable = %i[left full].include?(kind) || chain.drop(index + 1).any? { |_, later, _| %i[right full].include?(later) }
+        relation.columns = relation.columns.map { |column| column.merge(whole_nullable: true) } if relation.nullable
         plan.relations << relation
         hidden = relation.columns.map { |column| column[:qualified_only] || column[:star_hidden] }
         shown = relation.range.reject.with_index { |_, ordinal| hidden[ordinal] }
@@ -199,12 +206,22 @@ module JedNative
         end
       when :subquery, :derived, :join_group
         query = source[:query] || join_group_query(source)
-        lateral = !first && !right_side && @engine.send(:lateral_source_dependency?, source, scope)
+        query = query.merge(native_relation: true) if query[:kind] == :values && %i[order_by limit offset].all? { |clause| [nil, []].include?(query[clause]) }
+        lateral = !first && !right_side && lateral_source?(source, scope)
         outer = @engine.planning_outer
         outer += [[scope.dup, []]] if lateral
         Relation.new(**base, kind: :derived, name: source[:alias], lateral: lateral, **plan_body(query, ctes: @engine.planning_ctes, outer: outer))
       else plan_function(source, scope, base, lateral: !first && !right_side)
       end
+    end
+
+    # A lateral item is read again for each row before it when it reads any outer
+    # row, that of an enclosing query included.
+    def lateral_source?(source, scope)
+      return true if @engine.send(:lateral_source_dependency?, source, scope)
+
+      enclosing = source[:kind] == :join_group ? [] : outer_columns
+      !enclosing.empty? && @engine.send(:lateral_source_dependency?, source, enclosing)
     end
 
     def relation_columns(source, scope)
@@ -228,7 +245,7 @@ module JedNative
 
     def plan_function(source, scope, base, lateral:)
       call = source[:expr] || source[:call] || source
-      lateral &&= @engine.send(:lateral_source_dependency?, source, scope)
+      lateral &&= lateral_source?(source, scope)
       outer = lateral ? @engine.planning_outer + [[scope, []]] : @engine.planning_outer
       arguments, signature = @engine.planning_scope(outer: outer) do
         nodes = call[:kind] == :json_table ? [call[:context], *(call[:passing] || []).map { |binding| binding[:expr] }] : call[:args] || []
@@ -237,8 +254,14 @@ module JedNative
         [compiled, candidates && @engine.send(:bind_host_signature, call, compiled, candidates)&.first]
       end
       name = call[:kind] == :json_table ? 'json_table' : call[:name]
-      Relation.new(**base, kind: :function, name: name, label: source[:alias] || name, lateral: lateral,
+      # A function of rows is known by its alias, one of values by its name.
+      row = base[:columns].length > 1 || name == 'json_table' || name.match?(/\Ajsonb?_(?:to|populate)_record/) || record_arguments?(name, arguments)
+      Relation.new(**base, kind: :function, name: row ? source[:alias] || name : name, label: source[:alias] || name, lateral: lateral,
                            function: FunctionSource.new(name: name, arguments: arguments, call: call, signature: signature))
+    end
+
+    def record_arguments?(name, arguments)
+      name == 'unnest' && arguments.length == 1 && arguments.first.type == 'record[]'
     end
 
     # WITH ----------------------------------------------------------------
@@ -410,9 +433,11 @@ module JedNative
       nodes = @engine.send(:resolve_group_nodes, statement.merge(columns: frame[:aliases].map { |item| { alias: item[:name], expr: item[:expr] } }), scope)
       frame[:explicit_keys] = 0
       written = (statement[:group_by] || []).length
+      implied = nodes.drop(written)
       plan.group_sets = @engine.send(:expand_grouping_sets, nodes).map do |set|
         set.map do |node|
-          key = compile(node, scope)
+          key = implied_group_slot(node, scope) if implied.any? { |other| other.equal?(node) }
+          key ||= compile(node, scope)
           position = frame[:keys].index { |prior| same?(prior, key) }
           unless position
             position = frame[:keys].length
@@ -426,6 +451,13 @@ module JedNative
       end
       explicit = nodes.first(written)
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| compile(node, scope) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }.length
+    end
+
+    # A column a grouped primary key implies is grouped as its slot. A virtual
+    # column's slot holds nothing: its readers expand it over the other slots.
+    def implied_group_slot(node, scope)
+      slot = node[:native_ordinal]
+      Expression.new(kind: :column, type: scope[slot][:type], value: slot) if scope[slot][:virtual]
     end
 
     def plan_outputs(plan, frame)
@@ -461,7 +493,13 @@ module JedNative
         return slot_expression(expression, position) if position
         if expression.kind == :call && Functions.aggregate?(expression.value) || extra[:host_aggregate]
           plan.aggregates << expression
-          return slot_expression(expression, plan.group_keys.length + plan.aggregates.length - 1)
+          slot = slot_expression(expression, plan.group_keys.length + plan.aggregates.length - 1)
+          # WITHIN GROUP's direct arguments read the grouped row, once per group.
+          if extra[:within_group]
+            direct = extra[:direct_args].is_a?(Array) ? extra[:direct_args] : (expression.args || []).reject { |argument| argument.kind == :star }
+            expression.extra = extra.merge(native_group_arguments: direct.map { |argument| lift(argument, plan, frame) })
+          end
+          return slot
         end
         if expression.kind == :grouping
           plan.groupings << expression.args.map { |argument| frame[:keys].index { |key| same?(key, argument) } }
@@ -652,10 +690,12 @@ module JedNative
         plan.group_keys.each { |slot| touched[slot] = true if slot < width }
         plan.group_expressions.each(&read)
         plan.aggregates.each do |call|
-          (call.args || []).each { |argument| read.call(argument) }
+          direct = call.extra[:native_group_arguments]
+          (call.args || []).each { |argument| read.call(argument) } unless direct && !call.extra[:direct_args].is_a?(Array)
           read.call(call.extra[:filter_expr])
           (call.extra[:aggregate_order] || []).each { |argument, _| read.call(argument) }
-          (call.extra[:direct_args] || []).each { |argument| read.call(argument) } if call.extra[:direct_args].is_a?(Array)
+          # The supported cores mark a direct argument's grouped slot as if it were an input column.
+          direct&.each(&read)
         end
       else
         (plan.projections + plan.order_expressions + plan.window_keys).each(&read)

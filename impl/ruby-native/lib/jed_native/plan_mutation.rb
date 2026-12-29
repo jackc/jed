@@ -16,6 +16,10 @@ module JedNative
     end
 
     def plan_mutation(statement)
+      if @engine.send(:plain_view?, statement[:table])
+        return @engine.send(:rewrite_view_mutation, statement, statement[:kind]) { |rewritten| plan_mutation(rewritten) }
+      end
+
       stored = @engine.send(:table, statement[:table])
       table = PlanTable.new(@engine, stored, 0)
       name = "#{statement[:kind].to_s.capitalize} #{stored[:local_name] || stored[:name]}"

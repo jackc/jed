@@ -76,12 +76,16 @@ module JedNative
         primary = stored[:constraints].find { |constraint| constraint[:kind] == :primary_key }
         next unless primary && !primary[:columns].empty?
         label = source[:alias] || source[:name]
-        primary_slots = primary[:columns].map { |name| columns.index { |column| column[:table] == label && column[:name] == name } }
+        # An alias list renames the columns, not their places in the table.
+        primary_slots = primary[:columns].map do |name|
+          ordinal = stored[:columns].index { |column| column[:name] == name }
+          columns.index { |column| column[:table] == label && (column[:source_ordinal] ? column[:source_ordinal] == ordinal : column[:name] == name) }
+        end
         next unless primary_slots.all? { |slot| slot && slots.include?(slot) }
 
         columns.each_with_index do |column, slot|
           next unless column[:table] == label && !slots.include?(slot)
-          nodes << { kind: :column, name: column[:name], table: label }
+          nodes << { kind: :column, name: column[:name], table: label, native_ordinal: slot }
           slots << slot
         end
       end
@@ -429,7 +433,8 @@ module JedNative
       expression.type = %w[f32 f64].include?(types.first) ? 'f64' : 'decimal' if MOMENTS.include?(name)
       if PAIRS.include?(name)
         expression.type = name == 'regr_count' ? 'i64' : 'f64'
-        expression.args = expression.args.map { |arg| float_argument(arg, 'f64') }
+        # An f32 is exactly the f64 it widens to, so it needs no conversion.
+        expression.args = expression.args.map { |arg| arg.type == 'f32' ? arg : float_argument(arg, 'f64') }
       end
       if name.start_with?('jsonb_')
         expression.type = 'jsonb'
@@ -664,7 +669,7 @@ module JedNative
       end
       rows.sort! { |left, right| compare_ordered_inputs(left, right, orders) }
       name = expression.value
-      direct = expression.args.map { |arg| evaluate(arg, group.first || []) }
+      direct = expression.args.map { |arg| direct_argument(arg, group.first || []) }
       if HYPOTHETICAL.include?(name)
         before = []
         equal = 0
@@ -698,6 +703,14 @@ module JedNative
         return ArrayValue.new(items, element_type: expression.type.delete_suffix('[]'), dimensions: fraction.respond_to?(:dimensions) ? fraction.dimensions : nil, lower_bounds: fraction.respond_to?(:lower_bounds) ? fraction.lower_bounds : nil)
       end
       aggregate_percentile(name, fraction, values)
+    end
+
+    # An ordered-set aggregate's direct argument is evaluated once per group
+    # without charge; a subquery inside it still adds its own cost.
+    def direct_argument(expression, row, group = nil)
+      return evaluate(expression, row, group) if expression_nodes(expression).any? { |node| node.extra.is_a?(Hash) && (node.extra[:native_subplan] || node.extra[:scope] || node.extra[:query]) || node.kind == :initplan }
+
+      unmetered_storage_scope { evaluate(expression, row, group) }
     end
 
     def aggregate_percentile(name, fraction, values)

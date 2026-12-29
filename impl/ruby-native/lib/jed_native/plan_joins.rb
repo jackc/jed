@@ -4,7 +4,7 @@ module JedNative
   # Work of a SELECT's relations and joins (estimator.md §8, joins.md §4).
   module PlanJoinEstimates
     # The built-in functions that return a set; any other one yields one row.
-    SET_FUNCTIONS = /\A(jsonb?_(table|array_elements|array_elements_text|object_keys|each|each_text|to_record|to_recordset|populate_record|populate_recordset|path_query)|regexp_matches|regexp_split_to_table)\z/
+    SET_FUNCTIONS = /\A(jsonb?_(table|array_elements|array_elements_text|object_keys|each|each_text|to_record|to_recordset|populate_record|populate_recordset|path_query|path_query_tz)|regexp_matches|regexp_split_to_table)\z/
 
     # Rows an index join reads and keeps over all of its outer rows, from the
     # key domains of both sides.
@@ -108,13 +108,17 @@ module JedNative
         add_subqueries(estimate, function.arguments, 1)
         return estimate
       end
+      set = SET_FUNCTIONS.match?(function.name)
       rows = case function.name
              when 'unnest' then element_count(plan, function.arguments.first)
              when 'generate_series' then series_rows(function.arguments)
-             else SET_FUNCTIONS.match?(function.name) ? EstimatorData::DEFAULT_SRF_ROWS : 1
+             else set ? EstimatorData::DEFAULT_SRF_ROWS : 1
              end
       # A regexp set's one argument is the call itself.
-      generated_rows(rows, function.arguments).tap { |estimate| estimate.add_unit(PlanUnits::OPERATOR_EVAL, 1) if function.name.start_with?('regexp_') }
+      # A scalar function in FROM, or a regular expression match, is itself one
+      # evaluation; the other producers charge only their rows.
+      evaluated = function.name.start_with?('regexp_') || !set && !%w[unnest generate_series].include?(function.name)
+      generated_rows(rows, function.arguments).tap { |estimate| estimate.add_unit(PlanUnits::OPERATOR_EVAL, 1) if evaluated }
     end
 
     def generated_rows(rows, arguments)

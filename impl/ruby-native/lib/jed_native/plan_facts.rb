@@ -118,7 +118,7 @@ module JedNative
         next unless node.is_a?(Expression)
 
         case node.kind
-        when :numeric_context, :aggregate_lane
+        when :numeric_context, :aggregate_lane, :collate, :host_conversion
           pending << node.args[0]
           next
         when :cast
@@ -132,12 +132,36 @@ module JedNative
 
         total += case node.kind
                  when :host_call, :host_cast then node.value.cost
+                 when :composite_literal then node.value.constructors
                  else 1
                  end
         total += known_array_length(shape.rhs) || 0 if shape.kind == :quantified
+        total += converted_rows(node)
         pending.concat(node.args || [])
+        pending.concat(node.extra.values_at(:on_empty, :on_error).filter_map { |behavior| behavior[:expression] if behavior }) if node.kind == :json_sql
       end
       EstimateMath.clamp(total)
+    end
+
+    # Rows compared field by field whose integer or decimal fields meet a float:
+    # each such row converts once per comparison.
+    def converted_rows(node)
+      left, right = node.args
+      return 0 unless left.is_a?(Expression) && left.kind == :row
+
+      types = left.args.map(&:type)
+      others = case node.kind
+               when :binary, :row_query_compare
+                 return 0 unless right.is_a?(Expression)
+
+                 right.kind == :row ? right.args.map(&:type) : right.extra.is_a?(Hash) && right.extra[:field_types]
+               when :query_membership then node.extra[:row_value] && node.extra[:field_types]
+               end
+      return 0 unless others
+
+      pairs = types.zip(others)
+      sides = node.kind == :query_membership ? [pairs] : [pairs, pairs.map(&:reverse)]
+      sides.count { |side| side.any? { |type, other| %w[f32 f64].include?(other) && (Types::INTEGER_BITS.key?(type) || type == 'decimal') } }
     end
 
     def nodes_of(expressions) = expressions.sum { |expression| operator_nodes(expression) }
