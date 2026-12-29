@@ -112,6 +112,23 @@ func textLength(body string) int {
 	return utf8.RuneCountInString(body)
 }
 
+// Validate the prefix including the source period, then count every
+// whole copy from that period. A partial copy and the following bytes
+// can share a scalar, so validate and count them together (lz4.md §3).
+func (r lz4Repetition) characterCount(body []byte) (int, bool) {
+	source := r.start - r.period
+	if r.period == 0 || !utf8.RuneStart(body[source]) || !utf8.Valid(body[:r.start]) {
+		return 0, false
+	}
+	copies := r.length / r.period
+	tail := body[r.start+copies*r.period:]
+	if !utf8.Valid(tail) {
+		return 0, false
+	}
+	period := textCodePoints(body[source:r.start])
+	return textCodePoints(body[:source]) + (1+copies)*period + textCodePoints(tail), true
+}
+
 // Count characters before returning the borrowed span or scratch.
 // An unsuccessful ASCII proof uses the same bytes for normal decode,
 // including the entire validated overflow chain.
@@ -145,13 +162,19 @@ func (u *unfetchedValue) characterCount() (Value, int, error) {
 		if buf != nil {
 			dst = buf.raw
 		}
-		body, err = lz4DecompressInto(dst, body, int(u.RawLen))
+		var run lz4Repetition
+		body, err = lz4DecodeBlock(dst, body, int(u.RawLen), &run)
 		if err != nil {
 			return Value{}, 0, err
 		}
 		if buf != nil {
 			buf.raw = body
 		}
+		if count, ok := run.characterCount(body); ok {
+			return IntValue(int64(count)), len(body), nil
+		}
+		// A match can begin inside a scalar in valid UTF-8. Fall
+		// through to validation of the already decoded bytes.
 	} else if allASCII(body) {
 		return IntValue(int64(len(body))), len(body), nil
 	}

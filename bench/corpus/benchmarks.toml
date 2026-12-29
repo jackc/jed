@@ -7013,6 +7013,40 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "text_chars_runs"
+description = "Count characters across two repeated regions with a U+FEFF at the second period boundary"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs"
+warmup = 2
+iterations = 200
+seed = 4859
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g,repeat('éα',128+g%32)||'/'||repeat(chr(65279)||'語😀',768+g%64)||'/終' FROM generate_series(1,1024) g"
+]
+
+[[bench]]
+name = "text_chars_split"
+description = "Count characters when a long overlapping match starts inside a UTF-8 scalar"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs"
+warmup = 2
+iterations = 200
+seed = 4860
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g,'êabc'||repeat('Īabc',1600+g%128) FROM generate_series(1,1024) g"
+]
+
+[[bench]]
 name = "text_octets_group"
 description = "Group byte lengths by document bucket, including the NULL-sensitive count"
 dataset = "text"

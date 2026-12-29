@@ -10204,6 +10204,21 @@ def gen_long_text_group(seed)
     out << "# params: #{bits}" << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
     q(out, "I", "SELECT sum(length(#{expr})) FROM t WHERE $1 >= bit_length(k)", [total.to_s])
   end
+  # Alternate a whole-period shortcut with a split scalar. The second
+  # string's initial ê and the following Ī end with the same UTF-8 byte.
+  runs = [
+    "éα" * rng.rand(80..150) + "/" + "\uFEFF語😀" * rng.rand(640..900) + "/終",
+    "êabc" + "Īabc" * rng.rand(1400..1800),
+    "π/" + "aé東😀" * rng.rand(500..800) + "e\u0301"
+  ]
+  stmt(out, "CREATE TABLE runs (id i32 PRIMARY KEY, k text)")
+  values = runs.each_with_index.map { |s, i| "(#{i},'#{s}')" }
+  stmt(out, "INSERT INTO runs VALUES #{values.join(',')}")
+  expected = [runs.sum(&:length), runs.map(&:length).max, runs.sum(&:bytesize)].map(&:to_s)
+  ["k", "(k || '')"].each do |expr|
+    out << "# max_cost: 500000" << "# max_query_memory_bytes: 4194304"
+    q(out, "III", "SELECT sum(length(#{expr})),max(length(#{expr})),sum(octet_length(k)) FROM runs", expected)
+  end
   out.join("\n") + "\n"
 end
 

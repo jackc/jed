@@ -50,6 +50,7 @@ import {
   storedLeaf,
 } from "./pmap.ts";
 import type { Row } from "./storage.ts";
+import { utf8CodePoints } from "./utf8_text.ts";
 import { classBodyWidth, classInteger, isClass, usesClassEquality } from "./layout.ts";
 import { inRange, isVarbytesCarrier, isInteger, isText } from "./types.ts";
 import { isByteaValue } from "./host_type.ts";
@@ -648,45 +649,6 @@ function bytesEqual(buf: Uint8Array, start: number, end: number, k: Uint8Array):
   if (end - start !== k.length) return false;
   for (let j = 0; j < k.length; j++) if (buf[start + j] !== k[j]) return false;
   return true;
-}
-
-// utf8CodePoints counts the code points of buf[start, end) — or returns -1 when the bytes are not
-// well-formed UTF-8 (overlong forms, surrogates, values past U+10FFFF, truncated sequences), exactly the
-// bytes the decoder rejects.
-export function utf8CodePoints(buf: Uint8Array, start: number, end: number): number {
-  let n = 0;
-  let i = start;
-  while (i < end) {
-    const b0 = buf[i]!;
-    if (b0 < 0x80) {
-      i++;
-      n++;
-      continue;
-    }
-    let need: number;
-    let lo = 0x80;
-    let hi = 0xbf;
-    if (b0 >= 0xc2 && b0 <= 0xdf) need = 1;
-    else if (b0 >= 0xe0 && b0 <= 0xef) {
-      need = 2;
-      if (b0 === 0xe0) lo = 0xa0;
-      else if (b0 === 0xed) hi = 0x9f;
-    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
-      need = 3;
-      if (b0 === 0xf0) lo = 0x90;
-      else if (b0 === 0xf4) hi = 0x8f;
-    } else return -1;
-    if (i + need >= end) return -1;
-    const b1 = buf[i + 1]!;
-    if (b1 < lo || b1 > hi) return -1;
-    for (let k = 2; k <= need; k++) {
-      const bk = buf[i + k]!;
-      if (bk < 0x80 || bk > 0xbf) return -1;
-    }
-    i += need + 1;
-    n++;
-  }
-  return n;
 }
 
 // Return the flattened cardinality, including NULLs (spec/design/array.md §4). A predicate also

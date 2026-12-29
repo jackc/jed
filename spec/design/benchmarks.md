@@ -84,6 +84,12 @@ between multibyte characters. Compare `text_chars_analyzed` with
 with and without statistics. Check actual and estimated units separately.
 The presence of an LZ4 run is an execution detail.
 
+Use `text_chars_runs` to measure a block with two distinct repeated
+regions. Its longer period starts with U+FEFF, which counts as data.
+`text_chars_split` exercises the full validation fallback. The two
+leading characters of successive fragments share only their UTF-8
+continuation byte, so the match starts inside a character.
+
 For length predicates, pair `text_octets_filter` with `text_octets_bound`
 (variable threshold on the left), `text_octets_range` (two comparisons)
 and `text_octets_reject` (no survivors). Compare `text_octets_filter_group`

@@ -204,6 +204,7 @@ import { bindTypeHosts } from "./extension.ts";
 import { NO_SIG } from "./host_signature.ts";
 import { MemoryBlockStore } from "./memoryblockstore.ts";
 import { codePointCount, utf8Length } from "./memsize.ts";
+import { utf8CodePoints } from "./utf8_text.ts";
 import { Pager } from "./pager.ts";
 import {
   colAt,
@@ -12275,7 +12276,21 @@ export function* textCharactersSteps(ref: Unfetched): Steps<number> {
   if (ref.form === TAG_INLINE_COMP || ref.form === TAG_EXTERNAL_COMP) {
     if (lz4Ascii(bytes, ref.rawLen)) return ref.rawLen;
     const scratch = ref.rawLen <= DECODE_PREALLOC_CAP ? ref.paging?.textScratch?.() : undefined;
-    bytes = lz4Decompress(bytes, ref.rawLen, scratch);
+    const run = { start: 0, offset: 0, length: 0 };
+    bytes = lz4Decompress(bytes, ref.rawLen, scratch, run);
+    // The source and the copies all start with the same byte. If it's
+    // a continuation byte, validate the complete decoded string below.
+    if (run.length > 0 && (bytes[run.start]! & 0xc0) !== 0x80) {
+      // Validate one source period and count every complete copy. A
+      // partial period and the following bytes can share a scalar.
+      const source = run.start - run.offset;
+      const copies = Math.floor(run.length / run.offset);
+      const before = utf8CodePoints(bytes, 0, source);
+      const period = utf8CodePoints(bytes, source, run.start);
+      const tail = utf8CodePoints(bytes, run.start + copies * run.offset, bytes.length);
+      if (before >= 0 && period >= 0 && tail >= 0) return before + period * (1 + copies) + tail;
+      throw engineError("data_corrupted", "non-UTF-8 text value");
+    }
   }
   return codePointCount(decodeStoredText(bytes));
 }

@@ -900,6 +900,10 @@ An aggregate can do this after filtering, sharing counts within a row.
 Do not read a rejected payload for a later aggregate. If another
 expression needs the full value, preserve sharing of the ordinary
 decoded value. A count alone cannot satisfy a request for the body.
+For repeated UTF-8, the proof belongs to the current compressed block.
+An ordinary read of the body does not need to track repetitions. A
+failed boundary check falls back to validation of the already decoded
+bytes, without a second overflow read or decompression.
 Reuse bounded scratch only within its lifetime. No decoded payload or
 count is cached across records or executions. Preserve expression
 guards, scan charges, the [character work charge](cost.md#calibration-after-native-profiling)

@@ -121,3 +121,28 @@ SELECT sum(length(body)),sum(octet_length(body)) FROM samples
 ----
 3203
 8326
+
+# Two runs with different periods. A leading U+FEFF in each copy and
+# one at the end are ordinary characters.
+statement ok
+UPDATE samples SET body=repeat('aéΩ',64)||'/'||repeat(chr(65279)||'語😀',900)||'/'||chr(65279)
+
+# max_cost: 50000
+query III nosort
+SELECT sum(length(body)),max(length(body)),sum(octet_length(body)) FROM samples
+----
+2895
+2895
+9325
+
+# ê and Ī share their final byte (AA). The first repeated four bytes
+# start on that continuation, so the match cannot be counted alone.
+statement ok
+UPDATE samples SET body='êabc'||repeat('Īabc',2048)
+
+# max_cost: 50000
+query II nosort
+SELECT sum(length(body)),sum(octet_length(body)) FROM samples
+----
+8196
+10245

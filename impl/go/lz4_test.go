@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestLZ4EncoderMatchesThePinnedVectors(t *testing.T) {
@@ -69,6 +70,77 @@ func TestLZ4MalformedBlocksAreDataCorrupted(t *testing.T) {
 			t.Errorf("%s: expected XX001, got %v", c.name, err)
 		}
 	}
+}
+
+func TestLZ4RepeatedCharacters(t *testing.T) {
+	t.Parallel()
+	const prefix, period, suffix = "\ufeffπ/", "\ufeffaé東京😀e\u0301", "\ufeff尾"
+	want := prefix + strings.Repeat(period, 102) + suffix
+	wantCount := utf8.RuneCountInString(want)
+	scratch := bytes.Repeat([]byte{0xff}, len(want)+64)
+	var run lz4Repetition
+	for split := range len(period) {
+		// The last copy can end at any byte in the period. A scalar
+		// split by the token boundary must include the next literals.
+		match := 100*len(period) + split
+		block := lz4EmitSequence(nil, prefix+period, len(period), match)
+		block = lz4EmitLastLiterals(block, period[split:]+suffix)
+		body, err := lz4DecodeBlock(scratch, block, len(want), &run)
+		if err != nil || string(body) != want {
+			t.Fatalf("split %d: unexpected decode, err=%v", split, err)
+		}
+		if n, ok := run.characterCount(body); !ok || n != wantCount {
+			t.Fatalf("split %d: count %d, ok=%t, want %d", split, n, ok, wantCount)
+		}
+	}
+	// Neither the previous run nor the bytes beyond the new block
+	// remain valid when a caller reuses a larger destination.
+	body, err := lz4DecodeBlock(scratch, lz4EmitLastLiterals(nil, "é"), 2, &run)
+	if err != nil || string(body) != "é" || run != (lz4Repetition{}) {
+		t.Fatalf("unexpected repeated region after reuse: %+v, err=%v", run, err)
+	}
+}
+
+func TestLZ4RepeatedCharacterFallback(t *testing.T) {
+	t.Parallel()
+	const scalar = "😀"
+	for split := 1; split < len(scalar); split++ {
+		// A legal match that starts inside a scalar cannot be counted
+		// by splitting the output into independent UTF-8 segments.
+		block := lz4EmitSequence(nil, scalar+scalar[:split], len(scalar), 100*len(scalar))
+		block = lz4EmitLastLiterals(block, scalar[split:])
+		u := unfetchedValue{Form: tagInlineComp, RawLen: uint32(102 * len(scalar)), Comp: block}
+		v, size, err := u.characterCount()
+		if err != nil || v.num != 102 || size != int(u.RawLen) {
+			t.Fatalf("split %d: count %d, size %d, err=%v", split, v.num, size, err)
+		}
+	}
+}
+
+func TestLZ4RepeatedCharacterCorruption(t *testing.T) {
+	t.Parallel()
+	const prefix, period, suffix = "π/", "😀", "尾"
+	block := lz4EmitSequence(nil, prefix+period, len(period), 100*len(period))
+	block = lz4EmitLastLiterals(block, suffix)
+	const size = len(prefix) + 101*len(period) + len(suffix)
+	u := unfetchedValue{Form: tagInlineComp, RawLen: uint32(size), Comp: block}
+	check := func() {
+		t.Helper()
+		if _, _, err := u.characterCount(); err == nil || !strings.Contains(err.Error(), "XX001") {
+			t.Fatalf("expected data_corrupted, got %v", err)
+		}
+	}
+	for _, i := range []int{1, 1 + len(prefix), len(block) - 1} {
+		saved := block[i]
+		block[i] = 0xff
+		check()
+		block[i] = saved
+	}
+	u.RawLen--
+	check()
+	u.RawLen++
+	u.Comp = block[:len(block)-1]
+	check()
 }
 
 // Exercise both sides of the fixed-copy bounds with a nonempty reusable

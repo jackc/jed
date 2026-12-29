@@ -161,8 +161,18 @@ export function lz4Ascii(comp: Uint8Array, rawLen: number): boolean {
   return false;
 }
 
+// A long overlapping match repeats the preceding offset bytes. Character
+// counts can use one such run after the complete block has been checked.
+type Repetition = { start: number; offset: number; length: number };
+
 // lz4Decompress decodes comp to exactly rawLen bytes or fails data_corrupted (lz4.md §3).
-export function lz4Decompress(comp: Uint8Array, rawLen: number, scratch?: Uint8Array): Uint8Array {
+export function lz4Decompress(
+  comp: Uint8Array,
+  rawLen: number,
+  scratch?: Uint8Array,
+  longest?: Repetition,
+): Uint8Array {
+  if (longest) longest.length = 0;
   // No block expands more than 255x (a match-length extension byte adds at most 255 bytes), so this
   // is rawLen for any valid block and keeps a corrupt rawLen from sizing the buffer; a block that
   // would decode past it cannot reach rawLen and is caught below.
@@ -229,6 +239,11 @@ export function lz4Decompress(comp: Uint8Array, rawLen: number, scratch?: Uint8A
     }
     ml += MIN_MATCH;
     if (o + ml > limit) throw corrupt("decompressed length overflow");
+    if (ml >= 64 && ml > offset && longest && ml > longest.length) {
+      longest.start = o;
+      longest.offset = offset;
+      longest.length = ml;
+    }
     const from = o - offset;
     if (ml <= 8 && offset >= 4) {
       // Both unaligned words lie inside the match. The first write

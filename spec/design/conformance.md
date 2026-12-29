@@ -733,6 +733,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   lengths independently, including with an identity expression on the key.
   Check a repeated period with all four UTF-8 widths under a parameterized
   bit-length bound after ANALYZE, including a partial byte at the cut.
+  Compare direct character counts with reconstructed values for two
+  separate runs, U+FEFF at a period boundary and a match starting
+  inside a multibyte character. Verify the totals against the source.
   Read back a full low-alphabet value both directly and through
   concatenation. Its many short matches exercise changes of distance
   and length across consecutive compressed tokens.

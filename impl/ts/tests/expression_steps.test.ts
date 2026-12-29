@@ -9,8 +9,8 @@ import {
   type QueryPlan,
   type RExpr,
 } from "../src/executor.ts";
-import { ioSteps, runAsync, type Steps } from "../src/execution.ts";
-import { makePage, resolveUnfetchedSelfSteps } from "../src/format.ts";
+import { ioSteps, runAsync, runSync, type Steps } from "../src/execution.ts";
+import { makePage, resolveUnfetchedSelfSteps, textCharactersSteps } from "../src/format.ts";
 import { lz4Compress } from "../src/lz4.ts";
 import { TextLength } from "../src/whole_fold.ts";
 import {
@@ -209,6 +209,82 @@ test("deferred character counts share one read per record and expand only non-AS
   await assert.rejects(runAsync(reader.read([invalid], row, m)!), /XX001/);
   block = Uint8Array.of(0x10, 65, 0, 0, 0);
   await assert.rejects(runAsync(reader.read([invalid], row, m)!), /XX001/);
+});
+
+test("compressed character counts validate UTF-8 across partial LZ4 periods", () => {
+  const encoder = new TextEncoder();
+  const scratch = new Uint8Array(512).fill(0xff);
+  const pager: UnfetchedPager = {
+    cap: () => PLAIN_CAP,
+    textScratch: () => scratch.subarray(1),
+    readBodySteps(): Steps<Uint8Array> {
+      throw new Error("inline block must not read a page");
+    },
+  };
+  const count = (comp: Uint8Array, rawLen: number) =>
+    runSync(
+      textCharactersSteps({
+        form: 3,
+        firstPage: 0,
+        storedLen: comp.length,
+        rawLen,
+        comp,
+        ty: { cols: [{ kind: "scalar", scalar: "text" }], idx: 0 },
+        paging: pager,
+      }),
+    );
+
+  // Hand-built literal / overlapping match / literal blocks. Every split
+  // ends at a different byte of the final period, including inside scalars.
+  const prefix = "\uFEFF/";
+  const period = "\uFEFFé😀";
+  const suffix = "\uFEFF";
+  const seed = encoder.encode(prefix + period);
+  const unit = encoder.encode(period);
+  const expected = prefix + period.repeat(24) + suffix;
+  const raw = encoder.encode(expected);
+  for (let split = 0; split < unit.length; split++) {
+    const tail = [...unit.subarray(split), ...encoder.encode(suffix)];
+    const block = Uint8Array.of(
+      (seed.length << 4) | 15,
+      ...seed,
+      unit.length,
+      0,
+      22 * unit.length + split - 19,
+      tail.length << 4,
+      ...tail,
+    );
+    assert.equal(count(block, raw.length), [...expected].length);
+    assert.deepEqual(scratch.subarray(1, 1 + raw.length), raw);
+    assert.equal(scratch[0], 0xff);
+    assert.equal(scratch[1 + raw.length], 0xff);
+    assert.throws(() => count(block, raw.length - 1), /XX001/);
+    assert.throws(() => count(block.subarray(0, -1), raw.length), /XX001/);
+    for (const i of [1, 1 + seed.length - unit.length, block.length - 1]) {
+      const bad = block.slice();
+      bad[i] = 0xff;
+      assert.throws(() => count(bad, raw.length), /XX001/);
+    }
+  }
+
+  // The match and its source both start inside a four-byte scalar.
+  // Only the full decoded region is a valid UTF-8 string.
+  const scalar = encoder.encode("😀");
+  for (let split = 1; split < scalar.length; split++) {
+    const block = Uint8Array.of(
+      ((4 + split) << 4) | 15,
+      ...scalar,
+      ...scalar.subarray(0, split),
+      4,
+      0,
+      160 - 19,
+      (4 - split) << 4,
+      ...scalar.subarray(split),
+    );
+    assert.equal(count(block, 168), 42);
+    block[1] = 0xff;
+    assert.throws(() => count(block, 168), /XX001/);
+  }
 });
 
 test("cancellation after an awaited overflow page prevents later page reads", async () => {

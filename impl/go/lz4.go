@@ -207,6 +207,19 @@ func allASCII(b []byte) bool {
 // The caller owns out and must not alias comp. Only bytes produced by
 // this block may supply a match, even if the buffer has been used before.
 func lz4DecompressInto(out, comp []byte, rawLen int) ([]byte, error) {
+	return lz4DecodeBlock(out, comp, rawLen, nil)
+}
+
+// A match longer than its offset repeats the preceding period bytes.
+// Only a character count needs this information (lz4.md §3).
+type lz4Repetition struct {
+	start, period, length int
+}
+
+func lz4DecodeBlock(out, comp []byte, rawLen int, longest *lz4Repetition) ([]byte, error) {
+	if longest != nil {
+		*longest = lz4Repetition{}
+	}
 	if rawLen < 0 || uint64(rawLen) > 255*uint64(len(comp))+16 {
 		return nil, newError(DataCorrupted, "decompressed length mismatch")
 	}
@@ -313,6 +326,11 @@ func lz4DecompressInto(out, comp []byte, rawLen int) ([]byte, error) {
 			return nil, newError(DataCorrupted, "decompressed length overflow")
 		}
 		ml += lz4MinMatch
+		// The fixed-copy paths above never overlap. Keep a single long
+		// match and use it only after the complete block validates.
+		if longest != nil && ml >= 64 && ml > offset && ml > longest.length {
+			*longest = lz4Repetition{start: len(out), period: offset, length: ml}
+		}
 		// Grow once for a validated long run. Include bounded space
 		// for the next sequence so a short tail needn't copy the value.
 		if ml > cap(out)-len(out) {

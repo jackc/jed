@@ -185,6 +185,15 @@ character, validate the ordinary complete output. Arbitrary match
 offsets and lengths need not align with UTF-8 boundaries. This shortcut
 cannot affect charge, error handling or the result.
 
+One match suffices for this proof. A reader can track a single candidate
+while decoding, with no allocation per token. The prefix before the
+source, the source itself and the tail after the last complete copy
+must each be valid UTF-8. Count the source once for itself and once per
+complete copy. A partial copy and any following literals form one tail,
+even when a scalar spans their boundary. Count U+FEFF as data at the
+start of every segment. Use only the bytes of this block, excluding
+any spare capacity in a reused decode buffer.
+
 ## 4. Conformance
 
 - **[lz4_vectors.toml](lz4_vectors.toml)** pins `input → compressed` byte vectors (hex). Every

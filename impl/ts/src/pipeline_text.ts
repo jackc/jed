@@ -18,7 +18,7 @@ import {
   type Span,
 } from "./pmap.ts";
 import type { BatchWork, Word } from "./typed_chain.ts";
-import { utf8CodePoints } from "./span_filter.ts";
+import { utf8CodePoints } from "./utf8_text.ts";
 import { isBool, isText } from "./types.ts";
 import { renderFloatPg, type Value } from "./value.ts";
 

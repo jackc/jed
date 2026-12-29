@@ -120,6 +120,34 @@ test("short LZ4 matches use only the decoded prefix of a reused buffer", () => {
   assert.equal(storage[expected.length + 1], 0xfe);
 });
 
+test("the longest overlapping LZ4 match belongs to just one decoded block", () => {
+  // Three runs of 70, 100 and 80 bytes at distances 1, 2 and 1.
+  const block = Uint8Array.of(
+    0x1f,
+    65,
+    1,
+    0,
+    70 - 19,
+    0x1f,
+    66,
+    2,
+    0,
+    100 - 19,
+    0x0f,
+    1,
+    0,
+    80 - 19,
+    0,
+  );
+  const run = { start: 0, offset: 0, length: 0 };
+  const scratch = new Uint8Array(512);
+  const raw = lz4Decompress(block, 252, scratch, run);
+  assert.deepEqual(raw, lz4Decompress(block, 252));
+  assert.deepEqual(run, { start: 72, offset: 2, length: 100 });
+  lz4Decompress(Uint8Array.of(0x10, 65), 1, scratch, run);
+  assert.equal(run.length, 0);
+});
+
 test("malformed LZ4 blocks are data_corrupted", () => {
   // After the first two matches exactly 16 bytes are available, even
   // if the decoder wrote a full eight bytes for the four-byte second one.
