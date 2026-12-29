@@ -57,7 +57,7 @@ module JedNative
             changed_keys.each { |old, current| updated = codec.delete_tree_key(updated, old, capacity) if old && old != current }
             changed_keys.each do |old, current|
               next unless current && old != current
-              record = { key: current, row: [], table: { columns: [] }, forms: [], comps: [], size: current.bytesize }
+              record = { key: current, row: [], table: FileFormat::INDEX_TABLE, forms: [], comps: [], size: current.bytesize }
               updated = pending_tree_put(codec, updated, current, record, capacity)
             end
           end
@@ -76,7 +76,7 @@ module JedNative
 
     def pending_tree_put(codec, tree, key, record, capacity)
       singleton = { keys: [key], recs: [record], children: [] }
-      raise Error.new('0A000', 'record exceeds page capacity after spilling') if codec.node_payload(singleton) > capacity
+      raise Error.new('0A000', 'record exceeds page capacity after spilling') unless codec.leaf_fits?(singleton, capacity)
       return singleton unless tree
       result = codec.put_tree_key(tree, key, record, capacity)
       codec.grow_root(result, capacity)

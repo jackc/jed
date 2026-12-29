@@ -101,7 +101,7 @@ module JedNative
           payload = rewrite_leaf(raw[:payload].dup, raw[:item_count], node.columns, node.pool)
           emit(page, FileFormat::PAGE_LEAF, raw[:item_count], payload)
         else
-          payload = @codec.emit_leaf_pax(node[:recs], @capacity, -> { allocate }, self)
+          payload = @codec.emit_leaf_pax(node, @capacity, -> { allocate }, self)
           emit(page, FileFormat::PAGE_LEAF, node[:keys].length, payload)
         end
       else

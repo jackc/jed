@@ -564,9 +564,8 @@ module JedNative
     end
 
     def secondary_tree_profile(codec, entries, table = nil, previous: nil, imported: nil)
-      columns = { columns: [] }
       pairs = entries.map do |key, _|
-        [key, { key: key, row: [], table: columns, forms: [], comps: [], size: key.bytesize }]
+        [key, { key: key, row: [], table: FileFormat::INDEX_TABLE, forms: [], comps: [], size: key.bytesize }]
       end
       page_size = storage_page_size(table)
       tree = imported ? codec.tree_from_profile(imported, pairs) : codec.patch_tree(previous, pairs, storage_capacity(table))

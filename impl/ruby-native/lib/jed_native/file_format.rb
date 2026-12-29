@@ -1765,7 +1765,7 @@ module JedNative
       end
       postings.keys.sort.flat_map do |term|
         gin_pack_runs(term, postings[term].sort).map do |key|
-          [key, { key: key, row: [], table: { columns: [] }, forms: [], comps: [], size: key.bytesize }]
+          [key, { key: key, row: [], table: INDEX_TABLE, forms: [], comps: [], size: key.bytesize }]
         end
       end.sort_by { |key, _| key }
     end
@@ -2212,7 +2212,6 @@ module JedNative
 
     # --- out-of-line large values (large-values.md §12) -------------------------
 
-    def spillable?(col) = fixed_width(col).nil?
     # RECORD_MAX(K) = (C − max(12, 12+16K))/2 (format.md "Why the record cap"): the value is KEPT from
     # v23 (bplus-reshape.md §4.2), re-derived leaf-only — the v24 worst-case two-record leaf overhead
     # (all-variable, 12+13K) stays under the reserve. K=0 (index trees) is exact: 2·(C−12)/2 + 12 = C.
@@ -2346,8 +2345,27 @@ module JedNative
     # is kind 7 from two records on (format.md "Leaf node", v72).
     def bits_col?(c) = !c[:key_at] && c[:type] == "boolean"
 
-    def be_uint(bytes) = bytes.each_byte.inject(0) { |a, b| (a << 8) | b }
-    def be_bytes(v, w) = (0...w).map { |i| (v >> (8 * (w - 1 - i))) & 0xFF }.pack("C*")
+    def be_uint(bytes)
+      case bytes.bytesize
+      when 1 then bytes.getbyte(0)
+      when 2 then bytes.unpack1("n")
+      when 4 then bytes.unpack1("N")
+      when 8 then bytes.unpack1("Q>")
+      else bytes.unpack1("H*").to_i(16)
+      end
+    end
+
+    # v's low w bytes, big-endian.
+    def be_bytes(v, w)
+      case w
+      when 0 then "".b
+      when 1 then [v & 0xFF].pack("C")
+      when 2 then [v & 0xFFFF].pack("n")
+      when 4 then [v & 0xFFFF_FFFF].pack("N")
+      when 8 then [v & 0xFFFF_FFFF_FFFF_FFFF].pack("Q>")
+      else [(v & ((1 << (8 * w)) - 1)).to_s(16).rjust(2 * w, "0")].pack("H*")
+      end
+    end
 
     # leaf_overhead(N, cols): a leaf's payload beyond Σ record_size before the content-dependent savings
     # (format.md "Page model") — the flags byte, the key directory (2N, or the 2-byte key length of a
@@ -2594,9 +2612,9 @@ module JedNative
       fixed_width(c) || (val.nil? ? 0 : val.bytesize)
     end
 
-    # A leaf's payload size, measured by encoding it — and checked against the *Fan-out* formula
-    # `Σ record_size + leafOverhead(N, cols) − saving(leaf)`, so the two statements of the size in
-    # format.md are held to each other on every leaf this reference measures.
+    # A leaf's payload size by the *Fan-out* formula `Σ record_size + leafOverhead(N, cols) −
+    # saving(leaf)`, from every value. Tree edits use LeafMeasure, which keeps the same number up to
+    # date; this full measure sizes a leaf of mixed layouts and is what tests hold LeafMeasure to.
     def leaf_payload_size(cols, keys, vals, fixed_key)
       n = keys.size
       prefix = leaf_key_prefix(keys).bytesize
@@ -2618,9 +2636,6 @@ module JedNative
       records = keys.sum(&:bytesize) + cols.each_with_index.sum { |c, ci| (0...n).sum { |i| leaf_value_size(c, vals[ci][i]) } }
       records + leaf_overhead(n, cols, fixed_key) - saving
     end
-
-    # The leaf columns of a node's records ([] for an index tree).
-    def leaf_cols(node) = node[:recs].empty? ? [] : leaf_table_cols(node[:recs][0][:table])
 
     # A fixed-width column's slot for a present value: the untagged inline body, or a fixed-width
     # decimal's unscaled integer (v51).
@@ -2662,8 +2677,8 @@ module JedNative
       end
     end
 
-    # The payload size of a leaf holding these record plans.
-    def recs_payload_size(recs)
+    # The payload size of a leaf holding these record plans, measured in full.
+    def full_leaf_size(recs)
       return 3 if recs.empty?
       table = recs[0][:table]
       cols = leaf_table_cols(table)
@@ -2691,18 +2706,24 @@ module JedNative
     # both passes ties-by-column-index. Deterministic, mirrors the cores' plan_dispositions
     # (large-values.md §12/§13; format.md "Large values").
     def plan_record(table, key, row, cap, compression_units: nil)
-      cols = leaf_table_cols(table)
+      shape = leaf_shape(table)
+      cols = shape.cols
       # Each column's inline-plain contribution to record_size (the v24 basis — format.md "Record"):
       # a fixed-width column always its width (NULL occupies a zero-filled slot); a variable column 0
       # when NULL (a zero-length span) else its tagged inline encoding.
       inline = cols.each_with_index.map do |c, i|
-        if c[:key_at]
+        kind = shape.kinds[i]
+        if kind == :elided
           0
-        elsif (w = fixed_width(c))
+        elsif (w = shape.fixed_width(i))
           w
         else
           value = row[i]
-          value.is_a?(StoredValue) ? (value.plain_size - (string_col?(c) ? 2 : 0)) : value.nil? ? 0 : leaf_inline(c, value).bytesize
+          if value.nil? then 0
+          elsif value.is_a?(StoredValue) then value.plain_size - (kind == :string ? 2 : 0)
+          elsif kind == :string then 1 + value.bytesize
+          else leaf_inline(c, value).bytesize
+          end
         end
       end
       forms = Array.new(cols.size, :inline)
@@ -2716,7 +2737,7 @@ module JedNative
       # ties by ascending index; adopt iff the encoded compressed form is strictly smaller.
       cand = (0...cols.size).select do |i|
         value = row[i]
-        spillable?(cols[i]) && !value.nil? &&
+        shape.fixed_width(i).nil? && !value.nil? &&
           (value.is_a?(StoredValue) ? value.payload_length : value_payload(cols[i][:type], value).bytesize) >= S_COMPRESS
       end
       cand.sort_by! { |i| [-inline[i], i] }
@@ -2744,7 +2765,7 @@ module JedNative
 
       # Pass 2 — externalize: anything whose current encoded size beats its pointer, largest first.
       cand = (0...cols.size).select do |i|
-        spillable?(cols[i]) &&
+        shape.fixed_width(i).nil? &&
           cur[i] > (forms[i] == :inline_comp ? external_comp_ptr_len(cap) : external_ptr_len(cap))
       end
       cand.sort_by! { |i| [-cur[i], i] }
@@ -2759,7 +2780,7 @@ module JedNative
       # RECORD_MAX controls disposition, not admission. A wide fixed-width row
       # cannot shrink to that target, but can still occupy a legal single-row
       # leaf. Include the real column directories and bitmaps in this check.
-      raise Error.new('0A000', 'record exceeds page capacity after spilling') if size + leaf_overhead(1, cols, tree_fixed_key?(table)) > cap
+      raise Error.new('0A000', 'record exceeds page capacity after spilling') if size + shape.overhead(1) > cap
 
       [forms, comps, size]
     end
@@ -2840,10 +2861,11 @@ module JedNative
     # (record, column) order (so overflow chains allocate deterministically), then assembled as
     # key dir (N end offsets) | key blob | col dir (K+1) | per region: flags byte, then null bitmap +
     # dense untagged slots (fixed-width) or an N-entry end-offset value directory + tagged bodies
-    # (variable; NULL = a zero-length span). `recs` are record plans.
-    def emit_leaf_pax(recs, cap, alloc, pages, retain: nil)
-      table = recs[0][:table]
-      cols = leaf_table_cols(table)
+    # (variable; NULL = a zero-length span). The node's records are record plans.
+    def emit_leaf_pax(node, cap, alloc, pages, retain: nil)
+      recs = node[:recs]
+      shape = leaf_shape(recs[0][:table])
+      cols = shape.cols
       vals = Array.new(cols.size) { [] }
       recs.each do |rec|
         cols.each_with_index do |c, ci|
@@ -2857,13 +2879,13 @@ module JedNative
 
               nil
             elsif v.nil? then nil # a zero-filled slot / a zero-length span
-            elsif fixed_width(c) then fixed_slot(c, v)
+            elsif shape.fixed_width(ci) then fixed_slot(c, v)
             else emit_value(c, v, rec[:forms][ci], rec[:comps][ci], cap, alloc, pages, retain: retain)
             end
         end
       end
-      payload, = encode_leaf(cols, recs.map { |r| r[:key] }, vals, tree_fixed_key?(table))
-      raise "emitted leaf differs in size from its measure" unless payload.bytesize == recs_payload_size(recs)
+      payload, = encode_leaf(cols, recs.map { |r| r[:key] }, vals, shape.fixed_key)
+      raise "emitted leaf differs in size from its measure" unless payload.bytesize == leaf_size(node)
 
       payload
     end
@@ -3026,7 +3048,7 @@ module JedNative
     # serialize_tree. An INTERIOR node has no recs (v24) — its payload is the separators themselves.
     def node_payload(node, cap = nil)
       if node_leaf?(node)
-        recs_payload_size(node[:recs])
+        leaf_size(node)
       else
         ptr = 4 + (cap ? cap_tag(cap) : 0)
         (ptr + 4) * node[:keys].size + ptr + node[:keys].sum(&:bytesize)
@@ -3041,23 +3063,33 @@ module JedNative
     # boundary without re-encoding every growing prefix in a split scan.
     def split_bounds(range, cap, leftp, rightp)
       return [nil, nil] if range.begin > range.end
+      [split_max(range, cap, leftp), range.bsearch { |m| rightp.call(m) <= cap }]
+    end
+
+    def split_max(range, cap, leftp)
       first_bad = range.bsearch { |m| leftp.call(m) > cap }
       maximum = first_bad ? first_bad - 1 : range.end
-      maximum = nil if maximum < range.begin
-      minimum = range.bsearch { |m| rightp.call(m) <= cap }
-      [maximum, minimum]
+      maximum < range.begin ? nil : maximum
     end
 
     # The two-way split point: a right-edge edit takes m_max, anything else
     # clamp(min(m_balanced, m_max), m_min, m_max), m_balanced the smallest m with
     # 2·leftpayload(m) >= payload. nil when no m keeps both sides fitting.
+    # The usual answers are tried first: a right-edge leaf fits all but its last entry, and both
+    # sides of a balanced split fit.
     def pick_split_m(range, payload, cap, right_edge, leftp, rightp)
+      return nil if range.begin > range.end
+      if right_edge
+        m_max = range.end
+        m_max = split_max(range, cap, leftp) if leftp.call(m_max) > cap
+        return m_max && rightp.call(m_max) <= cap ? m_max : nil
+      end
+      m_bal = range.bsearch { |m| 2 * leftp.call(m) >= payload }
+      return m_bal if m_bal && leftp.call(m_bal) <= cap && rightp.call(m_bal) <= cap
+
       m_max, m_min = split_bounds(range, cap, leftp, rightp)
       return nil if m_max.nil? || m_min.nil? || m_min > m_max
-      return m_max if right_edge
-
-      m_bal = range.bsearch { |m| 2 * leftp.call(m) >= payload } || m_max
-      m_bal.clamp(m_min, m_max)
+      (m_bal || m_max).clamp(m_min, m_max)
     end
 
     # The reference's stand-in for the 0A000 a core reports when a single entry or separator fits no node.
@@ -3084,7 +3116,7 @@ module JedNative
     # A table tree and most index trees are built in ascending key order (always a right-edge edit); an
     # `insert_order` index (compact_leaf_table) and an `ops` table (multiway_split) edit out of key order.
     def split_node(node, cap, edited)
-      return [:whole, node] if node_payload(node, cap) <= cap
+      return [:whole, node] if node_leaf?(node) ? leaf_fits?(node, cap) : node_payload(node, cap) <= cap
 
       nodes = []
       seps = []
@@ -3192,7 +3224,7 @@ module JedNative
       end
       n = root[:keys].size
       if node_leaf?(root)
-        page_out(pages, page_size_of(cap), index, PAGE_LEAF, n, emit_leaf_pax(root[:recs], cap, alloc, pages)) # column-major (v24)
+        page_out(pages, page_size_of(cap), index, PAGE_LEAF, n, emit_leaf_pax(root, cap, alloc, pages)) # column-major (v24)
       else
         page_out(pages, page_size_of(cap), index, PAGE_INTERIOR, n, emit_interior(root[:keys], child_pages)) # record-free (v24)
       end
@@ -5193,3 +5225,4 @@ end
 require_relative "checksum_kernels"
 require_relative "user_type_codec"
 require_relative "definition_codec"
+require_relative "leaf_measure"

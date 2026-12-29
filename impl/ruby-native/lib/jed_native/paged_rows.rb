@@ -103,6 +103,8 @@ module JedNative
       end
     end
 
+    # A committed page has no measure to hand to the leaf that replaces it.
+    def take_measure = nil
     def data = @pool.leaf(@page, @columns, @cache_key)
     def count
       raw = @pool.page(@page)
@@ -173,9 +175,14 @@ module JedNative
       pages.to_a
     end
 
+    # One object for every read, so records of one page share a cached leaf shape.
+    def record_table
+      @record_table ||= { columns: @columns, pk_order: @columns.each_index.select { |i| @columns[i].key?(:key_at) }.sort_by { |i| @columns[i][:key_at] } }
+    end
+
     def records
       codec = @pool.codec
-      shape = { columns: @columns, pk_order: @columns.each_index.select { |i| @columns[i].key?(:key_at) }.sort_by { |i| @columns[i][:key_at] } }
+      shape = record_table
       self[:keys].each_with_index.map do |key, slot|
         row = @columns.each_index.map { |column| storage_reference(slot, column) || value(slot, column) }
         forms = row.map { |value| value.is_a?(StoredValue) ? value.form : :inline }

@@ -56,7 +56,7 @@ module JedNative
       tree = delete_tree_key(tree, old, capacity) if old
       runs[position, old ? 1 : 0] = replacements
       replacements.each do |encoded|
-        record = { key: encoded, row: [], table: { columns: [] }, forms: [], comps: [], size: encoded.bytesize }
+        record = { key: encoded, row: [], table: FileFormat::INDEX_TABLE, forms: [], comps: [], size: encoded.bytesize }
         if tree
           result = put_tree_key(tree, encoded, record, capacity)
           tree = grow_root(result, capacity)

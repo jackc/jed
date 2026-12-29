@@ -281,8 +281,6 @@ module JedNative
       [deps.map { |dep| dep.merge(arg_types: dep[:arg_types].map(&name), result: name.call(dep[:result])) }, pos]
     end
 
-    def plan_record(table, key, row, cap, **options) = super(host_codec_table(table), key, row, cap, **options)
-    def compression_units(table, key, row, cap) = super(host_codec_table(table), key, row, cap)
     def leaf_columns(columns, pk) = super(columns.map { |column| host_codec_column(column) }, pk)
     def tree_fixed_key?(table) = super(host_codec_table(table))
     def table_entries(table) = super(host_codec_table(table))

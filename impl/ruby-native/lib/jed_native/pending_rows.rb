@@ -152,6 +152,7 @@ module JedNative
       @node, @columns, @codec, @capacity = node, columns, codec, capacity
     end
     def [](key) = @node[key]
+    def take_measure = @node.delete(:measure)
     def count = @node[:keys].length
     def data = { count: count }
     def value(slot, column)

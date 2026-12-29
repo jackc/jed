@@ -20,14 +20,15 @@ module JedNative
       pairs.each do |key, record|
         old = records[key]
         next if old && same_tree_record?(old, record)
-        if recs_payload_size([record]) > capacity
+        singleton = { keys: [key], recs: [record], children: [] }
+        unless leaf_fits?(singleton, capacity)
           raise Error.new('0A000', 'record exceeds page capacity after spilling')
         end
         if root
           result = put_tree_key(root, key, record, capacity)
           root = grow_root(result, capacity)
         else
-          root = { keys: [key], recs: [record], children: [] }
+          root = singleton
         end
       end
       root
@@ -35,8 +36,29 @@ module JedNative
 
     def same_tree_record?(left, right)
       left[:row] == right[:row] && left[:forms] == right[:forms] && left[:comps] == right[:comps] &&
-        leaf_table_cols(left[:table]) == leaf_table_cols(right[:table]) &&
-        tree_fixed_key?(left[:table]) == tree_fixed_key?(right[:table])
+        same_leaf_columns?(leaf_shape(left[:table]), leaf_shape(right[:table]))
+    end
+
+    # A patch compares one pair of shapes for every record; the last pair's answer is kept.
+    def same_leaf_columns?(left, right)
+      return true if left.equal?(right)
+      if @compared_shapes && @compared_shapes[0].equal?(left) && @compared_shapes[1].equal?(right)
+        return @compared_shapes[2]
+      end
+      same = left.fixed_key == right.fixed_key && left.cols == right.cols
+      @compared_shapes = [left, right, same]
+      same
+    end
+
+    # A leaf's measure moves to the leaf that replaces it.
+    def take_measure(node) = node.is_a?(Hash) ? node.delete(:measure) : node.take_measure
+
+    # The leaf after `before` gave way to `after` (either may be nil), with its measure kept current.
+    def edited_leaf(node, keys, records, before, after)
+      leaf = { keys: keys, recs: records, children: [] }
+      measure = take_measure(node)
+      leaf[:measure] = measure if measure&.replace(self, before, after)
+      leaf
     end
 
     def tree_from_profile(profile, pairs)
@@ -50,7 +72,7 @@ module JedNative
               # A skewed or unavailable index is retained verbatim and is not
               # seekable. Its stored keys need not match the loaded collation.
               if pairs.empty? || pairs.first[1][:table][:columns].empty?
-                { key: key, row: [], table: { columns: [] }, forms: [], comps: [], size: key.bytesize }
+                { key: key, row: [], table: FileFormat::INDEX_TABLE, forms: [], comps: [], size: key.bytesize }
               else
                 raise KeyError, 'stored primary key has no corresponding row'
               end
@@ -69,12 +91,13 @@ module JedNative
         index = node[:keys].bsearch_index { |item| (item <=> key) >= 0 } || node[:keys].length
         keys, records = node[:keys].dup, node[:recs].dup
         if keys[index] == key
+          replaced = records[index]
           records[index] = record
         else
           keys.insert(index, key)
           records.insert(index, record)
         end
-        return split_node({ keys: keys, recs: records, children: [] }, capacity, index)
+        return split_node(edited_leaf(node, keys, records, replaced, record), capacity, index)
       end
       index = node[:keys].bsearch_index { |item| (item <=> key) > 0 } || node[:keys].length
       result = put_tree_key(node[:children][index], key, record, capacity)
@@ -144,8 +167,8 @@ module JedNative
         return node unless index && node[:keys][index] == key
         keys, records = node[:keys].dup, node[:recs].dup
         keys.delete_at(index)
-        records.delete_at(index)
-        return { keys: keys, recs: records, children: [] }
+        removed = records.delete_at(index)
+        return edited_leaf(node, keys, records, removed, nil)
       end
       index = node[:keys].bsearch_index { |item| (item <=> key) > 0 } || node[:keys].length
       child = delete_tree_path(node[:children][index], key, capacity)

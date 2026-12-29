@@ -338,7 +338,7 @@ module JedNative
             kept << id
           end
         end
-        payload = @codec.emit_leaf_pax(node[:recs], @capacity, -> { @allocator.allocate }, overflow, retain: retain)
+        payload = @codec.emit_leaf_pax(node, @capacity, -> { @allocator.allocate }, overflow, retain: retain)
         overflow.each do |id, descriptor|
           @body[id] = descriptor
           @live_pages.add(id)
