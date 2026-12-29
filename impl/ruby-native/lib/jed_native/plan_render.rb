@@ -4,7 +4,11 @@ module JedNative
   # EXPLAIN's lines for a plan (explain.md §3). Lines come in the pre-order the
   # estimator lists its nodes in.
   module PlanRender
-    Line = Struct.new(:depth, :node, :detail, :estimate)
+    # `site` names the step of the plan a line shows, for an executor's counters:
+    # the owner's object_id, a stage, and the relation (:scan) or join step
+    # (:join) within the owner. The owner is the SelectPlan, SetPlan, ValuesPlan,
+    # WithPlan or MutationPlan; a CommonTable's line and a TargetScan's own theirs.
+    Line = Struct.new(:depth, :node, :detail, :estimate, :site)
 
     def explain(statement, verbose: false)
       @lines = []
@@ -39,15 +43,15 @@ module JedNative
       node.each_value.any? { |value| writes?(value) }
     end
 
-    def line(depth, node, detail = '')
-      @lines << Line.new(depth, node, detail.empty? ? '-' : detail)
+    def line(depth, node, detail, owner, stage, index = 0)
+      @lines << Line.new(depth, node, detail.empty? ? '-' : detail, nil, [owner.object_id, stage, index].freeze)
     end
 
     def render(plan, depth)
       case plan
       when QueryPlan::SelectPlan then render_select(plan, depth)
       when QueryPlan::SetPlan then render_set(plan, depth)
-      when QueryPlan::ValuesPlan then line(depth, 'Values', "rows=#{plan.rows.length}")
+      when QueryPlan::ValuesPlan then line(depth, 'Values', "rows=#{plan.rows.length}", plan, :values)
       when QueryPlan::WithPlan then render_with(plan, depth)
       else render_mutation(plan, depth)
       end
@@ -67,18 +71,18 @@ module JedNative
 
     def render_select(plan, depth)
       first = @lines.length
-      wrap = lambda do |node, detail = ''|
-        line(depth, node, detail)
+      wrap = lambda do |stage, node, detail = ''|
+        line(depth, node, detail, plan, stage)
         depth += 1
       end
-      wrap.call('Limit', limit_text(plan)) if plan.limit || plan.offset
-      wrap.call('Distinct', "on=#{plan.distinct_on}") if plan.distinct_on
-      wrap.call('Sort', "keys=#{plan.order.length}#{", top-k=#{plan.physical.top_k}" if plan.physical.top_k}") if plan.sorted?
-      wrap.call('Distinct') if plan.distinct
-      wrap.call('Window', "funcs=#{plan.windows.length}") unless plan.windows.empty?
-      wrap.call('Aggregate', aggregate_text(plan)) if plan.aggregate
+      wrap.call(:limit, 'Limit', limit_text(plan)) if plan.limit || plan.offset
+      wrap.call(:distinct_on, 'Distinct', "on=#{plan.distinct_on}") if plan.distinct_on
+      wrap.call(:sort, 'Sort', "keys=#{plan.order.length}#{", top-k=#{plan.physical.top_k}" if plan.physical.top_k}") if plan.sorted?
+      wrap.call(:distinct, 'Distinct') if plan.distinct
+      wrap.call(:window, 'Window', "funcs=#{plan.windows.length}") unless plan.windows.empty?
+      wrap.call(:aggregate, 'Aggregate', aggregate_text(plan)) if plan.aggregate
       if (filter = plan.residual_filter)
-        wrap.call('Filter', predicate_text('filter', filter) + filter_notes(plan))
+        wrap.call(:filter, 'Filter', predicate_text('filter', filter) + filter_notes(plan))
       end
       render_from(plan, depth)
       return unless @verbose
@@ -121,7 +125,7 @@ module JedNative
 
     def render_from(plan, depth)
       note = order_note(plan)
-      return line(depth, 'Result', noted('', note)) if plan.relations.empty?
+      return line(depth, 'Result', noted('', note), plan, :result) if plan.relations.empty?
 
       render_joins(plan, plan.relations.length, depth, note)
     end
@@ -140,7 +144,7 @@ module JedNative
       detail = kind.to_s
       detail += "; keys=#{keys.length}" if keys
       detail += "; #{join_text(on)}" unless on.empty?
-      line(depth, keys ? 'Hash Join' : 'Nested Loop', noted(detail, note))
+      line(depth, keys ? 'Hash Join' : 'Nested Loop', noted(detail, note), plan, :join, count - 2)
       render_joins(plan, count - 1, depth + 1, '')
       render_relation(plan, physical_ordinal(plan, count - 1), depth + 1, '')
     end
@@ -163,7 +167,7 @@ module JedNative
         text = @verbose ? "filter=#{expression_text(pushed)}" : "filter:conjuncts=#{conjuncts(pushed).length}"
         detail = detail.empty? ? text : "#{detail}; #{text}"
       end
-      line(depth, relation_text(relation), noted(detail, note))
+      line(depth, relation_text(relation), noted(detail, note), plan, :scan, index)
       render(relation.body, depth + 1) if relation.body
     end
 
@@ -249,34 +253,34 @@ module JedNative
 
     def render_set(plan, depth)
       if plan.limit || plan.offset
-        line(depth, 'Limit', limit_text(plan))
+        line(depth, 'Limit', limit_text(plan), plan, :limit)
         depth += 1
       end
       unless plan.order.empty?
-        line(depth, 'Sort', "keys=#{plan.order.length}")
+        line(depth, 'Sort', "keys=#{plan.order.length}", plan, :sort)
         depth += 1
       end
-      line(depth, plan.operation.to_s.capitalize, plan.all ? 'all' : 'distinct')
+      line(depth, plan.operation.to_s.capitalize, plan.all ? 'all' : 'distinct', plan, :combine)
       render(plan.left, depth + 1)
       render(plan.right, depth + 1)
     end
 
     def render_with(plan, depth)
-      line(depth, 'WITH', "ctes=#{plan.tables.length}")
+      line(depth, 'WITH', "ctes=#{plan.tables.length}", plan, :with)
       plan.tables.each do |table|
-        line(depth + 1, "CTE #{table.name}", "#{table.mode == :materialize ? 'materialized' : 'inlined'}#{'; recursive' if table.recursive}")
+        line(depth + 1, "CTE #{table.name}", "#{table.mode == :materialize ? 'materialized' : 'inlined'}#{'; recursive' if table.recursive}", table, :common_table)
         render(table.plan, depth + 2) unless table.expanded
       end
       render(plan.body, depth + 1)
     end
 
     def render_mutation(plan, depth)
-      line(depth, plan.name, plan.detail)
+      line(depth, plan.name, plan.detail, plan, :mutation)
       return render(plan.source, depth + 1) if plan.kind == :insert
       return render_target(plan.target, depth + 1) unless plan.kind == :merge
 
       on = predicate_text('on', plan.on)
-      line(depth + 1, plan.hash_keys ? 'Hash Join' : 'Nested Loop', "left; #{"keys=#{plan.hash_keys.length}; " if plan.hash_keys}#{on}")
+      line(depth + 1, plan.hash_keys ? 'Hash Join' : 'Nested Loop', "left; #{"keys=#{plan.hash_keys.length}; " if plan.hash_keys}#{on}", plan, :join)
       render(plan.source, depth + 2)
       render_target_scan(plan.target, depth + 2)
       render_target(plan.unmatched, depth + 1) if plan.unmatched
@@ -284,7 +288,7 @@ module JedNative
 
     def render_target(target, depth)
       if target.filter
-        line(depth, 'Filter', predicate_text('filter', target.filter) + (target.contradiction ? '; contradiction' : ''))
+        line(depth, 'Filter', predicate_text('filter', target.filter) + (target.contradiction ? '; contradiction' : ''), target, :filter)
         depth += 1
       end
       render_target_scan(target, depth)
@@ -292,7 +296,7 @@ module JedNative
 
     def render_target_scan(target, depth)
       stored = target.table.stored
-      line(depth, "Scan #{stored[:local_name] || stored[:name]}", access_text(target.table, target.access, false, target.touched.count(true)))
+      line(depth, "Scan #{stored[:local_name] || stored[:name]}", access_text(target.table, target.access, false, target.touched.count(true)), target, :scan)
     end
   end
 end

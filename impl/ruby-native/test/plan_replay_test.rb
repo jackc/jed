@@ -77,6 +77,16 @@ module RubyPlanReplayTest
     end
   end
 
+  # Two uses of one body stay apart for an executor's counters.
+  def sites(database)
+    ["WITH w AS NOT MATERIALIZED (SELECT * FROM orders WHERE id > 2) SELECT * FROM w a JOIN w b ON a.id = b.amount ORDER BY a.amount LIMIT 3",
+     'SELECT id FROM orders UNION SELECT amount FROM orders ORDER BY 1', "#{THREE} WHERE a.amount + 0 > 1"].each do |sql|
+      statement = JedNative::Parser.new(sql).parse.first
+      _, lines = JedNative::QueryPlanner.new(database.engine).explain(statement)
+      assert(lines.map(&:site).uniq.length == lines.length, "#{sql}: #{lines.map(&:site)}")
+    end
+  end
+
   def run
     database = JedNative.memory
     database.execute('CREATE TABLE orders (id integer PRIMARY KEY, amount integer)')
@@ -86,6 +96,7 @@ module RubyPlanReplayTest
     requests(database)
     malformed(database)
     unavailable(database)
+    sites(database)
     puts 'plan replay: ok'
   end
 end

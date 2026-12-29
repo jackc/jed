@@ -377,8 +377,17 @@ module JedNative
     end
 
     # A bound term `col operator value` as the key column's class keys it: [operator, value], :empty
-    # (no key satisfies it) or :drop (every key does). Built-in keys take the term as written.
-    def scan_term_bound(_type, operator, value) = [operator, value]
+    # (no key satisfies it) or :drop (every key does). Built-in keys take the term as written, except
+    # an integer their type cannot hold.
+    def scan_term_bound(type, operator, value)
+      bits = Types::INTEGER_BITS[type]
+      return [operator, value] unless bits && value.is_a?(Integer)
+
+      above = value >= 1 << (bits - 1)
+      return [operator, value] unless above || value < -(1 << (bits - 1))
+
+      (above ? %w[< <=] : %w[> >=]).include?(operator) ? :drop : :empty
+    end
 
     def normalize_scan_bound(type, value)
       if Types::INTEGER_BITS.key?(type) && value.is_a?(Decimal)
