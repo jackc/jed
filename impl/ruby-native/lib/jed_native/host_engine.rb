@@ -1520,15 +1520,17 @@ module JedNative
       super(adopt_set_literals(stmt))
     end
 
-    def materialize_recursive_cte(cte)
+    def materialize_recursive_cte(cte) = super(adopt_recursive_literals(cte))
+
+    def adopt_recursive_literals(cte)
       body = cte[:query]
       if body.is_a?(Hash) && plain_select?(body[:right]) && body[:right][:columns].any? { |item| untyped_string_node?(item[:expr]) }
         anchor = static_arm_types(body[:left])
         if anchor
-          cte = cte.merge(query: body.merge(right: adopt_arm_literals(body[:right], anchor)))
+          return cte.merge(query: body.merge(right: adopt_arm_literals(body[:right], anchor)))
         end
       end
-      super(cte)
+      cte
     end
 
     # `x op ANY (ARRAY['…', …])`: the constructor's bare literals take x's adopting type.

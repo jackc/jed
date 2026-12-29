@@ -33,6 +33,7 @@ module JedNative
     def run(statement, params = [])
       raise Error.new('55000', 'database is closed') if @closed
       cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
+      session_start = @session_cost.total
       @cost, @scalar_bytes, @params = 0, 0, params
       @statement_clock, @uuid_counter = nil, 0
       @running_statement = statement
@@ -68,13 +69,34 @@ module JedNative
         end
         Result.new(columns: result.columns, column_types: result.column_types,
                    rows: result.rows, rows_affected: result.rows_affected, cost: @cost)
-      rescue StandardError
+      rescue StandardError => error
         restore(before)
         @dirty = previous_dirty
         @failed = true if @transaction
-        raise
+        unresolved = resolution_error(statement, error)
+        raise unless unresolved
+        @cost, @session_cost.total = 0, session_start
+        raise unresolved
       end
     end
+
+    # A statement resolves whole before it runs, but this executor resolves each
+    # clause as it reaches it. After an error, planning the statement tells
+    # whether it resolves at all: if not, that error is the statement's, ahead of
+    # one an earlier clause raised, and none of the work before it is owed.
+    def resolution_error(statement, error)
+      return nil unless error.is_a?(Error) && @cost.positive? && PLANNED_KINDS.include?(statement[:kind])
+      return nil if error.sqlstate.start_with?('23', '54', '57')
+      QueryPlanner.new(self, @params).plan(statement)
+      nil
+    rescue Error => found
+      return error if error.sqlstate.start_with?('42') || found.sqlstate == error.sqlstate
+      # The planner does not model every statement that runs, and a constraint is
+      # checked on a value, never while resolving.
+      found unless found.sqlstate.start_with?('0A', '23')
+    end
+    PLANNED_KINDS = %i[select values set_operation setop with insert update delete merge].freeze
+    private_constant :PLANNED_KINDS
 
     def consume_scalar_bytes(amount)
       @scalar_bytes += amount
@@ -531,7 +553,6 @@ module JedNative
         raise Error.new('42601', 'SELECT * with no tables specified is not valid') if from.empty? && (stmt[:columns] || []).any? { |item| item.dig(:expr, :kind) == :star }
         rel = Relation.new(columns: [], rows: [[]])
         predicate = nil
-        unresolved = [@cost, @session_cost.total]
         where_node = stmt[:where]
         if where_node
           analyzer = ParameterBindings.new(self, nil)
@@ -592,7 +613,7 @@ module JedNative
         compiled = projections.map { |p| fold_constants(compile(p[:expr], rel.columns)) }
         group_nodes = respond_to?(:resolve_group_nodes) ? resolve_group_nodes(stmt, rel.columns) : (stmt[:group_by] || [])
         grouped = !group_nodes.empty? || !!stmt[:having] || compiled.any? { |e| aggregate_expr?(e) } || local_aggregate?(stmt[:windows]) ||
-                  (distinct_on || []).any? { |key| contains_aggregate?(key) }
+                  local_aggregate?(distinct_on)
         complex_groups = group_nodes.any? { |g| %i[grouping_sets rollup cube].include?(g[:kind]) }
         group_exprs = (complex_groups ? [] : group_nodes).map { |g| compile(g, rel.columns) }
         group_exprs.each { |expression| ensure_comparable_type(expression.type) }
@@ -629,7 +650,6 @@ module JedNative
         order_exprs = (stmt[:order_by] || []).map { |order| select_order_key(order, projections, columns, rel.columns) }
         order_exprs.each { |kind, expression, _| ensure_comparable_type(kind == :output ? columns[expression][:type] : expression.type) }
         dedup_width = distinct_on_order(distinct_on, order_exprs, projections, compiled, columns, rel.columns) if distinct_on
-        unresolved = nil
         orders = order_exprs.map(&:last)
         keys = order_exprs.map { |kind, expression, _| kind == :output ? compiled[expression] : expression }
         projected_keys = projected_distinct_keys(compiled, keys, grouped, windowed) if plain_distinct
@@ -673,37 +693,10 @@ module JedNative
         result = Relation.new(columns: columns, rows: output)
         query_memory_attach(result, output_owner) if output_owner
         result
-      rescue Error => error
-        raise unless unresolved
-        failure = error.sqlstate.start_with?('42') ? error : select_resolution_error(stmt)
-        raise unless failure
-        @cost, @session_cost.total = unresolved
-        raise failure
       ensure
         @ctes = old_ctes
         @window_values = old_windows
       end
-    end
-
-    # A statement resolves whole before it runs, so a clause that does not resolve
-    # reports ahead of the error that stopped the scan, the filter or a group, and
-    # the statement pays for none of that work.
-    def select_resolution_error(stmt)
-      outer_scope = @outer.flat_map(&:first)
-      scope = query_input_columns(stmt, @ctes.transform_values(&:columns), outer_scope, ParameterBindings.new(self, nil))
-      scope = scope.take(scope.length - outer_scope.length)
-      projections = expand_stars(stmt[:columns] || stmt[:projections], scope)
-      compiled = projections.map { |item| compile(item[:expr], scope) }
-      keys = resolve_group_nodes(stmt, scope)
-      grouped = !keys.empty? || !!stmt[:having] || compiled.any? { |expression| aggregate_expr?(expression) }
-      validate_aggregate_scope(stmt, scope, grouped)
-      compile_filter(stmt[:having], scope)
-      columns = projections.zip(compiled).map { |item, expression| { name: item[:alias] || expression_name(item[:expr]), type: expression.type } }
-      (stmt[:order_by] || []).each { |order| select_order_key(order, projections, columns, scope) }
-      prepare_window_values(stmt, scope, []) if contains_window?(stmt[:columns]) || contains_window?(stmt[:order_by])
-      nil
-    rescue Error => error
-      error
     end
 
     # Resolves DISTINCT ON keys like ORDER BY keys, checks that they lead the
@@ -777,7 +770,7 @@ module JedNative
     # Two select items that read one input column are the same output, however
     # each spells it.
     def output_identity(node, input_columns)
-      return node if contains_aggregate?(node)
+      return node if local_aggregate?(node)
       expression = compile(node, input_columns)
       if expression.kind == :field && expression.args[0].extra.is_a?(Hash) && expression.args[0].extra[:whole_row]
         expression = expression.args[0].args[expression.value]

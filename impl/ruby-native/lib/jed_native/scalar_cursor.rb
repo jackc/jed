@@ -90,21 +90,9 @@ module JedNative
       kernels = native_compiled_kernels(plan, plan.predicate, plan.projections) unless cursor_plan.general_projection
       return nil if where_contradiction?(plan.predicate)
       return nil if plan.predicate && (kernels&.predicate ? kernels.predicate.call(self, EMPTY_ARRAY, @params) : evaluate(plan.predicate, EMPTY_ARRAY)) != true
-      if cursor_plan.general_projection
-        # General deferred projections reserve the output row before evaluating
-        # its expressions. Their zero-work checkpoints and error cost prefixes
-        # differ from the prepared expression lane, which charges afterward.
-        charge
-        values = Array.new(plan.projections.length) do |index|
-          guard
-          evaluate(plan.projections[index], EMPTY_ARRAY)
-        end
-      else
-        values = kernels&.projection ? kernels.projection.call(self, EMPTY_ARRAY, @params) :
-          Array.new(plan.projections.length) { |index| evaluate(plan.projections[index], EMPTY_ARRAY) }
-        charge_checked # row_produced, after all projection work
-      end
-      values
+      charge_checked # row_produced
+      return kernels.projection.call(self, EMPTY_ARRAY, @params) if kernels&.projection
+      Array.new(plan.projections.length) { |index| evaluate(plan.projections[index], EMPTY_ARRAY) }
     end
 
     private

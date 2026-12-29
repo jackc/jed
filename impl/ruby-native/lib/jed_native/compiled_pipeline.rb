@@ -62,7 +62,8 @@ module JedNative
         line('end')
       end
       # A streamed row pays before it is projected, as in the evaluator. The
-      # materialized-array executor charges its output count after the loop.
+      # materialized-array executor projects bare columns, which cannot fail, and
+      # charges its output count after the loop.
       charge_checked if mode == :stream
       values = projections.map { |expression| emit(expression, 1) }
       line("result_row = [#{values.join(', ')}]")

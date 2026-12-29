@@ -61,23 +61,8 @@ module JedNative
     def select_set(stmt)
       left = nested_execution(whole: true) { select(stmt[:left]) }
       right = nested_execution(whole: true) { select(stmt[:right]) }
-      raise Error.new('42601', 'set-operation width mismatch') unless left.columns.length == right.columns.length
-      literal_sides = {}
-      columns = left.columns.each_with_index.map do |column, index|
-        if (literal = set_literal_column(stmt[:left], stmt[:right], index, column[:type], right.columns[index][:type]))
-          literal_sides[index] = literal.last
-          next column.merge(type: literal.first, table: nil)
-        end
-        types = [column[:type], right.columns[index][:type]]
-        if types.include?('text') && types.any? { |type| @enums.key?(type) } && [stmt[:left], stmt[:right]].none? { |arm| set_arm_bare_literal?(arm, index) }
-          raise Error.new('42804', "#{stmt[:op].to_s.upcase} types #{types.join(' and ')} cannot be matched")
-        end
-        column.merge(type: common_type(*types), table: nil)
-      end
+      columns, literal_sides = set_operation_columns(stmt, left.columns, right.columns)
       operation = stmt[:op].to_s
-      unless operation == 'union' && stmt[:all]
-        columns.each { |column| require_set_equality(column[:type]) }
-      end
       lrows, rrows = [[left, :left], [right, :right]].map do |relation, side|
         relation.rows.map do |row|
           row.each_with_index.map do |value, index|
@@ -160,6 +145,41 @@ module JedNative
       apply_query_tail(stmt, relation, set_operation: true)
     end
 
+    # The output columns of a set operation over arms of these columns, and the
+    # side whose bare literal reads as each literal column's type.
+    def set_operation_columns(stmt, left, right)
+      raise Error.new('42601', 'set-operation width mismatch') unless left.length == right.length
+      literal_sides = {}
+      columns = left.each_with_index.map do |column, index|
+        if (literal = set_literal_column(stmt[:left], stmt[:right], index, column[:type], right[index][:type]))
+          literal_sides[index] = literal.last
+          next column.merge(type: literal.first, table: nil)
+        end
+        types = [column[:type], right[index][:type]]
+        if types.include?('text') && types.any? { |type| @enums.key?(type) } && [stmt[:left], stmt[:right]].none? { |arm| set_arm_bare_literal?(arm, index) }
+          raise Error.new('42804', "#{stmt[:op].to_s.upcase} types #{types.join(' and ')} cannot be matched")
+        end
+        column.merge(type: common_type(*types), table: nil)
+      end
+      unless stmt[:op].to_s == 'union' && stmt[:all]
+        columns.each { |column| require_set_equality(column[:type]) }
+      end
+      [columns, literal_sides]
+    end
+
+    # What select_set checks once its arms have run, for a plan of +stmt+.
+    def check_set_operation(stmt)
+      stmt = bpchar_set_literals(adopt_set_literals(stmt))
+      left, right = [stmt[:left], stmt[:right]].map do |arm|
+        columns = query_metadata(arm, @outer.flat_map(&:first))[:columns]
+        # A VALUES column no row types is text.
+        next columns unless arm[:kind] == :values
+        columns.map { |column| column[:type] == 'unknown' ? column.merge(type: 'text') : column }
+      end
+      columns, = set_operation_columns(stmt, left, right)
+      query_tail_keys(stmt, columns, set_operation: true)
+    end
+
     def source_relation(source)
       if source[:columns] && source[:kind] == :subquery
         width = query_metadata(source[:query], @outer.flat_map(&:first))[:columns].length
@@ -217,14 +237,14 @@ module JedNative
       (@types[element] || []).each { |field| require_set_equality(field[:type]) }
     end
 
-    def apply_query_tail(stmt, relation, set_operation:)
-      orders = stmt[:order_by] || []
-      keys = orders.map do |order|
+    # The ORDER BY keys of a VALUES or set-operation body over its output.
+    def query_tail_keys(stmt, columns, set_operation:)
+      (stmt[:order_by] || []).map do |order|
         node = order[:expr]
         if node[:kind] == :literal && Types::INTEGER_BITS.key?(node[:type])
           index = node[:value] - 1
-          raise Error.new('42P10', 'ORDER BY position is not in select list') unless index.between?(0, relation.columns.length - 1)
-          Expression.new(kind: :column, type: relation.columns[index][:type], value: index)
+          raise Error.new('42P10', 'ORDER BY position is not in select list') unless index.between?(0, columns.length - 1)
+          Expression.new(kind: :column, type: columns[index][:type], value: index)
         else
           if set_operation
             output = node
@@ -235,12 +255,17 @@ module JedNative
           old_values_tail = @native_values_order_subquery
           begin
             @native_values_order_subquery = stmt[:kind] == :values
-            compile(node, relation.columns)
+            compile(node, columns)
           ensure
             @native_values_order_subquery = old_values_tail
           end
         end
       end
+    end
+
+    def apply_query_tail(stmt, relation, set_operation:)
+      orders = stmt[:order_by] || []
+      keys = query_tail_keys(stmt, relation.columns, set_operation: set_operation)
       offset, limit = select_window_bounds(stmt)
       rows = relation.rows
       unless keys.empty?

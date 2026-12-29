@@ -12,6 +12,9 @@ module JedNative
       'last_value' => 1..1, 'nth_value' => 2..2
     }.freeze
 
+    ResolvedWindow = Struct.new(:node, :call, :spec, :partition, :order, :frame, keyword_init: true)
+    private_constant :ResolvedWindow
+
     def compile(node, columns)
       if node && node[:kind] == :collate
         arg = compile(node[:expr], columns)
@@ -67,11 +70,6 @@ module JedNative
       return if literal.is_a?(Integer) && Types::INTEGER_BITS.key?(value) && literal.bit_length < Types::INTEGER_BITS[value]
       return if literal && %w[f32 f64].include?(value) && %w[i32 i64 decimal].include?(default)
       raise Error.new('42804', "default of #{name} must match the value type")
-    end
-
-    def aggregate_expr?(expression)
-      return true if expression.extra.is_a?(Hash) && expression.extra[:over] && contains_aggregate?(expression.extra[:over])
-      super
     end
 
     # The filtered input of a window query whose ORDER BY its scan already
@@ -138,13 +136,9 @@ module JedNative
       super
     end
 
-    def prepare_window_values(statement, columns, contexts)
-      @window_values = {}
-      if @query_memory
-        previous_partition_owner = @query_memory_window_partition_owner
-        @query_memory_window_partition_owner = query_memory_owner
-        result_owner = query_memory_owner
-      end
+    # The window calls of a SELECT over an input of these columns, each with its
+    # specification, keys and frame resolved.
+    def resolve_window_calls(statement, columns)
       definitions = {}
       (statement[:windows] || {}).each do |name, spec|
         definitions[name] = resolve_window_spec(spec, definitions)
@@ -168,9 +162,7 @@ module JedNative
           validate_window_grouping(value, grouping, columns)
         end
       end
-      shared = {}
-      charged = {}
-      nodes.uniq(&:object_id).each do |node|
+      nodes.uniq(&:object_id).map do |node|
         spec = resolve_window_spec(node[:over], definitions)
         (spec[:partition_by] + spec[:order_by].map { |item| item[:expr] }).each do |key|
           raise Error.new('42P20', 'window functions are not allowed in window definitions') unless window_nodes(key).empty?
@@ -181,7 +173,23 @@ module JedNative
         (partition_exprs + order_exprs).each { |key| validate_window_key(key) }
         # PARTITION BY and ORDER BY need the type's comparison operators.
         (partition_exprs + order_exprs).each { |key| ensure_comparable_type(Types.normalize(key.type)) }
-        frame = prepare_window_frame(spec, columns, order_exprs)
+        ResolvedWindow.new(node: node, call: expression, spec: spec, partition: partition_exprs, order: order_exprs,
+                           frame: prepare_window_frame(spec, columns, order_exprs))
+      end
+    end
+
+    def prepare_window_values(statement, columns, contexts)
+      @window_values = {}
+      if @query_memory
+        previous_partition_owner = @query_memory_window_partition_owner
+        @query_memory_window_partition_owner = query_memory_owner
+        result_owner = query_memory_owner
+      end
+      shared = {}
+      charged = {}
+      resolve_window_calls(statement, columns).each do |window|
+        node, expression, spec, frame = window.node, window.call, window.spec, window.frame
+        partition_exprs, order_exprs = window.partition, window.order
         cache_key = [spec[:partition_by], spec[:order_by]]
         # Compound keys have independent materialization slots for each window
         # expression under the shared cost contract.

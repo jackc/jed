@@ -6,7 +6,7 @@ module JedNative
   # replacing it on any write invalidates this plan and its lookup map together.
   # Other relational shapes continue through the general executor.
   module PreparedSelect
-    Plan = Struct.new(:table, :source, :columns, :projections, :predicate, :orders,
+    Plan = Struct.new(:table, :source, :columns, :projections, :predicate,
                       :parameters, :parameter_types, :lookup, :index, :context, keyword_init: true)
     ReadPlan = Struct.new(:table, :scope, :projections, :expressions, :columns, :predicate,
                           :parameters, :context, :scan_columns, :point, keyword_init: true)
@@ -40,7 +40,8 @@ module JedNative
       plan.parameters.each do |parameter|
         cast_value(@params[parameter.value], parameter.type) if parameter.extra&.dig(:context_type)
       end
-      pipeline_mode = :array if stored && !plan.lookup && plan.orders.empty? &&
+      bare = plan.projections.all? { |expression| expression.kind == :column }
+      pipeline_mode = :array if stored && !plan.lookup && bare &&
                                 !cursor_output? && !@query_memory && !@explain_profile_frames && !@native_pipeline_disabled
       kernels = native_compiled_kernels(plan, plan.predicate, plan.projections, pipeline: pipeline_mode)
       pipeline = kernels&.pipeline if pipeline_mode
@@ -78,7 +79,7 @@ module JedNative
           query_memory_add(gathered_owner, MemorySchedule::ROW) unless input.empty? || plan.predicate&.kind == :literal && plan.predicate.value != true
         end
       end
-      if stored && !plan.predicate && plan.projections.all? { |expression| expression.kind == :column } &&
+      if stored && !plan.predicate && bare &&
          (@query_memory || columnar_cursor?(statement))
         if @max_cost.positive? || @lifetime_max_cost.positive? || @explain_profile_frames
           # Preserve the eager metered/profile lane's original incremental
@@ -108,7 +109,9 @@ module JedNative
       end
       profile_checkpoint(:scan) if @explain_profile_frames
       streaming = cursor_output?
-      output, sort_keys = cursor_output(plan.columns), []
+      # Bare columns cannot fail, so their rows can pay together once built.
+      settle_rows = bare && !streaming
+      output = cursor_output(plan.columns)
       if pipeline
         pipeline.call(self, input, @params, output)
       else
@@ -120,6 +123,7 @@ module JedNative
           accepted = !plan.predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(plan.predicate, row)) == true
           profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
           next unless accepted
+          charge_checked unless settle_rows # row_produced
           if projection_kernel && !gathered
             values = projection_kernel.call(self, row, @params)
           else
@@ -139,34 +143,13 @@ module JedNative
             end
           end
           query_memory_add_row(output_owner, values, plan.columns) if output_owner
-          charge_checked if streaming
           output << values
-          unless plan.orders.empty?
-            sort_start = @cost if @explain_profile_frames
-            sort_keys << plan.orders.map { |kind, expression, _| kind == :output ? values[expression] : evaluate(expression, row) }
-            profile_accumulate(:sort, @cost - sort_start) if @explain_profile_frames
-          end
         end
       end
       if @explain_profile_frames
         profile_inherit(:filter, :scan)
-        profile_inherit(:sort, plan.predicate ? :filter : :scan)
       end
-      unless plan.orders.empty?
-        indices = (0...output.length).to_a
-        indices.sort! do |left, right|
-          compare = 0
-          index = 0
-          while index < plan.orders.length
-            compare = order_compare(sort_keys[left][index], sort_keys[right][index], plan.orders[index][2])
-            break unless compare.zero?
-            index += 1
-          end
-          compare
-        end
-        output = indices.map { |index| output[index] }
-      end
-      charge_checked(output.length) unless streaming || output.empty?
+      charge_checked(output.length) if settle_rows && !output.empty?
       profile_checkpoint(:root) if @explain_profile_frames
       result = Relation.new(columns: plan.columns, rows: output)
       query_memory_attach(result, output_owner) if output_owner
@@ -296,7 +279,7 @@ module JedNative
     end
 
     def cacheable_select?(statement)
-      return false if @query_memory && !(statement[:order_by] || []).empty?
+      return false unless (statement[:order_by] || []).empty?
       if @query_memory && statement[:from]&.any?
         bare = statement[:columns].all? { |projection| %i[column star].include?(projection[:expr][:kind]) }
         # A filtered bare projection gathers its survivors in StreamingSelect.
@@ -312,7 +295,7 @@ module JedNative
         return false unless source[:kind] == :table && @tables.key?(source[:name]) && !source[:database] && !source[:columns] && !source[:column_aliases]
         return false if @ctes.key?(source[:name])
       end
-      statements = statement[:columns].map { |c| c[:expr] } + [statement[:where]] + (statement[:order_by] || []).map { |o| o[:expr] }
+      statements = statement[:columns].map { |c| c[:expr] } + [statement[:where]]
       statements.all? { |expression| cacheable_expression?(expression) }
     end
 
@@ -334,19 +317,6 @@ module JedNative
       expressions = projections.map { |p| fold_constants(compile(p[:expr], columns)) }
       outputs = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       predicate = compile_filter(statement[:where], columns)
-      orders = (statement[:order_by] || []).map do |order|
-        node = order[:expr]
-        if node[:kind] == :literal && node[:value].is_a?(Integer)
-          index = node[:value] - 1
-          raise Error.new('42P10', 'ORDER BY position out of range') unless index.between?(0, outputs.length - 1)
-          [:output, index, order]
-        elsif node[:kind] == :column && !node[:table] && (index = outputs.index { |c| c[:name] == node[:name] })
-          [:output, index, order]
-        else
-          [:input, fold_constants(compile(node, columns)), order]
-        end
-      end
-      orders.each { |kind, expression, _| ensure_comparable_type(kind == :output ? outputs[expression][:type] : expression.type) }
       parameters = []
       visit = lambda do |expression|
         if expression.is_a?(Array)
@@ -357,7 +327,7 @@ module JedNative
         parameters << expression if expression.kind == :param
         (expression.args || []).each { |arg| visit.call(arg) }
       end
-      (expressions + [predicate] + orders.filter_map { |kind, e, _| e if kind == :input }).each { |e| visit.call(e) }
+      (expressions + [predicate]).each { |e| visit.call(e) }
       lookup, index = nil, nil
       if stored && predicate&.kind == :binary && predicate.value == '='
         if (ordinal = stored[:native_primary_ordinal])
@@ -370,7 +340,7 @@ module JedNative
         end
       end
       Plan.new(table: stored, source: source, columns: outputs, projections: expressions,
-               predicate: predicate, orders: orders, parameters: parameters,
+               predicate: predicate, parameters: parameters,
                parameter_types: types, lookup: lookup, index: index)
     end
   end

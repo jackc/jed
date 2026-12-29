@@ -24,6 +24,9 @@ module JedNative
     # A VALUES query is SELECT * over a VALUES relation (grammar.md §25), which
     # a FROM item without ORDER BY or LIMIT is already.
     def values_select(statement)
+      if statement[:rows].any? { |row| row.any? { |node| node[:kind] == :default } }
+        raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot')
+      end
       body = statement.reject { |key, _| %i[order_by limit offset].include?(key) }.merge(native_relation: true)
       { kind: :select, from: [{ kind: :subquery, query: body, alias: '*VALUES*' }], joins: [], columns: [{ expr: { kind: :star } }],
         order_by: statement[:order_by], limit: statement[:limit], offset: statement[:offset] }
@@ -68,6 +71,7 @@ module JedNative
       columns = query_columns(statement)
       left = plan_set_arm(statement[:left], pushed, columns)
       right = plan_set_arm(statement[:right], pushed, columns)
+      @engine.send(:check_set_operation, statement)
       limit, offset = row_counts(statement)
       SetPlan.new(statement: statement, operation: statement[:op], all: !!statement[:all], left: left, right: right,
                   columns: columns, order: statement[:order_by] || [], limit: limit, offset: offset)
@@ -173,9 +177,11 @@ module JedNative
       raise Error.new('0A000', 'FULL JOIN with a merged (USING/NATURAL) condition is not supported yet') if kind == :full
 
       pairs = names.map do |name|
-        left = left_star.find { |slot| scope[slot][:name] == name }
-        right = relation.offset + relation.columns.index { |column| column[:name] == name && !column[:qualified_only] }
-        [left, right]
+        lefts = left_star.select { |slot| scope[slot][:name] == name }
+        rights = right_star.select { |slot| scope[slot][:name] == name }
+        raise Error.new('42702', "ambiguous USING column #{name}") if lefts.length > 1 || rights.length > 1
+        raise Error.new('42703', "unknown USING column #{name}") if lefts.empty? || rights.empty?
+        [lefts.first, rights.first]
       end
       condition = pairs.map { |left, right| { kind: :binary, op: '=', left: slot_node(left), right: slot_node(right) } }
                        .reduce { |left, right| { kind: :binary, op: 'and', left: left, right: right } }
@@ -346,7 +352,9 @@ module JedNative
     def plan_recursive_table(table, item, visible)
       body = table.query
       table.plan = plan_query(body[:left])
-      seed = common_columns(table, item, query_columns(body[:left]))
+      anchor = query_columns(body[:left])
+      @engine.planning_scope(ctes: visible.dup) { @engine.send(:resolve_recursive_cte, @engine.send(:adopt_recursive_literals, item), anchor) }
+      seed = common_columns(table, item, anchor)
       added = @engine.send(:cte_search_cycle_columns, item, seed)
       table.columns = seed + added
       table.rows = 0
@@ -378,6 +386,7 @@ module JedNative
       scope, star = plan_from(plan, statement)
       frame = { statement: statement, scope: scope, star: star, aliases: output_names(statement, scope, star) }
       plan_grouping(plan, frame)
+      @engine.send(:resolve_window_calls, statement, scope)
       plan_outputs(plan, frame)
       plan.filter = statement[:where] && compile_filter(statement[:where], scope)
       plan.filter = order_conjuncts(conjunction([plan.filter, *pushed])) unless pushed.empty?

@@ -366,18 +366,18 @@ module JedNative
     end
     public :cte_planning_order
 
-    def materialize_recursive_cte(cte)
+    # What a recursive CTE resolves to over its anchor's columns, checked against
+    # the recursive term. The CTE's name reads as an empty working table after.
+    def resolve_recursive_cte(cte, anchor_columns)
       body = cte[:query]
-      relation = nested_execution { select(body[:left]) }
-      guard_statement_total
       metadata = view_query_columns(body[:left], nil, @outer.flat_map(&:first))
-      if cte[:columns] && cte[:columns].length > relation.columns.length
+      if cte[:columns] && cte[:columns].length > anchor_columns.length
         raise Error.new('42P10', 'too many CTE column names')
       end
-      columns = relation.columns.each_with_index.map { |column, index| column.merge(name: cte[:columns]&.[](index) || column[:name], type_mod: metadata[index]&.dig(:type_mod)) }
+      columns = anchor_columns.each_with_index.map { |column, index| column.merge(name: cte[:columns]&.[](index) || column[:name], type_mod: metadata[index]&.dig(:type_mod)) }
       added = cte_search_cycle_columns(cte, columns)
       recursive_scope = columns + added.map { |column| column.merge(star_hidden: true) }
-      @ctes[cte[:name]] = Relation.new(columns: recursive_scope, rows: relation.rows)
+      @ctes[cte[:name]] = Relation.new(columns: recursive_scope, rows: [])
       recursive_columns = view_query_columns(body[:right], nil, @outer.flat_map(&:first))
       raise Error.new('42601', 'recursive query column count differs') unless columns.length == recursive_columns.length
       literal_columns = {}
@@ -390,6 +390,17 @@ module JedNative
         require_set_equality(anchor[:type]) unless body[:all]
       end
       anchor_expressions, step_expressions, cycle_filter = cte_generated_expressions(cte, columns, added)
+      { columns: columns, added: added, scope: recursive_scope, literals: literal_columns,
+        anchor: anchor_expressions, step: step_expressions, filter: cycle_filter }
+    end
+
+    def materialize_recursive_cte(cte)
+      body = cte[:query]
+      relation = nested_execution { select(body[:left]) }
+      guard_statement_total
+      resolved = resolve_recursive_cte(cte, relation.columns)
+      columns, added, recursive_scope, literal_columns = resolved.values_at(:columns, :added, :scope, :literals)
+      anchor_expressions, step_expressions, cycle_filter = resolved.values_at(:anchor, :step, :filter)
       rows = relation.rows.map { |row| row + anchor_expressions.map { |expression| evaluate(expression, row) } }
       unless body[:all]
         rows.each { |row| charge_hash_keys(row) }

@@ -70,28 +70,15 @@ module JedNative
         sorter = ExternalSorter.new(self, measure: ->(entry) { LogicalMemory.row_bytes(entry[0] + added_keys.map { |index| entry[1][index] }) }, &compare)
       end
       ordinal = 0
-      input.each do |row|
-        begin
-        predicate ? charge_checked : charge
-        profile_accumulate(:scan, @cost - scan_resume) if @explain_profile_frames
-        filter_start = @cost if @explain_profile_frames
-        accepted = !predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(predicate, row)) == true
-        profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
-        next unless accepted
-        sort_start = @cost if @explain_profile_frames
-        debit(units)
-        values = key_kernel ? key_kernel.call(self, row, @params) : keys.map { |expression| evaluate(expression, row) }
-        charge_sort_keys(values)
-        profile_accumulate(:sort, @cost - sort_start) if @explain_profile_frames
+      # A buffer that may spill holds only the columns the statement reads.
+      trim = ->(row) { touched ? row.each_with_index.map { |value, index| touched[index] ? value : nil } : row }
+      retain = lambda do |row, values|
         next if capacity == 0
         entry = [row, values, ordinal]
-        entry[0] = row.each_with_index.map { |value, index| touched[index] ? value : nil } if touched && !collated
         ordinal += 1
         if sorter
           sorter.push(entry)
-          next
-        end
-        if capacity && !collated && rows.length >= capacity
+        elsif capacity && !collated && rows.length >= capacity
           next unless compare.call(entry, rows.first).negative?
           if @query_memory
             query_memory_add_row(owner, row, scope, mask)
@@ -104,9 +91,44 @@ module JedNative
           rows << entry
           sort_heap_up(rows, rows.length - 1, compare) if capacity && !collated
         end
+      end
+      # Computed keys are evaluated only once the scan and its filter are done, so
+      # their errors come after all of that work.
+      computed = keys.any? { |expression| computed_sort_key?(expression) }
+      kept = spill_available? ? RowSpool.new(self) : [] if computed
+      input.each do |row|
+        begin
+          predicate ? charge_checked : charge
+          profile_accumulate(:scan, @cost - scan_resume) if @explain_profile_frames
+          filter_start = @cost if @explain_profile_frames
+          accepted = !predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(predicate, row)) == true
+          profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
+          next unless accepted
+          if computed
+            kept.push(trim.call(row))
+            next
+          end
+          sort_start = @cost if @explain_profile_frames
+          debit(units)
+          values = key_kernel ? key_kernel.call(self, row, @params) : keys.map { |expression| evaluate(expression, row) }
+          charge_sort_keys(values)
+          profile_accumulate(:sort, @cost - sort_start) if @explain_profile_frames
+          retain.call(trim.call(row), values)
         ensure
           scan_resume = @cost if @explain_profile_frames
         end
+      end
+      if computed
+        sort_start = @cost if @explain_profile_frames
+        debit(kept.length * units)
+        keyed = spill_available? ? RowSpool.new(self) : []
+        kept.each { |row| keyed.push([row, key_kernel ? key_kernel.call(self, row, @params) : keys.map { |expression| evaluate(expression, row) }]) }
+        kept.close if kept.is_a?(RowSpool)
+        keyed.each do |row, values|
+          charge_sort_keys(values)
+          retain.call(row, values)
+        end
+        profile_accumulate(:sort, @cost - sort_start) if @explain_profile_frames
       end
       if @explain_profile_frames
         profile_inherit(:filter, :scan)
@@ -159,6 +181,7 @@ module JedNative
     ensure
       query_memory_release(owner) if @query_memory && owner
       sorter&.close
+      [kept, keyed].each { |spool| spool.close if spool.is_a?(RowSpool) }
       @native_stream_scan, @native_scan_columns = previous if previous
     end
 

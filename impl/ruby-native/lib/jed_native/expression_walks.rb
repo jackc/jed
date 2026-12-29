@@ -14,7 +14,7 @@ module JedNative
         next pending.concat(current) if current.is_a?(Array)
         next unless current.is_a?(Expression)
         return true if current.kind == :call && Functions.aggregate?(current.value) && !current.extra&.dig(:over)
-        return true if current.extra.is_a?(Hash) && current.extra[:over] && contains_aggregate?(current.extra[:over])
+        return true if current.extra.is_a?(Hash) && current.extra[:over] && local_aggregate?(current.extra[:over])
         pending.concat(current.args || [])
       end
       false
