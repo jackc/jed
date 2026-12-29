@@ -78,8 +78,9 @@ type hostBatch struct {
 	// charge it.
 	scratch costMeter
 	// Optional WHERE selection shared by all slots of a direct fold.
-	filter  *typedScan
-	outputs []hostFoldOutput
+	filter     *typedScan
+	outputs    []hostFoldOutput
+	windowOnly bool // the ordinary evaluator handles a floating tree on a miss
 }
 
 // triviallyEvaluable reports whether e is free and cannot raise, so a prefetch may evaluate it
@@ -181,6 +182,9 @@ func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []co
 				b.outputs = make([]hostFoldOutput, len(specs))
 			}
 			b.outputs[i] = out
+			if out.root != nil && out.root.node.result.IsFloat() {
+				b.windowOnly = true
+			}
 		}
 		first = end
 	}

@@ -58,6 +58,7 @@ pub(crate) fn eval_float64_arith(op: ArithOp, x: f64, y: f64) -> Result<Value> {
     checked_float64_arith(op, x, y).map(Value::Float64)
 }
 
+#[inline]
 pub(crate) fn checked_float64_arith(op: ArithOp, x: f64, y: f64) -> Result<f64> {
     // Division/modulus by a zero divisor traps 22012 for every numerator EXCEPT NaN, which
     // propagates (NaN/0 = NaN, matching PG). `Inf/0` and `0/0` are genuine division by zero.
@@ -200,6 +201,7 @@ pub(crate) fn eval_float32_arith(op: ArithOp, x: f32, y: f32) -> Result<Value> {
     checked_float32_arith(op, x, y).map(Value::Float32)
 }
 
+#[inline]
 pub(crate) fn checked_float32_arith(op: ArithOp, x: f32, y: f32) -> Result<f32> {
     // Same zero-divisor rule as f64: traps for every numerator except NaN (Inf/0 traps).
     if matches!(op, ArithOp::Div | ArithOp::Mod) && y == 0.0 && !x.is_nan() {

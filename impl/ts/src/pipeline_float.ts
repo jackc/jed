@@ -10,6 +10,12 @@ import { isFloat } from "./types.ts";
 import { canonFloat, floatTotalCmp } from "./value.ts";
 
 type Width = "f32" | "f64";
+export type FloatRead = (i: number) => number | null;
+export type FloatBind = (p: PackedLeaf) => FloatRead | undefined;
+type FloatCalls = {
+  bind: (call: Extract<RExpr, { kind: "hostFunc" }>) => FloatRead | undefined;
+  charge: (units: number) => void;
+};
 // null is SQL NULL. undefined declines this attempt. All IEEE values,
 // including both infinities and NaN, are ordinary input data.
 type Projection = {
@@ -18,6 +24,7 @@ type Projection = {
   // operand order, casts, individual rounding widths and signed zero.
   key: string;
   read: (node: PNode | null, i: number) => number | null | undefined;
+  packed?: FloatBind;
   cost: bigint;
 };
 
@@ -25,11 +32,24 @@ export type FloatColumn = Projection & { release: () => void };
 
 export function floatProjection(
   expr: RExpr,
-  inputs: IntegerInputs,
+  inputs: Pick<IntegerInputs, "types" | "floats">,
   slots?: (Word | undefined)[],
   depth = 8,
+  calls?: FloatCalls,
 ): Projection | null {
   if (!depth) return null;
+  if (expr.kind === "hostFunc" && calls) {
+    const cls = expr.fn.laneForms?.result.cls;
+    if (cls !== "float32" && cls !== "float64") return null;
+    if (expr.res !== undefined || typeof expr.fn.result !== "string" || !isFloat(expr.fn.result))
+      return null;
+    const width = cls === "float32" ? "f32" : "f64";
+    const read = calls.bind(expr);
+    if (!read) return null;
+    // Each occurrence has its own compact results. A declined window
+    // keeps those results for the ordinary visitor.
+    return { width, key: "", cost: expr.fn.cost, read: () => undefined, packed: () => read };
+  }
   if (expr.kind === "column") {
     const c = expr.index;
     if (slots) {
@@ -54,6 +74,7 @@ export function floatProjection(
       width,
       key: `c${c}`,
       cost: 0n,
+      packed: (p) => p.bindFloatSlot(c, width),
       release() {
         page = undefined;
         get = undefined;
@@ -88,24 +109,64 @@ export function floatProjection(
       key: `${expr.ty}:${Object.is(expr.value, -0) ? "-0" : expr.value}`,
       cost: 0n,
       read: () => expr.value,
+      packed: () => () => expr.value,
     };
   if (expr.kind === "cast" && expr.target === "f64" && !expr.to && !expr.kreg?.usesHostTypes) {
-    const p = floatProjection(expr.operand, inputs, slots, depth - 1);
-    return (
-      p && { width: "f64", key: `f64(${p.key})`, cost: p.cost + COSTS.operatorEval, read: p.read }
-    );
+    const p = floatProjection(expr.operand, inputs, slots, depth - 1, calls);
+    if (!p) return null;
+    // Reading f32 already returns the widened binary64 value. The cast
+    // adds work, with no second decode or rounding.
+    let packed = p.packed;
+    if (calls && packed) {
+      const units = Number(COSTS.operatorEval);
+      packed = (leaf) => {
+        const read = p.packed!(leaf);
+        return (
+          read &&
+          ((i) => {
+            calls.charge(units);
+            return read(i);
+          })
+        );
+      };
+    }
+    return {
+      width: "f64",
+      key: `f64(${p.key})`,
+      cost: p.cost + COSTS.operatorEval,
+      read: p.read,
+      packed,
+    };
   }
   if (expr.kind !== "arith" || expr.kreg?.usesHostTypes || !isFloat(expr.result)) return null;
-  const left = floatProjection(expr.lhs, inputs, slots, depth - 1);
-  const right = floatProjection(expr.rhs, inputs, slots, depth - 1);
+  const left = floatProjection(expr.lhs, inputs, slots, depth - 1, calls);
+  const right = floatProjection(expr.rhs, inputs, slots, depth - 1, calls);
   if (!left || !right) return null;
   const { op, result } = expr;
-  const same = left.key === right.key;
+  const same = !calls && left.key === right.key;
+  const cost = operatorCost(op);
+  const units = Number(cost);
   return {
     // A mixed-width expression promotes its operands after each child has rounded.
     width: result === "f32" ? "f32" : "f64",
     key: `${op}:${result}(${left.key},${right.key})`,
-    cost: operatorCost(op) + left.cost + right.cost,
+    cost: cost + left.cost + right.cost,
+    // Borrow column readers once per packed window. The generic reader
+    // below also handles modified leaves, spools and inline projections.
+    packed:
+      left.packed && right.packed
+        ? (p) => {
+            const a = left.packed!(p);
+            const b = same ? a : right.packed!(p);
+            if (!a || !b) return;
+            return (i) => {
+              calls?.charge(units);
+              const x = a(i);
+              const y = same ? x : b(i);
+              return x === null || y === null ? null : checkedFloatArith(op, x, y, result);
+            };
+          }
+        : undefined,
     read(node, i) {
       const x = left.read(node, i);
       const y = same ? x : right.read(node, i);

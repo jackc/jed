@@ -11058,6 +11058,15 @@ export function decodeLeafNode(
       const r = regions[c]!;
       return r.kind === "arr" && paxArrMatches(payload, r, i, op, terms, offsets);
     },
+    mergeFixedNulls(c, first, end, mask) {
+      const reg = regions[c];
+      if (reg?.kind !== "fixed") return false;
+      if (reg.bitmap < 0) return true;
+      const base = first >> 3;
+      const bytes = Math.ceil(end / 8) - base;
+      for (let j = 0; j < bytes; j++) mask[j] = mask[j]! | payload[reg.bitmap + base + j]!;
+      return true;
+    },
     fixedNullCount(c, first, end) {
       const reg = regions[c]!;
       if (reg.kind !== "fixed") throw new Error("expected fixed column");

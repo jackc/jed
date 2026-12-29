@@ -190,8 +190,10 @@ func (c *multiColumn) reduceFloat(values []float64, width int, words *[256]uint6
 			}
 			total = a.floatSum
 			if count == rows {
-				for _, v := range values {
-					total.addNumber(v)
+				if total.is32 {
+					addFloatRun[float32](total, values)
+				} else {
+					addFloatRun[float64](total, values)
 				}
 				continue
 			}

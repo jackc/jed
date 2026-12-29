@@ -150,3 +150,77 @@ fn extreme(values: Lane<'_>, min: bool) -> usize {
         .min_by(|&i, &j| if min { order(i, j) } else { order(j, i) })
         .expect("nonempty compact output")
 }
+
+impl HostBatch {
+    // Keep the call's identity even when another operand has identical
+    // arguments. Its price is fixed but each invocation owns its position.
+    pub(in crate::executor) fn float_input(
+        &self,
+        e: &RExpr,
+        db: &Engine,
+        units: &mut i64,
+    ) -> Option<(usize, pipeline::Word)> {
+        let RExpr::HostFunc {
+            result: SigType::Scalar(ty),
+            generic: None,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        if !ty.is_float() {
+            return None;
+        }
+        let slot = self.slot(e)?;
+        let hf = e.host_entry(db.host_registry());
+        if hf.lane.is_none()
+            || hf.per_byte != 0
+            || slot.info.as_ref().is_some_and(|i| i.prep.is_some())
+        {
+            return None;
+        }
+        *units = units.checked_add(hf.cost)?;
+        Some((
+            self.slots.iter().position(|s| std::ptr::eq(s, slot))?,
+            pipeline::Word::bind(&ColType::Scalar(*ty))?,
+        ))
+    }
+
+    // Only a complete typed gather can map a hole to a strict NULL.
+    // Leave positions and kernel outcomes intact on a speculative read.
+    pub(in crate::executor) fn read_floats(
+        &self,
+        id: usize,
+        db: &Engine,
+        first: usize,
+        selected: Option<&[u8]>,
+        dst: &mut [Option<i64>],
+    ) -> std::result::Result<(), ()> {
+        let slot = &self.slots[id];
+        if slot.base.get() != first || !slot.typed.get() || slot.error.borrow().is_some() {
+            return Err(());
+        }
+        let hf = slot
+            .def
+            .as_deref()
+            .unwrap_or_else(|| db.host_registry().function(slot.id));
+        let lanes = slot.lanes.borrow();
+        let lane = lanes
+            .reduction_lane(hf.lane.as_ref().ok_or(())?, false)
+            .ok_or(())?;
+        let positions = slot.positions.borrow();
+        for (i, v) in dst.iter_mut().enumerate() {
+            let j = positions[selected.map_or(i, |s| usize::from(s[i]))];
+            *v = if j == usize::MAX {
+                None
+            } else {
+                Some(match lane {
+                    Lane::F32(xs) => i64::from(xs[j].to_bits()),
+                    Lane::F64(xs) => xs[j].to_bits() as i64,
+                    _ => return Err(()),
+                })
+            };
+        }
+        Ok(())
+    }
+}

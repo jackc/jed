@@ -110,6 +110,14 @@ lane_setup = [
   "CASE WHEN g%7<>0 THEN ord64((g-2048)::i64) END, (g%64)::f32, (1+g%2)::f64, " \
   "('Ab'||(g%64)::text)::label, g%2=0 FROM generate_series(1,4096) g"
 ]
+# Keep both arguments live and retain the original widening cast.
+ratios = ["x::f64/y", "lane_ratio(x,y)"]
+lanes["ratio_count"] = ratios.map { |r| "count(#{r})" }
+lanes["ratio_stats"] = ratios.map do |r|
+  "count(#{r}),sum(#{r})::i64,avg(#{r})::i64,min(#{r})::i64,max(#{r})::i64 FROM s WHERE k<47"
+end
+lanes["ratio_group"] = ratios.map { |r| "k,sum(#{r})::i64,avg(#{r})::i64 FROM s GROUP BY k" }
+lanes["ratio_chain"] = ratios.map { |r| "sum((#{r})*y+x::f64)::i64" }
 layout_queries = layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } }
 groups = families.merge(callbacks).merge(layout_queries).merge(lanes)
 cases = groups.flat_map do |family, variants|

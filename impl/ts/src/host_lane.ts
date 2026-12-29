@@ -609,6 +609,7 @@ export class HostLaneScratch {
   // window. A partial failure publishes only the successfully filled prefix.
   numeric?: { values?: Exclude<LaneOut, FixedLane | Uint8Array[]>; answered: number };
   private readonly argBufs: LaneBuffer[] = [];
+  private missing?: Uint8Array;
   readonly args: Lane[] = [];
   private outBuf: LaneBuffer | null = null;
   // Each argument lane's NULL mask, as the last lanes() call filled them: null for a lane with no
@@ -647,12 +648,32 @@ export class HostLaneScratch {
     selected?: FoldSelection,
   ): number | null {
     if (forms.length !== sources.length) return null;
+    // Combine strict arguments once. A missing input at any position
+    // suppresses that call. The original row offset selects the bit
+    // even when the window begins in the middle of a bitmap byte.
+    let missing: Uint8Array | undefined;
+    const offset = start & 7;
+    if (strict) {
+      const bytes = Math.ceil((offset + member.length) / 8);
+      if (!this.missing || this.missing.length < bytes) this.missing = new Uint8Array(bytes);
+      missing = this.missing.fill(0, 0, bytes);
+      for (const src of sources) {
+        if (typeof src === "number") {
+          if (p.mergeFixedNulls(src, start, start + member.length, missing)) continue;
+        } else if (src.kind !== "null") continue;
+        missing = undefined;
+        break;
+      }
+    }
     let n = 0;
     for (let k = 0; k < member.length; k++) {
       member[k] = -1;
       if (selected && !selected.keep[start + k - selected.first]) continue;
       let skip = false;
-      if (strict) {
+      if (missing) {
+        const bit = offset + k;
+        skip = (missing[bit >> 3]! & (0x80 >> (bit & 7))) !== 0;
+      } else if (strict) {
         for (const src of sources) {
           if (typeof src === "number" ? p.isNull(start + k, src) : src.kind === "null") {
             skip = true;

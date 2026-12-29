@@ -143,6 +143,13 @@ func (d *typedBranch) eval(b *typedBatch, active *[4]uint64, out *batchColumn) *
 		if a == nil {
 			return nil
 		}
+		// Widening a stored or computed real cannot trap. Keep its
+		// original lane intact for any other consumers in this window.
+		if d.kind == reCast && a.class == layoutFloat32 && out.class == layoutFloat64 {
+			out.nulls = a.nulls
+			a.floats(out.f64[:b.rows])
+			return out
+		}
 		var rhs *batchColumn
 		if d.kind == reNullIf {
 			rhs = b.reached(d.args[1], active)

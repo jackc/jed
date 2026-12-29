@@ -4,7 +4,7 @@ use super::*;
 mod chain;
 pub(crate) use chain::{GroupOutput, direct};
 mod fixed;
-pub(super) use chain::integer_tag;
+pub(super) use chain::{Word, WordProjection, integer_tag};
 pub(super) use fixed::{IntegerSum, checked_integer};
 mod owned;
 mod positions;

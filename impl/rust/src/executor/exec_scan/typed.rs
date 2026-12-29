@@ -1,6 +1,8 @@
 //! Ordered integer transitions over a bounded expression window. Group
 //! entries live in the ordinary table, including at a mid-window spill.
 mod expressions;
+mod floats;
+pub(super) use floats::FloatWindow;
 
 use super::*;
 use crate::pmap::Node;
@@ -21,6 +23,20 @@ struct Keys {
 }
 
 impl Keys {
+    fn bind(key_cols: &[usize], types: &[ColType]) -> Option<Option<Self>> {
+        Some(match key_cols {
+            [] => None,
+            [c] => Some(Self {
+                col: *c,
+                ty: pipeline::integer_slot(types.get(*c)?)?,
+                recent: vec![(0, usize::MAX); BUCKETS].into_boxed_slice(),
+                null: None,
+                scratch: Row::new(),
+            }),
+            _ => return None,
+        })
+    }
+
     #[inline]
     fn group(
         &mut self,
@@ -85,17 +101,7 @@ impl<'a> IntegerWindow<'a> {
         }) {
             return None;
         }
-        let keys = match key_cols {
-            [] => None,
-            [c] => Some(Keys {
-                col: *c,
-                ty: pipeline::integer_slot(types.get(*c)?)?,
-                recent: vec![(0, usize::MAX); BUCKETS].into_boxed_slice(),
-                null: None,
-                scratch: Row::new(),
-            }),
-            _ => return None,
-        };
+        let keys = Keys::bind(key_cols, types)?;
         let mut tags = Vec::new();
         for (i, spec) in plan.agg_specs.iter().enumerate() {
             if matches!(spec.plan, AggPlan::Min | AggPlan::Max)

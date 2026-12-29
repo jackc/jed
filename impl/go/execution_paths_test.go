@@ -233,6 +233,66 @@ func TestHostFoldGroupedWindow(t *testing.T) {
 	}
 }
 
+// A typed expression may give back a prefetched suffix to the spill
+// consumer. Each aggregate call must still see each selected argument
+// exactly once, including when the values have different widths.
+func TestHostFoldFloatWindow(t *testing.T) {
+	t.Parallel()
+	open := func(f *HostFunction) *Session {
+		path, env := filepath.Join(t.TempDir(), "floats.jed"), envWith(t, f.WithVolatility(VolatilityImmutable).WithCost(5))
+		createGeoFile(t, path, env,
+			"CREATE TABLE t(id i32 PRIMARY KEY, k i32, x f32, y f64)",
+			"INSERT INTO t SELECT g,g%7,CASE WHEN g%5<>0 THEN (g-256)::f32 END,CASE WHEN g%11<>0 THEN (g%3+1)::f64 END FROM generate_series(1,513) g")
+		db := openGeoFile(t, path, env)
+		t.Cleanup(func() { db.Close() })
+		s := mustSession(db, SessionOptions{})
+		s.setMaxCostRaw(100_000)
+		s.setLifetimeMaxCostRaw(300_000)
+		return s
+	}
+	submitted := 0
+	lane := open(NewHostLaneFunction("copy_real", []string{"f32"}, "f32",
+		func(_ *HostContext, args []Lane, out *LaneOut) error {
+			submitted += len(args[0].Float32)
+			copy(out.Float32, args[0].Float32)
+			return nil
+		}))
+	row := open(NewHostFunction("copy_real", []string{"f32"}, "f32",
+		func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }))
+	lane.engine.session.capturePlan = true
+	lane.engine.session.capturePaths = true
+	for _, tc := range []struct {
+		sql, path string
+		workMem   int
+		typed     int64
+	}{
+		{"SELECT sum(copy_real(x)::f64*y+x::f64),min(-copy_real(x)) FROM t WHERE k<6", "aggregate/typed", defaultWorkMem, 513},
+		{"SELECT k,sum(copy_real(x)),avg(copy_real(x)/y) FROM t WHERE k<6 GROUP BY k ORDER BY k", "group/typed", defaultWorkMem, 513},
+		{"SELECT k,sum(copy_real(x)),avg(copy_real(x)/y) FROM t WHERE k<6 GROUP BY k ORDER BY k", "group/typed", 1, 1},
+	} {
+		submitted = 0
+		lane.setWorkMemRaw(tc.workMem)
+		want, err := queryOutcome(row, tc.sql, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := lane.Query(context.Background(), tc.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := drainOutcome(rows)
+		// Each call sees 440 selected positions minus 87 strict NULLs.
+		if err != nil || got.Cost != want.Cost || !reflect.DeepEqual(got.Rows, want.Rows) || submitted != 2*353 {
+			t.Fatalf("%s: got %+v, want %+v, error %v, submitted %d", tc.sql, got, want, err, submitted)
+		}
+		if !slices.ContainsFunc(rows.Stats().Paths, func(p ExecutionPath) bool {
+			return p.Path == tc.path && p.Rows == tc.typed && p.MaterializedRows == 0
+		}) {
+			t.Fatalf("%s: %+v", tc.sql, rows.Stats().Paths)
+		}
+	}
+}
+
 func TestExecutionPaths(t *testing.T) {
 	s := laneSession(t, "paths.jed", []string{
 		"CREATE TABLE t(id i32 PRIMARY KEY, amount i32)",

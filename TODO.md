@@ -609,6 +609,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Run ordinary checked arithmetic in bounded aggregate windows
     alongside equivalent typed callbacks, including signed remainders.
     See [layout-classes.md §7.4](spec/design/layout-classes.md#74-host-lane-kernels).
+  - [x] Feed mixed-width floating-point expressions and typed callback
+    results into whole-table and grouped accumulators in scan order.
+    See [layout-classes.md §7.4](spec/design/layout-classes.md#74-host-lane-kernels)
+    and [float.md §7](spec/design/float.md).
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
     `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments

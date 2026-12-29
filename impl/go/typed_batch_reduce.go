@@ -95,7 +95,7 @@ func (c *multiColumn) foldBatch(col *batchColumn, rows int, selected *[32]byte, 
 			floatOrderWords(values, &words)
 		}
 		addCountsAndSum(c.accs, count, count, 0)
-		c.reduceFloat(values, c.ty.Scalar.classBodyWidth(), &words, &present, count)
+		c.reduceFloat(values, layoutClasses[col.class].bodyWidth, &words, &present, count)
 		return nil
 	case layoutInt64:
 		var words [typedBatchRows]uint64

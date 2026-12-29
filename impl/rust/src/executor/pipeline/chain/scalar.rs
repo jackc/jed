@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Word {
+pub(in crate::executor) enum Word {
     Boolean,
     Single,
     Double,
@@ -62,6 +62,10 @@ enum WordInput {
     Column(usize),
     Widen(usize),
     Literal(i64),
+    // A prefetched typed outcome in a direct fold. Ordinary slot
+    // projections have no reader for a host call and cannot bind one.
+    Call(usize),
+    WidenCall(usize),
 }
 impl WordInput {
     fn bind(expr: &RExpr, types: &[ColType]) -> Option<(Self, Word)> {
@@ -86,7 +90,7 @@ impl WordInput {
         }
     }
     fn cost(self) -> i64 {
-        if matches!(self, Self::Widen(_)) {
+        if matches!(self, Self::Widen(_) | Self::WidenCall(_)) {
             COSTS.operator_eval
         } else {
             0
@@ -95,6 +99,7 @@ impl WordInput {
     #[inline]
     fn read(self, row: Source, ty: Word) -> std::result::Result<Option<i64>, ()> {
         let c = match self {
+            Self::Call(_) | Self::WidenCall(_) => return Err(()),
             Self::Literal(n) => return Ok(Some(n)),
             Self::Column(c) | Self::Widen(c) => c,
         };
@@ -119,7 +124,7 @@ impl WordInput {
 }
 
 #[derive(PartialEq, Eq, Hash)]
-pub(super) struct WordProjection {
+pub(in crate::executor) struct WordProjection {
     first: WordInput,
     start: Word,
     steps: Vec<(ArithOp, WordInput, Word, Word)>,
@@ -133,7 +138,33 @@ impl WordProjection {
         }
     }
 
-    pub fn bind(mut expr: &RExpr, types: &[ColType]) -> Option<Self> {
+    pub fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+        Self::bind_with(expr, types, |_| None)
+    }
+
+    pub fn bind_with<'a>(
+        mut expr: &'a RExpr,
+        types: &[ColType],
+        mut call: impl FnMut(&'a RExpr) -> Option<(usize, Word)>,
+    ) -> Option<Self> {
+        let mut input = |e: &'a RExpr| {
+            WordInput::bind(e, types).or_else(|| {
+                if let RExpr::Cast {
+                    inner,
+                    target,
+                    kreg: None,
+                    to_entry: None,
+                    ..
+                } = e
+                    && target.is_float64()
+                {
+                    let (i, ty) = call(inner)?;
+                    return (ty == Word::Single).then_some((WordInput::WidenCall(i), Word::Double));
+                }
+                let (i, ty) = call(e)?;
+                Some((WordInput::Call(i), ty))
+            })
+        };
         let mut steps = Vec::new();
         while let RExpr::Arith {
             lhs,
@@ -146,11 +177,17 @@ impl WordProjection {
             if !result.is_float() {
                 return None;
             }
-            let (right, width) = WordInput::bind(rhs, types)?;
+            let (right, width) = input(rhs)?;
+            if width == Word::Boolean {
+                return None;
+            }
             steps.push((*op, right, width, Word::bind(&ColType::Scalar(*result))?));
             expr = lhs;
         }
-        let (first, start) = WordInput::bind(expr, types)?;
+        let (first, start) = input(expr)?;
+        if !steps.is_empty() && start == Word::Boolean {
+            return None;
+        }
         let ty = steps.first().map_or(start, |s| s.3);
         steps.reverse();
         Some(Self {
@@ -160,12 +197,70 @@ impl WordProjection {
             ty,
         })
     }
+    pub fn nodes(&self) -> usize {
+        let depth = |v| 1 + usize::from(matches!(v, WordInput::Widen(_) | WordInput::WidenCall(_)));
+        self.steps
+            .iter()
+            .fold(depth(self.first), |n, s| n + 1 + depth(s.1))
+    }
     pub fn cost(&self) -> i64 {
         self.steps.iter().fold(self.first.cost(), |n, s| {
             n + operator_cost(s.0.op_name()) + s.1.cost()
         })
     }
-    pub fn eval(&self, row: Source) -> std::result::Result<Option<i64>, ()> {
+    // Decode each source column once per step and operate only on
+    // selected positions. In particular, Widen reads the original
+    // binary32 bits once before converting the window to binary64.
+    #[inline]
+    pub fn window(
+        &self,
+        node: &crate::pmap::Node,
+        start: usize,
+        selected: Option<&[u8]>,
+        dst: &mut [Option<i64>],
+        mut call: impl FnMut(usize, &mut [Option<i64>]) -> std::result::Result<(), ()>,
+    ) -> std::result::Result<(), ()> {
+        let mut read = |source, values: &mut [Option<i64>]| {
+            match source {
+                WordInput::Literal(x) => values.fill(Some(x)),
+                WordInput::Call(slot) | WordInput::WidenCall(slot) => call(slot, values)?,
+                WordInput::Column(c) | WordInput::Widen(c) => {
+                    let column = node.packed.as_ref().and_then(|p| p.float_column(c));
+                    for (j, v) in values.iter_mut().enumerate() {
+                        let i = start + selected.map_or(j, |rows| usize::from(rows[j]));
+                        *v = if let Some(col) = &column {
+                            col.bits(i)
+                        } else {
+                            node.float_bits_at(i, c)?
+                        };
+                    }
+                }
+            }
+            if matches!(source, WordInput::Widen(_) | WordInput::WidenCall(_)) {
+                for bits in values.iter_mut().flatten() {
+                    *bits = Word::Single.float(*bits).to_bits() as i64;
+                }
+            }
+            Ok(())
+        };
+        read(self.first, dst)?;
+        let mut scratch = [None; INTEGER_BATCH];
+        let mut width = self.start;
+        for &(op, source, ty, result) in &self.steps {
+            let right = &mut scratch[..dst.len()];
+            read(source, right)?;
+            for (a, b) in dst.iter_mut().zip(right.iter()) {
+                *a = match (*a, *b) {
+                    (Some(x), Some(y)) => Some(apply(op, result, width, x, ty, y)?),
+                    _ => None,
+                };
+            }
+            width = result;
+        }
+        Ok(())
+    }
+
+    pub(super) fn eval(&self, row: Source) -> std::result::Result<Option<i64>, ()> {
         let Some(first) = self.first.read(row, self.start)? else {
             return Ok(None);
         };
@@ -179,23 +274,33 @@ impl WordProjection {
             } else {
                 return Ok(None);
             };
-            bits = match result {
-                Word::Single => checked_float32_arith(
-                    op,
-                    f32::from_bits(bits as u32),
-                    f32::from_bits(rhs as u32),
-                )
-                .map_err(|_| ())?
-                .to_bits() as i64,
-                Word::Double => checked_float64_arith(op, width.float(bits), ty.float(rhs))
-                    .map_err(|_| ())?
-                    .to_bits() as i64,
-                Word::Boolean => unreachable!("float arithmetic"),
-            };
+            bits = apply(op, result, width, bits, ty, rhs)?;
             width = result;
         }
         Ok(Some(bits))
     }
+}
+
+#[inline]
+fn apply(
+    op: ArithOp,
+    result: Word,
+    lhs: Word,
+    x: i64,
+    rhs: Word,
+    y: i64,
+) -> std::result::Result<i64, ()> {
+    Ok(match result {
+        Word::Single => {
+            checked_float32_arith(op, f32::from_bits(x as u32), f32::from_bits(y as u32))
+                .map_err(|_| ())?
+                .to_bits() as i64
+        }
+        Word::Double => checked_float64_arith(op, lhs.float(x), rhs.float(y))
+            .map_err(|_| ())?
+            .to_bits() as i64,
+        Word::Boolean => unreachable!("float arithmetic"),
+    })
 }
 
 pub(super) enum Branch {

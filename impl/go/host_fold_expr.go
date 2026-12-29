@@ -35,19 +35,28 @@ func bindHostFoldOutput(spec *aggSpec, calls []hostBatchSlot, ext *hostRegistry,
 		}
 		return hostFoldOutput{}, false
 	}
-	if types == nil || op.kind != reArith && op.kind != reNeg {
+	floating := op.result.IsFloat()
+	if types == nil || op.kind != reArith && op.kind != reNeg && !(floating && op.kind == reCast) {
 		return hostFoldOutput{}, false
 	}
 	switch spec.plan {
-	case planCount, planSumInt, planSumDecimal, planAvg, planMin, planMax:
+	case planCount, planMin, planMax:
+	case planSumInt, planSumDecimal, planAvg:
+		if floating {
+			return hostFoldOutput{}, false
+		}
+	case planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
+		if !floating {
+			return hostFoldOutput{}, false
+		}
 	default:
 		return hostFoldOutput{}, false
 	}
 
 	// The ordinary typed projection evaluates a child over a full window.
 	// Calls here have independent compact positions and error prefixes.
-	// Keep scalar intermediates in registers, using the same slot bound,
-	// packed integer reader and checked arithmetic as other typed folds.
+	// Only eager arithmetic qualifies. Each numeric tree stays in one
+	// family, with a declared width for every intermediate value.
 	used, next := 0, 0
 	out := hostFoldOutput{calls: calls, fixed: true}
 	var bind func(*rExpr) *hostFoldExpr
@@ -69,21 +78,48 @@ func bindHostFoldOutput(spec *aggSpec, calls []hostBatchSlot, ext *hostRegistry,
 				out.fixed = false
 			}
 			t := x.fn.result.colType()
-			if !foldIntegerType(&t) || x.fn.laneKernel != nil && !x.fn.typedResult(e) {
+			if floating {
+				if !leafFloatType(&t) || !x.fn.typedResult(e) {
+					return nil
+				}
+			} else if !foldIntegerType(&t) || x.fn.laneKernel != nil && !x.fn.typedResult(e) {
 				return nil
 			}
 		case reColumn:
-			if uint(e.index) >= uint(len(types)) || !foldIntegerType(&types[e.index]) {
+			if uint(e.index) >= uint(len(types)) {
 				return nil
 			}
-		case reConstInt, reConstHost, reConstNull, reParam:
+			t := &types[e.index]
+			if floating && !leafFloatType(t) || !floating && !foldIntegerType(t) {
+				return nil
+			}
+		case reConstInt, reConstHost, reConstNull, reConstFloat32, reConstFloat64, reParam:
 			v, cost, ok := constantOperand(e, env)
-			if !ok || cost != 0 || !(v.IsNull() || v.kind == ValInt || v.kind == ValHost && v.hostIsInt()) {
+			if !ok || cost != 0 {
+				return nil
+			}
+			if floating {
+				if !v.isFloat() {
+					return nil
+				}
+			} else if !(v.IsNull() || v.kind == ValInt || v.kind == ValHost && v.hostIsInt()) {
 				return nil
 			}
 			x.constant, x.present = v.num, !v.IsNull()
+		case reCast:
+			if !floating || !e.result.IsFloat() || e.kreg != nil || e.castElem != nil {
+				return nil
+			}
+			if _, cost, ok := floatOperandConstant(e, env); ok {
+				x.charge = cost
+			} else {
+				x.left, x.charge = bind(e.operand), costs.OperatorEval
+				if x.left == nil {
+					return nil
+				}
+			}
 		case reNeg, reArith:
-			if !e.result.IsInteger() {
+			if floating && !e.result.IsFloat() || !floating && !e.result.IsInteger() {
 				return nil
 			}
 			if e.kreg != nil && e.kreg.hostResult != nil {

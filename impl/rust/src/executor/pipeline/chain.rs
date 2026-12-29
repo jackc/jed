@@ -13,7 +13,8 @@ use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
 use crate::host_type::{HostEntry, host_int_value_of};
 pub(crate) use output::GroupOutput;
 use render::Render;
-use scalar::{Branch, Word, WordProjection};
+use scalar::Branch;
+pub(in crate::executor) use scalar::{Word, WordProjection};
 use std::collections::{HashMap, hash_map::Entry};
 use tuple::TupleIndex;
 
@@ -173,6 +174,10 @@ fn typed_whole(plan: &SelectPlan, types: &[ColType]) -> bool {
     }
     plan.agg_specs.iter().any(|spec| match spec.plan {
         AggPlan::SumFloat(_) | AggPlan::AvgFloat(_) => true,
+        AggPlan::Count => spec
+            .operand
+            .as_ref()
+            .is_some_and(|e| matches!(e, RExpr::Arith { result, .. } if result.is_float())),
         AggPlan::SumDecimal | AggPlan::Avg => matches!(
             &spec.operand, Some(RExpr::Arith { result, .. }) if result.is_integer()
         ),
@@ -1544,6 +1549,11 @@ pub(super) fn inline(
     output.emit(fold.budget.work, plan, env, meter).map(Some)
 }
 
+enum Batch<'a> {
+    Group(integer_groups::IntegerGroups<'a>),
+    Float(floats::Whole<'a>),
+}
+
 // Return the eager survivor reservation, or decline without committing
 // any group. Inline scans have already charged their page block.
 fn scan_leaves(
@@ -1553,7 +1563,7 @@ fn scan_leaves(
     reverse: bool,
     variable: Option<&[bool]>,
     eager: Option<&[bool]>,
-    mut integers: Option<integer_groups::IntegerGroups<'_>>,
+    mut batch: Option<Batch<'_>>,
     meter: &mut Meter,
 ) -> Result<Option<i64>> {
     // A whole-table fold owns one group even if WHERE rejects every row.
@@ -1580,10 +1590,14 @@ fn scan_leaves(
     let mut declined = false;
     let mut visit = |node: &crate::pmap::Node, span: std::ops::Range<usize>| {
         meter.checkpoint()?;
-        if let Some(groups) = &mut integers {
+        if let Some(batch) = &mut batch {
             let n = span.len();
             let scan = COSTS.storage_row_read * n as i64;
-            let Ok(pending) = groups.batch(fold, node, span, meter) else {
+            let result = match batch {
+                Batch::Group(groups) => groups.batch(fold, node, span, meter),
+                Batch::Float(whole) => whole.batch(fold, node, span),
+            };
+            let Ok(pending) = result else {
                 declined = true;
                 return Ok(false);
             };
@@ -1692,7 +1706,7 @@ fn scan_leaves(
             Ok(visit(node, span.start..mid)? && visit(node, mid..span.end)?)
         }
     })?;
-    if !declined && let Some(groups) = integers {
+    if !declined && let Some(Batch::Group(groups)) = batch {
         groups.finish(&mut fold.folds);
     }
     Ok((!declined).then_some(survivors))
@@ -1730,17 +1744,21 @@ pub(crate) fn direct(
         store.point_fetches(bound),
     );
     let initial = meter.accrued;
-    let integers = if !variable && !eager {
+    let batch = if variable || eager {
+        None
+    } else if plan.group_keys.is_empty() {
+        floats::Whole::bind(plan, store.col_types(), &fold, env.exec.paths.as_deref())
+            .map(Batch::Float)
+    } else {
         integer_groups::IntegerGroups::bind(
             plan,
             store.col_types(),
             &fold,
             env.exec.paths.as_deref(),
         )
-    } else {
-        None
+        .map(Batch::Group)
     };
-    let packed = integers.is_some();
+    let packed = batch.is_some();
     let Some(survivors) = scan_leaves(
         &mut fold,
         store,
@@ -1748,7 +1766,7 @@ pub(crate) fn direct(
         false,
         variable.then_some(mask),
         eager.then_some(mask),
-        integers,
+        batch,
         meter,
     )?
     else {

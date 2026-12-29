@@ -279,6 +279,68 @@ SELECT sum(lane_scale(id,w)),sum(lane_ratio(x,x)) FROM slots WHERE id<516
 133895
 514
 
+# The compacted result and the stored columns have different NULL maps.
+# Count and reduce exactly once across two full batches and a tail.
+# max_cost: 50000
+query IRRRRR nosort
+SELECT count(lane_ratio(x,y)),sum(lane_ratio(x,y)),avg(lane_ratio(x,y)),min(lane_ratio(x,y)),max(lane_ratio(x,y)),sum(lane_ratio(x,y)*y+x::f64) FROM slots WHERE id<516
+----
+513
+388
+0.7563352826510721
+0.75
+4
+1540
+
+# A callback fault must still be observed through an arithmetic operand
+# under COUNT, even when COUNT ultimately needs only nullness.
+# max_cost: 50000
+statement error 22012 division by zero
+SELECT count(lane_ratio(x,y)*y+x::f64) FROM slots
+
+# The callback is strict and skips the NULL numerator on row 513.
+# The independent right operand must still evaluate its zero divisor.
+# max_cost: 50000
+statement error 22012 division by zero
+SELECT count(lane_ratio(x,y)+(1::f64/y)) FROM slots WHERE id<516
+
+# Float extrema use SQL's total order, including a NaN in the first
+# position and both infinity signs. Each consumer starts a fresh state.
+statement ok
+CREATE TABLE specials(id i32 PRIMARY KEY, k i32, x f32, y f64)
+
+statement ok
+INSERT INTO specials VALUES (1,1,'NaN',2),(2,1,5,2),(3,2,'Infinity',1),(4,2,'-Infinity',1),(5,3,NULL,0)
+
+# max_cost: 2000
+query IRRR nosort
+SELECT count(lane_ratio(x,y)),sum(lane_ratio(x,y)),min(lane_ratio(x,y)),max(lane_ratio(x,y)) FROM specials
+----
+4
+NaN
+-Infinity
+NaN
+
+# max_cost: 2000
+query IIRRR nosort
+SELECT k,count(lane_ratio(x,y)),avg(lane_ratio(x,y)),min(lane_ratio(x,y)),max(lane_ratio(x,y)) FROM specials GROUP BY k ORDER BY k
+----
+1
+2
+NaN
+2.5
+NaN
+2
+2
+NaN
+-Infinity
+Infinity
+3
+0
+NULL
+NULL
+NULL
+
 # A NULL key can have a non-NULL first result. The second result
 # has different holes, and the last two rows revisit the first group.
 # max_cost: 50000
@@ -355,6 +417,29 @@ SELECT count(*),count(lane_scale(v,k)),sum(lane_scale(v,k)),sum(lane_ratio(x,d))
 3.5
 -512
 640
+
+# Rejected rows contain zero divisors. Reuse the same key and operand
+# across batches, including the callback on the right of a product.
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query IIRRR nosort
+SELECT k,count(lane_ratio(x,d)),sum(lane_ratio(x,d)),avg(lane_ratio(x,d)),sum(x::f64+d*lane_ratio(x,d)) FROM picked WHERE k<3 GROUP BY k ORDER BY k
+----
+0
+128
+384
+3
+768
+1
+128
+192
+1.5
+768
+2
+128
+768
+6
+768
 
 # Keep the declared type when a callback is also a group key. This
 # expression consumes both the bare result and a nested one.

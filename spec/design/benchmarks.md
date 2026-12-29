@@ -179,6 +179,14 @@ and negation. Keep the original SQL and callback charges, including
 work on repeated expressions. Equivalent results can have different
 costs when they involve different operations.
 
+Compare the original mixed-width division (`ratio`) with COUNT,
+filtered statistics over repeated operands, grouped sums and averages,
+and a composed multiply and add after the division. Use the same
+binary32 numerator and binary64 denominator on both sides of each pair.
+Keep the widening cast explicit in SQL. Check both the answers and
+direct consumption over the entire input. Report the original cases
+separately from the added pairs.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

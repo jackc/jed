@@ -585,6 +585,66 @@ test("whole folds consume compact answers without visiting individual results", 
   db.close();
 });
 
+test("floating folds consume ordered compact lanes without boxing extrema or composed operands", (t) => {
+  const take = t.mock.method(HostBatch.prototype, "takeFold");
+  const builder = Environment.builder();
+  builder.registerFunction({
+    name: "host_ratio",
+    argTypes: ["f32", "f64"],
+    result: "f64",
+    volatility: "immutable",
+    cost: 5n,
+    laneKernel: (_ctx, args, out) => {
+      const x = args[0] as Float32Array,
+        y = args[1] as Float64Array;
+      for (let i = 0; i < x.length; i++) (out as Float64Array)[i] = x[i]! / y[i]!;
+    },
+  });
+  const db = createMemoryDatabase({ environment: builder.build() });
+  const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE t(id i64 PRIMARY KEY, k i32, x f32, y f64)");
+    s.execute(
+      "INSERT INTO t SELECT g,g%5,CASE WHEN g%7<>0 THEN g::f32 END,CASE WHEN g%3<>0 THEN (g%11+1)::f64 END FROM generate_series(1,513) g",
+    );
+    s.execute("INSERT INTO t VALUES(514,1,'NaN',1),(515,2,'-0',1),(516,3,'Infinity',1)");
+    for (const sql of [
+      "SELECT count(f) FROM t",
+      "SELECT sum(f) FROM t",
+      "SELECT count(f),sum(f),avg(f),min(f),max(f) FROM t WHERE k<3",
+      "SELECT sum((f)*y+x::f64) FROM t WHERE k=4",
+      "SELECT k,sum(f),avg(f),min(f),max(f) FROM t GROUP BY k ORDER BY k",
+    ]) {
+      const run = (operand: string) => {
+        const rows = s.query(sql.replace(/\bf\b/g, operand), []);
+        const values = [...rows];
+        rows.close();
+        return { values, paths: rows.stats.paths };
+      };
+      const expected = run("x::f64/y");
+      const result = run("host_ratio(x,y)");
+      assert.deepEqual(result.values, expected.values, sql);
+      for (const { paths } of [expected, result]) {
+        const path = paths.find((p) => /^(aggregate|group)\/(typed|packed)$/.test(p.path));
+        assert.equal(path?.rows, 516n, sql);
+        assert.equal(path.materializedRows, 0n, sql);
+      }
+      assert.equal(take.mock.calls.length, 0, sql);
+    }
+    // COUNT checks the entire eager tree even when a strict call has
+    // no result to submit on the left.
+    s.execute("CREATE TABLE trap(id i64 PRIMARY KEY, x f32, y f64)");
+    s.execute("INSERT INTO trap VALUES(1,NULL,1)");
+    for (const lhs of ["host_ratio(x,y)", "x::f64/y"]) {
+      const sql = `SELECT count(${lhs}+y/(y-y)) FROM trap`;
+      assert.equal(errOf(() => oneVal(s, sql))?.code(), "22012");
+    }
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
 test("ordered reductions keep compact positions across groups and spill handover", (t) => {
   const calls: number[] = [];
   const builder = Environment.builder();

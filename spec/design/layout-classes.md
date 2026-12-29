@@ -496,6 +496,21 @@ operator already widens its input. Only an explicit cast node carries
 the additional charge ([float.md §2](float.md)). Keep the widened
 result separate from any use of the original bits.
 
+**Floating-point consumers.** A stored operand, a checked arithmetic
+result and a typed callback result can all feed the same aggregate
+state directly. Preserve the active rows, null bits and operand width
+at each step. Use the operator's resolved precision and check each
+operation for errors, even under COUNT. Do not contract multiply and
+add, reassociate the expression or turn division into multiplication
+by a reciprocal. A batch may share pure computations across consumers
+while charging each occurrence. Preserve callback invocation and
+charging rules. Fold each group's finite inputs in scan order and
+retain the special-value flags, rounding and total order specified in
+[float.md §§3,7](float.md). Separate partial sums change the answer.
+On a checked expression fault, only switch to ordered evaluation
+before applying a window's updates, or continue at the first
+unconsumed input. Keep the same budget checkpoints and spill handover.
+
 For eager arithmetic, evaluate both branches even if the first gives
 NULL. Evaluate a conditional alternative only on the positions reaching
 it. A constant whose evaluation could fail cannot raise an error at

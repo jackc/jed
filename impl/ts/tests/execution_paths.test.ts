@@ -377,6 +377,7 @@ test("typed floating groups agree with the ordinary spill path under both ceilin
     spilled.setWorkMem(1024);
     const packed = [
       "SELECT k,count(x),sum(x),avg(x),min(x),max(x),count(y),sum(y),avg(y),min(y),max(y) FROM r GROUP BY k ORDER BY k",
+      "SELECT k,count(x::f64+y),sum(x::f64+y),avg(x::f64+y),min(x::f64+y),max(x::f64+y) FROM r WHERE v<8 GROUP BY k ORDER BY k",
       "SELECT k,count(*),sum(x),avg(y),min(x),max(y),sum(v) FROM r WHERE v<3 GROUP BY k ORDER BY k",
       "SELECT k,max(y),count(x),min(y),avg(x),count(y),sum(x) FROM r WHERE id>=13 AND x>=-4.5::real GROUP BY k ORDER BY k",
     ];

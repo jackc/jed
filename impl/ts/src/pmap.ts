@@ -101,6 +101,9 @@ export interface PackedLeaf {
   ): boolean;
   // NULL bits in [first, end) of a bound fixed-width column.
   fixedNullCount(c: number, first: number, end: number): number;
+  // OR the bytes covering [first, end) into mask, including both edge
+  // bytes. The first requested bit is first % 8. Decline non-fixed columns.
+  mergeFixedNulls(c: number, first: number, end: number, mask: Uint8Array): boolean;
   // Same contract for one borrowed range. Use numSlot if this layout has no bound reader.
   bindNumSlot(c: number): ((i: number) => number) | undefined;
   // Borrow a plain IEEE column. Every bit pattern can be a value, so the

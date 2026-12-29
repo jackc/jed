@@ -36,6 +36,14 @@ func (b *operandBatch) bindFloatPair(e *rExpr, out *batchColumn, inputs map[floa
 	args := [2]*rExpr{e.lhs, e.rhs}
 	var src [2]*floatOperandInput
 	for i, arg := range args {
+		// A widening cast and a mixed-width operator use the same
+		// decoder. Only an explicit cast owes an extra operator.
+		if arg.kind == reCast && arg.kreg == nil && arg.castElem == nil &&
+			arg.result.isClass(layoutFloat64) && width == 8 && arg.operand.kind == reColumn {
+			arg = arg.operand
+			args[i] = arg
+			charge += costs.OperatorEval
+		}
 		if arg.kind == reColumn {
 			t := &b.types[arg.index]
 			if !leafFloatType(t) || t.Scalar.classBodyWidth() > width {

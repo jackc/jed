@@ -36990,12 +36990,11 @@ export class Engine {
               const end = Math.min(last + 1, i + 256 - (visited & 255), selected ? selectionEnd : last + 1);
               nextBatch = end;
               const size = end - i;
-              if ((reduction.kind === "ordered" || safeLaneSums(whole, size)) &&
+              if ((reduction.kind === "ordered" ? reduction.start(n.packed, i) : safeLaneSums(whole, size)) &&
                   (!reduction.fill || reduction.fill(i, end, at!, env, meter, n.packed, selected))) {
                 const before = nsurv;
                 let used = size;
                 if (reduction.kind === "ordered") {
-                  reduction.start(n.packed, i);
                   used = consumeOrdered(reduction, size, selected, selected ? i - selected.first : 0, charges);
                 } else {
                   let kept = size;
@@ -59004,7 +59003,10 @@ function foldNumberLane(a: Acc, lane: FoldLane, meter: Meter, spec: AggSpec, cha
       let best = values[0]!;
       for (let i = 1; i < n; i++) {
         const x = values[i]!;
-        if (min ? x < best : x > best) best = x;
+        if (spec.floatWidth) {
+          const cmp = floatTotalCmp(x as number, best as number);
+          if (min ? cmp < 0 : cmp > 0) best = x;
+        } else if (min ? x < best : x > best) best = x;
       }
       foldNumber(a, best, meter, spec, charges);
       break;
@@ -59014,7 +59016,7 @@ function foldNumberLane(a: Acc, lane: FoldLane, meter: Meter, spec: AggSpec, cha
   }
 }
 
-// Direct callbacks and composed integer expressions share the normal
+// Direct callbacks and composed numeric expressions share the normal
 // accumulator updates. A composed expression may yield SQL NULL.
 export function foldNumber(a: Acc, x: bigint | number | null, m: Meter, spec: AggSpec, charges?: FoldCharges): void {
   if (x === null) return;
@@ -59035,8 +59037,16 @@ export function foldNumber(a: Acc, x: bigint | number | null, m: Meter, spec: Ag
       break;
     case "min":
     case "max": {
-      // Only class-order integer extrema bind here. Retain a typed value
-      // for the winner, including when this state is later spilled.
+      // Retain the first winner (including signed zeros) in spillable form.
+      if (spec.floatWidth) {
+        if (a.cur !== null) {
+          if (!charges?.active) m.guard();
+          const cmp = floatTotalCmp(x as number, (a.cur as { value: number }).value);
+          if (a.plan === "min" ? cmp >= 0 : cmp <= 0) return;
+        }
+        a.cur = spec.floatWidth === "f32" ? float32Value(x as number) : float64Value(x as number);
+        break;
+      }
       if (a.cur !== null) {
         if (!charges?.active) m.guard();
         const cur = (a.cur as { int: bigint }).int;
@@ -61005,7 +61015,7 @@ export function resolveAggregate(
     plan,
     operand,
     integerResult: result.kind === "host" && result.t.isInt ? result.t : undefined,
-    floatWidth,
+    floatWidth: (plan === "min" || plan === "max") && result.kind === "float" ? result.ty : floatWidth,
     distinct: e.distinct,
     filter,
     order,

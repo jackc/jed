@@ -762,7 +762,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   explicit widening on either side to implicit promotion.
   **host_fold** compares ordinary, FILTER and typed callback inputs to
   bounded reductions. Include signed remainders, independently nullable
-  operands and selected rows spanning multiple checkpoints.
+  operands and selected rows spanning multiple checkpoints. Compare
+  mixed-width division in SQL and a strict floating-point callback,
+  both on its own and inside arithmetic. Check filtered statistics and
+  grouped sums and averages against an independent power-of-two fixture.
   **grouped_fold** — the bounded-spill aggregate folding its resident group state map in place
   ([memory.md §6.6.2](memory.md)): multi-key `GROUP BY` queries with count/sum/min/max, a growing
   decimal sum, `DISTINCT`, `FILTER`, `HAVING`, and a `WHERE`, against correlated scalar subqueries over

@@ -47,7 +47,7 @@ func (b *hostBatch) foldBound(specs []aggSpec, types []colType, keys []int, filt
 // Start after the prefetch, never across a refill or scan checkpoint.
 // A disabled slot can invoke host code, so it cannot be in this run.
 func (r *hostFoldRun) start(b *hostBatch, row, visited int, m *costMeter) {
-	if r.bound == 0 || b.filter != nil && !b.filter.bound {
+	if r.bound == 0 || b.windowOnly || b.filter != nil && !b.filter.bound {
 		return
 	}
 	end := row + typedBatchRows - (visited-1)%typedBatchRows
@@ -175,6 +175,12 @@ func (s *hostBatchSlot) reduceLane(accs []*acc, m *costMeter, fold *int64) error
 	case planCount:
 		a.count += int64(count)
 		return nil
+	case planSumFloat64, planAvgFloat64:
+		// Present results are already compact and in scan order.
+		if s.typed.laneResult.class == layoutFloat64 {
+			addFloatRun[float64](a.floatSum, s.lanes.out.Float64[:count])
+			return nil
+		}
 	case planSumDecimal, planAvg:
 		var units int64
 		for i := range count {
@@ -377,7 +383,9 @@ func (out *hostFoldOutput) fold(a *acc, n *pnode, row int, m *costMeter, run *in
 		}
 		x, host = slot.integer(k), f.result.host
 	} else {
-		if out.root == nil {
+		if out.root == nil || out.root.node.result.IsFloat() {
+			// A floating expression that declined a whole window needs
+			// ordered SQL evaluation over its still-live call slots.
 			return false, nil
 		}
 		// A strict NULL, deferred argument or abandoned prefetch requires

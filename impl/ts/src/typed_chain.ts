@@ -18,7 +18,13 @@ import {
   type DecimalOp,
 } from "./pipeline_decimal.ts";
 import type { CteBuffer, MixedLane, FloatLane } from "./integer_cte.ts";
-import { floatProjection, FloatTotals, floatTest, type FloatOp } from "./pipeline_float.ts";
+import {
+  floatProjection,
+  FloatTotals,
+  floatTest,
+  type FloatBind,
+  type FloatOp,
+} from "./pipeline_float.ts";
 import {
   IntegerInputs,
   integerComparison,
@@ -52,7 +58,7 @@ type Owned = Exclude<CteBuffer, Row[]>;
 export type ChainSource = { store: TableStore; bound?: KeyBound } | { data: Owned };
 type Slots = (Float64Array | undefined)[];
 type DecimalSlots = (DecimalSlot | undefined)[];
-export type Word = { kind: "bool" | "f32" | "f64"; value: number | null };
+export type Word = { kind: "bool" | "f32" | "f64"; value: number | null; packed?: FloatBind };
 type TextSlots = (TextSlot | undefined)[];
 // Aggregate columns are indexed by group creation order. Only the
 // first use of a shared decimal or float slot owns its growth and transitions.
@@ -409,7 +415,7 @@ function bindProject(
         words[c] = prev;
         continue;
       }
-      const word: Word = { kind: f.width, value: null };
+      const word: Word = { kind: f.width, value: null, packed: f.packed };
       words[c] = word;
       projections.set(f.key, word);
       ops.push((node, j) => {
@@ -1062,7 +1068,7 @@ export function* typedChainSteps(
       const stage = stages[0]!;
       const n = integers.batch(node, node.packed, first, end, stage.pass, meter, replaceExact);
       if (n < 0 || !addDecimalWork(dynamic)) return false;
-      meter.paths?.record("group/packed", end - first, 0);
+      meter.paths?.record(keys.length ? "group/packed" : "aggregate/typed", end - first, 0);
       const scan = BigInt(end - first) * COSTS.storageRowRead;
       const filter = integers.filterCost ?? dynamic.units + BigInt(end - first) * stage.testCost;
       kept += n;

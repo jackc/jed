@@ -762,13 +762,7 @@ func (a *floatSumAcc) addNumber(f float64) {
 	a.count++
 	// One exponent test covers infinities and every NaN payload.
 	if math.Float64bits(f)&math.MaxInt64 >= 0x7ff0000000000000 {
-		if math.IsNaN(f) {
-			a.sawNaN = true
-		} else if f > 0 {
-			a.sawPosInf = true
-		} else {
-			a.sawNegInf = true
-		}
+		a.markSpecial(f)
 		return
 	}
 	x := canonicalizeFloat64(f)
@@ -778,6 +772,31 @@ func (a *floatSumAcc) addNumber(f float64) {
 	} else {
 		a.total += x
 	}
+}
+
+func (a *floatSumAcc) markSpecial(f float64) {
+	if math.IsNaN(f) {
+		a.sawNaN = true
+	} else if f > 0 {
+		a.sawPosInf = true
+	} else {
+		a.sawNegInf = true
+	}
+}
+
+// Retain the running total at the declared width through a dense run.
+// Never add a separately accumulated partial sum to an earlier prefix.
+func addFloatRun[T float32 | float64](a *floatSumAcc, values []float64) {
+	total := T(a.total)
+	for _, v := range values {
+		if math.Float64bits(v)&math.MaxInt64 >= 0x7ff0000000000000 {
+			a.markSpecial(v)
+			continue
+		}
+		total += T(canonicalizeFloat64(v))
+	}
+	a.total = float64(total)
+	a.count += int64(len(values))
 }
 
 // Both dense results and row accumulators resolve special values,

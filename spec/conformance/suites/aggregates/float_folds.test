@@ -1,0 +1,113 @@
+# Keep the division, not just its null mask, live under every consumer.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.order_by, expr.arithmetic, expr.nullif, cast.explicit, cast.string_literal, types.i32, types.f32, types.f64, null.three_valued, resource.cost_limit, resource.query_memory, error.division_by_zero, error.overflow_trap
+
+statement ok
+CREATE TABLE readings(id integer PRIMARY KEY, k integer, x real, y double precision)
+
+statement ok
+INSERT INTO readings SELECT g,g%3,nullif(g%11,0)::real,nullif(g%4,0)::double precision FROM generate_series(1,771) g
+
+statement ok
+INSERT INTO readings VALUES (772,NULL,NULL,0),(773,NULL,0,NULL),(774,3,1,0)
+
+# Repeated consumers, a partial final window, two NULL maps and a
+# rejected divisor. A NULL key can have no contributing values.
+# max_cost: 50000
+# max_query_memory_bytes: 1048576
+query IIRRRRR nosort
+SELECT k,count(x::double precision/y),sum(x::double precision/y),avg(x::double precision/y),min(x::double precision/y),max(x::double precision/y),sum((x::double precision/y)*y+x::double precision) FROM readings WHERE id<774 GROUP BY k ORDER BY k
+----
+0
+175
+584.8333333333333
+3.3419047619047615
+0.3333333333333333
+10
+1928
+1
+176
+592.8333333333334
+3.3683712121212124
+0.3333333333333333
+10
+1924
+2
+175
+591.1666666666666
+3.378095238095238
+0.3333333333333333
+10
+1926
+NULL
+0
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# max_cost: 50000
+query IRRRR nosort
+SELECT count(x::double precision/y),sum(x::double precision/y),avg(x::double precision/y),min(x::double precision/y),max(x::double precision/y) FROM readings WHERE k<2
+----
+351
+1177.6666666666665
+3.3551756885090214
+0.3333333333333333
+10
+
+# max_cost: 50000
+statement error 22012
+SELECT count(x::double precision/y) FROM readings
+
+statement ok
+CREATE TABLE special(id integer PRIMARY KEY, k integer, x real, y double precision)
+
+statement ok
+INSERT INTO special VALUES (1,1,16777216,1),(2,1,1,1),(3,1,-16777216,1),(4,2,'Infinity',2),(5,2,'-Infinity',2),(6,2,123,1),(7,3,'NaN',1),(8,3,1,2),(9,4,NULL,0),(10,4,3,NULL)
+
+# Round each addition at its own width. Preserve NaN ordering, both
+# infinity signs and groups containing only absent values.
+# max_cost: 2000
+query IIRRRRR nosort
+SELECT k,count(x::double precision/y),sum(x+0::real),sum(x::double precision/y),avg(x::double precision/y),min(x::double precision/y),max(x::double precision/y) FROM special GROUP BY k ORDER BY k
+----
+1
+3
+0
+1
+0.3333333333333333
+-16777216
+16777216
+2
+3
+NaN
+NaN
+NaN
+-Infinity
+Infinity
+3
+2
+NaN
+NaN
+NaN
+0.5
+NaN
+4
+0
+3
+NULL
+NULL
+NULL
+NULL
+
+statement ok
+INSERT INTO special VALUES (11,5,1,1e-320),(12,5,1e-30,1e300)
+
+# max_cost: 2000
+statement error 22003
+SELECT count(x::double precision/y) FROM special WHERE id=11
+
+# max_cost: 2000
+statement error 22003
+SELECT count(x::double precision/y) FROM special WHERE id=12

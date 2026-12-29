@@ -33,10 +33,11 @@ import {
 import { HostContext } from "./host_context.ts";
 import { HostLaneScratch, laneResultValue } from "./host_lane.ts";
 import { integerColumn, numberOp, NULL_INTEGER } from "./integer_pipeline.ts";
+import { floatProjection, type FloatBind, type FloatRead } from "./pipeline_float.ts";
 import type { PackedLeaf } from "./pmap.ts";
 import type { FoldSelection } from "./span_filter.ts";
 import type { Row } from "./storage.ts";
-import { inRange, isInteger, minOf, maxOf } from "./types.ts";
+import { inRange, isInteger, isFloat, minOf, maxOf } from "./types.ts";
 import { overflow } from "./store.ts";
 import type { Value } from "./value.ts";
 
@@ -152,12 +153,20 @@ function numericOperand(call: HostFuncNode, spec?: AggSpec): boolean {
   if (c === "int16" || c === "int32" || c === "int64") return !spec || integerAccumulator(spec);
   if (!spec) return false;
   if (c === "float32" || c === "float64")
-    return (
-      spec.plan === "count" ||
-      (typeof result === "string" && (spec.plan === "sumFloat" || spec.plan === "avgFloat"))
-    );
+    return spec.plan === "count" || (typeof result === "string" && floatAccumulator(spec));
   return c === "bool" && spec.plan === "count";
 }
+
+function floatAccumulator(spec: AggSpec): boolean {
+  return (
+    spec.plan === "count" ||
+    spec.plan === "sumFloat" ||
+    spec.plan === "avgFloat" ||
+    ((spec.plan === "min" || spec.plan === "max") && !!spec.floatWidth)
+  );
+}
+
+type FloatPrograms = Map<RExpr, { packed: FloatBind; slots: number }>;
 
 function integerAccumulator(spec: AggSpec): boolean {
   if (spec.plan === "min" || spec.plan === "max") {
@@ -172,7 +181,7 @@ function integerAccumulator(spec: AggSpec): boolean {
   );
 }
 
-// A checked integer tree over packed inputs. Calls, when present, are
+// A checked numeric tree over packed inputs. Calls, when present, are
 // compact typed lanes supplied by the prefetcher. An ordinary expression
 // needs no registration or gather. Both feed the same ordered consumer.
 export function bindOrderedFold(
@@ -181,18 +190,19 @@ export function bindOrderedFold(
   params: Value[],
   key: number | undefined,
   filter: bigint,
-  callbacks?: { slots: Slot[]; charges: FoldCharges },
+  callbacks?: { slots: Slot[]; charges: FoldCharges; floats?: FloatPrograms },
 ) {
   let leaf: PackedLeaf;
   let first = 0;
   const columns = new Map<number, WindowRead>();
-  const binders: ((leaf: PackedLeaf) => void)[] = [];
+  const binders: ((leaf: PackedLeaf) => boolean)[] = [];
   const column = (c: number): WindowRead => {
     const cached = columns.get(c);
     if (cached) return cached;
     let read: ((row: number) => number) | undefined;
     binders.push((p) => {
       read = p.bindNumSlot(c);
+      return true;
     });
     const get = (offset: number) => {
       const i = first + offset;
@@ -325,6 +335,17 @@ export function bindOrderedFold(
   const reads: WindowRead[] = [];
   for (const spec of specs) {
     if (!spec.operand || (!callbacks && !integerAccumulator(spec))) return;
+    const projection = callbacks?.floats?.get(spec.operand);
+    if (projection) {
+      next += projection.slots;
+      let read: FloatRead | undefined;
+      binders.push((p) => {
+        read = projection.packed(p);
+        return !!read;
+      });
+      reads.push((offset) => read!(first + offset));
+      continue;
+    }
     remaining = 64;
     const read = bind(spec.operand);
     if (!read) return;
@@ -337,11 +358,15 @@ export function bindOrderedFold(
   if (limit > BigInt(Number.MAX_SAFE_INTEGER)) return;
   const charges = callbacks?.charges ?? new FoldCharges(limit, filter);
   const group = key === undefined ? undefined : column(key);
+  let ready = false;
   const start = (p: PackedLeaf, row: number) => {
     first = row;
-    if (leaf === p) return;
+    if (leaf === p) return ready;
     leaf = p;
-    for (const bind of binders) bind(p);
+    ready = false;
+    for (const bind of binders) if (!bind(p)) return false;
+    ready = true;
+    return true;
   };
   return { kind: "ordered" as const, start, reads, group, charges, fill: undefined };
 }
@@ -441,6 +466,7 @@ export class HostBatch {
   private readonly slots: Slot[];
   private readonly registry: HostFunctions;
   private arithmeticCost = 0n;
+  private floatPrograms?: FloatPrograms;
   private charges?: FoldCharges;
   private composed?: Map<
     RExpr,
@@ -483,6 +509,14 @@ export class HostBatch {
         slot.lanes.numeric = { answered: 0 };
       else if (
         slot &&
+        floatAccumulator(s) &&
+        ((s.operand.kind === "arith" && isFloat(s.operand.result)) ||
+          (s.operand.kind === "cast" && isFloat(s.operand.target)))
+      ) {
+        batch ??= new HostBatch(slots, registry);
+        batch.bindFloat(s.operand, slots.slice(next), types);
+      } else if (
+        slot &&
         integerAccumulator(s) &&
         (s.operand.kind === "arith" || s.operand.kind === "neg")
       ) {
@@ -504,7 +538,7 @@ export class HostBatch {
       if (!e) continue;
       if (e.kind === "hostFunc" && this.slots.some((s) => s.node === e && s.lanes.numeric))
         bound += e.fn.cost;
-      else if (!this.composed?.has(e)) return;
+      else if (!this.composed?.has(e) && !this.floatPrograms?.has(e)) return;
       if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
     }
     const window = (bound + filter) * BigInt(FOLD_BATCH_ROWS);
@@ -552,10 +586,11 @@ export class HostBatch {
       }
       return true;
     };
-    if (key !== undefined || this.composed) {
+    if (key !== undefined || this.composed || this.floatPrograms) {
       const window = bindOrderedFold(specs, types, params, key, 0n, {
         slots: this.slots,
         charges: this.charges,
+        floats: this.floatPrograms,
       });
       return window && { ...window, fill };
     }
@@ -676,6 +711,31 @@ export class HostBatch {
     // A missing slot may require ordinary evaluation, including I/O.
     if (result === undefined) this.charges?.flush(m);
     return result;
+  }
+
+  // Use the ordinary checked floating tree, with a distinct compact
+  // output lane at each eligible call. Only a complete gather can run it.
+  private bindFloat(root: RExpr, calls: Slot[], types: ColType[]): void {
+    let next = 0;
+    const projection = floatProjection(root, { types }, undefined, 6, {
+      bind: (node) => {
+        const slot = calls[next++];
+        if (!slot || slot.node !== node) return;
+        return (i) => {
+          this.charges!.pending += slot.foldPrice;
+          const pos = slot.member[i - slot.base]!;
+          return pos < 0 ? null : (slot.lanes.numeric!.values![pos]! as number);
+        };
+      },
+      charge: (units) => {
+        this.charges!.pending += units;
+      },
+    });
+    if (!projection?.packed || next !== calls.length) return;
+    this.arithmeticCost += projection.cost;
+    for (const slot of calls) slot.lanes.numeric = { answered: 0 };
+    this.floatPrograms ??= new Map();
+    this.floatPrograms.set(root, { packed: projection.packed, slots: calls.length });
   }
 
   // Bind a small expression tree once. Each call has its own prefetched

@@ -9540,6 +9540,43 @@ def gen_host_fold(seed)
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "I", "SELECT sum(id) FROM readings GROUP BY #{key} ORDER BY sum(id)", sums)
   end
+  # Power-of-two divisors make each quotient and sum exact. Rejected
+  # rows have a zero divisor. Surviving rows have independent NULLs
+  # and one group that accepts no inputs at all.
+  stmt(out, "CREATE TABLE ratios(id i32 PRIMARY KEY, k i32, x f32, y f64, keep bool)")
+  samples = Array.new(821) do |id|
+    k = [nil, -1, 0, 1, 2].sample(random: rng)
+    x = k == 2 || rng.rand(7).zero? ? nil : rng.rand(-64..64)
+    keep = rng.rand(5) != 0
+    y = keep ? [nil, -8, -2, 1, 2, 4].sample(random: rng) : 0
+    [id, k, x, y, keep]
+  end
+  samples.each_slice(128) do |chunk|
+    tuples = chunk.map { |row| "(#{row.map { |v| v.nil? ? 'NULL' : v }.join(',')})" }
+    stmt(out, "INSERT INTO ratios VALUES #{tuples.join(',')}")
+  end
+  kept = samples.select(&:last)
+  [false, true].each do |grouped|
+    groups = kept.group_by { |r| r[1] if grouped }
+    answers = groups.keys.sort_by { |k| [k.nil? ? 1 : 0, k] }.flat_map do |k|
+      inputs = groups[k].select { |_, _, x, y, _| x && y }
+      ratios = inputs.map { |_, _, x, y, _| x.fdiv(y) }
+      # (x / y) * y + x with exact intermediates.
+      total = inputs.empty? ? nil : inputs.sum { |r| 2 * r[2] }
+      sum = ratios.empty? ? nil : ratios.sum
+      values = [ratios.size, sum, sum&.fdiv(ratios.size), *ratios.minmax, total]
+      values.unshift(k) if grouped
+      values.map { |v| v.nil? ? "NULL" : v.to_s }
+    end
+    [["x::f64/y", ""], ["lane_ratio(x,y)", ""], ["x/y", " FILTER (WHERE TRUE)"]].each do |ratio, filter|
+      aggs = %w[count sum avg min max].map { |op| "#{op}(#{ratio})#{filter}" }
+      aggs << "sum((#{ratio})*y+x::f64)#{filter}"
+      sql = "SELECT #{grouped ? 'k,' : ''}#{aggs.join(',')} FROM ratios WHERE keep"
+      sql += " GROUP BY k ORDER BY k" if grouped
+      out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+      q(out, grouped ? "IIRRRRR" : "IRRRRR", sql, answers)
+    end
+  end
   out.join("\n") + "\n"
 end
 

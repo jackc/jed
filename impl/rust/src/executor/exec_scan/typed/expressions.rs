@@ -4,8 +4,8 @@
 use super::*;
 use pipeline::IntegerInput;
 
-const ROWS: usize = 256;
-const SLOTS: usize = 64;
+pub(super) const ROWS: usize = 256;
+pub(super) const SLOTS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {

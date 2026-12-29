@@ -3,6 +3,8 @@
 import type { ColType } from "./catalog.ts";
 import { bindSelection, decodeWindow } from "./integer_selection.ts";
 import type { Meter } from "./cost.ts";
+import { EngineError } from "./errors.ts";
+import type { FloatBind } from "./pipeline_float.ts";
 import type { SelectPlan, RExpr } from "./executor.ts";
 import { narrowSlot } from "./format.ts";
 import {
@@ -267,11 +269,12 @@ function keyWindow(
 
 class IntegerGroups {
   private readonly decoded = new Float64Array(INTEGER_BATCH);
-  readonly recent = new Uint32Array(4096);
+  readonly recent: Uint32Array;
   readonly rows = new Uint8Array(INTEGER_BATCH);
   readonly ids = new Uint32Array(INTEGER_BATCH);
   readonly inputs: Input[] = [];
-  readonly floats: { col: number; totals: FloatFold["totals"] }[] = [];
+  readonly floats: { bind: FloatBind; totals: FloatFold["totals"]; values?: (number | null)[] }[] =
+    [];
   readonly stars: Fold[] = [];
   pair?: KeyPart;
   cases?: CaseInputs;
@@ -281,12 +284,13 @@ class IntegerGroups {
   filter: ReturnType<typeof bindSelection> = null;
   filterCost: bigint | null = null;
 
-  private readonly key: KeyPart;
+  private readonly key: KeyPart | null;
   private readonly groups: GroupIndex;
   private readonly create: () => number;
 
-  constructor(key: KeyPart, groups: GroupIndex, create: () => number) {
+  constructor(key: KeyPart | null, groups: GroupIndex, create: () => number) {
     this.key = key;
+    this.recent = new Uint32Array(key ? 4096 : 0);
     this.groups = groups;
     this.create = create;
   }
@@ -294,7 +298,7 @@ class IntegerGroups {
   // The selected window may already hold a key column. Otherwise keyWindow
   // filled its own scratch, once even when both parts use the same column.
   private keyValues(c: number) {
-    if (c === this.key.col) return this.key.values;
+    if (c === this.key?.col) return this.key.values;
     if (c === this.pair?.col) return this.pair.values;
     return this.cases?.sources.get(c)?.values;
   }
@@ -309,7 +313,6 @@ class IntegerGroups {
     replace: (delta: number) => boolean,
   ) {
     const { key, pair, groups, recent, ids } = this;
-    const { keys, slot } = key;
     this.filterCost = null;
     let kept = this.filter ? this.filter.select(packed, first, end, meter) : -1;
     const cached = kept >= 0 ? this.filter : null;
@@ -329,6 +332,21 @@ class IntegerGroups {
     this.decimalWork = 0;
     if (this.cases) this.cases.cost = 0n;
     if (!kept) return 0;
+    // Check every selected expression before mutating any state. An
+    // arithmetic fault leaves error ordering to the ordinary consumer.
+    for (const { bind, values } of this.floats) {
+      if (!values) continue;
+      const read = bind(packed);
+      if (!read) return -1;
+      try {
+        for (let j = 0; j < kept; j++) values[j] = read(first + rows[j]!);
+      } catch (error) {
+        if (error instanceof EngineError) return -1;
+        throw error;
+      }
+    }
+    if (!key) return this.foldFloats(packed, first, rows, kept);
+    const { keys, slot } = key;
     const dense = kept * 2 >= end - first;
     const left =
       cached?.inputs.get(key.col) ?? keyWindow(key, packed, first, end, rows, kept, meter);
@@ -421,16 +439,7 @@ class IntegerGroups {
       const values = star.values;
       for (let j = 0; j < kept; j++) values[ids[j]!]!++;
     }
-    // Reuse the selected positions and group ordinals for every float
-    // column. Keep the original scan order even when a key repeats.
-    for (const { col, totals } of this.floats) {
-      const read = packed.bindFloatSlot(col, totals.width);
-      if (!read) return -1;
-      for (let j = 0; j < kept; j++) {
-        const x = read(first + rows[j]!);
-        if (x !== null) totals.add(ids[j]!, x);
-      }
-    }
+    if (this.floats.length && this.foldFloats(packed, first, rows, kept) < 0) return -1;
     for (const input of this.inputs) {
       const c = input.col;
       let saved = cached?.inputs.get(c) ?? this.keyValues(c) ?? input.saved;
@@ -455,6 +464,28 @@ class IntegerGroups {
     }
     return kept;
   }
+
+  // The ungrouped fold has one pre-admitted group and zero-filled
+  // ordinals. In both cases the running totals retain scan order.
+  private foldFloats(p: PackedLeaf, first: number, rows: Uint8Array, kept: number) {
+    const ids = this.ids;
+    for (const { bind, totals, values } of this.floats) {
+      if (values) {
+        for (let j = 0; j < kept; j++) {
+          const x = values[j]!;
+          if (x !== null) totals.add(ids[j]!, x);
+        }
+      } else {
+        const read = bind(p);
+        if (!read) return -1;
+        for (let j = 0; j < kept; j++) {
+          const x = read(first + rows[j]!);
+          if (x !== null) totals.add(ids[j]!, x);
+        }
+      }
+    }
+    return kept;
+  }
 }
 
 export function bindIntegerGroups(
@@ -465,7 +496,8 @@ export function bindIntegerGroups(
   slots: (Float64Array | undefined)[],
   create: () => number,
 ) {
-  if (plan.groupKeys.length < 1 || plan.groupKeys.length > 2) return null;
+  if (plan.groupKeys.length > 2) return null;
+  if (!plan.groupKeys.length && !folds.every((f) => f.kind === "float")) return null;
   const integer = (col: number) => integerColumn(types[col]);
   const columns = groups.columns();
   let cases: CaseInputs | undefined;
@@ -510,8 +542,8 @@ export function bindIntegerGroups(
       ? { col, keys, slot, bucket, values: new Float64Array(INTEGER_BATCH) }
       : null;
   }
-  const key = bindKey(0);
-  if (!key) return null;
+  const key = plan.groupKeys.length ? bindKey(0) : null;
+  if (plan.groupKeys.length && !key) return null;
   const result = new IntegerGroups(key, groups, create);
   if (plan.groupKeys.length === 2) {
     const pair = bindKey(1);
@@ -523,8 +555,17 @@ export function bindIntegerGroups(
     const f = folds[i]!;
     if (f.kind === "float") {
       const operand = plan.aggSpecs[i]!.operand;
-      if (operand?.kind !== "column") return null;
-      if (f.first) result.floats.push({ col: operand.index, totals: f.totals });
+      const bind = f.word.packed;
+      if (!bind || !operand) return null;
+      if (f.first) {
+        const direct = operand.kind === "column";
+        if (!direct && ++windows > MAX_EXACT_WINDOWS) return null;
+        result.floats.push({
+          bind,
+          totals: f.totals,
+          values: direct ? undefined : new Array(INTEGER_BATCH),
+        });
+      }
       continue;
     }
     if (f.kind === "numeric") {

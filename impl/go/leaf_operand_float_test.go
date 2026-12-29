@@ -99,7 +99,7 @@ func TestLeafFloatOperandEdges(t *testing.T) {
 func TestLeafFloatOperandPreflight(t *testing.T) {
 	s := laneSession(t, "", []string{"CREATE TABLE r(a f32,b f32,x f64,y f64)"})
 	db := s.engine
-	stmt, err := db.parse("SELECT sum(a*b), avg(a*b), min(a*b), max(a*b), sum(x*y), sum(a*y), sum(x+b), sum(x/2.0::f64), sum(y) FROM r WHERE y>0")
+	stmt, err := db.parse("SELECT sum(a*b), avg(a*b), min(a*b), max(a*b), sum(x*y), sum(a*y), sum(x+b), sum(x/2.0::f64), sum(y), sum(a::f64*y), sum(x+b::f64) FROM r WHERE y>0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,8 @@ func TestLeafFloatOperandPreflight(t *testing.T) {
 	if !ok || fold.operands == nil {
 		t.Fatal("did not bind")
 	}
-	if b := fold.operands; len(b.floatPairs) != 5 || len(b.floatSources) != 6 || len(b.slots) != 0 {
+	// The explicit casts add two operators and reuse the wide inputs.
+	if b := fold.operands; len(b.floatPairs) != 7 || len(b.floatSources) != 6 || len(b.slots) != 0 {
 		t.Fatalf("pairs %d sources %d general %d", len(b.floatPairs), len(b.floatSources), len(b.slots))
 	}
 	l := &paxLeaf{n: 512}
@@ -148,7 +149,7 @@ func TestLeafFloatOperandPreflight(t *testing.T) {
 			t.Fatalf("reordered sum %d: %+v", j, got)
 		}
 	}
-	if a[5].floatSum.total != 4 {
+	if a[5].floatSum.total != 4 || *a[9].floatSum != *a[5].floatSum || *a[10].floatSum != *a[6].floatSum {
 		t.Fatal("mixed product accumulated at wrong width")
 	}
 	before := m.Accrued

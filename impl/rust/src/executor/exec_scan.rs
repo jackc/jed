@@ -4608,18 +4608,28 @@ impl Engine {
                 None
             };
             let direct = !spillable && window.can_reduce(&whole);
-            let mut integers =
-                if !spillable && !direct && (program.is_some() || arithmetic.is_some()) {
-                    typed::IntegerWindow::bind(
-                        plan,
-                        &gset.key_cols,
-                        col_types,
-                        arithmetic.as_deref(),
-                        self.session.work_mem,
-                    )
-                } else {
-                    None
-                };
+            let mut floats = if !spillable && !direct {
+                host.as_ref().and_then(|batch| {
+                    typed::FloatWindow::bind(plan, col_types, &gset.key_cols, batch, self)
+                })
+            } else {
+                None
+            };
+            let mut integers = if !spillable
+                && !direct
+                && floats.is_none()
+                && (program.is_some() || arithmetic.is_some())
+            {
+                typed::IntegerWindow::bind(
+                    plan,
+                    &gset.key_cols,
+                    col_types,
+                    arithmetic.as_deref(),
+                    self.session.work_mem,
+                )
+            } else {
+                None
+            };
             let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if window.pending.is_some()
@@ -4683,11 +4693,15 @@ impl Engine {
                 }
                 let keep = selection_base.map(|first| &selected[i - first..stop - first]);
                 if visited >= retry_at
-                    && (direct || integers.is_some())
+                    && (direct || integers.is_some() || floats.is_some())
                     && node.packed.is_some()
                     && table.as_ref().is_none_or(|t| t.spilled.is_none())
                     && (span.is_none() || keep.is_some())
-                    && window.admits(stop - i, filter_units, meter)
+                    && floats.as_ref().map_or(&window, |f| &f.charges).admits(
+                        stop - i,
+                        filter_units,
+                        meter,
+                    )
                 {
                     let n = stop - i;
                     let kept = keep.map_or(n, |bits| bits.iter().filter(|&&b| b).count());
@@ -4698,7 +4712,11 @@ impl Engine {
                             batch.set_leaf_row(visited, node, i..stop, keep, env, meter);
                             batch.covers_window(visited, n)
                                 && (direct
-                                    || batch.integer_window(visited, env.exec.host_registry()))
+                                    || if let Some(fold) = &mut floats {
+                                        fold.prepare(node, i, visited, keep, kept)
+                                    } else {
+                                        batch.integer_window(visited, env.exec.host_registry())
+                                    })
                         } else {
                             program.as_mut().is_some_and(|p| {
                                 p.prepare(node, i..stop, keep, self.paths.as_deref())
@@ -4707,19 +4725,34 @@ impl Engine {
                         };
                         if !ready {
                             None
-                        } else if let Some(fold) = &mut integers {
+                        } else if direct {
+                            window.reduce(&mut whole, kept, meter)?
+                        } else {
                             let mut p = typed::Progress::default();
-                            let result = fold.fold(
-                                &window,
-                                program.as_ref(),
-                                node,
-                                i..stop,
-                                keep,
-                                table.as_mut(),
-                                &mut whole,
-                                meter,
-                                &mut p,
-                            );
+                            let result = if let Some(fold) = &mut floats {
+                                fold.fold(
+                                    node,
+                                    i..stop,
+                                    keep,
+                                    kept,
+                                    table.as_mut(),
+                                    &mut whole,
+                                    meter,
+                                    &mut p,
+                                )
+                            } else {
+                                integers.as_mut().expect("bound integer window").fold(
+                                    &window,
+                                    program.as_ref(),
+                                    node,
+                                    i..stop,
+                                    keep,
+                                    table.as_mut(),
+                                    &mut whole,
+                                    meter,
+                                    &mut p,
+                                )
+                            };
                             // Settle even a partial run before handing its
                             // suffix to spill or propagating a SQL error.
                             window.pending = Some(p.work + p.read as i64 * filter_units);
@@ -4732,10 +4765,6 @@ impl Engine {
                             result?;
                             meter.poll()?;
                             return Ok(p.read);
-                        } else if direct {
-                            window.reduce(&mut whole, kept, meter)?
-                        } else {
-                            None
                         }
                     };
                     if let Some(work) = work {

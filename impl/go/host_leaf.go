@@ -13,14 +13,25 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 	args := s.node.sargs
 	// A strict call needs the intersection of all columns' present rows.
 	// The common all-present case only needs a bitmap check per column.
+	// Produce compact positions in the same pass as the selection.
+	// Renumber only if a strict argument suppressed further rows.
 	rows := n
-	for i := range s.member {
-		s.member[i] = int32(i)
-		if filter != nil && !filter.selectedAt(first+i) {
-			s.member[i] = -1
-			rows--
+	if filter == nil {
+		for i := range s.member {
+			s.member[i] = int32(i)
+		}
+	} else {
+		rows = 0
+		for i := range s.member {
+			if filter.selectedAt(first + i) {
+				s.member[i] = int32(rows)
+				rows++
+			} else {
+				s.member[i] = -1
+			}
 		}
 	}
+	selected := rows
 	if strict {
 		for _, a := range args {
 			if a.kind != reColumn {
@@ -44,7 +55,7 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 	if rows == 0 {
 		return 0, true
 	}
-	if rows != n {
+	if rows != selected {
 		var dest int32
 		for i, m := range s.member {
 			if m >= 0 {
@@ -237,9 +248,15 @@ func (l *Lane) gatherNumeric(p *paxLeaf, r *paxRegion, class layoutClass, first 
 	case layoutInt64:
 		b.i64 = zeroed(l.Int64, n)
 	case layoutFloat32:
-		b.f32 = zeroed(l.Float32, n)
+		v := zeroed(l.Float32, n)
+		r.unpackReal(first, v)
+		l.Float32 = compactLane(v, member, rows, l.Nulls)
+		return true
 	case layoutFloat64:
-		b.f64 = zeroed(l.Float64, n)
+		v := zeroed(l.Float64, n)
+		r.unpackFloats(first, v)
+		l.Float64 = compactLane(v, member, rows, l.Nulls)
+		return true
 	default:
 		return false
 	}
@@ -247,8 +264,6 @@ func (l *Lane) gatherNumeric(p *paxLeaf, r *paxRegion, class layoutClass, first 
 	l.Int16 = compactLane(b.i16, member, rows, l.Nulls)
 	l.Int32 = compactLane(b.i32, member, rows, l.Nulls)
 	l.Int64 = compactLane(b.i64, member, rows, l.Nulls)
-	l.Float32 = compactLane(b.f32, member, rows, l.Nulls)
-	l.Float64 = compactLane(b.f64, member, rows, l.Nulls)
 	return true
 }
 
