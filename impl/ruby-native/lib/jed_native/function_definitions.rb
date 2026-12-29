@@ -104,16 +104,36 @@ module JedNative
   # name becomes Ruby dispatch, and a host type crosses the call as its lane.
   class InternalFunction < HostFunction
     INTEGER_OPS = { 'add' => '+', 'sub' => '-', 'mul' => '*', 'div' => '/', 'mod' => '%' }.freeze
-    TEXT_CALLS = { 'text_upper' => 'upper', 'text_lower' => 'lower', 'text_length' => 'length',
-                   'text_btrim' => 'btrim', 'text_ltrim' => 'ltrim', 'text_rtrim' => 'rtrim',
-                   'text_substr' => 'substring' }.freeze
+    OPERATORS = { 'add' => '+', 'sub' => '-', 'mul' => '*', 'div' => '/', 'mod' => '%', 'neg' => '-',
+                  'bitand' => '&', 'bitor' => '|', 'bitxor' => '#', 'bitnot' => '~', 'shl' => '<<', 'shr' => '>>',
+                  'eq' => '=', 'ne' => '<>', 'lt' => '<', 'gt' => '>', 'le' => '<=', 'ge' => '>=',
+                  'and' => 'and', 'or' => 'or', 'not' => 'not', 'concat' => '||', 'like' => 'like', 'ilike' => 'ilike',
+                  'is_distinct_from' => 'is distinct from', 'is_not_distinct_from' => 'is not distinct from',
+                  'is_null' => 'is null', 'is_not_null' => 'is not null',
+                  'range_union' => '+', 'range_difference' => '-', 'range_intersect' => '*',
+                  'contains' => '@>', 'contained_by' => '<@', 'overlaps' => '&&' }.freeze
 
-    attr_reader :definition
+    # The built-in a kernel other than an integer one runs: its name, its
+    # argument types, and the host type of its result, if any.
+    Builtin = Struct.new(:name, :operator, :types, :host)
 
-    def initialize(name, definition:, **options, &block)
-      @definition = definition
+    attr_reader :definition, :builtin
+
+    def initialize(name, definition:, builtin: nil, **options, &block)
+      @definition, @builtin = definition, builtin
       super(name, **options, &block)
     end
+
+    # The built-in expression charges its own node.
+    def self_charged? = !@builtin.nil?
+
+    def call(arguments, engine = HostRegistry.engine)
+      return super unless @builtin
+      value = engine.evaluate(engine.kernel_expression(self), arguments.map { |v| v.is_a?(HostValue) ? v.lane : v })
+      value.nil? || !@builtin.host ? value : @builtin.host.value(@builtin.host.check_lane(value))
+    end
+
+    def call_one(argument, engine = HostRegistry.engine) = @builtin ? call([argument], engine) : super
 
     def dependency
       super.merge(origin: 1, arg_types: @definition[:args], result: @definition[:result])
@@ -132,6 +152,7 @@ module JedNative
         return binder.call(definition, defn, signature)
       end
       facts = FunctionCatalog::KERNELS.fetch(name) { raise Error.new('42883', "unknown kernel #{name}") }
+      raise Error.new('0A000', "function #{defn[:name]}: engine kernel #{name} is not offered to a registration") if facts['reserved']
       raise Error.new('XX002', 'kernel version changed') unless defn[:version].zero?
       unless defn[:returns].zero? && facts['args'].size == defn[:args].size && defn[:params].none? { |p| p[:variadic] }
         raise Error.new('22023', 'signature does not match kernel')
@@ -139,7 +160,8 @@ module JedNative
       (facts['args'] + [facts['result']]).zip(defn[:args] + [defn[:result]]).each do |slot, type|
         host = registry.type(type)
         layout = host ? HostType.layout_name(host.cls, host.width) : FunctionCatalog::KERNEL_CLASSES[type]
-        unless slot['classes']&.include?(layout) || slot['types']&.include?(type)
+        # A types slot lists scalar types, so an array type meets none.
+        unless slot['classes']&.include?(layout) || slot['types']&.include?(type) && !type.end_with?('[]')
           raise Error.new('22023', "type #{type} does not match kernel #{name}")
         end
       end
@@ -160,28 +182,15 @@ module JedNative
           else Types.binary(INTEGER_OPS.fetch(op), a, b, type: lane)
           end
         end
-      elsif TEXT_CALLS.key?(name)
-        evaluate = ->(*args) { Functions.call(TEXT_CALLS.fetch(name), args, arg_types: defn[:args]) }
-      elsif %w[interval_add float_mul decimal_add boolean_eq].include?(name)
-        op = { 'float_mul' => '*', 'boolean_eq' => '=' }.fetch(name, '+')
-        evaluate = ->(a, b) { Types.binary(op, a, b, type: target) }
-      elsif %w[interval_neg float_neg decimal_neg].include?(name)
-        evaluate = ->(a) { Types.unary('-', a, type: target) }
-      elsif name == 'boolean_not'
-        evaluate = ->(a) { !a }
-      elsif name == 'decimal_abs'
-        evaluate = ->(a) { a.abs }
-      elsif name == 'text_concat'
-        evaluate = ->(a, b) { a + b }
-      elsif name == 'time_sub'
-        evaluate = ->(a, b) { Types.binary('-', a, b, type: 'interval') }
-      elsif name == 'integer_lt'
-        evaluate = ->(a, b) { a < b }
+      elsif facts['builtin'] && !facts['aggregate']
+        lanes = defn[:args].map { |type| (arg = registry.type(type)) ? HostType::INT_NAMES.fetch(arg.cls, type) : type }
+        operator = OPERATORS[facts['builtin']] unless name == 'decimal_div_trunc'
+        builtin = Builtin.new(facts['builtin'], operator, lanes, host)
       else
         raise Error.new('0A000', "kernel #{name} is unavailable")
       end
-      new(defn[:name], definition: definition, args: defn[:args], returns: target, component_id: name, cross_core: true,
-          volatility: facts.fetch('volatility').to_sym) do |*args|
+      new(defn[:name], definition: definition, builtin: builtin, args: defn[:args], returns: target, component_id: name, cross_core: true,
+          strict: facts.fetch('strict'), volatility: facts.fetch('volatility').to_sym) do |*args|
         value = evaluate.call(*args.map { |v| v.is_a?(HostValue) ? v.lane : v })
         host ? host.value(host.check_lane(value)) : value
       end
@@ -192,6 +201,22 @@ module JedNative
     # The catalog array is replaced, never mutated. Compiled calls belong to
     # this engine and are rebuilt after a rollback or a change of environment.
     def routine_table_fields(name) = @tables.dig(name, :columns)
+
+    # The built-in expression over a call's arguments, compiled once.
+    def kernel_expression(function)
+      @kernel_expressions ||= {}.compare_by_identity
+      @kernel_expressions[function] ||= begin
+        builtin = function.builtin
+        operands = builtin.types.each_with_index.map do |type, i|
+          { kind: :resolved_expression, expression: Expression.new(kind: :column, type: type, value: i) }
+        end
+        node = if builtin.operator.nil? then { kind: :call, name: builtin.name, args: operands }
+               elsif operands.length == 1 then { kind: :unary, op: builtin.operator, expr: operands.first }
+               else { kind: :binary, op: builtin.operator, left: operands[0], right: operands[1] }
+               end
+        compile(node, builtin.types.map { |type| { name: 'argument', type: type } })
+      end
+    end
 
     def internal_functions
       return {} if !@stored_definitions || @stored_definitions.empty?
@@ -217,6 +242,7 @@ module JedNative
           (bound[definition[:name]] ||= []) << function
         end
         @bound_definitions, @bound_environment, @bound_functions = @stored_definitions, @environment, bound
+        @kernel_expressions = nil
       end
       @bound_functions
     end

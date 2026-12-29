@@ -128,7 +128,8 @@ module JedNative
       raise Error.new('42883', "function #{function_name}(#{operand}) does not exist") unless function
       existing = @host.prefix_operators_for(symbol)
       if existing.any? { |entry| entry.args == [operand] } ||
-         (symbol == '-' && (HostEngine::BUILTIN_CATEGORIES.dig(operand, 0) == 'N' || operand == 'interval'))
+         (symbol == '-' && (HostEngine::BUILTIN_CATEGORIES.dig(operand, 0) == 'N' || operand == 'interval')) ||
+         (symbol == '~' && Types::INTEGER_BITS.key?(operand))
         raise Error.new('42723', "operator #{symbol}(#{operand}) already exists")
       end
       with(host: @host.with(prefixes: @host.prefixes.merge(symbol => (existing + [function]).freeze)))

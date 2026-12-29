@@ -21,9 +21,28 @@ module JedNative
           end
           env = env.register_operator(symbol, name, 'wordset', 'wordset', commutator: symbol == '@>' ? nil : symbol)
         end
+        # The query terms of a text[] operand: its elements that a set can hold.
+        terms = ->(array) { array.compact.map(&:b).reject(&:empty?) }
+        routine = lambda do |name, args, returns, &kernel|
+          env = env.register_function(name: name, args: args, returns: returns, volatility: :immutable,
+                                      component_id: COMPONENT_ID, cross_core: true, &kernel)
+        end
+        routine.call('wordset_any', %w[wordset text[]], 'boolean') { |set, array| words.call(set.body).intersect?(terms.call(array)) }
+        routine.call('wordset_any_rev', %w[text[] wordset], 'boolean') { |array, set| words.call(set.body).intersect?(terms.call(array)) }
+        env = env.register_operator('?|', 'wordset_any', 'wordset', 'text[]')
+        env = env.register_operator('|?', 'wordset_any_rev', 'text[]', 'wordset', commutator: '?|')
+        text = ->(word) { word.dup.force_encoding('UTF-8') }
+        routine.call('wordset_words', %w[wordset], 'text[]') { |set| ArrayValue.new(words.call(set.body).map(&text), element_type: 'text') }
+        env = env.register_prefix_operator('%%', 'wordset_words', 'wordset')
+        routine.call('wordset_matrix', %w[wordset], 'text[]') do |set|
+          list = words.call(set.body).map(&text)
+          pairs = list.each_with_index.flat_map { |word, i| [word, list[i + 1]] }
+          next ArrayValue.new([], element_type: 'text') if list.empty?
+          ArrayValue.new(pairs, element_type: 'text', dimensions: [list.length, 2], lower_bounds: [0, -1])
+        end
         env.register_gin_opclass('wordset', HostGinOpclass.new(name: 'wordset_ops',
-          operators: operators.keys.map { |symbol| [symbol, 'wordset'] }, extract_value: words,
-          extract_query: ->(symbol, value) { [words.call(value), symbol == '@>' ? :all : :any] }))
+          operators: operators.keys.map { |symbol| [symbol, 'wordset'] } + [['?|', 'text[]']], extract_value: words,
+          extract_query: ->(symbol, value) { [symbol == '?|' ? terms.call(value) : words.call(value), symbol == '@>' ? :all : :any] }))
       end
     end
   end

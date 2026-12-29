@@ -47,8 +47,8 @@ module JedNative
       @name = String(name).dup.freeze
       @args = args.map { |type| Types.normalize(type).freeze }.freeze
       @result = Types.normalize(returns).freeze
-      unless registration || is_a?(InternalFunction) || (@args + [@result]).all? { |type| TypeDirectory.preloaded?(type) || type.match?(/\A[a-z_][a-z0-9_]*\z/) && !Types::BUILTIN_NAMES.include?(type) }
-        raise Error.new('42704', 'host functions require existing scalar types')
+      unless registration || is_a?(InternalFunction) || (@args + [@result]).all? { |type| HostFunction.slot_name?(type) }
+        raise Error.new('42704', 'host functions require existing types')
       end
       raise Error.new('22023', 'host function cost must be nonnegative') unless cost.is_a?(Integer) && cost >= 0
       raise Error.new('22023', 'invalid host function volatility') unless %i[immutable stable volatile].include?(volatility)
@@ -62,6 +62,12 @@ module JedNative
       @lane_kernel = lane_kernel
       freeze
     end
+    # A slot names a fixed scalar type or an array of one (extensibility.md §4.2.6).
+    def self.slot_name?(type)
+      element = type.delete_suffix('[]')
+      TypeDirectory.preloaded?(element) || element.match?(/\A[a-z_][a-z0-9_]*\z/) && !Types::BUILTIN_NAMES.include?(element)
+    end
+
     def dependency
       return @registration.dependency if @registration
       { name: @name, arg_types: @args,
@@ -119,6 +125,9 @@ module JedNative
       end
     end
 
+    # Whether the call charges its cost itself.
+    def self_charged? = false
+
     def call_one(argument, engine = HostRegistry.engine)
       return call([argument], engine) unless @kernel && !@context
       @kernel.call(HostValues.copy(argument))
@@ -133,7 +142,8 @@ module JedNative
         raise Error.new('42723', 'host function signature is already registered')
       end
       (function.args + [function.result]).each do |type|
-        raise Error.new('42704', "type \"#{type}\" does not exist") unless TypeDirectory.preloaded?(type) || @host.type?(type)
+        element = type.delete_suffix('[]')
+        raise Error.new('42704', "type \"#{element}\" does not exist") unless TypeDirectory.preloaded?(element) || @host.type?(element)
       end
       with(functions: @functions + [function])
     end
@@ -261,7 +271,7 @@ module JedNative
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :host_call
       function = expression.value
-      charge_checked(function.cost)
+      charge_checked(function.cost) unless function.self_charged?
       value = @host_batch_stack ? host_batch_outcome(expression, row) : HostBatches::MISSING_OUTCOME
       if value.equal?(HostBatches::MISSING_OUTCOME)
         if expression.args.length == 1
@@ -294,6 +304,11 @@ module JedNative
         raise Error.new('22003', "#{type} out of range") if value < bounds[0] || value >= bounds[1]
         return value
       end
+      if type.end_with?('[]')
+        value = host_array_result(value, type)
+        raise Error.new('22000', "host function #{function.name} did not return #{type}") unless value
+        return value
+      end
       valid = if type == 'f32' || type == 'f64'
         value.is_a?(Float)
       else
@@ -303,6 +318,31 @@ module JedNative
       value = cast_value(value, type, source_type: type) if type == 'f32'
       HostValues.copy(value)
     end
+    # An array a callback returns: its shape and every element are checked
+    # (extensibility.md §4.2.6). nil means a value of another type.
+    def host_array_result(value, type)
+      return unless value.is_a?(Array) && !value.is_a?(CompositeValue)
+      value = ArrayValue.new(value) unless value.is_a?(ArrayValue)
+      ArrayValue.check_shape(value.dimensions, value.lower_bounds, value.length, ArrayValue::EXISTING_UPPER)
+      element = type.delete_suffix('[]')
+      bounds = Types::INTEGER_BOUNDS[element]
+      copy = HostValues.copy(value)
+      copy.element_type = element
+      copy.each_with_index do |item, index|
+        next if item.nil?
+        if bounds
+          return unless item.is_a?(Integer)
+          raise Error.new('22003', "#{element} out of range") if item < bounds[0] || item >= bounds[1]
+        elsif %w[f32 f64].include?(element)
+          return unless item.is_a?(Float)
+          copy[index] = cast_value(item, element, source_type: element) if element == 'f32'
+        elsif Types::BUILTIN_NAMES.include?(element) || host_type?(element)
+          return unless Types.infer(item) == element
+        end
+      end
+      copy
+    end
+
     def expression_work(expression)
       return super unless expression.is_a?(Expression) && expression.kind == :host_call
       expression.value.cost + expression.args.sum { |argument| expression_work(argument) }

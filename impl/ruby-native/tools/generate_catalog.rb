@@ -45,10 +45,10 @@ coercions = coercions.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch
 lines.concat(["    }.freeze", "    KERNEL_CLASSES = #{kernel_slots.inspect}.freeze", "    KERNELS = {"])
 kernels.each do |kernel|
   facts = kernel.slice('args', 'result', 'volatility', 'strict', 'traps', 'cost')
-  if kernel['aggregate']
-    facts['aggregate'] = true
-    facts['builtin'] = kernel.dig('builtin', 0, 'name')
-  end
+  facts['aggregate'] = true if kernel['aggregate']
+  facts['reserved'] = true if kernel['host'] == false
+  builtin = kernel.dig('builtin', 0, 'name')
+  facts['builtin'] = builtin if builtin
   lines << "      #{kernel.fetch('name').inspect} => #{facts.inspect},"
 end
 lines.concat(["    }.freeze", "    OVERLOADABLE_OPERATORS = #{catalog.fetch('overloadable_operators').inspect}.freeze",

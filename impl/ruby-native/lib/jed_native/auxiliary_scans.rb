@@ -337,7 +337,7 @@ module JedNative
       type = metadata[:types][position]
       if (op = host_registry.gin[type])
         codec = stored[:native_auxiliary_codec]
-        raw, mode = op.extract_query.call(operator, codec.gin_host_body(value.type_name, value))
+        raw, mode = op.extract_query.call(operator, value.is_a?(HostValue) ? codec.gin_host_body(value.type_name, value) : value)
         return nil if mode == :everything || (mode == :all && raw.empty?)
         prefix = metadata[:columns].length > 1 ? [position].pack('C') : ''.b
         return [codec.gin_host_terms(raw).map { |term| prefix + term }, mode]

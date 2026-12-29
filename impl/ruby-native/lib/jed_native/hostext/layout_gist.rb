@@ -13,6 +13,9 @@ module JedNative
         add.call('band_or_null', %w[band64 i64], strict: false) { |v, q| !v || !q || v.int.div(10) == q }
         add.call('band_volatile', %w[i64 band64], volatility: :volatile) { |q, v| v.int.div(10) == q }
         add.call('band_lt', %w[band64 band64], traps: false) { |a, b| a.int < b.int }
+        bands = ->(q) { q.is_a?(Array) ? q.compact : [q] }
+        add.call('band_has', %w[band64 i64[]]) { |v, q| bands.call(q).include?(v.int.div(10)) }
+        env = env.register_operator('~=', 'band_has', 'band64', 'i64[]')
         distance = ->(a, b) { (a.int.to_f - b.int.to_f).abs }
         add.call('band_near', %w[band64 band64 f64], traps: false) { |a, b, r| distance.call(a, b) <= r }
         add.call('band_distance', %w[band64 band64], 'f64', traps: false, &distance)
@@ -31,14 +34,14 @@ module JedNative
           when 'band_near'
             q, radius = query
             low.to_f - q.int.to_f <= radius + 1 && q.int.to_f - high.to_f <= radius + 1
-          else query.between?(low.div(10), high.div(10))
+          else bands.call(query).any? { |q| q.between?(low.div(10), high.div(10)) }
           end
         end
         distance_lower = lambda do |bound, probe|
           low, high = endpoints.call(bound)
           [low.to_f - probe.int.to_f, probe.int.to_f - high.to_f, 0.0].max
         end
-        ops = %w[~= ~ ~~ ~#].map { |symbol| [symbol, 'i64'] } + [['=', 'band64']]
+        ops = %w[~= ~ ~~ ~#].map { |symbol| [symbol, 'i64'] } + [['~=', 'i64[]'], ['=', 'band64']]
         env = env.register_gist_opclass('band64', HostGistOpclass.new(name: 'band_ops', operators: ops,
           leaf_key: ->(key) { key * 2 }, consistent: consistent, canonical_union: true,
           predicates: { 'band_near' => [0, 1], 'band_lt' => [0] }, ordering: { '<^>' => distance_lower, '<#>' => distance_lower },

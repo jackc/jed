@@ -693,7 +693,7 @@ module JedNative
         unless expression.extra[:array]
           # A call of the cast's function: its cost is charged before its strict NULL check, as
           # any host call's is (extensibility.md §4.2), then a NULL operand yields NULL.
-          charge_checked(function.cost)
+          charge_checked(function.cost) unless function.self_charged?
           value = evaluate(expression.args[0], row, group)
           return nil if value.nil?
           return bind_host_result(function, function.call_one(value))
@@ -935,7 +935,7 @@ module JedNative
     end
 
     def host_cast_call(function, value)
-      charge_checked(function.cost)
+      charge_checked(function.cost) unless function.self_charged?
       bind_host_result(function, function.call_one(value))
     end
 
@@ -1030,6 +1030,8 @@ module JedNative
       end
       cost = FunctionCatalog::ARG_COERCIONS[[type, slot]]
       return cost if cost
+      # An array argument costs its element widening (arg-coercion.md §4.3).
+      return FunctionCatalog::ARG_COERCIONS[[type.delete_suffix('[]'), slot.delete_suffix('[]')]] if type.end_with?('[]') && slot.end_with?('[]')
       cast = registered_cast(type, slot)
       return cast.cost if cast && cast.context == :implicit
       nil
