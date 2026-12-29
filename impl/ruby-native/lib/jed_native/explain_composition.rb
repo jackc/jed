@@ -36,7 +36,7 @@ module JedNative
         child.instance_variable_set(:@native_plan_owner, statement.object_id) unless child.instance_variable_defined?(:@native_plan_owner)
         child.actual ||= 0
       end
-      if statement[:kind] == :select && statement[:limit] && (statement[:group_by] || []).empty? && !statement[:distinct] && !contains_aggregate?([statement[:columns], statement[:having]]) && window_nodes([statement[:columns], statement[:order_by]]).empty?
+      if statement[:kind] == :select && statement[:limit] && (statement[:group_by] || []).empty? && !statement[:distinct] && !local_aggregate?([statement[:columns], statement[:having]]) && window_nodes([statement[:columns], statement[:order_by]]).empty?
         limit = plan_constant(plan_compile(statement[:limit], []))
         offset = statement[:offset] ? plan_constant(plan_compile(statement[:offset], [])) : 0
         if limit.is_a?(Integer) && offset.is_a?(Integer) && limit + offset <= QueryPlans::MAX_ESTIMATE
@@ -51,7 +51,7 @@ module JedNative
 
     def plan_select(statement)
       sources, joins = statement[:from] || [], statement[:joins] || []
-      grouped = !(statement[:group_by] || []).empty? || contains_aggregate?([statement[:columns], statement[:having]])
+      grouped = !(statement[:group_by] || []).empty? || local_aggregate?([statement[:columns], statement[:having]])
       windows = !window_nodes([statement[:columns], statement[:order_by]]).empty?
       return super unless (grouped || windows) && joins.empty? && (sources.empty? || sources.length == 1 && sources[0][:kind] == :table && @tables.key?(sources[0][:name]) && !@ctes.key?(sources[0][:name]))
       source = sources.first

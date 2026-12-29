@@ -161,7 +161,7 @@ module JedNative
         raise Error.new('42P20', 'window functions are not allowed in this clause')
       end
       nodes = window_nodes(statement[:columns]) + window_nodes(statement[:order_by])
-      grouped = !(statement[:group_by] || []).empty? || contains_aggregate?(statement[:columns]) || contains_aggregate?(statement[:windows]) || contains_aggregate?(statement[:order_by])
+      grouped = !(statement[:group_by] || []).empty? || local_aggregate?(statement[:columns]) || local_aggregate?(statement[:windows]) || local_aggregate?(statement[:order_by])
       if grouped && (!nodes.empty? || !definitions.empty?) && !respond_to?(:validate_aggregate_scope)
         grouping = statement[:group_by] || []
         [statement[:columns], statement[:windows], statement[:order_by]].each do |value|
@@ -247,7 +247,7 @@ module JedNative
       source = statement[:from].first
       return false unless source[:kind] == :table && @tables.key?(source[:name]) && !@ctes.key?(source[:name])
       windowed = [statement[:columns], statement[:order_by]]
-      contains_window?(windowed) && !contains_aggregate?(windowed + [statement[:windows]])
+      contains_window?(windowed) && !local_aggregate?(windowed + [statement[:windows]])
     end
 
     def window_access_order(statement, stored, access)

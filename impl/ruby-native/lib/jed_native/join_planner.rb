@@ -300,7 +300,7 @@ module JedNative
     end
 
     def join_driver_ordered?(statement, source, access)
-      return false unless statement && statement[:limit] && !statement[:distinct] && (statement[:group_by] || []).empty? && !contains_aggregate?(statement[:columns]) && !contains_window?(statement[:columns])
+      return false unless statement && statement[:limit] && !statement[:distinct] && (statement[:group_by] || []).empty? && !local_aggregate?(statement[:columns]) && !contains_window?(statement[:columns])
       return false unless %i[full primary primary_interval].include?(access[:kind])
       orders = statement[:order_by] || []
       return false if orders.empty?

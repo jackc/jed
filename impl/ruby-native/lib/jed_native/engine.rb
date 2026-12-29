@@ -588,7 +588,7 @@ module JedNative
         projections = expand_stars(stmt[:columns] || stmt[:projections], rel.columns)
         compiled = projections.map { |p| fold_constants(compile(p[:expr], rel.columns)) }
         group_nodes = respond_to?(:resolve_group_nodes) ? resolve_group_nodes(stmt, rel.columns) : (stmt[:group_by] || [])
-        grouped = !group_nodes.empty? || !!stmt[:having] || compiled.any? { |e| aggregate_expr?(e) } || contains_aggregate?(stmt[:windows]) ||
+        grouped = !group_nodes.empty? || !!stmt[:having] || compiled.any? { |e| aggregate_expr?(e) } || local_aggregate?(stmt[:windows]) ||
                   (distinct_on || []).any? { |key| contains_aggregate?(key) }
         complex_groups = group_nodes.any? { |g| %i[grouping_sets rollup cube].include?(g[:kind]) }
         group_exprs = (complex_groups ? [] : group_nodes).map { |g| compile(g, rel.columns) }

@@ -111,7 +111,7 @@ module JedNative
       scope = scope.take(scope.length - outer_scope.length)
       projections = expand_stars(query[:columns], scope)
       groups = resolve_group_nodes(query, scope)
-      grouped = !groups.empty? || contains_aggregate?(query[:columns]) || contains_aggregate?(query[:having])
+      grouped = !groups.empty? || local_aggregate?(query[:columns]) || local_aggregate?(query[:having])
       return if grouped && (groups.empty? || groups.any? { |group| %i[grouping_sets rollup cube].include?(group[:kind]) })
       windows = window_nodes([query[:columns], query[:order_by]])
       return if !equality_preserved && (grouped || query[:distinct] || !windows.empty?)

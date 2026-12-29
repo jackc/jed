@@ -111,7 +111,7 @@ module JedNative
       stmt[:kind] == :select && stmt[:from]&.length == 1 && stmt[:from].first[:kind] == :function &&
         !stmt[:with] && !stmt[:distinct] && !stmt[:having] && Array(stmt[:joins]).empty? &&
         Array(stmt[:group_by]).empty? && Array(stmt[:order_by]).empty? &&
-        !contains_aggregate?(stmt[:columns]) && !contains_window?(stmt[:columns])
+        !local_aggregate?(stmt[:columns]) && !contains_window?(stmt[:columns])
     end
 
     def select(stmt)

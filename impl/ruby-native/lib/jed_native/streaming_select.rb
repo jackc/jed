@@ -254,7 +254,7 @@ module JedNative
       sources = statement[:from] || []
       return false unless sources.length == 1 && sources[0][:kind] == :table
       return false if sources[0][:columns] || sources[0][:column_aliases]
-      !contains_window?(statement[:columns]) && !contains_aggregate?(statement[:columns])
+      !contains_window?(statement[:columns]) && !local_aggregate?(statement[:columns])
     end
 
     def prepared_stream_point_rows(stored, point)

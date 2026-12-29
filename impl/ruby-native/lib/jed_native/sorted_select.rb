@@ -195,7 +195,7 @@ module JedNative
       sources = statement[:from] || []
       return false unless sources.length == 1 && sources[0][:kind] == :table && @tables.key?(sources[0][:name]) && !@ctes.key?(sources[0][:name])
       return false if sources[0][:columns] || sources[0][:column_aliases]
-      !contains_window?([statement[:columns], statement[:order_by]]) && !contains_aggregate?(statement[:columns])
+      !contains_window?([statement[:columns], statement[:order_by]]) && !local_aggregate?(statement[:columns])
     end
 
     def sort_heap_up(rows, index, compare)
