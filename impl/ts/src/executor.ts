@@ -268,7 +268,7 @@ import {
   typeHasComposite,
 } from "./domain.ts";
 import { executionStopped, Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
-import { type FoldCharges, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
+import { type FoldCharges, type FoldLane, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
 import {
   classInteger,
   classKeyWidth,
@@ -327,7 +327,7 @@ import {
   type RowCounts, type Observation, type Checkpoint,
 } from "./actual_rows.ts";
 import { bindSelection } from "./integer_selection.ts";
-import { bindCardinalities, bindCardinality, bindWholeFold, TextLength } from "./whole_fold.ts";
+import { bindCardinalities, bindCardinality, bindWholeFold, safeLaneSums, TextLength } from "./whole_fold.ts";
 import { bindIntegerFold, INTEGER_BATCH, integerColumn, integerPredicate } from "./integer_pipeline.ts";
 import { mutationFilter } from "./mutation_scan.ts";
 import { BatchDeadline } from "./idle_flush.ts";
@@ -36749,6 +36749,8 @@ export class Engine {
         const charges = callbacks && (!span || selection) &&
           (!grouped || (gset.keyCols.length === 1 && integerColumn(keyType) && !plan.groupExprs.length))
           ? callbacks.bindCharges(plan.aggSpecs, selection?.cost ?? 0n, grouped) : undefined;
+        const direct = !grouped && !spillable && charges
+          ? callbacks!.bindReduction(plan.aggSpecs, colTypes) : undefined;
         const foldEnv = callbacks ? { ...env, hostBatch: callbacks } : env;
         // A prefetched call already gathered every argument. Keep ordinary
         // scratch reads for unsupported expressions, misses and context users.
@@ -36802,7 +36804,7 @@ export class Engine {
             if (!charge.tryReserveDirect(delta)) rejected = true;
           } else if (delta < 0) charge.release(-delta);
         };
-        let packedRows = 0;
+        let batchRows = 0;
         let visited = 0;
         // One loop per leaf (packed-leaf.md §11 Track A5): a record whose filter and operands need
         // no page read builds no continuation of its own.
@@ -36848,7 +36850,7 @@ export class Engine {
               if (stop > i) {
                 if (meter.paths) {
                   meter.paths.record("aggregate/packed", stop - i, 0);
-                  packedRows += stop - i;
+                  batchRows += stop - i;
                 }
                 visited += stop - i;
                 nsurv += lengthCount.kept;
@@ -36864,7 +36866,7 @@ export class Engine {
               if (kept >= 0) {
                 if (meter.paths) {
                   meter.paths.record("aggregate/packed", end - i, 0);
-                  packedRows += end - i;
+                  batchRows += end - i;
                 }
                 visited += end - i;
                 nsurv += kept;
@@ -36879,14 +36881,44 @@ export class Engine {
               // the same prefix for each record.
               nextBatch = end;
             }
+            if (selection && n.packed && i >= selectionEnd) {
+              selectionEnd = Math.min(last + 1, i + INTEGER_BATCH);
+              selected = selection.select(n.packed, i, selectionEnd) ? selection : null;
+            }
+            if (direct && n.packed && i >= nextBatch && charges?.active && !charges.pending && (!span || selected)) {
+              const end = Math.min(last + 1, i + 256 - (visited & 255), selected ? selectionEnd : last + 1);
+              nextBatch = end;
+              const size = end - i;
+              if (safeLaneSums(whole, size) && direct.fill(i, end, at!, env, meter, n.packed, selected)) {
+                let kept = size;
+                if (selected) {
+                  kept = 0;
+                  for (let j = i; j < end; j++) kept += selected.keep[j - selected.first]!;
+                  if (this.explainActualProfile) filterCost += selected.cost * BigInt(size);
+                }
+                visited += size;
+                nsurv += kept;
+                // A strict NULL still pays the call's declared price, but
+                // only the compact answered prefix updates this accumulator.
+                charges.pending += size * charges.filter + kept * direct.price;
+                for (let s = 0; s < whole.length; s++) {
+                  foldNumberLane(whole[s]!, direct.lanes[s]!, meter, plan.aggSpecs[s]!, charges);
+                }
+                if (meter.paths) {
+                  meter.paths.record("aggregate/typed", size, 0);
+                  batchRows += size;
+                }
+                charges.flush(meter);
+                cancellationCheckpoint();
+                if (shouldCooperate(kept * whole.length)) yield COOPERATE;
+                i = end - 1;
+                continue;
+              }
+            }
             visited++;
             if (spillable) store.laneScanUnits(n, i, mask, units);
             if (span !== null) {
               inFilter = true;
-              if (selection && n.packed && i >= selectionEnd) {
-                selectionEnd = Math.min(last + 1, i + INTEGER_BATCH);
-                selected = selection.select(n.packed, i, selectionEnd) ? selection : null;
-              }
               let kept: boolean;
               if (selected) {
                 scratch.nextRecord();
@@ -37209,8 +37241,8 @@ export class Engine {
         try {
           const r = yield* store.foldLeavesMaskedSteps(b, visitLeaf, progress);
           rowCount = r.rowCount;
-          if (meter.paths && (rowCount > packedRows || rowCount === 0))
-            meter.paths.record(grouped ? "group/column" : "aggregate/column", rowCount - packedRows);
+          if (meter.paths && (rowCount > batchRows || rowCount === 0))
+            meter.paths.record(grouped ? "group/column" : "aggregate/column", rowCount - batchRows);
           pages = r.nodes;
           flushDecWork();
         } catch (error) {
@@ -58832,12 +58864,74 @@ function foldSumInt(a: Acc, n: bigint): void {
 function foldFloatInput(a: Acc, n: number): void {
   a.count += 1n;
   a.seen = true;
+  addFloatInput(a, n);
+}
+
+function addFloatInput(a: Acc, n: number): void {
   if (Number.isNaN(n)) a.floatNaN = true;
   else if (n === Infinity) a.floatPosInf = true;
   else if (n === -Infinity) a.floatNegInf = true;
   else {
     const x = canonFloat(n);
     a.floatTotal = a.floatWidth === "f32" ? Math.fround(a.floatTotal + x) : a.floatTotal + x;
+  }
+}
+
+// Each lane contains its own non-NULL answers in input order. No result
+// storage escapes the window. The admission proof excludes SQL errors,
+// so different accumulators can consume their lanes independently.
+function foldNumberLane(a: Acc, lane: FoldLane, meter: Meter, spec: AggSpec, charges: FoldCharges): void {
+  const n = lane.answered;
+  if (!n) return;
+  const values = lane.values!;
+  switch (a.plan) {
+    case "count":
+      a.count += BigInt(n);
+      break;
+    case "sumInt": {
+      let sum = 0;
+      for (let i = 0; i < n; i++) sum += values[i] as number;
+      a.sumInt += BigInt(sum);
+      a.seen = true;
+      break;
+    }
+    case "sumDecimal":
+    case "avg": {
+      let small = 0;
+      for (let i = 0; i < n; i++) {
+        const x = values[i]!;
+        const u = Number(x);
+        const work = Number.isSafeInteger(u) ? foldSmallCoefficient(a, u, 0) : -1;
+        if (work < 0) {
+          foldDecimalInput(a, BigInt(x), meter, charges);
+        } else {
+          charges.pending += work * charges.decimal;
+          small++;
+        }
+      }
+      if (a.plan === "avg") a.count += BigInt(small);
+      else a.seen = true;
+      break;
+    }
+    case "sumFloat":
+    case "avgFloat":
+      for (let i = 0; i < n; i++) addFloatInput(a, values[i] as number);
+      a.count += BigInt(n);
+      a.seen = true;
+      break;
+    case "min":
+    case "max": {
+      const min = a.plan === "min";
+      let best = values[0]!;
+      for (let i = 1; i < n; i++) {
+        const x = values[i]!;
+        if (min ? x < best : x > best) best = x;
+      }
+      foldNumber(a, best, meter, spec, charges);
+      break;
+    }
+    default:
+      throw new Error("unexpected numeric callback accumulator");
   }
 }
 

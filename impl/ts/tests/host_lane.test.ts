@@ -83,7 +83,7 @@ function largest(sizes: number[]): number {
 
 // host_twice(i64) -> i64 as a LANE kernel: doubles each row; fails at the row whose value is failAt
 // with a HostLaneError naming it.
-function twiceLane(calls: number[], failAt: bigint | null): HostFunctionSpec {
+function twiceLane(calls: number[], failAt: bigint | null, error?: EngineError): HostFunctionSpec {
   return {
     name: "host_twice",
     argTypes: ["i64"],
@@ -96,7 +96,7 @@ function twiceLane(calls: number[], failAt: bigint | null): HostFunctionSpec {
         if (a[i] === failAt) {
           throw new HostLaneError(
             i,
-            new EngineError("invalid_parameter_value", `host_twice refuses ${a[i]}`),
+            error ?? new EngineError("invalid_parameter_value", `host_twice refuses ${a[i]}`),
           );
         }
         o[i] = a[i]! * 2n;
@@ -528,9 +528,55 @@ test("a fold settles multiple rows at once and flushes through a failing callbac
   s.execute("CREATE TABLE gaps(id i32 PRIMARY KEY, v i64)");
   s.execute("INSERT INTO gaps VALUES (1,1),(2,NULL),(3,3),(4,4)");
   debits.length = 0;
-  assert.equal(show(oneVal(s, "SELECT count(host_twice(v)) FROM gaps")), "3");
-  // The NULL itself takes the ordinary checks. The suffix still batches.
-  assert.deepEqual(debits, [5, 10]);
+  assert.equal(show(oneVal(s, "SELECT count(host_twice(v)+1) FROM gaps")), "3");
+  // A missing input to a composed expression takes the ordinary checks.
+  // The suffix still batches its call and addition.
+  assert.deepEqual(debits, [6, 12]);
+  s.close();
+  db.close();
+});
+
+test("whole folds consume compact answers without visiting individual results", (t) => {
+  const take = t.mock.method(HostBatch.prototype, "takeFold");
+  const calls: number[] = [];
+  const b = Environment.builder();
+  b.registerFunction(twiceLane(calls, 300n, new EngineError("cost_limit_exceeded", "stop")));
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n, capturePaths: true });
+  s.execute("CREATE TABLE t(id i64 PRIMARY KEY, k i32, v i64)");
+  s.execute("INSERT INTO t SELECT g,g%2,CASE WHEN g%3<>0 THEN g END FROM generate_series(1,513) g");
+  const rows = s.query(
+    "SELECT count(host_twice(v)),sum(host_twice(id)),min(host_twice(v)),max(host_twice(v)) FROM t WHERE k=1",
+    [],
+  );
+  assert.deepEqual([...rows][0]!.map(show), ["171", "132098", "2", "1022"]);
+  rows.close();
+  const typed = rows.stats.paths.find((p) => p.path === "aggregate/typed");
+  assert.equal(typed?.rows, 513n);
+  assert.equal(typed?.materializedRows, 0n);
+  assert.ok(!rows.stats.paths.some((p) => p.path === "aggregate/column"));
+  assert.equal(take.mock.calls.length, 0);
+  assert.ok(largest(calls) > 1 && largest(calls) <= 256);
+  assert.equal(
+    calls.reduce((a, b) => a + b),
+    171 * 3 + 257,
+  );
+  // A terminal failure prevents the enclosing SQL attempt from retrying.
+  // Consume the failed lane's prefix without repeating host work.
+  calls.length = 0;
+  assert.equal(errOf(() => oneVal(s, "SELECT sum(host_twice(id)) FROM t"))?.code(), "54P01");
+  assert.ok(take.mock.calls.length > 0);
+  assert.ok(calls.reduce((a, b) => a + b) <= 512);
+  // The first window fits the conservative SUM bound. The rest
+  // completes with ordinary checks, with no overlap in attribution.
+  s.setMaxCost(4000n);
+  const mixed = s.query("SELECT sum(host_twice(v)) FROM t WHERE k=1", []);
+  assert.equal([...mixed].length, 1);
+  mixed.close();
+  const window = mixed.stats.paths.find((p) => p.path === "aggregate/typed")!;
+  const suffix = mixed.stats.paths.find((p) => p.path === "aggregate/column")!;
+  assert.ok(window.rows > 0n && suffix.rows > 0n);
+  assert.equal(window.rows + suffix.rows, 513n);
   s.close();
   db.close();
 });

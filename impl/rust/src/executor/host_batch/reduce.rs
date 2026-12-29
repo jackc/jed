@@ -1,0 +1,149 @@
+//! Whole-table aggregates over complete, compact result lanes
+//! (layout-classes.md §7.4). The scan owns the selection, checkpoint
+//! and the costs shared by all operands.
+
+use super::*;
+use crate::extension::Lane;
+
+impl FoldWindow<'_> {
+    pub(in crate::executor) fn can_reduce(&self, accs: &[Acc]) -> bool {
+        !accs.is_empty()
+            && self.direct.len() == accs.len()
+            && self.direct.iter().all(Option::is_some)
+            && accs
+                .iter()
+                .all(|a| a.accepts_scalar() || matches!(a, Acc::MinMax { .. }))
+    }
+
+    /// The caller prefetched every slot over the same input range.
+    /// Confirm that no operand can fail before changing any accumulator.
+    /// A saved kernel failure belongs to its original row, even when a
+    /// sibling failed at a different point. Let the row fold take both.
+    pub(in crate::executor) fn reduce(
+        &self,
+        accs: &mut [Acc],
+        kept: usize,
+        meter: &mut Meter,
+    ) -> Result<Option<i64>> {
+        for (direct, acc) in self.direct.iter().zip(accs.iter()) {
+            let (slot, hf) = direct.expect("bound direct operand");
+            if !slot.typed.get() || slot.error.borrow().is_some() {
+                return Ok(None);
+            }
+            let lanes = slot.lanes.borrow();
+            let Some(values) =
+                lanes.reduction_lane(hf.lane.as_ref().unwrap(), matches!(acc, Acc::MinMax { .. }))
+            else {
+                return Ok(None);
+            };
+            if let Acc::SumInt { sum, .. } = acc {
+                // Bound every intermediate prefix, including a large
+                // positive and negative pair that cancels out.
+                let n = kept as i64;
+                if !matches!(values, Lane::I16(_) | Lane::I32(_))
+                    || *sum < i64::MIN - n * i64::from(i32::MIN)
+                    || *sum > i64::MAX - n * i64::from(i32::MAX)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let mut work = 0;
+        for (direct, acc) in self.direct.iter().zip(accs) {
+            let (slot, hf) = direct.expect("bound direct operand");
+            // Every survivor enters the expression. A strict NULL
+            // still owes its declared cost but has no kernel result.
+            work += kept as i64 * hf.cost;
+            let n = slot.members.borrow().len();
+            if n == 0 {
+                // An empty gather never invokes the kernel. Its
+                // scratch may still contain the previous window.
+                continue;
+            }
+            let mut lanes = slot.lanes.borrow_mut();
+            let values = lanes
+                .reduction_lane(hf.lane.as_ref().unwrap(), false)
+                .unwrap();
+            debug_assert_eq!(values.len(), n);
+            match acc {
+                Acc::Count(count) => *count += n as i64,
+                Acc::MinMax { is_min, .. } => {
+                    // Materialize only the first winning representative
+                    // with its original width, spelling and type.
+                    let i = extreme(values, *is_min);
+                    acc.fold(hf.lane_result(&mut lanes, i)?, meter)?;
+                }
+                Acc::FloatFold { width, state, .. } => match values {
+                    Lane::F32(xs) => xs.iter().for_each(|&x| state.add(*width, f64::from(x))),
+                    Lane::F64(xs) => xs.iter().for_each(|&x| state.add(*width, x)),
+                    _ => unreachable!("float aggregate input"),
+                },
+                Acc::Bool { is_and, cur } => {
+                    let xs = values.as_bool();
+                    let and = *is_and;
+                    *cur = Some(if and {
+                        cur.unwrap_or(true) && xs.iter().all(|&x| x)
+                    } else {
+                        cur.unwrap_or(false) || xs.iter().any(|&x| x)
+                    });
+                }
+                _ => {
+                    work += match values {
+                        Lane::I16(xs) => integers(acc, xs.iter().copied().map(i64::from)),
+                        Lane::I32(xs) => integers(acc, xs.iter().copied().map(i64::from)),
+                        Lane::I64(xs) => integers(acc, xs.iter().copied()),
+                        _ => unreachable!("integer aggregate input"),
+                    }?;
+                }
+            }
+            #[cfg(test)]
+            FOLDED_ROWS.set(FOLDED_ROWS.get() + n);
+        }
+        Ok(Some(work))
+    }
+}
+
+/// The exact transition used for stored columns also tracks the
+/// decimal work of every running prefix in compact input order.
+fn integers(acc: &mut Acc, values: impl ExactSizeIterator<Item = i64>) -> Result<i64> {
+    let n = values.len() as i64;
+    let (sum, present) = match acc {
+        Acc::SumInt { sum, seen } => {
+            *sum += values.sum::<i64>();
+            *seen = true;
+            return Ok(0);
+        }
+        Acc::SumDecimal { sum, seen } => (sum, std::mem::replace(seen, true)),
+        Acc::Avg { sum, count } => {
+            let present = *count > 0;
+            *count += n;
+            (sum, present)
+        }
+        _ => unreachable!("integer reduction"),
+    };
+    // At most i64::MAX signed 64-bit inputs fit in a signed i128 sum.
+    let mut total = pipeline::IntegerSum::resume(sum, present).expect("integer numerator");
+    let mut work = 0;
+    for x in values {
+        work += total.add(x)?;
+    }
+    *sum = total.decimal();
+    Ok(work)
+}
+
+fn extreme(values: Lane<'_>, min: bool) -> usize {
+    use crate::value::{total_cmp_f32, total_cmp_f64};
+    let order = |i: usize, j: usize| match values {
+        Lane::Bool(xs) => xs[i].cmp(&xs[j]),
+        Lane::I16(xs) => xs[i].cmp(&xs[j]),
+        Lane::I32(xs) => xs[i].cmp(&xs[j]),
+        Lane::I64(xs) => xs[i].cmp(&xs[j]),
+        Lane::F32(xs) => total_cmp_f32(xs[i], xs[j]),
+        Lane::F64(xs) => total_cmp_f64(xs[i], xs[j]),
+        _ => unreachable!("scalar extrema"),
+    };
+    (0..values.len())
+        .min_by(|&i, &j| if min { order(i, j) } else { order(j, i) })
+        .expect("nonempty compact output")
+}

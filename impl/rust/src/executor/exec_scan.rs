@@ -3150,39 +3150,31 @@ impl Engine {
         // MATERIALIZED CTE reads its buffer (charging cte_scan_row, guarded so a runaway scan aborts
         // 54P01); an INLINE CTE runs its body in place. (A CTE is never lateral.)
         if let Some(ci) = rel.cte {
-            return outline(|| {
-                let rows = match env.ctes.modes[ci] {
-                    CteMode::Materialize => {
-                        let rows = env.ctes.buffers[ci].copy_rows(mask, meter)?;
-                        self.observe_path("scan/row", rows.len() as i64, rows.len() as i64, -1);
-                        rows
+            // Only the buffer copy needs its own frame. Keeping it on the inline
+            // path would pay for that scratch space at every nested WITH (§7.1).
+            if matches!(env.ctes.modes[ci], CteMode::Materialize) {
+                return outline(|| {
+                    let rows = env.ctes.buffers[ci].copy_rows(mask, meter)?;
+                    self.observe_path("scan/row", rows.len() as i64, rows.len() as i64, -1);
+                    Ok(rows)
+                });
+            }
+            // Only a plain query can be inlined. Prefer the plan built for
+            // this reference (planner.md §3.4), using the outer rows of the
+            // WITH that declared the binding (cte.md §7).
+            let body = match &rel.derived {
+                Some(body) => body.as_ref(),
+                None => match &env.ctes.bindings[ci].source {
+                    CteSource::Query(plan) => plan,
+                    CteSource::Dml(_) => {
+                        unreachable!("a data-modifying CTE is always materialized")
                     }
-                    CteMode::Inline => {
-                        // Only a plain (query) CTE is ever inlined; a data-modifying CTE is always
-                        // materialized (writable-cte.md §3), so its buffer was filled above. A
-                        // reference that planned the body itself runs that plan (planner.md §3.4).
-                        let plan = match &rel.derived {
-                            Some(body) => body.as_ref(),
-                            None => match &env.ctes.bindings[ci].source {
-                                CteSource::Query(plan) => plan,
-                                CteSource::Dml(_) => unreachable!(
-                                    "a data-modifying CTE is always materialized, never inlined"
-                                ),
-                            },
-                        };
-                        // The body runs in the frame of the WITH node that declared it (cte.md §7) —
-                        // not this reference site's, which may sit deeper.
-                        let r =
-                            self.exec_query_plan(plan, env.ctes.outers[ci], params, env.ctes)?;
-                        meter.charge_nested(r.cost);
-                        // The body's charged result becomes this relation's rows (memory.md §5.2),
-                        // re-measured under the relation's touched mask.
-                        rebase_rows_masked(meter, &r.rows, mask);
-                        r.rows
-                    }
-                };
-                Ok(rows)
-            });
+                },
+            };
+            let r = self.exec_query_plan(body, env.ctes.outers[ci], params, env.ctes)?;
+            meter.charge_nested(r.cost);
+            rebase_rows_masked(meter, &r.rows, mask);
+            return Ok(r.rows);
         }
         // A DERIVED TABLE runs its body in place (grammar.md §42), charging its intrinsic cost — no
         // cte_scan_row. Non-lateral it was planned against the enclosing scope and reads this
@@ -4570,6 +4562,7 @@ impl Engine {
             decompress: 0,
         };
         let mut packed_rows = 0usize;
+        let mut typed_rows = 0usize;
         let mut nsurv = 0usize;
         // What the folds themselves have charged (decimal work, long comparisons), and whether the
         // scan stopped on a filter error — for the exact accounting of a failed statement below.
@@ -4596,6 +4589,9 @@ impl Engine {
             } else {
                 None
             };
+            let reduce = host
+                .as_ref()
+                .filter(|_| !spillable && window.can_reduce(&whole));
             let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if window.pending.is_some()
@@ -4657,6 +4653,38 @@ impl Engine {
                         )
                         .map(|()| i);
                 }
+                let keep = selection_base.map(|first| &selected[i - first..stop - first]);
+                if visited >= retry_at
+                    && let Some(host) = reduce
+                    && node.packed.is_some()
+                    && (span.is_none() || keep.is_some())
+                    && window.admits(stop - i, filter_units, meter)
+                {
+                    let n = stop - i;
+                    let kept = keep.map_or(n, |bits| bits.iter().filter(|&&b| b).count());
+                    let work = if kept == 0 {
+                        Some(0)
+                    } else {
+                        host.set_leaf_row(visited, node, i..stop, keep, env, meter);
+                        if host.covers_window(visited, n) {
+                            window.reduce(&mut whole, kept, meter)?
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(work) = work {
+                        // Moving the scan ordinal retires every slot at
+                        // once. On decline the ordinary fold below still
+                        // owns all prefetched outcomes, including errors.
+                        meter.charge(work + n as i64 * filter_units);
+                        fold_live += work;
+                        typed_rows += n;
+                        visited += n;
+                        nsurv += kept;
+                        meter.poll()?;
+                        return Ok(n);
+                    }
+                }
                 retry_at = visited + stop - i;
                 visited += 1;
                 if spillable {
@@ -4664,7 +4692,6 @@ impl Engine {
                     units.pages += u.pages;
                     units.decompress += u.decompress;
                 }
-                let keep = selection_base.map(|first| &selected[i - first..stop - first]);
                 let passes = match (&span, &fold_filter, keep) {
                     (_, Some(filter), Some(bits)) => {
                         scratch.next_record();
@@ -4890,8 +4917,11 @@ impl Engine {
             if packed_rows > 0 {
                 log.record("aggregate/packed", packed_rows as i64, 0, -1);
             }
-            if packed_rows < row_count || row_count == 0 {
-                let count = (row_count - packed_rows) as i64;
+            if typed_rows > 0 {
+                log.record("aggregate/typed", typed_rows as i64, 0, -1);
+            }
+            if packed_rows + typed_rows < row_count || row_count == 0 {
+                let count = (row_count - packed_rows - typed_rows) as i64;
                 // A shared read uses a new scratch record per input. A
                 // short-circuit span predicate may populate only some.
                 let scratch = match span {

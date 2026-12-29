@@ -304,11 +304,13 @@ func (f rangeFold32) canFold(rows int, accs []*acc, m *costMeter) bool {
 	if f.filtered && m.pendingTrips(n*f.charge) {
 		return false
 	}
-	if f.sum {
-		for _, a := range accs {
-			if a.plan == planSumInt && (a.sumInt < math.MinInt64-n*math.MinInt32 || a.sumInt > math.MaxInt64-n*math.MaxInt32) {
-				return false
-			}
+	return !f.sum || narrowSumsFit(n, accs)
+}
+
+func narrowSumsFit(n int64, accs []*acc) bool {
+	for _, a := range accs {
+		if a.plan == planSumInt && (a.sumInt < math.MinInt64-n*math.MinInt32 || a.sumInt > math.MaxInt64-n*math.MaxInt32) {
+			return false
 		}
 	}
 	return true

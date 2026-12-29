@@ -84,6 +84,42 @@ CREATE TABLE debits(id i32 PRIMARY KEY, v i64, k i32)
 statement ok
 INSERT INTO debits SELECT g,CASE WHEN g<>257 THEN (g%3)::i64 END,g%4 FROM generate_series(1,513) g
 
+# Count the 384 compact answers, but charge the fixed price on all
+# 385 selected inputs including the strict NULL. The last answer is 0.
+# max_cost: 20000
+# cost: 1798
+query I nosort
+SELECT count(lane_scale(v,k)) FROM debits WHERE k<3
+----
+384
+
+# A second argument pair has no strict NULL. The four lanes keep
+# their own lengths and consume the same selection.
+# max_cost: 20000
+# cost: 4108
+query ITII nosort
+SELECT count(lane_scale(1,k)),sum(lane_scale(v,k)),min(lane_scale(v,k)),max(lane_scale(v,k)) FROM debits WHERE k<3
+----
+385
+383
+0
+4
+
+# max_cost: 1200
+statement error 54P01
+SELECT count(lane_scale(v,k)) FROM debits WHERE k<3
+
+# A selected input with no ready value contributes to neither count
+# nor sum. Empty output lanes must not reuse values from a prior call.
+# max_cost: 20000
+query ITII nosort
+SELECT count(lane_scale(v,k)),sum(lane_scale(v,k)),min(lane_scale(v,k)),max(lane_scale(v,k)) FROM debits WHERE id=257
+----
+0
+NULL
+NULL
+NULL
+
 # max_cost: 20000
 # cost: 2953
 query IT nosort

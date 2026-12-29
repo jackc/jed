@@ -571,6 +571,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     under both budgets. See [cost.md §6.1](spec/design/cost.md#61-the-columnar-lanes-under-a-ceiling).
   - [x] Accumulate selection and callback costs across rows within the
     scan's checkpoints, including integer contributions to decimal sums.
+  - [x] Reduce eligible typed callback results directly over a bounded
+    window in ungrouped aggregates. See [layout-classes.md §7.4](spec/design/layout-classes.md).
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
     `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments

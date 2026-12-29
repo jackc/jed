@@ -1895,14 +1895,39 @@ pub(crate) enum LaneScalar {
     Bool(bool),
 }
 
+impl LaneSig {
+    fn needs_result_check(&self) -> bool {
+        self.result_entry.as_ref().is_some_and(|e| {
+            e.stored_range.is_some() || e.stored_valid.is_some() || e.inline_scalarless().is_some()
+        })
+    }
+}
+
 impl LaneScratch {
+    /// A complete numeric output in compact call order. A custom
+    /// comparison must never be replaced by the carrier's ordering.
+    pub(crate) fn reduction_lane(&self, sig: &LaneSig, extrema: bool) -> Option<Lane<'_>> {
+        if sig.needs_result_check()
+            || extrema
+                && sig
+                    .result_entry
+                    .as_ref()
+                    .is_some_and(|e| e.custom_key() || !e.comparable())
+        {
+            return None;
+        }
+        match self.out.lane(sig.result) {
+            Lane::Var { .. } | Lane::Fixed { .. } => None,
+            values => Some(values),
+        }
+    }
+
+    // Keep the carrier in registers in the per-row consumers. Returning
+    // an Option<LaneScalar> out of line adds a copy for every operand.
+    #[inline(always)]
     pub(crate) fn scalar(&self, sig: &LaneSig, i: usize) -> Option<LaneScalar> {
         use crate::layout_gen::LayoutClass as C;
-        if let Some(e) = &sig.result_entry
-            && (e.stored_range.is_some()
-                || e.stored_valid.is_some()
-                || e.inline_scalarless().is_some())
-        {
+        if sig.needs_result_check() {
             return None;
         }
         Some(match sig.result.class {

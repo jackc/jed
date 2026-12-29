@@ -595,17 +595,18 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			opRead[s], opCol[s] = operandNullness, op.index
 		case reuse[op.index]:
 			opRead[s], opCol[s] = operandReuse, op.index
+		case plan.aggSpecs[s].plan == planSumInt && foldIntegerType(&store.colTypes[op.index]):
+			opRead[s], opCol[s] = operandIntegerSum, op.index
 		default:
 			opRead[s], opCol[s] = operandLeaf, op.index
-		}
-	}
-	// A decimal SUM/AVG over a decimal column read straight from the leaf folds a fixed slot or short value from
-	// its stored bytes, with no Value built for it (packed-leaf.md §11 Track A5).
-	decFold := make([]bool, len(plan.aggSpecs))
-	for s := range plan.aggSpecs {
-		if p := plan.aggSpecs[s].plan; (p == planSumDecimal || p == planAvg) && opRead[s] == operandLeaf {
-			ty := store.colTypes[opCol[s]]
-			decFold[s] = ty.Host == nil && !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && ty.Scalar.IsDecimal()
+			// SUM/AVG can fold a fixed decimal slot or a short value
+			// directly from its stored bytes (packed-leaf.md §11 Track A5).
+			if p := plan.aggSpecs[s].plan; p == planSumDecimal || p == planAvg {
+				ty := &store.colTypes[op.index]
+				if ty.Host == nil && !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && ty.Scalar.IsDecimal() {
+					opRead[s] = operandDecimal
+				}
+			}
 		}
 	}
 	unitPages, unitSlabs := 0, 0
@@ -660,7 +661,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				if !n.colIsNull(i, opCol[s]) {
 					v = BoolValue(true)
 				}
-			case operandLeaf:
+			case operandLeaf, operandIntegerSum, operandDecimal:
 				return n.colAtResolved(i, opCol[s])
 			case operandReuse:
 				return scratch.shared(n, i, opCol[s])
@@ -701,7 +702,14 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return err
 				}
 			}
-			if decFold[s] {
+			switch opRead[s] {
+			case operandIntegerSum:
+				x, present := n.indexInteger(i, opCol[s])
+				if !present {
+					return nil
+				}
+				return a.addInt(x)
+			case operandDecimal:
 				if ok, err := n.foldDecimalAt(i, opCol[s], a, meter); ok {
 					return err
 				}
@@ -1112,9 +1120,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		var selected *typedScan
 		if batch != nil {
 			selected = batch.filter
-			// The callback needs the current leaf's upper scan bound.
-			// Packed expressions exclude callbacks, so this site always
-			// folds through the record visitor, including after spill.
+			reduce := !grouped && !spillable && run.bound != 0
+			for i := range outputs {
+				reduce = reduce && outputs[i].direct != nil
+			}
+			// The record visitor can take over any unconsumed suffix,
+			// including a window with a prefetched error.
 			leaf = func(n *pnode, first, last int) (int, error) {
 				if run.end != 0 {
 					run.settle(meter, &foldLive)
@@ -1125,7 +1136,31 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					selected.node, selected.first, selected.left = n, first, 0
 					selected.bound = selected.acceptsLeaf(n)
 				}
-				return 0, nil
+				if !reduce || run.bound == 0 || selected != nil && !selected.bound {
+					return 0, nil
+				}
+				for i := first; i < last; {
+					if visited%typedBatchRows == 0 {
+						if err := checkpoint(); err != nil {
+							return i - first, err
+						}
+					}
+					end := min(last, i+typedBatchRows-visited%typedBatchRows)
+					kept, ok, err := batch.reduceWindow(n, i, end, accs, env, meter, run.bound, &foldLive)
+					if !ok {
+						return i - first, nil
+					}
+					nsurv += kept
+					visited += end - i
+					if err != nil {
+						return end - first, err
+					}
+					i = end
+				}
+				return last - first, nil
+			}
+			if reduce {
+				leaf = coverage.measure(leaf, "aggregate/typed")
 			}
 			env.hostBatch = batch
 		}
@@ -1309,7 +1344,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		env.hostBatch = nil
 		coverage.publish(db.paths)
 		if coverage != nil && plan.filter != nil && coverage.packed > 0 {
-			db.paths.add("filter/column", coverage.packed, 0, -1)
+			label := "filter/column"
+			if batch != nil {
+				label = "filter/typed"
+			}
+			db.paths.add(label, coverage.packed, 0, -1)
 		}
 		if grouped {
 			db.paths.remainder(coverage, visited, "group/column", "fallback/group", false)
@@ -1382,6 +1421,8 @@ const (
 	operandNone        operandRead = iota // COUNT(*): no operand
 	operandNullness                       // COUNT(col): only the column's nullness
 	operandLeaf                           // read straight from the leaf (a deferred value resolved)
+	operandIntegerSum                     // SUM over a signed slot, without constructing a Value
+	operandDecimal                        // SUM/AVG over stored decimal bytes
 	operandReuse                          // a column shared by a filter, key or another operand
 	operandCardinality                    // cardinality of a stored array
 	operandCharacters                     // character count of unpadded text

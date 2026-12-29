@@ -81,6 +81,7 @@ type HostFuncNode = Extract<RExpr, { kind: "hostFunc" }>;
 // A direct fold already has a leaf or a survivor lane. Read only the
 // requested argument columns, leaving deferred values to normal evaluation.
 type ColumnAt = (row: number, column: number) => Value | undefined;
+export type FoldLane = NonNullable<HostLaneScratch["numeric"]>;
 
 // Exact integers (including SQL NULL). Once an operand consumes a call
 // we may no longer decline and retry a calculation in another representation.
@@ -327,6 +328,55 @@ export class HostBatch {
     if (window > BigInt(Number.MAX_SAFE_INTEGER)) return;
     this.charges = new FoldCharges(window, filter);
     return this.charges;
+  }
+
+  // Bind one complete typed lane per aggregate. Only a successful packed
+  // gather proves that a missing position is a rejection or a strict NULL.
+  // On any decline, keep all prefetched outcomes live for the row reader.
+  bindReduction(specs: AggSpec[], types: ColType[]) {
+    if (!this.charges || specs.length !== this.slots.length) return;
+    const lanes: FoldLane[] = [];
+    let price = 0;
+    for (const [i, slot] of this.slots.entries()) {
+      const spec = specs[i]!;
+      if (spec.operand !== slot.node || !slot.lanes.numeric) return;
+      // SUM's bounded prefix check assumes at most 32 input bits.
+      if (spec.plan === "sumInt" && slot.node.fn.laneForms!.result.cls === "int64") return;
+      for (const arg of slot.node.args) {
+        if (arg.kind !== "column") continue;
+        const t = types[arg.index];
+        if (t?.kind !== "scalar" || t.host?.storedValid) return;
+      }
+      price += slot.foldPrice;
+      lanes.push(slot.lanes.numeric);
+    }
+    const fill = (
+      first: number,
+      end: number,
+      at: ColumnAt,
+      env: EvalEnv,
+      meter: Meter,
+      leaf: PackedLeaf,
+      selected: FoldSelection | null,
+    ): boolean => {
+      for (const slot of this.slots) {
+        if (slot.disabled || (slot.valid > 0 && first < slot.base + slot.valid)) return false;
+        const complete = this.prefetch(
+          slot,
+          first,
+          at,
+          end,
+          env,
+          meter,
+          meter.headroom(),
+          leaf,
+          selected ?? undefined,
+        );
+        if (!complete) return false;
+      }
+      return true;
+    };
+    return { lanes, price, fill };
   }
 
   // Make row `i` of the site current. When a slot's chunk does not settle it, prefetch a new chunk
@@ -687,7 +737,7 @@ export class HostBatch {
     headroom: bigint | undefined,
     leaf?: PackedLeaf,
     selected?: FoldSelection,
-  ): void {
+  ): boolean {
     const call = slot.node;
     const hf = call.fn;
     let n = Math.min(end - start, typeof rows === "function" ? FOLD_BATCH_ROWS : HOST_BATCH_ROWS);
@@ -707,7 +757,7 @@ export class HostBatch {
     member.length = n;
     const packed = leaf ? this.gatherPacked(slot, leaf, start, env, selected) : null;
     const batchRows = packed ?? this.gather(slot, start, rows, env, selected);
-    if (batchRows === 0) return;
+    if (batchRows === 0) return packed !== null && n === end - start;
     if (packed !== null && hf.perByte > 0n)
       slot.lanes.sizeCharges(hf.laneForms!.args, hf.perByte, packed, slot.sizes);
     slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.coll, call.info ?? null, true);
@@ -722,7 +772,7 @@ export class HostBatch {
       slot.failure = null;
       slot.results.length = 0;
       slot.valid = 0;
-      return;
+      return false;
     }
     if (slot.failure !== null) {
       // The chunk settles through the failing row: a later row starts a new chunk.
@@ -733,7 +783,9 @@ export class HostBatch {
           break;
         }
       }
+      return false;
     }
+    return packed !== null && n === end - start;
   }
 }
 

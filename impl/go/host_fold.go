@@ -82,6 +82,111 @@ func (r *hostFoldRun) settle(m *costMeter, foldLive *int64) {
 	r.end, r.fold, r.filter = 0, 0, 0
 }
 
+// A whole-table fold can pass each compact result to its reduction
+// directly. Admit every operand before changing any accumulator. A miss
+// leaves the selection and all prefetched prefixes for the record visitor,
+// which resolves errors in row and expression order.
+func (b *hostBatch) reduceWindow(n *pnode, first, end int, accs []*acc, env *evalEnv, m *costMeter, bound int64, foldLive *int64) (kept int, ok bool, err error) {
+	rows := end - first
+	if m.pendingTrips(int64(rows)*bound) || !narrowSumsFit(int64(rows), accs) {
+		return 0, false, nil
+	}
+	kept = rows
+	var filterCost int64
+	if s := b.filter; s != nil {
+		if !s.prepare(first, rows, false, 0) {
+			s.bound = false
+			return 0, false, nil
+		}
+		kept = selectedCount(&s.batch.selected)
+		for _, units := range s.charges[:rows] {
+			filterCost += units
+		}
+		if kept == 0 {
+			m.Charge(filterCost)
+			return 0, true, nil
+		}
+	}
+	b.setInput(first, nil, n, end, env, m)
+	for i := range b.outputs {
+		s := b.outputs[i].direct
+		if s.disabled || s.err != nil || s.valid != rows || s.answered != kept && !s.strictNulls(n.packed) {
+			return 0, false, nil
+		}
+	}
+	var fold int64
+	for i := range b.outputs {
+		s := b.outputs[i].direct
+		// The declared charge applies to every selected row, including
+		// strict NULLs omitted from the result lane.
+		fold += int64(kept) * s.typed.cost
+		if err = m.Poll(); err != nil {
+			break
+		}
+		if s.answered != 0 {
+			if err = s.reduceLane(accs[i:i+1], m, &fold); err != nil {
+				break
+			}
+		}
+	}
+	m.Charge(filterCost + fold)
+	*foldLive += fold
+	b.reset()
+	return kept, true, err
+}
+
+// A missing position can also mean a deferred argument. Only skip it
+// when every argument is available without I/O or validation, including
+// any later argument a strict gather stopped before reading.
+func (s *hostBatchSlot) strictNulls(p *packedLeaf) bool {
+	if !s.strictPacked {
+		return false
+	}
+	for _, a := range s.node.sargs {
+		if a.kind == reOuterColumn {
+			return false
+		}
+		if a.kind == reColumn {
+			t := &p.colTypes[a.index]
+			if !(foldIntegerType(t) || leafFloatType(t)) || p.dirs.regions[a.index].lazy != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Lane outputs are dense, typed slices. Borrow them as the same batch
+// columns as SQL expressions. Exact sums keep the ordered prefix and
+// contribute the actual decimal work to the window's single debit.
+func (s *hostBatchSlot) reduceLane(accs []*acc, m *costMeter, fold *int64) error {
+	a, count := accs[0], s.answered
+	switch a.plan {
+	case planCount:
+		a.count += int64(count)
+		return nil
+	case planSumDecimal, planAvg:
+		var units int64
+		for i := range count {
+			work, _ := a.sumDec.addInteger(s.integer(i))
+			units += work
+		}
+		if a.plan == planAvg {
+			a.count += int64(count)
+		} else {
+			a.seen = true
+		}
+		*fold += costs.DecimalWork * units
+		return m.pollBatch(count)
+	}
+	out := &s.lanes.out
+	col := batchColumn{class: s.typed.laneResult.class, i16: out.Int16, i32: out.Int32, i64: out.Int64, f32: out.Float32, f64: out.Float64}
+	t := s.typed.result.colType()
+	extrema := a.plan == planMin || a.plan == planMax
+	c := multiColumn{ty: &t, accs: accs, sum: !extrema, extrema: extrema}
+	return c.foldBatch(&col, count, nil, m)
+}
+
 // A direct fold prepares WHERE once per packed window. The scan consumes
 // the predicate costs in order, and every callback sees the same true bits.
 // On a failed probe the row evaluator retains responsibility for errors.

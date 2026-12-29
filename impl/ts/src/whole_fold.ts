@@ -306,6 +306,17 @@ function reducePair(
   return true;
 }
 
+// Reduce one lane at a time only when every intermediate sum fits, even
+// if later inputs would cancel an overflow. These inputs are at most i32.
+export function safeLaneSums(accs: Acc[], size: number): boolean {
+  for (const a of accs) {
+    if (a.plan !== "sumInt") continue;
+    const margin = BigInt(size) << 31n;
+    if (a.sumInt < minOf("i64") + margin || a.sumInt > maxOf("i64") - margin) return false;
+  }
+  return true;
+}
+
 class WholeFold {
   readonly columns: Column[] = [];
   readonly slots: (Column | null)[] = [];
@@ -341,16 +352,7 @@ class WholeFold {
     const size = end - first;
     let cost = this.cost === 0n ? 0n : this.cost * BigInt(size);
     if (cost && meter.pendingTrips(cost)) return -1;
-    if (this.hasSum) {
-      const margin = BigInt(size) << 31n;
-      for (const a of accs) {
-        if (
-          a.plan === "sumInt" &&
-          (a.sumInt < minOf("i64") + margin || a.sumInt > maxOf("i64") - margin)
-        )
-          return -1;
-      }
-    }
+    if (this.hasSum && !safeLaneSums(accs, size)) return -1;
     // The predicate column comes first. Other columns gather only the
     // selected offsets, preserving each operand's independent NULLs.
     let kept = size;

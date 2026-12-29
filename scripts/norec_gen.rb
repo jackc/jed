@@ -9408,14 +9408,16 @@ def gen_host_fold(seed)
     next [] if members.empty?
     products = members.filter_map { |_, k, v, *| k * v if k && v }
     scaled = members.filter_map { |_, _, v, *| 3 * v if v }
+    integers = members.filter_map { |row| row[1] }
     key = flag.nil? ? "NULL" : flag ? "no" : "yes"
-    [key, members.size.to_s, products.empty? ? "NULL" : products.sum.to_s, scaled.empty? ? "NULL" : scaled.sum.to_s]
+    [key, members.size.to_s, products.empty? ? "NULL" : products.sum.to_s,
+     scaled.empty? ? "NULL" : scaled.sum.to_s, integers.empty? ? "NULL" : integers.sum.to_s]
   end
-  ["sum(lane_scale(v,k)),sum(lane_scale(v,3))",
-   "sum(lane_scale(v,k)) FILTER (WHERE TRUE),sum(lane_scale(v,3)) FILTER (WHERE TRUE)",
-   "sum(v*k),sum(v*3)"].each do |expr|
+  ["sum(lane_scale(v,k)),sum(lane_scale(v,3)),sum(k)",
+   "sum(lane_scale(v,k)) FILTER (WHERE TRUE),sum(lane_scale(v,3)) FILTER (WHERE TRUE),sum(k) FILTER (WHERE TRUE)",
+   "sum(v*k),sum(v*3),sum(k)"].each do |expr|
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
-    q(out, "TITT", "SELECT lane_flag_not(f),count(*),#{expr} FROM t WHERE keep " \
+    q(out, "TITTI", "SELECT lane_flag_not(f),count(*),#{expr} FROM t WHERE keep " \
       "GROUP BY lane_flag_not(f) ORDER BY lane_flag_not(f)", expected)
   end
   # Independent compacted lanes, nested arithmetic and an ordinary
@@ -9440,6 +9442,19 @@ def gen_host_fold(seed)
   products = rows.filter_map { |_, k, v, *| v * k if k && k < cutoff && v }
   totals = [products, products.map { |v| v + 1 }].map { |vs| vs.empty? ? "NULL" : vs.sum.to_s }
   pred = "k<#{cutoff}"
+  # A strict lane compacts only present pairs. Check both a lone
+  # reduction and multiple consumers against an independent FILTER
+  # schedule and arithmetic on the original columns.
+  extrema = [products.min, products.max].map { |x| x.nil? ? "NULL" : x.to_s }
+  [["lane_scale(v,k)", false], ["v*k", false], ["lane_scale(v,k)", true]].each do |expr, filtered|
+    filter = filtered ? " FILTER (WHERE #{pred})" : ""
+    from = filtered ? " FROM t" : " FROM t WHERE #{pred}"
+    out << "# max_cost: 20000"
+    q(out, "T", "SELECT sum(#{expr})#{filter}#{from}", [totals.first])
+    stats = %w[count sum min max].map { |op| "#{op}(#{expr})#{filter}" }
+    out << "# max_cost: 80000"
+    q(out, "ITII", "SELECT #{stats.join(',')}#{from}", [products.size.to_s, totals.first, *extrema])
+  end
   # Stop on either side of a scan checkpoint. Compare a combined debit
   # over non-null inputs to a separate aggregate FILTER and plain SQL.
   stop = [255, 256, 257, 511, 512, 513, 819].sample(random: rng)

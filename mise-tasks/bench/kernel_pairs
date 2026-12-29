@@ -57,6 +57,11 @@ callbacks["meter_chain"] = mix.map { |x| "count((((#{x})+v)*3-v)/2+v) FROM s WHE
 # Isolate the per-row debit, then combine two consumers and a filter.
 callbacks["meter_count"] = mix.map { |x| "count(#{x})" }
 callbacks["meter_multi"] = mix.map { |x| "count(#{x}),sum((#{x})+v)::i64 FROM s WHERE k<47" }
+# Compare a single extremum with several independent output lanes.
+callbacks["lane_extrema"] = mix.map { |x| "min(#{x}) FROM s WHERE k<32" }
+callbacks["lane_stats"] = mix.zip(mix_id).map do |x, y|
+  "count(#{x}),sum(#{y})::i64,min(#{x}),max(#{y}) FROM s WHERE k<47"
+end
 # Each expression partitions the same 4,096 rows. SUM(k) distinguishes
 # the groups without depending on a host type's output spelling.
 layouts = {
@@ -80,6 +85,7 @@ layout_setup = [
 # has a fixed flag, so changing case preserves the label partition.
 lanes = {
   "scale" => ["sum(v*w)::i64", "sum(lane_scale(v,w))::i64"],
+  "lane_nullable" => ["count(v*w) FROM s WHERE k<47", "count(lane_scale(v,w)) FROM s WHERE k<47"],
   "composed_nullable" => ["sum(v*w+k)::i64", "sum(lane_scale(v,w)+k)::i64"],
   "constant" => ["sum(v*3)::i64", "sum(lane_scale(v,3))::i64"],
   "narrow" => ["sum(-k)", "sum(lane_ord(short_key))"],
@@ -162,6 +168,15 @@ BenchRun.lock do
         samples = paths.fetch(r["lang"])
         _, cost, events = samples.fetch(name).first
         labels = events.map(&:first)
+        # Both an empty output lane and a compact lane still account
+        # for every input. A label alone would miss a partial fallback.
+        if (i == 3 && %w[meter_count lane_extrema lane_stats].include?(family)) ||
+            (i == 1 && family == "lane_nullable")
+          typed = events.find { |event| event.first == "aggregate/typed" }
+          unless typed && typed[2, 2] == [4096, 0] && !labels.include?("aggregate/column")
+            abort "#{name} lost the typed aggregate window on #{r["lang"]}"
+          end
+        end
         if families.key?(family) && labels.sort != samples.fetch(control).first.last.map(&:first).sort
           abort "#{name} paths differ from #{control} on #{r["lang"]}"
         end

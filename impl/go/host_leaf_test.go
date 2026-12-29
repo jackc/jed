@@ -143,6 +143,63 @@ func TestHostPackedLaneGather(t *testing.T) {
 	if ok, err := b.outputs[0].fold(a, node, 7, m, nil); !ok || err == nil || err != slot.err {
 		t.Fatalf("expected selected prefix error: used %t, err %v", ok, err)
 	}
+
+	t.Run("direct window", func(t *testing.T) {
+		// The reduction must consume the two independent compact lanes
+		// in place. A failed sibling must leave both intact for the visitor.
+		const n = 25 // first NULLs in columns 1 and 0 at positions 3 and 24
+		calls := 0
+		fail := false
+		identity := &hostFuncEntry{result: types[1], cost: 3, strict: true, laneKernel: func(_ *HostContext, args []Lane, out *LaneOut) error {
+			calls++
+			copy(out.Int32, args[0].Int32)
+			if fail && calls == 2 {
+				return &LaneError{Row: 2, Err: newError(DataException, "second lane")}
+			}
+			return nil
+		}}
+		identity.laneArgs, identity.laneResult, _ = resolveLaneForms("identity", types[1:2], identity.result)
+		operand := func(c int) *rExpr {
+			return &rExpr{kind: reHostFunc, hostFn: identity, result: scalarInt32, hostArgs: types[1:2], sargs: args[c : c+1]}
+		}
+		specs := []aggSpec{{plan: planSumInt, operand: operand(1)}, {plan: planCount, operand: operand(0)}}
+		b := newFoldBatch(nil, specs, nil, cols, env)
+		accs := []*acc{{plan: planSumInt}, {plan: planCount}}
+		bound := b.foldBound(specs, cols, nil, false)
+		var lifetime, foldLive int64
+		m := &costMeter{Limit: 2000, lifetimeTotal: &lifetime, lifetimeLimit: n * bound}
+		reduce := func() (int, bool, error) {
+			return b.reduceWindow(node, 0, n, accs, env, m, bound, &foldLive)
+		}
+		if _, ok, err := reduce(); err != nil || ok || calls != 0 {
+			t.Fatal("a tight lifetime limit must decline before prefetch")
+		}
+		m.lifetimeLimit++
+		if kept, ok, err := reduce(); err != nil || !ok || kept != n || calls != 2 {
+			t.Fatalf("kept %d, used %t, calls %d, error %v", kept, ok, calls, err)
+		}
+		// Each column has one strict NULL, at a different position.
+		const sum = n*16 - n*(n-1)/2 - (16 - 3)
+		if accs[0].sumInt != sum || accs[1].count != n-1 || foldLive != n*bound || lifetime != foldLive || m.Accrued != foldLive {
+			t.Fatalf("sum %d, count %d, cost %d, lifetime %d", accs[0].sumInt, accs[1].count, m.Accrued, lifetime)
+		}
+		m.lifetimeLimit = 2000
+		// Dirty values can also have holes. A skipped deferred input
+		// needs the ordinary evaluator even after a strict packed run.
+		dirty := &pnode{vals: []storedRow{{IntValue(2), {kind: valUnfetched}}}}
+		if _, ok, err := b.reduceWindow(dirty, 0, 1, accs, env, m, bound, &foldLive); ok || err != nil || m.Accrued != n*bound {
+			t.Fatal("an unavailable argument was treated as a known NULL")
+		}
+		b.reset()
+		fail, calls = true, 0
+		if _, ok, err := reduce(); err != nil || ok || m.Accrued != n*bound || calls != 2 {
+			t.Fatal("a failed sibling consumed part of the window")
+		}
+		b.setInput(0, nil, node, n, env, m)
+		if calls != 2 || b.ready(specs[0].operand) == nil || b.slots[1].err == nil {
+			t.Fatal("visitor lost the prepared prefix or repeated a call")
+		}
+	})
 }
 
 // The corpus cannot distinguish direct consumption from a checked,

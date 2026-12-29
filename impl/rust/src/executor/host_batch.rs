@@ -17,6 +17,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 mod arithmetic;
+mod reduce;
 pub(super) use arithmetic::{ArithmeticFold, FoldWindow};
 
 /// The largest chunk a site prefetches (extensibility.md §4.2.1).
@@ -108,7 +109,9 @@ impl Slot {
         }
     }
 
-    #[inline]
+    // The grouped and mixed folds still probe once per selected input.
+    // Keep the carrier and its optional consuming closure in the caller.
+    #[inline(always)]
     fn probe_scalar<T>(
         &self,
         hf: &crate::extension::HostFunction,
@@ -1246,6 +1249,21 @@ fn selected_rows_reach_fold_callbacks() {
         .unwrap();
     let builder = builder
         .register_function(
+            HostFunction::lanes(
+                "lane_wide",
+                vec!["i32"],
+                "i64",
+                Box::new(|_, a, out| {
+                    assert!(a[0].as_i32().iter().all(|id| id % 3 != 0));
+                    out.as_i64().fill(i64::MAX);
+                    Ok(())
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )
+        .unwrap();
+    let builder = builder
+        .register_function(
             HostFunction::batched(
                 "batch_probe",
                 vec!["i32"],
@@ -1269,10 +1287,50 @@ fn selected_rows_reach_fold_callbacks() {
         },
     )
     .unwrap()
-    .session(Default::default());
-    db.set_max_cost(100_000);
-    db.set_lifetime_max_cost(1_000_000);
+    .session(crate::SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        ..Default::default()
+    });
     for predicate in ["k<2", "keep", "z IS NOT NULL"] {
+        // The non-strict lane has 240 answers, the strict one only
+        // 160. The physical path must account for all 600 inputs once.
+        FOLDED_ROWS.set(0);
+        let sql = format!(
+            "SELECT count(lane_probe(id,v,false)),sum(lane_probe(id,v,false)),
+             min(lane_probe(id,v,false)),max(lane_probe(id,v,false)),sum(lane_wide(v))
+             FROM t WHERE {predicate}"
+        );
+        let mut q = db.query(&sql, &[]).unwrap();
+        let rows = q.by_ref().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            rows[0][..4],
+            [
+                Value::Int(240),
+                Value::Int(160),
+                Value::Int(0),
+                Value::Int(1)
+            ]
+        );
+        assert_eq!(
+            rows[0][4],
+            Value::Decimal(Decimal::from_unscaled_i128(160 * i128::from(i64::MAX), 0))
+        );
+        assert_eq!(FOLDED_ROWS.get(), 240 * 4 + 160);
+        let stats = q.stats();
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == "aggregate/typed" && p.rows == 600 && p.materialized_rows == 0),
+            "{:?}",
+            stats.paths
+        );
+        assert!(!stats.paths.iter().any(|p| p.path == "aggregate/column"));
+
         arithmetic::FOLD_DEBITS.set(0);
         PACKED_ROWS.set(0);
         FOLDED_ROWS.set(0);

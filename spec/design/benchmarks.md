@@ -152,6 +152,15 @@ combines two operands with a selection and an integer sum. Run each
 calculation as SQL, a row callback, a boxed batch and a typed batch.
 Check the per-operator profiles as well as the totals.
 
+For compact typed results, compare the direct count and sums with
+`lane_extrema` (a filtered minimum), `lane_stats` (several direct
+aggregates over the same selection) and `lane_nullable` (a count with
+two independently nullable arguments). The last one distinguishes
+selected rows from values delivered to a strict callback. All three
+have matching SQL controls. Check that the typed variants and
+`meter_count` attribute all 4,096 inputs to `aggregate/typed` with
+zero materialized rows, including inputs rejected by the predicate.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

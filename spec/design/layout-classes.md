@@ -421,6 +421,35 @@ until its last consumer in the window. Values retained beyond that point
 need independent storage. Other consumers may materialize a checked
 value. A failed or abandoned batch cannot leave a stale result behind.
 
+**Reducing a whole window.** For an ungrouped direct aggregate, a
+consumer may reduce a compact typed output lane without dispatching
+the record visitor for each input. A range ends at the current leaf,
+the next scan checkpoint or the end of the available results, whichever
+comes first. Track input positions, selected positions and calls with
+answers separately. A rejected input still owes scan and predicate work.
+A selected strict NULL still owes the declared fixed cost and counts
+for aggregate input, but skips the kernel. A non-strict lane receives
+selected NULL arguments and returns a value for each. Do not treat an
+unavailable argument as a known NULL.
+
+Use the [bounded cost check](cost.md#61-the-columnar-lanes-under-a-ceiling)
+and keep the same logical operator attribution and cancellation checks.
+Count an answered run directly only when all counted results are known
+present. Preserve the order of transitions wherever intermediate errors,
+rounding or work units depend on it. Multiple operands must still report
+the first error in row and expression order. If the proof fails, continue
+with the first unconsumed row and reuse any ready answers. Never repeat
+host work to switch consumers.
+
+When [capture_paths](api.md#native-execution-paths) is enabled, report
+these input ranges as `aggregate/typed` with zero materialized rows.
+Include rejected inputs and strict NULLs. Only the unconsumed remainder
+belongs to the ordinary consumer.
+
+When grouping still needs a record visitor, an integer sum may read
+the checked integer carrier and null bit directly. Keep the ordered
+overflow check and the usual representation for spilled records.
+
 **Composition inside a fold.** Bind a bounded tree of checked integer
 arithmetic once per aggregate operand. A leaf may be a column, a bound
 constant or parameter, or the result of an eligible prefetched call.

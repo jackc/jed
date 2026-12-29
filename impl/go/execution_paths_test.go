@@ -130,6 +130,49 @@ func TestLengthPredicatePrepared(t *testing.T) {
 	}
 }
 
+// Each lane has fewer answers than the scan has input rows. Attribute
+// every input once, including rejections and strict NULLs.
+func TestHostFoldWindowPaths(t *testing.T) {
+	t.Parallel()
+	s := batchDB(t, twiceLane(&hostCalls{}, -1), 513)
+	s.setLifetimeMaxCostRaw(200_000)
+	s.engine.session.capturePlan = true
+	s.engine.session.capturePaths = true
+	run := func(limit int64) (cost, typed, column int64) {
+		t.Helper()
+		s.setMaxCostRaw(limit)
+		rows, err := s.Query(context.Background(), "SELECT count(host_twice(a)),sum(host_twice(a)) FROM t WHERE a < 400 OR a IS NULL")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := drainOutcome(rows); err != nil {
+			t.Fatal(err)
+		}
+		stats := rows.Stats()
+		for _, p := range stats.Paths {
+			switch p.Path {
+			case "aggregate/typed":
+				if p.MaterializedRows != 0 {
+					t.Fatalf("unexpected materialization: %+v", p)
+				}
+				typed = p.Rows
+			case "aggregate/column":
+				column = p.Rows
+			}
+		}
+		return stats.ActualCost, typed, column
+	}
+	cost, typed, column := run(100_000)
+	if typed != 513 || column != 0 {
+		t.Fatalf("typed %d, column %d", typed, column)
+	}
+	// A tighter ceiling fits the exact cost but can no longer admit
+	// the conservative bound of a later window.
+	if got, typed, column := run(cost + 1); got != cost || typed == 0 || column == 0 || typed+column != 513 {
+		t.Fatalf("cost %d, want %d, typed %d, column %d", got, cost, typed, column)
+	}
+}
+
 func TestExecutionPaths(t *testing.T) {
 	s := laneSession(t, "paths.jed", []string{
 		"CREATE TABLE t(id i32 PRIMARY KEY, amount i32)",

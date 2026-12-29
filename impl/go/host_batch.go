@@ -38,6 +38,9 @@ type hostBatchSlot struct {
 	// row has no prefetched outcome (a NULL / unevaluable argument) or its outcome was already taken on
 	// replay. Its length is the chunk's row count.
 	member []int32
+	// A successful strict packed gather omits only rejections and
+	// NULLs. A boxed gather can also omit a deferred or failed input.
+	strictPacked bool
 	// A typed result leaves the prefix in lanes.out. Other
 	// consumers use results. An error belongs to batch row answered.
 	typed    *hostFuncEntry
@@ -318,6 +321,7 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 	if leaf != nil && leaf.packed != nil && hf.laneKernel != nil {
 		batchRows, direct = slot.gatherPacked(leaf.packed, hf, strict, env, scratch, filter)
 	}
+	slot.strictPacked = direct && strict
 	if !direct {
 		batchRows = slot.gatherValues(rows, leaf, hf, strict, env, scratch, filter)
 	}
