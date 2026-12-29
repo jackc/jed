@@ -224,7 +224,7 @@ module JedNative
             bound = codec.gist_leaf_bound(operations, row, definition[:cols])
             [bound, key] if bound
           end
-          tree = entries.empty? ? nil : codec.gist_build(operations, entries)
+          tree = entries.empty? ? nil : codec.gist_build(operations, entries, capacity)
           count = height = 0
           visit = lambda do |node, depth|
             next unless node
@@ -238,7 +238,7 @@ module JedNative
           next index if index[:storage_tree_profile]
           entries = index[:method] == 'gin' ? codec.gin_index_entries(stored, definition) : codec.index_entries(stored, definition)
           tree = codec.build_tree(entries, capacity)
-          raw = PagedRows.new(rows.pool, 0, [], nil, tree: tree)
+          raw = PagedRows.new(rows.pool, 0, codec.index_leaf_columns(index[:method]), nil, tree: tree)
           index.merge(storage_tree_profile: raw.profile)
         end
       end

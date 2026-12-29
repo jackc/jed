@@ -232,12 +232,9 @@ module JedNative
               retype = true
               expr = action[:using] ? compile(action[:using], table_columns(t)) : nil
               old_type = column[:type]
-              # A literal time default has already been rounded at the old
-              # precision. ALTER converts that stored value just like a row.
-              if old_type == 'time' && column[:type_mod] && column.dig(:default, :kind) == :literal && column[:default][:value]
-                value = explicit_modifier(cast_value(column[:default][:value], old_type), old_type, column[:type_mod])
-                column[:default] = column[:default].merge(value: value.to_s)
-              end
+              # A constant default is a stored value of the old type. ALTER converts it just like a row.
+              constant = constant_default?(column)
+              column[:default] = { kind: :literal, type: old_type, value: constant_default(column) } if constant
               column[:type] = Types.normalize(action[:type])
               column[:type_mod] = action[:type_mod]
               if action.key?(:domain)
@@ -249,7 +246,7 @@ module JedNative
               end
               validate_schema_foreign_types(t)
               retype_identity_sequence(column, old_type) if column[:identity]
-              retype_column_default(column, action)
+              retype_column_default(column, action, constant)
               if column[:virtual]
                 # The slot stays NULL; reads evaluate under the new type (§6.4).
                 check_virtual_not_null(t, index)
@@ -309,9 +306,16 @@ module JedNative
 
     # alter.md §2.4: an expression default that does not take the new type as it is becomes
     # `cast ( old as type )`, rendered canonically; a constant default converts on read.
-    def retype_column_default(column, action)
+    def retype_column_default(column, action, constant)
       node = column[:default]
       return unless node
+      if constant && column[:type_mod] && %w[text bpchar].include?(column[:type])
+        # The new length is checked when the default is used, so the literal stays an expression.
+        column[:default] = node.merge(deferred: true)
+      elsif constant && constant_default?(column)
+        cast = compile({ kind: :cast, expr: node, type: action[:type], type_mod: action[:type_mod], cast_syntax: true }, [])
+        column[:default] = { kind: :literal, type: column[:type], value: unmetered_storage_scope { evaluate(cast, []) } }
+      end
       return if node[:kind] == :literal || node[:kind] == :unary && %w[+ -].include?(node[:op]) && node[:expr]&.dig(:kind) == :literal
       # The retained expression must not truncate before the new column's
       # assignment check. Only convert its base type here (alter.md §3.3).

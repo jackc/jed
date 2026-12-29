@@ -265,11 +265,13 @@ module JedNative
       result[:collation] = column[:collation] if column[:collation] && column[:collation] != 'C'
       if column[:default]
         container = type.end_with?('[]') || FileFormat::RANGE_ELEM.key?(type) || @types.key?(type)
-        null_default = container && column[:default][:kind] == :literal && column[:default][:value].nil?
-        if !null_default && (type.end_with?('[]') || FileFormat::RANGE_ELEM.key?(type))
-          raise Error.new('0A000', 'container column defaults have no supported file representation')
+        literal = column[:default][:kind] == :literal
+        if constant_default?(column)
+          # A constant default is stored as its value (format.md *Table entry*, has_default).
+          result[:default] = storage_value(type, constant_default(column))
+        elsif !literal || !column[:default][:value].nil?
+          result[:default_expr] = catalog_expression(column[:default])
         end
-        result[:default_expr] = catalog_expression(column[:default]) unless null_default
       end
       identity = column[:identity]
       result[:identity] = identity.is_a?(Hash) ? identity[:mode] : identity if identity
@@ -350,7 +352,7 @@ module JedNative
         elsif metadata && metadata.key?(:physical_tree)
           index[:physical_tree] = metadata[:physical_tree]
         elsif index[:tree_profile]
-          index[:physical_tree] = index[:tree_profile][:paged_rows] ? index[:tree_profile][:tree] : statistics_codec.tree_from_profile(index[:tree_profile], [])
+          index[:physical_tree] = index[:tree_profile][:paged_rows] ? index[:tree_profile][:tree] : statistics_codec.tree_from_profile(index[:tree_profile], [], gin: index[:kind] == 'gin')
         end
       end
       result[:rebuild_generation] = table[:index_rebuild_generation] if table[:index_rebuild_generation]
@@ -366,6 +368,20 @@ module JedNative
         result[:statistics] = table[:storage_statistics].map { |item| stale ? item.merge(stale: true) : item }
       end
       result
+    end
+
+    # The rowid after the largest stored one, which ends the rightmost leaf (format.md *Rowid
+    # reconstruction*).
+    def next_stored_rowid(rows, rowids)
+      return (rowids.max || -1) + 1 unless rows.is_a?(PagedRows)
+      node = rows.tree
+      return 0 unless node
+      node = node[:children].last until node[:children].empty?
+      key = node[:keys].last
+      raise Error.new('XX001', 'a table without a primary key has an invalid row key') unless key && key.bytesize == 8
+      rowid = FileFormat.new.decode_int(8, key)
+      raise Error.new('XX001', 'a stored row id has no successor') if rowid == (1 << 63) - 1
+      rowid + 1
     end
 
     def column_ordinal(table, name)
@@ -419,11 +435,34 @@ module JedNative
     end
 
     def unmetered_storage_evaluate(expression, table, stored_row, type)
+      unmetered_storage_scope do
+        row = stored_row.each_with_index.map { |value, i| from_storage_value(table[:columns][i][:type], value) }
+        storage_value(type, evaluate(expression, row))
+      end
+    end
+
+    # Whether the catalog holds a column's default as a value: a literal default of a built-in scalar
+    # type. A domain's, a literal still to be checked when it is applied (:deferred), and a date literal
+    # that names the current day stay expressions. HostEngine decides a host type's.
+    def constant_default?(column)
+      type, node = column.values_at(:type, :default)
+      return false unless node.is_a?(Hash) && node[:kind] == :literal && !node[:deferred] && !column[:domain]
+      return false if type.end_with?('[]') || FileFormat::RANGE_ELEM.key?(type) || @types.key?(type) || @enums&.key?(type)
+      !(type == 'date' && date_clock_offset(node[:value])) && !type.is_a?(HostStandIn) && !host_type(type)
+    end
+
+    def constant_default(column)
+      unmetered_storage_scope do
+        expression = compile(column[:default], [])
+        assign(evaluate(expression, []), column.merge(nullable: true), expression)
+      end
+    end
+
+    def unmetered_storage_scope
       cost, lifetime = @cost, @session_cost.total
       maximum, lifetime_maximum = @max_cost, @lifetime_max_cost
-      @max_cost, @lifetime_max_cost = 0, 0
-      row = stored_row.each_with_index.map { |value, i| from_storage_value(table[:columns][i][:type], value) }
-      storage_value(type, evaluate(expression, row))
+      @max_cost = @lifetime_max_cost = 0
+      yield
     ensure
       @cost, @session_cost.total = cost, lifetime
       @max_cost, @lifetime_max_cost = maximum, lifetime_maximum
@@ -500,7 +539,7 @@ module JedNative
                    rows.is_a?(PagedRows) ? PageSequence.new(rows.length, ->(index) { index }) : (0...rows.length).to_a
                  end
         [stored[:name], { name: stored[:name], columns: columns, constraints: constraints, indexes: indexes,
-                         rows: rows, rowids: rowids, next_rowid: (rows.is_a?(PagedRows) ? rowids.last || -1 : rowids.max || -1) + 1, temporary: false,
+                         rows: rows, rowids: rowids, next_rowid: stored[:pk].empty? ? next_stored_rowid(rows, rowids) : rows.length, temporary: false,
                          storage_rows: rows, storage_statistics: stored[:statistics], storage_tree_profile: stored[:tree_profile], storage_tree_rows: rows,
                          storage_keys: stored[:storage_keys],
                          collation_skew: columns.filter_map { |column| column[:collation] if skewed_collations.include?(column[:collation]) }.uniq }]
@@ -550,7 +589,8 @@ module JedNative
       default = if generated
                   nil
                 elsif column[:default_expr]
-                  parse_stored_expression(column[:default_expr], "default of column #{column[:name].inspect}")
+                  node = parse_stored_expression(column[:default_expr], "default of column #{column[:name].inspect}")
+                  node[:kind] == :literal ? node.merge(deferred: true) : node
                 elsif column.key?(:default) && column[:default] != :none
                   { kind: :literal, type: column[:type], value: from_storage_value(column[:type], column[:default]) }
                 end

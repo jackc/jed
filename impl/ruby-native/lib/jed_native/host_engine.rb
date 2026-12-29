@@ -143,6 +143,7 @@ module JedNative
     end
 
     def decode_value(type, buf, pos, fetch = nil) = super(host_codec_type(type), buf, pos, fetch)
+    def value_from_payload(type, payload) = super(host_codec_type(type), payload)
 
     # --- host GiST operator classes (host-types.md §7) ---------------------------------------------
 
@@ -196,11 +197,7 @@ module JedNative
       lane = v.is_a?(HostValue) ? v.lane : v
       lane = lane.is_a?(String) ? lane.b : key_body(op[:type], lane)
       opclass = op[:opclass]
-      bound = opclass&.leaf_key ? opclass.leaf_key.call(lane).b : lane.b
-      if bound.bytesize > 1024
-        raise Error.new('54000', "index row size #{bound.bytesize} exceeds maximum 1024 for index")
-      end
-      bound
+      opclass&.leaf_key ? opclass.leaf_key.call(lane).b : lane.b
     end
 
     def gist_comp_union(op, a, b)
@@ -1684,6 +1681,7 @@ module JedNative
       type = column[:type]
       array = type.is_a?(String) && type.end_with?('[]')
       host = host_type(array ? type.delete_suffix('[]') : type)
+      return export_unregistered_column(column, composite) { |plain| super(plain, composite: composite) } if !host && column[:host_storage]
       return super unless host
       stand_in = HostStandIn.for_type(host, host_typmod_of(column), array: array)
       constant = !array && !composite && !column[:generated] && !column[:identity] && host_constant_default(column)
@@ -1698,6 +1696,16 @@ module JedNative
         result[:default] = value.nil? ? nil : HostStandIn.to_storage(stand_in, value)
         result[:default_expr] = nil
       end
+      result
+    end
+
+    # A column whose host type is not registered is written back as it was read (host-types.md §2.3).
+    def export_unregistered_column(column, composite)
+      stand_in = column[:host_storage]
+      constant = column[:host_default]
+      result = yield column.merge(type: stand_in, type_mod: nil, typmod: nil, default: constant ? nil : column[:default])
+      result.merge!(type: stand_in, host: stand_in.host, **stand_in.storage_modifier)
+      result[:default] = constant[0] if constant
       result
     end
 
@@ -1783,6 +1791,7 @@ module JedNative
         result[:default] = default.merge(type: type.end_with?('[]') ? "#{host[:name]}[]" : host[:name])
       end
       result[:host_storage] = type
+      result[:host_default] = [column[:default]] if column.key?(:default) && column[:default] != :none
       result
     end
 

@@ -11,7 +11,7 @@ module JedNative
       return unless limit.is_a?(Integer) && limit.positive? && offset.is_a?(Integer) && limit + offset <= QueryPlans::MAX_ESTIMATE
       exact = keys.first
       return unless exact.kind == :host_call && exact.type == 'f64' && exact.extra&.dig(:operator)
-      return unless exact.value.strict && exact.value.volatility != :volatile
+      return unless exact.value.strict && exact.value.volatility == :immutable
       return if orders.first[:direction] == :desc || orders.first[:nulls] == :first
       return if predicate && !pushdown_safe?(predicate)
       primary = stored.dig(:native_primary_metadata, :columns) || []
@@ -141,7 +141,6 @@ module JedNative
           raise Error.new('XX001', 'GiST page reached twice') if node[:page] && !seen.add?(node[:page])
           node = node.load if node.is_a?(PagedGistNode)
           leaf = node[:leaf]
-          debit(CostSchedule::GIST_DESCENT) unless leaf
           node[leaf ? :entries : :children].each do |bounds, child|
             lower = nil
             if leaf || !bounds.first.empty?

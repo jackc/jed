@@ -376,7 +376,7 @@ module JedNative
           codec.key_body(metadata[:types][position], statistics_value(metadata[:types][position], value))
         end
       end
-      keys, pages, descents = [], 0, 0
+      keys, pages, tested = [], 0, 0
       matches = lambda do |bounds, leaf|
         bounds.each_with_index.all? do |bound, i|
           query = queries[i]
@@ -402,15 +402,16 @@ module JedNative
         raise Error.new('XX001', 'GiST page reached twice') if node[:page] && !seen.add?(node[:page])
         node = node.load if node.is_a?(PagedGistNode)
         if node[:leaf]
+          tested += node[:entries].length
           node[:entries].each { |bound, key| keys << key if matches.call(bound, true) }
         else
-          debit(CostSchedule::GIST_DESCENT)
-          descents += 1
+          tested += node[:children].length
           node[:children].each { |bound, child| visit.call(child) if matches.call(bound, false) }
         end
       end
       visit.call(metadata[:tree]) if metadata[:tree]
-      { ordinals: keys.sort.map { |key| metadata[:row_positions].fetch(key) }, pages: pages, descents: descents }
+      debit(CostSchedule::GIST_DESCENT * tested)
+      { ordinals: keys.sort.map { |key| metadata[:row_positions].fetch(key) }, pages: pages }
     ensure
       query_memory_release(visited) if visited
     end
@@ -525,7 +526,7 @@ module JedNative
             entries = runs.values.flatten.sort.map { |key| [key, nil] }
             profile = compact_tree_profile(tree).merge(physical_tree: tree)
           else
-            profile = secondary_tree_profile(codec, entries, table, imported: imported)
+            profile = secondary_tree_profile(codec, entries, table, imported: imported, gin: true)
             if imported
               entries = []
               walk = lambda do |node|
@@ -567,7 +568,7 @@ module JedNative
             # physical edit history and the committed page identities.
             prior[:tree]
           elsif !entries.empty?
-            codec.gist_build(ops, entries)
+            codec.gist_build(ops, entries, storage_capacity(table))
           end
           count, height = 0, 0
           freeze_node = lambda do |node, depth|
@@ -629,12 +630,12 @@ module JedNative
         end }
     end
 
-    def secondary_tree_profile(codec, entries, table = nil, previous: nil, imported: nil)
+    def secondary_tree_profile(codec, entries, table = nil, previous: nil, imported: nil, gin: false)
       pairs = entries.map do |key, _|
-        [key, { key: key, row: [], table: FileFormat::INDEX_TABLE, forms: [], comps: [], size: key.bytesize }]
+        [key, codec.index_record(key, gin)]
       end
       page_size = storage_page_size(table)
-      tree = imported ? codec.tree_from_profile(imported, pairs) : codec.patch_tree(previous, pairs, storage_capacity(table))
+      tree = imported ? codec.tree_from_profile(imported, pairs, gin: gin) : codec.patch_tree(previous, pairs, storage_capacity(table))
       compact_tree_profile(tree).merge(physical_tree: tree)
     end
 

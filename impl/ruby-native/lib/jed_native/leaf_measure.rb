@@ -280,9 +280,22 @@ module JedNative
   # The codec's side of leaf sizing: a table's shape, a record's facts, and a node's measure.
   module LeafSizing
     INDEX_TABLE = { columns: [].freeze }.freeze
+    # A GIN tree's records and pages carry their own column list, by identity: its separators are cut
+    # from its run keys (gin.md §4.5). Array.new: Ruby shares one object between `[].freeze` literals.
+    GIN_TABLE = { columns: Array.new.freeze }.freeze
     INDEX_SHAPE = LeafShape.new([].freeze, false, [], [])
     LEAF_SHAPES = 64
     INTEGER_SLOTS = { 'i16' => 1 << 15, 'i32' => 1 << 31, 'i64' => 1 << 63 }.freeze
+
+    def index_leaf_columns(kind) = (kind == 'gin' ? GIN_TABLE : INDEX_TABLE)[:columns]
+
+    EMPTY_LIST = [].freeze
+    def index_record(key, gin = false)
+      { key: key, row: EMPTY_LIST, table: gin ? GIN_TABLE : INDEX_TABLE, forms: EMPTY_LIST, comps: EMPTY_LIST, size: key.bytesize }
+    end
+
+    # The separator a leaf's first record copies up.
+    def leaf_separator(key, record) = record[:table].equal?(GIN_TABLE) ? gin_separator(key) : key.dup
 
     # A table's shape, cached by the identity of what defines it.
     def leaf_shape(table)

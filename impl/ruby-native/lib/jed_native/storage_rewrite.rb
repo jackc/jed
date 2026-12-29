@@ -183,14 +183,9 @@ module JedNative
         end
         emit(page, raw[:type], raw[:item_count], payload)
       else
-        payload = +''.b
-        values = node[:leaf] ? node[:entries] : node[:children]
-        values.each_with_index do |(bound, key), index|
-          bytes = @codec.gist_encode_bound(operations, bound)
-          payload << [bytes.bytesize].pack('n') << bytes
-          payload << (node[:leaf] ? [key.bytesize].pack('n') + key : @codec.pointer(children[index]))
-        end
-        emit(page, node[:leaf] ? FileFormat::PAGE_GIST_LEAF : FileFormat::PAGE_GIST_INTERIOR, values.length, payload)
+        payload = @codec.gist_payload(operations, node, children.map { |child| @codec.pointer(child) })
+        emit(page, node[:leaf] ? FileFormat::PAGE_GIST_LEAF : FileFormat::PAGE_GIST_INTERIOR,
+             (node[:leaf] ? node[:entries] : children).length, payload)
       end
       page
     end

@@ -36,12 +36,12 @@ module JedNative
       @first_page = 0
       @compressed_length = nil
       tag = pool.codec.encrypted? ? Crypto::TAG : 0
-      header = %w[text bpchar bytea json jsonpath].include?(type) ? 3 : 1
+      # A string column's inline value is the bare form; every other type keeps its value-codec tag.
+      inline = %w[text bpchar bytea json jsonpath].include?(type) ? FileFormat::TAG_INLINE_BARE : 0
       case @stored_bytes.getbyte(0)
-      when 0
-        raise Error.new('XX001', 'short inline value span') if @stored_bytes.bytesize < header
+      when inline
         @form = :inline
-        @payload_length = @stored_bytes.bytesize - header
+        @payload_length = @stored_bytes.bytesize - 1
         @stored_length = @payload_length
         @compression_outcome = :unknown
       when FileFormat::TAG_EXTERNAL
@@ -69,7 +69,7 @@ module JedNative
       if external? && (@first_page < FileFormat::ROOT_PAGE || @stored_length.zero?)
         raise Error.new('XX001', 'invalid stored overflow pointer')
       end
-      @plain_size = @payload_length + header
+      @plain_size = @payload_length + 1
       pool.codec.note_external(@stored_bytes) if external?
       freeze
     end
@@ -83,8 +83,7 @@ module JedNative
     end
 
     def resolve
-      value, finish = @pool.codec.decode_value(@type, @stored_bytes, 0, ->(page) { @pool.page(page) })
-      raise Error.new('XX001', 'stored value has trailing bytes') unless finish == @stored_bytes.bytesize
+      value = @pool.codec.decode_span(@type, @stored_bytes, ->(page) { @pool.page(page) })
       if %w[text bpchar json jsonpath].include?(@type) && !value.valid_encoding?
         raise Error.new('XX001', 'stored text is not valid UTF-8')
       end

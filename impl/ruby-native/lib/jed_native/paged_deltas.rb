@@ -57,12 +57,11 @@ module JedNative
             changed_keys.each { |old, current| updated = codec.delete_tree_key(updated, old, capacity) if old && old != current }
             changed_keys.each do |old, current|
               next unless current && old != current
-              record = { key: current, row: [], table: FileFormat::INDEX_TABLE, forms: [], comps: [], size: current.bytesize }
-              updated = pending_tree_put(codec, updated, current, record, capacity)
+              updated = pending_tree_put(codec, updated, current, codec.index_record(current), capacity)
             end
           end
           old_rows = metadata[:paged_rows]
-          raw_index = PagedRows.new(old_rows.pool, 0, [], nil, tree: updated)
+          raw_index = PagedRows.new(old_rows.pool, 0, codec.index_leaf_columns(metadata[:kind]), nil, tree: updated)
           index.merge(storage_tree_profile: raw_index.profile)
         end
       end
@@ -132,15 +131,16 @@ module JedNative
       operations = metadata[:opclasses]
       tree = metadata[:tree]
       edits = gist_entry_changes(codec, operations, metadata, changes)
+      capacity = storage_capacity(table)
       if tree.nil?
         entries = edits.filter_map { |_, _, bound, key| [bound, key] if bound }
-        tree = codec.gist_build(operations, entries) unless entries.empty?
+        entries.each { |bound, key| codec.check_gist_staged_entry(operations, bound, key, capacity) }
+        tree = codec.gist_build(operations, entries, capacity)
       else
-        capacity = storage_capacity(table)
         edit = lambda do |action, bound, key|
           visited = query_memory_owner
           seen = Set.new
-          tree = codec.public_send(action, operations, tree, bound, key) do |node, phase, &work|
+          tree = codec.public_send(action, operations, tree, bound, key, capacity) do |node, phase, &work|
             charge_checked(CostSchedule::PAGE_READ)
             frame = query_memory_owner
             begin
@@ -149,7 +149,8 @@ module JedNative
                 query_memory_add(visited, MemorySchedule::ENTRY + 4)
               end
               raise Error.new('XX001', 'GiST page reached twice') if phase != :promotion && node[:page] && !seen.add?(node[:page])
-              charge_checked(CostSchedule::GIST_DESCENT) unless node[:leaf]
+              node = node.load if node.is_a?(PagedGistNode)
+              charge_checked(CostSchedule::GIST_DESCENT * node[:children].length) unless node[:leaf]
               work.call
             ensure
               query_memory_release(frame)
@@ -165,6 +166,7 @@ module JedNative
         end
         edits.each { |_, _, bound, key| edit.call(:gist_insert, bound, key) if bound } if rekey
       end
+      tree = nil if tree && codec.gist_empty_node?(tree)
       count = height = 0
       walk = lambda do |node, depth|
         next if !node || node.is_a?(PagedGistNode)

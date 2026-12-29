@@ -67,7 +67,7 @@ module JedNative
       leaf
     end
 
-    def tree_from_profile(profile, pairs)
+    def tree_from_profile(profile, pairs, gin: false)
       records = pairs.to_h
       convert = lambda do |node|
         next nil unless node
@@ -78,7 +78,7 @@ module JedNative
               # A skewed or unavailable index is retained verbatim and is not
               # seekable. Its stored keys need not match the loaded collation.
               if pairs.empty? || pairs.first[1][:table][:columns].empty?
-                { key: key, row: [], table: FileFormat::INDEX_TABLE, forms: [], comps: [], size: key.bytesize }
+                index_record(key, gin)
               else
                 raise KeyError, 'stored primary key has no corresponding row'
               end
@@ -148,8 +148,9 @@ module JedNative
         middle = pick_split_m(1..(keys.length - 1), recs_payload_size(records), capacity, false, left_size, right_size)
         next unless middle
         at = [index, sibling_index].min
-        next if node_payload(node, capacity) - node[:keys][at].bytesize + keys[middle].bytesize > capacity
-        return [at, { keys: keys[0, middle], recs: records[0, middle], children: [] }, keys[middle].dup,
+        separator = leaf_separator(keys[middle], records[middle])
+        next if node_payload(node, capacity) - node[:keys][at].bytesize + separator.bytesize > capacity
+        return [at, { keys: keys[0, middle], recs: records[0, middle], children: [] }, separator,
                 { keys: keys[middle..], recs: records[middle..], children: [] }]
       end
       nil

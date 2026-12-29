@@ -17,7 +17,7 @@ module RubyStorageTest
                 malformed_binding_symbol.jed malformed_gist_empty.jed malformed_gist_expression_type.jed malformed_gist_overfull.jed
                 malformed_gist_shared_root.jed malformed_gist_expression_gin.jed malformed_gist_expression_kind.jed
                 malformed_gist_expression_missing_class.jed malformed_gist_expression_unique.jed
-                malformed_gist_expression_wrong_class.jed].freeze
+                malformed_gist_expression_wrong_class.jed malformed_value_length.jed].freeze
 
   def self.assert(value, message = 'assertion failed')
     raise message unless value
@@ -60,12 +60,12 @@ module RubyStorageTest
       accepted += 1
     end
     raise failures.join("\n") unless failures.empty?
-    assert(accepted == 141, "expected 141 readable fixtures, got #{accepted}")
+    assert(accepted == 144, "expected 144 readable fixtures, got #{accepted}")
   end
 
   def self.stored_jsonpath
     codec = JedNative::FileFormat.new
-    inline = ->(s) { codec.decode_value('jsonpath', [0, s.bytesize].pack('Cn') + s.b, 0).first }
+    inline = ->(s) { codec.decode_value('jsonpath', "\0".b + codec.write_uvarint(s.bytesize) + s.b, 0).first }
     payload = ->(s) { codec.value_from_payload('jsonpath', s.b) }
     [inline, payload].each do |decode|
       valid = 'lax $.key'
@@ -136,6 +136,20 @@ module RubyStorageTest
       end
     end
     page_size = expected.byteslice(8, 4).unpack1('N')
+    # The GiST exclusion fixture's first statement filled its index and its second edited it row by row.
+    if name == 'gist_exclude_table.jed'
+      table = state[:tables].first
+      index = table[:indexes].first
+      operations = codec.gist_opclasses_for(table, index)
+      entries = codec.table_entries(table).filter_map do |key, row|
+        bound = codec.gist_leaf_bound(operations, row, index[:cols])
+        [bound, key] if bound
+      end
+      capacity = codec.payload_capacity(page_size)
+      tree = codec.gist_build(operations, entries.take(7), capacity)
+      entries.drop(7).each { |bound, key| tree = codec.gist_insert(operations, tree, bound, key, capacity) { |_, &work| work.call } }
+      index[:physical_gist] = tree
+    end
     actual = codec.build_image(state[:types], state[:sequences], state[:tables], page_size,
                                state[:collations], definitions: state.fetch(:definitions, []), views: state[:views])
     assert(expected == actual, "encoded bytes differ from #{File.basename(path)}")
@@ -395,7 +409,7 @@ module RubyStorageTest
       public_send(name)
       puts "ruby-native storage: #{name} passed"
     end
-    puts "ruby-native storage: #{tests.length} tests passed (141 shared images, #{REBUILD.length} byte-exact encodes)"
+    puts "ruby-native storage: #{tests.length} tests passed (144 shared images, #{REBUILD.length} byte-exact encodes)"
   end
 
   def self.temporal_containers_reopen

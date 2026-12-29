@@ -313,7 +313,7 @@ module JedNative
         bound = @codec.gist_leaf_bound(operations, row, index[:cols])
         [bound, key] if bound
       end
-      entries.empty? ? nil : @codec.gist_build(operations, entries)
+      @codec.gist_build(operations, entries, @capacity)
     end
 
     def write_tree(node)
@@ -373,21 +373,20 @@ module JedNative
         end
         return page
       end
-      payload = +''.b
-      if node[:leaf]
-        node[:entries].each do |bound, key|
-          bytes = @codec.gist_encode_bound(operations, bound)
-          payload << [bytes.bytesize].pack('n') << bytes << [key.bytesize].pack('n') << key
+      # Decide each child first: its page takes part in the parent's comparison.
+      children = node[:leaf] ? [] : node[:children].map { |_, child| write_gist(child, operations) }
+      kind = node[:leaf] ? FileFormat::PAGE_GIST_LEAF : FileFormat::PAGE_GIST_INTERIOR
+      count = (node[:leaf] ? node[:entries] : children).length
+      if @disk && (origin = node[:origin])
+        stored = origin.pool.page(origin.page)
+        # A page read in the plaintext shape carries no tags, and a kept child keeps its tag.
+        if stored[:type] == kind && stored[:item_count] == count &&
+           stored[:payload].start_with?(@codec.gist_payload(operations, node, children.map { |page| [page].pack('N') }))
+          retain_gist(origin.page, origin)
+          return origin.page
         end
-        kind, count = FileFormat::PAGE_GIST_LEAF, node[:entries].length
-      else
-        node[:children].each do |bound, child|
-          child_page = write_gist(child, operations)
-          bytes = @codec.gist_encode_bound(operations, bound)
-          payload << [bytes.bytesize].pack('n') << bytes << @codec.pointer(child_page)
-        end
-        kind, count = FileFormat::PAGE_GIST_INTERIOR, node[:children].length
       end
+      payload = @codec.gist_payload(operations, node, children.map { |page| @codec.pointer(page) })
       raise Error.new('0A000', 'GiST page exceeds capacity') if payload.bytesize > @capacity
       page = @allocator.allocate
       @assignments << [node, page]

@@ -8,17 +8,19 @@ require_relative "persistent_tree"
 require_relative "paged_rows"
 require_relative "stored_value"
 require_relative "crypto"
+require_relative "gist_tree"
 require_relative "type_directory"
 require_relative "jsonpath"
 
 module JedNative
-  # Experimental v91 codec. Adapted from the independently handwritten Ruby
+  # Experimental v95 codec. Adapted from the independently handwritten Ruby
   # format verifier; the verifier remains separate and is never loaded here.
   # Instances hold their own composite catalog and decode reachability state.
   class FileFormat
     include PersistentTrees
+    include GistTrees
     MAGIC = "JEDB".b
-    VERSION = 91
+    VERSION = 95
     PAGE_HEADER = 16 # v7: the 12-byte v6 header (page_type/item_count/next_page) + a 4-byte per-page crc32 at offset 12
     ROOT_PAGE = 2  # the catalog root of a *fresh empty* db; relocatable thereafter (meta.root_page)
     TXID = 1
@@ -28,7 +30,6 @@ module JedNative
     PAGE_OVERFLOW = 4 # an out-of-line value slab, chained by next_page (large-values.md §12)
     PAGE_GIST_LEAF = 5     # v20: a GiST R-tree leaf (spec/design/gist.md §4.1)
     PAGE_GIST_INTERIOR = 6 # v20: a GiST R-tree interior (one bound per child, not N separators / N+1 children)
-    GIST_FANOUT = 4 # v20: max entries per GiST node; the (N+1)-th triggers a median picksplit (gist.md §4.1)
 
     # Value-codec presence tags beyond 0x00 present-inline-plain / 0x01 NULL (large-values.md §12/§13;
     # format.md "Large values"): 0x02 external-plain (u32 first_page + u32 payload_len), 0x03
@@ -587,9 +588,9 @@ module JedNative
 
       case type
       when "text", "bpchar", "bytea", "json", "jsonpath"
-        # json stores the verbatim text body, length-prefixed exactly like text (spec/design/json.md §4).
+        # json and jsonpath store the verbatim text body, length-prefixed like text (v94: a varint).
         bytes = v.b
-        "\x00".b + u16(bytes.bytesize) + bytes
+        "\x00".b + write_uvarint(bytes.bytesize) + bytes
       when "jsonb"
         # jsonb stores the present tag then the self-delimiting tagged-node tree (§2). The fixture value
         # is a pre-canonicalized node (tagged Ruby form — see encode_jsonb_body).
@@ -964,9 +965,9 @@ module JedNative
           next
         end
         # An array column (v10): type_code 15, flags, then the element-type descriptor
-        # (spec/design/array.md §3). Array columns carry no default this slice (bits 2/3 = 0). A text[]
-        # column with a non-C collation sets bit6 has_collation (v36) and appends the name after the
-        # element descriptor.
+        # (spec/design/array.md §3). A DEFAULT is always an expression default (v92, bit3): its text
+        # follows the element descriptor, in the slot a generation expression takes. A text[] column with a
+        # non-C collation sets bit6 has_collation (v36) and appends the name last.
         if (elem = array_elem(c[:type]))
           out << [15].pack("C")
           aflags = c[:not_null] ? 0b10 : 0
@@ -974,25 +975,28 @@ module JedNative
           # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
           gtext = generated_text(c)
           aflags |= 0b1000_1000 if gtext
+          aflags |= 0b1000 if c[:default_expr]
           # bit0 generated_virtual (v62), only with bit7.
           aflags |= 0b1 if gtext && c[:virtual]
           out << [aflags].pack("C")
           push_array_element_type(out, elem, c)
-          out << length16(gtext) << gtext.b if gtext
+          text = gtext || c[:default_expr]
+          out << length16(text) << text.b if text
           write_generated_deps(out, c) if gtext
           out << length16(c[:collation]) << c[:collation].b if c[:collation]
           next
         end
         # A range column (v15): type_code 17, flags, then the element-type descriptor — one scalar
-        # code (spec/design/ranges.md §3). Range columns carry no default this slice (bits 2/3 = 0).
+        # code (spec/design/ranges.md §3), then an expression default's text (v92, bit3).
         if (relem = range_elem(c[:type]))
           out << [17].pack("C")
           gtext = generated_text(c)
           # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
           # bit0 generated_virtual (v62), only with bit7.
-          out << [(c[:not_null] ? 0b10 : 0) | (gtext ? 0b1000_1000 : 0) | (gtext && c[:virtual] ? 0b1 : 0)].pack("C")
+          text = gtext || c[:default_expr]
+          out << [(c[:not_null] ? 0b10 : 0) | (gtext ? 0b1000_0000 : 0) | (text ? 0b1000 : 0) | (gtext && c[:virtual] ? 0b1 : 0)].pack("C")
           out << scalar_ref(relem)
-          out << length16(gtext) << gtext.b if gtext
+          out << length16(text) << text.b if text
           write_generated_deps(out, c) if gtext
           next
         end
@@ -1674,73 +1678,16 @@ module JedNative
     # jed maintained under text this reference cannot evaluate (unparsable_definitions.jed). A reader that
     # wrongly trusts it loses rows.
     def index_entries(table, ix)
-      empty = [].freeze
-      shape = { columns: empty }.freeze
       table_entries(table).filter_map do |storage_key, row|
         next unless index_admits?(ix, row)
         key = index_entry_key(table, ix, storage_key, row)
-        [key, { key: key, row: empty, table: shape, forms: empty, comps: empty, size: key.bytesize }]
+        [key, index_record(key)]
       end.sort_by { |key, _| key }
     end
 
-    # A GIN index's (entry_key, record-plan) pairs in entry-key order (spec/design/gin.md §4): one
-    # entry per DISTINCT non-NULL array element — encode(element) ‖ storage_key, with NO presence tag
-    # (a term is never NULL) and an EMPTY payload. A NULL whole-value array and an empty array yield no
-    # entries (they appear in no posting list). Terms dedup by their ENCODED bytes, not Ruby value
-    # equality: a float term's key canonicalizes -0 → +0 and every NaN (encoding.md §2.8), so {-0,0} and
-    # {NaN,NaN} are one term each (Ruby's uniq would keep two distinct NaN objects).
-    #
-    # A MULTI-column GIN index (v47, gin.md §4.4) prefixes each column's terms with its 0-based key position
-    # as one byte: column_tag ‖ term ‖ storage_key. A single-column index has no tag.
-    #
-    # Since v47 the tree's records are POSTING RUNS (gin.md §4.5): each term's storage keys, ascending,
-    # packed greedily into run keys of at most GIN_RUN_MAX_BYTES (a run of one key may be longer). A run
-    # key is term ‖ last ‖ body ‖ u16 BE len(body), the body front-coding every key but the last, in
-    # ascending order, as varint(shared) ‖ varint(suffix length) ‖ suffix against the previous key (the
-    # first against the last). A from-scratch image is this greedy packing.
-    GIN_RUN_MAX_BYTES = 64
-
-    def gin_varint(v)
-      out = "".b
-      loop do
-        byte = v & 0x7F
-        v >>= 7
-        return out << (v.zero? ? byte : byte | 0x80).chr if v.zero?
-
-        out << (byte | 0x80).chr
-      end
-    end
-
-    def gin_shared_prefix(a, b)
-      n = 0
-      n += 1 while n < a.bytesize && n < b.bytesize && a.getbyte(n) == b.getbyte(n)
-      n
-    end
-
-    def gin_encode_run(term, keys)
-      last = keys.last
-      body = "".b
-      prev = last
-      keys[0...-1].each do |k|
-        shared = gin_shared_prefix(prev, k)
-        body << gin_varint(shared) << gin_varint(k.bytesize - shared) << k.byteslice(shared..)
-        prev = k
-      end
-      (term + last + body + [body.bytesize].pack("n")).b
-    end
-
-    def gin_pack_runs(term, keys)
-      runs = []
-      start = 0
-      while start < keys.size
-        stop = start + 1
-        stop += 1 while stop < keys.size && gin_encode_run(term, keys[start..stop]).bytesize <= GIN_RUN_MAX_BYTES
-        runs << gin_encode_run(term, keys[start...stop])
-        start = stop
-      end
-      runs
-    end
-
+    # A GIN index's (run key, record) pairs in key order (spec/design/gin.md §4/§4.5): each term's
+    # ascending storage keys packed greedily into runs. Terms deduplicate by their encoded bytes, a NULL
+    # value has none, and a multi-column index prefixes each column's terms with its key position.
     def gin_index_entries(table, ix)
       postings = Hash.new { |h, k| h[k] = [] }
       ix[:cols].each_with_index do |ci, pos|
@@ -1765,7 +1712,7 @@ module JedNative
       end
       postings.keys.sort.flat_map do |term|
         gin_pack_runs(term, postings[term].sort).map do |key|
-          [key, { key: key, row: [], table: INDEX_TABLE, forms: [], comps: [], size: key.bytesize }]
+          [key, index_record(key, true)]
         end
       end.sort_by { |key, _| key }
     end
@@ -1842,372 +1789,6 @@ module JedNative
         out << gin_jsonb_scalar_term(node, node[0] == :str) # a raw scalar is a one-element array
       end
       out.uniq.sort
-    end
-
-    # --- GiST R-tree (spec/design/gist.md §3/§4.1) -------------------------------
-    #
-    # The on-disk form of a GiST index is a persisted R-tree (page types 5/6), NOT the flat leaf-key
-    # B-tree. The reference builds it exactly as the cores do: from the leaf SET in CANONICAL order —
-    # range_total_cmp, here the order-preserving range-bounds KEY bytes (encode_range_key, which is
-    # order-preserving for that total order by construction, encoding.md §2.11), ties by storage key —
-    # inserting each via least-enlargement choose-subtree + a deterministic median split at GIST_FANOUT.
-    # So the tree (and its bytes) are a pure function of the leaf set (content-deterministic), identical
-    # across every core. A node is { leaf: true, entries: [[bound, skey], ...] } or
-    # { leaf: false, children: [[union_bound, child_node], ...] }; `bound`/`union_bound` are range values
-    # (:empty or a {lower:,upper:,lower_inc:,upper_inc:} hash) and `skey` is a binary storage key.
-
-    # A GiST opclass (gist.md §2/§5/§6): { kind: :range, elem: <subtype> } for `range_ops`, or
-    # { kind: :scalar, type: <scalar> } for the scalar `=` opclass (GX2). The opclass is the ONLY
-    # type-specific part; the tree machinery below is opclass-agnostic, dispatching on `op[:kind]`.
-    # The per-column opclasses of a GiST index (gist.md §7): one per indexed column — `range_ops` for a
-    # range column, the scalar `=` opclass otherwise. A single-column GX1/GX2 index has one; an EXCLUDE
-    # backing index one per WITH column.
-    def gist_opclasses_for(table, ix)
-      ix[:cols].map do |ci|
-        ct = index_key_type(table[:columns], ci)
-        if (elem = range_elem(ct))
-          { kind: :range, elem: elem }
-        else
-          { kind: :scalar, type: ct }
-        end
-      end
-    end
-
-    # One column's leaf component bound for value `v`: the range value itself (range opclass), or `[v, v]`
-    # over the order-preserving KEY encoding (scalar opclass — a leaf is the degenerate `[v, v]`, the
-    # bytes `key_body` produces, byte-comparable, gist.md §6).
-    def gist_comp_leaf(op, v)
-      return v if op[:kind] == :range
-
-      k = key_body(op[:type], v).b
-      [k, k]
-    end
-
-    # A row's TUPLE leaf bound: one component per indexed column (callers skip a row with any NULL indexed
-    # column — gist.md §4.1/§7). For a single-column index this is a one-element tuple.
-    def gist_leaf_bound(ops, row, cols)
-      cols.each_with_index.map do |key, k|
-        value = key.is_a?(Hash) ? key.fetch(:evaluate).call(row) : row[key]
-        return nil if value.nil?
-        gist_comp_leaf(ops[k], value)
-      end
-    end
-
-    # Convex hull under the subtype's canonical key order. Infinite bounds and
-    # inclusive ties retain the same range semantics for every supported subtype.
-    def gist_range_union(a, b, elem)
-      return b if a == :empty
-      return a if b == :empty
-      if a[:lower].nil? || b[:lower].nil?
-        lower, lower_inc = nil, false
-      else
-        comparison = key_body(elem, a[:lower]) <=> key_body(elem, b[:lower])
-        lower = comparison <= 0 ? a[:lower] : b[:lower]
-        lower_inc = comparison.zero? ? a[:lower_inc] || b[:lower_inc] : (comparison < 0 ? a[:lower_inc] : b[:lower_inc])
-      end
-      if a[:upper].nil? || b[:upper].nil?
-        upper, upper_inc = nil, false
-      else
-        comparison = key_body(elem, a[:upper]) <=> key_body(elem, b[:upper])
-        upper = comparison >= 0 ? a[:upper] : b[:upper]
-        upper_inc = comparison.zero? ? a[:upper_inc] || b[:upper_inc] : (comparison > 0 ? a[:upper_inc] : b[:upper_inc])
-      end
-      { lower: lower, upper: upper, lower_inc: lower_inc, upper_inc: upper_inc }
-    end
-
-    # union of two COMPONENT bounds: the convex hull for a range; componentwise [min(min), max(max)]
-    # (byte-wise, the order-preserving key order) for a scalar.
-    def gist_comp_union(op, a, b)
-      return gist_range_union(a, b, op[:elem]) if op[:kind] == :range
-
-      amin, amax = a
-      bmin, bmax = b
-      [[amin, bmin].min, [amax, bmax].max]
-    end
-
-    # union of two TUPLE bounds — componentwise (one per indexed column).
-    def gist_union(ops, a, b)
-      ops.each_index.map { |k| gist_comp_union(ops[k], a[k], b[k]) }
-    end
-
-    # Serialize a TUPLE bound to its self-delimiting bytes — the per-column components concatenated, each
-    # the range body (ranges) or `[min, max]` length-prefixed (scalars). For a single-column index this is
-    # exactly the one component's bytes (gist.md §4.1/§6).
-    def gist_encode_bound(ops, bound)
-      return bound if bound.is_a?(String)
-      out = +"".b
-      ops.each_index do |k|
-        op = ops[k]
-        if op[:kind] == :range
-          out << encode_range_body(op[:elem], bound[k])
-        else
-          min, max = bound[k]
-          out << length16(min) << min << length16(max) << max
-        end
-      end
-      out
-    end
-
-    # The canonical total-order key for a TUPLE bound — the per-column sort keys concatenated, so the
-    # Array compares lexicographically over components (range_total_cmp = encode_range_key bytes for a
-    # range; the `[min, max]` key bytes for a scalar). `sort_by` appends the storage-key / subtree-min
-    # tiebreak uniformly.
-    def gist_sortkey(ops, bound)
-      ops.each_index.flat_map do |k|
-        ops[k][:kind] == :range ? [encode_range_key(ops[k][:elem], bound[k])] : bound[k]
-      end
-    end
-
-    def gist_node_union(ops, node)
-      bounds = node[:leaf] ? node[:entries].map { |b, _| b } : node[:children].map { |u, _| u }
-      bounds.reduce { |acc, b| gist_union(ops, acc, b) }
-    end
-
-    def gist_subtree_min_skey(node)
-      node[:min_skey] ||= if node[:leaf]
-        node[:entries].map { |_, s| s }.min
-      else
-        node[:children].map { |_, c| gist_subtree_min_skey(c) }.min
-      end
-    end
-
-    # Canonical leaf order: (bound_total_cmp(bound), skey).
-    def gist_sort_leaf!(ops, entries)
-      entries.sort_by! { |b, s| gist_sortkey(ops, b) + [s] }
-    end
-
-    # Canonical child order: (bound_total_cmp(union), subtree_min_skey).
-    def gist_sort_children!(ops, children)
-      children.sort_by! { |u, c| gist_sortkey(ops, u) + [gist_subtree_min_skey(c)] }
-    end
-
-    # choose-subtree (penalty): the child whose union, MERGED with the new entry, has the
-    # lexicographically-smallest serialized bound bytes; ties keep the lower slot (gist.md §3).
-    def gist_choose_child(ops, children, bound)
-      best = 0
-      best_key = nil
-      children.each_with_index do |(u, _), i|
-        key = gist_encode_bound(ops, gist_union(ops, u, bound))
-        if best_key.nil? || key < best_key
-          best = i
-          best_key = key
-        end
-      end
-      best
-    end
-
-    # Insert (bound, skey) into `node` (mutated in place); returns nil or a new right-sibling child
-    # [union_bound, node] when the node split.
-    def gist_insert_node(ops, node, bound, skey)
-      # Child sorting needs each subtree's minimum key. Only this insertion
-      # path changes; walking every other subtree on every insert is quadratic.
-      node.delete(:min_skey)
-      if node[:leaf]
-        node[:entries] << [bound, skey]
-        gist_sort_leaf!(ops, node[:entries])
-      else
-        i = gist_choose_child(ops, node[:children], bound)
-        sib = gist_insert_node(ops, node[:children][i][1], bound, skey)
-        node[:children][i][0] = gist_node_union(ops, node[:children][i][1])
-        node[:children] << sib if sib
-        gist_sort_children!(ops, node[:children])
-      end
-      gist_split_if_overflow(ops, node)
-    end
-
-    # Split an over-FANOUT node at the median (ceil(n/2)); return the new right sibling [union, node].
-    def gist_split_if_overflow(ops, node)
-      key = node[:leaf] ? :entries : :children
-      return nil if node[key].size <= GIST_FANOUT
-
-      mid = (node[key].size + 1) / 2 # ceil(n/2) = div_ceil
-      right_items = node[key].slice!(mid..)
-      right = node[:leaf] ? { leaf: true, entries: right_items } : { leaf: false, children: right_items }
-      [gist_node_union(ops, right), right]
-    end
-
-    # Path edits copy the selected node and preserve unmodified children,
-    # including their page references. Unlike a bulk build, interior ties
-    # keep their relative order (gist.md §4.1).
-    def gist_edited_children(ops, children)
-      children.each_with_index.sort_by { |(bound, _), i| [gist_sortkey(ops, bound), i] }.map(&:first)
-    end
-
-    def gist_insert_path(ops, original, bound, key, &visit)
-      visit.call(original) do
-        if original[:leaf]
-          entries = original[:entries].dup
-          raise Error.new('XX001', 'duplicate GiST entry') if entries.any? { |_, k| k == key }
-          entries << [bound, key]
-          gist_sort_leaf!(ops, entries)
-          node = { leaf: true, entries: entries }
-        else
-          children = original[:children].dup
-          slot = gist_choose_child(ops, children, bound)
-          child, sibling = gist_insert_path(ops, children[slot][1], bound, key, &visit)
-          children[slot] = [gist_node_union(ops, child), child]
-          children << sibling if sibling
-          node = { leaf: false, children: gist_edited_children(ops, children) }
-        end
-        [node, gist_split_if_overflow(ops, node)]
-      end
-    end
-
-    def gist_insert(ops, root, bound, key, &visit)
-      root ||= { leaf: true, entries: [] }
-      node, sibling = gist_insert_path(ops, root, bound, key, &visit)
-      return node unless sibling
-      children = [[gist_node_union(ops, node), node], sibling]
-      { leaf: false, children: gist_edited_children(ops, children) }
-    end
-
-    def gist_remove_path(ops, original, bound, key, &visit)
-      visit.call(original) do
-        if original[:leaf]
-          encoded = gist_encode_bound(ops, bound)
-          slot = original[:entries].index { |b, k| k == key && gist_encode_bound(ops, b) == encoded }
-          next original unless slot
-          entries = original[:entries].dup
-          entries.delete_at(slot)
-          next entries.empty? ? nil : { leaf: true, entries: entries }
-        end
-        updated = original
-        original[:children].each_with_index do |(cover, child), i|
-          # Opaque host covers have no general containment operation.
-          next unless ops.each_with_index.all? do |op, k|
-            if op[:kind] == :host
-              !op[:opclass]&.canonical_union || cover[k].empty? || gist_comp_union(op, cover[k], bound[k]) == cover[k]
-            else
-              gist_comp_union(op, cover[k], bound[k]) == cover[k]
-            end
-          end
-          replacement = gist_remove_path(ops, child, bound, key, &visit)
-          next if child.equal?(replacement)
-          children = original[:children].dup
-          if replacement
-            children[i] = [gist_node_union(ops, replacement), replacement]
-          else
-            children.delete_at(i)
-          end
-          updated = children.empty? ? nil : { leaf: false, children: gist_edited_children(ops, children) }
-          break
-        end
-        updated
-      end
-    end
-
-    def gist_remove(ops, root, bound, key, &visit)
-      node = root && gist_remove_path(ops, root, bound, key, &visit)
-      raise Error.new('XX001', 'missing GiST entry') if node.equal?(root)
-      while node && !node[:leaf] && node[:children].size == 1
-        node = node[:children].first[1]
-        visit.call(node, :promotion) { nil }
-      end
-      node
-    end
-
-    # Build the canonical R-tree from leaf entries [[bound, skey], ...].
-    def gist_build(ops, entries)
-      root = { leaf: true, entries: [] }
-      entries.sort_by { |b, s| gist_sortkey(ops, b) + [s] }.each do |bound, skey|
-        sib = gist_insert_node(ops, root, bound, skey)
-        next unless sib
-
-        children = [[gist_node_union(ops, root), root], sib]
-        gist_sort_children!(ops, children)
-        root = { leaf: false, children: children }
-      end
-      root
-    end
-
-    # Serialize the R-tree post-order into `pages` (children before parent, root last); returns
-    # [root_index, next_index]. Leaf entry: bound_len(u16) ‖ bound ‖ skey_len(u16) ‖ skey.
-    # Interior entry: bound_len(u16) ‖ union_bound ‖ child_page(u32). (gist.md §4.1)
-    def gist_serialize(ops, node, next_index, pages)
-      if node[:leaf]
-        payload = +"".b
-        node[:entries].each do |bound, skey|
-          b = gist_encode_bound(ops, bound)
-          payload << length16(b) << b << length16(skey) << skey
-        end
-        index = next_index
-        next_index += 1
-        page_out(pages, @gist_page_size, index, PAGE_GIST_LEAF, node[:entries].size, payload)
-        [index, next_index]
-      else
-        child_indices = node[:children].map do |_, c|
-          ci, next_index = gist_serialize(ops, c, next_index, pages)
-          ci
-        end
-        payload = +"".b
-        node[:children].each_with_index do |(u, _), i|
-          b = gist_encode_bound(ops, u)
-          payload << length16(b) << b << pointer(child_indices[i])
-        end
-        index = next_index
-        next_index += 1
-        page_out(pages, @gist_page_size, index, PAGE_GIST_INTERIOR, node[:children].size, payload)
-        [index, next_index]
-      end
-    end
-
-    # Build + serialize a GiST index's R-tree from a table's rows; returns [root_index, next_index].
-    # One leaf entry per row with NO NULL indexed column (any NULL → the row is not indexed, gist.md
-    # §4.1/§7). An empty index serializes nothing and returns root 0 (the empty-index convention).
-    def serialize_gist_index(table, ix, next_index, pages)
-
-      ops = gist_opclasses_for(table, ix)
-      entries = []
-      table_entries(table).each do |storage_key, row|
-        next unless index_admits?(ix, row)
-        bound = gist_leaf_bound(ops, row, ix[:cols])
-        entries << [bound, storage_key] if bound
-      end
-      return [0, next_index] if entries.empty?
-
-      gist_serialize(ops, gist_build(ops, entries), next_index, pages)
-    end
-
-    # A GiST index's leaf keys (bound ‖ skey), one per fully-non-NULL indexed row, sorted bytewise — the
-    # SET a round-trip read must reproduce (order-independent: the comparison sorts).
-
-    # Walk a persisted GiST R-tree (page types 5/6), returning its leaf keys (bound ‖ skey) — the
-    # inverse of serialize_gist_index for the round-trip read.
-    def read_gist_keys(image, ps, root_page)
-      keys = []
-      seen = Set.new
-      walk = lambda do |idx|
-        return if idx.zero?
-
-        raise "GiST page reached twice" unless seen.add?(idx)
-        pg = read_page(image, ps, idx)
-        raise "invalid GiST fanout" unless pg[:item_count].between?(1, GIST_FANOUT)
-        case pg[:type]
-        when PAGE_GIST_LEAF
-          pos = 0
-          pg[:item_count].times do
-            bl, pos = take(pg[:payload], pos, 2)
-            bound, pos = take(pg[:payload], pos, bl.unpack1("n"))
-            sl, pos = take(pg[:payload], pos, 2)
-            skey, pos = take(pg[:payload], pos, sl.unpack1("n"))
-            keys << (bound + skey).b
-          end
-        when PAGE_GIST_INTERIOR
-          children = []
-          pos = 0
-          pg[:item_count].times do
-            bl, pos = take(pg[:payload], pos, 2)
-            _bound, pos = take(pg[:payload], pos, bl.unpack1("n"))
-            cp, pos = take(pg[:payload], pos, 4)
-            children << cp.unpack1("N")
-          end
-          children.each { |cp| walk.call(cp) }
-        else
-          raise "expected a GiST node page, got type #{pg[:type]}"
-        end
-      end
-      walk.call(root_page)
-      keys
     end
 
     # --- out-of-line large values (large-values.md §12) -------------------------
@@ -2720,7 +2301,7 @@ module JedNative
         else
           value = row[i]
           if value.nil? then 0
-          elsif value.is_a?(StoredValue) then value.plain_size - (kind == :string ? 2 : 0)
+          elsif value.is_a?(StoredValue) then value.plain_size
           elsif kind == :string then 1 + value.bytesize
           else leaf_inline(c, value).bytesize
           end
@@ -2815,7 +2396,7 @@ module JedNative
     def emit_value(c, v, form, comp, cap, alloc, pages, retain: nil)
       if v.is_a?(StoredValue)
         if v.form == form
-          return string_col?(c) && form == :inline ? [TAG_INLINE_BARE].pack("C") + v.planning_payload : v.stored_bytes unless v.external?
+          return v.stored_bytes unless v.external?
           if retain
             retain.call(v)
             return v.stored_bytes
@@ -3139,7 +2720,7 @@ module JedNative
           raise Error.new('0A000', "a leaf entry that fits no leaf (0A000)") if m.nil?
 
           nodes << { keys: node[:keys][0, m], recs: node[:recs][0, m], children: [] }
-          seps << node[:keys][m].dup
+          seps << leaf_separator(node[:keys][m], node[:recs][m])
           node = { keys: node[:keys][m..], recs: node[:recs][m..], children: [] }
           edited = edited && edited >= m ? edited - m : nil
         else
@@ -3707,7 +3288,8 @@ module JedNative
           next
         end
         # An array column (v10, type_code 15): flags, then the element-type descriptor
-        # (spec/design/array.md §3). The column type is the element type's string + "[]". No default.
+        # (spec/design/array.md §3). The column type is the element type's string + "[]". Bit3 without
+        # bit7 is an expression default (v92).
         if tc.getbyte(0) == 15
           aflags, pos = take(buf, pos, 1)
           af = aflags.getbyte(0)
@@ -3715,8 +3297,6 @@ module JedNative
           raise "generated_virtual set without is_generated" if (af & 0b1000_0001) == 0b1
 
           check_container_generated_flags(af)
-          raise "default_is_expr set on an array column" if (af & 0b1000) != 0 && (af & 0b1000_0000).zero?
-
           elem_domain = buf.getbyte(pos) == 22
           if elem_domain
             elem_type, pos = take_str(buf, pos + 1)
@@ -3724,8 +3304,8 @@ module JedNative
           else
             elem_type, etm, pos = read_array_element_type(buf, pos)
           end
-          agenerated = nil
-          agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
+          atext = nil
+          atext, pos = take_str(buf, pos) if (af & 0b1000) != 0
           generated_attrs, pos = read_generated_deps(buf, pos, af)
           # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
           collation = nil
@@ -3738,12 +3318,13 @@ module JedNative
           end
           columns << { name: cname, type: HostStandIn.array_of(elem_type), pk: false, not_null: (af & 0b10) != 0,
                        precision: etm[:precision], scale: etm[:scale], varchar_len: etm[:varchar_len], default: :none,
-                       default_expr: agenerated, identity: nil, collation: collation, temporal: etm[:temporal],
-                       generated: !agenerated.nil? }.merge(generated_attrs).merge((af & 0b1) != 0 ? { virtual: true } : {}).merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
+                       default_expr: atext, identity: nil, collation: collation, temporal: etm[:temporal],
+                       generated: (af & 0b1000_0000) != 0 }.merge(generated_attrs).merge((af & 0b1) != 0 ? { virtual: true } : {}).merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
           next
         end
         # A range column (v15, type_code 17): flags, then the element-type descriptor — one scalar code
-        # (spec/design/ranges.md §3). The column type is the element's range name. No default this slice.
+        # (spec/design/ranges.md §3). The column type is the element's range name. Bit3 without bit7 is an
+        # expression default (v92).
         if tc.getbyte(0) == 17
           rflags, pos = take(buf, pos, 1)
           rf = rflags.getbyte(0)
@@ -3751,17 +3332,16 @@ module JedNative
           raise "generated_virtual set without is_generated" if (rf & 0b1000_0001) == 0b1
 
           check_container_generated_flags(rf)
-          raise "invalid range column flags" if (rf & 0b100_0000) != 0 ||
-                                                ((rf & 0b1000) != 0 && (rf & 0b1000_0000).zero?)
+          raise "invalid range column flags" if (rf & 0b100_0000) != 0
 
           rname, pos = read_range_elem(buf, pos)
-          rgenerated = nil
-          rgenerated, pos = take_str(buf, pos) if (rf & 0b1000_0000) != 0
+          rtext = nil
+          rtext, pos = take_str(buf, pos) if (rf & 0b1000) != 0
           generated_attrs, pos = read_generated_deps(buf, pos, rf)
           columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
                        precision: nil, scale: nil, varchar_len: nil, default: :none,
-                       default_expr: rgenerated, identity: nil, collation: nil, temporal: nil,
-                       generated: !rgenerated.nil? }.merge(generated_attrs).merge((rf & 0b1) != 0 ? { virtual: true } : {})
+                       default_expr: rtext, identity: nil, collation: nil, temporal: nil,
+                       generated: (rf & 0b1000_0000) != 0 }.merge(generated_attrs).merge((rf & 0b1) != 0 ? { virtual: true } : {})
           next
         end
         raise "column type code #{tc.getbyte(0)} is retired or unknown" unless tc.getbyte(0) == TYPE_REF_SCALAR
@@ -4148,8 +3728,7 @@ module JedNative
 
       case type
       when "text", "bpchar"
-        len, pos = take(buf, pos, 2)
-        sb, pos = take(buf, pos, len.unpack1("n"))
+        sb, pos = take_varbytes(buf, pos)
         [decode_utf8(sb), pos]
       when "boolean"
         bb, pos = take(buf, pos, 1)
@@ -4159,8 +3738,7 @@ module JedNative
       when "decimal"
         decode_decimal_body(buf, pos)
       when "bytea"
-        len, pos = take(buf, pos, 2)
-        bb, pos = take(buf, pos, len.unpack1("n"))
+        bb, pos = take_varbytes(buf, pos)
         [bb.dup.force_encoding("ASCII-8BIT"), pos] # raw bytes, no UTF-8 assertion
       when "uuid"
         ub, pos = take(buf, pos, 16) # fixed 16 bytes, no length prefix
@@ -4169,8 +3747,7 @@ module JedNative
         bb, pos = take(buf, pos, bytes_n_width(type)) # a host bytes(n): n raw bytes
         [bb.b, pos]
       when "json", "jsonpath"
-        len, pos = take(buf, pos, 2) # verbatim text, length-prefixed like text (spec/design/json.md §4)
-        sb, pos = take(buf, pos, len.unpack1("n"))
+        sb, pos = take_varbytes(buf, pos) # verbatim text, length-prefixed like text (spec/design/json.md §4)
         [value_from_payload(type, sb), pos]
       when "jsonb"
         decode_jsonb_body(buf, pos) # the self-delimiting tagged-node tree (§2)
@@ -4207,6 +3784,29 @@ module JedNative
         shift += 7
         raise "jsonb varint overflows u64" if shift >= 64
       end
+    end
+
+    # Read a varbytes body (v94): a varint byte length of at most five bytes, the shortest encoding of
+    # a u32, then that many bytes -> [bytes, pos].
+    def take_varbytes(buf, pos)
+      start = pos
+      len, pos = read_uvarint(buf, pos)
+      if len > 0xFFFF_FFFF || pos - start > 1 && len < 1 << (7 * (pos - start - 1))
+        raise "a value length is not a shortest-form u32 varint"
+      end
+
+      take(buf, pos, len)
+    end
+
+    # A leaf span -> its value. A string column's inline value is the bare tag and its content; every
+    # other span is the value codec, whole.
+    def decode_span(type, span, fetch = nil)
+      return value_from_payload(type, span.byteslice(1..)) if span.getbyte(0) == TAG_INLINE_BARE
+
+      value, finish = decode_value(type, span, 0, fetch)
+      raise "stored value has trailing bytes" unless finish == span.bytesize
+
+      value
     end
 
     # Decode a jsonb node body (inverse of encode_jsonb_body, spec/design/json.md §2.1) into the tagged
@@ -4581,7 +4181,7 @@ module JedNative
               end
               raise "the tag 0x01 inside a leaf region" if tag == 0x01
 
-              body << (tag == TAG_INLINE_BARE ? "\x00".b + u16(s.bytesize - 1) + s.byteslice(1..) : s)
+              body << s
             end
             body.bytesize
           end
@@ -4632,13 +4232,8 @@ module JedNative
         return nil if len.zero?
 
         body = region[:body]
-        if STRING_TYPES.include?(type) && type != "jsonpath" && body.getbyte(lo) == 0
-          # Inline strings have no recursive type work. Keep their value extent
-          # check local: a corrupt length must never read the following slot.
-          raise "unexpected end of page data" if len < 3
-          size = body.unpack1('n', offset: lo + 1)
-          raise "unexpected end of page data" if size + 3 > len
-          value = body.byteslice(lo + 3, size)
+        if body.getbyte(lo) == TAG_INLINE_BARE && type != "jsonpath"
+          value = body.byteslice(lo + 1, len - 1)
           if type == "bytea"
             value.force_encoding('ASCII-8BIT')
           else
@@ -4647,7 +4242,7 @@ module JedNative
             value
           end
         else
-          decode_value(type, body.byteslice(lo, len), 0, fetch).first
+          decode_span(type, body.byteslice(lo, len), fetch)
         end
       end
     end
@@ -4891,7 +4486,7 @@ module JedNative
               operations = gist_opclasses_for(entry, index)
               index[:gist_profile] = PagedGistNode.profile(pool, index[:root_page], operations)
             else
-              index_rows = PagedRows.new(pool, index[:root_page], [], nil)
+              index_rows = PagedRows.new(pool, index[:root_page], index_leaf_columns(index[:kind]), nil)
               index[:tree_profile] = index_rows.profile
             end
           end

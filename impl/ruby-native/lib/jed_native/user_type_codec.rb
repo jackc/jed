@@ -174,17 +174,12 @@ module JedNative
       flags = c[:not_null] ? 0b10 : 0
       flags |= 0b100_0000 if c[:collation]
       gtext = generated_text(c)
-      flags |= 0b1000_1000 if gtext
+      text = gtext || c[:default_expr]
+      flags |= 0b1000 if text
+      flags |= 0b1000_0000 if gtext
       dn = c[:domain].delete_suffix("[]")
-      if c[:domain].end_with?("[]")
-        out << [15, flags, 22].pack("CCC") << length16(dn) << dn.b
-        out << length16(gtext) << gtext.b if gtext
-      else
-        flags |= 0b1000 if c[:default_expr]
-        out << [22, flags].pack("CC") << length16(dn) << dn.b
-        text = gtext || c[:default_expr]
-        out << length16(text) << text.b if text
-      end
+      out << (c[:domain].end_with?("[]") ? [15, flags, 22] : [22, flags]).pack("C*") << length16(dn) << dn.b
+      out << length16(text) << text.b if text
       write_generated_deps(out, c) if gtext
       out << length16(c[:collation]) << c[:collation].b if c[:collation]
       out

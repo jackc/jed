@@ -296,7 +296,7 @@ module JedNative
 
         column = "column #{t[:columns][ci][:name]}"
         begin
-          value = @codec.decode_value(type, raw, 0, overflow_fetch).first
+          value = @codec.decode_span(type, raw, overflow_fetch)
           # A registered integer-class host type may narrow the stored range
           # beyond its lane's width, e.g. time_io (format.md v83).
           Types.from_storage_value(type, value) if type.is_a?(HostStandIn)
@@ -519,7 +519,7 @@ module JedNative
         return false unless run&.start_with?(term)
 
         begin
-          IntegrityCheck.gin_decode_run(term.bytesize, run).include?(k)
+          @codec.gin_decode_run(term, run).include?(k)
         rescue StandardError
           false
         end
@@ -998,7 +998,7 @@ module JedNative
           check_canonical(page, pg, keys, regions, info)
           if @gin
             begin
-              @postings += keys.sum { |key| IntegrityCheck.gin_run_postings(key) }
+              @postings += keys.sum { |key| @check.codec.gin_run_postings(key) }
             rescue Error, StandardError => e
               raise unless @check.decode_error?(e)
 
@@ -1077,7 +1077,7 @@ module JedNative
         [children, seps]
       end
 
-      # A value's stored bytes in a parsed leaf region, re-tagged for decode_value; nil for NULL.
+      # A value's span in a parsed leaf region, for decode_span; nil for NULL.
       def raw_value(region, i)
         if region[:width]
           w = region[:width]
@@ -1141,7 +1141,8 @@ module JedNative
             @check.finding('tree_depth_uneven', object: @object, page: page, detail: "leaf at depth #{depth}, others at #{@leaf_depth}")
           end
         end
-        if parent_bound && !items.all? { |bound, _, _| IntegrityCheck.gist_bound_contains?(@check.codec, @ops, parent_bound, bound) }
+        node = { leaf: leaf, (leaf ? :entries : :children) => items.map { |bound, _, item| [bound, item] } }
+        if parent_bound && !@check.codec.gist_cover_valid?(@ops, parent_bound, node)
           @check.finding('gist_bounds_violation', object: @object, page: page, detail: "a bound lies outside its parent's bound for this page")
         end
         if leaf
@@ -1155,138 +1156,29 @@ module JedNative
       def parse(pg)
         return nil unless [FileFormat::PAGE_GIST_LEAF, FileFormat::PAGE_GIST_INTERIOR].include?(pg[:type])
 
+        raise 'a GiST node has no entries' if pg[:item_count].zero?
         codec = @check.codec
         payload = pg[:payload]
         pos = 0
+        previous = nil
         (0...pg[:item_count]).map do
           bl, pos = codec.take(payload, pos, 2)
           raw, pos = codec.take(payload, pos, bl.unpack1('n'))
-          bound = IntegrityCheck.gist_decode_bound(codec, @ops, raw.b)
+          bound = codec.decode_gist_bound(@ops, raw.b)
+          order = codec.gist_sortkey(@ops, bound)
           if pg[:type] == FileFormat::PAGE_GIST_LEAF
             sl, pos = codec.take(payload, pos, 2)
             skey, pos = codec.take(payload, pos, sl.unpack1('n'))
-            [bound, raw.b, skey.b]
+            order << skey.b
+            item = [bound, raw.b, skey.b]
           else
             cp, pos = codec.take(payload, pos, 4)
-            [bound, raw.b, cp.unpack1('N')]
+            item = [bound, raw.b, cp.unpack1('N')]
           end
-        end
-      end
-    end
-
-    # --- GIN posting runs and GiST bounds (§3.2, §3.4) -----------------------------------------------
-
-    def self.gin_read_run_varint(buf, pos)
-      v = 0
-      [0, 7, 14].each do |shift|
-        raise 'a GIN posting run is malformed' if pos >= buf.bytesize
-
-        c = buf.getbyte(pos)
-        pos += 1
-        v |= (c & 0x7F) << shift
-        return [v, pos] if (c & 0x80).zero?
-      end
-      raise 'a GIN posting run is malformed'
-    end
-
-    # A run's posting count from its tail, without the term's length.
-    def self.gin_run_postings(run)
-      n = run.bytesize
-      raise 'a GIN posting run is malformed' if n < 4
-
-      body_len = run.byteslice(n - 2, 2).unpack1('n')
-      raise 'a GIN posting run is malformed' if n - 2 - body_len < 2
-
-      body = run.byteslice(n - 2 - body_len, body_len)
-      at = 0
-      count = 1
-      while at < body.bytesize
-        shared, at = gin_read_run_varint(body, at)
-        suffix, at = gin_read_run_varint(body, at)
-        raise 'a GIN posting run is malformed' if at + suffix > body.bytesize || (shared + suffix).zero?
-
-        at += suffix
-        count += 1
-      end
-      count
-    end
-
-    # A run's storage keys, ascending, given its term's length (gin.md §4.5).
-    def self.gin_decode_run(term_len, run)
-      n = run.bytesize
-      raise 'a GIN posting run is malformed' if n < term_len + 3
-
-      body_len = run.byteslice(n - 2, 2).unpack1('n')
-      last_end = n - 2 - body_len
-      raise 'a GIN posting run is malformed' if last_end <= term_len
-
-      last = run.byteslice(term_len, last_end - term_len)
-      body = run.byteslice(last_end, body_len)
-      keys = []
-      at = 0
-      while at < body.bytesize
-        shared, at = gin_read_run_varint(body, at)
-        suffix, at = gin_read_run_varint(body, at)
-        prev = keys.last || last
-        raise 'a GIN posting run is malformed' if shared > prev.bytesize || at + suffix > body.bytesize || (shared + suffix).zero?
-
-        key = prev.byteslice(0, shared) + body.byteslice(at, suffix)
-        at += suffix
-        raise 'a GIN posting run is malformed' if keys.last && keys.last >= key
-
-        keys << key
-      end
-      raise 'a GIN posting run is malformed' if keys.last && keys.last >= last
-
-      keys << last
-    end
-
-    # A GiST tuple bound: per opclass a range body or a [min, max] pair of length-prefixed key bytes.
-    def self.gist_decode_bound(codec, ops, raw)
-      pos = 0
-      bound = ops.map do |op|
-        if op[:kind] == :range
-          v, pos = codec.decode_range_body(op[:elem], raw, pos)
-          v
-        elsif op[:kind] == :host
-          hl, pos = codec.take(raw, pos, 2)
-          hb, pos = codec.take(raw, pos, hl.unpack1('n'))
-          hb.b
-        else
-          ml, pos = codec.take(raw, pos, 2)
-          min, pos = codec.take(raw, pos, ml.unpack1('n'))
-          xl, pos = codec.take(raw, pos, 2)
-          max, pos = codec.take(raw, pos, xl.unpack1('n'))
-          [min.b, max.b]
-        end
-      end
-      raise 'GiST bound has trailing bytes' unless pos == raw.bytesize
-
-      bound
-    end
-
-    # Whether a decoded bound contains another, per component: range @> through the order-preserving
-    # bound encodings, scalar [min, max] bytewise.
-    def self.gist_bound_contains?(codec, ops, outer, inner)
-      ops.each_index.all? do |k|
-        a = outer[k]
-        b = inner[k]
-        if ops[k][:kind] == :host
-          # A host bound covers another when their union is the outer bound itself; an unavailable
-          # opclass (routines unknown) or an empty stored bound is not checked (host-types.md §9).
-          opclass = ops[k][:opclass]
-          next true unless opclass && !a.to_s.empty?
-          next opclass.union.call(a, b).b == a.b
-        end
-        if ops[k][:kind] == :range
-          next true if b == :empty
-          next false if a == :empty
-
-          elem = ops[k][:elem]
-          bound = ->(v, side, lower) { codec.encode_range_key_bound(+''.b, elem, v, side, lower) }
-          bound.(a, :lower, true) <= bound.(b, :lower, true) && bound.(b, :upper, false) <= bound.(a, :upper, false)
-        else
-          a[0] <= b[0] && b[1] <= a[1]
+          comparison = previous ? previous <=> order : -1
+          raise 'unordered GiST page entries' if comparison.positive? || comparison.zero? && pg[:type] == FileFormat::PAGE_GIST_LEAF
+          previous = order
+          item
         end
       end
     end

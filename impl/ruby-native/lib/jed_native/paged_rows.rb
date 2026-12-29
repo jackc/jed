@@ -179,6 +179,7 @@ module JedNative
 
     # One object for every read, so records of one page share a cached leaf shape.
     def record_table
+      return FileFormat::GIN_TABLE if @columns.equal?(FileFormat::GIN_TABLE[:columns])
       @record_table ||= { columns: @columns, pk_order: @columns.each_index.select { |i| @columns[i].key?(:key_at) }.sort_by { |i| @columns[i][:key_at] } }
     end
 
@@ -191,7 +192,7 @@ module JedNative
         comps = row.map { |value| value.is_a?(StoredValue) ? value.compressed_block : nil }
         size = key.bytesize + row.each_with_index.sum do |value, column|
           if @columns[column][:key_at] then 0
-          else codec.fixed_width(@columns[column]) || (value.is_a?(StoredValue) ? value.stored_bytes.bytesize - (codec.string_col?(@columns[column]) && value.form == :inline ? 2 : 0) : 0)
+          else codec.fixed_width(@columns[column]) || (value.is_a?(StoredValue) ? value.stored_bytes.bytesize : 0)
           end
         end
         { key: key, row: row, table: shape, forms: forms, comps: comps, size: size, pointer_tag: (codec.encrypted? ? Crypto::TAG : 0) }

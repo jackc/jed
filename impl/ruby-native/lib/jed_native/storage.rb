@@ -435,7 +435,7 @@ module JedNative
           elsif prior && prior[:tree_profile] && plan.remap == (@meta[:remap] || {})
             index[:tree_profile] = prior[:tree_profile]
           else
-            index[:tree_profile] = PagedRows.new(pool, index[:root_page], [], nil).profile
+            index[:tree_profile] = PagedRows.new(pool, index[:root_page], reader.index_leaf_columns(index[:kind]), nil).profile
           end
         end
         entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
