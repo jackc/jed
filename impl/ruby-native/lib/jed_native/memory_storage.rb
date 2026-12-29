@@ -30,7 +30,7 @@ module JedNative
       @state = state || { tables: [], types: [], sequences: [], views: [], collations: [] }
     end
 
-    def prepare(state, limit: 0, stages_rows: true)
+    def prepare(state, limit: 0, stages_rows: -> { true })
       plan = build(state)
       unless fits?(plan, limit)
         reached = @live_pages.to_set | @last_written.to_set
@@ -42,7 +42,7 @@ module JedNative
         end
         # The repair exemption (memory.md §8.3): no record version staged and no catalog entry added or
         # lengthened, judged against the committed catalog.
-        unless fits?(plan, limit) || !stages_rows && !plan.catalog_grew
+        unless fits?(plan, limit) || !plan.catalog_grew && !stages_rows.call
           raise Error.new('54P06', 'database storage limit exceeded')
         end
       end

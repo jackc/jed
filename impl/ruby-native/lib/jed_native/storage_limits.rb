@@ -61,10 +61,11 @@ module JedNative
       states.each do |name, state|
         domain = @memory_domains[name] ||= MemoryStorage.new(statistics_codec, page_size: name == 'main' ? storage_page_size : 8192)
         domain.reuse_allowed_provider = @storage_reuse_allowed_provider
-        next if storage_signature(state) == storage_signature(domain.state)
+        signature, committed = storage_signature(state), storage_signature(domain.state)
+        next if signature == committed
         limit = name == 'temp' ? 0 : @storage_limits.fetch(name, 0)
-        plan = domain.prepare(state, limit: limit, stages_rows: storage_stages_rows?(domain.state, state))
-        set = commit_table_set(storage_signature(domain.state || {}), storage_signature(state)) if @commit_listener && name != 'temp'
+        plan = domain.prepare(state, limit: limit, stages_rows: -> { storage_stages_rows?(domain.state, state) })
+        set = commit_table_set(committed, signature) if @commit_listener && name != 'temp'
         staged << [domain, plan, state, name, set]
       end
       super
@@ -83,12 +84,14 @@ module JedNative
                  sequences: [], views: @views.select { |_, view| view[:temporary] }.map { |name, view| export_view(name, view) })
     end
 
+    # Asked only when a commit is over its limit.
     def storage_stages_rows?(previous, current)
       old_tables = previous[:tables].to_h { |table| [table[:name], table] }
       codec = statistics_codec
       current[:tables].any? do |table|
         old = old_tables[table[:name]]
         next !table[:rows].empty? unless old
+        next false if old.key?(:physical_tree) && table.key?(:physical_tree) && old[:physical_tree].equal?(table[:physical_tree])
         prior = codec.table_entries(old).to_h
         codec.table_entries(table).any? { |key, row| prior[key] != row }
       end

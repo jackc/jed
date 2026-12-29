@@ -154,6 +154,8 @@ module JedNative
     end
 
     def overflow_pages
+      # Only a variable-width value can spill, so a leaf without such a column need not be read.
+      return EMPTY if @columns.all? { |column| @pool.codec.fixed_width(column) }
       pages = Set.new
       data[:regions].each do |region|
         next if region[:width]
@@ -429,7 +431,9 @@ module JedNative
         adopted, height = adopt_tree(child, seen)
         adopted
       end
-      [node.merge(children: children), height + 1]
+      # A node that needed no adoption keeps its identity, which names the row store in a commit.
+      same = children.each_with_index.all? { |child, index| child.equal?(node[:children][index]) }
+      [same ? node : node.merge(children: children), height + 1]
     end
 
     def load_skeleton(page, seen)

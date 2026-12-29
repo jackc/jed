@@ -7,6 +7,19 @@ module JedNative
   # Converts idiomatic engine values/catalogs to the language-neutral file
   # representation. The file never contains Ruby object dumps or Ruby source.
   module Persistence
+    # A table's row store in a storage signature. Trees are immutable and an edit that changes
+    # nothing returns the same root, so two stores differ exactly when their roots are different
+    # objects (change-notifications.md §2.1). No comparison reads a row, unless a state has no tree.
+    class RowStore
+      attr_reader :root, :rows, :keys
+      def initialize(table)
+        @rooted, @root, @rows, @keys = table.key?(:physical_tree), table[:physical_tree], table[:rows], table[:storage_keys]
+      end
+      def rooted? = @rooted
+      def ==(other) = other.is_a?(RowStore) && (@rooted && other.rooted? ? @root.equal?(other.root) : same_rows?(other))
+      def same_rows?(other) = @rows.to_a == other.rows.to_a && @keys.to_a == other.keys.to_a
+    end
+
     FOREIGN_ACTIONS = %i[no_action restrict cascade set_null set_default].freeze
 
     def primary_scan(stored, predicate)
@@ -78,14 +91,17 @@ module JedNative
 
     # A commit's table set (change-notifications.md §2.1) from the storage signatures of the state it
     # started from and the one it commits: [flags (bit 0 schema_changed), relation names sorted by
-    # bytes]. A relation is listed when its row store differs, or it exists on one side only.
+    # bytes]. A relation is listed when its row store differs, or it exists on one side only. A schema
+    # change can rebuild a tree around the same rows, so only then are the rows compared.
     def commit_table_set(previous, current)
       previous ||= {}
       before = (previous[:tables] || []).to_h { |table| [table[:name], table] }
       after = (current[:tables] || []).to_h { |table| [table[:name], table] }
       names = (before.keys | after.keys).select do |name|
         old, new = before[name], after[name]
-        old.nil? || new.nil? || old[:rows] != new[:rows] || old[:storage_keys] != new[:storage_keys]
+        next true if old.nil? || new.nil?
+        next false if old[:row_store] == new[:row_store]
+        old.values_at(:columns, :pk_order) == new.values_at(:columns, :pk_order) || !old[:row_store].same_rows?(new[:row_store])
       end
       schema = commit_catalog_form(previous) != commit_catalog_form(current)
       [schema ? 1 : 0, names.sort_by(&:b)]
@@ -93,7 +109,7 @@ module JedNative
 
     def commit_catalog_form(state)
       {
-        tables: (state[:tables] || []).to_h { |table| [table[:name], table.reject { |key, _| %i[rows storage_keys statistics].include?(key) }] },
+        tables: (state[:tables] || []).to_h { |table| [table[:name], table.reject { |key, _| %i[row_store statistics].include?(key) }] },
         # A sequence's counter is not its definition (change-notifications.md §2.1).
         sequences: (state[:sequences] || []).to_h { |sequence| [sequence[:name], sequence.reject { |key, _| %i[last_value is_called].include?(key) }] },
         types: state[:types], definitions: state.fetch(:definitions, []), views: state[:views], collations: state[:collations]
@@ -211,11 +227,20 @@ module JedNative
       end
     end
 
-    def storage_signature(value)
+    # A state as values that `==` compares, without its derived trees and functions.
+    def storage_signature(state)
+      signature = storage_signature_form(state.except(:tables))
+      signature[:tables] = state[:tables].map do |table|
+        storage_signature_form(table.except(:rows, :storage_keys)).merge(row_store: RowStore.new(table))
+      end if state[:tables]
+      signature
+    end
+
+    def storage_signature_form(value)
       case value
       when Hash
-        value.reject { |key, _| %i[evaluate where physical_tree physical_gist tree_profile gist_profile].include?(key) }.transform_values { |item| storage_signature(item) }
-      when Array then value.map { |item| storage_signature(item) }
+        value.reject { |key, _| %i[evaluate where physical_tree physical_gist tree_profile gist_profile].include?(key) }.transform_values { |item| storage_signature_form(item) }
+      when Array then value.map { |item| storage_signature_form(item) }
       else value
       end
     end
@@ -307,9 +332,9 @@ module JedNative
       rows = if table[:rows].is_a?(PagedRows)
         table[:rows].raw || table[:rows]
       else
-        table[:rows].map do |row|
-        row.each_with_index.map { |value, index| storage_value(columns[index][:type], value) }
-        end
+        # A commit writes the tree, so most exports never read these.
+        types = columns.map { |column| column[:type] }
+        PageSequence.new(table[:rows].length, ->(index) { row = table[:rows][index]; types.each_with_index.map { |type, column| storage_value(type, row[column]) } })
       end
       table_name = table[:shadowed_main] ? table[:local_name] : table[:name]
       result = { name: table_name, columns: columns, rows: rows, pk_order: pk_order,
@@ -333,7 +358,8 @@ module JedNative
         result[:storage_keys] = table[:rows].keys
       elsif pk_order.empty? && table[:rowids]
         codec = FileFormat.new
-        result[:storage_keys] = table[:rowids].map { |rowid| codec.encode_int(8, rowid) }
+        rowids = table[:rowids]
+        result[:storage_keys] = PageSequence.new(rowids.length, ->(index) { codec.encode_int(8, rowids[index]) })
       end
       if table[:storage_statistics]
         stale = table[:rows] != table[:storage_rows]
