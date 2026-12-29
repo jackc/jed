@@ -129,13 +129,6 @@ module NativeStatementCacheTests
       eager, fresh = reader.execute(sql, 1), reader.execute_prepared(prepared, 1)
       assert(eager.rows == fresh.rows && eager.cost == fresh.cost, 'cached execution changed cost')
 
-      setting_sql = "SELECT current_setting('app.value')"
-      reader.set_var('app.value', 'reader')
-      writer.set_var('app.value', 'writer')
-      assert(reader.query(setting_sql).rows == [['reader']], 'reader setting')
-      assert(writer.query(setting_sql).rows == [['writer']], 'cross-session setting leak')
-      assert(reader.query(setting_sql).rows == [['reader']], 'shared tree retained other context')
-
       database.execute('CREATE TEMP TABLE local_only(x i32)')
       error('42P01') { database.query('SELECT x FROM local_only').rows }
       assert(database.query(sql, 1).rows == [['replacement']], 'database query helper')

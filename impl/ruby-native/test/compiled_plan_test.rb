@@ -261,8 +261,7 @@ module NativeCompiledPlanTests
       error('22003') { current.query_prepared(narrow, 32_768).rows }
       assert(current.query_prepared(narrow, nil).rows == [[7]], 'failed contextual binding poisoned compiled CASE')
 
-      current.set_var('app.compiled', 'changed')
-      ["SELECT id + 1, CASE WHEN TRUE THEN label ELSE current_setting('app.compiled') END FROM compiled_t ORDER BY id",
+      ["SELECT id + 1, CASE WHEN TRUE THEN v ELSE lastval() END FROM compiled_t ORDER BY id",
        'SELECT id + 1, CASE WHEN TRUE THEN v ELSE (SELECT 7::i64) END FROM compiled_t ORDER BY id'].each do |unsafe|
         prepared = current.prepare(unsafe)
         before = (current.engine.instance_variable_get(:@native_read_plans) || {}).values.map(&:object_id)

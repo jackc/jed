@@ -8,6 +8,8 @@ lines = ["# frozen_string_literal: true", "# Generated from spec/cost/schedule.t
 data.fetch('memory').each { |key, value| lines << "    #{key.upcase} = #{value}" }
 lines.concat(["  end", "", "  # Cost-unit weights (spec/cost/schedule.toml [[unit]]).", "  module CostSchedule"])
 data.fetch('unit').each { |unit| lines << "    #{unit.fetch('id').upcase} = #{unit.fetch('weight')}" }
+lines.concat(["  end", "", "  # Block sizes of character work (spec/cost/schedule.toml [character_work]).", "  module CharacterWork"])
+data.fetch('character_work').each { |key, value| lines << "    #{key.upcase} = #{value}" }
 estimator = TomlRB.load_file(File.join(root, 'spec/cost/estimator.toml'))
 lines.concat(["  end", "", "  # Integer estimator constants (spec/cost/estimator.toml).", "  module EstimatorData"])
 estimator.each { |key, value| lines << "    #{key.upcase} = #{value}" if value.is_a?(Integer) }
