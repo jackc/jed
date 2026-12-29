@@ -512,6 +512,9 @@ func (db *engine) predicateSelectivityWithStatistics(expr *rExpr, rel scopeRel) 
 	case reOr, reInList:
 		return db.disjunctionSelectivityWithStatistics([]*rExpr{expr}, rel)
 	case reNot:
+		if size, ok := db.estimateSizeFilter(expr, rel, -1); ok {
+			return size.selectivity
+		}
 		if estimate, ok := db.statisticsNegatedLeafSelectivity(expr.operand, rel); ok {
 			return estimate
 		}
@@ -2481,6 +2484,12 @@ func estimateExpressionOwner(sp *selectPlan, expr *rExpr) (int, int) {
 		return estimateExpressionOwner(sp, expr.operand)
 	case reInValues:
 		return estimateExpressionOwner(sp, expr.lhs)
+	case reScalarFunc:
+		if expr.sfunc == sfOctetLength || expr.sfunc == sfBitLength {
+			if arg := expr.metadataArg(); arg != nil && arg.level == 0 {
+				return estimateExpressionOwner(sp, arg)
+			}
+		}
 	// The GIN-served shapes, which GIN term statistics price (statistics.md §6.1).
 	case reArrayFunc:
 		if len(expr.sargs) == 2 {
@@ -2882,6 +2891,23 @@ func (db *engine) estimateBuckets(sp *selectPlan, keys []int, input int64, skipN
 	return min(groups, input)
 }
 
+// Tree density is a proxy for the inline width of wide, unanalyzed columns
+// (estimator.md §11.1). No per-table count of uncompressed bytes is stored.
+func (db *engine) wideTableDensity(rel scopeRel) int64 {
+	if rel.db != nil {
+		return 0
+	}
+	if table := db.lkpStoreScoped(rel.db, rel.table.Name); table != nil {
+		if n, known := table.Count(); known && n >= defaultDistinctValues {
+			width := satEstimateMul(int64(table.NodeCount()), int64(db.pageSize)) / n / int64(len(rel.table.Columns))
+			if width >= wideColumnBytes {
+				return width
+			}
+		}
+	}
+	return 0
+}
+
 // Estimate total work after applying the per-value curve (estimator.md §11.1).
 func (db *engine) estimatePayload(sp *selectPlan, key int, rows int64, unit int) int64 {
 	if j := estimateGroupExprSlot(sp, key); j >= 0 && unit == estimatorUnitHashKey {
@@ -2912,23 +2938,33 @@ func (db *engine) estimatePayload(sp *selectPlan, key int, rows int64, unit int)
 		if st.averageWidth != nil && !ty.IsDecimal() {
 			width = *st.averageWidth
 		}
-	} else if !ty.IsDecimal() && rel.db == nil {
-		if table := db.lkpStoreScoped(rel.db, rel.table.Name); table != nil {
-			if n, known := table.Count(); known && n >= defaultDistinctValues {
-				density := satEstimateMul(int64(table.NodeCount()), int64(db.pageSize)) / n / int64(len(rel.table.Columns))
-				if density >= wideColumnBytes {
-					width = density
-				}
-			}
+	} else if !ty.IsDecimal() {
+		if density := db.wideTableDensity(rel); density != 0 {
+			width = density
 		}
 	}
 	switch unit {
 	case estimatorUnitHashKey:
 		width = hashWork(width)
 	case estimatorUnitValueBlock:
-		width /= 8
+		width /= characterBytesPerBlock
 	}
 	return satEstimateMul(width, rows)
+}
+
+func (db *engine) estimateAggregateTraversal(sp *selectPlan, e *rExpr, rows int64) int64 {
+	// Only the sole WHERE predicate on this table proves a width interval
+	// for the aggregate input. The predicate itself reads the original rows.
+	if len(sp.rels) == 1 && sp.filter != nil && e != nil && e.kind == reScalarFunc && e.sfunc == sfLength {
+		if arg := e.metadataArg(); arg != nil && arg.level == 0 {
+			if rel, _, ok := db.estimateBaseColumn(sp, arg.index); ok {
+				if size, ok := db.estimateSizeFilter(sp.filter, rel, arg.index); ok {
+					return satEstimateMul(rows, size.width/characterBytesPerBlock)
+				}
+			}
+		}
+	}
+	return db.estimateTraversal(sp, e, rows)
 }
 
 func (db *engine) estimateElements(sp *selectPlan, arg *rExpr) int64 {
@@ -2956,7 +2992,7 @@ func (db *engine) estimateTraversal(sp *selectPlan, e *rExpr, rows int64) int64 
 			return db.estimatePayload(sp, a.index, rows, estimatorUnitValueBlock)
 		}
 		if v := estimatorValue(a); v != nil && (v.kind == reConstText || v.kind == reConstBpchar) {
-			return satEstimateMul(int64(len(v.cText)/8), rows)
+			return satEstimateMul(int64(len(v.cText))/characterBytesPerBlock, rows)
 		}
 	}
 	if e.kind == reArrayFunc && (e.afunc == afContains || e.afunc == afContainedBy || e.afunc == afOverlaps) {
@@ -3989,7 +4025,7 @@ func (db *engine) estimateSelectPipeline(sp *selectPlan, ctx *estimateCTECtx, in
 
 		local[estimatorUnitOperatorEval] = satEstimateMul(sumExprNodes(sp.groupExprs), inputRows)
 		for _, agg := range sp.aggSpecs {
-			local[estimatorUnitValueBlock] = satEstimateAdd(local[estimatorUnitValueBlock], db.estimateTraversal(sp, agg.operand, inputRows))
+			local[estimatorUnitValueBlock] = satEstimateAdd(local[estimatorUnitValueBlock], db.estimateAggregateTraversal(sp, agg.operand, inputRows))
 			local[estimatorUnitValueBlock] = satEstimateAdd(local[estimatorUnitValueBlock], db.estimateTraversal(sp, agg.filter, inputRows))
 			nodes := estimatorOperatorNodes(agg.operand) + estimatorOperatorNodes(agg.filter)
 			if agg.hypo != nil {

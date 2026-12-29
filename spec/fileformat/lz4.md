@@ -172,6 +172,19 @@ on the same input in that case. Invalid blocks must still report
 `data_corrupted`. A reader may delegate errors to the ordinary decoder.
 This requires no new flag or change to the encoded bytes.
 
+### Counting a repeated UTF-8 region
+
+A decoder can retain the start, offset and length of an overlapping
+match as evidence of repetition. After complete block validation, the
+whole periods in that match repeat the preceding `offset` bytes exactly.
+When the prefix is valid UTF-8 and its final period begins at a character
+boundary, count those characters once and multiply by the number of
+whole periods copied. Validate and count the prefix and the remaining
+suffix, including any partial period. If a split could straddle a
+character, validate the ordinary complete output. Arbitrary match
+offsets and lengths need not align with UTF-8 boundaries. This shortcut
+cannot affect charge, error handling or the result.
+
 ## 4. Conformance
 
 - **[lz4_vectors.toml](lz4_vectors.toml)** pins `input → compressed` byte vectors (hex). Every

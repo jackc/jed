@@ -6,6 +6,8 @@
 // `mise run verify` fails if this file is stale. Reasoning: ../../../spec/design/cost.md.
 
 export const DEFAULT_SCALAR_BYTES = 67108864n;
+export const CHARACTER_BYTES_PER_BLOCK = 32;
+export const CHARACTER_CONTINUATIONS_PER_BLOCK = 8;
 
 // Logical query-memory size schedule (spec/design/memory.md §3). Plain numbers: the
 // query-memory account is a live byte counter well inside 2^53.

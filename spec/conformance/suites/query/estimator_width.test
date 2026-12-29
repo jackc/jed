@@ -1,6 +1,6 @@
 # Public plan estimates for known keys, mixed statistics and variable work
-# (estimator.md §§7, 11.1). EXPLAIN costs are Jed-specific.
-# requires: ddl.create_table, ddl.primary_key, maintenance.analyze, maintenance.analyze_gin_terms, dml.insert_select, dml.insert_multi_row, query.select, query.set_returning, query.explain, query.explain_analyze, query.group_by, query.grouping_sets, query.distinct, query.order_by, query.aggregates, query.aggregate_distinct, query.where_eq, query.logical_connectives, expr.arithmetic, types.i32, types.i64, types.boolean, types.boolean_storable, types.text, types.array, func.unnest, func.array, func.array_containment
+# (estimator.md §§7, 11.1–2). EXPLAIN costs are Jed-specific.
+# requires: ddl.create_table, ddl.primary_key, maintenance.analyze, maintenance.analyze_gin_terms, dml.insert_select, dml.insert_multi_row, query.select, query.set_returning, query.explain, query.explain_analyze, query.group_by, query.grouping_sets, query.distinct, query.order_by, query.aggregates, query.aggregate_distinct, query.where_eq, query.comparison_order, harness.params, expr.case, query.logical_connectives, expr.arithmetic, types.i32, types.i64, types.boolean, types.boolean_storable, types.text, types.array, func.unnest, func.array, func.array_containment, func.string_agg, query.aggregate_order_by, query.qualified_column, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.subquery_scalar, cast.operator, expr.text_concat
 
 statement ok
 CREATE TABLE observations (id bigint PRIMARY KEY, flag boolean, label text, tags i32[])
@@ -69,7 +69,7 @@ EXPLAIN SELECT sum(length(label)) FROM observations
 Aggregate
 groups=0 aggs=1
 1
-2002
+1502
 1
 Scan observations
 Full scan; touched=1
@@ -79,22 +79,22 @@ Full scan; touched=1
 statement ok
 ANALYZE observations
 
-# The observed non-NULL width replaces the fallback.
+# Both the default and the observed width are below one character-work block.
 query ITTIII nosort
 EXPLAIN ANALYZE SELECT sum(length(label)) FROM observations
 ----
 0
 Analyze
-cost=2502 rows=1
+cost=1502 rows=1
 1
-2502
-2502
+1502
+1502
 1
 Aggregate
 groups=0 aggs=1
 1
-2502
-2502
+1502
+1502
 2
 Scan observations
 Full scan; touched=1
@@ -224,3 +224,162 @@ Scan absent
 Full scan; touched=1
 2
 3
+
+# The 80 non-NULL widths average 200 bytes. Split 0..400 at 192.
+statement ok
+CREATE TABLE widths (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO widths SELECT g,CASE WHEN g%5=0 THEN NULL ELSE repeat('abcd',g) END FROM generate_series(1,100) g
+
+statement ok
+ANALYZE widths
+
+# 39 estimated survivors with a mean of 96 bytes.
+query ITTII nosort
+EXPLAIN SELECT sum(length(body)) FROM widths WHERE octet_length(body)<=192
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+500
+1
+Filter
+conjuncts=1
+39
+304
+2
+Scan widths
+Full scan; touched=1
+100
+104
+
+# 42 estimated survivors averaging 296 bytes. The reversed parameter
+# excludes the last partial byte when the bound is converted to bytes.
+# params: 1537
+query ITTII nosort
+EXPLAIN SELECT sum(length(body)) FROM widths WHERE $1 <= bit_length(body)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+767
+1
+Filter
+conjuncts=1
+42
+304
+2
+Scan widths
+Full scan; touched=1
+100
+104
+
+# The opposite partition still excludes NULL. NOT adds one operator
+# evaluation per scanned row.
+query ITTII nosort
+EXPLAIN SELECT sum(length(body)) FROM widths WHERE NOT (octet_length(body)<=192)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+867
+1
+Filter
+conjuncts=1
+42
+404
+2
+Scan widths
+Full scan; touched=1
+100
+104
+
+# Unanalyzed wide rows. The upper bound supplies the missing width
+# hint for character work, even when the tail compresses to a short run.
+statement ok
+CREATE TABLE wide_docs (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO wide_docs SELECT g,
+  (SELECT string_agg(md5(i::text), '' ORDER BY i) FROM generate_series(1,12) i) || repeat('a',g*5)
+FROM generate_series(1,256) g
+
+query ITTII nosort
+EXPLAIN SELECT sum(length(body)) FROM wide_docs WHERE octet_length(body)<=1024
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+3109
+1
+Filter
+conjuncts=1
+128
+804
+2
+Scan wide_docs
+Full scan; touched=1
+256
+292
+
+# A parameter used only for a size comparison on unanalyzed wide
+# text has the same population estimate for every binding.
+# params: 1024
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM wide_docs WHERE $1 <= octet_length(body)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+933
+1
+Filter
+conjuncts=1
+128
+804
+2
+Scan wide_docs
+Full scan; touched=1
+256
+292
+
+# Two eligible computed bounds combine as two independent cuts.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM wide_docs WHERE octet_length(body)>=512 AND octet_length(body)<1024
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1637
+1
+Filter
+conjuncts=2
+64
+1572
+2
+Scan wide_docs
+Full scan; touched=1
+256
+292
+
+# The local predicate of an existence build uses the same leaf estimate.
+query ITTII nosort
+EXPLAIN SELECT id FROM wide_docs WHERE EXISTS (SELECT 1 FROM widths WHERE widths.id=wide_docs.id AND octet_length(widths.body)<65)
+----
+0
+Filter
+conjuncts=1; Hash Semi Join
+86
+1272
+1
+Scan wide_docs
+Full scan; touched=1
+256
+292

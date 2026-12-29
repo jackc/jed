@@ -1181,6 +1181,13 @@ fn charge_order_input(m: &mut Meter, plan: &SelectPlan, n: usize) {
     m.charge(n as i64 * order_units(plan) * COSTS.order_work);
 }
 
+fn character_traversal(bytes: usize, continuations: usize) -> i64 {
+    use crate::costs::{CHARACTER_BYTES_PER_BLOCK, CHARACTER_CONTINUATIONS_PER_BLOCK};
+    COSTS.value_block
+        * (bytes as i64 / CHARACTER_BYTES_PER_BLOCK
+            + continuations as i64 / CHARACTER_CONTINUATIONS_PER_BLOCK)
+}
+
 fn array_traversal(a: i64, b: i64) -> i64 {
     COSTS.value_block * (4 * (a + b) + a * b)
 }

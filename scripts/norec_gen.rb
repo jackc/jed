@@ -10083,7 +10083,7 @@ def gen_long_text_group(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
            query.distinct query.aggregate_distinct query.order_by_alias query.limit query.offset
-           query.derived_table query.table_alias
+           query.derived_table query.table_alias maintenance.analyze
            query.where_eq query.comparison_order query.is_null expr.case expr.text_concat expr.like
            types.i32 types.text types.boolean
            harness.params resource.cost_limit resource.query_memory]
@@ -10096,6 +10096,7 @@ def gen_long_text_group(seed)
   keys << short_matches
   keys << "x#{short_matches[1..]}😀"
   keys << "a" * 8192
+  keys << "π/" + "aé東京😀" * rng.rand(580..720) + "尾"
   24.times { |i| keys << "東" * 600 + (100 + i).to_s + "abc" * 600 }
   rows = (keys * 3).shuffle(random: rng).each_with_index.map do |s, id|
     [id, s, rng.rand(5).zero? ? nil : rng.rand(-40..90)]
@@ -10193,6 +10194,15 @@ def gen_long_text_group(seed)
       out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
       q(out, "II", sql, expected)
     end
+  end
+  # Reversed and non-byte-aligned parameter, with statistics. A size
+  # estimate must never exclude a row from either form of the fold.
+  stmt(out, "ANALYZE t (k)")
+  bits = rng.rand(7800..9600) * 8 + 3
+  total = rows.filter_map { |_, s,| s.length if s && s.bytesize * 8 <= bits }.sum
+  ["k", "(k || '')"].each do |expr|
+    out << "# params: #{bits}" << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "I", "SELECT sum(length(#{expr})) FROM t WHERE $1 >= bit_length(k)", [total.to_s])
   end
   out.join("\n") + "\n"
 end

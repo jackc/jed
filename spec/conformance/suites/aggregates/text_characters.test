@@ -1,5 +1,5 @@
 # Unicode scalar counts over nullable text, compressed runs and final literals.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.set_returning, query.where_eq, query.comparison_order, query.aggregates, expr.text_concat, expr.case, expr.arithmetic, types.i32, types.text, types.bpchar, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.set_returning, query.where_eq, query.comparison_order, query.aggregates, expr.text_concat, expr.case, expr.arithmetic, types.i32, types.text, types.bpchar, resource.cost_limit, resource.query_memory, resource.cost_metering
 
 statement ok
 CREATE TABLE docs (id integer PRIMARY KEY, body text)
@@ -87,3 +87,37 @@ query I nosort
 SELECT sum(length(body)) FROM padded
 ----
 3
+
+# Same 32-byte payload, with zero and 24 UTF-8 continuation bytes.
+statement ok
+CREATE TABLE samples (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO samples VALUES (1,repeat('A',32))
+
+# cost: 6
+query I nosort
+SELECT sum(length(body)) FROM samples
+----
+32
+
+statement ok
+UPDATE samples SET body=repeat('😀',8)
+
+# cost: 9
+query I nosort
+SELECT sum(length(body)) FROM samples
+----
+8
+
+# The repeated period contains all four UTF-8 widths. A distinct
+# prefix and suffix must contribute their own character counts.
+statement ok
+UPDATE samples SET body='π/'||repeat('aé東京😀',640)||'尾'
+
+# max_cost: 50000
+query II nosort
+SELECT sum(length(body)),sum(octet_length(body)) FROM samples
+----
+3203
+8326

@@ -2,7 +2,7 @@
 //! match the canonical spec data tables (CLAUDE.md §5). TOML is a test-time-only
 //! dependency. If the spec changes and the core doesn't (or vice versa), this fails.
 
-use jed::costs::COSTS;
+use jed::costs::{CHARACTER_BYTES_PER_BLOCK, CHARACTER_CONTINUATIONS_PER_BLOCK, COSTS};
 use jed::error::SqlState;
 use jed::reserved_tier::builtin_tier;
 use jed::sqlstate::ERRORS;
@@ -533,6 +533,15 @@ fn cost_schedule_matches_spec() {
     // canonical schedule.toml weight-for-weight. This also compiles the generated table
     // into the crate. Cost is a cross-core contract (§8): every core reads these weights.
     let v: toml::Value = toml::from_str(&spec("cost/schedule.toml")).unwrap();
+    let character = &v["character_work"];
+    assert_eq!(
+        CHARACTER_BYTES_PER_BLOCK,
+        character["bytes_per_block"].as_integer().unwrap()
+    );
+    assert_eq!(
+        CHARACTER_CONTINUATIONS_PER_BLOCK,
+        character["continuations_per_block"].as_integer().unwrap()
+    );
     let units = v["unit"].as_array().expect("[[unit]] array");
 
     // Every unit id maps to a field on COSTS; a new unit forces this cross-check to be

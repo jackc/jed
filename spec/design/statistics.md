@@ -63,6 +63,11 @@ ColumnStatistics {
 and ordinary canonical value-body lengths otherwise. NULL contributes zero. `distinct_count` is the
 analyzed non-NULL NDV estimate and is absent for a distribution-ineligible type.
 
+For byte-size comparisons the [estimator](estimator.md#112-character-work-after-a-size-filter)
+uses the current non-NULL average width as a proxy. The width sum says
+nothing about the distribution of UTF-8 continuation bytes, and a
+histogram sorted by text value is not a histogram of its length.
+
 `ANALYZE t(cols)` replaces those columns' facts and marks each replacement fresh. Existing facts for
 unlisted columns stay untouched. A successful INSERT/UPDATE/DELETE against a table with any facts
 retains all facts but marks them stale when it changes rows; the mark is transactional and persisted.

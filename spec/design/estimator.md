@@ -262,6 +262,9 @@ its cached entry ([api.md](api.md) *Prepared INSERT cache*) is value-blind.
 **Sensitivity** is therefore exact with respect to the estimator: a statement is parameter-sensitive
 when its probe read a value. The reads are:
 
+- an ordered byte or bit length comparison with usable analyzed width
+  statistics, or a direct aggregate needing a surviving width (§11.2).
+  The unanalyzed population estimate alone does not read a parameter.
 - a column statistics estimate for a comparison, `IN` (equality disjunction), or paired range /
   `BETWEEN` with a parameter operand ([statistics.md §6](statistics.md)) — except an equality or
   `<>` over facts that hold no MCV list and no complete-MCV absence proof, on a column without a
@@ -1602,6 +1605,58 @@ parameter uses the same custom-plan frame as other estimator literals.
   A known NULL contributes zero traversal. Apply the shared traversal
   formula to the two lengths with saturating arithmetic. These estimates
   never run a function or read a row to discover its size.
+
+### 11.2 Character work after a size filter
+
+Estimate the base character work from the UTF-8 width using the
+[character work schedule](cost.md#calibration-after-native-profiling).
+Width alone gives no continuation count. Assume zero unknown
+continuations. Do not run a Unicode scan to price a literal or parameter.
+Only direct input columns own width statistics.
+
+An ordered comparison of a direct built-in `octet_length` or `bit_length`
+on unpadded text with an integer literal or parameter in either order
+supplies a size boundary. Exclude casts of the column and overridden
+functions or comparisons. Where a value is needed, use the ordinary
+custom-plan lookup. Unknown, NULL and nonpositive values supply no
+numeric cut. Normalize a positive value to a byte cut T. For `< k` and
+`>= k` use k − 1, otherwise k. Divide by eight, rounding down, for bits.
+The lower partition contains byte sizes 0 through T, inclusive.
+A single built-in NOT around the comparison takes the opposite partition
+of the same non-NULL population. NULL fails both predicates.
+
+Use the following bounded approximation for a base relation. It does
+not inspect records or fault pages.
+
+1. With analyzed mean non-NULL width W and non-NULL population, model
+   integer sizes from 0 through H = 2W inclusive. Split at min(T,H).
+   Estimate qualifying rows by multiplying the non-NULL population by
+   the surviving fraction of these H + 1 sizes, rounding up. Keep at
+   least one row for a nonempty population. Use that count over total
+   rows as the statistics selectivity. Without a numeric cut, or for
+   zero width or no non-NULL population, retain the ordinary estimates.
+   The model cannot prove a contradiction. Saturate size arithmetic.
+2. Without statistics use the §11.1 wide-table density rule. Without
+   wide density keep the ordinary estimates. Density omits overflow
+   pages and sees only compressed sizes. Treat a size comparison as
+   a median split (one half) independent of the threshold. Reading
+   every binding to shift this rough split needlessly defeats plan
+   reuse. Only for the surviving width calculation below, take
+   `W = max(density, min(T, page_size))` and H = 2W. The one-page cap
+   limits the influence of a large threshold on this hint. Without
+   a numeric cut keep the ordinary width.
+3. When this comparison alone filters a single table, price a direct
+   aggregate character count of the same column with the surviving
+   interval's midpoint rounded down. Use `min(T,H) / 2` on the low side
+   and `T + 1 + (H − T − 1) / 2` on the high side when T < H. For an empty
+   modeled high side retain W. NULLs were excluded already. Keep the
+   original input width when pricing evaluation of the predicate itself.
+   Other consumers keep §11.1's width. Do not apply this inference
+   through disjunctions, joins, or derived columns.
+4. For two opposing bounds on the same size expression, combine
+   the two eligible leaf selectivities with the ordinary AND rule.
+   These are estimates on a computed size. A range on the underlying
+   text column has a different distribution and uses its own rule.
 
 ## 12. EXPLAIN contract
 

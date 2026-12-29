@@ -257,7 +257,7 @@ bbbbbb
 
 # The same hole through recursion: each step doubles the string, and the output charge makes the cost
 # grow with the bytes built (2 + 4 + … + 512 here).
-# cost: 1779
+# cost: 1683
 query I nosort
 WITH RECURSIVE r(n, v) AS (SELECT 1, 'a' UNION ALL SELECT n + 1, replace(v, 'a', 'aa') FROM r WHERE n < 10) SELECT max(length(v)) FROM r
 ----

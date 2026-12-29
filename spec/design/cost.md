@@ -37,10 +37,19 @@ of kernel, capture, residency or spill. Use the weights in schedule.toml.
   window boundaries ([gin.md §5.1](gin.md)). The number of intermediate
   encodings or tree rewrites adds no units. Incremental GiST work is separate.
   Commit and durability remain outside this deterministic charge.
-- For length(text) and length(bpchar) charge one value_block per eight
-  complete UTF-8 bytes before trimming. Use the uncompressed input size
-  even when [counting characters directly](large-values.md#21-character-counts-on-stored-text)
-  and keep the scan's logical overflow and decompression charges.
+- For length(text) and length(bpchar) use the character work schedule.
+  Let B be the original UTF-8 byte length and K the Unicode scalar count
+  before trimming. Charge `floor(B / 32) + floor((B − K) / 8)` value blocks.
+  B − K counts continuation bytes. Trimming trailing ASCII spaces removes
+  the same amount from both terms of that difference. The byte term
+  includes padding. A NULL or a binary length has no traversal work.
+  Use the same rule for [direct operands](large-values.md#21-character-counts-on-stored-text)
+  and ordinary evaluation. Keep the scan's page and decompression charges.
+  The lower base rate reflects cheap ASCII scans. The second term prices
+  multibyte validation and counting using information the result already
+  provides. Both are proxies. Charging for an implementation's actual
+  decoder choice would make budgets depend on whether the value happened
+  to be packed, already resolved or still in a writer's working set.
   For non-null array containment or
   overlap charge 4(a+b)+ab value_block units before matching, where a and b
   count all elements including nulls. This bounds pairwise comparison work

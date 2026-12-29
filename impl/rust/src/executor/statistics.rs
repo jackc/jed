@@ -1394,6 +1394,140 @@ pub(crate) fn statistics_bound_terms_selectivity(
     statistics_bound_source_selectivity(rel, column, term.op, &term.src, catalog)
 }
 
+/// The wide-table fallback shared by payload and size-filter estimates (estimator.md §11).
+pub(super) fn wide_table_density(rel: &ScopeRel<'_>, catalog: &Engine) -> Option<(i64, i64)> {
+    use crate::estimator_constants::{DEFAULT_DISTINCT_VALUES, WIDE_COLUMN_BYTES};
+    if rel.db.is_some() {
+        return None;
+    }
+    let store = catalog.store_scoped(None, &rel.table.name);
+    let rows = store.count()?;
+    if rows < DEFAULT_DISTINCT_VALUES {
+        return None;
+    }
+    let density =
+        crate::estimator::sat_mul(store.node_count() as i64, i64::from(catalog.page_size))
+            / rows
+            / rel.table.columns.len() as i64;
+    (density >= WIDE_COLUMN_BYTES).then_some((rows, density))
+}
+
+/// The bare argument of a built-in storage length call, and whether it counts bits.
+pub(super) fn size_column(expr: &RExpr) -> Option<(&RExpr, bool)> {
+    let RExpr::ScalarFunc {
+        func: func @ (ScalarFunc::OctetLength | ScalarFunc::BitLength),
+        args,
+        kreg: None,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let [arg @ RExpr::Column(_)] = args.as_slice() else {
+        return None;
+    };
+    Some((arg, matches!(func, ScalarFunc::BitLength)))
+}
+
+pub(super) struct LengthPartition {
+    pub(super) width: i64,
+    selectivity: crate::estimator::Selectivity,
+}
+
+/// Use the same model for the passing population and its average width (estimator.md §11.2).
+pub(super) fn length_partition(
+    expr: &RExpr,
+    rel: &ScopeRel<'_>,
+    catalog: &Engine,
+    width_column: Option<usize>,
+) -> Option<LengthPartition> {
+    let (expr, negated) = match expr {
+        RExpr::Not(child, None) => (child.as_ref(), true),
+        _ => (expr, false),
+    };
+    let RExpr::Compare {
+        op,
+        lhs,
+        rhs,
+        kreg: None,
+        collation: None,
+    } = expr
+    else {
+        return None;
+    };
+    if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        return None;
+    }
+    let ((arg, bits), threshold, op) = if let Some(size) = size_column(lhs) {
+        (size, rhs.as_ref(), *op)
+    } else {
+        (size_column(rhs)?, lhs.as_ref(), flip_cmp(*op))
+    };
+    let column = statistics_column(arg, rel)?;
+    if !rel.table.columns[column].ty.is_text()
+        || rel.view.is_some()
+        || rel.cte.is_some()
+        || width_column.is_some_and(|key| key != rel.offset + column)
+        || !matches!(threshold, RExpr::ConstInt(..) | RExpr::Param(_))
+    {
+        return None;
+    }
+    let population = current_column_population(rel, column, catalog);
+    let mean = if let Some(st) = &population {
+        let width = st.average_width?;
+        if st.nonnull_rows <= 0 || width <= 0 {
+            return None;
+        }
+        width
+    } else {
+        catalog.table_scoped(rel.db.as_deref(), &rel.table.name)?;
+        let (_, density) = wide_table_density(rel, catalog)?;
+        // An uninformed median split must not trigger value-specific plans.
+        if width_column.is_none() {
+            return Some(LengthPartition {
+                width: density,
+                selectivity: statistics_fraction(1, 2),
+            });
+        }
+        density
+    };
+    let RExpr::ConstInt(k, _) = *estimator_value(threshold)? else {
+        return None;
+    };
+    if k <= 0 {
+        return None;
+    }
+    let mut cut = k - i64::from(matches!(op, CmpOp::Lt | CmpOp::Ge));
+    if bits {
+        cut /= 8;
+    }
+    let mean = if population.is_some() {
+        mean
+    } else {
+        mean.max(cut.min(i64::from(catalog.page_size)))
+    };
+    let high = mean.saturating_mul(2);
+    let (sizes, width) = if matches!(op, CmpOp::Lt | CmpOp::Le) != negated {
+        let last = cut.min(high);
+        (last.saturating_add(1), last / 2)
+    } else if cut < high {
+        (high - cut, cut + 1 + (high - cut - 1) / 2)
+    } else {
+        (0, mean)
+    };
+    let selectivity = if let Some(st) = population {
+        let passing = super::estimate_plan::ceil_estimate_mul_div(
+            st.nonnull_rows,
+            sizes,
+            high.saturating_add(1),
+        );
+        statistics_fraction(passing.max(1), st.rows)
+    } else {
+        statistics_fraction(1, 2)
+    };
+    Some(LengthPartition { width, selectivity })
+}
+
 /// Return a P9 leaf estimate when the expression is owned by this bare base-relation column.
 pub(crate) fn statistics_leaf_selectivity(
     expr: &RExpr,
@@ -1522,6 +1656,9 @@ pub(crate) fn statistics_leaf_selectivity(
             };
             return Some(statistics_fraction(rows, current.rows));
         }
+    }
+    if let Some(partition) = length_partition(expr, rel, catalog, None) {
+        return Some(partition.selectivity);
     }
     let (column, op, literal) = statistics_comparison(expr, rel)?;
     let current = current_column_statistics(rel, column, catalog)?;
@@ -1861,6 +1998,12 @@ pub(crate) fn statistics_paired_range_selectivity(
     rel: &ScopeRel<'_>,
     catalog: &Engine,
 ) -> Option<crate::estimator::Selectivity> {
+    // The caller already paired opposing bounds on the same expression.
+    // Computed lengths lack a histogram, so combine their leaf estimates.
+    if let Some(a) = length_partition(lhs, rel, catalog, None) {
+        let b = length_partition(rhs, rel, catalog, None)?;
+        return Some(a.selectivity.and(b.selectivity));
+    }
     let (a_column, a_op, a_literal) = statistics_comparison(lhs, rel)?;
     let (b_column, b_op, b_literal) = statistics_comparison(rhs, rel)?;
     if a_column != b_column {

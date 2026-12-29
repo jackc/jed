@@ -13,7 +13,11 @@ import { ioSteps, runAsync, type Steps } from "../src/execution.ts";
 import { makePage, resolveUnfetchedSelfSteps } from "../src/format.ts";
 import { lz4Compress } from "../src/lz4.ts";
 import { TextLength } from "../src/whole_fold.ts";
-import { COSTS } from "../src/costs.ts";
+import {
+  CHARACTER_BYTES_PER_BLOCK,
+  CHARACTER_CONTINUATIONS_PER_BLOCK,
+  COSTS,
+} from "../src/costs.ts";
 import { compileLaneFilter, laneKeepSteps, ScratchRow } from "../src/span_filter.ts";
 import type { PNode } from "../src/pmap.ts";
 import { StmtRng } from "../src/seam.ts";
@@ -186,11 +190,15 @@ test("deferred character counts share one read per record and expand only non-AS
   for (const text of ["abcd".repeat(300), "\uFEFF世🐈a".repeat(200)]) {
     const bytes = new TextEncoder().encode(text);
     const values = [input(bytes)];
-    const cost = COSTS.operatorEval + COSTS.valueBlock * BigInt(Math.floor(bytes.length / 8));
+    const characters = [...text].length;
+    const blocks =
+      Math.floor(bytes.length / CHARACTER_BYTES_PER_BLOCK) +
+      Math.floor((bytes.length - characters) / CHARACTER_CONTINUATIONS_PER_BLOCK);
+    const cost = COSTS.operatorEval + COSTS.valueBlock * BigInt(blocks);
     for (let i = 0; i < 2; i++) {
       const before = m.accrued;
       const value = await runAsync(reader.read(values, row, m)!);
-      assert.deepEqual(value, intValue(BigInt([...text].length)));
+      assert.deepEqual(value, intValue(BigInt(characters)));
       assert.equal(m.accrued - before, cost);
     }
     assert.equal(reads, row + 1);

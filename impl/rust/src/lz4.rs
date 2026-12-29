@@ -96,6 +96,55 @@ fn corrupt(msg: &str) -> EngineError {
 
 /// The decoder (lz4.md §3): decode `comp` to exactly `raw_len` bytes or fail `data_corrupted`.
 pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+    decode_block(comp, raw_len, |_| {})
+}
+
+/// An overlapping match repeats the preceding `period` bytes. Only the
+/// decoder constructs these, after checking the prefix and output bounds.
+struct Repetition {
+    start: usize,
+    period: usize,
+    len: usize,
+}
+
+impl Repetition {
+    fn character_count(&self, decoded: &[u8]) -> Option<usize> {
+        // Both the match and its source must begin at scalar boundaries.
+        // Include the source period once in addition to every whole copy.
+        let prefix = std::str::from_utf8(&decoded[..self.start]).ok()?;
+        let (before, period) = prefix.split_at_checked(self.start - self.period)?;
+        let copies = self.len / self.period;
+        // A partial period can end in the middle of a scalar. Validate
+        // it together with the remaining output, including the final literals.
+        let tail = std::str::from_utf8(&decoded[self.start + copies * self.period..]).ok()?;
+        Some(before.chars().count() + period.chars().count() * (1 + copies) + tail.chars().count())
+    }
+}
+
+/// Count Unicode scalars in a non-ASCII block (lz4.md §3). Retain one
+/// long run to bound the bookkeeping regardless of the number of tokens.
+pub(crate) fn decoded_char_count(comp: &[u8], raw_len: usize) -> Result<usize> {
+    let mut longest: Option<Repetition> = None;
+    let bytes = decode_block(comp, raw_len, |run| {
+        if run.len >= 64 && longest.as_ref().is_none_or(|best| run.len > best.len) {
+            longest = Some(run);
+        }
+    })?;
+    if let Some(count) = longest.and_then(|run| run.character_count(&bytes)) {
+        return Ok(count);
+    }
+    // An LZ4 match can start inside a multibyte character in valid text.
+    let text = std::str::from_utf8(&bytes).map_err(|_| corrupt("non-UTF-8 text value"))?;
+    Ok(text.chars().count())
+}
+
+// The ordinary decoder's empty observer compiles away. Short fixed-width
+// copies in short_run cannot overlap, so only the general path reports runs.
+fn decode_block(
+    comp: &[u8],
+    raw_len: usize,
+    mut on_repeat: impl FnMut(Repetition),
+) -> Result<Vec<u8>> {
     // A match extension adds at most 255 bytes. Reject an impossible
     // length before using it to size even a bounded window.
     let bound = comp.len().saturating_mul(255).saturating_add(16);
@@ -175,6 +224,13 @@ pub fn decompress(comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
             out.reserve(lit + ml + tail.min(crate::format::DECODE_PREALLOC_CAP));
         }
         out.extend_from_slice(literals);
+        if ml > offset {
+            on_repeat(Repetition {
+                start: out.len(),
+                period: offset,
+                len: ml,
+            });
+        }
         if offset == 1 {
             out.resize(out.len() + ml, out[out.len() - 1]);
             continue;
@@ -507,6 +563,56 @@ mod tests {
         check(&[0x10, 0x7f], 1);
         check(&[0xf0, 0xff], 300);
         check(&[0x1f, b'x', 1, 0, 0xff], 280);
+    }
+
+    #[test]
+    fn repeated_character_count_checks_boundaries_and_tail() {
+        let pattern = "aé東京😀e\u{301}";
+        let start = format!("π/{pattern}");
+        let expected = format!("{}{}尾", start, pattern.repeat(101));
+        for split in 0..pattern.len() {
+            // The last incomplete period can straddle a sequence boundary
+            // at any byte, including a UTF-8 continuation byte.
+            let mut block = Vec::new();
+            emit_sequence(
+                &mut block,
+                start.as_bytes(),
+                pattern.len(),
+                pattern.len() * 100 + split,
+            );
+            let tail = [&pattern.as_bytes()[split..], "尾".as_bytes()].concat();
+            emit_last_literals(&mut block, &tail);
+            assert_eq!(
+                decompress(&block, expected.len()).unwrap(),
+                expected.as_bytes()
+            );
+            assert_eq!(
+                decoded_char_count(&block, expected.len()).unwrap(),
+                expected.chars().count()
+            );
+
+            assert!(decoded_char_count(&block, expected.len() - 1).is_err());
+            block.pop();
+            assert!(decoded_char_count(&block, expected.len()).is_err());
+            block.push(0xff);
+            assert!(decoded_char_count(&block, expected.len()).is_err());
+        }
+    }
+
+    #[test]
+    fn repeated_character_count_falls_back_for_a_split_prefix() {
+        let scalar = "😀".as_bytes();
+        for split in 1..scalar.len() {
+            let mut block = Vec::new();
+            let lit = [scalar, &scalar[..split]].concat();
+            emit_sequence(&mut block, &lit, scalar.len(), scalar.len() * 100);
+            emit_last_literals(&mut block, &scalar[split..]);
+            let raw = scalar.len() * 102;
+            assert_eq!(decoded_char_count(&block, raw).unwrap(), 102);
+            // A bad prefix cannot be hidden by valid copies and a good tail.
+            block[1] = 0xff;
+            assert!(decoded_char_count(&block, raw).is_err());
+        }
     }
 
     #[test]

@@ -17,6 +17,12 @@ schema_version = 1
 [limits]
 default_scalar_bytes = 67108864
 
+# length(text) work depends on both input size and multibyte content.
+# Both counts come from the requested result, regardless of the codec.
+[character_work]
+bytes_per_block = 32
+continuations_per_block = 8
+
 # Logical query-memory size schedule (../design/memory.md §3). Representation-independent:
 # row_bytes = row + Σ value_bytes; value_bytes = value + payload. Cross-checked by the shared
 # vectors in memory_sizes.toml. The max_query_memory_bytes budget itself defaults to unlimited.

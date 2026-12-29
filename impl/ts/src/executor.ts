@@ -332,6 +332,7 @@ import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipe
 import { mutationFilter } from "./mutation_scan.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
+  CHARACTER_BYTES_PER_BLOCK,
   COSTS,
   MEMORY_DECIMAL_GROUP,
   MEMORY_ENTRY,
@@ -6732,6 +6733,8 @@ export class Engine {
       case "not":
       case "isNull":
         return this.estimateExpressionOwner(sp, expr.operand);
+      case "scalarFunc":
+        return this.estimateExpressionOwner(sp, sizeColumn(expr));
       // The chain's owner: its operands merged left to right, as the nested pairs merge.
       case "inList": {
         let owner = this.estimateExpressionOwner(sp, expr.operands[0]!);
@@ -7087,17 +7090,11 @@ export class Engine {
     if (st) {
       rows = ceilEstimateMultiplyDivide(st.nonnullRows, rows, st.rows);
       if (!typeIsDecimal(ty) && st.averageWidth !== null) width = st.averageWidth;
-    } else if (!typeIsDecimal(ty) && rel.db === undefined) {
-      const store = this.estimatorStore(rel.db, rel.table.name);
-      const n = store.count() ?? 0n;
-      if (n >= DEFAULT_DISTINCT_VALUES) {
-        const density = saturatingEstimateMultiply(BigInt(store.nodeCount()), BigInt(this.pageSize)) /
-          n / BigInt(rel.table.columns.length);
-        if (density >= WIDE_COLUMN_BYTES) width = density;
-      }
+    } else if (!typeIsDecimal(ty)) {
+      width = wideTableDensity(this, rel)?.width ?? width;
     }
     if (unit === UNIT_HASH_KEY && width > 8n) width = 8n + (width - 1n) / 8n;
-    if (unit === UNIT_VALUE_BLOCK) width /= 8n;
+    if (unit === UNIT_VALUE_BLOCK) width /= BigInt(CHARACTER_BYTES_PER_BLOCK);
     return saturatingEstimateMultiply(rows, width);
   }
 
@@ -7115,14 +7112,35 @@ export class Engine {
     return DEFAULT_STORED_ELEMENTS;
   }
 
-  private estimateTraversal(sp: SelectPlan, e: RExpr | null | undefined, rows: bigint): bigint {
+  private estimateTraversal(
+    sp: SelectPlan,
+    e: RExpr | null | undefined,
+    rows: bigint,
+    aggregateOperand = false,
+  ): bigint {
     if (!e || !rows) return 0n;
     if (e.kind === "scalarFunc" && e.func === "length") {
       const arg = e.args[0]!;
-      if (arg.kind === "column") return this.estimatePayload(sp, arg.index, rows, UNIT_VALUE_BLOCK);
+      if (arg.kind === "column") {
+        // Only a direct aggregate operand sees the surviving interval. The
+        // predicate and other consumers use the original width (§11.2).
+        if (
+          aggregateOperand &&
+          e.kreg === undefined &&
+          e.args.length === 1 &&
+          sp.rels.length === 1 &&
+          sp.filter
+        ) {
+          const rel = this.estimatePlanRelScope(sp.rels[0]!);
+          const size = rel && statisticsSizePartition(sp.filter, rel, this, arg.index);
+          if (size?.width !== undefined)
+            return saturatingEstimateMultiply(rows, size.width / BigInt(CHARACTER_BYTES_PER_BLOCK));
+        }
+        return this.estimatePayload(sp, arg.index, rows, UNIT_VALUE_BLOCK);
+      }
       const v = estimatorValue(arg);
       if (v?.kind === "constText" || v?.kind === "constBpchar")
-        return saturatingEstimateMultiply(rows, BigInt(utf8Length(v.value)) / 8n);
+        return saturatingEstimateMultiply(rows, BigInt(utf8Length(v.value)) / BigInt(CHARACTER_BYTES_PER_BLOCK));
     }
     if (e.kind === "arrayFunc" &&
         (e.func === "contains" || e.func === "contained_by" || e.func === "overlaps")) {
@@ -8059,7 +8077,7 @@ export class Engine {
       for (const agg of sp.aggSpecs) {
         for (const e of [agg.operand, agg.filter])
           local[UNIT_VALUE_BLOCK] = saturatingEstimateAdd(
-            local[UNIT_VALUE_BLOCK]!, this.estimateTraversal(sp, e, inputRows));
+            local[UNIT_VALUE_BLOCK]!, this.estimateTraversal(sp, e, inputRows, e === agg.operand));
         let nodes = saturatingEstimateAdd(
           estimatorOperatorNodes(agg.operand),
           estimatorOperatorNodes(agg.filter ?? null),
@@ -43604,6 +43622,82 @@ function ginStructuralPages(
   return pages;
 }
 
+// Inline bytes per column in a wide, unanalyzed base table (estimator.md §11.1).
+function wideTableDensity(engine: Engine, rel: ScopeRel): { rows: bigint; width: bigint } | null {
+  if (rel.db !== undefined) return null;
+  const store = engine.estimatorStore(rel.db, rel.table.name);
+  const rows = store?.count() ?? 0n;
+  if (rows < DEFAULT_DISTINCT_VALUES) return null;
+  const width = saturatingEstimateMultiply(BigInt(store.nodeCount()), BigInt(engine.pageSize)) /
+    rows / BigInt(rel.table.columns.length);
+  return width >= WIDE_COLUMN_BYTES ? { rows, width } : null;
+}
+
+function sizeColumn(expr: Extract<RExpr, { kind: "scalarFunc" }>): Extract<RExpr, { kind: "column" }> | null {
+  const arg = expr.args[0];
+  return expr.kreg === undefined && (expr.func === "octet_length" || expr.func === "bit_length") &&
+    expr.args.length === 1 && arg?.kind === "column" ? arg : null;
+}
+
+// One size interval supplies both predicate selectivity and the surviving
+// mean byte width for aggregate character work (estimator.md §11.2).
+function statisticsSizePartition(
+  filter: RExpr,
+  rel: ScopeRel,
+  engine: Engine,
+  widthColumn?: number,
+): { selectivity: Selectivity; width?: bigint } | null {
+  const negated = filter.kind === "not" && kregOf(filter) === undefined;
+  const expr = negated ? filter.operand : filter;
+  if (expr.kind !== "compare" || expr.collation !== null || kregOf(expr) !== undefined) return null;
+  const flipped = expr.lhs.kind !== "scalarFunc";
+  const length = flipped ? expr.rhs : expr.lhs;
+  const op = flipped ? flipCompare(expr.op) : expr.op;
+  if (length.kind !== "scalarFunc" || (op !== "lt" && op !== "le" && op !== "gt" && op !== "ge"))
+    return null;
+  const arg = sizeColumn(length);
+  if (!arg || (widthColumn !== undefined && widthColumn !== arg.index)) return null;
+  const col = statisticsColumn(arg, rel);
+  if (col === null || !typeIsText(rel.table.columns[col]!.type) || rel.cte !== undefined || rel.view !== undefined) return null;
+  const literal = flipped ? expr.lhs : expr.rhs;
+  if (literal.kind !== "constInt" && literal.kind !== "param") return null;
+
+  // A density-only median split must not turn a generic plan into a
+  // custom plan just to read a bound that cannot change selectivity.
+  let width: bigint;
+  const stats = currentColumnCounts(engine, rel, col);
+  if (stats) {
+    if (stats.nonnullRows === 0n || stats.averageWidth === null || stats.averageWidth === 0n) return null;
+    width = stats.averageWidth;
+  } else {
+    const density = wideTableDensity(engine, rel);
+    if (!density) return null;
+    if (widthColumn === undefined) return { selectivity: statisticsSelectivity(1n, 2n) };
+    width = density.width;
+  }
+  const bound = estimatorValue(literal);
+  if (bound?.kind !== "constInt" || bound.value <= 0n) return null;
+  let cut = op === "lt" || op === "ge" ? bound.value - 1n : bound.value;
+  if (length.func === "bit_length") cut /= 8n;
+  if (!stats) {
+    const page = BigInt(engine.pageSize);
+    const hint = cut < page ? cut : page;
+    if (hint > width) width = hint;
+  }
+  const high = saturatingEstimateMultiply(2n, width);
+  if (cut > high) cut = high;
+  let span = high - cut;
+  if ((op === "lt" || op === "le") !== negated) {
+    span = saturatingEstimateAdd(cut, 1n);
+    width = cut / 2n;
+  } else if (cut < high) {
+    width = cut + 1n + (high - cut - 1n) / 2n;
+  }
+  if (!stats) return { selectivity: statisticsSelectivity(1n, 2n), width };
+  const rows = ceilEstimateMultiplyDivide(stats.nonnullRows, span, saturatingEstimateAdd(high, 1n));
+  return { selectivity: statisticsSelectivity(rows > 0n ? rows : 1n, stats.rows), width };
+}
+
 function statisticsLeafSelectivity(expr: RExpr, rel: ScopeRel, engine: Engine): Selectivity | null {
   const pattern = expr.kind === "like" ? estimatorValue(expr.rhs) : null;
   if (
@@ -43705,7 +43799,7 @@ function statisticsLeafSelectivity(expr: RExpr, rel: ScopeRel, engine: Engine): 
     return statisticsSelectivity(out, current.rows);
   }
   const comparison = statisticsComparison(expr, rel);
-  if (comparison === null) return null;
+  if (comparison === null) return statisticsSizePartition(expr, rel, engine)?.selectivity ?? null;
   const current = currentColumnStatistics(engine, rel, comparison.column);
   if (current === null) return null;
   if (estimatorIsNull(comparison.literal)) return { kind: "zero" };
@@ -43954,6 +44048,12 @@ function statisticsPairedRangeSelectivity(
 ): Selectivity | null {
   const a = statisticsComparison(lhs, rel);
   const b = statisticsComparison(rhs, rel);
+  if (a === null && b === null) {
+    // The caller has already matched opposite bounds on the same expression.
+    const left = statisticsSizePartition(lhs, rel, engine);
+    const right = left && statisticsSizePartition(rhs, rel, engine);
+    return left && right ? andSelectivity(left.selectivity, right.selectivity) : null;
+  }
   if (a === null || b === null || a.column !== b.column) return null;
   const lower = a.op === "gt" || a.op === "ge" ? a : b;
   const upper = lower === a ? b : a;
@@ -44179,6 +44279,7 @@ function estimatorPredicateSelectivityWithStatistics(
       return estimatorDisjunctionSelectivityWithStatistics([expr], rel, engine);
     case "not":
       return (
+        statisticsSizePartition(expr, rel, engine)?.selectivity ??
         statisticsNegatedLeafSelectivity(expr.operand, rel, engine) ??
         notSelectivity(estimatorPredicateSelectivityWithStatistics(expr.operand, rel, engine))
       );

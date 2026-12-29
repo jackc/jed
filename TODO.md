@@ -877,6 +877,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     integer thresholds and share header reads with scan accounting in count reductions.
   - [x] [Count characters in stored text](spec/design/large-values.md#21-character-counts-on-stored-text)
     for direct aggregate operands, validating compressed ASCII without expanding matches.
+  - [x] Validate repeated UTF-8 regions once, meter character work using bytes and
+    continuation counts, and [estimate surviving widths](spec/design/estimator.md#112-character-work-after-a-size-filter)
+    from byte and bit bounds.
   - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
     through owned text and decimal blocks, joins, ordered projections, scalar
     lanes, distinct and membership, windows and set concatenation.

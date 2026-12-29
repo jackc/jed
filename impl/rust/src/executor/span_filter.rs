@@ -474,12 +474,14 @@ impl CharacterLength {
             };
             self.generation = scratch.generation;
         }
-        // As in scalar_length, the original bytes are charged at every
-        // occurrence even when we already counted this column.
+        // Each occurrence owns the full charge even when the count is shared.
         let Some(lengths) = self.lengths else {
             return Ok(Value::Null);
         };
-        meter.charge(COSTS.value_block * (lengths.bytes / 8) as i64);
+        meter.charge(character_traversal(
+            lengths.bytes,
+            lengths.bytes - lengths.chars,
+        ));
         Ok(Value::Int(lengths.chars as i64))
     }
 }

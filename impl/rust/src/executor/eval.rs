@@ -4021,13 +4021,15 @@ fn scalar_length(func: ScalarFunc, value: &Value, m: &mut Meter) -> Value {
         Value::Null => return Value::Null,
         Value::Text(s) | Value::Bpchar(s) => {
             if matches!(func, ScalarFunc::Length) {
-                m.charge(COSTS.value_block * (s.len() / 8) as i64);
                 let text = if matches!(value, Value::Bpchar(_)) {
                     crate::value::bpchar_trim(s)
                 } else {
                     s
                 };
-                return Value::Int(text.chars().count() as i64);
+                let chars = text.chars().count();
+                // ASCII padding adds bytes but no UTF-8 continuation bytes.
+                m.charge(character_traversal(s.len(), text.len() - chars));
+                return Value::Int(chars as i64);
             }
             s.len()
         }

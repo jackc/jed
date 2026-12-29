@@ -21,7 +21,12 @@
 //     transaction rollback.
 
 import { cancellationCheckpoint } from "./cancel.ts";
-import { DEFAULT_SCALAR_BYTES } from "./costs.ts";
+import {
+  CHARACTER_BYTES_PER_BLOCK,
+  CHARACTER_CONTINUATIONS_PER_BLOCK,
+  COSTS,
+  DEFAULT_SCALAR_BYTES,
+} from "./costs.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { rowBytes, rowBytesMasked, valueBytes } from "./memsize.ts";
 import type { Value } from "./value.ts";
@@ -478,6 +483,16 @@ export class Meter {
 export function smallMultiples(unit: bigint): (k: number) => bigint {
   const table: bigint[] = Array.from({ length: 64 }, (_, k) => unit * BigInt(k));
   return (k: number): bigint => (k < 64 ? table[k]! : unit * BigInt(k));
+}
+
+// Each Unicode scalar has one leading byte. The remaining UTF-8 bytes
+// price multibyte work identically for packed and resident text.
+const valueBlockCost = smallMultiples(COSTS.valueBlock);
+export function characterCost(bytes: number, characters: number): bigint {
+  return valueBlockCost(
+    Math.floor(bytes / CHARACTER_BYTES_PER_BLOCK) +
+      Math.floor((bytes - characters) / CHARACTER_CONTINUATIONS_PER_BLOCK),
+  );
 }
 
 function saturatingCostAdd(a: bigint, b: bigint): bigint {

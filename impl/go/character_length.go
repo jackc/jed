@@ -2,6 +2,13 @@ package jed
 
 import "unicode/utf8"
 
+// Each UTF-8 scalar has one leading byte. The remaining bytes price
+// multibyte traversal without a second scan (cost.md §Calibration).
+func characterWork(size int, scalars int64) int64 {
+	bytes := int64(size)
+	return costs.ValueBlock * (bytes/characterBytesPerBlock + (bytes-scalars)/characterContinuationsPerBlock)
+}
+
 // Share only the count and the uncompressed size within one record.
 // An aggregate needing the text itself keeps the usual shared body
 // (large-values.md §§19, 21).
@@ -60,7 +67,7 @@ func (r *characterLength) read(n *pnode, i int, scratch *scratchRow, m *costMete
 		if err != nil {
 			return Value{}, err
 		}
-		r.value, r.work = v, costs.ValueBlock*int64(size/8)
+		r.value, r.work = v, characterWork(size, v.num)
 		r.generation = scratch.generation
 	}
 	m.Charge(r.work)

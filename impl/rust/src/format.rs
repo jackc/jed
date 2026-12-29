@@ -7096,26 +7096,21 @@ impl TextLengths {
     }
 
     fn from_payload(stored: &[u8], raw_len: Option<usize>) -> Result<Self> {
-        let decoded;
-        let bytes = if let Some(raw) = raw_len {
-            if crate::lz4::decodes_ascii(stored, raw) {
-                return Ok(Self {
-                    bytes: raw,
-                    chars: raw,
-                });
-            }
-            decoded = crate::lz4::decompress(stored, raw)?;
-            &decoded[..]
-        } else {
-            if stored.is_ascii() {
-                return Ok(Self {
-                    bytes: stored.len(),
-                    chars: stored.len(),
-                });
-            }
-            stored
-        };
-        let text = std::str::from_utf8(bytes).map_err(|_| corrupt("non-UTF-8 text value"))?;
+        if let Some(raw) = raw_len {
+            let chars = if crate::lz4::decodes_ascii(stored, raw) {
+                raw
+            } else {
+                crate::lz4::decoded_char_count(stored, raw)?
+            };
+            return Ok(Self { bytes: raw, chars });
+        }
+        if stored.is_ascii() {
+            return Ok(Self {
+                bytes: stored.len(),
+                chars: stored.len(),
+            });
+        }
+        let text = std::str::from_utf8(stored).map_err(|_| corrupt("non-UTF-8 text value"))?;
         Ok(Self::from_str(text))
     }
 }

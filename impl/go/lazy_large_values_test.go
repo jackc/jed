@@ -212,7 +212,7 @@ func TestCharacterLengthReaders(t *testing.T) {
 			}
 		}
 	}
-	if want := 4*costs.OperatorEval + 2*costs.ValueBlock*(900/8+720/8); m.Accrued != want {
+	if want := 4*costs.OperatorEval + 2*costs.ValueBlock*(900/32+720/32+(720-240)/8); m.Accrued != want {
 		t.Fatalf("two calls per record cost %d, want %d", m.Accrued, want)
 	}
 	scratch.nextRecord()

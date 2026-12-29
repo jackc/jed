@@ -322,3 +322,24 @@ SELECT id FROM gin_guard WHERE tags @> ARRAY[0,1] ORDER BY id
 query I nosort
 SELECT id FROM gin_guard WHERE tags @> ARRAY[0,1] ORDER BY id
 ----
+
+# Same logical byte lengths, same ceiling. Extra continuation bytes
+# increase the character-count charge even for highly compressed runs.
+statement ok
+CREATE TABLE runs (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO runs SELECT g, repeat('A',4096) FROM generate_series(1,256) AS g
+
+# max_cost: 50000
+query I nosort
+SELECT sum(length(body)) FROM runs
+----
+1048576
+
+statement ok
+INSERT INTO runs SELECT g, repeat('😀',1024) FROM generate_series(257,512) AS g
+
+# max_cost: 50000
+statement error 54P01
+SELECT sum(length(body)) FROM runs WHERE id>256

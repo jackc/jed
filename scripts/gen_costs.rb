@@ -33,6 +33,7 @@ end
 # --- shared field access -----------------------------------------------------
 
 def scalar_limit = TomlRB.load_file(SCHEDULE).fetch("limits").fetch("default_scalar_bytes")
+def character_work(key) = TomlRB.load_file(SCHEDULE).fetch("character_work").fetch(key)
 
 # The logical query-memory size schedule (spec/design/memory.md §3).
 def mem(key) = TomlRB.load_file(SCHEDULE).fetch("memory").fetch(key)
@@ -68,6 +69,8 @@ def rust_file(us)
     // `mise run verify` fails if this file is stale. Reasoning: ../../../spec/design/cost.md.
 
     pub const DEFAULT_SCALAR_BYTES: i64 = #{scalar_limit};
+    pub const CHARACTER_BYTES_PER_BLOCK: i64 = #{character_work("bytes_per_block")};
+    pub const CHARACTER_CONTINUATIONS_PER_BLOCK: i64 = #{character_work("continuations_per_block")};
 
     /// Logical query-memory size schedule (spec/design/memory.md §3).
     pub const MEMORY_ROW: i64 = #{mem('row')};
@@ -116,6 +119,8 @@ def go_file(us)
     package jed
 
     const defaultScalarBytes int64 = #{scalar_limit}
+    const characterBytesPerBlock int64 = #{character_work("bytes_per_block")}
+    const characterContinuationsPerBlock int64 = #{character_work("continuations_per_block")}
 
     // Logical query-memory size schedule (spec/design/memory.md §3).
     const (
@@ -160,6 +165,8 @@ def ts_file(us)
     // `mise run verify` fails if this file is stale. Reasoning: ../../../spec/design/cost.md.
 
     export const DEFAULT_SCALAR_BYTES = #{scalar_limit}n;
+    export const CHARACTER_BYTES_PER_BLOCK = #{character_work("bytes_per_block")};
+    export const CHARACTER_CONTINUATIONS_PER_BLOCK = #{character_work("continuations_per_block")};
 
     // Logical query-memory size schedule (spec/design/memory.md §3). Plain numbers: the
     // query-memory account is a live byte counter well inside 2^53.

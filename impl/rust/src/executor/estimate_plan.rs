@@ -2,6 +2,7 @@
 //! and observes the physical plan after P6's single-relation pipeline selection.
 
 use super::*;
+use crate::costs::CHARACTER_BYTES_PER_BLOCK;
 use crate::estimator::{EstimatedPlan, PlanEstimate, estimate_rows, sat_add, sat_mul, scale_ceil};
 use crate::estimator_constants::*;
 
@@ -212,6 +213,9 @@ pub(super) fn estimate_expression_owner(
             .reduce(merge_expression_owner)
             .expect("an InList has operands"),
         RExpr::InValues { lhs, .. } => estimate_expression_owner(sp, lhs),
+        RExpr::ScalarFunc { .. } => {
+            size_column(expr).map_or(Ok(None), |(arg, _)| estimate_expression_owner(sp, arg))
+        }
         // The GIN-served shapes, which GIN term statistics price (statistics.md §6.1).
         RExpr::ArrayFunc { args, .. } if args.len() == 2 => merge_expression_owner(
             estimate_expression_owner(sp, &args[0]),
@@ -889,22 +893,14 @@ impl Engine {
             {
                 width = w;
             }
-        } else if !ty.is_decimal() && rel.db.is_none() {
-            let store = self.store_scoped(None, &rel.table.name);
-            if let Some(n) = store.count()
-                && n >= DEFAULT_DISTINCT_VALUES
-            {
-                let density = sat_mul(store.node_count() as i64, i64::from(self.page_size))
-                    / n
-                    / rel.table.columns.len() as i64;
-                if density >= WIDE_COLUMN_BYTES {
-                    width = density;
-                }
-            }
+        } else if !ty.is_decimal()
+            && let Some((_, density)) = wide_table_density(&rel, self)
+        {
+            width = density;
         }
         let work = match unit {
             UNIT_HASH_KEY => key_meter::hash_work(width),
-            UNIT_VALUE_BLOCK => width / 8,
+            UNIT_VALUE_BLOCK => width / CHARACTER_BYTES_PER_BLOCK,
             _ => width,
         };
         sat_mul(rows, work)
@@ -958,6 +954,27 @@ impl Engine {
         total
     }
 
+    fn estimate_aggregate_traversal(&self, sp: &SelectPlan, e: &RExpr, rows: i64) -> i64 {
+        // Only the direct aggregate argument sees the post-WHERE size partition.
+        // Its row estimate already excludes NULLs (estimator.md §11.2).
+        if let RExpr::ScalarFunc {
+            func: ScalarFunc::Length,
+            args,
+            kreg: None,
+            ..
+        } = e
+            && let [RExpr::Column(column)] = args.as_slice()
+            && let [rel] = sp.rels.as_slice()
+            && sp.joins.is_empty()
+            && let Some(filter) = sp.filter.get()
+            && let Some(scope) = self.estimate_plan_rel_scope(rel)
+            && let Some(partition) = length_partition(filter, &scope, self, Some(*column))
+        {
+            return sat_mul(rows, partition.width / CHARACTER_BYTES_PER_BLOCK);
+        }
+        self.estimate_traversal(sp, e, rows)
+    }
+
     fn estimate_traversal(&self, sp: &SelectPlan, e: &RExpr, rows: i64) -> i64 {
         match e {
             RExpr::ScalarFunc {
@@ -970,7 +987,7 @@ impl Engine {
                 }
                 match estimator_value(&args[0]).as_deref() {
                     Some(RExpr::ConstText(v) | RExpr::ConstBpchar(v)) => {
-                        sat_mul(rows, (v.len() / 8) as i64)
+                        sat_mul(rows, v.len() as i64 / CHARACTER_BYTES_PER_BLOCK)
                     }
                     _ => 0,
                 }
@@ -2175,10 +2192,13 @@ impl Engine {
             let mut logical_rows = rows;
             local[UNIT_OPERATOR_EVAL] = sat_mul(sum_expr_nodes(&sp.group_exprs), input_rows);
             for agg in &sp.agg_specs {
-                for e in [agg.operand.as_ref(), agg.filter.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
+                if let Some(e) = &agg.operand {
+                    local[UNIT_VALUE_BLOCK] = sat_add(
+                        local[UNIT_VALUE_BLOCK],
+                        self.estimate_aggregate_traversal(sp, e, input_rows),
+                    );
+                }
+                if let Some(e) = &agg.filter {
                     local[UNIT_VALUE_BLOCK] = sat_add(
                         local[UNIT_VALUE_BLOCK],
                         self.estimate_traversal(sp, e, input_rows),

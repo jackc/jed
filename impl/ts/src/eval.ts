@@ -15,7 +15,7 @@ import type {
 } from "./executor.ts";
 import type { Row } from "./storage.ts";
 import type { ColType } from "./catalog.ts";
-import { type Meter, smallMultiples } from "./cost.ts";
+import { characterCost, type Meter, smallMultiples } from "./cost.ts";
 import type { ThreeValued, Unfetched, Value } from "./value.ts";
 import { codePointCount } from "./memsize.ts";
 import { resolveUnfetchedSelfSteps, stringPayload } from "./format.ts";
@@ -2844,13 +2844,13 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     // Over bytea, length is the byte count (string-functions.md §4).
     const v0 = vals[0]!;
     if (isByteaValue(v0)) return intValue(BigInt(v0.body.length));
-    m.charge(
-      COSTS.valueBlock * BigInt(Math.floor(utf8ByteLength((v0 as { text: string }).text) / 8)),
-    );
-    // length(bpchar) ignores the trailing spaces (bpchar.md §7).
-    if (v0.kind === "bpchar") return intValue(BigInt(codePointCount(bpcharTrim(v0.text))));
     const s = (v0 as { text: string }).text;
-    return intValue(BigInt(codePointCount(s)));
+    // Each space removed by bpchar trimming is one code unit and one
+    // scalar. The charge uses the original width, including padding.
+    const trimmed = v0.kind === "bpchar" ? bpcharTrim(s) : s;
+    const count = codePointCount(trimmed);
+    m.charge(characterCost(utf8ByteLength(s), count + (s.length - trimmed.length)));
+    return intValue(BigInt(count));
   }
   if (e.func === "octet_length") {
     // octet_length(text) → i32 — the UTF-8 byte count, distinct from length's code-point

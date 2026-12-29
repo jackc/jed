@@ -12,7 +12,7 @@
 
 # 1e-1001 / 1: rscale clamps to 1000, E = -1, 1 / 10 rounds to 0 at scale 1000 (1002 characters)
 # params: 1
-# cost: 132
+# cost: 38
 query IT nosort
 SELECT length(('1e-1001'::numeric / $1)::text), left(('1e-1001'::numeric / $1)::text, 5)
 ----
@@ -21,7 +21,7 @@ SELECT length(('1e-1001'::numeric / $1)::text), left(('1e-1001'::numeric / $1)::
 
 # the max-scale dividend: E = -15383, the divisor widens by 15383 digits (q(1) · q(15384) = 3846)
 # params: 1
-# cost: 8070
+# cost: 7976
 query BI nosort
 SELECT (1e-16383 / $1) = 0, length((1e-16383 / $1)::text)
 ----
@@ -39,7 +39,7 @@ true
 
 # a deep-scale divisor too: 1e-1500 / 1e-1001 (s1 = 1500, s2 = 1001, E = 501) is 1e-499
 # params: '1e-1001'
-# cost: 508
+# cost: 414
 query BI nosort
 SELECT ('1e-1500'::numeric / $1::text::numeric) = 1e-499, length(('1e-1500'::numeric / $1::text::numeric)::text)
 ----
@@ -48,7 +48,7 @@ true
 
 # a non-zero quotient past the clamp: 1.5e-1001 / 1e-1001 = 1.5 at scale 1000
 # params: '1e-1001'
-# cost: 883
+# cost: 789
 query BI nosort
 SELECT ('1.5e-1001'::numeric / $1::text::numeric) = 1.5, length(('1.5e-1001'::numeric / $1::text::numeric)::text)
 ----
@@ -66,7 +66,7 @@ CREATE TABLE deep (id i32 PRIMARY KEY, x decimal)
 statement ok
 INSERT INTO deep VALUES (1, '1e-1001'::numeric)
 
-# cost: 882
+# cost: 788
 query BI nosort
 SELECT avg(x) = 0, length(avg(x)::text) FROM deep
 ----

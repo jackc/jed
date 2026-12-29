@@ -731,6 +731,8 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   Exercise repeated reads of the same slot in a predicate, direct extrema
   and computed operands. Check full extrema and both character and byte
   lengths independently, including with an identity expression on the key.
+  Check a repeated period with all four UTF-8 widths under a parameterized
+  bit-length bound after ANALYZE, including a partial byte at the cut.
   Read back a full low-alphabet value both directly and through
   concatenation. Its many short matches exercise changes of distance
   and length across consecutive compressed tokens.

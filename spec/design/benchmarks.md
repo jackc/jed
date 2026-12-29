@@ -77,6 +77,13 @@ the final literals. `text_chars_inline` measures overhead for short
 nullable strings. Keep `text_extrema` as a control for sharing a body
 with aggregates that need the full text.
 
+Use `text_chars_mixed` for a repeated multilingual fragment with an
+independent prefix and suffix. `text_chars_varied` varies the text
+between multibyte characters. Compare `text_chars_analyzed` with
+`text_octets_then_length` to exercise [width estimates](estimator.md#112-character-work-after-a-size-filter)
+with and without statistics. Check actual and estimated units separately.
+The presence of an LZ4 run is an execution detail.
+
 For length predicates, pair `text_octets_filter` with `text_octets_bound`
 (variable threshold on the left), `text_octets_range` (two comparisons)
 and `text_octets_reject` (no survivors). Compare `text_octets_filter_group`

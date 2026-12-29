@@ -889,7 +889,9 @@ still reads the body. Follow the same overflow chain and validate every
 page and the record framing. For compressed text a successful
 [ASCII proof](../fileformat/lz4.md#proving-ascii-without-copying-matches)
 can replace expansion. For other text, validate UTF-8 and count Unicode
-scalar values, including supplementary characters. Errors remain
+scalar values, including supplementary characters. A validated
+[repeated region](../fileformat/lz4.md#counting-a-repeated-utf-8-region)
+can supply a count for whole copies of its period. Errors remain
 `XX001` for invalid data. Keep NULL distinct from the empty string.
 Computed inputs, padding semantics and custom functions retain their
 normal evaluation.
@@ -900,6 +902,6 @@ expression needs the full value, preserve sharing of the ordinary
 decoded value. A count alone cannot satisfy a request for the body.
 Reuse bounded scratch only within its lifetime. No decoded payload or
 count is cached across records or executions. Preserve expression
-guards, scan charges, the character function's charge on uncompressed
-bytes at every occurrence and ordinary cost and cancellation checks,
+guards, scan charges, the [character work charge](cost.md#calibration-after-native-profiling)
+on original bytes and continuation bytes at every occurrence and ordinary cost and cancellation checks,
 including when native instrumentation is enabled.

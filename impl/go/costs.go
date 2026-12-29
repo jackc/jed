@@ -8,6 +8,8 @@
 package jed
 
 const defaultScalarBytes int64 = 67108864
+const characterBytesPerBlock int64 = 32
+const characterContinuationsPerBlock int64 = 8
 
 // Logical query-memory size schedule (spec/design/memory.md §3).
 const (

@@ -3638,12 +3638,16 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			if vals[0].isBytea() {
 				return IntValue(int64(len(vals[0].str()))), nil
 			}
-			m.Charge(costs.ValueBlock * int64(len(vals[0].str())/8))
-			// length(bpchar) ignores the trailing spaces (bpchar.md §7).
+			body := vals[0].str()
+			size := len(body)
+			// Padding counts toward byte work but never adds a
+			// continuation byte or a result character (bpchar.md §7).
 			if vals[0].kind == ValBpchar {
-				return IntValue(int64(utf8.RuneCountInString(bpcharTrim(vals[0].str())))), nil
+				body = bpcharTrim(body)
 			}
-			return IntValue(int64(textLength(vals[0].str()))), nil
+			n := int64(textLength(body))
+			m.Charge(characterWork(size, n+int64(size-len(body))))
+			return IntValue(n), nil
 		case sfOctetLength:
 			// octet_length(text) → i32 — the UTF-8 byte count (len of the Go string's bytes),
 			// distinct from length's code-point count (string-functions.md §3). A bytea holds its

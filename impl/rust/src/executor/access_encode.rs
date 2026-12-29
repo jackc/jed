@@ -1647,7 +1647,8 @@ pub(crate) fn estimator_predicate_selectivity_with_statistics(
         RExpr::Or(..) | RExpr::InList(..) => {
             estimator_disjunction_selectivity_with_statistics(&[expr], rel, catalog)
         }
-        RExpr::Not(child, _) => statistics_negated_leaf_selectivity(child, rel, catalog)
+        RExpr::Not(child, _) => statistics_leaf_selectivity(expr, rel, catalog)
+            .or_else(|| statistics_negated_leaf_selectivity(child, rel, catalog))
             .unwrap_or_else(|| {
                 estimator_predicate_selectivity_with_statistics(Some(child), rel, catalog).not()
             }),

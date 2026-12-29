@@ -1055,6 +1055,87 @@ func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, term
 	return statisticsSelectivity(rows, current.rows), true
 }
 
+// A size filter estimates the passing population and, only when requested
+// by an aggregate, the width of the surviving values (estimator.md §11.2).
+type sizeFilterEstimate struct {
+	selectivity selectivityExpr
+	width       int64
+}
+
+// widthColumn is the flat input ordinal, or -1 for selectivity alone.
+func (db *engine) estimateSizeFilter(expr *rExpr, rel scopeRel, widthColumn int) (sizeFilterEstimate, bool) {
+	var size sizeFilterEstimate
+	negated := expr != nil && expr.kind == reNot && expr.kreg == nil
+	if negated {
+		expr = expr.operand
+	}
+	if expr == nil || expr.kind != reCompare || expr.kreg != nil || expr.collation != nil {
+		return size, false
+	}
+	length, bound, op := expr.lhs, expr.rhs, expr.op
+	if length.kind != reScalarFunc {
+		length, bound, op = bound, length, flipCompare(op)
+	}
+	if length.kind != reScalarFunc || (length.sfunc != sfOctetLength && length.sfunc != sfBitLength) ||
+		(bound.kind != reConstInt && bound.kind != reParam) ||
+		(op != opLt && op != opLe && op != opGt && op != opGe) {
+		return size, false
+	}
+	arg := length.metadataArg()
+	col, ok := statisticsColumn(arg, rel)
+	if !ok || arg.level != 0 || (widthColumn >= 0 && arg.index != widthColumn) ||
+		!rel.table.Columns[col].Type.IsText() || rel.cte != nil || rel.view != "" {
+		return size, false
+	}
+	st, fact := db.currentColumnPopulation(rel, col)
+	if fact != nil {
+		if st.averageWidth == nil || *st.averageWidth == 0 || st.nonnullRows == 0 {
+			return size, false
+		}
+		size.width = *st.averageWidth
+	} else {
+		size.width = db.wideTableDensity(rel)
+		if size.width == 0 {
+			return size, false
+		}
+		// Density alone gives a median split. Do not make the plan
+		// depend on a parameter whose value cannot change that split.
+		size.selectivity = statisticsSelectivity(1, 2)
+		if widthColumn < 0 {
+			return size, true
+		}
+	}
+	v := estimatorValue(bound)
+	if v == nil || v.kind != reConstInt || v.cInt <= 0 {
+		return size, false
+	}
+	cut := v.cInt
+	if op == opLt || op == opGe {
+		cut--
+	}
+	if length.sfunc == sfBitLength {
+		cut /= 8
+	}
+
+	if fact == nil {
+		size.width = max(size.width, min(cut, int64(db.pageSize)))
+	}
+	high := satEstimateMul(2, size.width)
+	cut = min(cut, high)
+	span := high - cut
+	if (op == opLt || op == opLe) != negated {
+		span = satEstimateAdd(cut, 1)
+		size.width = cut / 2
+	} else if cut < high {
+		size.width = cut + 1 + (high-cut-1)/2
+	}
+	if fact != nil {
+		rows := ceilEstimateMulDiv(st.nonnullRows, span, satEstimateAdd(high, 1))
+		size.selectivity = statisticsSelectivity(max(int64(1), rows), st.rows)
+	}
+	return size, true
+}
+
 func (db *engine) statisticsLeafSelectivity(expr *rExpr, rel scopeRel) (selectivityExpr, bool) {
 	if expr == nil {
 		return selectivityExpr{}, false
@@ -1146,6 +1227,9 @@ func (db *engine) statisticsLeafSelectivity(expr *rExpr, rel scopeRel) (selectiv
 	}
 	if estimatorNotAllArray(expr) && (expr.elemExact || expr.elemPromoted) {
 		return db.statisticsNotAllArraySelectivity(expr, rel)
+	}
+	if size, ok := db.estimateSizeFilter(expr, rel, -1); ok {
+		return size.selectivity, true
 	}
 	column, op, literal, ok := statisticsComparison(expr, rel)
 	if !ok {
@@ -1402,6 +1486,14 @@ func (db *engine) statisticsNegatedLeafSelectivity(expr *rExpr, rel scopeRel) (s
 }
 
 func (db *engine) statisticsPairedRangeSelectivity(lhs, rhs *rExpr, rel scopeRel) (selectivityExpr, bool) {
+	// The caller paired opposing bounds on the same expression. A size
+	// range has no histogram of its own, so combine its leaf estimates.
+	if a, ok := db.estimateSizeFilter(lhs, rel, -1); ok {
+		if b, ok := db.estimateSizeFilter(rhs, rel, -1); ok {
+			return a.selectivity.And(b.selectivity), true
+		}
+		return selectivityExpr{}, false
+	}
 	aColumn, aOp, aLiteral, aOK := statisticsComparison(lhs, rel)
 	bColumn, bOp, bLiteral, bOK := statisticsComparison(rhs, rel)
 	if !aOK || !bOK || aColumn != bColumn {

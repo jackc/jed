@@ -6961,6 +6961,58 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "text_chars_mixed"
+description = "Count characters in a repeated multilingual fragment between two distinct strings"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs"
+warmup = 2
+iterations = 200
+seed = 4856
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g, 'π/'||repeat('aé東京😀',640+g%64)||'尾' FROM generate_series(1,1024) g"
+]
+
+[[bench]]
+name = "text_chars_varied"
+description = "Count multibyte characters interleaved with varying text in long documents"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs"
+warmup = 2
+iterations = 200
+seed = 4857
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g,(SELECT string_agg(md5((g*1000+i)::text)||'é東😀', '' ORDER BY i) FROM generate_series(1,224) i) FROM generate_series(1,256) g"
+]
+
+[[bench]]
+name = "text_chars_analyzed"
+description = "Apply an upper byte bound to analyzed text with variable widths and NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM char_docs WHERE 32768 >= bit_length(body)"
+warmup = 2
+iterations = 200
+seed = 4858
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS char_docs",
+  "CREATE TABLE char_docs (id integer PRIMARY KEY, body text)",
+  "INSERT INTO char_docs SELECT g,CASE WHEN g%8=0 THEN NULL ELSE repeat('abcd',g) END FROM generate_series(1,2048) g",
+  "ANALYZE char_docs"
+]
+
+[[bench]]
 name = "text_octets_group"
 description = "Group byte lengths by document bucket, including the NULL-sensitive count"
 dataset = "text"

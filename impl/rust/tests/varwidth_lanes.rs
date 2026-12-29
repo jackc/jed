@@ -773,7 +773,7 @@ fn ct_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
         "INSERT INTO ct SELECT g, g % 5, \
             CASE WHEN g % 2 = 0 THEN -1 ELSE 1 END * g * 2305843009213693, \
             ((g * 7919) % 100000000)::numeric / 100 - 250000, \
-            'v' || repeat('x', (g % 40)::i32) || (g % 97)::text \
+            'v' || repeat(CASE WHEN g % 4 = 1 THEN 'é' ELSE 'x' END, (g % 40)::i32) || (g % 97)::text \
             FROM generate_series(1, 300) g",
     );
     let Some(p) = &path else {
@@ -795,7 +795,8 @@ fn ct_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
 /// Lane-shaped statements whose filters are safe to discard: whole-table and grouped folds, ordered
 /// groups, a window, no survivors, and filters that raise part-way through the scan.
 const CEILING_QUERIES: &[&str] = &[
-    "SELECT sum(length(s)),max(length(s)),sum(octet_length(s)) FROM ct WHERE octet_length(s) < 24",
+    // Both byte and continuation blocks, shared between direct character counts.
+    "SELECT sum(length(s)),max(length(s)),sum(octet_length(s)) FROM ct WHERE octet_length(s) < 48",
     "SELECT count(*) FROM ct WHERE octet_length(s) > 10 AND bit_length(s) < 240",
     "SELECT count(*), sum(d), min(s) FROM ct",
     "SELECT sum(big), avg(d) FROM ct WHERE n > 1 AND d <> 0",

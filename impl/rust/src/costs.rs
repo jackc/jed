@@ -6,6 +6,8 @@
 // `mise run verify` fails if this file is stale. Reasoning: ../../../spec/design/cost.md.
 
 pub const DEFAULT_SCALAR_BYTES: i64 = 67108864;
+pub const CHARACTER_BYTES_PER_BLOCK: i64 = 32;
+pub const CHARACTER_CONTINUATIONS_PER_BLOCK: i64 = 8;
 
 /// Logical query-memory size schedule (spec/design/memory.md §3).
 pub const MEMORY_ROW: i64 = 32;

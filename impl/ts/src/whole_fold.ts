@@ -2,7 +2,7 @@
 // The caller handles checkpoints, reservations and logical row charges.
 import type { ColType } from "./catalog.ts";
 import { bindSelection, wordRange, decodeWindow } from "./integer_selection.ts";
-import type { Meter } from "./cost.ts";
+import { characterCost, type Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
 import type { Steps } from "./execution.ts";
 import {
@@ -103,12 +103,13 @@ export function bindCardinalities(plan: SelectPlan, types: ColType[]) {
 }
 
 // Direct length(text) aggregate operands can share a validated count for
-// this record only. Keep every scalar and column guard and charge the full
-// uncompressed byte cost on each use (large-values.md §21).
+// this record only. Keep every scalar and column guard and charge the
+// character work on each use (large-values.md §21).
 export class TextLength {
   readonly index: number;
   private row = -1;
   private value = nullValue();
+  private work = 0n;
 
   constructor(index: number) {
     this.index = index;
@@ -124,10 +125,12 @@ export class TextLength {
     meter.charge(COSTS.operatorEval);
     meter.guard();
     if (this.row !== row) {
-      this.value = intValue(BigInt(yield* textCharactersSteps(ref)));
+      const count = yield* textCharactersSteps(ref);
+      this.value = intValue(BigInt(count));
+      this.work = characterCost(bufferedPayloadLen(ref), count);
       this.row = row;
     }
-    meter.charge(COSTS.valueBlock * BigInt(Math.floor(bufferedPayloadLen(ref) / 8)));
+    meter.charge(this.work);
     return this.value;
   }
 }
