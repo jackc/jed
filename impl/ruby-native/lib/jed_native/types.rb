@@ -322,6 +322,30 @@ module JedNative
 
   class ArrayValue < Array
     attr_accessor :element_type, :dimensions, :lower_bounds
+    MAX_DIMENSIONS = 6
+    MAX_ELEMENTS = 134_217_727
+    # The last subscript of a new array stays below the i32 maximum; one that
+    # exists may reach it (array.md §4).
+    NEW_UPPER = 2**31 - 2
+    EXISTING_UPPER = 2**31 - 1
+
+    # Validates shape metadata against the element count (array.md §4, §12).
+    def self.check_shape(dimensions, lower_bounds, count, max_upper = NEW_UPPER)
+      if dimensions.length > MAX_DIMENSIONS
+        raise Error.new('54000', "number of array dimensions (#{dimensions.length}) exceeds the maximum allowed (#{MAX_DIMENSIONS})")
+      end
+      raise Error.new('2202E', 'array dimensions and lower bounds do not match') unless lower_bounds.length == dimensions.length
+      return if dimensions.empty? && count.zero?
+      unless !dimensions.empty? && dimensions.all?(&:positive?) && dimensions.inject(:*) == count
+        raise Error.new('2202E', 'array dimensions and element count do not match')
+      end
+      raise Error.new('54000', "array size exceeds the maximum allowed (#{MAX_ELEMENTS})") if count > MAX_ELEMENTS
+      dimensions.each_with_index do |length, i|
+        next if lower_bounds[i] + length - 1 <= max_upper
+        raise Error.new('54000', "array lower bound is too large: #{lower_bounds[i]}")
+      end
+    end
+
     def initialize(values = [], element_type: nil, lower_bound: 1, dimensions: nil, lower_bounds: nil)
       if dimensions.nil? && values.any? { |v| v.is_a?(ArrayValue) }
         raise Error.new('42804', 'cannot mix array and scalar elements') unless values.all? { |v| v.nil? || v.is_a?(ArrayValue) }
@@ -329,8 +353,9 @@ module JedNative
         raise Error.new('2202E', 'multidimensional arrays must have matching dimensions') if values.any?(&:nil?)
         shape = values.first.dimensions
         raise Error.new('2202E', 'multidimensional arrays must have matching dimensions') unless values.all? { |v| v.dimensions == shape && v.lower_bounds == values.first.lower_bounds }
-        dimensions = [values.length] + shape
-        lower_bounds ||= [lower_bound] + values.first.lower_bounds
+        dimensions = shape.empty? ? [] : [values.length] + shape
+        lower_bounds = shape.empty? ? [] : [lower_bound] + values.first.lower_bounds
+        ArrayValue.check_shape(dimensions, lower_bounds, values.length * values.first.length)
         values = values.flat_map(&:to_a)
         element_type = element_type&.sub(/(?:\[\])+\z/, '')
       end
@@ -338,14 +363,7 @@ module JedNative
       @element_type = element_type
       @dimensions = dimensions || (empty? ? [] : [length])
       @lower_bounds = lower_bounds || [lower_bound] * @dimensions.length
-      raise Error.new('54000', 'number of array dimensions exceeds six') if @dimensions.length > 6
-    end
-    def validate_bounds!
-      @dimensions.each_with_index do |n, i|
-        lb = @lower_bounds[i]
-        raise Error.new('54000', 'array bound out of range') unless n.between?(0, 2**31 - 1) && lb.between?(-2**31, 2**31 - 1) && lb + n < 2**31
-      end
-      self
+      raise Error.new('54000', "number of array dimensions (#{@dimensions.length}) exceeds the maximum allowed (6)") if @dimensions.length > 6
     end
     def lower_bound = @lower_bounds.first || 1
     def lower_bound=(value)

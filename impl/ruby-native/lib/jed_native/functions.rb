@@ -64,7 +64,7 @@ module JedNative
       return 'text[]' if name == 'string_to_array'
       return 'i32[]' if name == 'array_positions'
       return arg_types.last if name == 'array_prepend'
-      return first + '[]' if name == 'array_agg'
+      return first.end_with?('[]') ? first : first + '[]' if name == 'array_agg'
       return first.sub(/\[\]\z/, '') if name == 'unnest'
       return 'decimal' if %w[factorial].include?(name)
       return first.start_with?('f') ? first : 'decimal' if %w[avg variance var_pop var_samp stddev stddev_pop stddev_samp].include?(name)
@@ -282,12 +282,10 @@ module JedNative
         raise Error.new('0A000', 'bounded regular expressions are not implemented in the Ruby experiment')
       when 'array_append'
         raise Error.new('22000', 'argument must be empty or one-dimensional array') if a && a.dimensions.length > 1
-        raise Error.new('22003', 'array subscript out of range') if a && !a.empty? && a.lower_bound + a.length >= 2**31
-        array((a || []) + [b], a).validate_bounds!
+        array_extend(a, (a || []) + [b])
       when 'array_prepend'
         raise Error.new('22000', 'argument must be empty or one-dimensional array') if b && b.dimensions.length > 1
-        raise Error.new('22003', 'array subscript out of range') if b && !b.empty? && b.lower_bound == -2**31
-        array([a] + (b || []), b)
+        array_extend(b, [a] + (b || []), front: true)
       when 'array_cat' then array_concat(a, b)
       when 'cardinality' then a.length
       when 'array_ndims' then a.empty? ? nil : a.dimensions.length
@@ -450,7 +448,23 @@ module JedNative
         bounds = b.lower_bounds
       else raise Error.new('2202E', 'cannot concatenate incompatible arrays')
       end
-      ArrayValue.new(a + b, element_type: a.element_type, dimensions: dims, lower_bounds: bounds).validate_bounds!
+      ArrayValue.check_shape(dims, bounds, a.length + b.length)
+      ArrayValue.new(a + b, element_type: a.element_type, dimensions: dims, lower_bounds: bounds)
+    end
+
+    # The new element's subscript is an i32, although a prepend then keeps the
+    # lower bound, with no check of the bounds after it (array-functions.md §3.2).
+    def array_extend(source, values, front: false)
+      return array(values, source) if source.nil? || source.empty?
+      lower, length = source.lower_bound, source.length
+      if front ? lower - 1 < -2**31 : lower + length > 2**31 - 1
+        raise Error.new('22003', 'value out of range for type i32')
+      end
+      if front && lower + length > 2**31 - 1
+        raise Error.new('54000', "array size exceeds the maximum allowed (#{ArrayValue::MAX_ELEMENTS})")
+      end
+      ArrayValue.check_shape([length + 1], [lower], length + 1, front ? ArrayValue::EXISTING_UPPER : ArrayValue::NEW_UPPER)
+      array(values, source)
     end
     def lower_bound(value) = value.respond_to?(:lower_bound) ? value.lower_bound : 1
     def like_escape(pattern, escape)

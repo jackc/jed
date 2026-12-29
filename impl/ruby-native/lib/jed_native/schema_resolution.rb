@@ -206,26 +206,6 @@ module JedNative
       super(statement)
     end
 
-    def drop_index(statement)
-      owner = @tables.values.find { |table| table[:constraints].any? { |constraint| constraint[:kind] == :unique && constraint[:name] == statement[:name] } }
-      raise Error.new('2BP01', 'a UNIQUE constraint owns this index') if owner
-      parent = @tables.values.find { |table| table[:indexes].any? { |index| index[:name] == statement[:name] } }
-      if parent
-        references = @tables.values.flat_map { |table| table[:constraints] }.select { |constraint| constraint[:kind] == :foreign_key && (constraint[:table] || constraint[:ref_table]) == parent[:name] }
-        references.each do |constraint|
-          names = constraint[:ref_columns].sort
-          covered = parent[:constraints].any? { |key| %i[primary_key unique].include?(key[:kind]) && key[:columns].sort == names }
-          covered ||= parent[:indexes].any? do |index|
-            next false if index[:name] == statement[:name] || !index[:unique] || index[:where]
-            columns = index[:columns] || index[:elements]&.map { |element| element[:expr][:name] if element[:expr][:kind] == :column }
-            columns && columns.none?(&:nil?) && columns.sort == names
-          end
-          raise Error.new('2BP01', 'foreign key requires this unique index') unless covered
-        end
-      end
-      super
-    end
-
     def reindex_targets(statement)
       if statement[:object] == :database && statement[:name] && @attachments.key?(statement[:name])
         return @tables.values.select { |table| table[:database] == statement[:name] }.sort_by { |table| table[:name].b }.map { |table| [table, catalog_indexes(table)] }

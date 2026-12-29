@@ -314,23 +314,6 @@ module JedNative
       Result.new
     end
 
-    def drop_index(stmt)
-      if @tables.key?(stmt[:name]) || @views.key?(stmt[:name]) || @sequences.key?(stmt[:name])
-        raise Error.new('42809', 'relation is not an index')
-      end
-      found = false
-      @tables.each do |name, t|
-        indexes = t[:indexes].reject { |i| i[:name] == stmt[:name] }
-        if indexes.length != t[:indexes].length
-          found = true
-          @tables[name] = t.merge(indexes: indexes)
-        end
-      end
-      raise Error.new('42704', 'index does not exist') unless found || stmt[:if_exists]
-      @dirty ||= found
-      Result.new
-    end
-
     def assign(value, column, source = nil)
       target = column[:type]
       source_type = source&.type || Types.infer(value)
@@ -1552,6 +1535,8 @@ module JedNative
         Expression.new(kind: :column, type: columns[i][:type], value: i)
       when :cast
         type = Types.normalize(node[:type])
+        # ARRAY[]::T[] is the empty array: the cast supplies the element type (array.md §1).
+        node = node.merge(expr: { kind: :literal, type: 'text', value: '{}', untyped: true }) if type.end_with?('[]') && empty_array_constructor?(node[:expr])
         validate_type(type, node[:type_mod]) if node[:type_mod] && (UNMODIFIABLE_TYPES.include?(type.delete_suffix('[]')) || Types::RANGES.key?(type))
         Expression.new(kind: kind, type: type, args: [compile(node[:expr], columns)], extra: node)
       when :unary
@@ -1627,14 +1612,19 @@ module JedNative
       when :between
         Expression.new(kind: kind, type: 'boolean', args: [compile(node[:expr], columns), compile(node[:low] || node[:lower], columns), compile(node[:high] || node[:upper], columns)], extra: node)
       when :array, :row
+        raise Error.new('42804', "cannot determine the element type of an empty ARRAY[]; write '{}'::T[]") if empty_array_constructor?(node)
         args = (node[:elements] || node[:args] || node[:values]).map { |e| compile(e, columns) }
-        type = kind == :row ? 'record' : "#{site_common_type(args)}[]"
+        element = site_common_type(args) if kind == :array
+        element = 'text' if %w[unknown null].include?(element)
+        type = kind == :row ? 'record' : "#{element}[]"
         Expression.new(kind: kind, type: type, args: args)
       when :subquery, :exists
         Expression.new(kind: kind, type: kind == :exists ? 'boolean' : 'unknown', value: node[:query], extra: { scope: columns, negated: node[:negated] })
       else raise Error.new('0A000', "expression #{kind} is not implemented")
       end
     end
+
+    def empty_array_constructor?(node) = node[:kind] == :array && (node[:elements] || node[:args] || node[:values]).empty?
 
     def aggregate_expr?(e)
       return true if e.kind == :call && Functions.aggregate?(e.value) && !e.extra[:over]

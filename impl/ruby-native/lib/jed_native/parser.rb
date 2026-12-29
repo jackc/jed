@@ -1860,7 +1860,7 @@ module JedNative
       skip = if_exists
       targets = separated do
         name, database = qualified_name
-        { name: name, database: database }
+        { name: name, database: database, object: object.to_sym }
       end
       cascade = accept('cascade')
       accept('restrict') unless cascade

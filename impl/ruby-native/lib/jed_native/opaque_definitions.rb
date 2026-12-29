@@ -42,12 +42,6 @@ module JedNative
       super
     end
 
-    def drop_index(statement)
-      owned = @tables.values.any? { |table| table[:constraints].any? { |constraint| constraint[:kind] == :exclude && constraint[:name] == statement[:name] } }
-      raise Error.new('2BP01', 'constraint depends on index') if owned
-      super
-    end
-
     def insert(statement)
       require_parsed_write(@tables[statement[:table]], statement) if @tables[statement[:table]]
       super

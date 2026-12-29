@@ -164,9 +164,25 @@ module JedNative
 
     def authorize_ddl(statement)
       maintenance = %i[analyze reindex].include?(statement[:kind])
-      temporary = !maintenance && temporary_statement?(statement)
-      allowed = temporary && !@allow_temp_ddl.nil? ? @allow_temp_ddl : @allow_ddl
-      raise Error.new('42501', 'schema changes are not permitted') unless allowed
+      scopes = if DROP_LISTS.include?(statement[:kind])
+        statement[:targets].map { |target| temporary_drop_target?(statement[:kind], target) }.uniq
+      else
+        [!maintenance && temporary_statement?(statement)]
+      end
+      scopes.each do |temporary|
+        allowed = temporary && !@allow_temp_ddl.nil? ? @allow_temp_ddl : @allow_ddl
+        raise Error.new('42501', 'schema changes are not permitted') unless allowed
+      end
+    end
+
+    DROP_LISTS = %i[drop_table drop_view drop_index drop_sequence].freeze
+
+    # A list needs each authority its names need (temp-tables.md §5); an
+    # unqualified name nothing has is persistent.
+    def temporary_drop_target?(kind, target)
+      return target[:database] == 'temp' if target[:database]
+      return false if target[:native_database]
+      temporary_statement?({ kind: kind, names: [target[:name]] })
     end
 
     def authorize_mutation(statement, ctes, tables, seen_views)

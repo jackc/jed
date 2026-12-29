@@ -356,8 +356,8 @@ class NativeCorpus
         db.max_temp_storage_bytes = pending.fetch('max_temp_storage_bytes', '0').to_i
         db.work_mem = pending.fetch('work_mem', ENV.fetch('JED_NATIVE_WORK_MEM', JedNative::WorkMemory::DEFAULT_WORK_MEM.to_s)).to_i
         db.engine.allow_host_kernels = pending.fetch('allow_host_kernels', 'on') == 'on'
-        db.engine.allow_ddl = pending.fetch('allow_ddl', 'on') == 'on'
-        db.engine.allow_temp_ddl = pending.key?('allow_temp_ddl') ? pending['allow_temp_ddl'] == 'on' : nil
+        db.engine.allow_ddl = %w[on true].include?(pending.fetch('allow_ddl', 'on'))
+        db.engine.allow_temp_ddl = pending.key?('allow_temp_ddl') ? %w[on true].include?(pending['allow_temp_ddl']) : nil
         db.engine.default_privileges = pending.fetch('default_privileges', 'ALL')
         db.reset_privileges
         %w[grant revoke].each do |action|

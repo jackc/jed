@@ -134,8 +134,7 @@ module JedNative
           item = parsed.is_a?(String) ? parsed : JsonSourceMember.new(source)
           value = item.is_a?(String) ? item : item.source
           result = cast_value(value, type)
-          modifier = column[:type_mod]
-          result = Types.cast(result, "decimal(#{modifier[:precision]},#{modifier[:scale] || 0})") if modifier && type == 'decimal'
+          result = assign(result, column.merge(type: Types.normalize(type), nullable: true, domain: nil)) if column[:type_mod] && !result.nil?
           return result
         end
         item = parsed
@@ -143,8 +142,7 @@ module JedNative
       return json_result_value(item, type) if %w[json jsonb].include?(type)
       value = item.is_a?(String) ? item : JsonValue.render(item)
       result = cast_value(value, type)
-      modifier = column[:type_mod]
-      result = Types.cast(result, "decimal(#{modifier[:precision]},#{modifier[:scale] || 0})") if modifier && type == 'decimal'
+      result = assign(result, column.merge(type: Types.normalize(type), nullable: true, domain: nil)) if column[:type_mod] && !result.nil?
       result
     end
   end
