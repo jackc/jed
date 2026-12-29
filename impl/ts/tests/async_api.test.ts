@@ -61,6 +61,7 @@ test("host conversions keep decimal, float, date and array semantics", async () 
   await assert.rejects(db.get("SELECT $1::date", [instant]), { code: "42804" });
   await assert.rejects(db.get("SELECT $1::timestamp", [instant]), { code: "42804" });
   await assert.rejects(db.get("SELECT $1::timestamptz", [new Date(NaN)]), RangeError);
+  await db.run("CREATE TYPE pair AS (id i64, label text)");
   for (const [type, param] of [
     ["timestamptz", instant],
     ["timestamp", "2025-01-01 12:34:56.123456"],
@@ -81,6 +82,7 @@ test("host conversions keep decimal, float, date and array semantics", async () 
     ],
     ["decimal[]", [Decimal.parse("123.400")]],
     ["int4range", "[1,3)"],
+    ["pair", "(1,x)"],
   ] as const) {
     const sql = "SELECT $1::" + type + " AS v";
     const row = await db.get<{ v: Param }>(sql, [param]);
@@ -109,7 +111,10 @@ test("JSON binding distinguishes SQL arrays and preserves otherwise lossy number
     assert.deepEqual(await db.get(sql, [json(row!.doc)]), row);
     assert.deepEqual(await db.get(sql, [json([1, 2])]), { doc: [1, 2] });
     await assert.rejects(db.get(sql, [json(NaN)]), TypeError);
-    await assert.rejects(db.get(sql, [document as unknown as Param]));
+    await assert.rejects(db.get(sql, [document as unknown as Param]), { code: "42804" });
+    assert.deepEqual(await db.get(sql, ["[1e-16000,0e-16000,1e309]"]), {
+      doc: [Decimal.parse("1e-16000"), 0, Decimal.parse("1e309")],
+    });
   }
   const text = '{"k": 1, "k": 2}';
   const [row] = await Array.fromAsync(await db.queryValues("SELECT $1::json", [text]));

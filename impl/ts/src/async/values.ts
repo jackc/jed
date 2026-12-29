@@ -1,6 +1,6 @@
+// Application conversions live outside the synchronous core and the worker's exact wire format.
 import { checkArrayRank } from "../array_shape.ts";
 import { hostOutput } from "../host_type.ts";
-// Application conversions live outside the synchronous core and the worker's exact wire format.
 import { Decimal } from "../decimal.ts";
 import { engineError } from "../errors.ts";
 import { toValue, valueToJs } from "../ergonomic.ts";
@@ -111,7 +111,7 @@ function jsonText(value: JsonValue, budget: WireBudget): string {
   return out.join("");
 }
 
-function scalar(param: Exclude<Param, readonly Param[]>, budget: WireBudget): Value {
+function bindScalar(param: Exclude<Param, readonly Param[]>, budget: WireBudget): Value {
   if (typeof param === "number" && !Number.isSafeInteger(param)) return float64Value(param);
   if (param instanceof Date) {
     const ms = param.getTime();
@@ -120,6 +120,29 @@ function scalar(param: Exclude<Param, readonly Param[]>, budget: WireBudget): Va
   }
   if (param instanceof JsonParam) return textValue(param.encode(budget));
   return toValue(param);
+}
+
+function scalar(param: Exclude<Param, readonly Param[]>, budget: WireBudget): Value {
+  const value = bindScalar(param, budget);
+  try {
+    measureValues([value], budget);
+  } catch (error) {
+    // A caller's object may have a kind field without being a valid tagged Value.
+    if (
+      error instanceof TransportError &&
+      error.code === "PROTOCOL" &&
+      typeof param === "object" &&
+      param !== null &&
+      "kind" in param
+    ) {
+      throw engineError(
+        "datatype_mismatch",
+        "invalid tagged value. Use json(value) for a JSON document",
+      );
+    }
+    throw error;
+  }
+  return value;
 }
 
 function arrayParam(input: readonly Param[], budget: WireBudget): Value {
@@ -143,9 +166,7 @@ function arrayParam(input: readonly Param[], budget: WireBudget): Value {
         visit(item, depth + 1);
       } else {
         if (dims.length !== depth + 1) throw mismatch();
-        const value = scalar(item as Exclude<Param, readonly Param[]>, budget);
-        measureValues([value], budget);
-        elements.push(value);
+        elements.push(scalar(item as Exclude<Param, readonly Param[]>, budget));
       }
     }
     parents.delete(items);
@@ -165,11 +186,7 @@ export function encodeParams(params: readonly Param[], budget: WireBudget) {
   const values: Value[] = [];
   for (const p of params) {
     if (Array.isArray(p)) values.push(arrayParam(p, preflight));
-    else {
-      const value = scalar(p, preflight);
-      measureValues([value], preflight);
-      values.push(value);
-    }
+    else values.push(scalar(p, preflight));
   }
   return encodeValues(values, budget);
 }
@@ -187,6 +204,11 @@ function jsonResult(node: JsonNode, budget: WireBudget): JsonValue {
     case "number": {
       const d = node.dec;
       budget.reserve(32 + d.limbs.length * 8);
+      // Avoid expanding a short token like 1e-16000 into thousands of leading zeros
+      // when no finite nonzero binary64 can round-trip its decimal value.
+      if (d.isZero()) return 0;
+      const exponent = d.precision() - 1 - d.scale;
+      if (exponent < -324 || exponent > 308) return d;
       const number = Number(d.render());
       return Number.isFinite(number) && d.cmpValue(Decimal.parse(String(number))) === 0
         ? number

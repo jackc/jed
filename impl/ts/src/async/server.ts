@@ -676,7 +676,7 @@ export class RuntimeServer {
           const plan = stats?.plan;
           if (plan?.length) {
             const remaining = this.limits.maxBatchBytes - metadataBytes;
-            const planBytes = messageBytes({ plan }, Math.min(remaining, 2147483647));
+            const planBytes = messageBytes({ plan }, remaining);
             if (planBytes <= remaining) {
               reply.plan = plan;
               const planChoices = stats!.planChoices;

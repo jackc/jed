@@ -1,6 +1,6 @@
 <script type="module">
-import {createMemoryDatabase} from "jed-ts/browser";
-const db = await createMemoryDatabase();
-console.log(await db.get("SELECT 1"));
-await db.close();
+  import { createMemoryDatabase } from "jed-ts/browser";
+  const db = await createMemoryDatabase();
+  console.log(await db.get("SELECT 1"));
+  await db.close();
 </script>

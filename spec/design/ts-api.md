@@ -112,11 +112,13 @@ export interface Queryable {
   query<T = Row>(sql: string, params?: readonly Param[], options?: OperationOptions): Promise<Rows<T>>;
   queryValues(sql: string, params?: readonly Param[], options?: OperationOptions): Promise<Rows<Value[]>>;
   prepare(sql: string): Promise<PreparedStatement>;
+  batch(statements: readonly StatementInput[], options?: OperationOptions): Promise<RunResult[]>;
+  executeScript(sql: string, options?: OperationOptions): Promise<ScriptSummary>;
 }
 ```
 
-`batch` and `executeScript` are also on all three. A prepared statement has the same five query
-methods without `sql`.
+A prepared statement has the same five query methods without `sql`. Its `batch` takes one
+parameter array per execution.
 
 - **`run` replaces `execute`.** With native parameters they would be the same method. `run`, `get`
   and `all` are the names `node:sqlite` and better-sqlite3 use.
@@ -185,16 +187,17 @@ sets `cause` to `signal.reason`, matching how Go unwraps to the context's error.
 - The package ships JavaScript and `.d.ts` files built by `tsc`. The repository still runs `.ts`
   directly, with no build step for development.
 
-## 5. What was tried
+## 5. Installed-package checks
 
-- **Types.** The interfaces in §4 and the calls in §2 compile under `strict`,
-  `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`. The sample also confirms that a
-  misspelled SQLSTATE, an unwrapped object parameter and an unknown column are compile errors.
-- **Build.** `tsc` with `rewriteRelativeImportExtensions` took about 12 seconds. The result installed,
-  ran an in-memory query on Node, and gave a strict consumer no type errors. No new dependency was
-  needed. One path was edited by hand: `tsc` does not rewrite `new URL("./node-worker.ts", …)`.
-- **Not tried.** File databases, the page-service workers, the native lock addon and the browser
-  bundle from the built output. These also load files by relative path, so step 4 must cover them.
+`mise run ts:package` compiles the package, installs the tarball in an isolated project and
+checks its entry points. The application and extension compile under `strict`,
+`noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`. Negative tests cover misspelled
+SQLSTATEs, writable diagnostics, internal error builders, unwrapped objects and unknown columns.
+
+The Node consumer creates and reopens a file with the native lock addon, runs a worker extension
+and connects a second worker with `ownership: "never"` to exercise the page-service client.
+The browser check builds the installed package and its worker with Vite. The separate Chromium
+suite exercises the browser API from source.
 
 ## 6. Decisions
 
