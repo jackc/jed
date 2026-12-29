@@ -772,130 +772,48 @@ module JedNative
         columns = projections.zip(compiled).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
         prepare_window_values(stmt, rel.columns, contexts) if respond_to?(:prepare_window_values)
         profile_checkpoint(:window) if @explain_profile_frames
-        # DISTINCT ON projects only the rows its dedup keeps (grammar.md §11.1).
-        # A grouped result projects after its sort whichever host API reads
-        # it, so cost and the ceiling's abort point do not depend on the API.
-        defer_projection = !plain_distinct && (distinct_on || root_output? || !grouped && !contains_window?(stmt[:columns]))
-        # A DISTINCT query sorts before it dedups, so its sort receives every
-        # row (cost.md §3 "sort_key / hash_key").
-        distinct_sort = distinct_sort_keys(stmt, projections, columns, rel.columns) if plain_distinct
-        if defer_projection
-          output_owner = query_memory_owner if @query_memory && query_memory_collect_result?
-          results = contexts.map { |row, group| [nil, row, group, {}] }
-        elsif @query_memory
-          output_owner = query_memory_owner if plain_distinct || query_memory_collect_result?
-          distinct_owner = query_memory_owner if plain_distinct
-          seen = {} if plain_distinct
-          results = contexts.filter_map do |row, group|
-            values = compiled.map { |e| evaluate(e, row, group) }
-            if seen
-              distinct_sort&.each { |slot, expression| charge_sort_key(slot ? values[slot] : evaluate(expression, row, group)) }
-              charge_hash_keys(values)
-              next if seen.key?(values)
-              query_memory_add(distinct_owner, MemorySchedule::ENTRY + query_memory_key_bytes(values, compiled.map(&:type)))
-              seen[values] = true
-            end
-            query_memory_add_row(output_owner, values, columns) if output_owner
-            [values, row, group]
-          end
-          query_memory_release(distinct_owner) if distinct_owner
-          query_memory_release(rel) if plain_distinct
+        offset, limit = select_window_bounds(stmt)
+        windowed = contains_window?(stmt[:columns]) || contains_window?(stmt[:order_by])
+        order_exprs = (stmt[:order_by] || []).map { |order| select_order_key(order, projections, columns, rel.columns) }
+        order_exprs.each { |kind, expression, _| ensure_comparable_type(kind == :output ? columns[expression][:type] : expression.type) }
+        dedup_width = distinct_on_order(distinct_on, order_exprs, projections, compiled, columns, rel.columns) if distinct_on
+        orders = order_exprs.map(&:last)
+        keys = order_exprs.map { |kind, expression, _| kind == :output ? compiled[expression] : expression }
+        projected_slots = projected_distinct_slots(compiled, keys, grouped, windowed) if plain_distinct
+        unless keys.empty? || projected_slots
+          top_k = top_k_rows(limit, offset) unless grouped || windowed || plain_distinct || distinct_on
+          contexts = sort_contexts(contexts, keys, orders, units: order_units(top_k), dedup_width: dedup_width)
+        end
+        output_owner = query_memory_owner if @query_memory && (plain_distinct || query_memory_collect_result?)
+        if plain_distinct
+          profile_checkpoint(:sort) if @explain_profile_frames && !projected_slots
+          results = distinct_rows(contexts, compiled, columns, output_owner)
+          query_memory_release(rel) if @query_memory
+          profile_checkpoint(:distinct) if @explain_profile_frames
+          results = sort_projected_rows(results, projected_slots, orders) if projected_slots
         else
-          results = contexts.map do |row, group|
-            [compiled.map { |e| evaluate(e, row, group) }, row, group]
-          end
-          if plain_distinct
-            results.each do |entry|
-              distinct_sort&.each { |slot, expression| charge_sort_key(slot ? entry[0][slot] : evaluate(expression, entry[1], entry[2])) }
-              charge_hash_keys(entry[0])
-            end
-            results = results.uniq { |entry| entry[0] }
-          end
+          profile_checkpoint(:distinct) if @explain_profile_frames
+          results = contexts
         end
-        profile_checkpoint(:distinct) if @explain_profile_frames
-        orders = stmt[:order_by] || []
-        unless orders.empty? && !distinct_on
-          order_exprs = orders.map do |order|
-            node = order[:expr] || order
-            if node[:kind] == :literal && node[:value].is_a?(Integer)
-              idx = node[:value] - 1
-              raise Error.new('42P10', 'ORDER BY position out of range') unless idx.between?(0, columns.length - 1)
-              [:output, idx, order]
-            elsif node[:kind] == :column && !node[:table] && (idx = columns.index { |c| c[:name] == node[:name] })
-              [:output, idx, order]
-            else
-              [:input, fold_constants(compile(node, rel.columns)), order]
-            end
-          end
-          order_exprs.each { |kind, expression, _| ensure_comparable_type(kind == :output ? columns[expression][:type] : expression.type) }
-          dedup_width = distinct_on_order(distinct_on, order_exprs, projections, compiled, columns, rel.columns) if distinct_on
-          sort_memory_owner = query_memory_owner if @query_memory
-          keyed_ordinal = 0
-          keyed = results.map do |entry|
-            keys = order_exprs.map do |kind, expression, _|
-              if kind == :output && defer_projection
-                entry[3].fetch(expression) { entry[3][expression] = evaluate(compiled[expression], entry[1], entry[2]) }
-              elsif kind == :output
-                entry[0][expression]
-              else
-                evaluate(expression, entry[1], entry[2])
-              end
-            end
-            query_memory_add(sort_memory_owner, query_memory_collation_bytes(keys, sort_memory_owner)) if @query_memory
-            [entry, keys, keyed_ordinal += 1]
-          end
-          keyed.each { |_, keys| charge_sort_keys(keys) } unless distinct_sort
-          keyed.sort! do |a, b|
-            comparison = 0
-            order_exprs.each_with_index do |(_, _, order), i|
-              comparison = order_compare(a[1][i], b[1][i], order)
-              break unless comparison.zero?
-            end
-            comparison.zero? ? a[2] <=> b[2] : comparison
-          end
-          if dedup_width
-            previous = nil
-            keyed.select! do |_, keys, _|
-              duplicate = previous && dedup_width.times.all? { |i| order_compare(keys[i], previous[i], order_exprs[i][2]).zero? }
-              previous = keys unless duplicate
-              !duplicate
-            end
-          end
-          results = keyed.map(&:first)
-          query_memory_release(sort_memory_owner) if @query_memory
-        end
-        profile_checkpoint(:sort) if @explain_profile_frames
-        offset = stmt[:offset] ? evaluate(compile(stmt[:offset], []), []) : 0
-        limit = stmt[:limit] ? evaluate(compile(stmt[:limit], []), []) : nil
-        offset ||= 0
-        raise Error.new('2201X', 'negative OFFSET') if offset.negative?
-        raise Error.new('2201W', 'negative LIMIT') if limit && limit.negative?
-        results = results.drop(offset)
+        profile_checkpoint(:sort) if @explain_profile_frames && !(plain_distinct && !projected_slots)
+        results = results.drop(offset) if offset.positive?
         results = results.take(limit) if limit
-        cursor_rows = cursor_output(columns) if cursor_output?
-        if defer_projection
-          host_batch_rows(results, compiled, row_at: ->(entry) { entry[1] }).each do |entry|
+        output = cursor_output(columns)
+        if plain_distinct
+          results.each do |values|
             charge
-            entry[0] = compiled.each_with_index.map do |expression, index|
-              guard
-              evaluate(expression, entry[1], entry[2])
-            end
-            query_memory_add_row(output_owner, entry[0], columns) if output_owner
-            if cursor_rows
-              cursor_rows << entry[0]
-              entry[0] = nil
-            end
+            output << values
           end
-        end
-        if cursor_rows && !defer_projection
-          results.each { |entry| charge; cursor_rows << entry[0] }
-        elsif !cursor_rows && !defer_projection
-          # The output checkpoint precedes each row's accrual. There is no
-          # trailing guard after the final produced row (cost.md §6).
-          charge_each(results.length)
+        else
+          host_batch_rows(results, compiled, row_at: ->(context) { context[0] }).each do |row, group|
+            charge_checked
+            values = compiled.map { |expression| evaluate(expression, row, group) }
+            query_memory_add_row(output_owner, values, columns) if output_owner
+            output << values
+          end
         end
         profile_checkpoint(:root) if @explain_profile_frames
-        result = Relation.new(columns: columns, rows: cursor_rows || results.map(&:first))
+        result = Relation.new(columns: columns, rows: output)
         query_memory_attach(result, output_owner) if output_owner
         result
       ensure
@@ -955,22 +873,27 @@ module JedNative
       width
     end
 
-    def distinct_sort_keys(stmt, projections, columns, input_columns)
-      orders = stmt[:order_by] || []
-      return nil if orders.empty?
-      orders.map do |order|
-        node = order[:expr] || order
-        slot = if node[:kind] == :literal && node[:value].is_a?(Integer)
-          node[:value] - 1 if (node[:value] - 1).between?(0, columns.length - 1)
-        elsif node[:kind] == :column && !node[:table]
-          columns.index { |column| column[:name] == node[:name] }
-        end
-        slot ||= projections.index { |projection| projection[:expr] == node }
-        if slot && %i[row array].include?(projections[slot][:expr][:kind])
-          next [nil, compile(projections[slot][:expr], input_columns)]
-        end
-        [slot, slot ? nil : compile(node, input_columns)]
+    # An ORDER BY key: [:output, ordinal, order] for a select item named by
+    # position or output name, else [:input, expression, order].
+    def select_order_key(order, projections, columns, input_columns)
+      node = order[:expr] || order
+      if node[:kind] == :literal && node[:value].is_a?(Integer)
+        index = node[:value] - 1
+        raise Error.new('42P10', 'ORDER BY position out of range') unless index.between?(0, columns.length - 1)
+        [:output, index, order]
+      elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
+        [:output, index, order]
+      else
+        [:input, fold_constants(compile(node, input_columns)), order]
       end
+    end
+
+    def select_window_bounds(stmt)
+      offset = stmt[:offset] ? evaluate(compile(stmt[:offset], []), []) || 0 : 0
+      limit = stmt[:limit] ? evaluate(compile(stmt[:limit], []), []) : nil
+      raise Error.new('2201X', 'negative OFFSET') if offset.negative?
+      raise Error.new('2201W', 'negative LIMIT') if limit && limit.negative?
+      [offset, limit]
     end
 
     def source_relation(source)
@@ -1170,6 +1093,7 @@ module JedNative
       if index_plan && !(left.rows.instance_of?(Array) && left.rows.length <= 1)
         index_plan = prepare_join_index_execution(index_plan)
       end
+      nested_pairs = !index_plan && !hash_table
       left.rows.each_with_index do |lrow, left_index|
         break if window && rows.length >= window[:target]
         right = join_index_relation(index_plan, left, lrow) if index_plan
@@ -1177,6 +1101,7 @@ module JedNative
         matched = false
         candidates = hash_table ? hash_join_candidates(hash_table, lrow) : right.rows.each_index
         candidates.each do |index|
+          charge(CostSchedule::NESTED_PAIR) if nested_pairs
           rrow = right.rows[index]
           row = lrow + rrow.to_a
           if on_trees

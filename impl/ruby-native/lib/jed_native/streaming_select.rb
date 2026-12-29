@@ -101,9 +101,9 @@ module JedNative
                 offset -= 1
                 next
               end
+              charge_checked
               result_row = (projection_kernel ? projection_kernel.call(self, row, @params) : expressions.map { |expression| evaluate(expression, row) }) unless seen
               query_memory_add_row(memory_owner, result_row, columns) if memory_owner
-              charge_checked
               output << result_row
               break if limit && output.length >= limit
             ensure

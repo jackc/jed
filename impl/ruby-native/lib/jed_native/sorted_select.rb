@@ -25,7 +25,8 @@ module JedNative
       limit = statement[:limit] ? evaluate(compile(statement[:limit], []), []) : nil
       raise Error.new('2201X', 'negative OFFSET') if offset.negative?
       raise Error.new('2201W', 'negative LIMIT') if limit && limit.negative?
-      capacity = limit && offset + limit
+      capacity = top_k_rows(limit, offset)
+      units = order_units(capacity) * CostSchedule::ORDER_WORK
       collated = keys.any? { |expression| expression.instance_variable_get(:@native_collation)&.table }
       previous = [@native_stream_scan, @native_scan_columns]
       @native_stream_scan = true
@@ -76,6 +77,7 @@ module JedNative
           profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
           next unless accepted
           sort_start = @cost if @explain_profile_frames
+          debit(units)
           values = key_kernel ? key_kernel.call(self, row, @params) : keys.map { |expression| evaluate(expression, row) }
           charge_sort_keys(values)
           profile_accumulate(:sort, @cost - sort_start) if @explain_profile_frames
@@ -144,9 +146,9 @@ module JedNative
       window = window.take(limit) if limit
       host_batch_rows(window, expressions, pulled: true, row_at: ->(entry) { entry[0] }).each do |entry|
         row = entry[0]
+        charge_checked
         values = projection_kernel ? projection_kernel.call(self, row, @params) : expressions.map { |expression| evaluate(expression, row) }
         query_memory_add_row(output_owner, values, columns) if output_owner
-        charge_checked
         output << values
       end
       profile_checkpoint(:root) if @explain_profile_frames

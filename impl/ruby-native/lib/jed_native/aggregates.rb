@@ -218,6 +218,7 @@ module JedNative
           end
           (groups[key] ||= []) << row
         end
+        charge_state_entry(groups.length) unless set.empty?
         if @query_memory && set.empty? && groups.empty?
           owners[[]] = query_memory_owner
           query_memory_add(owners[[]], MemorySchedule::ENTRY)
@@ -536,7 +537,8 @@ module JedNative
         retained_types = expression.args.map(&:type) if retains_values
         strict = name.end_with?('_strict')
       end
-      seen = {} if @query_memory && distinct
+      seen = {} if distinct
+      keeps_null = distinct && name.match?(/\A(?:array_agg|string_agg|json)/)
       argument_kernel = native_compiled_aggregate_arguments(expression)
       group.each_with_index do |row, ordinal|
         next if filter && evaluate(filter, row) != true
@@ -547,7 +549,17 @@ module JedNative
           keys = extra[:direct_args] ? values : orderings.map { |compiled, _| evaluate(compiled, row) }
           charge_sort_keys(keys)
         end
-        charge_hash_key(values.first) if distinct
+        if distinct
+          next if values.first.nil? && !keeps_null
+          charge_hash_key(values.first)
+        end
+        if distinct
+          key = grouping_key(values)
+          next if seen.key?(key)
+          seen[key] = true
+          query_memory_add(owner, MemorySchedule::ENTRY + query_memory_key_bytes(values)) if owner
+          charge_state_entry
+        end
         if owner
           if ordered
             # A collated key is retained as its sort-key bytea (memory.md §6.3).
@@ -557,10 +569,6 @@ module JedNative
             end
             query_memory_add_row(owner, measured + values)
           end
-          if seen && values.none?(&:nil?) && !seen.key?(values)
-            query_memory_add(owner, MemorySchedule::ENTRY + query_memory_key_bytes(values))
-            seen[values] = true
-          end
           retained = retains_values
           retained &&= values.none?(&:nil?) if transition.is_a?(TransitionAggregate) && transition.step.strict
           retained &&= !values.first.nil? if name == 'string_agg'
@@ -569,11 +577,7 @@ module JedNative
         end
         rows << (ordered ? [values, keys, ordinal] : values)
       end
-      unless ordered
-        rows.uniq! if distinct
-        return rows
-      end
-      rows.uniq! { |entry| entry[0] } if distinct
+      return rows unless ordered
       rows.sort! do |left, right|
         comparison = 0
         orderings.each_with_index do |(_, order), index|

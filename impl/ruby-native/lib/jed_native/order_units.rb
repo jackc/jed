@@ -1,0 +1,147 @@
+# frozen_string_literal: true
+
+module JedNative
+  # The sort and dedup stage of the materialized SELECT path: which rows a sort
+  # receives, what each pays, and what a DISTINCT retains (cost.md §2, §3
+  # "sort_key / hash_key"; grammar.md §10, §11).
+  module OrderUnits
+    FULL_SORT = 8
+    TOP_K = 4
+    SMALL_TOP_K = 2
+    SMALL_TOP_K_ROWS = 32
+    MAX_ROWS = (1 << 63) - 1
+
+    # The rows a blocking sort of a plain SELECT must keep: OFFSET + LIMIT, or
+    # nil when it sorts everything. LIMIT 0 keeps none whatever the OFFSET.
+    def top_k_rows(limit, offset)
+      return nil unless limit
+      return 0 if limit.zero?
+      return nil if offset > MAX_ROWS - limit
+      offset + limit
+    end
+
+    def order_units(top_k)
+      return FULL_SORT unless top_k
+      top_k <= SMALL_TOP_K_ROWS ? SMALL_TOP_K : TOP_K
+    end
+
+    # Every row a blocking sort receives pays before the sort reads its keys.
+    def charge_order_work(rows, units)
+      debit(rows * units * CostSchedule::ORDER_WORK)
+    end
+
+    # A new group key, SELECT DISTINCT row or aggregate DISTINCT value.
+    def charge_state_entry(count = 1)
+      debit(count * CostSchedule::STATE_ENTRY)
+    end
+
+    # Stable: +entries+ hold [item, keys]. Input order breaks a full tie.
+    def stable_sort(entries, orders)
+      if entries.all? { |entry| entry[1].all?(Integer) }
+        signs = orders.map { |order| descending_order?(order) ? -1 : 1 }
+        entries.each_with_index.sort_by do |entry, ordinal|
+          keys = entry[1]
+          keys.length == 1 ? [keys[0] * signs[0], ordinal] : keys.each_with_index.map { |key, i| key * signs[i] } << ordinal
+        end.map(&:first)
+      else
+        entries.each_with_index.sort do |(left, a), (right, b)|
+          comparison = compare_order_keys(left[1], right[1], orders)
+          comparison.zero? ? a <=> b : comparison
+        end.map(&:first)
+      end
+    end
+
+    def compare_order_keys(left, right, orders)
+      orders.each_with_index do |order, i|
+        comparison = order_compare(left[i], right[i], order)
+        return comparison unless comparison.zero?
+      end
+      0
+    end
+
+    def descending_order?(order)
+      order[:desc] || order[:direction].to_s.downcase == 'desc'
+    end
+
+    # A direct-column DISTINCT dedups before its sort, so only first occurrences
+    # reach it (grammar.md §11). Answers each key's projected slot, or nil when
+    # the shape does not qualify.
+    def projected_distinct_slots(compiled, keys, grouped, windowed)
+      return nil if grouped || windowed || keys.empty?
+      return nil unless compiled.all? { |expression| expression.kind == :column }
+      slots = keys.map do |key|
+        next nil unless key.kind == :column
+        compiled.index { |expression| expression.value == key.value }
+      end
+      slots unless slots.include?(nil)
+    end
+
+    # Sorts the row contexts of the query and, for DISTINCT ON, keeps the first
+    # of each run of its leading +dedup_width+ keys.
+    def sort_contexts(contexts, keys, orders, units:, dedup_width: nil)
+      charge_order_work(contexts.length, units)
+      owner = query_memory_owner if @query_memory
+      computed = keys.each_index.reject { |i| keys[i].kind == :column }
+      entries = contexts.map do |context|
+        row, group = context
+        values = keys.map { |key| evaluate(key, row, group) }
+        query_memory_add(owner, computed.sum { |i| LogicalMemory.value_bytes(values[i], keys[i].type) }) if owner && !computed.empty?
+        [context, values]
+      end
+      entries.each do |_, values|
+        charge_sort_keys(values)
+        query_memory_add(owner, query_memory_collation_bytes(values, owner)) if owner
+      end
+      entries = stable_sort(entries, orders)
+      if dedup_width
+        leading = orders.take(dedup_width)
+        previous = nil
+        entries.select! do |_, values|
+          fresh = !previous || !compare_order_keys(values, previous, leading).zero?
+          previous = values if fresh
+          fresh
+        end
+      end
+      query_memory_release(owner) if owner
+      entries.map(&:first)
+    end
+
+    # Hash equality is SQL grouping equality except for NaN, which equals itself.
+    def grouping_key(values)
+      return values unless values.any? { |value| value.is_a?(Float) && value.nan? }
+      values.map { |value| value.is_a?(Float) && value.nan? ? :sql_nan : value }
+    end
+
+    # Projects every row and keeps first occurrences.
+    def distinct_rows(contexts, compiled, columns, output_owner)
+      seen = {}
+      owner = query_memory_owner if @query_memory
+      types = compiled.map(&:type)
+      rows = []
+      contexts.each do |row, group|
+        values = compiled.map { |expression| evaluate(expression, row, group) }
+        charge_hash_keys(values)
+        key = grouping_key(values)
+        next if seen.key?(key)
+        query_memory_add(owner, MemorySchedule::ENTRY + query_memory_key_bytes(values, types)) if owner
+        seen[key] = true
+        query_memory_add_row(output_owner, values, columns) if output_owner
+        charge_state_entry
+        rows << values
+      end
+      query_memory_release(owner) if owner
+      rows
+    end
+
+    def sort_projected_rows(rows, slots, orders)
+      charge_order_work(rows.length, FULL_SORT)
+      entries = rows.map do |row|
+        values = slots.map { |slot| row[slot] }
+        charge_sort_keys(values)
+        [row, values]
+      end
+      stable_sort(entries, orders).map(&:first)
+    end
+  end
+  Engine.include(OrderUnits)
+end

@@ -146,7 +146,8 @@ module JedNative
       end
       profile_checkpoint(:aggregate) if @explain_profile_frames
       unless orderings.empty?
-        rows = spill_order(rows, orderings, owners)
+        top_k = top_k_rows(limit, offset) unless grouped || statement[:distinct]
+        rows = spill_order(rows, orderings, owners, order_units(top_k))
       end
       profile_checkpoint(:sort) if @explain_profile_frames
       if statement[:distinct]
@@ -154,7 +155,9 @@ module JedNative
         rows.each do |row|
           values = expressions.map { |expression| evaluate(expression, row) }
           charge_hash_keys(values)
-          output.push(values) if seen.insert(values)
+          next unless seen.insert(values)
+          charge_state_entry
+          output.push(values)
         end
         rows.close
         seen.close
@@ -167,20 +170,9 @@ module JedNative
       unless limit == 0
         window = rows.lazy.drop(offset)
         window = window.take(limit) if limit
-        # A statement's own grouped result projects its group rows as
-        # the eager row path does: the produced row accrues, then each output
-        # expression is a guarded point (cost.md §6). Other rows project, then
-        # accrue, with no trailing guard.
-        deferred = grouped && root_output?
         host_batch_rows(window, expressions, pulled: true).each do |row|
-          values = expressions.map { |expression| evaluate(expression, row) } unless deferred
-          charge
-          if deferred
-            values = expressions.map do |expression|
-              guard
-              evaluate(expression, row)
-            end
-          end
+          statement[:distinct] ? charge : charge_checked
+          values = expressions.map { |expression| evaluate(expression, row) }
           query_memory_add_row(output_owner, values, columns) if output_owner
           output << values
         end
@@ -528,6 +520,7 @@ module JedNative
           right
         end
         matches.each do |right_row|
+          charge(CostSchedule::NESTED_PAIR) unless keys
           row = left_row + right_row
           next if predicate && (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(predicate, row)) != true
           matched = true
@@ -586,7 +579,8 @@ module JedNative
       end
     end
 
-    def spill_order(rows, orderings, owners)
+    def spill_order(rows, orderings, owners, units)
+      charge_order_work(rows.length, units)
       decorated = spill_owner(owners, RowSpool)
       width = nil
       rows.each do |row|
@@ -650,6 +644,7 @@ module JedNative
           else
             state = [key_rows.length] + aggregates.map { |aggregate| spill_accumulator(aggregate) }
             key_rows.push(tuple)
+            charge_state_entry unless tuple.empty?
           end
           aggregates.each_with_index do |aggregate, index|
             next if aggregate.extra[:filter_expr] && evaluate(aggregate.extra[:filter_expr], row) != true
@@ -671,6 +666,7 @@ module JedNative
               next if values.first.nil? && !aggregate.value.match?(/\A(?:array_agg|string_agg|json)/)
               charge_hash_key(values.first)
               next unless seen.insert([state[0], index, *values])
+              charge_state_entry
             end
             unless orders.empty?
               collections.push(state[0] * aggregates.length + index, orders + values)
