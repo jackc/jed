@@ -738,7 +738,7 @@ impl Engine {
             let Some(s_ty) = super::optimize::hash_join_column_type(&scope.rels, source_col) else {
                 continue;
             };
-            if t_ty != s_ty || !super::optimize::hash_join_keyable_type(t_ty) {
+            if !super::optimize::hash_join_key_pair(t_ty, s_ty) {
                 continue;
             }
             keys.push(HashJoinKey {

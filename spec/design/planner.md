@@ -497,6 +497,21 @@ No changes to the touched set. No movement through an outer join, dependent
 input or potentially trapping predicate. This makes hash joins available
 without requiring them when a point probe or nested loop costs less.
 
+**Shared hash key proof.** Ordinary hash joins and the existence rules below
+use the same test for a pair of bare columns compared by exact equality.
+Require the same resolved type, including nominal host identity, and
+compatible key images. A host type must use the same layout class and
+width on both sides, including inside an array. A type modifier alone
+need not match. Admit key-encodable scalars, including comparable host
+types with class or custom keys, arrays of those scalars, and supported
+ranges. Use the declared equality key, including a host's custom key,
+never a substitute based on storage width alone. Keep enums, records,
+composites, types without equality or a hash key image (including the
+jsonb class), and arrays of excluded elements out. Do not infer a key
+through a cast or a host callback. A deterministic collation preserves
+byte equality ([collation.md §7](collation.md)).
+Other join-specific gates still apply.
+
 ### 3.3.2 Existence joins
 
 After ordinary access selection, consider a top-level WHERE conjunct
@@ -513,9 +528,8 @@ correlated path outside the following proof.
   skipping effects. Exclude a proven empty inner or outer WHERE.
 * Split at top-level AND in evaluation order (at most 64 inner terms).
   Take one or more equalities of bare columns between the local table
-  and the immediately enclosing table in either orientation, with matching
-  signed integer types or matching ordinary text, using exact value
-  equality. The rest must be local, pass §3.5 and contain no outer
+  and the immediately enclosing table in either orientation, each satisfying
+  the shared hash key proof above. The rest must be local, pass §3.5 and contain no outer
   references. Rejoin those terms in order with left-deep AND. No other
   outer references may affect the inner result.
 * Let P be estimated rows read by the selected outer scan, before its

@@ -52,7 +52,7 @@ func (db *engine) existenceTarget(body *selectPlan, driver scopeRel) *pkBoundPla
 	}
 	src := pk.eqCols[0].srcs[0]
 	if a >= target.offset || b != target.offset+target.table.PK[0] || src.kind != reColumn || src.index != a ||
-		!existenceKeyTypes(driver.table.Columns[a].Type, target.table.Columns[b-target.offset].Type) {
+		!hashJoinKeyPair(driver.table.Columns[a].Type, target.table.Columns[b-target.offset].Type) {
 		return nil
 	}
 	return pk
@@ -121,7 +121,7 @@ func (db *engine) estimateExistenceTargets(j *existenceJoin, body *selectPlan, d
 // prefix or run the inner projection, including for an instrumented call.
 func (j *existenceJoin) probeIndex(body *selectPlan, row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 	db := env.exec
-	// A late-fetched text key may still be an external reference. Resolve
+	// A late-fetched key may still be an external reference. Resolve
 	// just that column without mutating the enclosing scan's borrowed row.
 	if slot := j.outer[0]; row[slot].kind == valUnfetched {
 		value, err := residentValue(row[slot])

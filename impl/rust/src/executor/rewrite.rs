@@ -399,8 +399,7 @@ fn where_join_edges(plan: &SelectPlan, scope: &Scope, terms: &[&RExpr]) -> Vec<O
             let ty = &scope.column_at(*l).ty;
             if plan.joins[k].kind != JoinKind::Cross
                 || plan.joins[k].on.is_some()
-                || ty != &scope.column_at(*r).ty
-                || !optimize::hash_join_keyable_type(ty)
+                || !optimize::hash_join_key_pair(ty, &scope.column_at(*r).ty)
             {
                 return None;
             }

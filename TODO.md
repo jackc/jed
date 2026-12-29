@@ -298,6 +298,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   with and without a child index.
 - [x] Plan [hash semi-joins and anti-joins](spec/design/planner.md#332-existence-joins)
   for eligible correlated existence predicates, with spillable execution and filter profiles.
+- [x] Share exact key eligibility with ordinary hash joins, including host layouts,
+  custom keys and arrays. Check [paired joins](spec/design/benchmarks.md#join-and-reuse-diagnostics)
+  against the same data with cost limits enabled.
 - [x] Stop [indexed existence probes](spec/design/planner.md#333-indexed-existence-joins)
   at the first qualifying key or joined row, including both predicates in `issues_blocked`.
 - [x] Reuse [prepared correlated index probes](spec/design/api.md) across executions,

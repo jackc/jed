@@ -1,0 +1,79 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Compare ordinary, semi and anti joins across built-in and registered hash keys"
+#MISE depends=["bench:workloads:build"]
+#USAGE flag "--time-ms <ms>" help="Target per query and core (default 100)"
+#USAGE flag "--resume <dir>" help="Resume a saved hash-key run"
+
+require_relative "../../scripts/lib/bench_cost"
+require "tmpdir"
+
+# Keep the scalar fixture and queries from the path audit unchanged. Each
+# inner key occurs once. Both sides use the same permutation of the domain.
+def setup(arrays)
+  inet = "('10.'||(g%64)::text||'.0.7')::inet"
+  bytes = "((g%64)::text)::bytea"
+  if arrays
+    columns = "a inet[] NOT NULL, b bytea[] NOT NULL"
+    values = "ARRAY[#{inet}], ARRAY[#{bytes}]"
+  else
+    columns = "k i32 NOT NULL, v i64 NOT NULL, a inet NOT NULL, c cidr NOT NULL, " \
+              "o ord64 NOT NULL, t text NOT NULL, b bytea NOT NULL"
+    values = "g%64, (g%64)::i64, #{inet}, ('10.'||(g%64)::text||'.0.0/16')::cidr, " \
+             "ord64((g%64)::i64), (g%64)::text, #{bytes}"
+  end
+  {"s" => 4096, "d" => 64}.flat_map do |table, rows|
+    ["CREATE TABLE #{table}(id i32 PRIMARY KEY, #{columns})",
+     "INSERT INTO #{table} SELECT g, #{values} FROM generate_series(1,#{rows}) g"]
+  end + ["ANALYZE d", "ANALYZE s"]
+end
+
+keys = {"i64" => "v", "ord64" => "o", "text" => "t", "bytea" => "b", "inet" => "a",
+        "cidr" => "c", "bytea_array" => "b", "inet_array" => "a"}
+methods = {"inner" => "Hash Join", "semi" => "Hash Semi Join", "anti" => "Hash Anti Join"}
+cases = keys.flat_map do |type, col|
+  eq = "d.#{col}=s.#{col}"
+  {"inner" => "JOIN d ON #{eq}",
+   "semi" => "WHERE EXISTS (SELECT 1 FROM d WHERE #{eq})",
+   "anti" => "WHERE NOT EXISTS (SELECT 1 FROM d WHERE #{eq} AND d.id<=32)"}.map do |kind, tail|
+    {"name" => "hash_#{type}_#{kind}", "kind" => "query", "dataset" => "scratch",
+     "seed" => 30, "warmup" => 4, "iterations" => 100_000, "expect_rows_per_iter" => 1,
+     "setup_sql" => setup(type.end_with?("_array")), "sql" => "SELECT count(*) FROM s #{tail}"}
+  end
+end
+
+resume = ENV["usage_resume"]
+abort "resume restores the time target" if resume && ENV["usage_time_ms"]
+dir = resume || "bench/results/hash-keys-#{Tasks.stamp}"
+ms = resume ? BenchRun.saved(dir, "cost").fetch("time_ms") : BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
+ENV["JED_BENCH_KEY_EXTENSIONS"] = "1"
+BenchRun.lock do
+  Dir.mktmpdir("hash-keys-", "bench/data") do |source|
+    FileUtils.cp("bench/corpus/datasets.toml", source)
+    BenchRun.write("#{source}/benchmarks.toml", TomlRB.dump({"schema_version" => 1, "bench" => cases}))
+    BenchCost.collect(dir, source, "bench/data", ms, [], resume)
+  end
+  profiles = BenchCost::DRIVERS.map do |driver|
+    File.foreach("#{dir}/profiles/#{driver.key}.jsonl").to_h { |line| JSON.parse(line).take(2) }
+  end
+  abort "hash join profile mismatch" unless profiles.uniq.one?
+  rows = BenchResults.load_dir(dir)
+  report = [%w[case estimated actual go_us rust_us ts_us]]
+  cases.each do |b|
+    name = b.fetch("name")
+    kind = name.split("_").last
+    nodes = profiles.first.fetch(name)
+    method = methods.fetch(kind)
+    abort "#{name} lost #{method}" unless nodes.any? { |n| n[4] == method || n[5].include?(method) }
+    # FNV-1a checksums for one COUNT row of 2,048 or 4,096 respectively.
+    expected = kind == "anti" ? "e25bc93d7bb9c766" : "eee6b19d4bd463cb"
+    times = rows.select { |r| r["bench"] == name }.to_h do |r|
+      abort "#{name} answer mismatch" unless r["checksum"] == expected
+      [r["lang"], format("%.2f", r.fetch("ns_per_op") / 1000.0)]
+    end
+    report << [name, *nodes.first.values_at(2, 3), *times.fetch_values("go", "rust", "ts")]
+  end
+  lines = report.map { |row| row.join("\t") }
+  BenchRun.write("#{dir}/report.tsv", lines.join("\n") + "\n")
+  puts lines
+end

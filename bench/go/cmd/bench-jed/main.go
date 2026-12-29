@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	jed "github.com/jackc/jed/impl/go"
+	"github.com/jackc/jed/impl/go/hostext/inet"
+	"github.com/jackc/jed/impl/go/hostext/layouts"
 
 	"jed-bench/internal/bench"
 )
@@ -149,6 +151,14 @@ func benchValue(v jed.Value) jed.Value {
 // plus variants returning the bench host type.
 func benchEnvironment() (*jed.Environment, error) {
 	b := jed.NewEnvironmentBuilder()
+	if os.Getenv("JED_BENCH_KEY_EXTENSIONS") == "1" {
+		if err := inet.Register(b); err != nil {
+			return nil, err
+		}
+		if err := layouts.Register(b); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.RegisterType(benchValueType); err != nil {
 		return nil, err
 	}

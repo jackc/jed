@@ -1,0 +1,76 @@
+# Ordinary and existence joins use the same exact key semantics (planner.md §3.3.2).
+# The input values differ in representation but compare equal. NULL key
+# components cannot match, while NULLs inside an array compare as elements.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.order_by, query.limit, query.qualified_column, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.aggregates, query.set_returning, query.join_inner, query.hash_join, expr.arithmetic, cast.explicit, cast.string_literal, types.i32, types.decimal, types.f64, types.bpchar, types.interval, types.range, types.bytea, types.array, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE p(id integer PRIMARY KEY, b bytea, x numeric, f double precision, t char(4), i interval, r int4range, a integer[])
+
+statement ok
+CREATE TABLE c(id integer PRIMARY KEY, b bytea, x numeric, f double precision, t char(8), i interval, r int4range, a integer[])
+
+statement ok
+INSERT INTO p SELECT g,'\x41000042'::bytea,1.00,'-0'::float8,'abc','1 month'::interval,'[1,4]'::int4range,ARRAY[g%8,NULL] FROM generate_series(1,128) g
+
+statement ok
+INSERT INTO c SELECT g,'\x41000042'::bytea,1.0,'0'::float8,'abc','30 days'::interval,'[1,5)'::int4range,ARRAY[g%4,NULL] FROM generate_series(1,128) g
+
+statement ok
+INSERT INTO p VALUES (129,NULL,1,0,'abc','30 days','[1,5)',ARRAY[1,NULL]),(130,'\x410042',1,0,'abc','30 days','[1,5)',ARRAY[1,NULL]),(131,'\x',2.00,'NaN','','0 days','empty',NULL)
+
+statement ok
+INSERT INTO c VALUES (129,NULL,1,0,'abc','30 days','[1,5)',ARRAY[1,NULL]),(130,'\x',2.00,'NaN','','0 days','empty',NULL)
+
+# The projection and residual checks of the ordinary join retain duplicates.
+query I nosort
+SELECT count(*) FROM p JOIN c ON p.b=c.b AND c.x=p.x AND p.f=c.f AND p.t=c.t AND c.i=p.i AND c.r=p.r AND p.a=c.a
+----
+2048
+
+# Compare every component, even following a NULL. A matching inner row
+# contributes once regardless of the number of duplicates.
+# cost: 18620
+# max_cost: 20000
+# max_query_memory_bytes: 65536
+query I nosort
+SELECT count(*) FROM p WHERE EXISTS (SELECT 1 FROM c WHERE p.b=c.b AND c.x=p.x AND p.f=c.f AND p.t=c.t AND c.i=p.i AND c.r=p.r AND p.a=c.a)
+----
+64
+
+# cost: 18754
+# max_cost: 20000
+query I nosort
+SELECT count(*) FROM p WHERE NOT EXISTS (SELECT 1 FROM c WHERE p.b=c.b AND c.x=p.x AND p.f=c.f AND p.t=c.t AND c.i=p.i AND c.r=p.r AND p.a=c.a)
+----
+67
+
+# NaNs, empty strings, empty ranges and signed zeros.
+# max_cost: 12000
+query I nosort
+SELECT count(*) FROM p WHERE EXISTS (SELECT 1 FROM c WHERE p.b=c.b AND p.x=c.x AND p.f=c.f AND p.r=c.r)
+----
+129
+
+# The same probes must find and reject keys in the file-backed set.
+statement ok
+CREATE TABLE many(id integer PRIMARY KEY, a integer[])
+
+statement ok
+INSERT INTO many SELECT g,ARRAY[g,NULL] FROM generate_series(1,512) g
+
+# max_cost: 30000
+query I nosort
+SELECT count(*) FROM p WHERE EXISTS (SELECT 1 FROM many WHERE many.a=p.a)
+----
+114
+
+# Indexed first-match with a NULL outer key and a heavily duplicated prefix.
+statement ok
+CREATE INDEX c_b ON c(b)
+
+# max_cost: 256
+query I nosort
+SELECT p.id FROM p WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.b=p.b) ORDER BY p.id DESC LIMIT 2
+----
+130
+129

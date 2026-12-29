@@ -127,7 +127,7 @@ func buildHashJoinPlanForOns(plan *selectPlan, rels []scopeRel, outers []int, in
 		}
 		lt, lok := hashJoinColumnType(rels, left)
 		rt, rok := hashJoinColumnType(rels, right)
-		if !lok || !rok || !hashJoinTypesEqual(lt, rt) || !hashJoinKeyableType(lt) {
+		if !lok || !rok || !hashJoinKeyPair(lt, rt) {
 			continue
 		}
 		keys = append(keys, hashJoinKey{left: left, right: right, ty: lt})
@@ -182,52 +182,24 @@ func hashJoinColumnType(rels []scopeRel, index int) (dataType, bool) {
 	return dataType{}, false
 }
 
-func hashJoinTypesEqual(a, b dataType) bool {
-	if (a.Comp != nil) != (b.Comp != nil) || (a.Array != nil) != (b.Array != nil) ||
-		(a.Range != nil) != (b.Range != nil) || (a.Record != nil) != (b.Record != nil) {
-		return false
-	}
-	if a.Comp != nil || a.Record != nil || a.Enum != nil || b.Enum != nil {
+// Ordinary and existence joins need the same equality key on both sides
+// (planner.md §3.3). Host typmods preserve nominal identity but can select
+// different storage classes, including for an array's elements.
+func hashJoinKeyPair(a, b dataType) bool {
+	if !typesEqual(a, b) {
 		return false
 	}
 	if a.Array != nil {
-		return hashJoinTypesEqual(*a.Array, *b.Array)
-	}
-	if a.Range != nil {
-		return hashJoinTypesEqual(*a.Range, *b.Range)
-	}
-	return a.Scalar == b.Scalar
-}
-
-func hashJoinKeyableType(ty dataType) bool {
-	// An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
-	if ty.Comp != nil || ty.Record != nil || ty.Enum != nil {
-		return false
-	}
-	if ty.Array != nil {
-		// A bytea element keeps the hash join it had as a scalar element before bytea was a
-		// preloaded type (layout-classes.md §13.7 item 7); an array of another host type (uuid[]
-		// included) stays on the nested loop.
-		return ty.Array.IsBytea() || ty.Array.isScalar() && hashJoinKeyableScalar(ty.Array.Scalar)
-	}
-	if ty.Range != nil {
-		// Every range element has an equality, so its range keys a hash join.
-		_, ok := rangeElemOfType(*ty.Range)
+		a, b = *a.Array, *b.Array
+	} else if a.Range != nil {
+		_, ok := rangeElemOfType(*a.Range)
 		return ok
 	}
-	if ty.hostPath() {
-		// A host type keys by its class: not the jsonb class, which has an equality and no hash form
-		// yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
-		return hostClassOfCode[ty.Host.ClassCode] != layoutJsonb
+	if a.hostPath() {
+		return hostRefKeyable(a.Host) && a.Host.Kind == b.Host.Kind &&
+			a.Host.ClassCode == b.Host.ClassCode && a.Host.Width == b.Host.Width
 	}
-	return hashJoinKeyableScalar(ty.Scalar)
-}
-
-// hashJoinKeyableScalar reports a scalar a hash join may key on: one with an equality
-// (layout-classes.md §13.3 item 4: json and jsonpath have none). scalarNone (a host type) is keyed
-// by its class.
-func hashJoinKeyableScalar(ty scalarType) bool {
-	return !ty.equalityNone()
+	return a.isScalar() && a.Scalar.IsKeyable()
 }
 
 // ruleOrderByLimitTopK — bounded selection for a BLOCKING ORDER BY with a constant LIMIT. Plain

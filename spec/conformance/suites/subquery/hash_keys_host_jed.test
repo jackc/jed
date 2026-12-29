@@ -1,0 +1,94 @@
+# Host layouts use the same proof for ordinary joins and existence sets.
+# The layouts extension has no PostgreSQL counterpart. Keep the network
+# and custom-key tests together to exercise a mixed tuple under spill.
+# requires: host.types, host.typmods, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.qualified_column, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.aggregates, query.set_returning, query.join_inner, query.hash_join, expr.arithmetic, expr.text_concat, cast.explicit, cast.string_literal, types.i32, types.i64, types.text, types.array, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+# load-extension: layouts
+# load-extension: inet
+
+statement ok
+CREATE TABLE outer_keys(id i32 PRIMARY KEY, ip inet, net cidr, n ord64, label icase, labels icase[], ips inet[])
+
+statement ok
+CREATE TABLE inner_keys(id i32 PRIMARY KEY, ip inet, net cidr, n ord64, label icase, labels icase[], ips inet[])
+
+statement ok
+INSERT INTO outer_keys SELECT g,('10.'||(g%8)::text||'.0.1')::inet,('10.'||(g%8)::text||'.0.0/16')::cidr,ord64((g%8)::i64),('X'||(g%8)::text)::icase,ARRAY[('X'||(g%8)::text)::icase,NULL],ARRAY[('10.'||(g%8)::text||'.0.1')::inet,NULL] FROM generate_series(1,128) g
+
+statement ok
+INSERT INTO inner_keys SELECT g,('10.'||(g%4)::text||'.0.1')::inet,('10.'||(g%4)::text||'.0.0/16')::cidr,ord64((g%4)::i64),('x'||(g%4)::text)::icase,ARRAY[('x'||(g%4)::text)::icase,NULL],ARRAY[('10.'||(g%4)::text||'.0.1')::inet,NULL] FROM generate_series(1,128) g
+
+statement ok
+INSERT INTO outer_keys VALUES (129,NULL,NULL,NULL,NULL,NULL,NULL),(130,'::1','::/0','#9','A:b',ARRAY['A:b'::icase,NULL],ARRAY['::1'::inet,NULL])
+
+statement ok
+INSERT INTO inner_keys VALUES (129,NULL,NULL,NULL,NULL,NULL,NULL),(130,'::1','::/0','#9','a:B',ARRAY['a:B'::icase,NULL],ARRAY['::1'::inet,NULL])
+
+# Cost bounds exclude a repeated full scan. Custom equality applies at
+# every position, including inside arrays and when the set spills.
+# cost: 20868
+# max_cost: 30000
+# max_query_memory_bytes: 65536
+query I nosort
+SELECT count(*) FROM outer_keys p WHERE EXISTS (SELECT 1 FROM inner_keys c WHERE p.ip=c.ip AND c.net=p.net AND p.n=c.n AND p.label=c.label AND p.labels=c.labels AND p.ips=c.ips)
+----
+65
+
+# max_cost: 12000
+query I nosort
+SELECT count(*) FROM outer_keys p WHERE NOT EXISTS (SELECT 1 FROM inner_keys c WHERE c.labels=p.labels AND p.n=c.n)
+----
+65
+
+# A hash join keeps all duplicates. Probe with NULL elements in both arrays.
+query I nosort
+SELECT count(*) FROM outer_keys p JOIN inner_keys c ON p.ips=c.ips AND p.labels=c.labels
+----
+2049
+
+# Interrupt a build, then read the complete set on the next execution.
+# max_cost: 256
+statement error 54P01
+SELECT count(*) FROM outer_keys p WHERE EXISTS (SELECT 1 FROM inner_keys c WHERE c.ip=p.ip)
+
+# max_cost: 9000
+query I nosort
+SELECT count(*) FROM outer_keys p WHERE EXISTS (SELECT 1 FROM inner_keys c WHERE c.ip=p.ip)
+----
+65
+
+statement ok
+CREATE INDEX ip_lookup ON inner_keys(ip)
+
+# max_cost: 300
+query I nosort
+SELECT p.id FROM outer_keys p WHERE NOT EXISTS (SELECT 1 FROM inner_keys c WHERE c.ip=p.ip) ORDER BY p.id DESC LIMIT 2
+----
+129
+127
+
+# The same SQL type can store as int16 or int32. A narrow encoder must
+# never turn 65537 into a match for 1. Equal values across layouts still match.
+statement ok
+CREATE TABLE narrow_keys(id i32 PRIMARY KEY, v scaled(4))
+
+statement ok
+CREATE TABLE wide_keys(id i32 PRIMARY KEY, v scaled(9))
+
+statement ok
+INSERT INTO narrow_keys SELECT g,'#1'::scaled(4) FROM generate_series(1,32) g
+
+statement ok
+INSERT INTO wide_keys SELECT g,'#65537'::scaled(9) FROM generate_series(1,32) g
+
+statement ok
+INSERT INTO wide_keys VALUES (33,'#1')
+
+query I nosort
+SELECT count(*) FROM narrow_keys n JOIN wide_keys w ON n.v=w.v
+----
+32
+
+query I nosort
+SELECT count(*) FROM wide_keys w WHERE NOT EXISTS (SELECT 1 FROM narrow_keys n WHERE n.v=w.v)
+----
+32

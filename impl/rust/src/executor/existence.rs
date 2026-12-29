@@ -19,7 +19,7 @@ const MAX_TERMS: usize = 64;
 struct Key {
     inner: usize,
     outer: usize,
-    width: usize,
+    ty: Type,
 }
 
 pub(super) struct ExistenceJoin {
@@ -149,13 +149,13 @@ impl Engine {
         for term in terms {
             if let Some((i, o)) = correlation(term) {
                 let ty = &scope.table.columns.get(i)?.ty;
-                if ty != &outer.table.columns.get(o)?.ty || !(ty.is_integer() || ty.is_text()) {
+                if !optimize::hash_join_key_pair(ty, &outer.table.columns.get(o)?.ty) {
                     return None;
                 }
                 keys.push(Key {
                     inner: i,
                     outer: o,
-                    width: ty.peel_width(),
+                    ty: ty.clone(),
                 });
             } else if pushdown_safe(term) {
                 residual = Some(rewrite::and_conjunct(
@@ -177,8 +177,7 @@ impl Engine {
         if inner.rels.len() == 1 && probes >= 8 {
             let mut probe_work = 0;
             for key in &keys {
-                let ty = &scope.table.columns[key.inner].ty;
-                let width = self.estimate_hash_width(inner, key.inner, ty);
+                let width = self.estimate_hash_width(inner, key.inner, &key.ty);
                 probe_work = sat_add(probe_work, hash_join_work(width));
             }
             let mut build = estimate_selected_scan(None, None, &scope, self);
@@ -390,8 +389,7 @@ impl Engine {
         let dest = target.offset + member;
         let ty = &scope.table.columns.get(*left)?.ty;
         if !((*a == *left && *b == dest) || (*a == dest && *b == *left))
-            || ty != &right.table.columns[*member].ty
-            || !(ty.is_integer() || ty.is_text())
+            || !optimize::hash_join_key_pair(ty, &right.table.columns[*member].ty)
         {
             return None;
         }
@@ -470,17 +468,8 @@ impl ExistenceJoin {
         for (slot, k) in key.iter_mut().zip(&self.keys) {
             m.checkpoint()?;
             let value = &row[if build { k.inner } else { k.outer }];
-            let width = match value {
-                Value::Null => {
-                    present = false;
-                    0
-                }
-                // A terminated text key adds two bytes and escapes each zero.
-                Value::Text(s) => s.len() + 2 + s.as_bytes().iter().filter(|&&b| b == 0).count(),
-                Value::Int(_) => k.width,
-                _ => unreachable!("existence keys are signed integers or text"),
-            };
-            m.charge(unit * hash_join_work(width as i64));
+            present &= !matches!(value, Value::Null);
+            m.charge(unit * hash_join_component_work(&k.ty, value)?);
             *slot = value;
         }
         let key = &key[..self.keys.len()];

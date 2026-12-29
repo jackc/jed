@@ -58,14 +58,13 @@ import {
   type PlanEstimate,
 } from "./estimator.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
-import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigName } from "./host_type.ts";
-import { hasEquality } from "./layout.ts";
+import { layoutGistScalar, layoutKeyable, sigName } from "./host_type.ts";
 import { matchesDecision, probeMethod, scanIdentityForBound } from "./plan_replay.ts";
 import { accessPredicate, pushedFilter, pushdownSafe, whereContradiction } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { isAttachmentScope } from "./session.ts";
 import { nonTrapping } from "./trap_class.ts";
-import { type ScalarType, type Type, typeHostEntry } from "./types.ts";
+import { type Type, scalarIsKeyable, typeHostEntry } from "./types.ts";
 import { rangeElemOfType } from "./range.ts";
 
 // optimizeSelect applies the physical rules to a freshly resolved logical plan, in a FIXED order
@@ -271,30 +270,27 @@ function hashJoinColumnType(rels: ScopeRel[], index: number): Type | null {
 export function hashJoinKeyType(rels: ScopeRel[], left: number, right: number): Type | null {
   const a = hashJoinColumnType(rels, left);
   const b = hashJoinColumnType(rels, right);
-  return a && b && fkTypesEqual(a, b) && hashJoinKeyableType(a) ? a : null;
+  return a && b && hashJoinKeyPair(a, b) ? a : null;
 }
 
-function hashJoinKeyableType(type: Type): boolean {
-  // An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
-  if (type.kind === "composite" || type.kind === "record" || type.kind === "enum") return false;
-  // A host join key hashes its body like a bytea (host-types.md §1); not the jsonb class, which has
-  // an equality and no hash form yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
-  if (type.kind === "host") return !layoutInClass(type.layout, "jsonb");
-  // Every range element has an equality, so its range keys a hash join.
-  if (type.kind === "range") return rangeElemOfType(type.elem) !== undefined;
-  if (type.kind === "array") {
-    // A bytea element (the preloaded type, layout-classes.md §13.7) keys as it did before it was
-    // preloaded.
-    if (type.elem.kind === "host") return type.elem.entry === BYTEA_HOST;
-    return type.elem.kind === "scalar" && hashJoinKeyableScalar(type.elem.scalar);
+// Ordinary and existence joins need one exact equality image (planner.md §3.3).
+// A host typmod can change a column's key layout without changing its nominal type.
+export function hashJoinKeyPair(a: Type, b: Type): boolean {
+  if (!fkTypesEqual(a, b)) return false;
+  if (a.kind === "range") return rangeElemOfType(a.elem) !== undefined;
+  if (a.kind === "array" && b.kind === "array") {
+    a = a.elem;
+    b = b.elem;
   }
-  return hashJoinKeyableScalar(type.scalar);
-}
-
-// hashJoinKeyableScalar reports a scalar a hash join may key on: one with an equality
-// (layout-classes.md §13.3 item 4: json and jsonpath have none). A host type is keyed by its class.
-function hashJoinKeyableScalar(type: ScalarType): boolean {
-  return hasEquality(type);
+  if (a.kind === "host" && b.kind === "host") {
+    return (
+      layoutKeyable(a.layout) &&
+      a.layout.kind === b.layout.kind &&
+      a.layout.classCode === b.layout.classCode &&
+      a.layout.width === b.layout.width
+    );
+  }
+  return a.kind === "scalar" && scalarIsKeyable(a.scalar);
 }
 
 // A host GiST probe from WHERE can skip rows before ON runs. Apply the

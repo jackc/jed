@@ -1,7 +1,5 @@
 package jed
 
-import "strings"
-
 // A correlated EXISTS selected as a semi-join (planner.md §3.3.2–3.3.3).
 // Its surrounding NOT, if present, still performs the negation. Keep the
 // original subplan for scope, parameter binding and touched-column walks.
@@ -9,7 +7,7 @@ type existenceJoin struct {
 	anti         bool
 	local        *rExpr
 	inner, outer []int
-	widths       []int
+	parts        []hashJoinPart
 	work         planEstimate // one hash build, or one indexed invocation
 	probeWork    int64
 	index        *indexBoundPlan
@@ -85,7 +83,7 @@ func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64
 					return nil
 				}
 				ty := inner.table.Columns[a.index].Type
-				if !existenceKeyTypes(ty, outer.table.Columns[b.index].Type) {
+				if !hashJoinKeyPair(ty, outer.table.Columns[b.index].Type) {
 					return nil
 				}
 				join.inner = append(join.inner, a.index)
@@ -106,7 +104,7 @@ func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64
 	if len(body.rels) == 1 && calls >= 8 {
 		for _, column := range join.inner {
 			ty := inner.table.Columns[column].Type
-			join.widths = append(join.widths, ty.peelWidth())
+			join.parts = append(join.parts, hashJoinPart{ty: ty, fixed: ty.peelWidth()})
 			width := db.estimateHashWidth(body, column, ty)
 			join.probeWork = satEstimateAdd(join.probeWork, hashJoinWork(width))
 		}
@@ -152,10 +150,6 @@ func (db *engine) existenceBuildRows(filter *rExpr, rel scopeRel, rows int64) (i
 	}
 	// Price the conjunction together so paired bounds use the range estimate.
 	return estimateSelectivity(db.predicateSelectivityWithStatistics(filter, rel), rows), true
-}
-
-func existenceKeyTypes(a, b dataType) bool {
-	return (a.IsInteger() || a.IsText()) && hashJoinTypesEqual(a, b)
 }
 
 func (j *existenceJoin) estimate(calls int64) planEstimate {
@@ -241,9 +235,8 @@ func (j *existenceJoin) scan(body *selectPlan, env *evalEnv, m *costMeter) error
 	return err
 }
 
-// The set stores values, so charge hashJoinRowKey's component widths
-// without allocating a second framed encoding. Text has a two-byte
-// terminator and an escape byte per NUL (encoding.md §2.4).
+// The set stores values. Charge the ordinary hash join's component widths
+// without building a second framed tuple.
 func (j *existenceJoin) key(row storedRow, slots []int, unit int64, m *costMeter) (bool, error) {
 	present := true
 	for i, slot := range slots {
@@ -255,13 +248,14 @@ func (j *existenceJoin) key(row storedRow, slots []int, unit int64, m *costMeter
 			return false, err
 		}
 		j.scratch[i] = v
-		width := j.widths[i]
 		if v.IsNull() {
-			width = 0
+			m.Charge(unit)
 			present = false
-		} else if width == 0 {
-			text := v.str()
-			width = len(text) + 2 + strings.Count(text, "\x00")
+			continue
+		}
+		width, err := j.parts[i].width(v)
+		if err != nil {
+			return false, err
 		}
 		m.Charge(unit * hashJoinWork(int64(width)))
 	}

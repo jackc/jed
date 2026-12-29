@@ -1394,7 +1394,8 @@ def gen_correlated(seed)
   end
 
   out = header(seed, CORRELATED_REQ + %w[query.logical_connectives resource.cost_limit ddl.secondary_index
-                                       query.aggregates types.i64
+                                       query.aggregates types.i64 types.bytea types.text types.array
+                                       cast.explicit expr.case query.table_alias types.boolean
                                        query.join_inner query.index_nested_loop query.limit query.offset maintenance.analyze],
                "correlated-subquery pk pushdown and existence joins")
   stmt(out, "CREATE TABLE o (id i32 PRIMARY KEY, k i32)")
@@ -1447,6 +1448,22 @@ def gen_correlated(seed)
     ["child.k = o.k", "child.k + 1 = o.k + 1"].each do |match|
       out << "# max_cost: 30000"
       q(out, "I", "SELECT o.id FROM o WHERE #{predicate} (SELECT 1 FROM child WHERE child.flag > 1 AND #{match}) ORDER BY o.id",
+        expected)
+    end
+  end
+
+  # Exact byte keys and arrays with NULL elements. A NULL byte string
+  # cannot match, even when the two array elements compare equal. Hide
+  # both correlations behind CASE for the scalar reference.
+  stmt(out, "CREATE TABLE probes (id i32 PRIMARY KEY, b bytea, a i32[])")
+  stmt(out, "CREATE TABLE matches (id i32 PRIMARY KEY, b bytea, a i32[])")
+  stmt(out, "INSERT INTO probes SELECT id,k::text::bytea,ARRAY[k,NULL] FROM o")
+  stmt(out, "INSERT INTO matches SELECT id,k::text::bytea,ARRAY[k,NULL] FROM child WHERE flag > 1")
+  ["EXISTS", "NOT EXISTS"].each do |predicate|
+    expected = (o + parents).filter_map { |id, k| id.to_s if keys.include?(k) == (predicate == "EXISTS") }
+    ["m.b=p.b AND p.a=m.a",
+     "CASE WHEN m.id>0 THEN m.b=p.b AND p.a=m.a ELSE false END"].each do |condition|
+      q(out, "I", "SELECT p.id FROM probes p WHERE #{predicate} (SELECT 1 FROM matches m WHERE #{condition}) ORDER BY p.id",
         expected)
     end
   end

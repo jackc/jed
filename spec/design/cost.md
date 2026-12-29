@@ -2357,6 +2357,9 @@ charge `hash_build` for each key component as in a hash join. Charge
 first. Inspect all components even for a NULL key. Use ordinary per-key
 checkpoints and charge no bucket comparison, inner projection, inner
 `row_produced` or removed equality. Preserve the normal NOT charge.
+Use the same encoded length as the ordinary join for each component,
+including escapes, custom key images, array shape and range bounds.
+The set may compute that length without allocating an encoded copy.
 The owning Filter accrues this work directly, including during profiling.
 
 **Indexed existence joins.** Charge the [streaming probe](planner.md#333-indexed-existence-joins)

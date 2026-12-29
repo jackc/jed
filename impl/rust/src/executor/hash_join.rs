@@ -109,6 +109,31 @@ pub(crate) fn hash_join_work(bytes: i64) -> i64 {
     1 + (bytes.max(1) - 1) / 4
 }
 
+/// Cost of the same part as `hash_join_row_key` for a set that retains values.
+/// Count fixed and terminated keys without allocating their encoded copies.
+/// Custom keys, decimals and containers use the ordinary encoder.
+pub(super) fn hash_join_component_work(ty: &Type, value: &Value) -> Result<i64> {
+    if matches!(value, Value::Null) {
+        return Ok(1);
+    }
+    let width = ty.peel_width();
+    if width != 0 {
+        return Ok(hash_join_work(width as i64));
+    }
+    let terminated = match value {
+        Value::Text(s) => Some(s.as_bytes()),
+        Value::Bpchar(s) => Some(crate::value::bpchar_trim(s).as_bytes()),
+        Value::Bytea(b) => Some(b.as_slice()),
+        Value::Host(h) if !h.ty.custom_key() => h.bytes(),
+        _ => None,
+    };
+    let len = match terminated {
+        Some(b) => b.len() + 2 + b.iter().filter(|&&x| x == 0).count(),
+        None => encode_typed_key(ty, value, None)?.len(),
+    };
+    Ok(hash_join_work(len as i64))
+}
+
 pub(crate) fn hash_join_row_key(
     row: &Row,
     indices: &[usize],

@@ -139,6 +139,19 @@ on Rust and TypeScript). Treat costs and elapsed times as separate evidence.
 The [existence join rule](planner.md#332-existence-joins) now builds a
 spillable key set for qualifying equality predicates. The diagnostic
 checks the selected strategy as well as the original SQL and results.
+`mise run bench:hash_keys` compares ordinary, semi and anti joins on the
+same keys across the native cores with both cost ceilings enabled. Only
+this task loads the `layouts` and `inet` fixtures into the benchmark
+drivers. Pair `i64` with `ord64`, `bytea` with `inet` and `cidr`, and
+arrays of byte strings with arrays of network addresses. Keep text as
+a control. Each of 64 inner keys occurs once, so an inner join and a
+semi-join both count 4,096 matching probes. A local filter on the
+anti-join's build drops half the keys, leaving 2,048 unmatched probes.
+Check the counts, the selected join strategies and the native profiles
+separately from timing. Use `--time-ms` for the target per timed query
+(default 100), `--resume` for an interrupted run, and `bench:diff` on
+the resulting directories for before/after comparisons.
+
 `hash_semi_join` and `hash_anti_join` compare a two-column key, a local
 filter, duplicate child matches and NULLs against PostgreSQL and SQLite.
 `indexed_first_match` exercises [indexed probes](planner.md#333-indexed-existence-joins)

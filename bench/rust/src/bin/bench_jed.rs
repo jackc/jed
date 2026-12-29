@@ -174,7 +174,12 @@ fn bench_environment() -> BoxResult<Environment> {
         t.value(mixed(v).to_be_bytes().to_vec())
     }
     let multiplier = jed::SessionKey::with_initializer(|| 2654435761_i64);
-    let env = Environment::builder()
+    let mut builder = Environment::builder();
+    if std::env::var("JED_BENCH_KEY_EXTENSIONS").as_deref() == Ok("1") {
+        builder = jed::hostext::inet::register(builder).map_err(|e| e.to_string())?;
+        builder = jed::hostext::layouts::register(builder).map_err(|e| e.to_string())?;
+    }
+    let env = builder
         .register_type(bench_value_type)
         .map_err(|e| e.to_string())?
         .register_function(

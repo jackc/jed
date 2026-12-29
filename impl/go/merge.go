@@ -557,7 +557,7 @@ func (db *engine) mergeHashChoice(dbScope *string, table *catTable, source query
 		}
 		tTy, tok := hashJoinColumnType(s.rels, target)
 		sTy, sok := hashJoinColumnType(s.rels, sourceCol)
-		if !tok || !sok || !hashJoinTypesEqual(tTy, sTy) || !hashJoinKeyableType(tTy) {
+		if !tok || !sok || !hashJoinKeyPair(tTy, sTy) {
 			continue
 		}
 		keys = append(keys, hashJoinKey{left: sourceCol, right: target, ty: tTy})

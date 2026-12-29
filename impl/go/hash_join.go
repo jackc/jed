@@ -3,6 +3,7 @@ package jed
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 )
 
 // hashJoinTable is a deterministic lookup-only hash table. A hash bucket retains build-row order;
@@ -123,6 +124,31 @@ func (t *hashJoinTable) bucket(plan *hashJoinPlan, row storedRow, meter *costMet
 // once for the whole framed key. Count empty and NULL parts as one.
 func hashJoinWork(n int64) int64 {
 	return 1 + (max(1, n)-1)/4
+}
+
+// hashJoinPart measures one non-NULL component for a value-backed set.
+// Fixed keys and terminated class bodies need no encoding. For custom
+// keys, containers and decimals, use the same encoder as hashJoinRowKey.
+type hashJoinPart struct {
+	ty    dataType
+	fixed int
+}
+
+func (p *hashJoinPart) width(v Value) (int, error) {
+	if p.fixed != 0 {
+		return p.fixed, nil
+	}
+	var body string
+	switch {
+	case v.isStringKind():
+		body = v.stringView()
+	case p.ty.hostPath() && p.ty.Host.Kind == hostKindClass && hostClassOfCode[p.ty.Host.ClassCode] == layoutVarbytes:
+		body = v.str()
+	default:
+		part, err := encodeTypedKey(p.ty, v, nil)
+		return len(part), err
+	}
+	return len(body) + 2 + strings.Count(body, "\x00"), nil
 }
 
 // probeEntry compares one bucket entry's full key bytes with the probe key.

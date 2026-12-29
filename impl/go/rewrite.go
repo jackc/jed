@@ -300,7 +300,7 @@ func whereJoinEdges(plan *selectPlan, rels []scopeRel, terms []*rExpr) []*rExpr 
 		l, r := min(a, b), max(a, b)
 		lt, lok := hashJoinColumnType(rels, c.lhs.index)
 		rt, rok := hashJoinColumnType(rels, c.rhs.index)
-		if l < 0 || l == r || !lok || !rok || !hashJoinTypesEqual(lt, rt) || !hashJoinKeyableType(lt) {
+		if l < 0 || l == r || !lok || !rok || !hashJoinKeyPair(lt, rt) {
 			remaining = append(remaining, c)
 			continue
 		}

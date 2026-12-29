@@ -20,6 +20,8 @@ import {
   openDatabase,
 } from "../../../impl/ts/src/lib.ts";
 import { Environment } from "../../../impl/ts/src/environment.ts";
+import { registerInet } from "../../../impl/ts/src/hostext/inet.ts";
+import { registerLayouts } from "../../../impl/ts/src/hostext/layouts.ts";
 import { arrayValue, intValue, render, textValue, type Value } from "../../../impl/ts/src/value.ts";
 
 import {
@@ -273,7 +275,9 @@ function benchValue(v: Value): Value {
 // plus variants returning the bench host type.
 function benchEnvironment(): Environment {
   const multiplier = new SessionKey(() => 2654435761n);
-  return Environment.builder()
+  const builder = Environment.builder();
+  if (process.env.JED_BENCH_KEY_EXTENSIONS === "1") registerLayouts(registerInet(builder));
+  return builder
     .registerType({
       name: "bench_value",
       componentId: "jed.bench/bench_value",

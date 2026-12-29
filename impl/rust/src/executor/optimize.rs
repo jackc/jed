@@ -1546,7 +1546,7 @@ fn build_hash_join_plan_for_ons(
         let Some(right_ty) = hash_join_column_type(&scope.rels, right) else {
             continue;
         };
-        if left_ty != right_ty || !hash_join_keyable_type(left_ty) {
+        if !hash_join_key_pair(left_ty, right_ty) {
             continue;
         }
         keys.push(HashJoinKey {
@@ -2075,27 +2075,25 @@ pub(crate) fn hash_join_column_type<'a>(
     })
 }
 
-pub(crate) fn hash_join_keyable_type(ty: &Type) -> bool {
-    match ty {
-        Type::Scalar(s) => hash_join_keyable_scalar(*s),
-        // A bytea element keys as before it was a preloaded type (layout-classes.md §13.7); a
-        // uuid or other host element stays on the nested loop.
-        Type::Array(elem) => {
-            matches!(&**elem, Type::Scalar(s) if hash_join_keyable_scalar(*s)) || elem.is_bytea()
-        }
-        // Every range element has an equality, so its range keys a hash join.
-        Type::Range(elem) => crate::range::RangeElem::of_type(elem).is_some(),
-        // An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
-        Type::Composite(_) | Type::Record(_) | Type::Enum(_) => false,
-        // A host key hashes its body (host-types.md §8); not the jsonb class, which has an
-        // equality and no hash form yet — kept by name of the class (layout-classes.md §13.7 7j
-        // item 3).
-        Type::Host(h) => h.layout.class() != crate::layout_gen::LayoutClass::Jsonb,
+/// Ordinary and existence joins require the same exact equality image (planner.md §3.3).
+/// Host identity ignores typmods, but a class rule can change a use's key representation.
+pub(super) fn hash_join_key_pair(left: &Type, right: &Type) -> bool {
+    if left != right {
+        return false;
     }
-}
-
-/// A scalar a hash join may key on: one with an equality (layout-classes.md §13.3 item 4: `json`
-/// and `jsonpath` have none). A host type (jsonb's entry among them) is keyed by its class.
-fn hash_join_keyable_scalar(ty: ScalarType) -> bool {
-    ty.has_equality()
+    let (left, right) = match (left, right) {
+        (Type::Range(elem), _) => return crate::range::RangeElem::of_type(elem).is_some(),
+        (Type::Array(a), Type::Array(b)) => (a.as_ref(), b.as_ref()),
+        _ => (left, right),
+    };
+    match (left, right) {
+        (Type::Scalar(s), _) => s.is_keyable(),
+        (Type::Host(a), Type::Host(b)) => {
+            a.layout.keyable()
+                && a.layout.kind == b.layout.kind
+                && a.layout.code == b.layout.code
+                && a.layout.width == b.layout.width
+        }
+        _ => false,
+    }
 }

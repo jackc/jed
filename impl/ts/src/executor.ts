@@ -276,7 +276,7 @@ import {
   hasEquality,
   isClass,
 } from "./layout.ts";
-import { mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
+import { hashJoinKeyPair, mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
 import { groupBeforeJoin } from "./group_before_join.ts";
 import {
   captureChoices,
@@ -6577,8 +6577,7 @@ export class Engine {
       const type = driver.table.columns[from]?.type;
       if (
         !((lhs.index === from && rhs.index === to) || (lhs.index === to && rhs.index === from)) ||
-        !type || !(typeIsInteger(type) || typeIsText(type)) ||
-        !fkTypesEqual(type, second.table.columns[second.table.pk[0]!]!.type)
+        !type || !hashJoinKeyPair(type, second.table.columns[second.table.pk[0]!]!.type)
       ) return null;
       target = { pk, on: edge.on, source: from };
     }
@@ -40326,9 +40325,10 @@ export class Engine {
       const localEnv: EvalEnv = { ...env, outer: [], hostBatch: undefined, existenceSets: undefined };
       const units = yield* store.overlapScanUnitsSteps(bound, mask);
       m.charge(COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.slabs));
-      // The set retains the key tuple, never its source row. Reuse one
-      // row for this build and decode only its key and predicate slots.
+      // SpillSet owns just the string key. Reuse the input row and the
+      // tuple that measures its memory reservation across the build.
       const input = new Array<Value>(mask.length).fill(nullValue());
+      const tuple: Value[] = [];
       const columns: number[] = [];
       for (let c = 0; c < mask.length; c++) if (mask[c]) columns.push(c);
       yield* store.foldLeavesMaskedSteps(bound, function* (leaf, first, last) {
@@ -40343,13 +40343,13 @@ export class Engine {
             const keep = evalFilterMaybeSteps(join.filter, input, localEnv, m);
             if (!(isPendingEval(keep) ? yield* keep : keep)) continue;
           }
-          const tuple = yield* existenceTuple(join, input, true, m);
-          if (tuple) m.costFirst(() => seen.insert(distinctRowKey(tuple), tuple));
+          const key = yield* existenceKey(join, input, tuple, m);
+          if (key !== null) m.costFirst(() => seen.insert(key, tuple));
         }
       });
     }
-    const probe = yield* existenceTuple(join, row, false, m);
-    return probe !== null && seen.has(distinctRowKey(probe));
+    const probe = yield* existenceKey(join, row, null, m);
+    return probe !== null && seen.has(probe);
   }
 
   private *probeIndexedExistenceSteps(
@@ -49236,11 +49236,15 @@ export function cmpBytes(a: Uint8Array, b: Uint8Array): number {
 // secondary index.
 const NO_INDEX_PREFIXES: Uint8Array[][] = Object.freeze([]) as unknown as Uint8Array[][];
 
-// byteKey is a stable string key for a (small) byte string — used to dedup / count storage keys in
-// the GIN posting combine. Storage keys are short (an encoded PK or rowid), so per-char is fine.
+// A lossless string key for arbitrary bytes. GIN storage keys are short.
+// Build larger join keys in bounded chunks to avoid one string per byte.
 export function byteKey(a: Uint8Array): string {
   let s = "";
-  for (let i = 0; i < a.length; i++) s += String.fromCharCode(a[i]!);
+  if (a.length <= 256) {
+    for (let i = 0; i < a.length; i++) s += String.fromCharCode(a[i]!);
+  } else {
+    for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode(...a.subarray(i, i + 8192));
+  }
   return s;
 }
 
@@ -50451,6 +50455,14 @@ export class HashJoinTable {
   }
 }
 
+// Encode a non-NULL component and meter its unframed length. Existence
+// probes can reuse the image directly for variable-width structured keys.
+function hashJoinPart(type: Type, value: Value, unit: bigint, meter: Meter): Uint8Array {
+  const part = encodeTypedKey(type, value, null);
+  meter.charge(unit * hashJoinWork(part.length));
+  return part;
+}
+
 function hashJoinRowKey(
   row: Row,
   indices: number[],
@@ -50469,9 +50481,7 @@ function hashJoinRowKey(
       parts.push(new Uint8Array());
       continue;
     }
-    const part = encodeTypedKey(types[i]!, value, null);
-    meter.charge(unit * hashJoinWork(part.length));
-    parts.push(part);
+    parts.push(hashJoinPart(types[i]!, value, unit, meter));
   }
   if (!present) return null;
   const framed: Uint8Array[] = [];
@@ -54173,7 +54183,7 @@ export type InitResult =
 // leaves its field as it is), recursing through a nested composite.
 export type FloatConv = { toF64: true } | { toF64: false; fields: (FloatConv | null)[] };
 
-type ExistenceKey = { build: number; probe: number; type: Type };
+type ExistenceKey = { build: number; probe: number; type: Type; fixed: number };
 type ExistenceJoin = HashExistenceJoin | IndexedExistenceJoin;
 type HashExistenceJoin = {
   kind: "hash";
@@ -54316,9 +54326,8 @@ function existenceKeys(filter: RExpr, left: ScopeRel, right: ScopeRel) {
       if (lhs.kind === "column" && rhs.kind === "outerColumn" && rhs.level === 1) {
         const type = right.table.columns[lhs.index]?.type;
         const probe = left.table.columns[rhs.index]?.type;
-        if (!type || !probe || !(typeIsInteger(type) || typeIsText(type)) || !fkTypesEqual(type, probe))
-          return null;
-        components.push({ build: lhs.index, probe: rhs.index, type });
+        if (!type || !probe || !hashJoinKeyPair(type, probe)) return null;
+        components.push({ build: lhs.index, probe: rhs.index, type, fixed: typePeelWidth(type) });
         continue;
       }
     }
@@ -54340,30 +54349,62 @@ function existenceFilterSelectivity(filter: RExpr | null, rel: ScopeRel, engine:
   return estimatorPredicateSelectivityWithStatistics(filter, rel, engine);
 }
 
-function* existenceTuple(join: HashExistenceJoin, row: Row, build: boolean, m: Meter): Steps<Value[] | null> {
-  const tuple: Value[] = [];
+// The set compares keys for equality only. Borrow text and count the
+// terminated encoding's escapes, and derive a custom host key just once
+// for both membership and cost. Fixed-width values use DISTINCT equality.
+function existencePart(key: ExistenceKey, v: Value, unit: bigint, m: Meter): string {
+  if (v.kind === "text" || v.kind === "bpchar") {
+    const text = v.kind === "text" ? v.text : bpcharTrim(v.text);
+    let width = utf8Length(text) + 2;
+    for (let i = text.indexOf("\0"); i >= 0; i = text.indexOf("\0", i + 1)) width++;
+    m.charge(unit * hashJoinWork(width));
+    return text;
+  }
+  if (v.kind === "host" && v.body !== undefined) {
+    const bytes = hostKeyBytes(v) ?? v.body;
+    let width = key.fixed;
+    if (!width) {
+      width = bytes.length + 2;
+      for (let i = 0; i < bytes.length; i++) if (bytes[i] === 0) width++;
+    }
+    m.charge(unit * hashJoinWork(width));
+    return byteKey(bytes);
+  }
+  if (key.fixed) {
+    m.charge(unit * hashJoinWork(key.fixed));
+    return distinctValueKey(v);
+  }
+  return byteKey(hashJoinPart(key.type, v, unit, m));
+}
+
+// A column pair has one fixed type. Frame multi-part strings by length so
+// even embedded separators and empty keys remain unambiguous. The build
+// also collects the original values for key_bytes, independent of framing.
+function* existenceKey(
+  join: HashExistenceJoin,
+  row: Row,
+  build: Value[] | null,
+  m: Meter,
+): Steps<string | null> {
+  let result = "";
   let present = true;
   const unit = build ? COSTS.hashBuild : COSTS.hashProbe;
-  for (const key of join.components) {
+  for (let i = 0; i < join.components.length; i++) {
+    const key = join.components[i]!;
     m.guard();
     let v = row[build ? key.build : key.probe]!;
     if (v.kind === "unfetched") v = yield* resolveUnfetchedSelfSteps(v.ref);
+    if (build) build[i] = v;
     if (v.kind === "null") {
       present = false;
       m.charge(unit);
-    } else {
-      // Count the normal key encoding without allocating another copy of
-      // the value. Text escapes each NUL and has a two-byte terminator.
-      let width = typePeelWidth(key.type);
-      if (v.kind === "text") {
-        width = utf8Length(v.text) + 2;
-        for (let i = v.text.indexOf("\0"); i >= 0; i = v.text.indexOf("\0", i + 1)) width++;
-      }
-      m.charge(unit * hashJoinWork(width));
-      tuple.push(v);
+      continue;
     }
+    const part = existencePart(key, v, unit, m);
+    if (join.components.length === 1) return part;
+    result += part.length + ":" + part;
   }
-  return present ? tuple : null;
+  return present ? result : null;
 }
 
 export function closeExistenceSets(env: EvalEnv): void {
