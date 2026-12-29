@@ -21,6 +21,11 @@ module JedNative
       @engine.timezone_at(instant.micros).first
     end
 
+    def session_value(key)
+      raise Error.new('38004', 'immutable function cannot read session bindings') if @volatility == :immutable
+      @engine.session_bindings.get(key)
+    end
+
     def random(count)
       raise Error.new('38004', 'random input requires volatile function') unless @volatility == :volatile
       @engine.host_random(count)
@@ -63,10 +68,10 @@ module JedNative
         result: @result, component_id: @component_id,
         semantic_version: @semantic_version }
     end
-    def call(arguments)
+    def call(arguments, engine = HostRegistry.engine)
       arguments = arguments.map { |value| HostValues.copy(value) }
       if @kernel && @context
-        return @kernel.call(HostCallContext.new(HostRegistry.engine, @volatility), *arguments)
+        return @kernel.call(HostCallContext.new(engine, @volatility), *arguments)
       end
       return @kernel.call(*arguments) if @kernel
       return call_lane(arguments) if @lane_kernel
@@ -114,8 +119,8 @@ module JedNative
       end
     end
 
-    def call_one(argument)
-      return call([argument]) unless @kernel && !@context
+    def call_one(argument, engine = HostRegistry.engine)
+      return call([argument], engine) unless @kernel && !@context
       @kernel.call(HostValues.copy(argument))
     end
   end
@@ -266,7 +271,7 @@ module JedNative
           end
           return nil if function.strict && argument.nil?
           charge_checked(function.size_cost * argument.bytesize) if function.size_cost.positive? && argument
-          value = function.call_one(argument)
+          value = function.call_one(argument, self)
         else
           values = expression.args.map { |argument| evaluate(argument, row, group) }
           if function.is_a?(InternalFunction)
@@ -276,7 +281,7 @@ module JedNative
           end
           return nil if function.strict && values.any?(&:nil?)
           charge_checked(function.size_cost * values.compact.sum(&:bytesize)) if function.size_cost.positive?
-          value = function.call(values)
+          value = function.call(values, self)
         end
       end
       # LANGUAGE internal checks domain parameters only (builtin-registration.md D12).

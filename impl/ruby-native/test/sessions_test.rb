@@ -14,19 +14,12 @@ module NativeSessionTests
   end
   def run
     JedNative.memory do |core|
-      s, other = core.session, core.session
+      s = core.session
       core.execute('create table t(id i32 primary key)')
       core.execute('begin')
       core.execute('insert into t values(1)')
       core.execute('rollback')
       assert(core.query('select * from t').rows == [[1]], 'bare database calls have independent sessions')
-      s.set_var('App.Tenant', 'one')
-      assert(s.var('app.tenant') == 'one' && other.var('APP.TENANT').nil?, 'variables are private and folded')
-      error('42704') { s.set_var('bogus', 'x') }
-      s.begin
-      s.set_var('app.tenant', 'two')
-      s.rollback
-      assert(s.var('app.tenant') == 'two', 'settings survive rollback')
       summary = s.execute_script("insert into t values(2); select 1; insert into t values(3);")
       assert(summary.statements_run == 3 && summary.rows_affected_total == 2, 'script summary')
       s.begin

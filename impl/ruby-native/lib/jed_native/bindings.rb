@@ -498,7 +498,7 @@ module JedNative
       when :unary
         op = node[:op].to_s
         arg = expression(node[:expr] || node[:operand], scope, op == 'not' || Engine::BOOLEAN_TESTS.include?(op) ? 'boolean' : op.start_with?('is ') ? nil : wanted)
-        raise Error.new('42725', 'operator is not unique') if @final && op == '-' && !known?(arg)
+        raise Error.new('42725', "operator is not unique: #{op} unknown") if @final && %w[- ~].include?(op) && !known?(arg)
         op == 'not' || op.start_with?('is ') ? 'boolean' : arg
       when :call, :function, :srf then function(node, scope, wanted)
       when :json_value, :json_query, :json_exists

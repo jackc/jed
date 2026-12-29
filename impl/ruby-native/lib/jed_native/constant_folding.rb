@@ -15,9 +15,9 @@ module JedNative
     FOLD_LIKE = ['like', 'ilike', 'not like', 'not ilike'].freeze
     # The output-size bound on a folded function call's payload (planner.md §3.7).
     FOLD_MAX_CALL_BYTES = 1024
-    FOLD_ARITHMETIC = %w[+ - * / %].freeze
+    FOLD_ARITHMETIC = (%w[+ - * / %] + Bitwise::OPERATORS).freeze
     FOLD_COMPARISONS = %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from].freeze
-    FOLD_UNARY = ['-', 'not', 'is null', 'is not null'].freeze
+    FOLD_UNARY = ['-', '~', 'not', 'is null', 'is not null'].freeze
     FOLD_CALLS = %w[coalesce greatest least].freeze
     FOLD_STACK_SLICE = 32
 

@@ -45,11 +45,11 @@ module JedNative
       when :unary
         operator = expression.value
         if Types::INTEGER_BITS.key?(expression.type) && !@types.key?(expression.type) &&
-           (operator == '+' || operator == '-' || operator == '~') && !@native_evaluation_depth &&
+           (operator == '-' || operator == '~') && !@native_evaluation_depth &&
            !expression.instance_variable_get(:@native_deep_evaluation)
           charge_checked
           value = evaluate(expression.args[0], row, group)
-          return value if value.nil? || operator == '+'
+          return nil if value.nil?
           value = operator == '-' ? -value : ~value
           return Types.check_integer(value, expression.type)
         end

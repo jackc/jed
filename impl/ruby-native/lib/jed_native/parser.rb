@@ -857,7 +857,7 @@ module JedNative
       if generic_operator?
         return { kind: :unary, op: advance.value, expr: expression(41) }
       end
-      if (at?('-') || at?('+') || at?('not')) && !at?('.', 1)
+      if (at?('-') || at?('not')) && !at?('.', 1)
         op = advance.value
         value = expression(op == 'not' ? 25 : 70)
         if op == '-' && value[:kind] == :literal && %w[i32 i64 decimal].include?(value[:type])
@@ -869,7 +869,7 @@ module JedNative
           end
           return folded.merge(sign_token: true)
         end
-        return op == '+' ? value : { kind: :unary, op: op, expr: value }
+        return { kind: :unary, op: op, expr: value }
       end
       value = primary
       chain = 0
@@ -1040,23 +1040,31 @@ module JedNative
     # type ( int [, int] ) 'string' is CAST('string' AS type(p[, s]))
     # (grammar.md §36); anything else after name( is a function call.
     def typmod_literal?(name = nil)
-      unless token(1).kind == :integer
-        return false unless identifier_token?(1) || at?('-', 1)
+      identifiers = !builtin_type_word?(name)
+      offset = 1
+      loop do
+        if at?('-', offset) && token(offset + 1).kind == :integer
+          offset += 2
+        elsif token(offset).kind == :integer || identifiers && identifier_token?(offset)
+          offset += 1
+        else
+          return false
+        end
+        break unless at?(',', offset)
+        offset += 1
       end
-      if at?(')', 2) && %w[timestamp time].include?(name) && (at?('with', 3) || at?('without', 3))
+      return false unless at?(')', offset)
+      offset += 1
+      if %w[timestamp time].include?(name) && (at?('with', offset) || at?('without', offset))
         # TIMESTAMP(p) WITH|WITHOUT TIME ZONE 'string' (grammar.md §36)
-        return at?('time', 4) && at?('zone', 5) && token(6).kind == :string
+        return at?('time', offset + 1) && at?('zone', offset + 2) && token(offset + 3).kind == :string
       end
-      offset = at?('-', 1) ? 3 : 2
-      offset += at?('-', offset + 1) ? 3 : 2 if at?(',', offset)
-      at?(')', offset) && token(offset + 1).kind == :string
+      token(offset).kind == :string
     end
 
     def typmod_literal(name)
       expect('(')
-      precision = modifier_argument(name)
-      scale = accept(',') ? modifier_argument(name) : nil
-      expect(')')
+      modifier = modifier_list(name)
       if %w[timestamp time].include?(name) && (at?('with') || at?('without'))
         zone = advance.value
         expect('time')
@@ -1065,10 +1073,10 @@ module JedNative
       end
       type = TYPE_ALIASES.fetch(name, name)
       if type == 'interval'
-        syntax('interval takes one precision') if scale
-        precision = 6 if precision > 6
+        syntax('interval takes one precision') if modifier[:scale]
+        modifier[:precision] = [modifier[:precision], 6].min
       end
-      value = { kind: :cast, expr: literal(advance.value, 'text'), type: type, type_mod: { precision: precision, scale: scale } }
+      value = { kind: :cast, expr: literal(advance.value, 'text'), type: type, type_mod: modifier }
       syntax('no interval qualifier follows a precision') if type == 'interval' && interval_field?
       value
     end
@@ -1281,11 +1289,8 @@ module JedNative
       end
       modifier = nil
       if accept('(')
-        precision = modifier_argument(name)
-        scale = accept(',') ? modifier_argument(name) : nil
-        expect(')')
-        syntax('bpchar takes one type modifier') if name == 'bpchar' && scale
-        modifier = { precision: precision, scale: scale }
+        modifier = modifier_list(name)
+        syntax('bpchar takes one type modifier') if name == 'bpchar' && modifier[:scale]
       end
       # bare char / character / nchar means length 1 in every type position (bpchar.md §1)
       modifier = { precision: 1, scale: nil } if bare_char && modifier.nil?
@@ -1337,12 +1342,33 @@ module JedNative
       { fields: last ? "#{first} to #{last}" : first, precision: precision }
     end
 
-    # A type modifier argument: an integer, optionally with a leading '-' (grammar.md §14); a '+'
-    # is not a simple constant.
-    def modifier_argument(name)
-      if identifier_token? && !TYPE_ALIASES.key?(name) && !Types::BUILTIN_NAMES.include?(name) && name != 'record'
-        return identifier
+    MAX_TYPE_MODIFIERS = 32
+
+    def builtin_type_word?(name)
+      TYPE_ALIASES.key?(name) || Types::BUILTIN_NAMES.include?(name) || name == 'record'
+    end
+
+    # The modifier list after '(' (grammar.md §6). A built-in type keeps the
+    # precision and scale it understands; any other type keeps every argument
+    # in :args, an identifier as a String.
+    def modifier_list(name)
+      args = [modifier_argument(name)]
+      while accept(',')
+        if args.length == MAX_TYPE_MODIFIERS
+          raise Error.new('54000', "too many type modifiers (maximum #{MAX_TYPE_MODIFIERS})")
+        end
+        args << modifier_argument(name)
       end
+      expect(')')
+      return { args: args } unless builtin_type_word?(name)
+      syntax("type #{name} takes at most two type modifiers") if args.length > 2
+      { precision: args[0], scale: args[1] }
+    end
+
+    # A type modifier argument: an integer, optionally with a leading '-' (grammar.md §14), or for a
+    # type that is not built in an identifier; a '+' is not a simple constant.
+    def modifier_argument(name)
+      return identifier if identifier_token? && !builtin_type_word?(name)
       Types.check_integer(typmod_integer)
     end
 

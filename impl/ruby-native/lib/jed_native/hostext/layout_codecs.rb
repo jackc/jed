@@ -37,12 +37,20 @@ module JedNative
         env = env.register_type(HostType.with_codec('rawbytes', COMPONENT_ID, 'bytea_io',
           typmod: { in: ->(m) { one_modifier(m, 1, 1000, 'invalid length') }, out: method(:paren_typmod_out), apply: apply_limit }))
         shape = lambda do |mods|
-          valid = [%w[point -12], %w[point -9223372036854775808], %w[123], %w[1 Case]]
+          raise Error.new('42601', 'invalid number of type modifiers for type shape') unless [1, 2, 4].include?(mods.length)
+          valid = [%w[point -12], %w[point -9223372036854775808], %w[point -12 Case axis], %w[123], %w[1 Case]]
           raise Error.new('22023', 'invalid shape') unless valid.include?(mods)
           2
         end
         env = env.register_type(HostType.with_codec('shape', COMPONENT_ID, 'bytea_io',
           typmod: { text: true, in: shape, out: ->(_) { '(point,-12)' }, apply: apply_limit }))
+        # widths folds a list of signed adjustments into one character limit.
+        widths = lambda do |mods|
+          raise input_error unless mods.all? { |n| n.between?(-1000, 1000) } && mods.sum.between?(1, 1000)
+          mods.sum
+        end
+        env = env.register_type(HostType.new('widths', COMPONENT_ID, input: method(:text_input), output: method(:text_output),
+          typmod: { in: widths, out: method(:paren_typmod_out), apply: method(:bounded_apply) }))
         env = env.register_type(HostType.new('ticks', COMPONENT_ID, layout: 'int64',
           input: method(:read_seconds), output: ->(n) { "#{n}s" },
           typmod: { in: ->(m) { one_modifier(m, 1, 86_400, 'unit for type ticks must be between 1 and 86400') },

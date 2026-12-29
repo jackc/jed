@@ -23,6 +23,9 @@ module JedNative
         add.call('zone_offset_immutable', %w[timestamptz], 'i64', context: true) { |ctx, v| ctx.timezone_offset(v) }
         add.call('random_i64', [], 'i64', context: true, volatility: :volatile) { |ctx| ctx.random(8).unpack1('q>') }
         add.call('sized_len', %w[text], 'i64', size_cost: 1) { |s| s.bytesize }
+        counter = SessionKey.new { [0] }
+        add.call('ctx_session_count', [], 'i64', context: true, volatility: :volatile) { |ctx| counter.get(ctx).first[0] += 1 }
+        add.call('ctx_session_immutable', [], 'i64', context: true) { |ctx| counter.get(ctx) && 0 }
         env
       end
 

@@ -380,7 +380,7 @@ module JedNative
       argument = children(expression, 1).first
       raise Unsupported unless argument.is_a?(Expression)
       operator = expression.value
-      if %w[+ - ~].include?(operator)
+      if %w[- ~].include?(operator)
         raise Unsupported unless integer?(expression.type) && integer?(argument.type)
       elsif operator == 'not'
         raise Unsupported unless boolean?(argument.type) && expression.type == 'boolean'
@@ -390,7 +390,6 @@ module JedNative
       charge_checked
       value = child(argument, depth)
       case operator
-      when '+' then line("#{output} = #{value}")
       when '-', '~'
         line("#{output} = #{value}.nil? ? nil : #{operator}#{value}")
         line("unless #{output}.nil?")

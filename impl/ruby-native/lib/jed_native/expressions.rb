@@ -57,6 +57,7 @@ module JedNative
           node = node.merge(right: { kind: :call, name: 'like_escape', args: [node[:right], node[:escape]] }).reject { |key, _| key == :escape }
         end
         expression = super
+        return expression if expression.type != 'boolean' && Bitwise::OPERATORS.include?(expression.value)
         left, right = expression.args
         # Untyped constants adopt the declared type at their use site; a typed
         # expression never gets this permission merely because it is constant.

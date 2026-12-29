@@ -12,7 +12,7 @@ module JedNative
                           :parameters, :context, :scan_columns, :point, keyword_init: true)
     PointRead = Struct.new(:expression, :index, :minimum, :maximum, :pages, keyword_init: true)
     CACHE_ENTRIES = 64
-    STATEFUL_FUNCTIONS = %w[nextval currval setval lastval current_setting now
+    STATEFUL_FUNCTIONS = %w[nextval currval setval lastval now
                             current_date current_time localtime localtimestamp
                             clock_timestamp uuidv4 gen_random_uuid uuidv7 random].freeze
 

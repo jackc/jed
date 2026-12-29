@@ -1597,13 +1597,17 @@ module JedNative
       when :unary
         arg = compile(node[:expr] || node[:operand], columns)
         op = node[:op].to_s.downcase
-        unless op.start_with?('is ') || %w[not - +].include?(op)
+        return compile_bitwise_not(arg) if op == '~'
+        unless op.start_with?('is ') || %w[not -].include?(op)
           raise Error.new('42883', "operator does not exist: #{op} #{arg.type}")
         end
         if op == '-' && (%w[unknown null].include?(arg.type) || arg.type == 'text' && arg.extra&.dig(:untyped))
-          raise Error.new('42725', 'operator is not unique')
+          raise Error.new('42725', 'operator is not unique: - unknown')
         end
         type = op.start_with?('is ') || op == 'not' ? 'boolean' : arg.type
+        if op == '-' && !%w[i16 i32 i64 f32 f64 decimal interval].include?(Types.normalize(type))
+          raise Error.new('42883', "operator does not exist: - #{type}")
+        end
         if BOOLEAN_TESTS.include?(op) && !boolean_operand?(arg)
           raise Error.new('42804', "argument of #{op.upcase} must be type boolean, not type #{arg.type}")
         end
@@ -1613,6 +1617,9 @@ module JedNative
       when :binary
         left, right = compile(node[:left], columns), compile(node[:right], columns)
         op = node[:op].to_s.downcase
+        if Bitwise::OPERATORS.include?(op) && (bitwise = compile_bitwise(op, left, right))
+          return bitwise
+        end
         unless Parser::PRECEDENCE.key?(op) && op != '^' || %w[like ilike not\ like not\ ilike is\ distinct\ from is\ not\ distinct\ from].include?(op)
           raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}")
         end

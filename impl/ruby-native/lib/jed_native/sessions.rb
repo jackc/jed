@@ -73,35 +73,6 @@ module JedNative
     yield StatementSpan.new(text: sql.byteslice(start, i - start), offset: start) if content
   end
 
-  module SessionVariables
-    def initialize(**options)
-      @variables = {}
-      super
-    end
-    def variable_name(name) = String(name).tr('A-Z', 'a-z')
-    def set_var(name, value)
-      name = variable_name(name)
-      raise Error.new('42704', 'custom setting requires a dotted name') unless name.include?('.')
-      @variables[name] = String(value).dup
-      nil
-    end
-    def reset_var(name)
-      name = variable_name(name)
-      raise Error.new('42704', 'custom setting requires a dotted name') unless name.include?('.')
-      @variables.delete(name)
-      nil
-    end
-    def reset_vars = @variables.clear
-    def var(name) = @variables[variable_name(name)]&.dup
-    def setting_value(name, missing_ok = false)
-      return nil if name.nil?
-      value = var(name)
-      raise Error.new('42704', "unrecognized configuration parameter #{name}") if value.nil? && !missing_ok
-      value
-    end
-  end
-  Engine.prepend(SessionVariables)
-
   # Database owns publication and the writer gate; it never lends its Engine to
   # an executing session. Catalog containers are private, immutable row versions
   # and the file pager are shared. Readers retain their old roots until unpin.
@@ -412,9 +383,6 @@ module JedNative
     def read_only? = @session_read_only
     def lifetime_cost = @engine.lifetime_cost
     def status = @engine.instance_variable_get(:@failed) ? :failed : (@engine.transaction_open? ? :open : :idle)
-    def set_var(name, value) = @engine.set_var(name, value)
-    def reset_var(name) = @engine.reset_var(name)
-    def var(name) = @engine.var(name)
     def set_max_storage_bytes(bytes, database = 'main')
       raise Error.new('55000', 'session is closed') if @session_closed
       @database.set_max_storage_bytes(bytes, database)

@@ -407,7 +407,7 @@ module JedNative
 
     DISCARD_SAFE_TYPES = %w[i16 i32 i64 boolean text decimal f32 f64 bytea uuid timestamp timestamptz date interval null unknown].freeze
     DISCARD_SAFE_BINARY = ['and', 'or', '+', '-', '*', '/', '%', '=', '<>', '!=', '<', '<=', '>', '>=', 'is distinct from',
-                           'is not distinct from', 'like', 'ilike', 'not like', 'not ilike'].freeze
+                           'is not distinct from', 'like', 'ilike', 'not like', 'not ilike', *Bitwise::OPERATORS].freeze
 
     # The safe-to-discard allowlist of resolved nodes (cost.md §6.1).
     def discard_safe?(expression)
@@ -415,7 +415,7 @@ module JedNative
       case expression.kind
       when :column, :param then true
       when :literal then !expression.extra&.dig(:subquery_origin) && DISCARD_SAFE_TYPES.include?(expression.type)
-      when :unary then ['not', '-', 'is null', 'is not null'].include?(expression.value) && args.all? { |arg| discard_safe?(arg) }
+      when :unary then ['not', '-', '~', 'is null', 'is not null'].include?(expression.value) && args.all? { |arg| discard_safe?(arg) }
       when :binary then DISCARD_SAFE_BINARY.include?(expression.value) && args.all? { |arg| discard_safe?(arg) }
       when :cast
         source = args.first

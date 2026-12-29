@@ -793,8 +793,7 @@ end
       case op.to_s.downcase
       when 'not' then return !value
       when '-', 'neg' then result = -value
-      when '+' then return value
-      when '~' then result = ~value
+      when '~' then return ~value
       else raise Error.new('0A000', "unsupported unary operator #{op}")
       end
       result.is_a?(Integer) ? check_integer(result, type || 'i64') : result
@@ -830,8 +829,12 @@ end
       when '<@' then return binary('@>', b, a)
       when '&&' then return a.is_a?(RangeValue) ? a.overlaps?(b) : a.any? { |v| !v.nil? && b.any? { |item| !item.nil? && compare(item, v).zero? } }
       when '-|-' then return a.adjacent?(b)
-      when '<<' then return a.strictly_left?(b) if a.is_a?(RangeValue)
-      when '>>' then return b.strictly_left?(a) if a.is_a?(RangeValue)
+      when '<<', '>>'
+        return Bitwise.shift(op, a, b, type) unless a.is_a?(RangeValue)
+        return op == '<<' ? a.strictly_left?(b) : b.strictly_left?(a)
+      when '&' then return a & b
+      when '|' then return a | b
+      when '#' then return a ^ b
       when '&<', '&>'
         return false if a.empty || b.empty
         if op == '&<'
@@ -873,11 +876,6 @@ end
         raise Error.new('22012', 'division by zero') if b.zero?
         result = a.is_a?(Integer) ? a.remainder(b) : a % b
       when '^' then result = a**b
-      when '&' then result = a & b
-      when '|' then result = a | b
-      when '#' then result = a ^ b
-      when '<<' then result = a << b
-      when '>>' then result = a >> b
       else raise Error.new('0A000', "unsupported binary operator #{op}")
       end
   if result.is_a?(Float)

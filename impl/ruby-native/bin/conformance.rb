@@ -311,7 +311,7 @@ class NativeCorpus
         db.set_max_storage_bytes(bytes, name)
         next
       end
-      if (match = /^#\s*(set|names|types|cost|max_cost|params|work_mem|max_temp_storage_bytes|max_query_memory_bytes|max_scalar_bytes|max_sql_length|lifetime_max_cost|clock|clock_advance|seed|timezone|allow_ddl|allow_temp_ddl|allow_host_kernels|default_privileges|grant|revoke):\s*(.*)$/.match(line))
+      if (match = /^#\s*(names|types|cost|max_cost|params|work_mem|max_temp_storage_bytes|max_query_memory_bytes|max_scalar_bytes|max_sql_length|lifetime_max_cost|clock|clock_advance|seed|timezone|allow_ddl|allow_temp_ddl|allow_host_kernels|default_privileges|grant|revoke):\s*(.*)$/.match(line))
         if %w[grant revoke].include?(match[1])
           (pending[match[1]] ||= []) << match[2]
         else
@@ -347,12 +347,6 @@ class NativeCorpus
           clock.reset(pending['clock'] && Integer(pending['clock']))
         end
         random.reset(pending['seed'] && Integer(pending['seed']))
-        db.engine.reset_vars
-        pending.fetch('set', '').split(',').each do |entry|
-          name, value = entry.split('=', 2)
-          raise 'invalid set directive' unless value
-          db.set_var(name.strip, value.strip)
-        end
         db.timezone = pending.fetch('timezone', 'UTC')
         db.max_cost = pending.fetch('max_cost', '0').to_i
         db.max_sql_length = pending.fetch('max_sql_length', '1048576').to_i

@@ -348,10 +348,10 @@ module JedNative
       return nil if modifier.nil?
       raise Error.new('0A000', "a type modifier is not supported for type #{host.name}") unless host.typmod?
       return modifier[:host] if modifier.is_a?(Hash) && modifier.key?(:host)
-      mods = modifier.is_a?(Hash) ? [modifier[:precision], modifier[:scale]].compact : Array(modifier).compact
+      mods = modifier.is_a?(Hash) ? modifier[:args] || [modifier[:precision], modifier[:scale]].compact : Array(modifier).compact
       typmod = begin
         if mods.any? { |m| m.is_a?(String) } && !host.text_modifiers
-          raise Error.new('42601', 'expected integer type modifier')
+          raise Error.new('42601', 'expected an integer type modifier')
         end
         host.typmod_in.call(host.text_modifiers ? mods.map(&:to_s) : mods)
       rescue Error
@@ -541,6 +541,7 @@ module JedNative
                                                        %i[null string].include?(host_argument_kind(arg))))
           return super(node.merge(expr: { kind: :resolved_expression, expression: arg }), columns)
         end
+        return compile_bitwise_not(arg) if op == '~' && Types::INTEGER_BITS.key?(arg.type)
         function = select_host_candidate(op, candidates, [arg], [host_argument_kind(arg)])
         raise Error.new('42883', "operator does not exist: #{op} #{arg.type}") unless function
         return Expression.new(kind: :host_call, type: function.result, value: function,
@@ -1284,7 +1285,7 @@ module JedNative
       select_host_candidate(op, operators, [left, right], kinds)
     end
 
-    def builtin_operator_symbol?(op) = %w[<< >> && @> <@ &< &> -|- + - * / % ||].include?(op)
+    def builtin_operator_symbol?(op) = %w[<< >> && @> <@ &< &> -|- + - * / % || & | #].include?(op)
 
     def compile_host_comparison(op, left, right)
       lt, rt = left.type, right.type
