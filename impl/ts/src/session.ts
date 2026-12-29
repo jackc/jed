@@ -589,18 +589,16 @@ export function vectorizedSpecEligible(spec: AggSpec): boolean {
     case "avgFloat":
     case "min":
     case "max":
-      // A bare column, or an expression operand (memory.md §5.4): evaluated per survivor, and safe
-      // to discard so a run that raises can be replaced by the row path (cost.md §6.1). An operand
-      // that calls host code keeps the row path, where an aggregate operand is a host batching site
-      // (extensibility.md §4.2.1); the lane would call its kernel one survivor at a time.
-      return (
-        spec.operand !== null &&
-        (spec.operand.kind === "column" ||
-          (discardSafe(spec.operand) && !exprCallsHostFunction(spec.operand)))
-      );
+      // Direct folds prefetch eligible callbacks in bounded windows.
+      return spec.operand !== null && discardSafe(spec.operand);
     default:
       return false;
   }
+}
+
+// Inline producers lack the direct fold's callback prefetch site.
+export function inlineSpecEligible(spec: AggSpec): boolean {
+  return vectorizedSpecEligible(spec) && (!spec.operand || !exprCallsHostFunction(spec.operand));
 }
 
 // operandCol is the bare-column ordinal an eligible aggregate reads (its operand `{kind:"column"}`), or
@@ -649,6 +647,9 @@ export function* foldAggWholeSteps(
       // An expression operand is evaluated over the survivor's row (charging its operators, as the
       // row path does per survivor).
       const expr = oc === null ? spec.operand : null;
+      const batch =
+        expr && HostBatch.forExprs([expr], env.exec.session.environment.hostFunctions());
+      const operandEnv = batch ? { ...env, hostBatch: batch } : env;
       for (let j = 0; j < nsurv; j++) {
         // Cancellation and the ceilings, at most every 256 records (the Rust core's cadence).
         if ((j & 255) === 0) meter.guard();
@@ -658,7 +659,8 @@ export function* foldAggWholeSteps(
         else if (expr === null)
           v = nullValue(); // COUNT(*) folds no value
         else {
-          const r = evalExprMaybeSteps(expr, rowAt(j), env, meter);
+          batch?.setRow(j, at, nsurv, env, meter);
+          const r = evalExprMaybeSteps(expr, rowAt(j), operandEnv, meter);
           v = isPendingEval(r) ? yield* r : r;
         }
         foldAcc(accs[si]!, v, meter);
@@ -686,6 +688,8 @@ export function* groupByLaneKeySteps(
   const groups: { keys: Value[]; accs: Acc[] }[] = [];
   const index = new Map<bigint | number | string | null, number>();
   const opCols = specs.map((spec) => operandCol(spec));
+  const batch = HostBatch.forFold(keyExprs, specs, env);
+  const foldEnv = batch ? { ...env, hostBatch: batch } : env;
   // The group table's entries (memory.md §6.2): all groups are finalized before any group row is
   // admitted, so the whole table is returned after the last finalize.
   const charge = meter.stateCharge();
@@ -696,11 +700,12 @@ export function* groupByLaneKeySteps(
       if ((j & 255) === 0) meter.guard();
       if (shouldCooperate()) yield COOPERATE;
       // An expression key is evaluated over the survivor's row before its operands (memory.md §5.4).
+      batch?.setRow(j, at, nsurv, env, meter);
       const keys: Value[] = [];
       for (const c of keyCols) {
         if (c < width) keys.push(at(j, c));
         else {
-          const r = evalExprMaybeSteps(keyExprs[c - width]!, rowAt(j), env, meter);
+          const r = evalExprMaybeSteps(keyExprs[c - width]!, rowAt(j), foldEnv, meter);
           keys.push(isPendingEval(r) ? yield* r : r);
         }
       }
@@ -723,7 +728,7 @@ export function* groupByLaneKeySteps(
           if (expr === null)
             v = nullValue(); // COUNT(*) folds no value
           else {
-            const r = evalExprMaybeSteps(expr, rowAt(j), env, meter);
+            const r = evalExprMaybeSteps(expr, rowAt(j), foldEnv, meter);
             v = isPendingEval(r) ? yield* r : r;
           }
         }

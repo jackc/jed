@@ -64,11 +64,20 @@ pub(crate) fn fold_agg_whole(
     for (si, spec) in specs.iter().enumerate() {
         meter.charge(COSTS.aggregate_accumulate * nsurv as i64);
         let oc = operand_col(spec);
+        // Whole-row fallback folds one operand at a time.
+        let host = HostBatch::for_expr_iter(spec.operand.iter(), env.exec.host_registry());
+        let fold_env = EvalEnv {
+            host_batch: host.as_ref(),
+            ..*env
+        };
         for j in 0..nsurv {
             if j & 255 == 0 {
                 meter.checkpoint()?;
             }
-            let v = lane_operand(spec, oc, src, j, env, meter)?;
+            if let Some(batch) = &host {
+                batch.set_row_with(j, nsurv.min(j + 256), &|k| src.row(k), env, meter);
+            }
+            let v = lane_operand(spec, oc, src, j, &fold_env, meter)?;
             accs[si].fold(v, meter)?;
         }
     }
@@ -78,8 +87,24 @@ pub(crate) fn fold_agg_whole(
     out
 }
 
-/// Only a stored body with class equality is a byte key. An expression
-/// or a custom comparison may require a different equivalence relation.
+/// A direct fold retains whole Values, including a host key's type, sign of
+/// zero and decimal display scale. Its index uses the carrier's equality.
+pub(crate) fn direct_host_group_key(entry: &crate::host_type::HostEntry) -> bool {
+    use crate::layout_gen::LayoutClass;
+    entry.comparable()
+        && !entry.custom_key()
+        && matches!(
+            entry.class(),
+            LayoutClass::Bytes
+                | LayoutClass::Varbytes
+                | LayoutClass::Bool
+                | LayoutClass::Float32
+                | LayoutClass::Float64
+                | LayoutClass::Decimal
+        )
+}
+
+/// Packed byte grouping additionally needs an available stored body.
 pub(crate) fn stored_byte_key(ty: &ColType) -> Option<&crate::host_type::HostUse> {
     use crate::layout_gen::LayoutClass;
     match ty {
@@ -181,10 +206,18 @@ pub(crate) fn group_by_lane_key(
     // admitted, so the whole table is returned after the last finalize.
     let mut charge = meter.state_charge();
 
+    let host = HostBatch::for_fold(plan, env);
+    let fold_env = EvalEnv {
+        host_batch: host.as_ref(),
+        ..*env
+    };
     meter.charge(COSTS.aggregate_accumulate * nsurv as i64 * specs.len() as i64);
     for j in 0..nsurv {
         if j & 255 == 0 {
             meter.checkpoint()?;
+        }
+        if let Some(batch) = &host {
+            batch.set_row_with(j, nsurv.min(j + 256), &|k| src.row(k), env, meter);
         }
         // An expression key is evaluated over the survivor's row before its operands (memory.md §5.4).
         let keys = if key_cols.len() == 1 && key_cols[0] < width {
@@ -195,7 +228,7 @@ pub(crate) fn group_by_lane_key(
                 if c < width {
                     tuple.push(src.at(j, c).clone());
                 } else {
-                    tuple.push(plan.group_exprs[c - width].eval(src.row(j), env, meter)?);
+                    tuple.push(plan.group_exprs[c - width].eval(src.row(j), &fold_env, meter)?);
                 }
             }
             tuple.as_slice()
@@ -218,7 +251,7 @@ pub(crate) fn group_by_lane_key(
         };
         let accs = &mut groups[gi].1;
         for (si, spec) in specs.iter().enumerate() {
-            let v = lane_operand(spec, operand_col(spec), src, j, env, meter)?;
+            let v = lane_operand(spec, operand_col(spec), src, j, &fold_env, meter)?;
             accs[si].fold(v, meter)?;
         }
     }

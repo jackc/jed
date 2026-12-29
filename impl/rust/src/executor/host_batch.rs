@@ -19,6 +19,14 @@ use std::cell::{Cell, RefCell};
 /// The largest chunk a site prefetches (extensibility.md §4.2.1).
 pub(crate) const HOST_BATCH_ROWS: usize = 1024;
 
+/// A direct aggregate can read a column straight from the current leaf.
+/// Keep the same prefetch contract for that source and for held rows.
+#[derive(Clone, Copy)]
+enum BatchSource<'a, 'r> {
+    Held(&'a dyn Fn(usize) -> &'r [Value]),
+    Leaf(&'a crate::pmap::Node, usize),
+}
+
 /// The largest read-ahead window a pulled site fills (extensibility.md §4.2.1): the window keeps its
 /// rows alive only to batch, so it stays small — still 64× fewer kernel crossings. A storage-scan
 /// window decodes each refill into its spent rows, so it allocates no rows in steady state.
@@ -116,6 +124,8 @@ fn clone_trivial(e: &RExpr) -> RExpr {
         RExpr::ConstInt(v, ty) => RExpr::ConstInt(*v, *ty),
         RExpr::ConstBool(v) => RExpr::ConstBool(*v),
         RExpr::ConstText(v) => RExpr::ConstText(v.clone()),
+        RExpr::ConstBpchar(v) => RExpr::ConstBpchar(v.clone()),
+        RExpr::ConstEnum(v) => RExpr::ConstEnum(v.clone()),
         RExpr::ConstDecimal(v) => RExpr::ConstDecimal(v.clone()),
         RExpr::ConstFloat32(v) => RExpr::ConstFloat32(*v),
         RExpr::ConstFloat64(v) => RExpr::ConstFloat64(*v),
@@ -213,6 +223,15 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
 }
 
 impl HostBatch {
+    pub(crate) fn for_fold(plan: &SelectPlan, env: &EvalEnv) -> Option<Self> {
+        Self::for_expr_iter(
+            plan.group_exprs
+                .iter()
+                .chain(plan.agg_specs.iter().filter_map(|s| s.operand.as_ref())),
+            env.exec.host_registry(),
+        )
+    }
+
     /// The batch for a site that evaluates every expression of `exprs` once per row, or `None` when
     /// no call in them is eligible (§4.2.1).
     pub(crate) fn for_exprs(
@@ -255,6 +274,36 @@ impl HostBatch {
         env: &EvalEnv,
         meter: &Meter,
     ) {
+        self.set_source_row(i, end, BatchSource::Held(row_at), env, meter);
+    }
+
+    /// Use scan-wide ordinals so a new leaf cannot hit a previous leaf's
+    /// slots. The range ends at the leaf or the next aggregate checkpoint.
+    pub(crate) fn set_leaf_row(
+        &self,
+        visited: usize,
+        node: &crate::pmap::Node,
+        range: std::ops::Range<usize>,
+        env: &EvalEnv,
+        meter: &Meter,
+    ) {
+        self.set_source_row(
+            visited,
+            visited + range.len(),
+            BatchSource::Leaf(node, range.start),
+            env,
+            meter,
+        );
+    }
+
+    fn set_source_row(
+        &self,
+        i: usize,
+        end: usize,
+        source: BatchSource,
+        env: &EvalEnv,
+        meter: &Meter,
+    ) {
         self.row.set(i);
         for slot in &self.slots {
             if slot.disabled.get() {
@@ -262,7 +311,7 @@ impl HostBatch {
             }
             let base = slot.base.get();
             if i < base || i >= base + slot.valid.get() {
-                prefetch(slot, i, row_at, end, env, meter);
+                prefetch(slot, i, source, end, env, meter);
             }
         }
     }
@@ -284,16 +333,25 @@ impl HostBatch {
         }
     }
 
+    fn current(&self, node: &RExpr) -> Option<(&Slot, usize)> {
+        let addr = node as *const RExpr as usize;
+        let slot = self.slots.iter().find(|s| s.node == addr)?;
+        let i = self.row.get().checked_sub(slot.base.get())?;
+        (i < slot.valid.get() && !slot.disabled.get()).then_some((slot, i))
+    }
+
+    /// Only the exact root call may skip filling its input columns. The
+    /// evaluator still consumes the result, charges it and checks its type.
+    pub(crate) fn answered(&self, node: &RExpr) -> bool {
+        self.current(node)
+            .is_some_and(|(slot, i)| slot.values.borrow()[i].is_some())
+    }
+
     /// The prefetched outcome of call node `node` for the current row, with the row's size-scaled
     /// argument charge, or `None` when the batch cannot answer it (the caller then calls the kernel
     /// for this row alone).
     pub(crate) fn take(&self, node: &RExpr) -> Option<(Result<Value>, i64)> {
-        let addr = node as *const RExpr as usize;
-        let slot = self.slots.iter().find(|s| s.node == addr)?;
-        if slot.disabled.get() {
-            return None;
-        }
-        let i = self.row.get().checked_sub(slot.base.get())?;
+        let (slot, i) = self.current(node)?;
         let size = || slot.sizes.borrow().get(i).copied().unwrap_or(0);
         if let Some(v) = slot.values.borrow_mut().get_mut(i)?.take() {
             return Some((Ok(v), size()));
@@ -306,13 +364,13 @@ impl HostBatch {
     }
 }
 
-/// Prefetch one slot's chunk starting at site row `start` (`row_at(k)` is site row `k`). The kernel
+/// Prefetch one slot's chunk starting at site row `start`. The kernel
 /// runs under a speculative context whose cancellation check reads `meter`; a call that uses the
 /// context otherwise disables the slot (`Slot::disabled`).
-fn prefetch<'r>(
+fn prefetch(
     slot: &Slot,
     start: usize,
-    row_at: &dyn Fn(usize) -> &'r [Value],
+    source: BatchSource,
     end: usize,
     env: &EvalEnv,
     meter: &Meter,
@@ -348,21 +406,31 @@ fn prefetch<'r>(
     }
     let mut scratch = Meter::with_limit(0);
     'rows: for k in 0..n {
-        let row = row_at(start + k);
+        let row = match source {
+            BatchSource::Held(at) => at(start + k),
+            BatchSource::Leaf(..) => &[],
+        };
         let len = members.len();
         for (j, a) in slot.args.iter().enumerate() {
-            let v = if unfetched(a, row, env) {
-                None
-            } else {
-                match a.eval(row, env, &mut scratch) {
-                    Ok(Value::Null) if slot.strict => None,
-                    Err(_) => None,
-                    Ok(v) => Some(v),
+            // A plain inline span is already resident. A read requiring
+            // decompression or overflow pages, or a failed decode, waits
+            // until ordinary evaluation reaches the surviving row.
+            let v = match (source, a) {
+                (BatchSource::Leaf(node, first), RExpr::Column(c)) => {
+                    match node.col_at(first + k, *c) {
+                        Ok(Value::Unfetched(u)) if !u.is_large_form() => {
+                            crate::format::resolve_unfetched_self(&u).ok()
+                        }
+                        Ok(Value::Unfetched(_)) | Err(_) => None,
+                        Ok(v) => Some(v),
+                    }
                 }
+                _ if unfetched(a, row, env) => None,
+                _ => a.eval(row, env, &mut scratch).ok(),
             };
             match v {
-                Some(v) => cols[j].push(v),
-                None => {
+                Some(v) if !(slot.strict && matches!(v, Value::Null)) => cols[j].push(v),
+                _ => {
                     for col in &mut cols[..j] {
                         col.truncate(len);
                     }

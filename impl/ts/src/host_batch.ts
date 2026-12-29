@@ -18,7 +18,7 @@ import { Meter } from "./cost.ts";
 import { evalExpr } from "./eval.ts";
 import { EngineError } from "./errors.ts";
 import { runSync, type Steps } from "./execution.ts";
-import type { Engine, EvalEnv, RExpr } from "./executor.ts";
+import type { AggSpec, Engine, EvalEnv, RExpr } from "./executor.ts";
 import {
   checkHostResult,
   type HostBatchFailure,
@@ -33,12 +33,19 @@ import type { Value } from "./value.ts";
 // The largest chunk a site prefetches (extensibility.md §4.2.1).
 export const HOST_BATCH_ROWS = 1024;
 
+// The direct aggregate window also bounds new scratch on packed leaves.
+const FOLD_BATCH_ROWS = 256;
+
 // The largest read-ahead window a pulled site fills (extensibility.md §4.2.1): every pulled row is a
 // fresh allocation the window keeps alive only to batch, so the window stays small — still 64× fewer
 // kernel crossings.
 export const READ_AHEAD_ROWS = 64;
 
 type HostFuncNode = Extract<RExpr, { kind: "hostFunc" }>;
+
+// A direct fold already has a leaf or a survivor lane. Read only the
+// requested argument columns, leaving deferred values to normal evaluation.
+type ColumnAt = (row: number, column: number) => Value | undefined;
 
 // One eligible call node's prefetched outcomes over the site's current chunk.
 type Slot = {
@@ -183,16 +190,24 @@ export class HostBatch {
     return slots.length === 0 ? null : new HostBatch(slots, registry);
   }
 
+  static forFold(keys: RExpr[], specs: AggSpec[], env: EvalEnv): HostBatch | null {
+    const registry = env.exec.session.environment.hostFunctions();
+    if (registry === null) return null;
+    const slots: Slot[] = [];
+    for (const e of keys) collect(e, registry, slots);
+    for (const s of specs) if (s.operand) collect(s.operand, registry, slots);
+    return slots.length === 0 ? null : new HostBatch(slots, registry);
+  }
+
   // Make row `i` of the site current. When a slot's chunk does not settle it, prefetch a new chunk
   // starting at `i` over rows[i..end) (at most HOST_BATCH_ROWS rows, further capped by the meter's
   // headroom).
-  setRow(i: number, rows: Row[], end: number, env: EvalEnv, meter: Meter): void {
+  setRow(i: number, rows: Row[] | ColumnAt, end: number, env: EvalEnv, meter: Meter): void {
     this.row = i;
-    const headroom = meter.headroom();
     for (const slot of this.slots) {
       if (slot.disabled) continue;
       if (i < slot.base || i >= slot.base + slot.valid)
-        this.prefetch(slot, i, rows, end, env, meter, headroom);
+        this.prefetch(slot, i, rows, end, env, meter, meter.headroom());
     }
   }
 
@@ -207,34 +222,47 @@ export class HostBatch {
     return kept.length === 0 ? null : new HostBatch(kept, this.registry);
   }
 
+  private readySlot(node: RExpr): Slot | undefined {
+    for (const slot of this.slots) {
+      if (slot.node !== node) continue;
+      const i = this.row - slot.base;
+      if (slot.disabled || i < 0 || i >= slot.valid) return undefined;
+      const b = slot.member[i]!;
+      if (b < 0) return undefined;
+      if (slot.results[b] !== undefined || (b === slot.results.length && slot.failure !== null))
+        return slot;
+      return undefined;
+    }
+    return undefined;
+  }
+
+  // A direct call whose outcome is ready needs no second column decode.
+  // Normal evaluation still takes it, charges the call and checks its type.
+  covers(node: RExpr): boolean {
+    return node.kind === "hostFunc" && this.readySlot(node) !== undefined;
+  }
+
   // The prefetched result of call node `node` for the current row, or undefined when the batch cannot
   // answer it (the caller then calls the kernel for this row alone). A hit first charges the row's
   // size-scaled argument cost, measured by the prefetch, on m and guards — where the batch-of-one
   // call charges it, before its kernel. The row the kernel reported failing then throws its error
   // here. An outcome is taken once.
   take(node: RExpr, m: Meter): Value | undefined {
-    for (const slot of this.slots) {
-      if (slot.node !== node) continue;
-      if (slot.disabled) return undefined;
-      const i = this.row - slot.base;
-      if (i < 0 || i >= slot.valid) return undefined;
-      const b = slot.member[i]!;
-      if (b < 0) return undefined;
-      slot.member[i] = -1;
-      const settled = b < slot.results.length;
-      if (!settled && !(b === slot.results.length && slot.failure !== null)) return undefined;
-      if (b < slot.sizes.length) {
-        m.charge(slot.sizes[b]!);
-        m.guard();
-      }
-      // A prepared call's prepare is charged at its first kernel call, where the batch-of-one call
-      // charges it (a call whose prepare failed is never prefetched).
-      const prep = slot.node.info?.prep ?? null;
-      if (prep !== null) prep.settle(m);
-      if (settled) return slot.results[b];
-      throw slot.failure!.error;
+    const slot = this.readySlot(node);
+    if (!slot) return undefined;
+    const i = this.row - slot.base;
+    const b = slot.member[i]!;
+    slot.member[i] = -1;
+    if (b < slot.sizes.length) {
+      m.charge(slot.sizes[b]!);
+      m.guard();
     }
-    return undefined;
+    // A prepared call's prepare is charged at its first kernel call, where the batch-of-one call
+    // charges it (a call whose prepare failed is never prefetched).
+    const prep = slot.node.info?.prep ?? null;
+    if (prep !== null) prep.settle(m);
+    if (b < slot.results.length) return slot.results[b];
+    throw slot.failure!.error;
   }
 
   // Prefetch one slot's chunk starting at site row `start`. The kernel runs under a speculative
@@ -242,7 +270,7 @@ export class HostBatch {
   private prefetch(
     slot: Slot,
     start: number,
-    rows: Row[],
+    rows: Row[] | ColumnAt,
     end: number,
     env: EvalEnv,
     meter: Meter,
@@ -251,7 +279,8 @@ export class HostBatch {
     const call = slot.node;
     const hf = call.fn;
     const strict = call.strict;
-    let n = Math.min(end - start, HOST_BATCH_ROWS);
+    const column = typeof rows === "function" ? rows : null;
+    let n = Math.min(end - start, column ? FOLD_BATCH_ROWS : HOST_BATCH_ROWS);
     // Every replayed row charges at least the declared cost, so the kernel never runs on more rows
     // than the remaining budget could pay for, plus the one that trips it (§4.2.1).
     if (headroom !== undefined && hf.cost > 0n) {
@@ -272,25 +301,25 @@ export class HostBatch {
     const sizes = slot.sizes;
     sizes.length = 0;
     const scratch = new Meter();
+    const empty: Row = [];
     let batchRows = 0;
     for (let k = 0; k < n; k++) {
       member[k] = -1;
-      const row = rows[start + k]!;
+      const row = typeof rows === "function" ? empty : rows[start + k]!;
       let ok = true;
       for (let j = 0; j < call.args.length; j++) {
         const a = call.args[j]!;
-        if (unfetchedArg(a, row, env)) {
-          ok = false;
-          break;
-        }
-        let v: Value;
+        let v: Value | undefined;
         try {
-          v = evalExpr(a, row, env, scratch);
+          if (column && a.kind === "column") v = column(start + k, a.index);
+          else if (!unfetchedArg(a, row, env)) v = evalExpr(a, row, env, scratch);
         } catch {
+          // A later column decode can fail. Let its actual evaluation
+          // report the error if the row passes WHERE and reaches this call.
           ok = false;
           break;
         }
-        if (strict && v.kind === "null") {
+        if (!v || v.kind === "unfetched" || (strict && v.kind === "null")) {
           ok = false;
           break;
         }

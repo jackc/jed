@@ -136,9 +136,20 @@ func collectHostCalls(e *rExpr, ext *hostRegistry, slots []hostBatchSlot) []host
 // newHostBatch returns the batch for a site that evaluates every expression of exprs once per row,
 // or nil when no call in them is eligible (§4.2.1).
 func newHostBatch(exprs []*rExpr, ext *hostRegistry) *hostBatch {
+	return newFoldBatch(exprs, nil, ext)
+}
+
+// A direct fold evaluates its keys and operands at the same row. Collect
+// both sets without constructing an extra expression list for the scan.
+func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry) *hostBatch {
 	var slots []hostBatchSlot
 	for _, e := range exprs {
 		slots = collectHostCalls(e, ext, slots)
+	}
+	for i := range specs {
+		if op := specs[i].operand; op != nil {
+			slots = collectHostCalls(op, ext, slots)
+		}
 	}
 	if len(slots) == 0 {
 		return nil
@@ -150,6 +161,12 @@ func newHostBatch(exprs []*rExpr, ext *hostRegistry) *hostBatch {
 // chunk starting at i over rows[i:end] (at most hostBatchRows rows, further capped by the meter's
 // headroom).
 func (b *hostBatch) setRow(i int, rows []storedRow, end int, env *evalEnv, meter *costMeter) {
+	b.setInput(i, rows, nil, end, env, meter)
+}
+
+// One of rows and leaf supplies the arguments. A direct fold already
+// holds the leaf and does not need to construct a row buffer.
+func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env *evalEnv, meter *costMeter) {
 	b.row = i
 	for k := range b.slots {
 		slot := &b.slots[k]
@@ -158,7 +175,7 @@ func (b *hostBatch) setRow(i int, rows []storedRow, end int, env *evalEnv, meter
 		}
 		if i < slot.base || i >= slot.base+slot.valid {
 			headroom, metered := meter.headroom()
-			slot.prefetch(i, rows, end, env, &b.scratch, meter, headroom, metered)
+			slot.prefetch(i, rows, leaf, end, env, &b.scratch, meter, headroom, metered)
 		}
 	}
 }
@@ -174,47 +191,75 @@ func (b *hostBatch) reset() {
 	}
 }
 
-// take returns the prefetched outcome of call node `node` for the current row — the kernel's value or
-// the error it reported for this row — with ok=true and the row's size-scaled argument charge, or
-// ok=false when the batch cannot answer it (the caller then calls the kernel for this row alone). A
-// hit proves the row's arguments are trivially evaluable, and non-NULL for a strict call. nil-safe
-// (a site with no batch).
-func (b *hostBatch) take(node *rExpr) (v Value, ok bool, size int64, err error) {
+// A hit proves that the row's arguments were available and, for strict
+// calls, non-NULL. The direct fold can skip their second decode.
+func (b *hostBatch) ready(node *rExpr) *hostBatchSlot {
 	if b == nil {
-		return Value{}, false, 0, nil
+		return nil
 	}
 	for k := range b.slots {
 		slot := &b.slots[k]
 		if slot.node != node {
 			continue
 		}
-		if slot.disabled {
-			return Value{}, false, 0, nil
-		}
 		i := b.row - slot.base
-		if i < 0 || i >= len(slot.member) || slot.member[i] < 0 {
-			return Value{}, false, 0, nil
+		if !slot.disabled && i >= 0 && i < slot.valid && slot.member[i] >= 0 {
+			return slot
 		}
-		m := int(slot.member[i])
-		slot.member[i] = -1
-		if m < len(slot.sizes) {
-			size = slot.sizes[m]
-		}
-		if m < len(slot.results) {
-			return slot.results[m], true, size, nil
-		}
-		if m == len(slot.results) && slot.err != nil {
-			return Value{}, true, size, slot.err
-		}
-		return Value{}, false, 0, nil // a batch row after the one that failed: never computed
+		return nil
 	}
-	return Value{}, false, 0, nil
+	return nil
+}
+
+// take returns the prefetched value or prefix error with its size-scaled
+// argument charge. A miss calls the kernel for just this row.
+func (b *hostBatch) take(node *rExpr) (v Value, ok bool, size int64, err error) {
+	slot := b.ready(node)
+	if slot == nil {
+		return Value{}, false, 0, nil
+	}
+	i := b.row - slot.base
+	m := int(slot.member[i])
+	slot.member[i] = -1
+	if m < len(slot.sizes) {
+		size = slot.sizes[m]
+	}
+	if m < len(slot.results) {
+		return slot.results[m], true, size, nil
+	}
+	return Value{}, true, size, slot.err
+}
+
+// Only read fixed slots and bare, already resident strings. Leave lazy
+// bodies, out-of-line values and any decode error to ordered evaluation.
+func prefetchLeafArg(n *pnode, i, c int) (Value, bool) {
+	p, at := n.stored(i)
+	if p == nil {
+		v := n.vals[at][c]
+		return v, v.kind != valUnfetched
+	}
+	r := &p.dirs.regions[c]
+	if r.width > 0 {
+		v, err := p.fixedAt(r, c, at)
+		return v, err == nil
+	}
+	if r.lazy == nil && stringPayload(p.colTypes[c]) {
+		span, ok := p.valueSpan(c, at, nil)
+		if !ok {
+			return NullValue(), true
+		}
+		if len(span) > 0 && span[0] == tagInlineBare {
+			v, err := valueFromPayload(p.colTypes[c], span[1:])
+			return v, err == nil
+		}
+	}
+	return Value{}, false
 }
 
 // prefetch fills this slot's chunk starting at site row start. The kernel runs under a speculative
 // context whose cancellation check reads meter; a call that uses the context otherwise disables the
 // slot (hostBatchSlot.disabled).
-func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, end int, env *evalEnv, scratch, meter *costMeter, headroom int64, metered bool) {
+func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, end int, env *evalEnv, scratch, meter *costMeter, headroom int64, metered bool) {
 	call := slot.node
 	hf := call.hostEntry(env.exec.session.env.hosts)
 	strict := call.hostStrict(hf)
@@ -246,16 +291,23 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, end int, env *e
 	batchRows := 0
 	slot.sizes = slot.sizes[:0]
 rows:
-	for k, row := range rows[start : start+n] {
+	for k := range n {
+		var row storedRow
+		if leaf == nil {
+			row = rows[start+k]
+		}
 		slot.member[k] = -1
 		for j, a := range call.sargs {
-			unfetched := unfetchedArg(a, row, env)
 			var v Value
-			var err error
-			if !unfetched {
+			var available bool
+			if leaf != nil && a.kind == reColumn {
+				v, available = prefetchLeafArg(leaf, start+k, a.index)
+			} else if !unfetchedArg(a, row, env) {
+				var err error
 				v, err = a.eval(row, env, scratch)
+				available = err == nil
 			}
-			if unfetched || err != nil || (strict && v.kind == ValNull) {
+			if !available || (strict && v.kind == ValNull) {
 				for jj := range j { // drop this row's arguments already gathered
 					cols[jj] = cols[jj][:batchRows]
 				}

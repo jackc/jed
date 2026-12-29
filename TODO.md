@@ -558,6 +558,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Host scalar functions.** → [extensibility.md §4.2](spec/design/extensibility.md)
   - [x] Share integer expression, reduction, grouping and stored-length paths with
     compatible engine-kernel registrations. Check parity with `mise run bench:kernel_pairs`.
+  - [x] Prefetch batch and lane callbacks in direct aggregate scans and accept
+    grouping keys with class equality over registered Boolean, floating-point,
+    decimal, fixed and variable byte layouts. See [memory.md §5.4](spec/design/memory.md).
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
     `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments

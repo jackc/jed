@@ -732,6 +732,20 @@ export function byteGroupColumn(
   );
 }
 
+// Direct folds retain the original host value and compare its carrier.
+// A custom key would require the registration's equality rules.
+export function hostGroupColumn(ct: ColType | undefined): boolean {
+  if (byteGroupColumn(ct)) return true;
+  if (ct?.kind !== "scalar" || !ct.host) return false;
+  const h = ct.host;
+  return (
+    !h.inline &&
+    h.comparable &&
+    !h.customKey &&
+    (h.isBool || h.cls === "float32" || h.cls === "float64" || h.cls === "decimal")
+  );
+}
+
 // hostColType is a host type's storage type: its class's carrier scalar for every byte rule
 // (host-types.md §8) — i16/i32/i64, the bytes carrier for bytes(n) (its width read from the entry
 // wherever a width is taken, hostBytesWidth), the varbytes carrier for varbytes — with the entry the

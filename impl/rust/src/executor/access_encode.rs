@@ -9782,22 +9782,14 @@ pub(crate) fn vectorized_project_eligible(plan: &SelectPlan) -> bool {
         .all(|p| matches!(p, RExpr::Column(_)))
 }
 
-/// Whether one aggregate is a specialized numeric kernel the vectorized aggregate path folds: a plain
-/// (non-DISTINCT, non-FILTER, non-ordered-set, non-hypothetical) `COUNT(*)` / `COUNT(col)` /
-/// `SUM(col)` / `AVG(col)` over an integer, decimal, or float column / `MIN(col)` / `MAX(col)` whose
-/// operand (where it has one) is a bare column reference; `MIN`/`MAX` fold ANY type through
-/// `value_cmp`. Reusing the shared [`Acc::fold`] keeps the fold byte-identical to the scalar path
-/// (the scalar grouped path folds through the same `Acc::fold`), so only the group/scan machinery
-/// differs.
-///
-/// The decimal folds (`SUM(i64|decimal)`, `AVG` over an integer or decimal) charge `decimal_work`
-/// that depends on the running sum (cost.md §3). That charge is made inside `Acc::fold`, and each
-/// accumulator here sees its group's survivors in scan order exactly as on the scalar path, so every
-/// fold meets the same running sum and charges the same amount; only the interleaving with the other
-/// charges differs, which no total observes (the caller gates to the unmetered lane). The fold
-/// raises no data error — the running sum is uncapped and the cap is checked at finalize
-/// (decimal.md §2) — so there is no error whose position among the rows could differ either.
+/// Inline producers lack the direct scan's host-call batching site (memory.md §5.4).
 pub(crate) fn vectorized_spec_eligible(spec: &AggSpec) -> bool {
+    direct_fold_spec(spec) && !spec.operand.as_ref().is_some_and(rexpr_calls_host_callback)
+}
+
+/// The direct fold can prefetch eligible host calls in bounded windows.
+/// Accumulators see survivors in scan order, including decimal running-sum charges.
+pub(crate) fn direct_fold_spec(spec: &AggSpec) -> bool {
     if spec.distinct
         || spec.filter.is_some()
         || spec.osa.is_some()
@@ -9815,15 +9807,7 @@ pub(crate) fn vectorized_spec_eligible(spec: &AggSpec) -> bool {
         | AggPlan::SumFloat(_)
         | AggPlan::AvgFloat(_)
         | AggPlan::Min
-        | AggPlan::Max => match &spec.operand {
-            Some(RExpr::Column(_)) => true,
-            // An expression operand (memory.md §5.4): evaluated per survivor, and safe to discard
-            // so a run that raises can be replaced by the row path (cost.md §6.1). An operand that
-            // calls host code keeps the row path, where an aggregate operand is a host batching
-            // site (extensibility.md §4.2.1); the lane would call its kernel one survivor at a time.
-            Some(e) => discard_safe(e) && !rexpr_calls_host_callback(e),
-            None => false,
-        },
+        | AggPlan::Max => spec.operand.as_ref().is_some_and(discard_safe),
         _ => false,
     }
 }

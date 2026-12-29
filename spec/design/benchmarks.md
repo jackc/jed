@@ -99,15 +99,27 @@ empty strings. `binary_length_filter` compares bytes and bits in the
 same conjunction. Check filter and scan costs separately in native
 profiles. Keep integer and ordinary text predicates as controls.
 
-### Registered engine kernels
+### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine
 kernel on the same inputs. Include ordinary SQL, a second spelling over
 built-in types and a registration over an integer-class host type. Check
 answers, estimates and actual costs across spellings and cores. Capture
 execution paths outside the timed runs and compare the labels within
-each core against its built-in control. Grouped queries use
-order-independent checksums. All cases run with both cost budgets and
+each core against its built-in control.
+
+The callback cases calculate the same integer function with SQL, a row
+callback, a batch callback and a lane callback. Exercise whole-table,
+grouped and filtered reductions, and grouping on callback results. Use
+the declared costs for each implementation. Only registrations with the
+same declarations and representation should have equal costs. Check the
+direct fold path independently of the callback ABI. Layout cases use
+equivalent partitions over network addresses, fixed and variable bytes,
+Boolean, floating-point and decimal values. Compare each layout to its
+own previous timing as well as its paired control. A direct column and
+a function that constructs a new key need different work.
+
+Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.
 

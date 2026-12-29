@@ -1,0 +1,166 @@
+# Jed's layouts extension supplies observable batch, lane and context
+# behavior. These registrations have no PostgreSQL counterpart.
+# requires: host.types, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
+# load-extension: layouts
+
+statement ok
+CREATE TABLE measures(id i32 PRIMARY KEY, k i32, v i64, f flag, h hex8, t label)
+
+statement ok
+INSERT INTO measures SELECT g,g%2,(g%4)::i64,CASE WHEN g%2=0 THEN 'yes'::flag ELSE 'no'::flag END, '0102030405060708'::hex8,'Ab'::label FROM generate_series(1,1024) g
+
+statement ok
+INSERT INTO measures VALUES (1025,1,NULL,NULL,NULL,NULL),(1026,2,9223372036854775807,'yes','1111111111111111','rejected'),(1027,1,7,'no','0102030405060708','Ab')
+
+# Each callback has its own slot. After the rejected overflow the last
+# survivor must start a new batch for that call. Strict NULLs skip it.
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query TTITIT nosort
+SELECT lane_flag_not(f),lane_flip(h),count(*),sum(lane_scale(v,k)),count(lane_tag(t,true)),sum(ctx_burn(v)) FROM measures WHERE k<2 GROUP BY lane_flag_not(f),lane_flip(h) ORDER BY lane_flag_not(f),lane_flip(h)
+----
+no
+0807060504030201
+512
+0
+512
+512
+yes
+0807060504030201
+513
+1031
+513
+1031
+NULL
+NULL
+1
+NULL
+0
+NULL
+
+# max_cost: 20000
+query TI nosort
+SELECT sum(lane_scale(v,k)),count(lane_scale(v,k)) FROM measures WHERE k<2
+----
+1031
+1025
+
+# max_cost: 20000
+query TI nosort
+SELECT lane_tag(t,true),count(*) FROM measures GROUP BY lane_tag(t,true) ORDER BY lane_tag(t,true)
+----
+AB
+1025
+REJECTED
+1
+NULL
+1
+
+# The conditional expression never evaluates the overflow. Check the
+# first live error both as an operand and as a computed key.
+# max_cost: 20000
+query T nosort
+SELECT sum(CASE WHEN k<2 THEN lane_scale(v,k) ELSE 0::i64 END) FROM measures
+----
+1031
+
+statement error 22003 lane_scale out of range
+SELECT sum(lane_scale(v,k)) FROM measures
+
+statement error 22003 lane_scale out of range
+SELECT count(*) FROM measures GROUP BY lane_scale(v,k)
+
+# A context charge belongs to the actual call even on a prefetched site.
+# max_cost: 4000
+statement error 54P01
+SELECT sum(ctx_burn(v)) FROM measures WHERE k<2
+
+# The first representative determines spelling. Class equality combines
+# opposite signed zeros, both NaNs and decimal values with different scales.
+statement ok
+CREATE TABLE samples(id i32 PRIMARY KEY, c celsius, k kelvin, m money2, f flag, o ord64)
+
+statement ok
+INSERT INTO samples VALUES (1,'-0','NaN','1.50','no',NULL),(2,'0','NaN','1.5','no','#0'),(3,'5','0','2','yes','#1'),(4,'5','-0','2.00','yes','#1'),(5,NULL,NULL,NULL,NULL,NULL)
+
+# max_cost: 1000
+query TTTTI nosort
+SELECT c,k,m,f,count(*) FROM samples GROUP BY c,k,m,f ORDER BY c
+----
+-0C
+NaN
+1.50
+no
+2
+5C
+0
+2
+yes
+2
+NULL
+NULL
+NULL
+NULL
+1
+
+# max_cost: 1000
+query TI nosort
+SELECT k,count(*) FROM samples GROUP BY k ORDER BY k
+----
+0
+2
+NaN
+2
+NULL
+1
+
+# max_cost: 1000
+query TI nosort
+SELECT m,count(*) FROM samples GROUP BY m ORDER BY m
+----
+1.50
+2
+2
+2
+NULL
+1
+
+# CALLED ON NULL INPUT. Merging a NULL with #0 is callback semantics.
+# max_cost: 1000
+query TI nosort
+SELECT ord_or_zero(o),count(*) FROM samples GROUP BY ord_or_zero(o) ORDER BY ord_or_zero(o)
+----
+#0
+3
+#1
+2
+
+# A bare input, a lazy body and a NULL may share a batch. The byte cost
+# applies once to a reached callback, including multibyte characters.
+statement ok
+CREATE TABLE bodies(id i32 PRIMARY KEY, v text, t label)
+
+statement ok
+INSERT INTO bodies VALUES (1,'é','Ab'),(2,repeat('漢',8192),repeat('a',8192)::label),(3,NULL,NULL),(4,'test','aB')
+
+# max_cost: 200000
+query TI nosort
+SELECT sum(sized_len(v)),count(lane_tag(t,true)) FROM bodies
+----
+24582
+3
+
+# max_cost: 200000
+query II nosort
+SELECT count(*),sum(id) FROM bodies GROUP BY lane_tag(t,true) ORDER BY sum(id)
+----
+1
+2
+1
+3
+2
+5
+
+# max_cost: 1000
+statement error 54P01
+SELECT sum(sized_len(v)) FROM bodies

@@ -1025,7 +1025,7 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 	}
 	r.operands = make([]colType, len(p.aggSpecs))
 	for j, spec := range p.aggSpecs {
-		if !vectorizedSpecEligible(&spec) {
+		if !vectorizedSpecEligible(&spec, false) {
 			return false
 		}
 		r.cost += costs.AggregateAccumulate

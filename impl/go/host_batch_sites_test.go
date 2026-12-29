@@ -73,6 +73,33 @@ func TestHostBatchMutationAndBufferSitesMatchRowKernel(t *testing.T) {
 	}
 }
 
+// The corpus checks the answer. Only the host can tell whether the
+// direct fold retained batching under both limits, including across a
+// prefetched error whose row the predicate rejects.
+func TestHostBatchDirectFold(t *testing.T) {
+	t.Parallel()
+	for _, sql := range []string{
+		"SELECT sum(host_twice(a)) FROM t WHERE id <> 57",
+		"SELECT count(*) FROM t WHERE id <> 57 GROUP BY host_twice(a) ORDER BY 1",
+		"SELECT sum(host_twice(a) + 1) FROM t WHERE id <> 57 GROUP BY id % 4 ORDER BY 1",
+	} {
+		calls := &hostCalls{}
+		batched := batchDB(t, twiceBatched(calls, VolatilityImmutable, 57), 1600)
+		single := batchDB(t, twiceRow(&hostCalls{}, 57), 1600)
+		for _, s := range []*Session{batched, single} {
+			s.setMaxCostRaw(100_000)
+			s.setLifetimeMaxCostRaw(200_000)
+		}
+		b, r := batchRun(batched, sql), batchRun(single, sql)
+		if strings.HasPrefix(b, "error") || b != r {
+			t.Fatalf("%s: batched %.200s, single %.200s", sql, b, r)
+		}
+		if n := largest(calls.get()); n <= 1 || n > typedBatchRows {
+			t.Fatalf("%s: largest batch %d, want 2..%d", sql, n, typedBatchRows)
+		}
+	}
+}
+
 func TestHostBatchMutationSitesRaiseAtTheScalarRow(t *testing.T) {
 	t.Parallel()
 	// The kernel refuses a = 57 (row 57). With an earlier per-row error in the same evaluation

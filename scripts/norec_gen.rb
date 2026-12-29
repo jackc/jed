@@ -5739,6 +5739,45 @@ end
 
 def host_inet_lit(v) = "'#{host_inet_text(v)}'::inet"
 
+# Compute network and broadcast independently, including partial bytes.
+# A stored prefix and either computed key must produce identical partitions.
+def gen_network_fold(seed)
+  rng = Random.new(seed)
+  out = header(seed, %w[host.types ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
+                        query.select query.where_eq query.aggregates query.order_by query.order_by_expr
+                        query.group_by query.group_by_expr cast.explicit cast.string_literal types.i32
+                        resource.cost_limit], "network callbacks as direct grouping keys")
+  out.insert(-2, "# load-extension: inet")
+  stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, a inet, prefix cidr, last_addr inet)")
+  rows = []
+  [32, 128].each do |width|
+    [0, 1, 7, 8, width / 2, width - 1, width, rng.rand(0..width)].each do |bits|
+      suffix = (1 << (width - bits)) - 1
+      net = rng.rand(1 << width) & ~suffix
+      rng.rand(3..12).times do
+        addr = net | rng.rand(suffix + 1)
+        rows << [[width, addr, bits], [width, net, bits], [width, net | suffix, bits]]
+      end
+    end
+  end
+  rows.shuffle!(random: rng)
+  ids = rows.each_index.to_a
+  ids.each_slice(64) do |chunk|
+    tuples = chunk.map do |i|
+      a, prefix, last = rows[i]
+      "(#{i},#{host_inet_lit(a)},'#{host_inet_text(prefix)}'::cidr,#{host_inet_lit(last)})"
+    end
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(',')}")
+  end
+  q(out, "I", "SELECT count(*) FROM t WHERE network(a)=prefix AND broadcast(a)=last_addr", [rows.size.to_s])
+  expected = ids.group_by { |i| rows[i][1] }.values.flat_map { |group| [group.min.to_s, group.size.to_s, group.sum.to_s] }
+  %w[prefix network(a) broadcast(a)].each do |key|
+    out << "# max_cost: 50000"
+    q(out, "III", "SELECT min(id),count(*),sum(id) FROM t GROUP BY #{key} ORDER BY min(id)", expected)
+  end
+  out.join("\n") + "\n"
+end
+
 # --- scenario: host-typed key bounds (indexes.md §5.1, host-types.md §4) ---------------------------
 # An inet PRIMARY KEY k, a secondary B-tree index on the inet column a, and a composite PK (g, k)
 # seek like a bytea key; `k + 0` (inet + i64 → inet, the same value) is a host-operator call the bound
@@ -9336,6 +9375,45 @@ def gen_leaf_relation(seed)
   out.join("\n") + "\n"
 end
 
+# The FILTER form stays on the ordinary aggregate path. Compare it with
+# a direct fold and an independent arithmetic expression. Vary callback
+# NULLs and survivors across several 256-row windows.
+def gen_host_fold(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
+           query.select query.group_by query.group_by_expr query.where_eq query.order_by
+           query.order_by_expr query.aggregates query.aggregate_filter expr.arithmetic
+           host.types host.lane_kernels types.i32 types.i64 types.boolean types.decimal
+           null.three_valued resource.cost_limit resource.query_memory]
+  out = header(seed, req, "host kernels over surviving rows in a direct fold")
+  out.insert(-2, "# load-extension: layouts")
+  stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64, f flag, keep bool)")
+  rows = Array.new(820) do |i|
+    [i, rng.rand(-5..5), rng.rand(6).zero? ? nil : rng.rand(-100..100),
+     [false, true, nil].sample(random: rng), rng.rand(3).positive?]
+  end
+  rows.each_slice(128) do |batch|
+    tuples = batch.map do |i, k, v, flag, keep|
+      f = flag.nil? ? "NULL" : flag ? "'yes'" : "'no'"
+      "(#{i},#{k},#{v || 'NULL'},#{f},#{keep})"
+    end
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(',')}")
+  end
+  expected = [true, false, nil].flat_map do |flag|
+    members = rows.select { |r| r[4] && r[3] == flag }
+    next [] if members.empty?
+    products = members.filter_map { |_, k, v, *| k * v if v }
+    key = flag.nil? ? "NULL" : flag ? "no" : "yes"
+    [key, members.size.to_s, products.empty? ? "NULL" : products.sum.to_s]
+  end
+  ["sum(lane_scale(v,k))", "sum(lane_scale(v,k)) FILTER (WHERE TRUE)", "sum(v*k)"].each do |expr|
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "TIT", "SELECT lane_flag_not(f),count(*),#{expr} FROM t WHERE keep " \
+      "GROUP BY lane_flag_not(f) ORDER BY lane_flag_not(f)", expected)
+  end
+  out.join("\n") + "\n"
+end
+
 # Compare a built-in spelling, a registered alias and a host carrier
 # against a FILTER aggregate and the original integers. Include values
 # outside the exact Number range as well as all-NULL groups.
@@ -12212,6 +12290,8 @@ SCENARIOS = {
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_typed" => method(:gen_leaf_typed),
   "registered_kernel" => method(:gen_registered_kernel),
+  "host_fold" => method(:gen_host_fold),
+  "network_fold" => method(:gen_network_fold),
   "leaf_pipeline_chain" => method(:gen_leaf_pipeline_chain),
   "leaf_pipeline_group" => method(:gen_leaf_pipeline_group),
   "leaf_pipeline_aggregate" => method(:gen_leaf_pipeline_aggregate),

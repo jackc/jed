@@ -461,20 +461,22 @@ return with more results than rows, or an error after answering every row, names
 raises at the batch's first row. Each result is still checked against the declared type (`22000`
 wrong kind, `22003` integer out of the declared width — §4.2, as for a single-row kernel).
 
-**How the engine calls it — speculative batch, scalar replay.** Batching must not move the cost
-abort row, the error row, or any result (§4.2: "error ordering must be identical to scalar"). So the
-observable evaluation **stays the row-at-a-time evaluation**, unchanged: for every row, the call node
-charges the declared cost, guards, evaluates every argument, yields NULL for a NULL one, and type-checks the
-result, at exactly the points it always did. What changes is only *where the result comes from*.
-Before an evaluation site evaluates an expression over a row of a chunk it holds, it **prefetches**:
-for each eligible call node not yet covered at that row, it gathers the argument columns of the chunk
-from that row on, calls the kernel once, and caches the per-row outcome (result, or the error at the
-reported row). Replay then takes row `i`'s outcome from the cache instead of calling the kernel. A
-row past a reported error starts a new chunk at that row (the error row itself is answered by the
-error); a row whose argument the prefetch could not read (below) falls back to a batch-of-one call.
-Rows, cost, abort points, and errors are therefore identical to batch-of-one **by construction**,
-metered or not — unlike the columnar lanes (packed-leaf.md §11), batching needs no unmetered gate. A
-call node is eligible when:
+**Speculative batch and ordered consumption.** Before an evaluation
+site reaches an eligible call, it can gather available arguments from
+a bounded chunk, invoke the kernel once, and cache the outcomes through
+the first reported failure. When evaluation reaches a call, it takes
+that row's outcome, preserving SQL error order and strictness. If the
+row is skipped, its outcome has no effect. A row past a reported error
+starts a new chunk. A missing argument or a disabled prefetch slot
+leaves the call to ordinary evaluation.
+
+Charge the declared work and any size-scaled cost for each reached call,
+check the result type, and honor context use as for a single-row call.
+Prefetch works with both cost ceilings. The enclosing operator keeps
+its deterministic checkpoints ([cost.md §6](cost.md)). Never repeat
+work solely to determine which earlier charge crossed a ceiling.
+
+A call node is eligible when:
 
 1. its function was registered with a **batch kernel** and is **not `volatile`**, and no earlier
    prefetch of the node in this statement used its context (§4.2.4 *Speculation*). A single-row
@@ -494,8 +496,8 @@ call node is eligible when:
    raise — so that row is not prefetched and replay evaluates its arguments and calls the kernel for
    it alone, after resolving it at the usual point;
 3. it is evaluated **unconditionally, once per row**, at the site — reached from a root of the
-   evaluated expression list (a projection item, an assigned value, an aggregate operand, or the
-   `WHERE` predicate at a site that filters)
+   evaluated expression list (a projection item, an assigned value, an aggregate operand,
+   a direct fold's grouping expression, or the `WHERE` predicate at a site that filters)
    only through nodes that evaluate every operand: a cast, unary minus, `NOT`, `IS [NOT] NULL`, an
    arithmetic operator, or a comparison. A call beneath `CASE`/`COALESCE`/`NULLIF`/`AND`/`OR`, another
    function's arguments, or inside a subquery stays batch-of-one. (A failing *earlier* operand ends
@@ -568,6 +570,18 @@ allocation choice, invisible to rows, cost, and errors.
   combined rows, once they are all read (the residual after pushdown, planner.md §3.2);
 - **aggregate operands** on the grouped path: the operand of every aggregate without a `FILTER`,
   over the post-`WHERE` rows, prefetched afresh for each grouping set;
+- **aggregate operands and computed grouping keys in a direct base-table
+  fold** ([memory.md §5.4](memory.md)). Start on a surviving row and
+  prefetch eligible calls within a bounded window of the current leaf,
+  at most 256 rows and subject to the same remaining-budget cap. A later
+  row can still fail `WHERE`. A speculative result or error only takes
+  effect when evaluation reaches that call. Gather only already available
+  arguments, without forcing lazy reads, and retire the window before
+  reusing storage or changing scans. Never use a batch outcome to skip
+  charging a call, bypass result checks or suppress use of its context.
+  Nonvolatile row callbacks may run in this fold on the ordinary
+  per-survivor schedule. Volatile calls keep their original execution
+  path. Bound scratch independently of the number of input rows;
 - the **per-value cast loops**: a registered cast applied to a column of `INSERT … SELECT` rows on
   storing, the element-wise host cast of an array (§5.1 of host-types.md), and the conversion of a
   membership subquery's values (host-types.md §5.2). Each is one function over a run of values in

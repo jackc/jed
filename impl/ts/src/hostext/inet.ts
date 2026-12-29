@@ -26,7 +26,7 @@ import {
   decode,
   FAMILY_V4,
   FAMILY_V6,
-  maskBytes,
+  writePrefix,
   netNtop,
   netPtonV4,
 } from "./inet_addr.ts";
@@ -146,14 +146,12 @@ const encoder = new TextEncoder();
 function input(text: string, isCidr: boolean): Uint8Array {
   const typ = isCidr ? "cidr" : "inet";
   const src = new Cstr(encoder.encode(text));
-  const a = new Addr();
+  const a = new Addr(text.includes(":") ? FAMILY_V6 : FAMILY_V4);
   let bits: number;
-  if (text.includes(":")) {
-    a.family = FAMILY_V6;
+  if (a.family === FAMILY_V6) {
     bits = cidrPtonV6(src, a.ip);
   } else {
-    a.family = FAMILY_V4;
-    bits = isCidr ? cidrPtonV4(src, a.ip.subarray(0, 4)) : netPtonV4(src, a.ip.subarray(0, 4));
+    bits = isCidr ? cidrPtonV4(src, a.ip) : netPtonV4(src, a.ip);
   }
   if (bits < 0 || bits > a.maxbits()) {
     throw new EngineError(
@@ -161,7 +159,7 @@ function input(text: string, isCidr: boolean): Uint8Array {
       `invalid input syntax for type ${typ}: "${text}"`,
     );
   }
-  if (isCidr && !addressOK(a.bytes(), bits)) {
+  if (isCidr && !addressOK(a.ip, bits)) {
     const err = new EngineError("invalid_text_representation", `invalid cidr value: "${text}"`);
     err.detail = "Value has bits set to right of mask.";
     throw err;
@@ -174,7 +172,7 @@ function input(text: string, isCidr: boolean): Uint8Array {
 function output(body: Uint8Array, isCidr: boolean): string {
   const a = decode(body);
   if (a === null) return "";
-  let s = netNtop(a.family, a.bytes(), a.bits);
+  let s = netNtop(a.family, a.ip, a.bits);
   if (isCidr && !s.includes("/")) s += `/${a.bits}`;
   return s;
 }
@@ -188,7 +186,7 @@ function output(body: Uint8Array, isCidr: boolean): string {
 function leafKey(body: Uint8Array): Uint8Array {
   const a = decode(body);
   if (a === null) return new Uint8Array([0, 0]);
-  return boundOf(a.family, a.bits, a.bytes());
+  return boundOf(a.family, a.bits, a.ip);
 }
 
 function boundOf(family: number, bits: number, ip: Uint8Array): Uint8Array {
@@ -196,7 +194,7 @@ function boundOf(family: number, bits: number, ip: Uint8Array): Uint8Array {
   const out = new Uint8Array(2 + n);
   out[0] = family;
   out[1] = bits;
-  out.set(maskBytes(ip.subarray(0, n), bits), 2);
+  writePrefix(out, 2, ip, bits);
   return out;
 }
 
@@ -228,7 +226,7 @@ function consistent(bound: Uint8Array, _symbol: string, query: Value): boolean {
   if (q === null) return true;
   if (bound[0] !== q.family) return false;
   const n = Math.min(bound[1]!, q.bits);
-  return bitncmp(padded(bound.subarray(2), n), q.bytes(), n) === 0;
+  return bitncmp(padded(bound.subarray(2), n), q.ip, n) === 0;
 }
 
 // ---- functions ----------------------------------------------------------------------------------
@@ -240,7 +238,7 @@ type Fn = { name: string; args: string[]; result: string; kernel: HostKernel };
 
 // arg decodes a host argument (always a well-formed inet or cidr body).
 function arg(v: Value): Addr {
-  return (v.kind === "host" && v.body !== undefined ? decode(v.body) : null) ?? new Addr();
+  return (v.kind === "host" && v.body !== undefined ? decode(v.body) : null) ?? new Addr(0);
 }
 
 // intArg reads an integer argument.
@@ -264,10 +262,9 @@ function boolOp(f: (a: Addr, b: Addr) => boolean): HostKernel {
 
 // setMasklen is cidr_set_masklen_internal: the address masked to bits.
 function setMasklen(a: Addr, bits: number): Addr {
-  const d = new Addr();
-  d.family = a.family;
+  const d = new Addr(a.family);
   d.bits = bits;
-  d.ip.set(maskBytes(a.bytes(), bits));
+  writePrefix(d.ip, 0, a.ip, bits);
   return d;
 }
 
@@ -325,14 +322,12 @@ function functions(): Fn[] {
     const cidr = t === "cidr";
     add("abbrev", [t], "text", (_ctx, args) => {
       const a = arg(args[0]!);
-      return textValue(
-        cidr ? cidrNtop(a.family, a.bytes(), a.bits) : netNtop(a.family, a.bytes(), a.bits),
-      );
+      return textValue(cidr ? cidrNtop(a.family, a.ip, a.bits) : netNtop(a.family, a.ip, a.bits));
     });
     // text: network_show — the whole address, always with /bits.
     add("text", [t], "text", (_ctx, args) => {
       const a = arg(args[0]!);
-      return textValue(`${netNtop(a.family, a.bytes(), a.maxbits())}/${a.bits}`);
+      return textValue(`${netNtop(a.family, a.ip, a.maxbits())}/${a.bits}`);
     });
     add("set_masklen", [t, "i32"], t, (_ctx, args) => {
       const a = arg(args[0]!);
@@ -370,12 +365,11 @@ function functions(): Fn[] {
   // host: the whole address, never a mask.
   add("host", ["inet"], "text", (_ctx, args) => {
     const a = arg(args[0]!);
-    return textValue(netNtop(a.family, a.bytes(), a.maxbits()));
+    return textValue(netNtop(a.family, a.ip, a.maxbits()));
   });
   add("hostmask", ["inet"], "inet", (_ctx, args) => {
     const a = arg(args[0]!);
-    const d = new Addr();
-    d.family = a.family;
+    const d = new Addr(a.family);
     let bits = a.maxbits() - a.bits;
     for (let k = a.size() - 1; bits > 0; k--) {
       if (bits >= 8) {
@@ -391,8 +385,7 @@ function functions(): Fn[] {
   });
   add("netmask", ["inet"], "inet", (_ctx, args) => {
     const a = arg(args[0]!);
-    const d = new Addr();
-    d.family = a.family;
+    const d = new Addr(a.family);
     let bits = a.bits;
     for (let k = 0; bits > 0; k++) {
       if (bits >= 8) {
@@ -421,7 +414,7 @@ function functions(): Fn[] {
       );
     }
     const n = Math.min(a.bits, b.bits);
-    return hostOf("cidr", setMasklen(a, bitncommon(a.bytes(), b.bytes(), n)));
+    return hostOf("cidr", setMasklen(a, bitncommon(a.ip, b.ip, n)));
   });
   add("inet_same_family", ["inet", "inet"], "bool", (_ctx, args) =>
     boolValue(arg(args[0]!).family === arg(args[1]!).family),
@@ -444,31 +437,31 @@ function functions(): Fn[] {
         "network_sub",
         [l, r],
         "bool",
-        boolOp((a, b) => a.bits > b.bits && bitncmp(a.bytes(), b.bytes(), b.bits) === 0),
+        boolOp((a, b) => a.bits > b.bits && bitncmp(a.ip, b.ip, b.bits) === 0),
       );
       add(
         "network_subeq",
         [l, r],
         "bool",
-        boolOp((a, b) => a.bits >= b.bits && bitncmp(a.bytes(), b.bytes(), b.bits) === 0),
+        boolOp((a, b) => a.bits >= b.bits && bitncmp(a.ip, b.ip, b.bits) === 0),
       );
       add(
         "network_sup",
         [l, r],
         "bool",
-        boolOp((a, b) => a.bits < b.bits && bitncmp(a.bytes(), b.bytes(), a.bits) === 0),
+        boolOp((a, b) => a.bits < b.bits && bitncmp(a.ip, b.ip, a.bits) === 0),
       );
       add(
         "network_supeq",
         [l, r],
         "bool",
-        boolOp((a, b) => a.bits <= b.bits && bitncmp(a.bytes(), b.bytes(), a.bits) === 0),
+        boolOp((a, b) => a.bits <= b.bits && bitncmp(a.ip, b.ip, a.bits) === 0),
       );
       add(
         "network_overlap",
         [l, r],
         "bool",
-        boolOp((a, b) => bitncmp(a.bytes(), b.bytes(), Math.min(a.bits, b.bits)) === 0),
+        boolOp((a, b) => bitncmp(a.ip, b.ip, Math.min(a.bits, b.bits)) === 0),
       );
     }
   }

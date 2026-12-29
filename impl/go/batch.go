@@ -142,13 +142,13 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 				return false
 			}
 			if j := ord - len(store.colTypes); j >= 0 {
-				if j >= len(plan.groupExprs) || !groupLaneResult(plan.groupExprTypes[j]) || !discardSafe(plan.groupExprs[j]) {
+				if j >= len(plan.groupExprs) || !directGroupLaneResult(plan.groupExprTypes[j]) || !discardSafe(plan.groupExprs[j]) {
 					return false
 				}
 				continue
 			}
 			ct := store.colTypes[ord]
-			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafSpanKey(&ct) || leafBool(&ct) || fixedDecimalColumn(&ct) || variableDecimal(&ct)) {
+			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafSpanKey(&ct) || leafBool(&ct) || fixedDecimalColumn(&ct) || variableDecimal(&ct) || directHostGroupKey(ct.Host)) {
 				return false
 			}
 		}
@@ -165,7 +165,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 		return false
 	}
 	for i := range plan.aggSpecs {
-		if !vectorizedSpecEligible(&plan.aggSpecs[i]) {
+		if !vectorizedSpecEligible(&plan.aggSpecs[i], true) {
 			return false
 		}
 	}
@@ -179,7 +179,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 // running-sum-dependent decimal_work, but inside the shared acc.fold, and each accumulator meets its
 // group's survivors in scan order on either path, so every fold charges the same amount; MIN/MAX
 // fold ANY type through valueCmp.
-func vectorizedSpecEligible(spec *aggSpec) bool {
+func vectorizedSpecEligible(spec *aggSpec, direct bool) bool {
 	if spec.distinct || spec.filter != nil || spec.osaFrac != nil || spec.hypo != nil || spec.order != nil {
 		return false
 	}
@@ -189,10 +189,9 @@ func vectorizedSpecEligible(spec *aggSpec) bool {
 	case planCount, planSumInt, planSumDecimal, planAvg, planSumFloat32, planSumFloat64,
 		planAvgFloat32, planAvgFloat64, planMin, planMax:
 		// A bare column, or an expression operand (memory.md §5.4): evaluated per survivor, and safe
-		// to discard so a run that raises can be replaced by the row path (cost.md §6.1). An operand
-		// that calls host code keeps the row path, where an aggregate operand is a host batching site
-		// (extensibility.md §4.2.1); the lane would call its kernel one survivor at a time.
-		return spec.operand != nil && (spec.operand.kind == reColumn || discardSafe(spec.operand) && !callsHost(spec.operand))
+		// to discard on a SQL error (cost.md §6.1). Only direct folds
+		// provide bounded prefetch for host calls (extensibility.md §4.2.1).
+		return spec.operand != nil && (spec.operand.kind == reColumn || discardSafe(spec.operand) && (direct || !callsHost(spec.operand)))
 	default:
 		// Every other plan keeps the row path — a host aggregate among them (extensibility.md §4.2.3:
 		// a statement with one does not take the columnar aggregate lane).
@@ -629,6 +628,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	var foldLive int64
 	filterFailed := false
 	if scan {
+		var batch *hostBatch
+		if exprOps {
+			batch = newFoldBatch(plan.groupExprs, plan.aggSpecs, db.session.env.hosts)
+		}
 		// operand reads aggregate s's operand for record i of n.
 		operand := func(n *pnode, i, s int) (Value, error) {
 			v := NullValue()
@@ -657,10 +660,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				// Dirty records and suspect headers use ordinary deferred evaluation.
 				fallthrough
 			case operandExpr:
-				if err := operandInputs[s].fill(n, i, scratch); err != nil {
-					return v, err
+				op := plan.aggSpecs[s].operand
+				if batch == nil || batch.ready(op) == nil {
+					if err := operandInputs[s].fill(n, i, scratch); err != nil {
+						return v, err
+					}
 				}
-				return plan.aggSpecs[s].operand.eval(scratch.vals, env, meter)
+				return op.eval(scratch.vals, env, meter)
 			}
 			return v, nil
 		}
@@ -1073,6 +1079,18 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 		}
 		leaf = coverage.measure(leaf, path)
+		var batchEnd int
+		if batch != nil {
+			// The callback needs the current leaf's upper scan bound.
+			// Packed expressions exclude callbacks, so this site always
+			// folds through the record visitor, including after spill.
+			leaf = func(n *pnode, first, last int) (int, error) {
+				batch.reset()
+				batchEnd = last
+				return 0, nil
+			}
+			env.hostBatch = batch
+		}
 		var werr error
 		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.integerFoldSrc(mask), leaf, func(n *pnode, i int) error {
 			if groupedFold != nil && groupedFold.dense != nil {
@@ -1108,6 +1126,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				scratch.nextRecord() // no filter started a scratch record
 			}
 			nsurv++
+			if batch != nil {
+				batch.setInput(i, nil, n, min(batchEnd, i+typedBatchRows), env, meter)
+			}
 			foldStart := meter.Accrued
 			if !grouped {
 				for s := range opRead {
@@ -1119,8 +1140,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return nil
 			}
 			// Resolve each component in grouping order, before any operands.
-			if err := keyInputs.fill(n, i, scratch); err != nil {
-				return err
+			if batch == nil || len(plan.groupExprs) != 1 || batch.ready(plan.groupExprs[0]) == nil {
+				if err := keyInputs.fill(n, i, scratch); err != nil {
+					return err
+				}
 			}
 			for j, c := range gset.keyCols {
 				var err error
@@ -1208,6 +1231,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return nil
 		})
+		env.hostBatch = nil
 		coverage.publish(db.paths)
 		if coverage != nil && plan.filter != nil && coverage.packed > 0 {
 			db.paths.add("filter/column", coverage.packed, 0, -1)
@@ -1625,8 +1649,21 @@ func laneSpanValue(v Value) bool {
 	return v.kind == ValText || v.kind == ValHost && span
 }
 
-func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
+// A carried host number needs numeric equality (including equal NaNs
+// and decimal scales), not its nominal id or its raw floating-point bits.
+func laneRowKey(keys []Value) bool {
 	if len(keys) > 1 || keys[0].kind == ValDecimal {
+		return true
+	}
+	if keys[0].kind == ValHost {
+		_, carried := keys[0].hostCarried()
+		return carried
+	}
+	return false
+}
+
+func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
+	if laneRowKey(keys) {
 		if idx.tuples == nil {
 			return 0, false
 		}
@@ -1646,7 +1683,7 @@ func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
 }
 
 func (idx *laneGroupIndex) insert(keys []Value, id int) {
-	if len(keys) > 1 || keys[0].kind == ValDecimal {
+	if laneRowKey(keys) {
 		if idx.tuples == nil {
 			idx.tuples = newKeyMap[int]()
 		}
@@ -1678,12 +1715,17 @@ func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors
 	charge := meter.stateCharge()
 	defer charge.releaseAll()
 
+	env.hostBatch = newFoldBatch(plan.groupExprs, plan.aggSpecs, db.session.env.hosts)
+	defer func() { env.hostBatch = nil }()
 	meter.Charge(costs.AggregateAccumulate * int64(len(survivors)) * int64(len(plan.aggSpecs)))
 	for ri, r := range survivors {
 		if ri&255 == 0 {
 			if err := meter.Checkpoint(); err != nil {
 				return nil, err
 			}
+		}
+		if env.hostBatch != nil {
+			env.hostBatch.setRow(ri, survivors, min(len(survivors), ri+typedBatchRows), env, meter)
 		}
 		for j, c := range gset.keyCols {
 			if c < len(r) {
@@ -1767,11 +1809,16 @@ func foldAggBatch(a *acc, spec *aggSpec, survivors []storedRow, env *evalEnv, me
 	if op := spec.operand; op != nil && op.kind != reColumn {
 		// An expression operand: evaluated over each survivor's row (charging its operators, as the
 		// row path does per survivor) and folded through the shared acc.fold.
+		env.hostBatch = newHostBatch([]*rExpr{op}, env.exec.session.env.hosts)
+		defer func() { env.hostBatch = nil }()
 		for i := range survivors {
 			if i&255 == 0 {
 				if err := meter.Checkpoint(); err != nil {
 					return err
 				}
+			}
+			if env.hostBatch != nil {
+				env.hostBatch.setRow(i, survivors, min(len(survivors), i+typedBatchRows), env, meter)
 			}
 			v, err := op.eval(survivors[i], env, meter)
 			if err != nil {
@@ -2271,7 +2318,25 @@ func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *b
 	return output, nil
 }
 
-// Computed keys use the same equality carriers as stored keys (memory.md §5.4).
+// Direct scans can also retain class values in the ordinary group index.
+// Inline producers keep the narrower groupLaneResult contract.
+func directHostGroupKey(h *hostTypeEntry) bool {
+	if h == nil || h.kind != hostKindClass {
+		return false
+	}
+	switch h.class() {
+	case layoutBool, layoutFloat32, layoutFloat64, layoutDecimal:
+		return true
+	case layoutBytes, layoutVarbytes:
+		return h.stringInput == nil
+	}
+	return false
+}
+
+func directGroupLaneResult(t resolvedType) bool {
+	return groupLaneResult(t) || t.kind == rtHost && directHostGroupKey(t.host)
+}
+
 func groupLaneResult(t resolvedType) bool {
 	switch t.kind {
 	case rtBool, rtFloat32, rtFloat64, rtText, rtDecimal:

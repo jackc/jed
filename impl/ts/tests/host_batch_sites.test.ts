@@ -231,6 +231,38 @@ test("batch mutation and buffer sites match the row kernel", () => {
   }
 });
 
+test("direct aggregate operands and keys batch within a leaf under both ceilings", () => {
+  const calls: number[] = [];
+  const db = createMemoryDatabase({ environment: regWith(twiceBatched(calls, "immutable", 57n)) });
+  const s = db.session({
+    capturePlan: true,
+    capturePaths: true,
+    maxCost: 1_000_000n,
+    lifetimeMaxCost: 10_000_000n,
+    maxQueryMemoryBytes: 1_048_576n,
+  });
+  s.execute("CREATE TABLE t(id i32 PRIMARY KEY, a i64)");
+  s.execute("INSERT INTO t SELECT g, g%64 FROM generate_series(1,1024) g");
+  // The rejected row can end a speculative chunk. Its failure must not
+  // escape or disable prefetch for the following calls.
+  for (const [sql, count, path] of [
+    ["SELECT sum(host_twice(a)) FROM t WHERE a<>57", 1, "aggregate/column"],
+    ["SELECT count(*) FROM t WHERE a<>57 GROUP BY host_twice(a)", 63, "group/column"],
+  ] as const) {
+    calls.length = 0;
+    const rows = s.query(sql, []);
+    assert.equal([...rows].length, count);
+    rows.close();
+    assert.ok(
+      rows.stats.paths.some((p) => p.path === path),
+      sql,
+    );
+    assert.ok(largest(calls) > 1 && largest(calls) <= 256, sql);
+  }
+  s.close();
+  db.close();
+});
+
 test("batch mutation sites raise at the scalar row", () => {
   // The kernel refuses a = 57 (row 57). With an earlier per-row error in the same evaluation
   // (division by zero at id = 40) the earlier row still wins, exactly as the single-row kernel

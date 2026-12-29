@@ -208,7 +208,8 @@ are part of parity:
 - **Safe to discard.** A host function that is not `volatile` joins the lane allowlist of
   [cost.md §6.1](cost.md). [extensibility.md §4.2.1](extensibility.md) already runs such kernels
   speculatively. Built ([builtin-registration.md §3.3 item 4](builtin-registration.md)); an
-  aggregate operand that calls host code keeps the row path, where it is a batching site.
+  aggregate operand that calls host code may run in a direct base-table
+  fold with bounded prefetch ([memory.md §5.4](memory.md)).
 
 ## 5. Methods
 
@@ -882,10 +883,18 @@ of a text component, which contributes only when that component is
 present. The complete tuple follows the same reservation and hand-over
 rules as a single key ([memory.md](memory.md) §5.4).
 
+**Grouping on registered carriers.** For direct folds, class equality
+allows an ordinary class key to index a host value. This includes Boolean
+values, floats with canonical zero and NaN equality, and numeric equality
+across decimal scales. Use the value's class for comparison, hashing and
+logical size. Preserve the original typed value for each new group.
+Raw host identifiers or stored bytes need not implement that equality.
+
 **Grouping on byte bodies.**
 
 For the [direct grouping lane](memory.md#54-lanes) the proof is byte
-identity of the ordinary stored body under class equality. Group using
+identity of the ordinary body under class equality. This applies to a
+stored column and to a computed value, including a callback result. Group using
 the resolved type and its layout, independently of its SQL name. Keep
 NULL distinct from every byte sequence, including the empty one. Include
 all bytes, even embedded zeros and invalid UTF-8. Compare complete bodies

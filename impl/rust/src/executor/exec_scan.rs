@@ -4078,7 +4078,8 @@ impl Engine {
                 if ord >= store.col_types().len() {
                     let j = ord - store.col_types().len();
                     if j >= plan.group_exprs.len()
-                        || !group_lane_result(&plan.group_expr_types[j])
+                        || !(group_lane_result(&plan.group_expr_types[j])
+                            || matches!(&plan.group_expr_types[j], ResolvedType::Host(h) if direct_host_group_key(h)))
                         || !discard_safe(&plan.group_exprs[j])
                     {
                         return false;
@@ -4092,8 +4093,8 @@ impl Engine {
                                 || s.is_bool()
                                 || s.is_decimal() => {}
                         Some(ColType::FixedDecimal { .. }) => {}
-                        Some(ColType::Host(e)) if e.is_int() => {}
-                        Some(ty) if stored_byte_key(ty).is_some() => {}
+                        Some(ColType::Host(e)) if e.is_int() || direct_host_group_key(&e.entry) => {
+                        }
                         _ => return false,
                     }
                 }
@@ -4108,7 +4109,7 @@ impl Engine {
         if plan.agg_specs.is_empty() {
             return false;
         }
-        plan.agg_specs.iter().all(vectorized_spec_eligible)
+        plan.agg_specs.iter().all(direct_fold_spec)
     }
 
     /// Run a [`vectorized_agg_eligible`](Engine::vectorized_agg_eligible) plan. The aggregate
@@ -4395,6 +4396,11 @@ impl Engine {
         if !store.is_file_backed() {
             return Ok(None);
         }
+        let host = HostBatch::for_fold(plan, env);
+        let fold_env = EvalEnv {
+            host_batch: host.as_ref(),
+            ..*env
+        };
         let mut keys = Row::with_capacity(gset.key_cols.len());
 
         // Fold each scanned row's touched columns straight into its accumulator during ONE tree walk —
@@ -4625,6 +4631,9 @@ impl Engine {
                 }
                 nsurv += 1;
                 let fold_start = meter.accrued;
+                if let Some(batch) = &host {
+                    batch.set_leaf_row(visited - 1, node, i..stop, env, meter);
+                }
                 // Aggregate `si`'s operand for this record.
                 let mut operand = |read: OperandRead,
                                    scratch: &mut ScratchRow,
@@ -4641,11 +4650,13 @@ impl Engine {
                             length.read(node, i, meter)?.map_or(Value::Null, Value::Int)
                         }
                         OperandRead::Expr(si) => {
-                            for &c in &operand_cols[si] {
-                                scratch.fill(node, i, c, plan.body_mask()[c])?;
-                            }
                             let expr = plan.agg_specs[si].operand.as_ref().expect("an operand");
-                            expr.eval(&scratch.vals, env, meter)?
+                            if !host.as_ref().is_some_and(|batch| batch.answered(expr)) {
+                                for &c in &operand_cols[si] {
+                                    scratch.fill(node, i, c, plan.body_mask()[c])?;
+                                }
+                            }
+                            expr.eval(&scratch.vals, &fold_env, meter)?
                         }
                         OperandRead::None => Value::Null, // COUNT(*) folds no value
                         OperandRead::Nullness(c) => {
@@ -4693,8 +4704,13 @@ impl Engine {
                 }
                 // Read keys in grouping order, before any operands.
                 keys.clear();
-                for &c in &key_reads {
-                    scratch.fill(node, i, c, plan.body_mask()[c])?;
+                if !host
+                    .as_ref()
+                    .is_some_and(|batch| plan.group_exprs.iter().all(|e| batch.answered(e)))
+                {
+                    for &c in &key_reads {
+                        scratch.fill(node, i, c, plan.body_mask()[c])?;
+                    }
                 }
                 for &c in &gset.key_cols {
                     if c < col_types.len() {
@@ -4705,7 +4721,7 @@ impl Engine {
                     } else {
                         keys.push(plan.group_exprs[c - col_types.len()].eval(
                             &scratch.vals,
-                            env,
+                            &fold_env,
                             meter,
                         )?);
                     }

@@ -214,7 +214,7 @@ import {
   seqDataTypePgName,
   seqDataTypeRange,
   primaryKeyIndex,
-  byteGroupColumn,
+  hostGroupColumn,
   colTypeKeyable,
   colTypeScalar,
   hostBytesWidth,
@@ -1372,6 +1372,7 @@ import {
   callsHostKernel,
   vectorizedProjectEligible,
   vectorizedSpecEligible,
+  inlineSpecEligible,
 } from "./session.ts";
 import { bufferedRowsSteps, streamRowsSteps } from "./session.ts";
 export * from "./session.ts";
@@ -36436,7 +36437,7 @@ export class Engine {
         if (j >= 0) {
           if (
             j >= plan.groupExprs.length ||
-            !groupLaneResult(plan.groupExprTypes[j]!) ||
+            !groupLaneResult(plan.groupExprTypes[j]!, true) ||
             !discardSafe(plan.groupExprs[j]!)
           )
             return false;
@@ -36451,7 +36452,7 @@ export class Engine {
     // A HAVING runs over the finalized groups, as the row path's stage does (memory.md §5.4).
     if (plan.distinct || plan.distinctOn > 0 || plan.hasWindow) return false;
     if (plan.aggSpecs.length === 0) return false;
-    return plan.aggSpecs.every((s) => vectorizedSpecEligible(s));
+    return plan.aggSpecs.every(vectorizedSpecEligible);
   }
 
   // Run a vectorizedAggEligible plan. The aggregate scan accounts for its input independently
@@ -36660,7 +36661,7 @@ export class Engine {
     const readKeyValue =
       keyType?.kind === "scalar" &&
       (keyType.host?.storedValid || isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar) ||
-        isDecimal(keyType.scalar) || byteGroupColumn(keyType));
+        isDecimal(keyType.scalar) || hostGroupColumn(keyType));
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
       keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
@@ -36734,6 +36735,12 @@ export class Engine {
           return cols;
         });
         const exprOps = laneEvaluatesExpressions(plan);
+        const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env) : null;
+        const foldEnv = callbacks ? { ...env, hostBatch: callbacks } : env;
+        // A prefetched call already gathered every argument. Keep ordinary
+        // scratch reads for composite expressions, misses and context users.
+        const noReads: number[] = [];
+        const onlyKey = gset.keyCols.length === 1 ? plan.groupExprs[0] : undefined;
         const scratchInput = exprOps || opKind.includes(2) || gset.keyCols.some((c) => reuse[c]);
         const metered = meter.hasCeiling();
         // An unmetered run with no expression operand is not an attempt, so a filter error settles
@@ -36788,6 +36795,10 @@ export class Engine {
           last: number,
         ): Steps<void> {
           let nextBatch = first;
+          // Only inline columns can be read ahead. Deferred arguments stay
+          // on the ordinary read path, including after group hand-over.
+          const at = callbacks ? (row: number, col: number) => colAtNow(n, row, col) : null;
+          callbacks?.reset();
           for (let i = first; i <= last; i++) {
             if ((visited & 255) === 0) {
               flushDecWork();
@@ -36859,6 +36870,7 @@ export class Engine {
               scratch.nextRecord();
             }
             nsurv++;
+            callbacks?.setRow(i, at!, last + 1, env, meter);
             const foldStart = meter.accrued;
             if (!grouped) {
               for (let s = 0; s < plan.aggSpecs.length; s++) {
@@ -36894,14 +36906,14 @@ export class Engine {
                       continue;
                     }
                   }
-                  const reads = opReads[s]!;
+                  const e = plan.aggSpecs[s]!.operand!;
+                  const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
                   for (let x = 0; x < reads.length; x++) {
                     const c = reads[x]!;
                     if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
                   }
-                  const e = plan.aggSpecs[s]!.operand!;
                   const r = textLengths[s]?.read(scratch.vals, visited, meter) ??
-                    evalExprMaybeSteps(e, scratch.vals, env, meter);
+                    evalExprMaybeSteps(e, scratch.vals, foldEnv, meter);
                   v = isPendingEval(r) ? yield* r : r;
                 } else {
                   v =
@@ -36931,8 +36943,10 @@ export class Engine {
             let tuple: Value[] | null = null;
             let measured: number | undefined;
             if (plan.groupExprs.length !== 0 || gset.keyCols.length > 1) {
-              for (const c of keyReads) {
-                if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
+              if (!onlyKey || !callbacks?.covers(onlyKey)) {
+                for (const c of keyReads) {
+                  if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
+                }
               }
               const keys: Value[] = [];
               for (const c of gset.keyCols) {
@@ -36942,7 +36956,7 @@ export class Engine {
                     : (colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c))));
                 } else {
                   const e = plan.groupExprs[c - mask.length]!;
-                  const r = evalExprMaybeSteps(e, scratch.vals, env, meter);
+                  const r = evalExprMaybeSteps(e, scratch.vals, foldEnv, meter);
                   keys.push(isPendingEval(r) ? yield* r : r);
                 }
               }
@@ -36995,14 +37009,14 @@ export class Engine {
                 const length = k === 4 ? stringLengths[s]?.(n, i, meter) : undefined;
                 if (length !== undefined) v = length;
                 else if (k === 4) {
-                  const reads = opReads[s]!;
+                  const e = plan.aggSpecs[s]!.operand!;
+                  const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
                   for (let x = 0; x < reads.length; x++) {
                     const c = reads[x]!;
                     if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
                   }
-                  const e = plan.aggSpecs[s]!.operand!;
                   const r = textLengths[s]?.read(scratch.vals, visited, meter) ??
-                    evalExprMaybeSteps(e, scratch.vals, env, meter);
+                    evalExprMaybeSteps(e, scratch.vals, foldEnv, meter);
                   v = isPendingEval(r) ? yield* r : r;
                 } else {
                   v =
@@ -37082,14 +37096,14 @@ export class Engine {
               const length = k === 4 ? stringLengths[s]?.(n, i, meter) : undefined;
               if (length !== undefined) v = length;
               else if (k === 4) {
-                const reads = opReads[s]!;
+                const e = plan.aggSpecs[s]!.operand!;
+                const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
                 for (let x = 0; x < reads.length; x++) {
                   const c = reads[x]!;
                   if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
                 }
-                const e = plan.aggSpecs[s]!.operand!;
                 const r = textLengths[s]?.read(scratch.vals, visited, meter) ??
-                  evalExprMaybeSteps(e, scratch.vals, env, meter);
+                  evalExprMaybeSteps(e, scratch.vals, foldEnv, meter);
                 v = isPendingEval(r) ? yield* r : r;
               } else {
                 v =
@@ -39019,7 +39033,7 @@ export class Engine {
           plan.groupExprs.some((e, i) => (plan.groupExprTypes[i]!.kind !== "int" &&
             plan.groupExprTypes[i]!.kind !== "text") ||
             !discardSafe(e) || callsHostKernel(e)) ||
-          !plan.aggSpecs.length || !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
+          !plan.aggSpecs.length || !plan.aggSpecs.every(inlineSpecEligible)) return null;
       producers = stage ? [stage] : [];
       source = { data };
     }
@@ -39093,7 +39107,7 @@ export class Engine {
     if (Array.isArray(data) || !pipelineBlock(plan) || plan.groupKeys.length || plan.groupExprs.length ||
         plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
         pushedFilter(plan, 0).local !== null ||
-        !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
+        !plan.aggSpecs.every(inlineSpecEligible)) return null;
     const bounded = this.boundedBlockingEligible(plan);
     const accs = plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone));
     const entry = bounded ? MEMORY_ENTRY + packedStateBytes(accs) : entryBytes([]);
@@ -64815,7 +64829,7 @@ export function resolveRangeCtor(
 }
 
 // Computed keys use the same equality carriers as stored keys (memory.md §5.4).
-function groupLaneResult(t: ResolvedType): boolean {
+function groupLaneResult(t: ResolvedType, direct = false): boolean {
   switch (t.kind) {
     case "decimal":
     case "bool":
@@ -64825,7 +64839,7 @@ function groupLaneResult(t: ResolvedType): boolean {
     case "int":
       return classInteger(t.ty);
     case "host":
-      return classInteger(t.t.carrier);
+      return classInteger(t.t.carrier) || (direct && hostGroupColumn(hostColType(t.t)));
     default:
       return false;
   }
@@ -65212,7 +65226,7 @@ function pipelineChain(plan: SelectPlan, env: EvalEnv): PipelineChain | null {
         j < plan.groupExprs.length && groupLaneResult(plan.groupExprTypes[j]!) &&
           discardSafe(plan.groupExprs[j]!);
     }) ||
-    plan.aggSpecs.length === 0 || !plan.aggSpecs.every(vectorizedSpecEligible)
+    plan.aggSpecs.length === 0 || !plan.aggSpecs.every(inlineSpecEligible)
   )) return null;
   if (!pipelineBlock(plan)) return null;
   const stages: PipelineStage[] = [];
@@ -66206,7 +66220,9 @@ export function laneGroupKey(v: Value): bigint | number | string | null {
     case "int":
       return v.int;
     case "host":
-      return v.body !== undefined ? distinctValueKey(v) : v.int ?? null;
+      // Preserve the winning value, including its nominal type, float
+      // zero sign and decimal display scale. Equality uses its carrier.
+      return v.int ?? distinctValueKey(v);
     case "date":
       return v.days;
     case "time":

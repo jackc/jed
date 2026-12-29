@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#MISE description="Compare built-in and registered engine kernels with cost limits and native profiles"
+#MISE description="Compare engine kernels, host callbacks and grouping layouts with cost limits and native profiles"
 #MISE depends=["bench:workloads:build"]
 #USAGE flag "--time-ms <ms>" help="Target per query and core (default 100)"
 #USAGE flag "--resume <dir>" help="Resume a saved kernel comparison"
@@ -32,13 +32,43 @@ families = {
   "minimum" => ["k,min(v) FROM s GROUP BY k", "k,kmin(v) FROM s GROUP BY k"],
   "length" => ["sum(length(t))", "sum(chars(t))"]
 }
-cases = families.flat_map do |family, variants|
+# The bench driver implements the same function as a scalar, batch and
+# lane callback. Vary the call site without changing the input or answer.
+mix = ["(v*2654435761::i64)%1000003::i64", "bench_mix_row(k)", "bench_mix_batch(k)", "bench_mix_lane(k)"]
+callbacks = {
+  "whole" => mix.map { |x| "sum(#{x})::i64" },
+  "grouped" => mix.map { |x| "k,sum(#{x})::i64 FROM s GROUP BY k" },
+  "filtered" => mix.map { |x| "sum((#{x})+v)::i64 FROM s WHERE k<32" },
+  "computed" => (mix + %w[bench_value_row(k) bench_value_batch(k)]).map { |x| "sum(k) FROM s GROUP BY #{x}" }
+}
+# Each expression partitions the same 4,096 rows. SUM(k) distinguishes
+# the groups without depending on a host type's output spelling.
+layouts = {
+  "network" => %w[a c broadcast(a) network(a) set_masklen(c,16)],
+  "bytes" => %w[h lane_flip(h) l lane_tag(l,true)],
+  "boolean" => %w[b f lane_flag_not(f)],
+  "single" => %w[x kel],
+  "double" => %w[y cel],
+  "numeric" => %w[d m]
+}
+layout_setup = [
+  "CREATE TABLE s(id i32 PRIMARY KEY, k i32, a inet, c cidr, h hex8, l label, b bool, f flag, " \
+  "x f32, kel kelvin, y f64, cel celsius, d decimal, m money2)",
+  "INSERT INTO s SELECT g, g%64, ('10.'||(g%64)::text||'.0.7/16')::inet, " \
+  "('10.'||(g%64)::text||'.0.0/16')::cidr, lpad((g%64)::text,16,'0')::hex8, (g%64)::text::label, " \
+  "g%2=0, CASE WHEN g%2=0 THEN 'yes'::flag ELSE 'no'::flag END, " \
+  "(g%64)::f32, (g%64)::text::kelvin, (g%64)::f64, (g%64)::text::celsius, " \
+  "(g%64)::decimal, (g%64)::text::money2 FROM generate_series(1,4096) g"
+]
+groups = families.merge(callbacks).merge(layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } })
+cases = groups.flat_map do |family, variants|
   variants.each_with_index.map do |expr, i|
     sql = "SELECT #{expr}"
     sql += " FROM s" unless expr.include?(" FROM ")
+    count = family == "boolean" ? 2 : (sql.include?("GROUP BY") ? 64 : 1)
     {"name" => "kernel_#{family}_#{i}", "kind" => "query", "dataset" => "scratch",
      "seed" => 30, "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
-     "expect_rows_per_iter" => sql.include?("GROUP BY") ? 64 : 1, "setup_sql" => setup, "sql" => sql}
+     "expect_rows_per_iter" => count, "setup_sql" => layouts.key?(family) ? layout_setup : setup, "sql" => sql}
   end
 end
 
@@ -63,13 +93,21 @@ BenchRun.lock do
     [driver.lang, BenchPaths.verify(file, "plan_paths", profiles)]
   end
   report = [%w[case core us estimate cost paths sql]]
-  families.each do |family, variants|
+  groups.each do |family, variants|
     control = "kernel_#{family}_0"
     expected = profiles.fetch(control).map { |node| node[1..3] } # estimated rows, estimate, actual
     checksum = nil
     variants.each_index do |i|
       name = "kernel_#{family}_#{i}"
-      abort "#{name} estimates or costs differ from #{control}" unless profiles.fetch(name).map { |node| node[1..3] } == expected
+      profile = profiles.fetch(name)
+      if callbacks.key?(family) && i > 0
+        # Row/batch/lane have the same contract. Byte results have their
+        # own payload charges, and the SQL control uses several operators.
+        expected = profile.map { |node| node[1..3] } if i == 1 || i == 4
+      end
+      if !layouts.key?(family) && profile.map { |node| node[1..3] } != expected
+        abort "#{name} estimates or costs differ within #{family}"
+      end
       sql = cases.find { |c| c["name"] == name }.fetch("sql")
       rows.select { |r| r["bench"] == name }.each do |r|
         checksum ||= r["checksum"]
@@ -77,10 +115,16 @@ BenchRun.lock do
         samples = paths.fetch(r["lang"])
         _, cost, events = samples.fetch(name).first
         labels = events.map(&:first)
-        unless labels.sort == samples.fetch(control).first.last.map(&:first).sort
+        if families.key?(family) && labels.sort != samples.fetch(control).first.last.map(&:first).sort
           abort "#{name} paths differ from #{control} on #{r["lang"]}"
         end
-        report << [name, r["lang"], format("%.2f", r["ns_per_op"] / 1000.0), expected.first[1], cost, labels.join(" "), sql]
+        unless families.key?(family)
+          kind = sql.include?("GROUP BY") ? "group" : "aggregate"
+          unless labels.any? { |label| label.start_with?("#{kind}/") } && !labels.include?("#{kind}/row")
+            abort "#{name} lost the direct fold on #{r["lang"]}"
+          end
+        end
+        report << [name, r["lang"], format("%.2f", r["ns_per_op"] / 1000.0), profile.first[2], cost, labels.join(" "), sql]
       end
     end
   end

@@ -393,13 +393,20 @@ contract, because it decides what a statement reserves:
   `date`, `time`, `timestamp` or `timestamptz`,
   [layout-classes.md](layout-classes.md) §3), a float32 or float64 layout
   with the scalar float carrier, or a scalar text, Boolean or decimal carrier.
-  A bare stored column also qualifies with the byte carrier described below. Each expression
+  For a direct base-table fold, stored and computed keys also qualify with
+  the byte carrier described below, or a registered Boolean, floating-point
+  or decimal representation using class equality. Apply the class's
+  grouping rules to the value, keeping the declared type of the first
+  representative for projection, ordering and spill. Each expression
   must also be on the safe-to-discard allowlist ([cost.md](cost.md) §6.1).
   The choice is made after the uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
   `count(*)`, `count`, `sum`, `avg`, `min`, `max` (`sum`/`avg` over an integer,
-  decimal, or float) over a bare column or over an expression on the allowlist that calls no
-  host callback (an aggregate operand is a host batching site, extensibility.md §4.2.1).
+  decimal, or float) over a bare column or over an expression on the allowlist.
+  A direct base-table fold admits nonvolatile host callbacks in operands
+  and grouping expressions. Preserve bounded batching of eligible calls
+  ([extensibility.md §4.2.1](extensibility.md)). Inline producers retain
+  their existing eligibility and exclude callbacks in aggregate operands.
   A registration naming an engine kernel uses the kernel's operation and
   physical representation for these checks. Keep the declared SQL type
   for grouping, output and errors. Exclude aggregate `DISTINCT`, `FILTER`
@@ -421,13 +428,16 @@ contract, because it decides what a statement reserves:
   hand-over schedule. Bucket by [float equality](float.md) §3,
   including one group for both zeros, one for all NaNs and a separate NULL group.
   Keep the first surviving key value itself through hand-over, including the sign
-  of a zero. Host-wrapped floats keep their existing paths.
+  of a zero. A host wrapper must compare by the same float rules.
 - *Boolean key.* A scalar Boolean uses the same fixed-size key schedule.
+  Include registered Boolean-class values with class equality in a
+  direct fold and preserve their declared type.
   Keep FALSE, TRUE and NULL separate in both single and tuple keys.
   This lets grouped scans and inline producers retain just the groups.
   Host-defined equality remains outside this extension.
 - *Decimal key.* Include fixed and variable decimal columns, decimal
-  expression results and inline decimal outputs. Use numeric equality
+  expression results and inline decimal outputs. For a registered decimal
+  in a direct fold, use the same logical payload sizes. Use numeric equality
   independent of scale, preserving the first display scale for output
   and spill. Charge each incoming representation's payload for hashing,
   and the first representation's payload in the group entry. This extends
@@ -444,11 +454,12 @@ contract, because it decides what a statement reserves:
   this includes equality across inline and out-of-line representations.
   An index can retain a reference to the owned representative, avoiding
   a second full copy without changing logical reservations.
-- *Stored byte key.* For a direct base-table grouping key, admit an ordinary
+- *Byte key.* For a direct base-table grouping key, admit an ordinary
   `bytes(n)` or `varbytes` body with class equality, including a component of
   a tuple. This includes registered types with the same representation and
-  equality. Leave custom keys, other carriers, computed byte keys and inline
-  producers on their existing paths. Apply the same aggregate eligibility
+  equality. Apply the same test to the resolved result of a grouping
+  expression. Keep custom keys, other carriers and inline producers on
+  their existing paths. Apply the same aggregate eligibility
   rules, including COUNT of a nullable key. Use the [logical sizes](#3-the-logical-size-schedule)
   at every admission and hand-over. A fixed body adds zero payload and a
   variable body adds its byte length once per group. If a type modifier

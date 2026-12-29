@@ -255,6 +255,52 @@ const BATCH_SITE_STATEMENTS: &[(&str, &str, &str)] = &[
 ];
 
 #[test]
+fn direct_fold_batches_keys_and_operands_with_both_cost_limits() {
+    let calls = new_calls();
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("batch_fold.jed");
+    let _ = std::fs::remove_file(&path);
+    let mut db = jed::Database::create(
+        &path,
+        jed::CreateOptions {
+            open: jed::OpenOptions {
+                skip_fsync: true,
+                environment: env_with(vec![twice_batched(
+                    calls.clone(),
+                    Volatility::Immutable,
+                    Some(500),
+                )]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .session(SessionOptions::default());
+    db.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY, a i64)", &[])
+        .unwrap();
+    db.query_outcome(
+        "INSERT INTO t SELECT g, g FROM generate_series(1, 2048) g",
+        &[],
+    )
+    .unwrap();
+    db.set_max_cost(1_000_000);
+    db.set_lifetime_max_cost(2_000_000);
+    // Row 500 can fail in a speculative batch. It must never fail the SQL.
+    for sql in [
+        "SELECT sum(host_twice(a)) FROM t WHERE a <> 500",
+        "SELECT count(*) FROM t WHERE a <> 500 GROUP BY host_twice(a)",
+    ] {
+        calls.lock().unwrap().clear();
+        cost_of(&mut db, sql);
+        let sizes = calls_of(&calls);
+        assert!((2..=256).contains(&largest(&sizes)), "{sql}: {sizes:?}");
+    }
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
+}
+
+#[test]
 fn host_batch_mutation_and_buffer_sites_match_row_kernel() {
     for &(name, sql, after) in BATCH_SITE_STATEMENTS {
         for budget in [0, 1_000_000] {

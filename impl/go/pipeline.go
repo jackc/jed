@@ -70,7 +70,7 @@ func pipelineBlock(p *selectPlan) bool {
 			}
 		}
 		for i := range p.aggSpecs {
-			if !vectorizedSpecEligible(&p.aggSpecs[i]) {
+			if !vectorizedSpecEligible(&p.aggSpecs[i], false) {
 				return false
 			}
 		}

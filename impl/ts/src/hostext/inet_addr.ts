@@ -6,79 +6,64 @@
 export const FAMILY_V4 = 0x04;
 export const FAMILY_V6 = 0x06;
 
-// Addr is one decoded inet/cidr value: family, mask length and the full address (16 bytes; an IPv4
-// address uses the first 4).
+// Each decoded address owns its family-sized bytes. Callbacks may change
+// them in place without modifying the stored argument.
 export class Addr {
-  family = 0;
+  readonly family: number;
+  readonly ip: Uint8Array;
   bits = 0;
-  ip: Uint8Array = new Uint8Array(16);
 
-  // size is the address length in bytes.
-  size(): number {
-    return this.family === FAMILY_V4 ? 4 : 16;
+  constructor(family: number) {
+    this.family = family;
+    this.ip = new Uint8Array(family === FAMILY_V4 ? 4 : 16);
   }
 
-  // maxbits is the address length in bits.
+  size(): number {
+    return this.ip.length;
+  }
+
   maxbits(): number {
     return this.size() * 8;
   }
 
-  // bytes returns (a view of) the address bytes.
-  bytes(): Uint8Array {
-    return this.ip.subarray(0, this.size());
-  }
-
-  // copy returns an independent copy.
   copy(): Addr {
-    const a = new Addr();
-    a.family = this.family;
+    const a = new Addr(this.family);
     a.bits = this.bits;
-    a.ip = this.ip.slice();
+    a.ip.set(this.ip);
     return a;
   }
 
-  // body encodes the canonical body `family ‖ network ‖ bits ‖ address` (host-types.md §11), whose
-  // byte order is PostgreSQL's network_cmp order.
+  // The canonical body is family ‖ network ‖ bits ‖ address (§11).
   body(): Uint8Array {
     const n = this.size();
     const out = new Uint8Array(2 + 2 * n);
     out[0] = this.family;
-    out.set(maskBytes(this.bytes(), this.bits), 1);
+    writePrefix(out, 1, this.ip, this.bits);
     out[1 + n] = this.bits;
-    out.set(this.bytes(), 2 + n);
+    out.set(this.ip, 2 + n);
     return out;
   }
 }
 
-// decode reads a canonical body; null for a body the input never produces.
 export function decode(body: Uint8Array): Addr | null {
-  if (body.length === 0) return null;
-  const a = new Addr();
-  a.family = body[0]!;
-  let n: number;
-  if (a.family === FAMILY_V4) n = 4;
-  else if (a.family === FAMILY_V6) n = 16;
-  else return null;
+  const family = body[0];
+  if (family !== FAMILY_V4 && family !== FAMILY_V6) return null;
+  const n = family === FAMILY_V4 ? 4 : 16;
   if (body.length !== 2 + 2 * n) return null;
-  a.bits = body[1 + n]!;
-  if (a.bits > n * 8) return null;
-  a.ip.set(body.subarray(2 + n));
+  const bits = body[1 + n]!;
+  if (bits > n * 8) return null;
+  const a = new Addr(family);
+  a.bits = bits;
+  for (let i = 0; i < n; i++) a.ip[i] = body[2 + n + i]!;
   return a;
 }
 
-// maskBytes returns b with every bit past the first bits cleared.
-export function maskBytes(b: Uint8Array, bits: number): Uint8Array {
-  const out = new Uint8Array(b.length);
-  for (let i = 0; i < b.length; i++) {
-    if (bits >= 8) {
-      out[i] = b[i]!;
-      bits -= 8;
-    } else if (bits > 0) {
-      out[i] = b[i]! & (0xff << (8 - bits)) & 0xff;
-      bits = 0;
-    }
-  }
-  return out;
+// Copy the network bits into a zero-initialized destination.
+export function writePrefix(out: Uint8Array, at: number, ip: Uint8Array, bits: number): void {
+  const whole = bits >> 3;
+  for (let i = 0; i < whole; i++) out[at + i] = ip[i]!;
+  const tail = bits & 7;
+  if (tail) out[at + whole] = ip[whole]! & (0xff << (8 - tail));
 }
 
 // Cstr reads UTF-8 bytes as the NUL-terminated C string the PostgreSQL routines walk: past the end

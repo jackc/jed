@@ -1467,6 +1467,10 @@ value*, detail *Value has bits set to right of mask.*). Output follows PostgreSQ
 **Category.** Both types are of category `I` (network), and `inet` is preferred, as in
 PostgreSQL (§2.4).
 
+Callbacks that modify an address work on an owned copy of its four or
+sixteen address bytes. They may write the masked prefix directly into
+the result body. Never mutate the input body's address or network bytes.
+
 **Casts.** `cidr → inet` implicit, `inet → cidr` assignment (both via functions, as PostgreSQL's
 `inet(cidr)`/`cidr(inet)`), and `inet → text`/`cidr → text` explicit via `text(inet)` (always with
 the mask, as PostgreSQL's cast does).
