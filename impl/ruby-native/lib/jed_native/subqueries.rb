@@ -122,7 +122,7 @@ module JedNative
             return false if value == false
           elsif value == true
             result = true
-            break if data[:quantified]
+            break
           end
         end
         result = nil if !result && unknown || all && unknown
