@@ -782,13 +782,21 @@ export class HostFuncEntry {
         failure = { error: e.cause };
       }
     }
-    if (!laneOutHolds(forms.result, lo, answered)) {
+    if (
+      !laneOutHolds(forms.result, lo, answered) ||
+      (ArrayBuffer.isView(lo) && lo.length < answered)
+    ) {
       return {
         error: engineError(
           "data_exception",
           `host function ${this.name} replaced its output lane with a shorter one`,
         ),
       };
+    }
+    if (ls.numeric && ArrayBuffer.isView(lo)) {
+      ls.numeric.values = lo;
+      ls.numeric.answered = answered;
+      return failure;
     }
     for (let i = 0; i < answered; i++) {
       let v: Value | null;

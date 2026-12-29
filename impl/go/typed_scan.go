@@ -27,15 +27,14 @@ func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset 
 		return nil
 	}
 	types, mask := store.colTypes, plan.relMasks[0]
-	s := &typedScan{offset: offset, stop: math.MaxInt64, maxCost: costs.StorageRowRead + costs.RowProduced}
+	s := compileTypedWhere(plan, types, env)
+	if s == nil {
+		return nil
+	}
+	s.offset = offset
+	s.maxCost += costs.StorageRowRead + costs.RowProduced
 	if plan.limit != nil {
 		s.stop = satAddInt64(offset, *plan.limit)
-	}
-	if plan.filter != nil {
-		s.filter = s.predicate(plan.filter, types, mask, env, true, &s.maxCost)
-		if s.filter == nil {
-			return nil
-		}
 	}
 	s.output = make([]typedOutput, len(plan.projections))
 	for j, e := range plan.projections {
@@ -56,8 +55,26 @@ func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset 
 		}
 	}
 	s.maxCost += s.projectCost + s.branchBound
+	return s
+}
+
+// With no projections, prepare produces just the WHERE selection and
+// each row's predicate cost. A direct fold can share these with its callbacks.
+func compileTypedWhere(plan *selectPlan, types []colType, env *evalEnv) *typedScan {
+	s := &typedScan{stop: math.MaxInt64}
+	if plan.filter != nil {
+		s.filter = s.predicate(plan.filter, types, plan.relMasks[0], env, true, &s.maxCost)
+		if s.filter == nil {
+			return nil
+		}
+	}
 	s.batch.perRow = &s.charges
 	return s
+}
+
+func (s *typedScan) selectedAt(i int) bool {
+	j := i - s.first
+	return s.batch.selected[j/64]&(uint64(1)<<(63-j%64)) != 0
 }
 
 func (s *typedScan) acceptsLeaf(n *pnode) bool {
@@ -171,10 +188,11 @@ func (s *typedScan) next(cur *rangeCursor, passed *int64, m *costMeter) (index i
 		n = min(n, s.left)
 		var charge int64
 		for j := 0; j < n; j++ {
-			i := fr.take(cur.reverse) - s.first
+			row := fr.take(cur.reverse)
+			i := row - s.first
 			s.left--
 			charge += costs.StorageRowRead + s.charges[i]
-			if s.batch.selected[i/64]&(uint64(1)<<(63-i%64)) == 0 {
+			if !s.selectedAt(row) {
 				continue
 			}
 			(*passed)++

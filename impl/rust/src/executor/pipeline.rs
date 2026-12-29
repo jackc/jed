@@ -413,7 +413,7 @@ impl Pipeline {
                         plan.group_exprs[col - self.input.len()].eval(&self.input, env, meter)?
                     });
                 }
-                table.fold(&mut keys, meter, |i, m| {
+                table.fold(&mut keys, None, meter, None, |i, m| {
                     m.charge(COSTS.aggregate_accumulate);
                     match &plan.agg_specs[i].operand {
                         None => Ok(Value::Null),

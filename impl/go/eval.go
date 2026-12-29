@@ -5939,6 +5939,21 @@ func arrayHasScalarElems(a *ArrayVal, to *colType) bool {
 // a wider call allocates its argument slice.
 const hostInlineArgs = 4
 
+// A prefetched outcome, boxed or typed, settles the size and preparation
+// charges at the point the one-row call would have entered its kernel.
+func (e *rExpr) settleHostCall(hf *hostFuncEntry, size int64, m *costMeter) error {
+	if hf.perByte > 0 {
+		m.Charge(size)
+		if err := m.Guard(); err != nil {
+			return err
+		}
+	}
+	if e.hostInfo != nil && e.hostInfo.prep != nil {
+		return e.hostInfo.prep.settle(m)
+	}
+	return nil
+}
+
 // evalHostFunc evaluates a host-defined scalar function call (spec/design/extensibility.md §4.2 /
 // §5.1): the injection seam. The kernel is reached BY ID through the frozen registry — the path the
 // compiled scalarFunc switch cannot offer a host. Kept out of eval's switch so its argument storage
@@ -5959,21 +5974,8 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 	// replay skips it.
 	out, ok, size, err := env.hostBatch.take(e)
 	if ok {
-		// A size-scaled cost (extensibility.md §9 design (b)) is charged over the prefetched row's
-		// arguments, measured by the prefetch, before the row's outcome is used — where the
-		// batch-of-one call charges it, before its kernel.
-		if hf.perByte > 0 {
-			m.Charge(size)
-			if gerr := m.Guard(); gerr != nil {
-				return Value{}, gerr
-			}
-		}
-		// A prepared call's prepare is charged at its first kernel call, where the batch-of-one call
-		// charges it (a call whose prepare failed is never prefetched).
-		if e.hostInfo != nil && e.hostInfo.prep != nil {
-			if perr := e.hostInfo.prep.settle(m); perr != nil {
-				return Value{}, perr
-			}
+		if settle := e.settleHostCall(hf, size, m); settle != nil {
+			return Value{}, settle
 		}
 	} else {
 		// STRICT (the default, and every registered cast): every argument is evaluated, then a NULL

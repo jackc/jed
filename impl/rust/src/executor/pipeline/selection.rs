@@ -308,6 +308,18 @@ impl Selection {
         if meter.pending_trips(n as i64 * self.max_unit) {
             return None;
         }
+        self.evaluate(node, span, log)
+    }
+
+    /// Compute the positions without pre-charging work. A consumer
+    /// charging per row can also use this at a budget boundary.
+    pub(in crate::executor) fn evaluate(
+        &mut self,
+        node: &Node,
+        span: Range<usize>,
+        log: Option<&paths::PathLog>,
+    ) -> Option<(usize, i64)> {
+        let n = span.len();
         let mut entries = Vec::new();
         for input in &mut self.inputs {
             if let Some(text) = &mut input.text {

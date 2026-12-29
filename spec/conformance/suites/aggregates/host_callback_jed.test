@@ -1,6 +1,6 @@
 # Jed's layouts extension supplies observable batch, lane and context
 # behavior. These registrations have no PostgreSQL counterpart.
-# requires: host.types, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
+# requires: host.types, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
 # load-extension: layouts
 
 statement ok
@@ -12,8 +12,8 @@ INSERT INTO measures SELECT g,g%2,(g%4)::i64,CASE WHEN g%2=0 THEN 'yes'::flag EL
 statement ok
 INSERT INTO measures VALUES (1025,1,NULL,NULL,NULL,NULL),(1026,2,9223372036854775807,'yes','1111111111111111','rejected'),(1027,1,7,'no','0102030405060708','Ab')
 
-# Each callback has its own slot. After the rejected overflow the last
-# survivor must start a new batch for that call. Strict NULLs skip it.
+# Each callback has its own slot. The rejected overflow must not
+# hide the last survivor. Strict NULLs skip their call.
 # max_cost: 80000
 # max_query_memory_bytes: 1048576
 query TTITIT nosort
@@ -219,3 +219,90 @@ SELECT sum(lane_ratio(x,y)),max(lane_ord(o)) FROM slots
 # max_cost: 50000
 statement error 22012 division by zero
 SELECT sum(lane_ratio(x,y)) FROM slots
+
+# In every eight rows the predicate selects three, and the strict product
+# receives only two. The non-strict operand sees two NULLs among the three.
+# Rejected rows can fail either arithmetic kernel. Keep a wide
+# argument and a size-charged batch alongside the typed outputs.
+statement ok
+CREATE TABLE picked(id i32 PRIMARY KEY, k i32, v i64, x f32, d f64, o ord64, note text, keep bool)
+
+statement ok
+INSERT INTO picked
+SELECT g, CASE WHEN g%8<>3 THEN g%8 END,
+       CASE WHEN g%8=0 THEN 9007199254740993::i64 WHEN g%8=1 THEN -9007199254740993::i64 WHEN g%8<>2 THEN 9223372036854775807::i64 END,
+       3::f32, CASE WHEN g%8=0 THEN 1::f64 WHEN g%8=1 THEN 2::f64 WHEN g%8=2 THEN 0.5::f64 ELSE 0::f64 END,
+       CASE WHEN g%8=1 THEN '#-4'::ord64 END,
+       CASE WHEN g%8=0 THEN 'é' WHEN g%8=1 THEN 'abc' END,
+       CASE WHEN g%8<>3 THEN g%8<3 END
+FROM generate_series(1,1024) g
+
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query IITRRTT nosort
+SELECT count(*),count(lane_scale(v,k)),sum(lane_scale(v,k)),sum(lane_ratio(x,d)),avg(lane_ratio(x,d)),ksum(ord_or_zero(o)),sum(sized_len(note)) FROM picked WHERE k<3
+----
+384
+256
+-1152921504606847104
+1344
+3.5
+-512
+640
+
+# Keep the declared type when a callback is also a group key. This
+# expression consumes both the bare result and a nested one.
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query TITTR nosort
+SELECT ord_or_zero(o),count(*),sum(lane_scale(v,k)),sum(lane_scale(v,k)+1),avg(lane_ratio(x,d)) FROM picked WHERE keep GROUP BY ord_or_zero(o) ORDER BY ord_or_zero(o)
+----
+#-4
+128
+-1152921504606847104
+-1152921504606846976
+1.5
+#0
+256
+0
+128
+4.5
+
+# The key lane can contain integers outside an exact double and a
+# strict NULL in the same batch. Preserve the representative through spill.
+# max_cost: 80000
+query II nosort
+SELECT lane_scale(v,1),count(*) FROM picked WHERE k<3 GROUP BY lane_scale(v,1) ORDER BY lane_scale(v,1)
+----
+-9007199254740993
+128
+9007199254740993
+128
+NULL
+128
+
+# max_cost: 80000
+query ITIR nosort
+SELECT count(lane_scale(v,k)),sum(lane_scale(v,k)),count(lane_ratio(x,d)),avg(lane_ratio(x,d)) FROM picked WHERE k<0
+----
+0
+NULL
+0
+NULL
+
+# Separate failing rows with rejected ones. An earlier division error
+# wins over a later overflow in the first aggregate's compacted lane.
+statement ok
+INSERT INTO picked VALUES (1025,1,1,1,0,NULL,NULL,true),(1026,7,1,1,0,NULL,NULL,false),(1027,2,9223372036854775807,1,1,NULL,NULL,true)
+
+# max_cost: 80000
+statement error 22012 division by zero
+SELECT sum(lane_scale(v,k)),sum(lane_ratio(x,d)) FROM picked WHERE k<3
+
+# max_cost: 80000
+statement error 22003 lane_scale out of range
+SELECT count(lane_scale(v,k)) FROM picked WHERE k<3
+
+# max_cost: 2500
+statement error 54P01
+SELECT sum(lane_scale(v,k)) FROM picked WHERE k<3

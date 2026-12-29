@@ -675,10 +675,7 @@ func (f *hostFuncEntry) callBatch(ctx *HostContext, args [][]Value, n int, out [
 	var err error
 	switch {
 	case f.laneKernel != nil:
-		ls.prepareArgs(len(args))
-		for j, col := range args {
-			ls.args[j].fill(f.laneArgs[j], col, &ls.nulls[j])
-		}
+		f.fillLanes(ls, args)
 		return f.callLanes(ctx, n, out, ls)
 	case f.batchKernel != nil:
 		out, err = f.batchKernel(ctx, args, out)
@@ -1099,13 +1096,20 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 	return IntValue(n)
 }
 
-// callLanes runs a lane kernel over ls.args (n ≥ 1 rows, already coerced), from boxed
-// arguments or directly from a packed leaf. It appends results with callBatch's prefix meaning: every
+func (f *hostFuncEntry) fillLanes(ls *hostLaneScratch, args [][]Value) {
+	ls.prepareArgs(len(args))
+	for j, col := range args {
+		ls.args[j].fill(f.laneArgs[j], col, &ls.nulls[j])
+	}
+}
+
+// invokeLanes runs a lane kernel over ls.args (n ≥ 1 rows, already coerced), from boxed
+// arguments or directly from a packed leaf. It returns callBatch's prefix: every
 // row on success; the rows before a *LaneError's Row with its Err; none with any other error, which
 // raises at the batch's first row. A Row outside [0, n), a LaneError with no Err, or an output lane
 // the kernel replaced with a shorter one breaks the shape: 22000 at the first row, as callBatch's
 // shape error.
-func (f *hostFuncEntry) callLanes(ctx *HostContext, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
+func (f *hostFuncEntry) invokeLanes(ctx *HostContext, n int, ls *hostLaneScratch) (LaneOut, int, error) {
 	ls.out.prepare(f.laneResult, n)
 	copy(ls.callArgs, ls.args)
 	storage := ls.out
@@ -1121,14 +1125,19 @@ func (f *hostFuncEntry) callLanes(ctx *HostContext, n int, out []Value, ls *host
 		var le *LaneError
 		if errors.As(err, &le) {
 			if le.Row < 0 || le.Row >= n || le.Err == nil {
-				return out, newError(DataException, fmt.Sprintf("host function %s reported a failure at row %d of a batch of %d rows", f.name, le.Row, n))
+				return result, 0, newError(DataException, fmt.Sprintf("host function %s reported a failure at row %d of a batch of %d rows", f.name, le.Row, n))
 			}
 			answered, err = le.Row, le.Err
 		}
 	}
 	if !result.holds(f.laneResult, answered) {
-		return out, newError(DataException, fmt.Sprintf("host function %s replaced its output lane with a shorter one", f.name))
+		return result, 0, newError(DataException, fmt.Sprintf("host function %s replaced its output lane with a shorter one", f.name))
 	}
+	return result, answered, err
+}
+
+func (f *hostFuncEntry) callLanes(ctx *HostContext, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
+	result, answered, err := f.invokeLanes(ctx, n, ls)
 	// A text-family result is UTF-8 checked as convert_from checks its input (extensibility.md §4.2.1
 	// "The output"): an invalid row fails there, the rows before it standing. The check is a property
 	// of the result type — its output is text that must be UTF-8 (layout-classes.md §13.7 item 5).

@@ -5,7 +5,7 @@ import "unicode/utf8"
 // gatherPacked fills a lane call from a direct fold's current window.
 // A decline is still speculative. No host code has run, so gatherValues
 // can handle any conversion, deferred body or fallible decoder as usual.
-func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter) (int, bool) {
+func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter, filter *typedScan) (int, bool) {
 	first, n := s.base, len(s.member)
 	if n > typedBatchRows {
 		return 0, false
@@ -13,10 +13,14 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 	args := s.node.sargs
 	// A strict call needs the intersection of all columns' present rows.
 	// The common all-present case only needs a bitmap check per column.
+	rows := n
 	for i := range s.member {
 		s.member[i] = int32(i)
+		if filter != nil && !filter.selectedAt(first+i) {
+			s.member[i] = -1
+			rows--
+		}
 	}
-	rows := n
 	if strict {
 		for _, a := range args {
 			if a.kind != reColumn {
@@ -116,13 +120,13 @@ func (s *hostBatchSlot) gatherColumn(p *packedLeaf, c, j int, form laneForm, row
 	}
 	n := len(member)
 	if !strict && (r.width == 0 || countFixed(r.bitmap, first, first+n) != n) {
-		for i := range n {
-			if p.dirs.isNull(c, first+i) {
+		for i, m := range member {
+			if m >= 0 && p.dirs.isNull(c, first+i) {
 				if l.Nulls == nil {
-					*nulls = zeroed(*nulls, n)
+					*nulls = zeroed(*nulls, rows)
 					l.Nulls = *nulls
 				}
-				l.Nulls[i] = true
+				l.Nulls[m] = true
 			}
 		}
 	}
@@ -249,7 +253,7 @@ func (l *Lane) gatherNumeric(p *paxLeaf, r *paxRegion, class layoutClass, first 
 }
 
 // Strict calls compact in order (destination never exceeds source).
-// Non-strict calls keep all positions, zeroing the NULL placeholders.
+// Both kinds skip rejected rows. Non-strict calls zero the NULL placeholders.
 func compactLane[T any](v []T, member []int32, rows int, nulls []bool) []T {
 	if len(v) == 0 {
 		return nil
@@ -260,7 +264,8 @@ func compactLane[T any](v []T, member []int32, rows int, nulls []bool) []T {
 				v[m] = v[i]
 			}
 		}
-	} else if nulls != nil {
+	}
+	if nulls != nil {
 		var zero T
 		for i, null := range nulls {
 			if null {

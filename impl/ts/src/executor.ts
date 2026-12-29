@@ -871,6 +871,7 @@ import {
   unboundedBound,
 } from "./pmap.ts";
 import {
+  bindFoldSelection,
   bindLengthCount,
   bindStringLength,
   compileLaneFilter,
@@ -36655,6 +36656,7 @@ export class Engine {
     }
     if (!store.isFileBacked()) return null;
     const keyCol = grouped ? gset.keyCols[0]! : 0;
+    const onlyKey = gset.keyCols.length === 1 ? plan.groupExprs[keyCol - mask.length] : undefined;
     // A host key column of an integer class rides the lane as its lane value (host-types.md §3): a
     // key read as a number is re-wrapped as a value of the type.
     const keyType = grouped ? store.columnTypes()[keyCol] : undefined;
@@ -36662,7 +36664,8 @@ export class Engine {
       keyType?.kind === "scalar" &&
       (keyType.host?.storedValid || isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar) ||
         isDecimal(keyType.scalar) || hostGroupColumn(keyType));
-    const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
+    const keyHost = onlyKey?.kind === "hostFunc" && typeof onlyKey.fn.result !== "string"
+      ? onlyKey.fn.result : keyType?.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
       keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
 
@@ -36736,11 +36739,12 @@ export class Engine {
         });
         const exprOps = laneEvaluatesExpressions(plan);
         const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env) : null;
+        const selection = callbacks && plan.filter
+          ? bindFoldSelection(plan.filter, store.columnTypes(), params) : null;
         const foldEnv = callbacks ? { ...env, hostBatch: callbacks } : env;
         // A prefetched call already gathered every argument. Keep ordinary
         // scratch reads for composite expressions, misses and context users.
         const noReads: number[] = [];
-        const onlyKey = gset.keyCols.length === 1 ? plan.groupExprs[0] : undefined;
         const scratchInput = exprOps || opKind.includes(2) || gset.keyCols.some((c) => reuse[c]);
         const metered = meter.hasCeiling();
         // An unmetered run with no expression operand is not an attempt, so a filter error settles
@@ -36784,6 +36788,13 @@ export class Engine {
           ? plan.aggSpecs.map((s) => bindStringLength(s.operand, colTypes, mask)) : [];
         const lengthCount = !grouped && span ? bindLengthCount(span, mask, plan.aggSpecs) : null;
         const batch = !grouped && !lengthCount ? bindWholeFold(plan, colTypes, params, cardinalities) : null;
+        const accountGrowth = (a: Acc, before: number) => {
+          const delta = accVariableBytes(a) - before;
+          resident += delta;
+          if (delta > 0) {
+            if (!charge.tryReserveDirect(delta)) rejected = true;
+          } else if (delta < 0) charge.release(-delta);
+        };
         let packedRows = 0;
         let visited = 0;
         // One loop per leaf (packed-leaf.md §11 Track A5): a record whose filter and operands need
@@ -36798,6 +36809,8 @@ export class Engine {
           // Only inline columns can be read ahead. Deferred arguments stay
           // on the ordinary read path, including after group hand-over.
           const at = callbacks ? (row: number, col: number) => colAtNow(n, row, col) : null;
+          let selected: typeof selection = null;
+          let selectionEnd = first;
           callbacks?.reset();
           for (let i = first; i <= last; i++) {
             if ((visited & 255) === 0) {
@@ -36860,8 +36873,23 @@ export class Engine {
             if (span !== null) {
               inFilter = true;
               const before = meter.accrued;
-              const keep = laneKeepMaybe(span, n, i, scratch, env, meter);
-              const kept = isPendingEval(keep) ? yield* keep : keep;
+              if (selection && n.packed && i >= selectionEnd) {
+                selectionEnd = Math.min(last + 1, i + INTEGER_BATCH);
+                selected = selection.select(n.packed, i, selectionEnd) ? selection : null;
+              }
+              let kept: boolean;
+              if (selected) {
+                scratch.nextRecord();
+                meter.guard();
+                if (selected.cost) {
+                  meter.charge(selected.cost);
+                  meter.guard();
+                }
+                kept = !!selected.keep[i - selected.first];
+              } else {
+                const keep = laneKeepMaybe(span, n, i, scratch, env, meter);
+                kept = isPendingEval(keep) ? yield* keep : keep;
+              }
               inFilter = false;
               if (this.explainActualProfile) filterCost += meter.accrued - before;
               if (!kept) continue;
@@ -36870,7 +36898,7 @@ export class Engine {
               scratch.nextRecord();
             }
             nsurv++;
-            callbacks?.setRow(i, at!, last + 1, env, meter, n.packed);
+            callbacks?.setRow(i, at!, selection && n.packed ? selectionEnd : last + 1, env, meter, n.packed, selected ?? undefined);
             const foldStart = meter.accrued;
             if (!grouped) {
               for (let s = 0; s < plan.aggSpecs.length; s++) {
@@ -36907,6 +36935,11 @@ export class Engine {
                     }
                   }
                   const e = plan.aggSpecs[s]!.operand!;
+                  const x = callbacks?.takeNumber(e, meter);
+                  if (x !== undefined) {
+                    foldNumber(whole[s]!, x, meter);
+                    continue;
+                  }
                   const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
                   for (let x = 0; x < reads.length; x++) {
                     const c = reads[x]!;
@@ -36942,7 +36975,15 @@ export class Engine {
             let kv: Value | null = null;
             let tuple: Value[] | null = null;
             let measured: number | undefined;
-            if (plan.groupExprs.length !== 0 || gset.keyCols.length > 1) {
+            // A computed integer key has zero hash payload, just like
+            // a column. Materialize the declared type on insertion or
+            // spill, keeping wide keys on the exact bigint index.
+            const directKey = onlyKey && callbacks?.takeNumber(onlyKey, meter);
+            if (directKey !== undefined) {
+              const x = Number(directKey);
+              if (Number.isSafeInteger(x)) kn = x;
+              else kv = keyValue(BigInt(directKey));
+            } else if (plan.groupExprs.length !== 0 || gset.keyCols.length > 1) {
               if (!onlyKey || !callbacks?.covers(onlyKey)) {
                 for (const c of keyReads) {
                   if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
@@ -37010,6 +37051,11 @@ export class Engine {
                 if (length !== undefined) v = length;
                 else if (k === 4) {
                   const e = plan.aggSpecs[s]!.operand!;
+                  const x = callbacks?.takeNumber(e, meter);
+                  if (x !== undefined) {
+                    foldNumber(accs[s]!, x, meter);
+                    continue;
+                  }
                   const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
                   for (let x = 0; x < reads.length; x++) {
                     const c = reads[x]!;
@@ -37079,15 +37125,7 @@ export class Engine {
                   const w = foldSmallDecimal(a, u, ds);
                   if (w >= 0) {
                     decWork += w;
-                    if (variable[s]) {
-                      const delta = accVariableBytes(a) - before;
-                      resident += delta;
-                      if (delta > 0) {
-                        if (!charge.tryReserveDirect(delta)) rejected = true;
-                      } else if (delta < 0) {
-                        charge.release(-delta);
-                      }
-                    }
+                    if (variable[s]) accountGrowth(a, before);
                     continue;
                   }
                 }
@@ -37097,6 +37135,14 @@ export class Engine {
               if (length !== undefined) v = length;
               else if (k === 4) {
                 const e = plan.aggSpecs[s]!.operand!;
+                const x = callbacks?.takeNumber(e, meter);
+                if (x !== undefined) {
+                  const a = accs[s]!;
+                  const before = variable[s] ? accVariableBytes(a) : 0;
+                  foldNumber(a, x, meter);
+                  if (variable[s]) accountGrowth(a, before);
+                  continue;
+                }
                 const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
                 for (let x = 0; x < reads.length; x++) {
                   const c = reads[x]!;
@@ -37120,13 +37166,7 @@ export class Engine {
               if (variable[s]) {
                 const before = accVariableBytes(accs[s]!);
                 foldAcc(accs[s]!, v, meter);
-                const delta = accVariableBytes(accs[s]!) - before;
-                resident += delta;
-                if (delta > 0) {
-                  if (!charge.tryReserveDirect(delta)) rejected = true;
-                } else if (delta < 0) {
-                  charge.release(-delta);
-                }
+                accountGrowth(accs[s]!, before);
               } else {
                 foldAcc(accs[s]!, v, meter);
               }
@@ -58725,31 +58765,71 @@ export function foldSmallDecimal(a: Acc, u: number, s: number): number {
   return work;
 }
 
-// foldSmallValue is the decimal SUM/AVG fold of an integer or decimal value whose unscaled integer is
-// a safe integer, through foldSmallDecimal: the charge and guard of the Decimal fold, with no Decimal
-// built. False when it folded nothing (the caller folds the value as a Decimal).
-function foldSmallValue(a: Acc, v: Value, m: Meter): boolean {
-  let u: number;
-  let s: number;
-  if (v.kind === "decimal") {
-    u = v.dec.unscaledNumber();
-    if (Number.isNaN(u)) return false;
-    s = v.dec.scale;
-  } else if (v.kind === "int" || v.kind === "host") {
-    // An integer class's host value folds as its carrier (extensibility.md §4.2.5).
-    const n = (v as { int: bigint }).int;
-    if (n > MAX_SAFE_BIGINT || n < -MAX_SAFE_BIGINT) return false;
-    u = Number(n);
-    s = 0;
-  } else {
-    return false;
+// An exact carrier can enter the same accumulation as an ordinary
+// expression. Keep wide integers exact through the Decimal promotion.
+function foldDecimalInput(a: Acc, v: bigint | Decimal, m: Meter): void {
+  const integer = typeof v === "bigint";
+  const u = integer ? Number(v) : v.unscaledNumber();
+  if (Number.isSafeInteger(u)) {
+    const w = foldSmallDecimal(a, u, integer ? 0 : v.scale);
+    if (w >= 0) {
+      if (w > 0) m.charge(COSTS.decimalWork * BigInt(w));
+      m.guard();
+      return;
+    }
   }
-  const w = foldSmallDecimal(a, u, s);
-  if (w < 0) return false;
-  // A zero charge accrues nothing and crosses no ceiling, so it is skipped (as foldAcc does).
-  if (w > 0) m.charge(COSTS.decimalWork * BigInt(w));
+  if (a.sumNS >= 0) settleSmallSum(a);
+  const inc = integer ? Decimal.fromBigInt(v) : v;
+  const w = workLinear(a.sumDec, inc);
+  if (w > 1) m.charge(COSTS.decimalWork * BigInt(w - 1));
   m.guard();
-  return true;
+  // Keep the uncapped running numerator until the final SUM or AVG.
+  a.sumDec = a.sumDec.addUncapped(inc);
+  if (a.plan === "avg") a.count += 1n;
+  else a.seen = true;
+}
+
+function foldSumInt(a: Acc, n: bigint): void {
+  const s = a.sumInt + n;
+  if (!inRange("i64", s)) throw overflow("i64");
+  a.sumInt = s;
+  a.seen = true;
+}
+
+// Keep scan order and re-round a real total at each addition (float.md §7).
+function foldFloatInput(a: Acc, n: number): void {
+  a.count += 1n;
+  a.seen = true;
+  if (Number.isNaN(n)) a.floatNaN = true;
+  else if (n === Infinity) a.floatPosInf = true;
+  else if (n === -Infinity) a.floatNegInf = true;
+  else {
+    const x = canonFloat(n);
+    a.floatTotal = a.floatWidth === "f32" ? Math.fround(a.floatTotal + x) : a.floatTotal + x;
+  }
+}
+
+// Only an eligible aggregate operand (host_batch.ts) can supply a
+// non-NULL primitive directly. The normal fold shares the same updates.
+export function foldNumber(a: Acc, x: bigint | number, m: Meter): void {
+  switch (a.plan) {
+    case "count":
+      a.count += 1n;
+      break;
+    case "sumInt":
+      foldSumInt(a, BigInt(x));
+      break;
+    case "sumDecimal":
+    case "avg":
+      foldDecimalInput(a, BigInt(x), m);
+      break;
+    case "sumFloat":
+    case "avgFloat":
+      foldFloatInput(a, x as number);
+      break;
+    default:
+      throw new Error("unexpected numeric callback accumulator");
+  }
 }
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -58818,62 +58898,18 @@ export function foldAcc(a: Acc, v: Value, m: Meter): void {
       if (v.kind !== "null") a.count += 1n;
       break;
     case "sumInt":
-      // An integer class's host value (an aggregate naming the kernel over a host type,
-      // extensibility.md §4.2.5) folds as its carrier.
-      if (v.kind === "int" || v.kind === "host") {
-        const s = a.sumInt + (v as { int: bigint }).int;
-        if (!inRange("i64", s)) throw overflow("i64");
-        a.sumInt = s;
-        a.seen = true;
-      }
+      if (v.kind === "int" || v.kind === "host") foldSumInt(a, v.int!);
       break;
     case "sumDecimal":
-      if (v.kind !== "null") {
-        if (foldSmallValue(a, v, m)) break;
-        if (a.sumNS >= 0) settleSmallSum(a);
-        const inc = toDecimal(v);
-        // A zero charge accrues nothing and crosses no ceiling, so it is skipped.
-        const w = workLinear(a.sumDec, inc);
-        if (w > 1) m.charge(COSTS.decimalWork * BigInt(w - 1));
-        m.guard();
-        // Uncapped: the running sum may exceed the §2 format cap mid-fold; only the FINAL
-        // result is cap-checked (in finalizeAcc), matching PG and making the trap
-        // order-independent (spec/design/decimal.md §2, determinism.md §7).
-        a.sumDec = a.sumDec.addUncapped(inc);
-        a.seen = true;
-      }
-      break;
     case "avg":
       if (v.kind !== "null") {
-        if (foldSmallValue(a, v, m)) break;
-        if (a.sumNS >= 0) settleSmallSum(a);
-        const inc = toDecimal(v);
-        // A zero charge accrues nothing and crosses no ceiling, so it is skipped.
-        const w = workLinear(a.sumDec, inc);
-        if (w > 1) m.charge(COSTS.decimalWork * BigInt(w - 1));
-        m.guard();
-        // Preserve the uncapped numerator until division (decimal.md §2).
-        a.sumDec = a.sumDec.addUncapped(inc);
-        a.count += 1n;
+        const input = v.kind === "int" || v.kind === "host" ? v.int! : toDecimal(v);
+        foldDecimalInput(a, input, m);
       }
       break;
     case "sumFloat":
     case "avgFloat":
-      // Float SUM/AVG: fold each finite input into the running total in scan order (float.md §7 —
-      // fold order ledgered non-deterministic); NaN/±Inf only set a flag (special-value resolution
-      // stays order-independent). NULL is skipped (every aggregate). When f32 the running total is
-      // re-rounded to binary32 each add (the width-correct fold).
-      if (v.kind === "f32" || v.kind === "f64") {
-        a.count += 1n;
-        a.seen = true;
-        if (Number.isNaN(v.value)) a.floatNaN = true;
-        else if (v.value === Infinity) a.floatPosInf = true;
-        else if (v.value === -Infinity) a.floatNegInf = true;
-        else {
-          const x = canonFloat(v.value); // -0 → +0
-          a.floatTotal = a.floatWidth === "f32" ? Math.fround(a.floatTotal + x) : a.floatTotal + x;
-        }
-      }
+      if (v.kind === "f32" || v.kind === "f64") foldFloatInput(a, v.value);
       break;
     case "min":
     case "max":

@@ -26,8 +26,8 @@ const readAheadRows = 64
 
 // hostBatchSlot is one eligible call node's prefetched outcomes over the site's current chunk.
 type hostBatchSlot struct {
-	// node is the call node's identity (its pointer in the plan the site evaluates) — compared, never
-	// followed. A node outside this site's expression list (a subquery's) never matches.
+	// node identifies the call in this site's expression list. A call
+	// in a subquery never matches.
 	node *rExpr
 	// base is the site row index of the chunk's first row.
 	base int
@@ -38,10 +38,13 @@ type hostBatchSlot struct {
 	// row has no prefetched outcome (a NULL / unevaluable argument) or its outcome was already taken on
 	// replay. Its length is the chunk's row count.
 	member []int32
-	// results holds the kernel's results in batch-row order. When err is non-nil it is the outcome of
-	// batch row len(results), and every batch row after it was never computed.
-	results []Value
-	err     error
+	// A direct numeric operand leaves the prefix in lanes.out. Other
+	// consumers use results. An error belongs to batch row answered.
+	typed    *hostFuncEntry
+	operand  int // aggregate index for a typed result
+	answered int
+	results  []Value
+	err      error
 	// cols is the argument-column buffer handed to the kernel, reused from chunk to chunk. A kernel may
 	// return an argument column as its results (an identity map); that is harmless, since a chunk's
 	// results are dead once the next prefetch refills cols.
@@ -71,6 +74,9 @@ type hostBatch struct {
 	// scratch is the meter a prefetch evaluates arguments under; trivially evaluable arguments never
 	// charge it.
 	scratch costMeter
+	// Optional WHERE selection shared by all slots of a direct fold.
+	filter  *typedScan
+	outputs []*hostBatchSlot
 }
 
 // triviallyEvaluable reports whether e is free and cannot raise, so a prefetch may evaluate it
@@ -148,13 +154,34 @@ func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry) *hostBatch
 	}
 	for i := range specs {
 		if op := specs[i].operand; op != nil {
+			first := len(slots)
 			slots = collectHostCalls(op, ext, slots)
+			// Only a call which is itself the operand can feed the
+			// accumulator directly. Nested calls serve their parent first.
+			if first < len(slots) && slots[first].node == op {
+				f := op.hostEntry(ext)
+				if f.canFoldLane(op, specs[i].plan) {
+					slots[first].typed, slots[first].operand = f, i
+				}
+			}
 		}
 	}
 	if len(slots) == 0 {
 		return nil
 	}
-	return &hostBatch{slots: slots, scratch: costMeter{scalarLimit: defaultScalarBytes}}
+	b := &hostBatch{slots: slots, scratch: costMeter{scalarLimit: defaultScalarBytes}}
+	// The slot array is now stable.
+	if len(specs) != 0 {
+		for i := range slots {
+			if slots[i].typed != nil {
+				if b.outputs == nil {
+					b.outputs = make([]*hostBatchSlot, len(specs))
+				}
+				b.outputs[slots[i].operand] = &slots[i]
+			}
+		}
+	}
+	return b
 }
 
 // setRow makes row i of the site current. When a slot's chunk does not settle it, prefetch a new
@@ -168,6 +195,11 @@ func (b *hostBatch) setRow(i int, rows []storedRow, end int, env *evalEnv, meter
 // holds the leaf and does not need to construct a row buffer.
 func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env *evalEnv, meter *costMeter) {
 	b.row = i
+	var filter *typedScan
+	if b.filter != nil && b.filter.bound {
+		filter = b.filter
+		end = min(end, filter.first+filter.left)
+	}
 	for k := range b.slots {
 		slot := &b.slots[k]
 		if slot.disabled {
@@ -175,7 +207,7 @@ func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env 
 		}
 		if i < slot.base || i >= slot.base+slot.valid {
 			headroom, metered := meter.headroom()
-			slot.prefetch(i, rows, leaf, end, env, &b.scratch, meter, headroom, metered)
+			slot.prefetch(i, rows, leaf, end, env, &b.scratch, meter, headroom, metered, filter)
 		}
 	}
 }
@@ -224,7 +256,11 @@ func (b *hostBatch) take(node *rExpr) (v Value, ok bool, size int64, err error) 
 	if m < len(slot.sizes) {
 		size = slot.sizes[m]
 	}
-	if m < len(slot.results) {
+	if m < slot.answered {
+		if slot.typed != nil {
+			// A group handed over to spill may need an owned scalar.
+			return slot.typed.laneResultValue(&slot.lanes.out, m), true, size, nil
+		}
 		return slot.results[m], true, size, nil
 	}
 	return Value{}, true, size, slot.err
@@ -259,7 +295,7 @@ func prefetchLeafArg(n *pnode, i, c int) (Value, bool) {
 // prefetch fills this slot's chunk starting at site row start. The kernel runs under a speculative
 // context whose cancellation check reads meter; a call that uses the context otherwise disables the
 // slot (hostBatchSlot.disabled).
-func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, end int, env *evalEnv, scratch, meter *costMeter, headroom int64, metered bool) {
+func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, end int, env *evalEnv, scratch, meter *costMeter, headroom int64, metered bool, filter *typedScan) {
 	call := slot.node
 	hf := call.hostEntry(env.exec.session.env.hosts)
 	strict := call.hostStrict(hf)
@@ -280,35 +316,43 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 	var batchRows int
 	var direct bool
 	if leaf != nil && leaf.packed != nil && hf.laneKernel != nil {
-		batchRows, direct = slot.gatherPacked(leaf.packed, hf, strict, env, scratch)
+		batchRows, direct = slot.gatherPacked(leaf.packed, hf, strict, env, scratch, filter)
 	}
 	if !direct {
-		batchRows = slot.gatherValues(rows, leaf, hf, strict, env, scratch)
+		batchRows = slot.gatherValues(rows, leaf, hf, strict, env, scratch, filter)
 	}
-	slot.results, slot.err = nil, nil
+	slot.results, slot.err, slot.answered = nil, nil, 0
 	slot.valid = n
 	if batchRows > 0 {
-		if cap(slot.out) < batchRows {
-			slot.out = make([]Value, 0, n)
-		}
 		slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.hostColl, call.hostInfo, true)
-		if direct {
-			slot.results, slot.err = hf.callLanes(&slot.ctx, batchRows, slot.out[:0], &slot.lanes)
+		if slot.typed != nil {
+			if !direct {
+				hf.fillLanes(&slot.lanes, coerceSigBatch(call.hostArgs, slot.cols))
+			}
+			slot.answered, slot.err = hf.runTypedLanes(&slot.ctx, batchRows, &slot.lanes)
 		} else {
-			slot.results, slot.err = hf.callBatch(&slot.ctx, slot.cols, batchRows, slot.out[:0], &slot.lanes, call.hostArgs)
+			if cap(slot.out) < batchRows {
+				slot.out = make([]Value, 0, n)
+			}
+			if direct {
+				slot.results, slot.err = hf.callLanes(&slot.ctx, batchRows, slot.out[:0], &slot.lanes)
+			} else {
+				slot.results, slot.err = hf.callBatch(&slot.ctx, slot.cols, batchRows, slot.out[:0], &slot.lanes, call.hostArgs)
+			}
+			slot.answered = len(slot.results)
 		}
 		if slot.ctx.abandoned {
 			// The kernel charged, reserved or failed through its context: those must happen at
 			// replay's point, so the chunk is dropped and the site calls the kernel row by row.
 			slot.disabled = true
-			slot.results, slot.err = nil, nil
+			slot.results, slot.err, slot.answered = nil, nil, 0
 			return
 		}
 	}
 	if slot.err != nil {
 		// The chunk settles through the failing row; a later row starts a new chunk.
 		for k, m := range slot.member {
-			if int(m) == len(slot.results) {
+			if int(m) == slot.answered {
 				slot.valid = k + 1
 				break
 			}
@@ -318,7 +362,7 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 
 // gatherValues is the general route for boxed kernels, rows already in
 // hand and any leaf input that could not go directly into typed lanes.
-func (slot *hostBatchSlot) gatherValues(rows []storedRow, leaf *pnode, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter) int {
+func (slot *hostBatchSlot) gatherValues(rows []storedRow, leaf *pnode, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter, filter *typedScan) int {
 	call, start, n := slot.node, slot.base, len(slot.member)
 	if slot.cols == nil {
 		slot.cols = make([][]Value, len(call.sargs))
@@ -341,6 +385,9 @@ rows:
 			row = rows[start+k]
 		}
 		slot.member[k] = -1
+		if filter != nil && !filter.selectedAt(start+k) {
+			continue
+		}
 		for j, a := range call.sargs {
 			var v Value
 			var available bool

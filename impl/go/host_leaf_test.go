@@ -79,7 +79,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 			return &LaneError{Row: 17, Err: newError(DataException, "prefix")}
 		}
 		for range 2 {
-			slot.prefetch(1, rows, leaf, n, env, &costMeter{}, &costMeter{}, 100, true)
+			slot.prefetch(1, rows, leaf, n, env, &costMeter{}, &costMeter{}, 100, true, nil)
 			if slot.err == nil || len(slot.results) != 17 || leaf != nil && slot.cols != nil {
 				t.Fatalf("unexpected prefetch: results=%d err=%v boxed=%t", len(slot.results), slot.err, slot.cols != nil)
 			}
@@ -94,5 +94,53 @@ func TestHostPackedLaneGather(t *testing.T) {
 		if want, got := probe(nil), probe(node); got != want {
 			t.Fatalf("strict=%t, packed result differs from boxed\n%s\n%s", hf.strict, got, want)
 		}
+	}
+
+	// Bind a non-strict direct SUM. The kernel must get compact null
+	// masks, and replacing its output must leave an owned prefix in
+	// the slot, with no boxed result array. A spill can take a scalar
+	// from that same prefix without calling the kernel again.
+	call.result = scalarInt32
+	shared := make([]int32, n)
+	hf.laneKernel = func(_ *HostContext, args []Lane, out *LaneOut) error {
+		for j, x := range args[1].Int32 {
+			row := 2*j + 1
+			if args[1].Nulls[j] != rows[row][1].IsNull() || int64(x) != rows[row][1].num {
+				t.Fatalf("selected lane differs at row %d", row)
+			}
+			shared[j] = int32(row)
+		}
+		out.Int32 = shared
+		return &LaneError{Row: 3, Err: newError(DataException, "selected prefix")}
+	}
+	b := newFoldBatch(nil, []aggSpec{{plan: planSumInt, operand: call}}, nil)
+	b.filter = &typedScan{bound: true, first: 1, left: n - 1}
+	b.filter.batch.selected[0] = 0xaaaaaaaaaaaaaaaa
+	var lifetime int64
+	m := &costMeter{Limit: 10000, lifetimeLimit: 20000, lifetimeTotal: &lifetime}
+	b.setInput(1, nil, node, n, env, m)
+	clear(shared)
+	if len(b.outputs) != 1 || b.outputs[0] == nil {
+		t.Fatal("expected typed SUM")
+	}
+	slot := b.outputs[0]
+	if slot.valid != 7 || slot.answered != 3 || slot.results != nil || slot.out != nil {
+		t.Fatalf("unexpected prefix: valid=%d answered=%d boxed=%t", slot.valid, slot.answered, slot.results != nil)
+	}
+	a := &acc{plan: planSumInt}
+	for _, row := range []int{1, 3} {
+		if ok, err := slot.fold(a, row, m); !ok || err != nil {
+			t.Fatalf("row %d: used %t, err %v", row, ok, err)
+		}
+	}
+	if a.sumInt != 4 || m.Accrued != 2*(hf.cost+hf.perByte*int64(len("row1parameter"))) || lifetime != m.Accrued {
+		t.Fatalf("sum %d, cost %d, lifetime %d", a.sumInt, m.Accrued, lifetime)
+	}
+	b.row = 5
+	if v, ok, _, err := b.take(call); !ok || err != nil || v.num != 5 {
+		t.Fatalf("spill result %v, used %t, err %v", v, ok, err)
+	}
+	if ok, err := slot.fold(a, 7, m); !ok || err == nil || err != slot.err {
+		t.Fatalf("expected selected prefix error: used %t, err %v", ok, err)
 	}
 }

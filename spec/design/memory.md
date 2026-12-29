@@ -405,7 +405,10 @@ contract, because it decides what a statement reserves:
   decimal, or float) over a bare column or over an expression on the allowlist.
   A direct base-table fold admits nonvolatile host callbacks in operands
   and grouping expressions. Preserve bounded batching of eligible calls
-  ([extensibility.md §4.2.1](extensibility.md)). Inline producers retain
+  ([extensibility.md §4.2.1](extensibility.md)). The selected positions
+  and typed result lanes are bounded scratch for the current window
+  ([layout-classes.md §7.4](layout-classes.md#74-host-lane-kernels)).
+  A group or spill entry never borrows that scratch. Inline producers retain
   their existing eligibility and exclude callbacks in aggregate operands.
   A registration naming an engine kernel uses the kernel's operation and
   physical representation for these checks. Keep the declared SQL type

@@ -1198,7 +1198,14 @@ impl HostFunction {
                 for ((cols, form), col) in lanes.inputs(sig).zip(args) {
                     cols.fill(form, col.iter());
                 }
-                return self.call_filled_lanes(ctx, n, out, lanes);
+                let (answered, failure) = self.invoke_lanes(ctx, n, lanes);
+                for i in 0..answered {
+                    match self.lane_result(lanes, i) {
+                        Ok(value) => out.push(value),
+                        Err(e) => return Some(e),
+                    }
+                }
+                return failure;
             }
             Kernel::Row(k) => (|| {
                 let mut row = Vec::with_capacity(args.len());
@@ -1252,35 +1259,18 @@ impl HostFunction {
         )
     }
 
-    /// Run a kernel once its inputs are filled, whether from values or a packed leaf.
-    pub(crate) fn call_filled_lanes(
+    /// Invoke the kernel over filled inputs. The typed output remains in
+    /// scratch. Only its answered prefix is valid, ending before a failed
+    /// row. As for a boxed batch, malformed failures belong to row zero.
+    pub(crate) fn invoke_lanes(
         &self,
         ctx: &mut HostContext<'_>,
         n: usize,
-        out: &mut Vec<Value>,
         ls: &mut LaneScratch,
-    ) -> Option<EngineError> {
+    ) -> (usize, Option<EngineError>) {
         let Kernel::Lane(k) = &self.kernel else {
             unreachable!("only a lane kernel has lane inputs")
         };
-        let res = self.call_lanes(ctx, k, n, out, ls);
-        self.finish_batch(ctx, n, out, res)
-    }
-
-    /// Run lane kernel `k` under `ctx` over `ls` (column-major, `n ≥ 1` rows, already coerced;
-    /// NULLs only for a non-strict function, marked in the lanes' NULL masks) through `ls`'s reusable
-    /// lanes, appending the results to `out` with [`call_batch_into`](Self::call_batch_into)'s prefix
-    /// meaning: every row on success; the rows before a [`LaneError`]'s `row`, then its error. A
-    /// `row` outside `[0, n)` breaks the shape: `22000` at the first row, as a batch kernel's shape
-    /// error. A context method's failure the kernel did not return fails at the first row.
-    fn call_lanes(
-        &self,
-        ctx: &mut HostContext<'_>,
-        k: &LaneCode,
-        n: usize,
-        out: &mut Vec<Value>,
-        ls: &mut LaneScratch,
-    ) -> Result<()> {
         let sig = self
             .lane
             .as_ref()
@@ -1315,25 +1305,19 @@ impl HostFunction {
             ctx.absorb(outcome);
             res
         };
-        let (answered, error) = match res {
+        match res {
             Ok(()) => (n, None),
             Err(LaneError { row, error }) if row < n => (row, Some(error)),
-            Err(LaneError { row, .. }) => {
-                return Err(EngineError::new(
+            Err(LaneError { row, .. }) => (
+                0,
+                Some(EngineError::new(
                     SqlState::DataException,
                     format!(
                         "host function {} reported a failure at row {row} of a batch of {n} rows",
                         self.name
                     ),
-                ));
-            }
-        };
-        for i in 0..answered {
-            out.push(self.lane_value(sig, out_cols, var, i)?);
-        }
-        match error {
-            Some(e) => Err(e),
-            None => Ok(()),
+                )),
+            ),
         }
     }
 
@@ -1344,14 +1328,11 @@ impl HostFunction {
     /// a `bytes(n)` row is `n` bytes). A `varbytes` row's bytes are moved out, not copied. A text-like
     /// result (`text`, `bpchar`, `json`, `jsonpath`) is validated as `convert_from(…, 'UTF8')`
     /// validates its input: an invalid sequence or a NUL byte is `22021` at its row.
-    fn lane_value(
-        &self,
-        sig: &LaneSig,
-        o: &LaneCols,
-        var: &mut [Vec<u8>],
-        i: usize,
-    ) -> Result<Value> {
+    pub(crate) fn lane_result(&self, ls: &mut LaneScratch, i: usize) -> Result<Value> {
         use crate::layout_gen::LayoutClass as C;
+        let sig = self.lane.as_ref().expect("lane signature");
+        let o = &ls.out;
+        let var = &mut ls.var;
         let entry = sig.result_entry.as_ref();
         let n = match sig.result.class {
             C::Bool => {
@@ -1906,7 +1887,35 @@ pub(crate) struct LaneScratch {
     var: Vec<Vec<u8>>,
 }
 
+/// A fixed scalar that requires no conversion or per-value validation
+/// before an aggregate consumes its carrier (layout-classes.md §7.4).
+pub(crate) enum LaneScalar {
+    Integer(i64),
+    Float(f64),
+    Bool(bool),
+}
+
 impl LaneScratch {
+    pub(crate) fn scalar(&self, sig: &LaneSig, i: usize) -> Option<LaneScalar> {
+        use crate::layout_gen::LayoutClass as C;
+        if let Some(e) = &sig.result_entry
+            && (e.stored_range.is_some()
+                || e.stored_valid.is_some()
+                || e.inline_scalarless().is_some())
+        {
+            return None;
+        }
+        Some(match sig.result.class {
+            C::Int16 => LaneScalar::Integer(i64::from(self.out.i16s[i])),
+            C::Int32 => LaneScalar::Integer(i64::from(self.out.i32s[i])),
+            C::Int64 => LaneScalar::Integer(self.out.i64s[i]),
+            C::Float32 => LaneScalar::Float(f64::from(self.out.f32s[i])),
+            C::Float64 => LaneScalar::Float(self.out.f64s[i]),
+            C::Bool => LaneScalar::Bool(self.out.bools[i]),
+            _ => return None,
+        })
+    }
+
     pub(crate) fn inputs<'a>(
         &'a mut self,
         sig: &'a LaneSig,

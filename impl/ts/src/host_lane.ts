@@ -22,6 +22,7 @@ import {
 import { classBodyWidth, classInteger, scalarLayout } from "./layout.ts";
 import { TAG_INLINE_BARE } from "./leaf_compact.ts";
 import type { PackedLeaf, Span } from "./pmap.ts";
+import type { FoldSelection } from "./span_filter.ts";
 import { isTextLike } from "./types.ts";
 import { decodeUtf8Text, utf8CodePoints } from "./utf8_text.ts";
 import type { LayoutClass } from "./layout_gen.ts";
@@ -604,6 +605,9 @@ function packedColumn(
 // only what a larger batch or a varbytes result needs (§4.2.1 "The call path's floor"). Its buffers
 // are made on first use, so the scratch of a function with another kernel shape stays empty.
 export class HostLaneScratch {
+  // A numeric fold can borrow this slot's typed output until the next
+  // window. A partial failure publishes only the successfully filled prefix.
+  numeric?: { values?: Exclude<LaneOut, FixedLane | Uint8Array[]>; answered: number };
   private readonly argBufs: LaneBuffer[] = [];
   readonly args: Lane[] = [];
   private outBuf: LaneBuffer | null = null;
@@ -640,11 +644,13 @@ export class HostLaneScratch {
     start: number,
     member: number[],
     strict: boolean,
+    selected?: FoldSelection,
   ): number | null {
     if (forms.length !== sources.length) return null;
     let n = 0;
     for (let k = 0; k < member.length; k++) {
       member[k] = -1;
+      if (selected && !selected.keep[start + k - selected.first]) continue;
       let skip = false;
       if (strict) {
         for (const src of sources) {
@@ -670,8 +676,9 @@ export class HostLaneScratch {
         if (!lane) return null;
         this.args[j] = lane;
         if (!strict) {
-          for (let i = 0; i < n; i++) {
-            if (!p.isNull(start + i, src)) continue;
+          for (let k = 0; k < member.length; k++) {
+            const i = member[k]!;
+            if (i < 0 || !p.isNull(start + k, src)) continue;
             mask ??= b.maskOf(n);
             mask[i] = 1;
           }

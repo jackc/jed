@@ -4401,6 +4401,12 @@ impl Engine {
             host_batch: host.as_ref(),
             ..*env
         };
+        let single_key = match (&host, gset.key_cols.as_slice()) {
+            (Some(batch), [c]) if *c >= col_types.len() => {
+                Some((batch, &plan.group_exprs[*c - col_types.len()]))
+            }
+            _ => None,
+        };
         let mut keys = Row::with_capacity(gset.key_cols.len());
 
         // Fold each scanned row's touched columns straight into its accumulator during ONE tree walk —
@@ -4422,6 +4428,11 @@ impl Engine {
             .filter
             .get()
             .map(|f| LaneFilter::compile(f, col_types, mask, env));
+        let mut fold_filter = host
+            .as_ref()
+            .and_then(|_| span_filter::FoldFilter::bind(span.as_ref()?, col_types, env.params));
+        let mut selected = [false; 256];
+        let mut selection_base = None;
         let mut scratch = ScratchRow::new(mask.len());
         // How each aggregate reads its operand, decided once: COUNT(col) reads only nullness (Track A4);
         // a variable-width operand reuses the value the filter resolved, if any; any other operand
@@ -4610,6 +4621,18 @@ impl Engine {
                     nsurv += kept;
                     return Ok(stop - i);
                 }
+                if visited >= retry_at
+                    && let Some(filter) = &mut fold_filter
+                {
+                    selection_base = filter
+                        .select(
+                            node,
+                            i..stop,
+                            &mut selected[..stop - i],
+                            self.paths.as_deref(),
+                        )
+                        .map(|()| i);
+                }
                 retry_at = visited + stop - i;
                 visited += 1;
                 if spillable {
@@ -4617,22 +4640,27 @@ impl Engine {
                     units.pages += u.pages;
                     units.decompress += u.decompress;
                 }
-                match &span {
-                    Some(filter) => match filter.keep(node, i, &mut scratch, env, meter) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(1),
-                        Err(e) => {
-                            filter_failed = true;
-                            return Err(e);
+                let keep = selection_base.map(|first| &selected[i - first..stop - first]);
+                let passes = match (&span, &fold_filter, keep) {
+                    (_, Some(filter), Some(bits)) => {
+                        scratch.next_record();
+                        filter.charge(meter).map(|()| bits[0])
+                    }
+                    (Some(filter), _, _) => filter.keep(node, i, &mut scratch, env, meter),
+                    _ => {
+                        if scratch_record {
+                            scratch.next_record();
                         }
-                    },
-                    None if scratch_record => scratch.next_record(),
-                    None => {}
+                        Ok(true)
+                    }
+                };
+                if !passes.inspect_err(|_| filter_failed = true)? {
+                    return Ok(1);
                 }
                 nsurv += 1;
                 let fold_start = meter.accrued;
                 if let Some(batch) = &host {
-                    batch.set_leaf_row(visited - 1, node, i..stop, env, meter);
+                    batch.set_leaf_row(visited - 1, node, i..stop, keep, env, meter);
                 }
                 // Aggregate `si`'s operand for this record.
                 let mut operand = |read: OperandRead,
@@ -4696,6 +4724,12 @@ impl Engine {
                             }
                             continue;
                         }
+                        if let Some(batch) = &host
+                            && let Some(expr) = &plan.agg_specs[si].operand
+                            && batch.fold_lane(expr, &mut whole[si], self, meter)?
+                        {
+                            continue;
+                        }
                         let v = operand(*read, &mut scratch, meter)?;
                         whole[si].fold(v, meter)?;
                     }
@@ -4704,29 +4738,44 @@ impl Engine {
                 }
                 // Read keys in grouping order, before any operands.
                 keys.clear();
-                if !host
-                    .as_ref()
-                    .is_some_and(|batch| plan.group_exprs.iter().all(|e| batch.answered(e)))
+                let groups = table.as_mut().unwrap();
+                // An integer carrier has zero hash payload. On a hit the
+                // resident group already owns its representative key.
+                let hit = if let Some((batch, expr)) = single_key
+                    && groups.spilled.is_none()
                 {
-                    for &c in &key_reads {
-                        scratch.fill(node, i, c, plan.body_mask()[c])?;
-                    }
-                }
-                for &c in &gset.key_cols {
-                    if c < col_types.len() {
-                        if uses[c] > 1 {
-                            scratch.ensure(node, i, c)?;
+                    batch.take_scalar(expr, self, meter, |scalar| match scalar {
+                        crate::extension::LaneScalar::Integer(n) => groups.index.word(n),
+                        _ => None,
+                    })?
+                } else {
+                    None
+                };
+                if hit.is_none() {
+                    if !host
+                        .as_ref()
+                        .is_some_and(|batch| plan.group_exprs.iter().all(|e| batch.answered(e)))
+                    {
+                        for &c in &key_reads {
+                            scratch.fill(node, i, c, plan.body_mask()[c])?;
                         }
-                        keys.push(scratch.read(node, i, c)?);
-                    } else {
-                        keys.push(plan.group_exprs[c - col_types.len()].eval(
-                            &scratch.vals,
-                            &fold_env,
-                            meter,
-                        )?);
+                    }
+                    for &c in &gset.key_cols {
+                        if c < col_types.len() {
+                            if uses[c] > 1 {
+                                scratch.ensure(node, i, c)?;
+                            }
+                            keys.push(scratch.read(node, i, c)?);
+                        } else {
+                            keys.push(plan.group_exprs[c - col_types.len()].eval(
+                                &scratch.vals,
+                                &fold_env,
+                                meter,
+                            )?);
+                        }
                     }
                 }
-                table.as_mut().unwrap().fold(&mut keys, meter, |si, m| {
+                groups.fold(&mut keys, hit, meter, host.as_ref(), |si, m| {
                     operand(operands[si], &mut scratch, m)
                 })?;
                 fold_live += meter.accrued - fold_start;
@@ -4876,7 +4925,9 @@ impl<'a> GroupTable<'a> {
     pub(crate) fn fold(
         &mut self,
         keys: &mut Row,
+        hit: Option<usize>,
         meter: &mut Meter,
+        host: Option<&HostBatch>,
         mut operand: impl FnMut(usize, &mut Meter) -> Result<Value>,
     ) -> Result<()> {
         let plan = self.plan;
@@ -4901,7 +4952,10 @@ impl<'a> GroupTable<'a> {
 
             return spill.put(&refs, state);
         }
-        let gi = match self.index.get(keys, &self.groups) {
+        let gi = match hit
+            .map(Ok)
+            .unwrap_or_else(|| self.index.get(keys, &self.groups))
+        {
             Ok(g) => g,
             Err(key) => {
                 let entry = self.base + keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
@@ -4927,10 +4981,20 @@ impl<'a> GroupTable<'a> {
         };
         let accs = &mut self.groups[gi].1;
         for si in 0..plan.agg_specs.len() {
-            let v = operand(si, meter)?;
-            if self.bounded && super::blocking_spill::acc_is_variable(&plan.agg_specs[si]) {
-                let before = super::blocking_spill::acc_variable_bytes(&accs[si]);
+            let before = (self.bounded
+                && super::blocking_spill::acc_is_variable(&plan.agg_specs[si]))
+            .then(|| super::blocking_spill::acc_variable_bytes(&accs[si]));
+            let direct = match (host, &plan.agg_specs[si].operand) {
+                (Some(batch), Some(expr)) => {
+                    batch.fold_lane(expr, &mut accs[si], self.db, meter)?
+                }
+                _ => false,
+            };
+            if !direct {
+                let v = operand(si, meter)?;
                 accs[si].fold(v, meter)?;
+            }
+            if let Some(before) = before {
                 let delta = super::blocking_spill::acc_variable_bytes(&accs[si]) - before;
                 self.resident += delta;
                 if delta > 0 {
@@ -4938,8 +5002,6 @@ impl<'a> GroupTable<'a> {
                 } else if delta < 0 {
                     self.charge.release(-delta);
                 }
-            } else {
-                accs[si].fold(v, meter)?;
             }
         }
 

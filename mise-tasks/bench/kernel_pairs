@@ -41,6 +41,12 @@ callbacks = {
   "filtered" => mix.map { |x| "sum((#{x})+v)::i64 FROM s WHERE k<32" },
   "computed" => (mix + %w[bench_value_row(k) bench_value_batch(k)]).map { |x| "sum(k) FROM s GROUP BY #{x}" }
 }
+# Vary how many arguments reach the same direct SUM. The original
+# filtered case also measures a callback nested inside arithmetic.
+[4, 32, 60].each do |cutoff|
+  callbacks["selected_#{cutoff}"] = mix.map { |x| "sum(#{x})::i64 FROM s WHERE k<#{cutoff}" }
+end
+callbacks["selected_group"] = mix.map { |x| "k,sum(#{x})::i64 FROM s WHERE k<4 GROUP BY k" }
 # Each expression partitions the same 4,096 rows. SUM(k) distinguishes
 # the groups without depending on a host type's output spelling.
 layouts = {
@@ -91,7 +97,11 @@ cases = groups.flat_map do |family, variants|
   variants.each_with_index.map do |expr, i|
     sql = "SELECT #{expr}"
     sql += " FROM s" unless expr.include?(" FROM ")
-    count = family == "boolean" ? 2 : (sql.include?("GROUP BY") ? 64 : 1)
+    count = case family
+    when "boolean" then 2
+    when "selected_group" then 4
+    else sql.include?("GROUP BY") ? 64 : 1
+    end
     {"name" => "kernel_#{family}_#{i}", "kind" => "query", "dataset" => "scratch",
      "seed" => 30, "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
      "expect_rows_per_iter" => count, "setup_sql" => fixture, "sql" => sql}

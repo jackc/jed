@@ -400,6 +400,27 @@ the representation or perform required validation. Avoid eager reads of
 deferred bodies. Changing the gather method must never invoke a callback
 twice or change logical sizes, metering or result types.
 
+**Filtering a fold window.** A bounded, side-effect-free predicate over
+available inputs can produce a selection before dispatch. Share it with
+the scan. Submit only positions where `WHERE` is TRUE to both batch and
+lane callbacks, including calls inside larger expressions and in grouping
+keys. Intersect that selection with strict argument presence. A non-strict
+kernel sees NULL masks in the resulting compact order. Keep the original
+positions for size charges, the answered prefix and the failing row.
+Rejected rows still count toward scan and predicate work. Preserve the
+filter's usual charges and attribution as the scan reaches each row.
+Do not speculate through lazy I/O, host calls or possible errors in the
+predicate. If selection is unavailable, keep the ordinary filter schedule.
+
+**Consuming results.** A compatible accumulator can read the typed
+result lane in place for the answered prefix. Use the existing type
+and aggregate rules, including exact integer width, floating-point input
+order, overflow, NULL handling, logical memory and spill. Validate shape
+before use and settle each call only when reached. Keep the lane alive
+until its last consumer in the window. Values retained beyond that point
+need independent storage. Other consumers may materialize a checked
+value. A failed or abandoned batch cannot leave a stale result behind.
+
 ### 7.5 Aggregates
 
 A host aggregate ([extensibility.md §4.2.3](extensibility.md), step 6b) needs a typed accumulator

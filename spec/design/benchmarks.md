@@ -126,6 +126,13 @@ float widths and a variable-length argument with a Boolean flag. Compare
 each callback against its own baseline. Keep the boxed and row forms of
 the integer function as controls for changes to shared callback handling.
 
+The `selected_4`, `selected_32` and `selected_60` families send 4, 32
+and 60 of every 64 rows to the same sum. Compare the direct operand
+with `filtered`, where arithmetic consumes the callback result, and
+`selected_group`, which also groups the sparse selection. Check the
+filter profile as well as the aggregate. Count callback inputs in
+focused tests because speculative calls do not appear in logical cost.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

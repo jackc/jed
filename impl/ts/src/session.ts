@@ -21,6 +21,7 @@ import {
   exprCallsHostFunction,
   finalizeAcc,
   foldAcc,
+  foldNumber,
   laneGroupKey,
   needsEagerScan,
   newAccFromSpec,
@@ -647,8 +648,7 @@ export function* foldAggWholeSteps(
       // An expression operand is evaluated over the survivor's row (charging its operators, as the
       // row path does per survivor).
       const expr = oc === null ? spec.operand : null;
-      const batch =
-        expr && HostBatch.forExprs([expr], env.exec.session.environment.hostFunctions());
+      const batch = expr && HostBatch.forFold([], [spec], env);
       const operandEnv = batch ? { ...env, hostBatch: batch } : env;
       for (let j = 0; j < nsurv; j++) {
         // Cancellation and the ceilings, at most every 256 records (the Rust core's cadence).
@@ -660,6 +660,11 @@ export function* foldAggWholeSteps(
           v = nullValue(); // COUNT(*) folds no value
         else {
           batch?.setRow(j, at, nsurv, env, meter);
+          const x = batch?.takeNumber(expr, meter);
+          if (x !== undefined) {
+            foldNumber(accs[si]!, x, meter);
+            continue;
+          }
           const r = evalExprMaybeSteps(expr, rowAt(j), operandEnv, meter);
           v = isPendingEval(r) ? yield* r : r;
         }
@@ -728,6 +733,11 @@ export function* groupByLaneKeySteps(
           if (expr === null)
             v = nullValue(); // COUNT(*) folds no value
           else {
+            const x = batch?.takeNumber(expr, meter);
+            if (x !== undefined) {
+              foldNumber(accs[si]!, x, meter);
+              continue;
+            }
             const r = evalExprMaybeSteps(expr, rowAt(j), foldEnv, meter);
             v = isPendingEval(r) ? yield* r : r;
           }

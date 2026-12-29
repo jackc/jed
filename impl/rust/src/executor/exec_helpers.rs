@@ -150,6 +150,10 @@ pub(crate) enum NewGroup {
 }
 
 impl LaneGroupIndex {
+    pub(super) fn word(&self, key: i64) -> Option<usize> {
+        self.words.get(&key).copied()
+    }
+
     pub(crate) fn get(
         &self,
         keys: &[Value],
@@ -166,7 +170,7 @@ impl LaneGroupIndex {
                     .map_err(NewGroup::Hashed);
             }
             if let Some(k) = group_lane_key(key) {
-                return self.words.get(&k).copied().ok_or(NewGroup::Word(k));
+                return self.word(k).ok_or(NewGroup::Word(k));
             }
         }
         let hash = self.tuples.hash(keys.iter());

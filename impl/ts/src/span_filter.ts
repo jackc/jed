@@ -28,7 +28,7 @@ import {
   synchronousEvalEnv,
 } from "./eval.ts";
 import { kregOf } from "./engine_kernel.ts";
-import { integerTest } from "./integer_pipeline.ts";
+import { INTEGER_BATCH, integerColumn, integerPredicate, integerTest } from "./integer_pipeline.ts";
 import { flipCompare } from "./operator_facts.ts";
 import {
   type AggSpec,
@@ -179,6 +179,66 @@ export function laneReuse(colTypes: ColType[], filtered: boolean): boolean[] {
 export type LaneFilter =
   | { kind: "span"; pred: SpanPred }
   | { kind: "plain"; expr: RExpr; cols: number[]; resolve: boolean };
+
+// A fold can share a bounded truth set with its callback gathers when
+// the test has fixed per-row cost and no fallible or deferred inputs.
+// The scan still settles the test in row order, including rejected rows.
+export type FoldSelection = {
+  first: number;
+  keep: Uint8Array;
+  cost: bigint;
+  select(p: PackedLeaf, first: number, end: number): boolean;
+};
+
+export function bindFoldSelection(
+  expr: RExpr,
+  types: ColType[],
+  params: Value[],
+): FoldSelection | null {
+  if (expr.kind === "column") {
+    const c = expr.index;
+    const t = types[c];
+    if (t?.kind !== "scalar" || t.host || !isClass(t.scalar, "bool")) return null;
+    return {
+      first: 0,
+      keep: new Uint8Array(INTEGER_BATCH),
+      cost: 0n,
+      select(p, first, end) {
+        this.first = first;
+        for (let i = first; i < end; i++) {
+          const bit = p.span(i, c, SPAN) ? SPAN.buf[SPAN.start]! : 0;
+          if (bit > 1) return false;
+          this.keep[i - first] = bit;
+        }
+        return true;
+      },
+    };
+  }
+  if (expr.kind !== "compare" || kregOf(expr)) return null;
+  if (expr.rhs.kind === "param") {
+    const arg = params[expr.rhs.index];
+    if (arg?.kind !== "int") return null;
+    expr = { ...expr, rhs: { kind: "constInt", value: arg.int } };
+  }
+  const cmp = integerPredicate(expr);
+  if (!cmp || !integerColumn(types[cmp.lhs.index])) return null;
+  const c = cmp.lhs.index;
+  return {
+    first: 0,
+    keep: new Uint8Array(INTEGER_BATCH),
+    cost: cmp.cost,
+    select(p, first, end) {
+      this.first = first;
+      const read = p.bindNumSlot(c);
+      for (let i = first; i < end; i++) {
+        const x = read ? read(i) : p.numSlot(i, c);
+        if (Number.isNaN(x)) return false;
+        this.keep[i - first] = Number(cmp.test(x));
+      }
+      return true;
+    },
+  };
+}
 
 export function compileLaneFilter(
   filter: RExpr,

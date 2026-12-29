@@ -3,6 +3,25 @@
 //! of impl/go aggregate.go; aggregate/window function-call resolution stays in mod.rs for now.
 
 use super::*;
+use crate::extension::LaneScalar;
+
+#[inline]
+fn add_integer(sum: &mut i64, seen: &mut bool, n: i64) -> Result<()> {
+    *sum = sum
+        .checked_add(n)
+        .ok_or_else(|| overflow(ScalarType::Int64))?;
+    *seen = true;
+    Ok(())
+}
+
+#[inline]
+fn add_decimal(sum: &mut Decimal, d: Decimal, m: &mut Meter) -> Result<()> {
+    m.charge(COSTS.decimal_work * ((decimal::work_linear(sum, &d) - 1) as i64));
+    m.checkpoint()?;
+    // SUM and AVG keep an uncapped numerator until finalization.
+    *sum = sum.add_uncapped(&d);
+    Ok(())
+}
 
 impl Acc {
     /// Build the accumulator for one resolved aggregate. Ordered-set aggregates need their
@@ -212,6 +231,42 @@ impl Acc {
         self.fold_in(value, m, None)
     }
 
+    /// A lane result is non-NULL by the kernel contract. The resolver
+    /// fixes the input class for these transitions. Other aggregates
+    /// require an owned value or a more general conversion.
+    pub(super) fn accepts_scalar(&self) -> bool {
+        matches!(
+            self,
+            Acc::Count(_)
+                | Acc::SumInt { .. }
+                | Acc::SumDecimal { .. }
+                | Acc::Avg { .. }
+                | Acc::FloatFold { .. }
+                | Acc::Bool { .. }
+        )
+    }
+
+    pub(super) fn fold_scalar(&mut self, value: LaneScalar, m: &mut Meter) -> Result<()> {
+        match (self, value) {
+            (Acc::Count(n), _) => *n += 1,
+            (Acc::SumInt { sum, seen }, LaneScalar::Integer(n)) => add_integer(sum, seen, n)?,
+            (Acc::SumDecimal { sum, seen }, LaneScalar::Integer(n)) => {
+                add_decimal(sum, Decimal::from_i64(n), m)?;
+                *seen = true;
+            }
+            (Acc::Avg { sum, count }, LaneScalar::Integer(n)) => {
+                add_decimal(sum, Decimal::from_i64(n), m)?;
+                *count += 1;
+            }
+            (Acc::FloatFold { width, state, .. }, LaneScalar::Float(f)) => state.add(*width, f),
+            (Acc::Bool { cur, is_and }, LaneScalar::Bool(b)) => {
+                *cur = Some(cur.map_or(b, |c| if *is_and { c && b } else { c || b }));
+            }
+            _ => unreachable!("resolved scalar aggregate operand"),
+        }
+        Ok(())
+    }
+
     /// [`fold`](Self::fold) with a host aggregate's context reading the session `sess` (Go's
     /// `acc.bindHostSession`): a stable or volatile aggregate reads its session inputs only so.
     pub(crate) fn fold_in(
@@ -229,31 +284,18 @@ impl Acc {
             }
             Acc::SumInt { sum, seen } => {
                 if let Some(v) = int_or_carrier(&value) {
-                    *sum = sum
-                        .checked_add(v)
-                        .ok_or_else(|| overflow(ScalarType::Int64))?;
-                    *seen = true;
+                    add_integer(sum, seen, v)?;
                 }
             }
             Acc::SumDecimal { sum, seen } => {
                 if !matches!(value, Value::Null) {
-                    let d = to_decimal(value);
-                    m.charge(COSTS.decimal_work * ((decimal::work_linear(sum, &d) - 1) as i64));
-                    m.checkpoint()?;
-                    // Uncapped: the running sum may exceed the §2 format cap mid-fold; only the
-                    // FINAL result is cap-checked (in `finalize`), matching PG and making the trap
-                    // order-independent (spec/design/decimal.md §2, determinism.md §7).
-                    *sum = sum.add_uncapped(&d);
+                    add_decimal(sum, to_decimal(value), m)?;
                     *seen = true;
                 }
             }
             Acc::Avg { sum, count } => {
                 if !matches!(value, Value::Null) {
-                    let d = to_decimal(value);
-                    m.charge(COSTS.decimal_work * ((decimal::work_linear(sum, &d) - 1) as i64));
-                    m.checkpoint()?;
-                    // Preserve the uncapped numerator until division (decimal.md §2).
-                    *sum = sum.add_uncapped(&d);
+                    add_decimal(sum, to_decimal(value), m)?;
                     *count += 1;
                 }
             }

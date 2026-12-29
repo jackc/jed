@@ -1,7 +1,7 @@
 //! Host-function batch prefetch (spec/design/extensibility.md §4.2.1) — speculative batch, scalar
 //! replay. An evaluation site that holds a chunk of rows asks [`HostBatch::set_row`] to call each
 //! eligible host function ONCE over the chunk's argument columns, then replays its ordinary
-//! row-at-a-time evaluation with the batch installed on the [`EvalEnv`]. The `HostFunc` eval arm still
+//! row-at-a-time evaluation with the batch installed on the [`EvalEnv`]. The evaluator or direct fold
 //! charges, guards, and type-checks per row exactly as before, and evaluates its arguments and
 //! short-circuits NULL for any row the batch cannot answer; for a prefetched row it takes the kernel's
 //! outcome from the cache, skipping the argument evaluation that would charge nothing, raise nothing,
@@ -24,7 +24,7 @@ pub(crate) const HOST_BATCH_ROWS: usize = 1024;
 #[derive(Clone, Copy)]
 enum BatchSource<'a, 'r> {
     Held(&'a dyn Fn(usize) -> &'r [Value]),
-    Leaf(&'a crate::pmap::Node, usize),
+    Leaf(&'a crate::pmap::Node, usize, Option<&'a [bool]>),
 }
 
 /// The largest read-ahead window a pulled site fills (extensibility.md §4.2.1): the window keeps its
@@ -57,9 +57,11 @@ struct Slot {
     /// How many chunk rows the prefetch settled: the whole chunk, or through the row the kernel
     /// reported failing. A row at or past `base + valid` starts a new chunk.
     valid: Cell<usize>,
-    /// Per chunk row: the kernel's result, or `None` (not prefetched — a NULL / unfetched argument,
-    /// the failing row, or a row past it). Taken (moved out) on replay.
-    values: RefCell<Vec<Option<Value>>>,
+    /// From a chunk position to its compacted output index. Unselected,
+    /// skipped and consumed positions have no result.
+    positions: RefCell<Vec<usize>>,
+    /// A packed call can leave its answer in the typed output lane.
+    typed: Cell<bool>,
     /// The chunk row the kernel reported failing, with its error. Taken on replay.
     error: RefCell<Option<(usize, EngineError)>>,
     /// The argument columns and result storage handed to the kernel, reused from chunk to chunk
@@ -203,7 +205,8 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                         .map_or_else(|| hf.arg_types.clone(), |g| g.args.clone()),
                     base: Cell::new(0),
                     valid: Cell::new(0),
-                    values: RefCell::new(Vec::new()),
+                    positions: RefCell::new(Vec::new()),
+                    typed: Cell::new(false),
                     error: RefCell::new(None),
                     cols: RefCell::new(args.iter().map(|_| Vec::new()).collect()),
                     members: RefCell::new(Vec::new()),
@@ -287,13 +290,14 @@ impl HostBatch {
         visited: usize,
         node: &crate::pmap::Node,
         range: std::ops::Range<usize>,
+        selected: Option<&[bool]>,
         env: &EvalEnv,
         meter: &Meter,
     ) {
         self.set_source_row(
             visited,
             visited + range.len(),
-            BatchSource::Leaf(node, range.start),
+            BatchSource::Leaf(node, range.start, selected),
             env,
             meter,
         );
@@ -331,7 +335,8 @@ impl HostBatch {
     pub(crate) fn reset(&self) {
         for slot in &self.slots {
             slot.valid.set(0);
-            slot.values.borrow_mut().clear();
+            slot.positions.borrow_mut().clear();
+            slot.out.borrow_mut().clear();
             slot.error.replace(None);
         }
     }
@@ -343,21 +348,97 @@ impl HostBatch {
         (i < slot.valid.get() && !slot.disabled.get()).then_some((slot, i))
     }
 
-    /// Only the exact root call may skip filling its input columns. The
-    /// evaluator still consumes the result, charges it and checks its type.
+    /// Only the exact root call can omit filling its input columns.
     pub(crate) fn answered(&self, node: &RExpr) -> bool {
         self.current(node)
-            .is_some_and(|(slot, i)| slot.values.borrow()[i].is_some())
+            .is_some_and(|(slot, i)| slot.positions.borrow()[i] != usize::MAX)
     }
 
-    /// The prefetched outcome of call node `node` for the current row, with the row's size-scaled
-    /// argument charge, or `None` when the batch cannot answer it (the caller then calls the kernel
-    /// for this row alone).
-    pub(crate) fn take(&self, node: &RExpr) -> Option<(Result<Value>, i64)> {
+    /// Consume a fixed scalar at its aggregate, when the lane's form
+    /// proves the result would pass the usual result checks. Other
+    /// consumers use `take`, including groups that have spilled.
+    pub(super) fn fold_lane(
+        &self,
+        expr: &RExpr,
+        acc: &mut Acc,
+        db: &Engine,
+        meter: &mut Meter,
+    ) -> Result<bool> {
+        if !acc.accepts_scalar() {
+            return Ok(false);
+        }
+        let Some(value) = self.take_scalar(expr, db, meter, Some)? else {
+            return Ok(false);
+        };
+        acc.fold_scalar(value, meter)?;
+        Ok(true)
+    }
+
+    /// Probe a scalar without committing to the shortcut. For example,
+    /// an existing integer group needs only the carrier, but a new group
+    /// must retain the full typed value. Only a successful probe spends
+    /// the prefetched outcome and settles the host call.
+    pub(super) fn take_scalar<T>(
+        &self,
+        expr: &RExpr,
+        db: &Engine,
+        meter: &mut Meter,
+        probe: impl FnOnce(crate::extension::LaneScalar) -> Option<T>,
+    ) -> Result<Option<T>> {
+        let Some((slot, i)) = self.current(expr) else {
+            return Ok(None);
+        };
+        if !slot.typed.get() {
+            return Ok(None);
+        }
+        let mut positions = slot.positions.borrow_mut();
+        let j = positions[i];
+        if j == usize::MAX {
+            return Ok(None);
+        }
+        let hf = expr.host_entry(db.host_registry());
+        let Some(value) = slot.lanes.borrow().scalar(hf.lane.as_ref().unwrap(), j) else {
+            return Ok(None);
+        };
+        let Some(hit) = probe(value) else {
+            return Ok(None);
+        };
+        positions[i] = usize::MAX;
+        meter.guard()?;
+        meter.charge(hf.cost);
+        meter.checkpoint()?;
+        super::eval::settle_prefetch(
+            hf,
+            slot.info.as_ref(),
+            slot.sizes.borrow().get(i).copied().unwrap_or(0),
+            meter,
+        )?;
+        meter.poll()?;
+        #[cfg(test)]
+        FOLDED_ROWS.set(FOLDED_ROWS.get() + 1);
+        Ok(Some(hit))
+    }
+
+    /// Move a boxed result once, or materialize just the requested typed
+    /// result when a key, enclosing expression or spill needs a Value.
+    pub(crate) fn take(
+        &self,
+        node: &RExpr,
+        hf: &crate::extension::HostFunction,
+    ) -> Option<(Result<Value>, i64)> {
         let (slot, i) = self.current(node)?;
         let size = || slot.sizes.borrow().get(i).copied().unwrap_or(0);
-        if let Some(v) = slot.values.borrow_mut().get_mut(i)?.take() {
-            return Some((Ok(v), size()));
+        let j = std::mem::replace(&mut slot.positions.borrow_mut()[i], usize::MAX);
+        if j != usize::MAX {
+            let result = if slot.typed.get() {
+                hf.lane_result(&mut slot.lanes.borrow_mut(), j)
+            } else {
+                Ok(std::mem::replace(
+                    &mut slot.out.borrow_mut()[j],
+                    Value::Null,
+                ))
+            };
+            return Some((result, size()));
         }
         let mut error = slot.error.borrow_mut();
         match &*error {
@@ -394,23 +475,31 @@ fn prefetch(
     slot.base.set(start);
     slot.valid.set(n);
     slot.error.replace(None);
-    let mut values = slot.values.borrow_mut();
-    values.clear();
-    values.resize_with(n, || None);
+    let mut positions = slot.positions.borrow_mut();
+    positions.clear();
+    positions.resize(n, usize::MAX);
     let mut members = slot.members.borrow_mut();
     let direct = match source {
-        BatchSource::Leaf(node, first) => node.packed.as_ref().is_some_and(|leaf| {
+        BatchSource::Leaf(node, first, selected) => node.packed.as_ref().is_some_and(|leaf| {
+            members.clear();
+            if let Some(keep) = selected {
+                members.extend((0..n).filter(|&k| keep[k]));
+            } else {
+                members.extend(0..n);
+            }
             gather_lanes(slot, hf, leaf, first, n, env, &mut members).is_some()
         }),
         BatchSource::Held(_) => false,
     };
+    slot.typed.set(direct);
+    let mut out = slot.out.borrow_mut();
+    out.clear();
     if !direct {
         gather_values(slot, source, start, n, env, hf.per_byte, &mut members);
     }
     if members.is_empty() {
         return;
     }
-    let mut out = slot.out.borrow_mut();
     let call = HostCallView::of(hf, slot.info.as_ref());
     let mut ctx = HostContext::speculative(
         hf,
@@ -420,15 +509,10 @@ fn prefetch(
         slot.coll.as_ref(),
         call,
     );
-    let error = if direct {
+    let (answered, error) = if direct {
         #[cfg(test)]
         PACKED_ROWS.set(PACKED_ROWS.get() + members.len());
-        hf.call_filled_lanes(
-            &mut ctx,
-            members.len(),
-            &mut out,
-            &mut slot.lanes.borrow_mut(),
-        )
+        hf.invoke_lanes(&mut ctx, members.len(), &mut slot.lanes.borrow_mut())
     } else {
         let mut cols = slot.cols.borrow_mut();
         let error = hf.call_batch_into(
@@ -442,20 +526,18 @@ fn prefetch(
         for col in cols.iter_mut() {
             col.clear();
         }
-        error
+        (out.len(), error)
     };
     if ctx.abandoned() {
         // The kernel charged, reserved or failed through its context: those must happen at
         // replay's point, so the chunk is dropped and the site calls the kernel row by row.
         out.clear();
         slot.disabled.set(true);
-        values.clear();
         slot.valid.set(0);
         return;
     }
-    let answered = out.len();
-    for (k, v) in members.iter().zip(out.drain(..)) {
-        values[*k] = Some(v);
+    for (j, &k) in members[..answered].iter().enumerate() {
+        positions[k] = j;
     }
     if let Some(e) = error {
         // The chunk settles through the failing row; a later row starts a new chunk.
@@ -478,8 +560,6 @@ fn gather_lanes(
     members: &mut Vec<usize>,
 ) -> Option<()> {
     let sig = hf.lane.as_ref()?;
-    members.clear();
-    members.extend(0..n);
     if slot.strict {
         for a in &slot.args {
             if let RExpr::Column(c) = a
@@ -541,6 +621,7 @@ fn gather_values(
     'rows: for k in 0..n {
         let row = match source {
             BatchSource::Held(at) => at(start + k),
+            BatchSource::Leaf(_, _, Some(keep)) if !keep[k] => continue,
             BatchSource::Leaf(..) => &[],
         };
         let len = members.len();
@@ -549,7 +630,7 @@ fn gather_values(
             // decompression or overflow pages, or a failed decode, waits
             // until ordinary evaluation reaches the surviving row.
             let v = match (source, a) {
-                (BatchSource::Leaf(node, first), RExpr::Column(c)) => {
+                (BatchSource::Leaf(node, first, _), RExpr::Column(c)) => {
                     match node.col_at(first + k, *c) {
                         Ok(Value::Unfetched(u)) if !u.is_large_form() => {
                             crate::format::resolve_unfetched_self(&u).ok()
@@ -957,6 +1038,7 @@ pub(crate) fn read_ahead_cap(meter: &Meter, unit: i64, remaining: Option<i64>) -
 thread_local! {
     // The public lane ABI intentionally hides the gather used by a call.
     static PACKED_ROWS: Cell<usize> = const { Cell::new(0) };
+    static FOLDED_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[test]
@@ -1025,6 +1107,7 @@ fn packed_lane_inputs_reach_the_kernel() {
         db.set_max_cost(100_000);
         db.set_lifetime_max_cost(200_000);
         PACKED_ROWS.set(0);
+        FOLDED_ROWS.set(0);
         let Outcome::Query { rows, .. } = db
             .query_outcome(
                 "SELECT count(packed_input(id,a,b,c,d,e,$1)) FROM t",
@@ -1037,7 +1120,120 @@ fn packed_lane_inputs_reach_the_kernel() {
         let n = if strict { 2 } else { 3 };
         assert_eq!(rows, vec![vec![Value::Int(n)]]);
         assert_eq!(PACKED_ROWS.get(), n as usize);
+        assert_eq!(FOLDED_ROWS.get(), n as usize);
     }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
+}
+
+#[test]
+fn selected_rows_reach_fold_callbacks() {
+    use crate::{Database, Environment, HostFunction, LaneError, OpenOptions, Outcome, Volatility};
+    let path = std::env::temp_dir().join(format!("{}-jed-fold-calls.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut db = Database::create(&path, Default::default())
+            .unwrap()
+            .session(Default::default());
+        db.execute(
+            "CREATE TABLE t(id i32 PRIMARY KEY, k i32, keep bool, v i32, z i32)",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO t SELECT g, g%5, g%5<2, CASE WHEN g%3<>0 THEN g END,
+              CASE WHEN g%5<2 THEN g END FROM generate_series(1,600) g",
+            &[],
+        )
+        .unwrap();
+    }
+    let builder = Environment::builder();
+    let builder = builder
+        .register_function(
+            HostFunction::lanes(
+                "lane_probe",
+                vec!["i32", "i32", "bool"],
+                "i32",
+                Box::new(|ctx, a, out| {
+                    for (i, &id) in a[0].as_i32().iter().enumerate() {
+                        assert!(id % 5 < 2, "WHERE rejected {id}");
+                        let missing = ctx.lane_nulls(1).is_some_and(|m| m[i]);
+                        assert_eq!(missing, id % 3 == 0);
+                        if id == 11 && a[2].as_bool()[i] {
+                            return Err(LaneError::new(
+                                i,
+                                EngineError::new(SqlState::DataException, "selected failure"),
+                            ));
+                        }
+                        out.as_i32()[i] = if missing { 0 } else { 1 };
+                    }
+                    Ok(())
+                }),
+            )
+            .strict(false)
+            .volatility(Volatility::Immutable),
+        )
+        .unwrap();
+    let builder = builder
+        .register_function(
+            HostFunction::batched(
+                "batch_probe",
+                vec!["i32"],
+                "i32",
+                Box::new(|_, a, out| {
+                    for v in &a[0] {
+                        assert!(matches!(v, Value::Int(id) if id % 5 < 2));
+                        out.push(Value::Int(1));
+                    }
+                    Ok(())
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )
+        .unwrap();
+    let mut db = Database::open_with_options(
+        &path,
+        OpenOptions {
+            environment: builder.build(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .session(Default::default());
+    db.set_max_cost(100_000);
+    db.set_lifetime_max_cost(1_000_000);
+    for predicate in ["k<2", "keep", "z IS NOT NULL"] {
+        PACKED_ROWS.set(0);
+        FOLDED_ROWS.set(0);
+        let sql = format!(
+            "SELECT sum(lane_probe(id,v,false)),sum(batch_probe(id)+1) FROM t WHERE {predicate} GROUP BY k"
+        );
+        let Outcome::Query { rows, .. } = db.query_outcome(&sql, &[]).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(rows, vec![vec![Value::Int(80), Value::Int(240)]; 2]);
+        assert_eq!(PACKED_ROWS.get(), 240);
+        assert_eq!(FOLDED_ROWS.get(), 240);
+    }
+    FOLDED_ROWS.set(0);
+    let Outcome::Query { rows, .. } = db
+        .query_outcome(
+            "SELECT count(*) FROM t WHERE keep GROUP BY lane_probe(id,v,false) ORDER BY count(*)",
+            &[],
+        )
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(rows, vec![vec![Value::Int(80)], vec![Value::Int(160)]]);
+    assert_eq!(FOLDED_ROWS.get(), 240 - 2); // two first representatives owned by the table
+    FOLDED_ROWS.set(0);
+    let Err(e) = db.query_outcome("SELECT sum(lane_probe(id,v,true)) FROM t WHERE k<2", &[]) else {
+        panic!("expected prefix failure")
+    };
+    assert_eq!(e.message, "selected failure");
+    assert_eq!(FOLDED_ROWS.get(), 4); // rows 1, 5, 6, 10
+    drop(db);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
 }

@@ -26,8 +26,9 @@ import {
   type HostFunctions,
 } from "./extension.ts";
 import { HostContext } from "./host_context.ts";
-import { HostLaneScratch } from "./host_lane.ts";
+import { HostLaneScratch, laneResultValue } from "./host_lane.ts";
 import type { PackedLeaf } from "./pmap.ts";
+import type { FoldSelection } from "./span_filter.ts";
 import type { Row } from "./storage.ts";
 import type { Value } from "./value.ts";
 
@@ -58,13 +59,13 @@ type Slot = {
   // How many chunk rows the prefetch settled: the whole chunk, or through the row the kernel reported
   // failing. A row at or past base + valid starts a new chunk.
   valid: number;
-  // Per chunk row: its batch row (an index into results, or results.length for the row the kernel
+  // Per chunk row: its batch row (an index into the answers, or their count for the row the kernel
   // reported failing), or -1 — not prefetched (a NULL / unfetched argument) or already taken.
   member: number[];
   // The kernel's results for the leading batch rows it answered — the slot's own result buffer,
   // reused from chunk to chunk.
   results: Value[];
-  // The error of batch row results.length, when the kernel did not answer every row.
+  // The error just after the answered prefix, when the kernel did not answer every row.
   failure: HostBatchFailure | null;
   // The argument columns handed to the kernel, reused from chunk to chunk (a chunk's results are dead
   // once the next prefetch refills them), and one row's argument values while gathering.
@@ -84,6 +85,31 @@ type Slot = {
   // the kernel batch-of-one.
   disabled: boolean;
 };
+
+// The result lane itself enforces the width and type of each primitive.
+// Keep ordinary result checks for generic signatures, constrained carriers
+// and classes that need further validation or conversion.
+function numericOperand(call: HostFuncNode, spec?: AggSpec): boolean {
+  const { laneForms, result } = call.fn;
+  if (!laneForms || call.res !== undefined) return false;
+  if (typeof result !== "string" && (result.valueKind || result.storedValid)) return false;
+  const c = laneForms.result.cls;
+  if (c === "int16" || c === "int32" || c === "int64")
+    return (
+      !spec || // a single computed integer grouping key
+      spec.plan === "count" ||
+      spec.plan === "sumInt" ||
+      spec.plan === "sumDecimal" ||
+      spec.plan === "avg"
+    );
+  if (!spec) return false;
+  if (c === "float32" || c === "float64")
+    return (
+      spec.plan === "count" ||
+      (typeof result === "string" && (spec.plan === "sumFloat" || spec.plan === "avgFloat"))
+    );
+  return c === "bool" && spec.plan === "count";
+}
 
 // Whether `e` is free and cannot raise, so a prefetch may evaluate it without a meter: a column or
 // outer-column reference, a parameter, or a scalar constant (not a row/array/range constant).
@@ -198,7 +224,16 @@ export class HostBatch {
     if (registry === null) return null;
     const slots: Slot[] = [];
     for (const e of keys) collect(e, registry, slots);
-    for (const s of specs) if (s.operand) collect(s.operand, registry, slots);
+    if (keys.length === 1 && slots[0] && slots[0].node === keys[0] && numericOperand(slots[0].node))
+      slots[0].lanes.numeric = { answered: 0 };
+    for (const s of specs) {
+      if (!s.operand) continue;
+      const next = slots.length;
+      collect(s.operand, registry, slots);
+      const slot = slots[next];
+      if (slot && slot.node === s.operand && numericOperand(slot.node, s))
+        slot.lanes.numeric = { answered: 0 };
+    }
     return slots.length === 0 ? null : new HostBatch(slots, registry);
   }
 
@@ -212,12 +247,13 @@ export class HostBatch {
     env: EvalEnv,
     meter: Meter,
     leaf?: PackedLeaf,
+    selected?: FoldSelection,
   ): void {
     this.row = i;
     for (const slot of this.slots) {
       if (slot.disabled) continue;
       if (i < slot.base || i >= slot.base + slot.valid)
-        this.prefetch(slot, i, rows, end, env, meter, meter.headroom(), leaf);
+        this.prefetch(slot, i, rows, end, env, meter, meter.headroom(), leaf, selected);
     }
   }
 
@@ -239,8 +275,9 @@ export class HostBatch {
       if (slot.disabled || i < 0 || i >= slot.valid) return undefined;
       const b = slot.member[i]!;
       if (b < 0) return undefined;
-      if (slot.results[b] !== undefined || (b === slot.results.length && slot.failure !== null))
-        return slot;
+      const direct = slot.lanes.numeric;
+      if (direct ? b < direct.answered : slot.results[b] !== undefined) return slot;
+      if (slot.failure !== null && b === (direct?.answered ?? slot.results.length)) return slot;
       return undefined;
     }
     return undefined;
@@ -260,6 +297,28 @@ export class HostBatch {
   take(node: RExpr, m: Meter): Value | undefined {
     const slot = this.readySlot(node);
     if (!slot) return undefined;
+    const b = this.consume(slot, m);
+    if (slot.lanes.numeric) {
+      const f = slot.node.fn;
+      return laneResultValue(f.laneForms!.result, f.result, slot.lanes.numeric.values!, b)!;
+    }
+    return slot.results[b];
+  }
+
+  // At a fold root the accumulator can read the unboxed carrier. Settle
+  // the expression's cost here where evalHostFuncNode would have done so.
+  takeNumber(node: RExpr, m: Meter): number | bigint | undefined {
+    if (node.kind !== "hostFunc" || !node.fn.laneForms) return undefined;
+    const slot = this.readySlot(node);
+    if (!slot?.lanes.numeric) return undefined;
+    m.guard();
+    m.charge(node.fn.cost);
+    m.guard();
+    const b = this.consume(slot, m);
+    return slot.lanes.numeric.values![b];
+  }
+
+  private consume(slot: Slot, m: Meter): number {
     const i = this.row - slot.base;
     const b = slot.member[i]!;
     slot.member[i] = -1;
@@ -271,13 +330,19 @@ export class HostBatch {
     // charges it (a call whose prepare failed is never prefetched).
     const prep = slot.node.info?.prep ?? null;
     if (prep !== null) prep.settle(m);
-    if (b < slot.results.length) return slot.results[b];
+    if (b < (slot.lanes.numeric?.answered ?? slot.results.length)) return b;
     throw slot.failure!.error;
   }
 
   // Resolve a repeated input once. Leave any argument conversion to the
   // existing Value gather. No callback runs on a miss.
-  private gatherPacked(slot: Slot, leaf: PackedLeaf, start: number, env: EvalEnv): number | null {
+  private gatherPacked(
+    slot: Slot,
+    leaf: PackedLeaf,
+    start: number,
+    env: EvalEnv,
+    selected?: FoldSelection,
+  ): number | null {
     const call = slot.node;
     const hf = call.fn;
     if (!hf.laneForms || call.argTypes !== hf.argTypes) return null;
@@ -296,14 +361,28 @@ export class HostBatch {
           sources[j] = v;
         }
       }
-      return slot.lanes.packed(hf.laneForms.args, sources, leaf, start, slot.member, call.strict);
+      return slot.lanes.packed(
+        hf.laneForms.args,
+        sources,
+        leaf,
+        start,
+        slot.member,
+        call.strict,
+        selected,
+      );
     } catch {
       // The normal gather defers any read error to the row reaching the call.
       return null;
     }
   }
 
-  private gather(slot: Slot, start: number, rows: Row[] | ColumnAt, env: EvalEnv): number {
+  private gather(
+    slot: Slot,
+    start: number,
+    rows: Row[] | ColumnAt,
+    env: EvalEnv,
+    selected?: FoldSelection,
+  ): number {
     const call = slot.node;
     const hf = call.fn;
     const strict = call.strict;
@@ -321,6 +400,7 @@ export class HostBatch {
     let batchRows = 0;
     for (let k = 0; k < n; k++) {
       member[k] = -1;
+      if (selected && !selected.keep[start + k - selected.first]) continue;
       const row = typeof rows === "function" ? empty : rows[start + k]!;
       let ok = true;
       for (let j = 0; j < call.args.length; j++) {
@@ -360,6 +440,7 @@ export class HostBatch {
     meter: Meter,
     headroom: bigint | undefined,
     leaf?: PackedLeaf,
+    selected?: FoldSelection,
   ): void {
     const call = slot.node;
     const hf = call.fn;
@@ -374,11 +455,12 @@ export class HostBatch {
     slot.valid = n;
     slot.failure = null;
     slot.results.length = 0;
+    if (slot.lanes.numeric) slot.lanes.numeric.answered = 0;
     slot.sizes.length = 0;
     const member = slot.member;
     member.length = n;
-    const packed = leaf ? this.gatherPacked(slot, leaf, start, env) : null;
-    const batchRows = packed ?? this.gather(slot, start, rows, env);
+    const packed = leaf ? this.gatherPacked(slot, leaf, start, env, selected) : null;
+    const batchRows = packed ?? this.gather(slot, start, rows, env, selected);
     if (batchRows === 0) return;
     if (packed !== null && hf.perByte > 0n)
       slot.lanes.sizeCharges(hf.laneForms!.args, hf.perByte, packed, slot.sizes);
@@ -398,7 +480,7 @@ export class HostBatch {
     }
     if (slot.failure !== null) {
       // The chunk settles through the failing row: a later row starts a new chunk.
-      const failing = slot.results.length;
+      const failing = slot.lanes.numeric?.answered ?? slot.results.length;
       for (let k = 0; k < n; k++) {
         if (member[k] === failing) {
           slot.valid = k + 1;

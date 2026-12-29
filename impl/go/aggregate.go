@@ -652,12 +652,7 @@ func (a *acc) fold(v Value, m *costMeter) error {
 		}
 	case planSumInt:
 		if !v.IsNull() {
-			s := a.sumInt + v.num
-			if (v.num > 0 && s < a.sumInt) || (v.num < 0 && s > a.sumInt) {
-				return overflowErr(scalarInt64)
-			}
-			a.sumInt = s
-			a.seen = true
+			return a.addInt(v.num)
 		}
 	case planSumDecimal, planAvg:
 		if !v.IsNull() {
@@ -2597,6 +2592,16 @@ func foldDecimal(v Value, buf *[3]uint32) Decimal {
 		return *v.decimal()
 	}
 	return decimalFromInt64Buf(v.num, buf)
+}
+
+func (a *acc) addInt(v int64) error {
+	s := a.sumInt + v
+	if (v > 0 && s < a.sumInt) || (v < 0 && s > a.sumInt) {
+		return overflowErr(scalarInt64)
+	}
+	a.sumInt = s
+	a.seen = true
+	return nil
 }
 
 // addDecimal folds one non-NULL input into a decimal SUM or AVG accumulator. The sum is uncapped:

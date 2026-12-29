@@ -508,6 +508,7 @@ DISK_SCENARIOS = {
   "leaf_text" => [{}],
   "leaf_float_operand" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_operand" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
+  "host_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_expr_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_multi_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
@@ -9383,8 +9384,9 @@ def gen_host_fold(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
            query.select query.group_by query.group_by_expr query.where_eq query.order_by
-           query.order_by_expr query.aggregates query.aggregate_filter expr.arithmetic
-           host.types host.lane_kernels types.i32 types.i64 types.boolean types.decimal
+           query.order_by_expr query.aggregates query.aggregate_filter query.comparison_order expr.arithmetic
+           host.types host.lane_kernels host.class_lanes types.i32 types.i64 types.boolean types.decimal
+           types.f32 types.f64 cast.string_literal
            null.three_valued resource.cost_limit resource.query_memory]
   out = header(seed, req, "host kernels over surviving rows in a direct fold")
   out.insert(-2, "# load-extension: layouts")
@@ -9392,12 +9394,12 @@ def gen_host_fold(seed)
   rows = Array.new(820) do |i|
     v = [nil, 9_007_199_254_740_993, -9_007_199_254_740_993, rng.rand(-100..100)].sample(random: rng)
     [i, rng.rand(7).zero? ? nil : rng.rand(-5..5), v,
-     [false, true, nil].sample(random: rng), rng.rand(3).positive?]
+     [false, true, nil].sample(random: rng), [nil, false, true, true].sample(random: rng)]
   end
   rows.each_slice(128) do |batch|
     tuples = batch.map do |i, k, v, flag, keep|
       f = flag.nil? ? "NULL" : flag ? "'yes'" : "'no'"
-      "(#{i},#{k || 'NULL'},#{v || 'NULL'},#{f},#{keep})"
+      "(#{i},#{k || 'NULL'},#{v || 'NULL'},#{f},#{keep.nil? ? 'NULL' : keep})"
     end
     stmt(out, "INSERT INTO t VALUES #{tuples.join(',')}")
   end
@@ -9415,6 +9417,40 @@ def gen_host_fold(seed)
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "TITT", "SELECT lane_flag_not(f),count(*),#{expr} FROM t WHERE keep " \
       "GROUP BY lane_flag_not(f) ORDER BY lane_flag_not(f)", expected)
+  end
+  # Vary the selection on a nullable argument. Compare applying it before
+  # compaction to an aggregate FILTER and a plain arithmetic expression.
+  cutoff = rng.rand(-5..6)
+  products = rows.filter_map { |_, k, v, *| v * k if k && k < cutoff && v }
+  totals = [products, products.map { |v| v + 1 }].map { |vs| vs.empty? ? "NULL" : vs.sum.to_s }
+  pred = "k<#{cutoff}"
+  [["lane_scale(v,k)", false], ["v*k", false], ["lane_scale(v,k)", true]].each do |expr, filter|
+    ops = ["count(#{expr})", "sum(#{expr})", "sum((#{expr})+1)"]
+    ops.map! { |op| "#{op} FILTER (WHERE #{pred})" } if filter
+    sql = "SELECT #{ops.join(',')} FROM t"
+    sql += " WHERE #{pred}" unless filter
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "ITT", sql, [products.size.to_s, *totals])
+  end
+  # A numeric group key keeps the first representative, but both
+  # floating widths must agree on the partition, including signed zero.
+  stmt(out, "CREATE TABLE readings(id i32 PRIMARY KEY, c celsius, k kelvin, bucket i32)")
+  domain = [nil, "-0", "0", "12.5", "-1.5", "0.5", "42"]
+  readings = Array.new(256) do |i|
+    value = domain.sample(random: rng)
+    [i, value, domain.index(value == "-0" ? "0" : value)]
+  end
+  readings.each_slice(128) do |batch|
+    tuples = batch.map do |i, value, bucket|
+      v = value ? "'#{value}'" : "NULL"
+      "(#{i},#{v},#{v},#{bucket})"
+    end
+    stmt(out, "INSERT INTO readings VALUES #{tuples.join(',')}")
+  end
+  sums = readings.group_by(&:last).values.map { |group| group.sum(&:first) }.sort.map(&:to_s)
+  %w[c k bucket].each do |key|
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "I", "SELECT sum(id) FROM readings GROUP BY #{key} ORDER BY sum(id)", sums)
   end
   out.join("\n") + "\n"
 end

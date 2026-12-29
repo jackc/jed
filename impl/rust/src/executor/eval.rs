@@ -4231,20 +4231,9 @@ fn eval_host_func(
     // argument is trivially evaluable (free, cannot raise), and non-NULL on this row for a strict
     // call, so evaluating them again here would charge nothing, raise nothing, and not short-circuit
     // — the replay skips it.
-    let out = match env.host_batch.and_then(|b| b.take(node)) {
+    let out = match env.host_batch.and_then(|b| b.take(node, hf)) {
         Some((outcome, size)) => {
-            // A size-scaled cost (extensibility.md §9 design (b)) is charged over the prefetched
-            // row's arguments, measured by the prefetch, before the row's outcome is used — where
-            // the batch-of-one call charges it, before its kernel.
-            if hf.per_byte > 0 {
-                m.charge(size);
-                m.guard()?;
-            }
-            // A prepared call's prepare is charged at its first kernel call, where the batch-of-one
-            // call charges it (a call whose prepare failed is never prefetched).
-            if let Some(p) = info.and_then(|i| i.prep.as_deref()) {
-                p.settle(m)?;
-            }
+            settle_prefetch(hf, info, size, m)?;
             outcome?
         }
         // STRICT (the default, and every registered cast): every argument is evaluated, then a NULL
@@ -4279,6 +4268,25 @@ fn eval_host_func(
     };
     m.poll()?;
     check_host_out(reg, hf, id, generic, out)
+}
+
+/// A prefetched call pays its argument size and (on first use)
+/// preparation before consuming its outcome, including a saved error.
+#[inline]
+pub(super) fn settle_prefetch(
+    hf: &crate::extension::HostFunction,
+    info: Option<&HostCallInfo>,
+    size: i64,
+    m: &mut Meter,
+) -> Result<()> {
+    if hf.per_byte > 0 {
+        m.charge(size);
+        m.guard()?;
+    }
+    if let Some(p) = info.and_then(|i| i.prep.as_deref()) {
+        p.settle(m)?;
+    }
+    Ok(())
 }
 
 /// Check host call `id`'s kernel result `out`, of function `hf` (`generic` the call's binding, if

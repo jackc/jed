@@ -573,8 +573,11 @@ allocation choice, invisible to rows, cost, and errors.
 - **aggregate operands and computed grouping keys in a direct base-table
   fold** ([memory.md §5.4](memory.md)). Start on a surviving row and
   prefetch eligible calls within a bounded window of the current leaf,
-  at most 256 rows and subject to the same remaining-budget cap. A later
-  row can still fail `WHERE`. A speculative result or error only takes
+  at most 256 rows and subject to the same remaining-budget cap.
+  When a packed predicate can determine membership in advance, use
+  the same selection for the scan and the callback arguments. See
+  [layout-classes.md §7.4](layout-classes.md#74-host-lane-kernels).
+  Otherwise a later row can still fail `WHERE`. A speculative result or error only takes
   effect when evaluation reaches that call. Gather only already available
   arguments, without forcing lazy reads, and retire the window before
   reusing storage or changing scans. Never use a batch outcome to skip
@@ -675,6 +678,11 @@ first. Either route preserves the same strict NULL compaction, non-strict
 NULL indicators, size charges and prefix error handling. No writable
 callback buffer may expose page storage. Validate output and apply the
 same context and preparation rules on both routes.
+
+The executor may consume a typed result at its aggregate without an
+intermediate SQL value. The same declared result type, prefix length,
+row mapping, charges and errors apply. An output that needs a per-value
+check still goes through that check at the call's evaluation point.
 
 ### 4.2.2 Host operators — overloads of the built-in symbols and new symbols (decided 2026-12-05; new symbols decided 2026-12-09, builtin-registration.md D11)
 

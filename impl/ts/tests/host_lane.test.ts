@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { HostBatch } from "../src/host_batch.ts";
 import { HostLaneScratch } from "../src/host_lane.ts";
 import {
   createMemoryDatabase,
@@ -492,6 +493,101 @@ test("packed fold inputs are compacted together and independent of storage and o
     assert.equal(cost(`${fn}_sized`) - cost(fn), 5n * 3n * BigInt(count));
   }
   assert.equal(show(oneVal(s, "SELECT count(*) FROM t WHERE v='A' AND f='deadbeef'")), "600");
+  s.close();
+  db.close();
+});
+
+test("direct folds consume primitive results and submit only surviving positions", (t) => {
+  const take = t.mock.method(HostBatch.prototype, "takeNumber");
+  const plain = t.mock.method(HostBatch.prototype, "take");
+  const b = Environment.builder();
+  const submitted: number[] = [];
+  const boxed: number[] = [];
+  b.registerType({
+    name: "tagged",
+    componentId: "test/tagged",
+    class: "int64",
+    input: (s: string) => BigInt(s.slice(1)),
+    output: (v: bigint) => `#${v}`,
+  });
+  b.registerFunction({
+    name: "tag_id",
+    argTypes: ["i32"],
+    result: "tagged",
+    volatility: "immutable",
+    laneKernel: (_ctx, args, out) => {
+      const ids = args[0] as Int32Array;
+      const keys = [17n, 9007199254740992n, 9007199254740993n];
+      for (let i = 0; i < ids.length; i++) (out as BigInt64Array)[i] = keys[ids[i]! % 3]!;
+    },
+  });
+  b.registerFunction({
+    name: "picked",
+    argTypes: ["i32", "i32"],
+    result: "i64",
+    volatility: "immutable",
+    strict: false,
+    laneKernel: (_ctx, args, out, masks) => {
+      const ids = args[0] as Int32Array;
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i]!;
+        submitted.push(id);
+        assert.equal(Boolean(masks[1]?.[i]), id % 5 === 0);
+        if (id === 557)
+          throw new HostLaneError(i, new EngineError("invalid_parameter_value", "picked 557"));
+        (out as BigInt64Array)[i] = 9007199254740993n;
+      }
+    },
+  });
+  b.registerFunction({
+    name: "picked_batch",
+    argTypes: ["i32"],
+    result: "i32",
+    volatility: "immutable",
+    batchKernel: (_ctx, args, out) => {
+      for (const id of args[0]!) {
+        assert.equal(id.kind, "int");
+        boxed.push(Number(id.int));
+        out.push(id);
+      }
+    },
+  });
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 1_000_000n, lifetimeMaxCost: 10_000_000n });
+  s.execute("CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i32, keep boolean)");
+  s.execute(
+    "INSERT INTO t SELECT g,g%3,CASE WHEN g%5<>0 THEN g END,g%3=0 FROM generate_series(1,900) g",
+  );
+  const ids = Array.from({ length: 300 }, (_, i) => 3 * (i + 1));
+  for (const pred of ["k<1", "keep"]) {
+    submitted.length = boxed.length = 0;
+    take.mock.resetCalls();
+    plain.mock.resetCalls();
+    const sum = oneVal(s, `SELECT sum(picked(id,v)) FROM t WHERE ${pred} GROUP BY k`);
+    assert.equal(show(sum), String(300n * 9007199254740993n));
+    assert.deepEqual(submitted, ids);
+    assert.equal(take.mock.calls.filter((c) => typeof c.result === "bigint").length, ids.length);
+    assert.equal(plain.mock.calls.length, 0);
+    oneVal(s, `SELECT sum(picked_batch(id)+1) FROM t WHERE ${pred}`);
+    assert.deepEqual(boxed, ids);
+  }
+  const e = errOf(() => oneVal(s, "SELECT sum(picked(id,v)) FROM t WHERE k=2"));
+  assert.equal(e?.message, "22023: picked 557");
+  // A safe key and two adjacent wide keys must retain the declared type.
+  take.mock.resetCalls();
+  const rows = rowsOf(
+    s,
+    "SELECT tag_id(id),count(*) FROM t GROUP BY tag_id(id) ORDER BY tag_id(id)",
+  );
+  assert.deepEqual(
+    rows.map((r) => r.map(show)),
+    [
+      ["#17", "300"],
+      ["#9007199254740992", "300"],
+      ["#9007199254740993", "300"],
+    ],
+  );
+  assert.equal(take.mock.calls.filter((c) => typeof c.result === "bigint").length, 900);
   s.close();
   db.close();
 });

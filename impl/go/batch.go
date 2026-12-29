@@ -629,8 +629,24 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	filterFailed := false
 	if scan {
 		var batch *hostBatch
+		var outputs []*hostBatchSlot
+		var keySlot *hostBatchSlot
+		var keyFunc *hostFuncEntry
 		if exprOps {
 			batch = newFoldBatch(plan.groupExprs, plan.aggSpecs, db.session.env.hosts)
+			if batch != nil {
+				outputs = batch.outputs
+				if len(keys) == 1 && keyIdx == len(mask) && len(plan.groupExprs) == 1 && batch.slots[0].node == plan.groupExprs[0] {
+					keySlot = &batch.slots[0]
+					keyFunc = keySlot.node.hostEntry(db.session.env.hosts)
+					if keyFunc.typedResult(keySlot.node) {
+						keySlot.typed = keyFunc
+					}
+				}
+				if span != nil {
+					batch.filter = compileTypedWhere(plan, store.colTypes, env)
+				}
+			}
 		}
 		// operand reads aggregate s's operand for record i of n.
 		operand := func(n *pnode, i, s int) (Value, error) {
@@ -672,6 +688,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		// foldOperand folds record i's operand of aggregate s into a.
 		foldOperand := func(a *acc, n *pnode, i, s int) error {
+			if outputs != nil && outputs[s] != nil {
+				if used, err := outputs[s].fold(a, i, meter); used {
+					return err
+				}
+			}
 			if decFold[s] {
 				if ok, err := n.foldDecimalAt(i, opCol[s], a, meter); ok {
 					return err
@@ -1080,13 +1101,19 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		leaf = coverage.measure(leaf, path)
 		var batchEnd int
+		var selected *typedScan
 		if batch != nil {
+			selected = batch.filter
 			// The callback needs the current leaf's upper scan bound.
 			// Packed expressions exclude callbacks, so this site always
 			// folds through the record visitor, including after spill.
 			leaf = func(n *pnode, first, last int) (int, error) {
 				batch.reset()
 				batchEnd = last
+				if selected != nil {
+					selected.node, selected.first, selected.left = n, first, 0
+					selected.bound = selected.acceptsLeaf(n)
+				}
 				return 0, nil
 			}
 			env.hostBatch = batch
@@ -1114,10 +1141,19 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				unitSlabs += d
 			}
 			if span != nil {
-				fv, e := span.keep(n, i, scratch, env, meter)
-				if e != nil {
-					filterFailed = true
-					return e
+				var fv, handled bool
+				if selected != nil && selected.bound {
+					fv, handled = selected.keepForFold(i, batchEnd, meter)
+				}
+				if handled {
+					scratch.nextRecord()
+				} else {
+					var e error
+					fv, e = span.keep(n, i, scratch, env, meter)
+					if e != nil {
+						filterFailed = true
+						return e
+					}
 				}
 				if !fv {
 					return nil
@@ -1140,22 +1176,30 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return nil
 			}
 			// Resolve each component in grouping order, before any operands.
-			if batch == nil || len(plan.groupExprs) != 1 || batch.ready(plan.groupExprs[0]) == nil {
-				if err := keyInputs.fill(n, i, scratch); err != nil {
+			var ready bool
+			if keySlot != nil {
+				var err error
+				keys[0], ready, err = keySlot.groupKey(keyFunc, i, meter)
+				if err != nil {
 					return err
 				}
 			}
-			for j, c := range gset.keyCols {
-				var err error
-				if c < len(mask) && reuse[c] {
-					keys[j], err = scratch.shared(n, i, c)
-				} else if c < len(mask) {
-					keys[j], err = n.colAtResolved(i, c)
-				} else {
-					keys[j], err = plan.groupExprs[c-len(mask)].eval(scratch.vals, env, meter)
-				}
-				if err != nil {
+			if !ready {
+				if err := keyInputs.fill(n, i, scratch); err != nil {
 					return err
+				}
+				for j, c := range gset.keyCols {
+					var err error
+					if c < len(mask) && reuse[c] {
+						keys[j], err = scratch.shared(n, i, c)
+					} else if c < len(mask) {
+						keys[j], err = n.colAtResolved(i, c)
+					} else {
+						keys[j], err = plan.groupExprs[c-len(mask)].eval(scratch.vals, env, meter)
+					}
+					if err != nil {
+						return err
+					}
 				}
 			}
 			if err := chargeHashKeys(meter, keys); err != nil {
@@ -1649,27 +1693,30 @@ func laneSpanValue(v Value) bool {
 	return v.kind == ValText || v.kind == ValHost && span
 }
 
-// A carried host number needs numeric equality (including equal NaNs
-// and decimal scales), not its nominal id or its raw floating-point bits.
-func laneRowKey(keys []Value) bool {
-	if len(keys) > 1 || keys[0].kind == ValDecimal {
-		return true
+// Use the same normalized word for native and carried floats. Preserve
+// the original SQL value in the group for output and spill. Tuples and
+// decimals need the general row key.
+func laneSingleKey(keys []Value) (Value, bool) {
+	if len(keys) != 1 {
+		return Value{}, false
 	}
-	if keys[0].kind == ValHost {
-		_, carried := keys[0].hostCarried()
-		return carried
+	k := keys[0]
+	if k.kind == ValHost {
+		if v, carried := k.hostCarried(); carried {
+			return v, v.isFloat()
+		}
 	}
-	return false
+	return k, k.kind != ValDecimal
 }
 
 func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
-	if laneRowKey(keys) {
+	k, single := laneSingleKey(keys)
+	if !single {
 		if idx.tuples == nil {
 			return 0, false
 		}
 		return idx.tuples.get(makeRowKey(keys))
 	}
-	k := keys[0]
 	switch {
 	case k.IsNull():
 		return idx.null, idx.null >= 0
@@ -1683,14 +1730,14 @@ func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
 }
 
 func (idx *laneGroupIndex) insert(keys []Value, id int) {
-	if laneRowKey(keys) {
+	k, single := laneSingleKey(keys)
+	if !single {
 		if idx.tuples == nil {
 			idx.tuples = newKeyMap[int]()
 		}
 		idx.tuples.set(makeRowKey(keys), id)
 		return
 	}
-	k := keys[0]
 	switch {
 	case k.IsNull():
 		idx.null = id

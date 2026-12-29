@@ -74,8 +74,7 @@ func TestHostBatchMutationAndBufferSitesMatchRowKernel(t *testing.T) {
 }
 
 // The corpus checks the answer. Only the host can tell whether the
-// direct fold retained batching under both limits, including across a
-// prefetched error whose row the predicate rejects.
+// direct fold retained batching under both limits.
 func TestHostBatchDirectFold(t *testing.T) {
 	t.Parallel()
 	for _, sql := range []string{
@@ -96,6 +95,44 @@ func TestHostBatchDirectFold(t *testing.T) {
 		}
 		if n := largest(calls.get()); n <= 1 || n > typedBatchRows {
 			t.Fatalf("%s: largest batch %d, want 2..%d", sql, n, typedBatchRows)
+		}
+	}
+}
+
+// Count the actual inputs seen by the kernel. Even an error at row 59
+// cannot be observed by a callback when WHERE rejects it first.
+func TestHostFoldSelectedRows(t *testing.T) {
+	t.Parallel()
+	for _, where := range []string{"keep", "k < 2", "k IS NOT NULL AND k < 2"} {
+		for _, sql := range []string{
+			"SELECT sum(host_twice(a)) FROM t WHERE " + where,
+			"SELECT sum(host_twice(a)+id) FROM t WHERE " + where,
+			"SELECT count(*) FROM t WHERE " + where + " GROUP BY host_twice(a) ORDER BY 1",
+		} {
+			db := func(f *HostFunction) *Session {
+				s := dbExt(t, envWith(t, f),
+					"CREATE TABLE t(id i64 PRIMARY KEY, a i64, k i32, keep bool)",
+					"INSERT INTO t SELECT g, CASE WHEN g%5<>0 THEN g END, g%4, CASE WHEN g%4<>3 THEN g%4<2 END FROM generate_series(1,1600) g")
+				s.setMaxCostRaw(1_000_000)
+				s.setLifetimeMaxCostRaw(2_000_000)
+				return s
+			}
+			want := batchRun(db(twiceRow(&hostCalls{}, 59)), sql)
+			for _, lane := range []bool{true, false} {
+				calls := &hostCalls{}
+				f := twiceBatched(calls, VolatilityImmutable, 59)
+				if lane {
+					f = twiceLane(calls, 59)
+				}
+				got := batchRun(db(f), sql)
+				var submitted int
+				for _, n := range calls.get() {
+					submitted += n
+				}
+				if got != want || strings.HasPrefix(got, "error") || submitted != 640 || largest(calls.get()) < 2 {
+					t.Fatalf("%s (lane %t): submitted %d, want 640; got %s, want %s", sql, lane, submitted, got, want)
+				}
+			}
 		}
 	}
 }

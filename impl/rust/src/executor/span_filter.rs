@@ -158,6 +158,83 @@ impl<'a> LaneFilter<'a> {
     }
 }
 
+/// A fixed-cost, non-failing WHERE test can select a window once
+/// without charging a later row early. Both the scan and every prefetch
+/// use the same positions, even when the headroom shortens one batch.
+pub(super) enum FoldFilter {
+    Integer(Box<pipeline::selection::Selection>, i64),
+    Boolean(usize),
+    Null(usize, bool),
+}
+
+impl FoldFilter {
+    pub(super) fn bind(
+        filter: &LaneFilter<'_>,
+        types: &[ColType],
+        params: &[Value],
+    ) -> Option<Self> {
+        let expr = match filter {
+            LaneFilter::Span(SpanPred::Atom(SpanAtom {
+                col,
+                kind: AtomKind::NullTest { negated },
+                ..
+            })) => return Some(Self::Null(*col, *negated)),
+            LaneFilter::Plain { expr, .. } => *expr,
+            _ => return None,
+        };
+        if let RExpr::Column(c) = expr
+            && matches!(types.get(*c), Some(ColType::Scalar(ty)) if ty.is_bool())
+        {
+            return Some(Self::Boolean(*c));
+        }
+        let (_, test) = pipeline::IntegerPredicate::bound_column(expr, params)?;
+        let selection = pipeline::selection::Selection::bind(expr, types, params)?;
+        Some(Self::Integer(Box::new(selection), test.cost()))
+    }
+
+    pub(super) fn select(
+        &mut self,
+        node: &crate::pmap::Node,
+        rows: std::ops::Range<usize>,
+        selected: &mut [bool],
+        log: Option<&paths::PathLog>,
+    ) -> Option<()> {
+        match self {
+            Self::Integer(test, _) => {
+                let (n, _) = test.evaluate(node, rows, log)?;
+                selected.fill(false);
+                for &j in &test.rows[..n] {
+                    selected[usize::from(j)] = true;
+                }
+            }
+            Self::Boolean(c) => {
+                for (keep, i) in selected.iter_mut().zip(rows) {
+                    *keep = node.col_at(i, *c).ok()?.is_true();
+                }
+            }
+            Self::Null(c, negated) => {
+                for (keep, i) in selected.iter_mut().zip(rows) {
+                    *keep = node.col_is_null(i, *c) != *negated;
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn charge(&self, m: &mut Meter) -> Result<()> {
+        m.guard()?;
+        match self {
+            Self::Integer(_, unit) => {
+                m.charge(*unit);
+                m.guard()?;
+            }
+            Self::Null(..) => m.charge(COSTS.operator_eval),
+            Self::Boolean(_) => {}
+        }
+        Ok(())
+    }
+}
+
 /// A compiled lane predicate (the module doc).
 pub(crate) enum SpanPred<'a> {
     And(Box<SpanPred<'a>>, Box<SpanPred<'a>>),
