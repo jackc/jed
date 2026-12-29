@@ -363,8 +363,9 @@ module JedNative
         end
         cte
       end
-      syntax('multiple WITH clauses') if at?('with')
-      with_body.merge(with: definitions, recursive: recursive)
+      body = with_body
+      syntax('multiple WITH clauses') if body[:with]
+      body.merge(with: definitions, recursive: recursive)
     end
 
     # What a WITH list may precede or hold: a query or a data-modifying statement.
