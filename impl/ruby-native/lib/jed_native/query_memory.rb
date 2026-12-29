@@ -119,7 +119,7 @@ module JedNative
       result = super
       stored = @tables[statement[:name]]
       if !existed && stored && !stored[:rows].empty?
-        empty = stored.merge(rows: [], rowids: [], next_rowid: 1)
+        empty = stored.merge(rows: [], rowids: [], next_rowid: 0)
         changes = stored[:rows].map { |row| [nil, row] }
         written = written_rows(empty, changes)
         charge_row_writes(changes, written)
@@ -145,10 +145,11 @@ module JedNative
       if rewrite
         query_memory_release_records { |key| key[0] == original[:name] || key[0] == name }
         written = written_rows(stored.merge(rows: [], rowids: [], next_rowid: 0), stored[:rows].map { |row| [nil, row] })
+        codec = statistics_codec
         written.each_with_index do |write, index|
           charge_checked(write.compress_units * CostSchedule::VALUE_COMPRESS) if write.compress_units.positive?
           next if stored[:temporary]
-          key = stored[:constraints].any? { |constraint| constraint[:kind] == :primary_key } ? write.new_key : stored[:rowids][index]
+          key = stored[:constraints].any? { |constraint| constraint[:kind] == :primary_key } ? write.new_key : codec.encode_int(8, stored[:rowids][index])
           stage_record([name, :primary, key], write.stored_bytes)
         end
         stage_built_indexes(name, catalog_indexes(stored).map { |index| index[:name] }) unless stored[:temporary]

@@ -56,7 +56,7 @@ module JedNative
           next unless column[:domain]
           rows.each { |row| domain_check(row[index], column[:domain]) }
         end
-        @tables[name] = @tables.fetch(name).merge(rows: rows, rowids: (1..rows.length).to_a, next_rowid: rows.length + 1)
+        @tables[name] = @tables.fetch(name).merge(rows: rows, rowids: (0...rows.length).to_a, next_rowid: rows.length)
       end
       @cte_working_tables = @tables if @cte_working_tables
       Result.new(rows_affected: relation ? relation.rows.length : 0)

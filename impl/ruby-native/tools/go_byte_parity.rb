@@ -2,11 +2,12 @@
 # frozen_string_literal: true
 
 # Explicit opt-in: run the same SQL histories through the Go process actor and the Ruby one, each
-# creating a file at the default page size, and compare the two files page for page up to the newest
-# meta's page count (physical preallocation past it is slack). Every commit's tree edits, deferral,
+# creating a file at the default page size, and compare the two files after every statement, page for
+# page up to the newest meta's page count (physical preallocation past it is slack). Every commit's tree edits, deferral,
 # catalog-tree puts, migration and reclamation must leave byte-identical files (CLAUDE.md §8).
 # synchronous = off is left out: its time-based flush (validated-cow.md §4.1) batches by wall clock.
 # Needs the Go actor: `mise run ruby-native:process:build`. usage: go_byte_parity.rb [scenario...]
+require 'digest'
 require 'open3'
 require 'tmpdir'
 
@@ -15,7 +16,9 @@ GO = [ENV.fetch('JED_GO_PROCESS_ACTOR', File.join(ROOT, 'impl/go/process_actor')
 RUBY = [RbConfig.ruby, File.join(ROOT, 'impl/ruby-native/bin/process_actor.rb')].freeze
 PAGE = 8192
 
+# The digest of each live page after each statement.
 def run_actor(command, path, statements, extra)
+  images = []
   Open3.popen3(*command, 'create', path, '5000', *extra) do |stdin, stdout, stderr, wait|
     line = stdout.gets
     raise "#{command.last}: #{line.inspect} #{stderr.read}" unless line&.start_with?('READY')
@@ -23,7 +26,10 @@ def run_actor(command, path, statements, extra)
     statements.each do |sql|
       stdin.puts "EXEC\t#{sql.unpack1('H*')}"
       reply = stdout.gets
-      next if reply&.start_with?('OK')
+      if reply&.start_with?('OK')
+        images << live_pages(path)
+        next
+      end
 
       parts = reply.to_s.chomp.split("\t")
       raise "#{File.basename(command.last)}: #{sql[0, 80]}: #{parts[1]} #{[parts[2].to_s].pack('H*')}"
@@ -33,6 +39,12 @@ def run_actor(command, path, statements, extra)
     stdout.read
     wait.value
   end
+  images
+end
+
+def live_pages(path)
+  image = File.binread(path)
+  Array.new(newest_page_count(image)) { |page| Digest::MD5.digest(image.byteslice(page * PAGE, PAGE) || '') }
 end
 
 def newest_page_count(image)
@@ -82,6 +94,74 @@ SCENARIOS = {
      "UPDATE u SET body = 'edited' WHERE id = 2",
      'DELETE FROM u WHERE id = 3']
   },
+  # Statement edit orders over ordered indexes: DELETE runs, re-keys, ON CONFLICT, MERGE and cascades.
+  'indexes' => lambda {
+    s = ['CREATE TABLE p (id i64 PRIMARY KEY, a i64, b text)',
+         'CREATE INDEX p_a ON p (a)', 'CREATE UNIQUE INDEX p_b ON p (b)',
+         "INSERT INTO p SELECT g, g * 7919 % 1000, 'b' || g::text FROM generate_series(1, 8192) g",
+         'CREATE TABLE c (id i64 PRIMARY KEY, p i64 REFERENCES p (id) ON DELETE CASCADE)',
+         'CREATE INDEX c_p ON c (p)',
+         'INSERT INTO c SELECT g, g % 4000 + 1 FROM generate_series(1, 6000) g']
+    s += (1..40).map { |i| "UPDATE p SET a = a + #{i} WHERE id % 97 = #{i}" }
+    s << 'UPDATE p SET id = id + 10000 WHERE id > 4000 AND id % 3 = 0'
+    s << 'UPDATE p SET id = -id, a = a + 1 WHERE id > 12000'
+    s << 'DELETE FROM p WHERE id BETWEEN 100 AND 3500 AND id % 1024 <> 0'
+    s += (1..30).map { |i| "INSERT INTO p VALUES (#{20_000 + i * 13}, #{i}, 'n#{i}')" }
+    s << "INSERT INTO p SELECT g, g, 'c' || g::text FROM generate_series(3400, 3700) g ON CONFLICT (id) DO UPDATE SET a = excluded.a + 5"
+    s << 'DELETE FROM c WHERE p <= 60'
+    s << "INSERT INTO p SELECT g, g, 'd' || g::text FROM generate_series(1, 60) g ON CONFLICT (id) DO UPDATE SET id = p.id + 50000, a = 3"
+    s << 'MERGE INTO p USING (SELECT g AS k FROM generate_series(3300, 3900) g) AS s ON p.id = s.k ' \
+         "WHEN MATCHED AND s.k % 3 = 0 THEN DELETE WHEN MATCHED AND s.k % 3 = 1 THEN UPDATE SET a = p.a * 2, b = 'm' || s.k::text " \
+         "WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.k, 'i' || s.k::text)"
+    s << 'DELETE FROM p WHERE a > 200'
+    s << 'DELETE FROM p'
+    s << "INSERT INTO p VALUES (1, 1, 'last'), (2, 2, 'two')"
+  },
+  # GIN runs: batch INSERT, UPDATE and DELETE windows, single postings and tail fill (gin.md §5).
+  'gin' => lambda {
+    s = ['CREATE TABLE g (id i64 PRIMARY KEY, tags i64[], doc jsonb)',
+         'CREATE INDEX g_tags ON g USING gin (tags)', 'CREATE INDEX g_doc ON g USING gin (doc)',
+         "INSERT INTO g SELECT n, ARRAY[n % 11, n % 503, n], jsonb_build_object('k', n % 13, 't', 'v' || (n % 40)::text) FROM generate_series(1, 4000) n"]
+    s += (1..40).map { |i| "UPDATE g SET tags = ARRAY[#{i}, 5000 + #{i}] WHERE id = #{i * 91}" }
+    s << 'UPDATE g SET tags = tags || 77::i64 WHERE id % 5 = 0'
+    s << 'UPDATE g SET id = id + 9000 WHERE id % 17 = 0'
+    s << 'DELETE FROM g WHERE id % 3 = 1'
+    s += (1..40).map { |i| "INSERT INTO g VALUES (#{30_000 - i}, ARRAY[3, #{i}], '{\"k\": 3}')" }
+    s += (1..30).map { |i| "DELETE FROM g WHERE id = #{i * 9}" }
+    s << "INSERT INTO g SELECT n, ARRAY[8, n], NULL FROM generate_series(1, 200) n ON CONFLICT (id) DO UPDATE SET tags = ARRAY[8]"
+    s << 'DELETE FROM g WHERE id < 6000'
+    s << "INSERT INTO g VALUES (5, '{}', '{}'), (6, NULL, NULL), (7, '{NULL}', '[]')"
+  },
+  'gist' => lambda {
+    s = ['CREATE TABLE r (id i64 PRIMARY KEY, room i32, span i32range)',
+         'CREATE INDEX r_span ON r USING gist (span)', 'CREATE INDEX r_both ON r USING gist (room, span)',
+         'INSERT INTO r SELECT g, (g % 9)::i32, i32range((g * 37 % 5000)::i32, (g * 37 % 5000 + g % 20 + 1)::i32) FROM generate_series(1, 1500) g']
+    s += (1..60).map { |i| "UPDATE r SET span = i32range(#{i}, #{i * 3 + 5}) WHERE id = #{i * 23}" }
+    s << 'UPDATE r SET id = id + 5000 WHERE id % 50 = 0'
+    s += (1..60).map { |i| "INSERT INTO r VALUES (#{8000 + i}, #{i % 4}, i32range(#{i * 11}, #{i * 11 + 4}))" }
+    s << 'DELETE FROM r WHERE id % 4 <> 0'
+    s << 'DELETE FROM r WHERE room < 5'
+    s << 'DELETE FROM r'
+    s << "INSERT INTO r VALUES (1, 1, '[1,4)'), (2, 1, 'empty'), (3, 2, NULL)"
+  },
+  # Rows without a primary key are stored under a counter (format.md *Table key*).
+  'no_key' => lambda {
+    s = ['CREATE TABLE n (a i64, b text)', "INSERT INTO n VALUES (1, 'x')", 'CREATE INDEX n_a ON n (a)',
+         "INSERT INTO n SELECT g, 'v' || g::text FROM generate_series(1, 3000) g"]
+    s += (1..30).map { |i| "UPDATE n SET a = a + 1, b = 'u#{i}' WHERE a = #{i * 71}" }
+    s << 'DELETE FROM n WHERE a % 7 <> 0'
+    s << "INSERT INTO n VALUES (9, 'y'), (10, 'z')"
+    s << 'CREATE TABLE m AS SELECT a, b FROM n WHERE a < 500'
+    s << "INSERT INTO m VALUES (4, 'after')"
+    s << 'TRUNCATE n'
+    s << "INSERT INTO n VALUES (5, 'fresh')"
+    s << 'CREATE MATERIALIZED VIEW mv AS SELECT a FROM m'
+    s << 'REFRESH MATERIALIZED VIEW mv'
+    s << 'CREATE TABLE k (id i64 PRIMARY KEY, v text)'
+    s << "INSERT INTO k VALUES (9, 'nine'), (4, 'four'), (7, 'seven')"
+    s << 'ALTER TABLE k DROP PRIMARY KEY'
+    s << "INSERT INTO k VALUES (1, 'one')"
+  },
   'catalog_deep' => lambda {
     s = (0...400).map { |i| format('CREATE TABLE wide_table_name_%03d (id i32 PRIMARY KEY, a_long_column_name text, another_long_column_%03d i64, third_column_with_a_name_%03d text)', i, i, i) }
     s += (0...400).step(5).map { |i| format("INSERT INTO wide_table_name_%03d VALUES (1, 'x', 2, 'y')", i) }
@@ -99,21 +179,14 @@ failed = false
 (ARGV.empty? ? SCENARIOS.keys : ARGV).each do |name|
   Dir.mktmpdir('ruby-native-go-parity') do |dir|
     statements = SCENARIOS.fetch(name).call
-    go_path = File.join(dir, 'go.jed')
-    ruby_path = File.join(dir, 'ruby.jed')
-    run_actor(GO, go_path, statements, [])
-    run_actor(RUBY, ruby_path, statements, [])
-    a = File.binread(go_path)
-    b = File.binread(ruby_path)
-    count = [newest_page_count(a), newest_page_count(b)].max
-    a = a.byteslice(0, count * PAGE).ljust(count * PAGE, "\0")
-    b = b.byteslice(0, count * PAGE).ljust(count * PAGE, "\0")
-    if a == b
-      puts "#{name}: #{statements.length} statements, #{count} pages identical"
-    else
+    go = run_actor(GO, File.join(dir, 'go.jed'), statements, [])
+    ruby = run_actor(RUBY, File.join(dir, 'ruby.jed'), statements, [])
+    if (at = go.each_index.find { |index| go[index] != ruby[index] })
       failed = true
-      differ = (0...count).reject { |page| a.byteslice(page * PAGE, PAGE) == b.byteslice(page * PAGE, PAGE) }
-      puts "#{name}: pages differ: #{differ.first(20).inspect}"
+      pages = (0...[go[at].length, ruby[at].length].max).reject { |page| go[at][page] == ruby[at][page] }
+      puts "#{name}: after statement #{at + 1} pages #{pages.first(20).inspect} differ: #{statements[at][0, 160]}"
+    else
+      puts "#{name}: identical after each of #{statements.length} statements, up to #{go.map(&:length).max} pages"
     end
   end
 end

@@ -265,6 +265,7 @@ module JedNative
       end
       charge_alter_scan(original, narrowed) unless narrowed.empty?
       scan.call if validated
+      number_unkeyed_rows(original, t) if primary_ordinals(t).empty? && !primary_ordinals(original).empty?
       rebind_index_types(original, t) if retype
       validate_definition(t)
       constraints = if stmt[:action]
@@ -298,6 +299,16 @@ module JedNative
     end
 
     private
+
+    # Rows that lose their primary key take row ids from 0 in the order of that key.
+    def number_unkeyed_rows(original, table)
+      codec = statistics_codec
+      primary = primary_ordinals(original)
+      keys = original[:rows].map { |row| written_key(original, codec, primary, row, 0) }
+      rowids = []
+      keys.each_index.sort_by { |ordinal| keys[ordinal] }.each_with_index { |ordinal, rowid| rowids[ordinal] = rowid }
+      table.merge!(rowids: rowids, next_rowid: rowids.length)
+    end
 
     def charge_alter_scan(table, columns)
       return if table[:rows].empty?

@@ -184,7 +184,7 @@ module JedNative
 
     def matview_empty(name)
       table = @tables.fetch(name)
-      @tables[name] = table.merge(rows: [], rowids: [], next_rowid: 1)
+      @tables[name] = table.merge(rows: [], rowids: [], next_rowid: 0)
     end
 
     # The fill runs the body as INSERT INTO the (empty) table half SELECT …,

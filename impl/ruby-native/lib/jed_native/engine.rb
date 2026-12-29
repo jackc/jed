@@ -239,7 +239,7 @@ module JedNative
       cols.each do |column|
         record_default(column, column[:default]) if column[:default] && !column[:identity]
       end
-      t = { name: name, columns: cols, rows: rows, rowids: (1..rows.length).to_a, next_rowid: rows.length + 1,
+      t = { name: name, columns: cols, rows: rows, rowids: (0...rows.length).to_a, next_rowid: rows.length,
             constraints: constraints, indexes: [], temporary: stmt[:temporary] }
       validate_definition(t)
       @tables[name] = t
@@ -460,7 +460,7 @@ module JedNative
       end
       rows = t[:rows] + inserted
       validate_rows(t, rows)
-      next_id = t[:next_rowid] || t[:rows].length + 1
+      next_id = t[:next_rowid] || t[:rows].length
       ids = Array.new(inserted.length) { |i| next_id + i }
       @tables[t[:name]] = t.merge(rows: rows, rowids: (t[:rowids] || []) + ids, next_rowid: next_id + inserted.length)
       @dirty ||= !inserted.empty?
