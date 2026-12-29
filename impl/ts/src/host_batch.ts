@@ -14,8 +14,15 @@
 // batch-of-one pull would have raised it (§4.2.1 "In-hand and pulled sites"). Mirrors
 // impl/rust/src/executor/host_batch.rs.
 
+import type { ColType } from "./catalog.ts";
 import { Meter } from "./cost.ts";
-import { evalExpr } from "./eval.ts";
+import {
+  checkedIntegerArith,
+  checkedIntegerNeg,
+  evalExpr,
+  hostCallResult,
+  operatorCost,
+} from "./eval.ts";
 import { EngineError } from "./errors.ts";
 import { runSync, type Steps } from "./execution.ts";
 import type { AggSpec, Engine, EvalEnv, RExpr } from "./executor.ts";
@@ -27,9 +34,11 @@ import {
 } from "./extension.ts";
 import { HostContext } from "./host_context.ts";
 import { HostLaneScratch, laneResultValue } from "./host_lane.ts";
+import { integerColumn } from "./integer_pipeline.ts";
 import type { PackedLeaf } from "./pmap.ts";
 import type { FoldSelection } from "./span_filter.ts";
 import type { Row } from "./storage.ts";
+import { isInteger } from "./types.ts";
 import type { Value } from "./value.ts";
 
 // The largest chunk a site prefetches (extensibility.md §4.2.1).
@@ -48,6 +57,16 @@ type HostFuncNode = Extract<RExpr, { kind: "hostFunc" }>;
 // A direct fold already has a leaf or a survivor lane. Read only the
 // requested argument columns, leaving deferred values to normal evaluation.
 type ColumnAt = (row: number, column: number) => Value | undefined;
+
+// Exact integers (including SQL NULL). Once an operand consumes a call
+// we may no longer decline and retry a calculation in another representation.
+type IntegerRead = (m: Meter, at: ColumnAt, leaf?: PackedLeaf) => bigint | null;
+
+function integerValue(v: Value): bigint | null {
+  if (v.kind === "null") return null;
+  if (v.kind === "int" || (v.kind === "host" && v.int !== undefined)) return v.int!;
+  throw new Error("expected an integer fold operand");
+}
 
 // One eligible call node's prefetched outcomes over the site's current chunk.
 type Slot = {
@@ -94,14 +113,7 @@ function numericOperand(call: HostFuncNode, spec?: AggSpec): boolean {
   if (!laneForms || call.res !== undefined) return false;
   if (typeof result !== "string" && (result.valueKind || result.storedValid)) return false;
   const c = laneForms.result.cls;
-  if (c === "int16" || c === "int32" || c === "int64")
-    return (
-      !spec || // a single computed integer grouping key
-      spec.plan === "count" ||
-      spec.plan === "sumInt" ||
-      spec.plan === "sumDecimal" ||
-      spec.plan === "avg"
-    );
+  if (c === "int16" || c === "int32" || c === "int64") return !spec || integerAccumulator(spec);
   if (!spec) return false;
   if (c === "float32" || c === "float64")
     return (
@@ -109,6 +121,19 @@ function numericOperand(call: HostFuncNode, spec?: AggSpec): boolean {
       (typeof result === "string" && (spec.plan === "sumFloat" || spec.plan === "avgFloat"))
     );
   return c === "bool" && spec.plan === "count";
+}
+
+function integerAccumulator(spec: AggSpec): boolean {
+  if (spec.plan === "min" || spec.plan === "max") {
+    const t = spec.integerResult;
+    return !t || (t.comparable && !t.customKey && !t.valueKind && !t.storedValid);
+  }
+  return (
+    spec.plan === "count" ||
+    spec.plan === "sumInt" ||
+    spec.plan === "sumDecimal" ||
+    spec.plan === "avg"
+  );
 }
 
 // Whether `e` is free and cannot raise, so a prefetch may evaluate it without a meter: a column or
@@ -204,6 +229,10 @@ export class HostBatch {
   private row = 0;
   private readonly slots: Slot[];
   private readonly registry: HostFunctions;
+  private composed?: Map<
+    RExpr,
+    (m: Meter, at: ColumnAt, leaf?: PackedLeaf) => bigint | null | undefined
+  >;
 
   private constructor(slots: Slot[], registry: HostFunctions) {
     this.slots = slots;
@@ -219,10 +248,16 @@ export class HostBatch {
     return slots.length === 0 ? null : new HostBatch(slots, registry);
   }
 
-  static forFold(keys: RExpr[], specs: AggSpec[], env: EvalEnv): HostBatch | null {
+  static forFold(
+    keys: RExpr[],
+    specs: AggSpec[],
+    env: EvalEnv,
+    types: ColType[],
+  ): HostBatch | null {
     const registry = env.exec.session.environment.hostFunctions();
     if (registry === null) return null;
     const slots: Slot[] = [];
+    let batch: HostBatch | undefined;
     for (const e of keys) collect(e, registry, slots);
     if (keys.length === 1 && slots[0] && slots[0].node === keys[0] && numericOperand(slots[0].node))
       slots[0].lanes.numeric = { answered: 0 };
@@ -233,8 +268,16 @@ export class HostBatch {
       const slot = slots[next];
       if (slot && slot.node === s.operand && numericOperand(slot.node, s))
         slot.lanes.numeric = { answered: 0 };
+      else if (
+        slot &&
+        integerAccumulator(s) &&
+        (s.operand.kind === "arith" || s.operand.kind === "neg")
+      ) {
+        batch ??= new HostBatch(slots, registry);
+        batch.bindArithmetic(s.operand, slots.slice(next), types, env.params);
+      }
     }
-    return slots.length === 0 ? null : new HostBatch(slots, registry);
+    return slots.length === 0 ? null : (batch ?? new HostBatch(slots, registry));
   }
 
   // Make row `i` of the site current. When a slot's chunk does not settle it, prefetch a new chunk
@@ -268,17 +311,19 @@ export class HostBatch {
     return kept.length === 0 ? null : new HostBatch(kept, this.registry);
   }
 
+  private ready(slot: Slot): boolean {
+    const i = this.row - slot.base;
+    if (slot.disabled || i < 0 || i >= slot.valid) return false;
+    const b = slot.member[i]!;
+    if (b < 0) return false;
+    const direct = slot.lanes.numeric;
+    if (direct ? b < direct.answered : slot.results[b] !== undefined) return true;
+    return slot.failure !== null && b === (direct?.answered ?? slot.results.length);
+  }
+
   private readySlot(node: RExpr): Slot | undefined {
     for (const slot of this.slots) {
-      if (slot.node !== node) continue;
-      const i = this.row - slot.base;
-      if (slot.disabled || i < 0 || i >= slot.valid) return undefined;
-      const b = slot.member[i]!;
-      if (b < 0) return undefined;
-      const direct = slot.lanes.numeric;
-      if (direct ? b < direct.answered : slot.results[b] !== undefined) return slot;
-      if (slot.failure !== null && b === (direct?.answered ?? slot.results.length)) return slot;
-      return undefined;
+      if (slot.node === node) return this.ready(slot) ? slot : undefined;
     }
     return undefined;
   }
@@ -311,11 +356,120 @@ export class HostBatch {
     if (node.kind !== "hostFunc" || !node.fn.laneForms) return undefined;
     const slot = this.readySlot(node);
     if (!slot?.lanes.numeric) return undefined;
-    m.guard();
-    m.charge(node.fn.cost);
-    m.guard();
-    const b = this.consume(slot, m);
+    const b = this.consumeFold(slot, m);
     return slot.lanes.numeric.values![b];
+  }
+
+  private consumeFold(slot: Slot, m: Meter): number {
+    m.guard();
+    m.charge(slot.node.fn.cost);
+    m.guard();
+    return this.consume(slot, m);
+  }
+
+  takeFold(
+    node: RExpr,
+    m: Meter,
+    at: ColumnAt,
+    leaf?: PackedLeaf,
+  ): number | bigint | null | undefined {
+    if (node.kind === "hostFunc") return this.takeNumber(node, m);
+    return this.composed?.get(node)?.(m, at, leaf);
+  }
+
+  // Bind a small expression tree once. Each call has its own prefetched
+  // slot in left-to-right order, even for two identical subexpressions.
+  private bindArithmetic(root: RExpr, calls: Slot[], types: ColType[], params: Value[]): void {
+    let next = 0;
+    let remaining = 64;
+    const bind = (e: RExpr): IntegerRead | null => {
+      if (--remaining < 0) return null;
+      switch (e.kind) {
+        case "arith": {
+          if (!isInteger(e.result) || e.kreg?.hostResult?.valueKind) return null;
+          const left = bind(e.lhs);
+          const right = bind(e.rhs);
+          if (!left || !right) return null;
+          const cost = operatorCost(e.op);
+          return (m, at, leaf) => {
+            m.guard();
+            m.charge(cost);
+            const a = left(m, at, leaf);
+            const b = right(m, at, leaf);
+            return a === null || b === null ? null : checkedIntegerArith(e, a, b);
+          };
+        }
+        case "neg": {
+          if (!isInteger(e.result) || e.kreg?.hostResult?.valueKind) return null;
+          const child = bind(e.operand);
+          if (!child) return null;
+          const cost = operatorCost("neg");
+          return (m, at, leaf) => {
+            m.guard();
+            m.charge(cost);
+            const x = child(m, at, leaf);
+            return x === null ? null : checkedIntegerNeg(e, x);
+          };
+        }
+        case "column": {
+          const c = e.index;
+          if (!integerColumn(types[c])) return null;
+          return (m, at, leaf) => {
+            m.guard();
+            if (leaf) {
+              const x = leaf.numSlot(this.row, c);
+              if (!Number.isNaN(x)) return x === Infinity ? null : BigInt(x);
+            }
+            // A wider integer bypasses the safe-number slot. Fixed-width
+            // integer columns never require a deferred page read.
+            return integerValue(at(this.row, c)!);
+          };
+        }
+        case "constInt":
+        case "constNull":
+        case "constHost":
+        case "param": {
+          const v = e.kind === "param" ? params[e.index] : e.kind === "constHost" ? e.value : null;
+          if (
+            v &&
+            v.kind !== "null" &&
+            v.kind !== "int" &&
+            !(v.kind === "host" && v.int !== undefined)
+          )
+            return null;
+          const x = v ? integerValue(v) : e.kind === "constInt" ? e.value : null;
+          return (m) => {
+            m.guard();
+            return x;
+          };
+        }
+        case "hostFunc": {
+          const slot = calls[next++];
+          if (!slot || slot.node !== e || e.res !== undefined) return null;
+          const result = e.fn.result;
+          if (typeof result === "string" ? !isInteger(result) : !result.isInt || result.valueKind)
+            return null;
+          return (m) => {
+            const b = this.consumeFold(slot, m);
+            const typed = slot.lanes.numeric;
+            if (typed) return BigInt(typed.values![b]!);
+            return integerValue(hostCallResult(e, e.fn, slot.results[b]!));
+          };
+        }
+        default:
+          return null;
+      }
+    };
+    const read = bind(root);
+    if (!read || next !== calls.length) return;
+    for (const slot of calls) if (numericOperand(slot.node)) slot.lanes.numeric = { answered: 0 };
+    this.composed ??= new Map();
+    this.composed.set(root, (m, at, leaf) => {
+      // Decline before the first debit on a strict NULL, deferred argument
+      // or context miss. Ordinary evaluation can still take the other slots.
+      for (const slot of calls) if (!this.ready(slot)) return undefined;
+      return read(m, at, leaf);
+    });
   }
 
   private consume(slot: Slot, m: Meter): number {

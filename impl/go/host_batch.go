@@ -38,10 +38,10 @@ type hostBatchSlot struct {
 	// row has no prefetched outcome (a NULL / unevaluable argument) or its outcome was already taken on
 	// replay. Its length is the chunk's row count.
 	member []int32
-	// A direct numeric operand leaves the prefix in lanes.out. Other
+	// A typed result leaves the prefix in lanes.out. Other
 	// consumers use results. An error belongs to batch row answered.
 	typed    *hostFuncEntry
-	operand  int // aggregate index for a typed result
+	operand  int // aggregate index for an operand's calls
 	answered int
 	results  []Value
 	err      error
@@ -76,7 +76,7 @@ type hostBatch struct {
 	scratch costMeter
 	// Optional WHERE selection shared by all slots of a direct fold.
 	filter  *typedScan
-	outputs []*hostBatchSlot
+	outputs []hostFoldOutput
 }
 
 // triviallyEvaluable reports whether e is free and cannot raise, so a prefetch may evaluate it
@@ -142,27 +142,23 @@ func collectHostCalls(e *rExpr, ext *hostRegistry, slots []hostBatchSlot) []host
 // newHostBatch returns the batch for a site that evaluates every expression of exprs once per row,
 // or nil when no call in them is eligible (§4.2.1).
 func newHostBatch(exprs []*rExpr, ext *hostRegistry) *hostBatch {
-	return newFoldBatch(exprs, nil, ext)
+	return newFoldBatch(exprs, nil, ext, nil, nil)
 }
 
 // A direct fold evaluates its keys and operands at the same row. Collect
 // both sets without constructing an extra expression list for the scan.
-func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry) *hostBatch {
+func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []colType, env *evalEnv) *hostBatch {
 	var slots []hostBatchSlot
 	for _, e := range exprs {
 		slots = collectHostCalls(e, ext, slots)
 	}
+	first := len(slots)
 	for i := range specs {
 		if op := specs[i].operand; op != nil {
-			first := len(slots)
+			start := len(slots)
 			slots = collectHostCalls(op, ext, slots)
-			// Only a call which is itself the operand can feed the
-			// accumulator directly. Nested calls serve their parent first.
-			if first < len(slots) && slots[first].node == op {
-				f := op.hostEntry(ext)
-				if f.canFoldLane(op, specs[i].plan) {
-					slots[first].typed, slots[first].operand = f, i
-				}
+			for j := start; j < len(slots); j++ {
+				slots[j].operand = i
 			}
 		}
 	}
@@ -170,16 +166,20 @@ func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry) *hostBatch
 		return nil
 	}
 	b := &hostBatch{slots: slots, scratch: costMeter{scalarLimit: defaultScalarBytes}}
-	// The slot array is now stable.
-	if len(specs) != 0 {
-		for i := range slots {
-			if slots[i].typed != nil {
-				if b.outputs == nil {
-					b.outputs = make([]*hostBatchSlot, len(specs))
-				}
-				b.outputs[slots[i].operand] = &slots[i]
-			}
+	// Bind each operand to its own contiguous calls once the slot array
+	// is stable. A buffered site has no packed inputs to bind.
+	for first < len(slots) {
+		i, end := slots[first].operand, first+1
+		for end < len(slots) && slots[end].operand == i {
+			end++
 		}
+		if out, ok := bindHostFoldOutput(&specs[i], slots[first:end], ext, types, env); ok {
+			if b.outputs == nil {
+				b.outputs = make([]hostFoldOutput, len(specs))
+			}
+			b.outputs[i] = out
+		}
+		first = end
 	}
 	return b
 }

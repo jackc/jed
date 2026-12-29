@@ -499,6 +499,7 @@ test("packed fold inputs are compacted together and independent of storage and o
 
 test("direct folds consume primitive results and submit only surviving positions", (t) => {
   const take = t.mock.method(HostBatch.prototype, "takeNumber");
+  const fold = t.mock.method(HostBatch.prototype, "takeFold");
   const plain = t.mock.method(HostBatch.prototype, "take");
   const b = Environment.builder();
   const submitted: number[] = [];
@@ -509,6 +510,12 @@ test("direct folds consume primitive results and submit only surviving positions
     class: "int64",
     input: (s: string) => BigInt(s.slice(1)),
     output: (v: bigint) => `#${v}`,
+  });
+  b.registerFunction({
+    name: "tag_add",
+    argTypes: ["tagged", "tagged"],
+    result: "tagged",
+    engineKernel: "int64_add",
   });
   b.registerFunction({
     name: "tag_id",
@@ -571,6 +578,28 @@ test("direct folds consume primitive results and submit only surviving positions
     oneVal(s, `SELECT sum(picked_batch(id)+1) FROM t WHERE ${pred}`);
     assert.deepEqual(boxed, ids);
   }
+  // One typed call nested under two arithmetic nodes, a boxed sibling,
+  // and a nullable column. Verify the exact values entering the fold,
+  // including NULL, and that no call went through the ordinary evaluator.
+  const wide = 9007199254740993n;
+  for (const group of ["", " GROUP BY k"]) {
+    submitted.length = boxed.length = 0;
+    fold.mock.resetCalls();
+    plain.mock.resetCalls();
+    const actual = oneVal(
+      s,
+      `SELECT sum((picked(id,v)-picked_batch(id))*3+v) FROM t WHERE keep${group}`,
+    );
+    const values = ids.map((id) => (id % 5 === 0 ? null : (wide - BigInt(id)) * 3n + BigInt(id)));
+    assert.deepEqual(
+      fold.mock.calls.map((c) => c.result),
+      values,
+    );
+    assert.equal(show(actual), String(values.reduce<bigint>((sum, x) => sum + (x ?? 0n), 0n)));
+    assert.equal(plain.mock.calls.length, 0);
+    assert.deepEqual(submitted, ids);
+    assert.deepEqual(boxed, ids);
+  }
   const e = errOf(() => oneVal(s, "SELECT sum(picked(id,v)) FROM t WHERE k=2"));
   assert.equal(e?.message, "22023: picked 557");
   // A safe key and two adjacent wide keys must retain the declared type.
@@ -588,6 +617,12 @@ test("direct folds consume primitive results and submit only surviving positions
     ],
   );
   assert.equal(take.mock.calls.filter((c) => typeof c.result === "bigint").length, 900);
+  fold.mock.resetCalls();
+  plain.mock.resetCalls();
+  const high = oneVal(s, "SELECT max(tag_add(tag_id(id),tag_id(id))) FROM t");
+  assert.equal(show(high), "#18014398509481986");
+  assert.equal(fold.mock.calls.filter((c) => typeof c.result === "bigint").length, 900);
+  assert.equal(plain.mock.calls.length, 0);
   s.close();
   db.close();
 });

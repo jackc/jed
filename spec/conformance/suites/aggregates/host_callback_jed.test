@@ -1,6 +1,6 @@
 # Jed's layouts extension supplies observable batch, lane and context
 # behavior. These registrations have no PostgreSQL counterpart.
-# requires: host.types, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
+# requires: host.types, host.engine_kernels, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
 # load-extension: layouts
 
 statement ok
@@ -268,6 +268,54 @@ SELECT ord_or_zero(o),count(*),sum(lane_scale(v,k)),sum(lane_scale(v,k)+1),avg(l
 128
 4.5
 
+# The two calls have independent output lanes. The column on the left
+# and the intermediate subtraction must stay exact outside binary64.
+# The boxed length callback charges its argument size in bytes.
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query TTTTT nosort
+SELECT sum((v-lane_scale(v,k))*3),sum(lane_scale(v,1)-lane_scale(v,k)),
+       sum(-lane_scale(v,k)/3%7),sum(lane_scale(v,k)+sized_len(note)),
+       ksum(ord_plus(ord_or_zero(o),ord_or_zero(o))) FROM picked WHERE k<3
+----
+3458764513820541312
+1152921504606847104
+512
+-1152921504606846464
+-1024
+
+# Extrema retain their registered type beyond the callback window.
+# max_cost: 80000
+query TT nosort
+SELECT min(ord_plus(ord_or_zero(o),ord_or_zero(o))),max(ord_negate(ord_or_zero(o))) FROM picked WHERE keep
+----
+#-8
+#4
+
+# An engine-kernel alias can take a callback output, including a
+# strict NULL which leaves an empty group accumulator.
+# max_cost: 80000
+query ITII nosort
+SELECT k,sum(i64_plus(lane_scale(v,k),v)),min(lane_scale(v,k)+k),count(lane_scale(v,k)*2)
+FROM picked WHERE k<3 GROUP BY k ORDER BY k
+----
+0
+1152921504606847104
+0
+128
+1
+-2305843009213694208
+-9007199254740992
+128
+2
+NULL
+NULL
+0
+
+# max_cost: 2500
+statement error 54P01
+SELECT sum((v-lane_scale(v,k))*3) FROM picked WHERE k<3
+
 # The key lane can contain integers outside an exact double and a
 # strict NULL in the same batch. Preserve the representative through spill.
 # max_cost: 80000
@@ -306,3 +354,41 @@ SELECT count(lane_scale(v,k)) FROM picked WHERE k<3
 # max_cost: 2500
 statement error 54P01
 SELECT sum(lane_scale(v,k)) FROM picked WHERE k<3
+
+# A NULL left operand does not hide a failing sibling. A fault inside
+# a left subtree wins over a second prefetched failure on the same row.
+statement ok
+CREATE TABLE branches(id i32 PRIMARY KEY, v i64, k i32, w i64, o ord64, p ord16)
+
+statement ok
+INSERT INTO branches VALUES (1,1,1,1,NULL,'#1'),(2,NULL,2,9223372036854775807,'#9223372036854775807','#-32767')
+
+# max_cost: 500
+statement error 22003 lane_scale out of range
+SELECT sum(lane_scale(v,k)+lane_scale(w,k)) FROM branches
+
+# max_cost: 500
+statement error 22012 division by zero
+SELECT count(lane_scale(w,1)/(2-k)+lane_scale(w,k)) FROM branches
+
+# max_cost: 500
+statement error 22003 lane_scale out of range
+SELECT count(lane_scale(w,k)+lane_scale(w,1)/(2-k)) FROM branches
+
+# The intermediate type controls overflow even if the final result
+# would fit. The host arithmetic kernel reports its declared type.
+# max_cost: 500
+statement error 22003 value out of range for type i16
+SELECT sum((lane_ord(p)+1::i16)-1::i64) FROM branches
+
+# max_cost: 500
+statement error 22003 value out of range for type ord64
+SELECT ksum(ord_plus(ord_or_zero(o),o)) FROM branches
+
+# A context charge abandons prefetch for just that call. The other
+# site must still consume its own result exactly once.
+# max_cost: 500
+query T nosort
+SELECT sum(lane_scale(v,k)+ctx_burn(v)) FROM branches
+----
+2

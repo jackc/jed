@@ -36518,10 +36518,12 @@ export class Engine {
       meter.paths?.record(gset.keyCols.length ? "group/row" : "aggregate/row", survivors.length);
       const at: LaneAt = (j, col) => survivors[j]![col]!;
       const rowAt = (j: number): Row => survivors[j]!;
+      const rel = plan.rels[0]!;
+      const types = this.lkpStoreScoped(rel.db, rel.tableName).columnTypes();
       if (gset.keyCols.length !== 0) {
         const groups = yield* groupByLaneKeySteps(
           plan.aggSpecs, gset.keyCols, plan.groupExprs, mask.length, at, rowAt,
-          survivors.length, this.session.timeZone, env, meter,
+          survivors.length, this.session.timeZone, env, meter, types,
         );
         // Record the overlap before the window takes over group admission.
         if (meter.queryMemoryActive()) {
@@ -36533,7 +36535,7 @@ export class Engine {
         return yield* this.emitGroupColumnsSteps(plan, groups, 0, env, meter);
       }
       srows = [yield* foldAggWholeSteps(
-        plan.aggSpecs, at, rowAt, survivors.length, this.session.timeZone, env, meter,
+        plan.aggSpecs, at, rowAt, survivors.length, this.session.timeZone, env, meter, types,
       )];
       for (const r of srows) {
         if (shouldCooperate()) yield COOPERATE;
@@ -36738,12 +36740,13 @@ export class Engine {
           return cols;
         });
         const exprOps = laneEvaluatesExpressions(plan);
-        const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env) : null;
+        const colTypes = store.columnTypes();
+        const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env, colTypes) : null;
         const selection = callbacks && plan.filter
-          ? bindFoldSelection(plan.filter, store.columnTypes(), params) : null;
+          ? bindFoldSelection(plan.filter, colTypes, params) : null;
         const foldEnv = callbacks ? { ...env, hostBatch: callbacks } : env;
         // A prefetched call already gathered every argument. Keep ordinary
-        // scratch reads for composite expressions, misses and context users.
+        // scratch reads for unsupported expressions, misses and context users.
         const noReads: number[] = [];
         const scratchInput = exprOps || opKind.includes(2) || gset.keyCols.some((c) => reuse[c]);
         const metered = meter.hasCeiling();
@@ -36759,7 +36762,6 @@ export class Engine {
         // in decWork and charged at least every 256 records and before the scan ends — the same
         // total as one charge per fold, and an unmetered statement's charge order is invisible (an
         // attempt under a ceiling checks its earned cost at the same batch points, cost.md §6.1).
-        const colTypes = store.columnTypes();
         const decScale = plan.aggSpecs.map((spec, s) => {
           if ((spec.plan !== "sumDecimal" && spec.plan !== "avg") || opKind[s] !== 3) return -1;
           const ty = colTypes[opCol[s]!]!;
@@ -36935,9 +36937,9 @@ export class Engine {
                     }
                   }
                   const e = plan.aggSpecs[s]!.operand!;
-                  const x = callbacks?.takeNumber(e, meter);
+                  const x = callbacks?.takeFold(e, meter, at!, n.packed);
                   if (x !== undefined) {
-                    foldNumber(whole[s]!, x, meter);
+                    foldNumber(whole[s]!, x, meter, plan.aggSpecs[s]!);
                     continue;
                   }
                   const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
@@ -37051,9 +37053,9 @@ export class Engine {
                 if (length !== undefined) v = length;
                 else if (k === 4) {
                   const e = plan.aggSpecs[s]!.operand!;
-                  const x = callbacks?.takeNumber(e, meter);
+                  const x = callbacks?.takeFold(e, meter, at!, n.packed);
                   if (x !== undefined) {
-                    foldNumber(accs[s]!, x, meter);
+                    foldNumber(accs[s]!, x, meter, plan.aggSpecs[s]!);
                     continue;
                   }
                   const reads = callbacks?.covers(e) ? noReads : opReads[s]!;
@@ -37135,11 +37137,11 @@ export class Engine {
               if (length !== undefined) v = length;
               else if (k === 4) {
                 const e = plan.aggSpecs[s]!.operand!;
-                const x = callbacks?.takeNumber(e, meter);
+                const x = callbacks?.takeFold(e, meter, at!, n.packed);
                 if (x !== undefined) {
                   const a = accs[s]!;
                   const before = variable[s] ? accVariableBytes(a) : 0;
-                  foldNumber(a, x, meter);
+                  foldNumber(a, x, meter, plan.aggSpecs[s]!);
                   if (variable[s]) accountGrowth(a, before);
                   continue;
                 }
@@ -58809,9 +58811,10 @@ function foldFloatInput(a: Acc, n: number): void {
   }
 }
 
-// Only an eligible aggregate operand (host_batch.ts) can supply a
-// non-NULL primitive directly. The normal fold shares the same updates.
-export function foldNumber(a: Acc, x: bigint | number, m: Meter): void {
+// Direct callbacks and composed integer expressions share the normal
+// accumulator updates. A composed expression may yield SQL NULL.
+export function foldNumber(a: Acc, x: bigint | number | null, m: Meter, spec: AggSpec): void {
+  if (x === null) return;
   switch (a.plan) {
     case "count":
       a.count += 1n;
@@ -58827,6 +58830,19 @@ export function foldNumber(a: Acc, x: bigint | number, m: Meter): void {
     case "avgFloat":
       foldFloatInput(a, x as number);
       break;
+    case "min":
+    case "max": {
+      // Only class-order integer extrema bind here. Retain a typed value
+      // for the winner, including when this state is later spilled.
+      const n = BigInt(x);
+      if (a.cur !== null) {
+        m.guard();
+        const cur = (a.cur as { int: bigint }).int;
+        if (a.plan === "min" ? cur <= n : cur >= n) return;
+      }
+      a.cur = spec.integerResult ? intEntryValue(spec.integerResult, n) : intValue(n);
+      break;
+    }
     default:
       throw new Error("unexpected numeric callback accumulator");
   }

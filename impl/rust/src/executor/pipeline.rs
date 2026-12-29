@@ -413,13 +413,19 @@ impl Pipeline {
                         plan.group_exprs[col - self.input.len()].eval(&self.input, env, meter)?
                     });
                 }
-                table.fold(&mut keys, None, meter, None, |i, m| {
-                    m.charge(COSTS.aggregate_accumulate);
-                    match &plan.agg_specs[i].operand {
-                        None => Ok(Value::Null),
-                        Some(expr) => expr.eval(&self.input, env, m),
-                    }
-                })?;
+                table.fold(
+                    &mut keys,
+                    None,
+                    meter,
+                    |_, _, _| Ok(false),
+                    |i, m| {
+                        m.charge(COSTS.aggregate_accumulate);
+                        match &plan.agg_specs[i].operand {
+                            None => Ok(Value::Null),
+                            Some(expr) => expr.eval(&self.input, env, m),
+                        }
+                    },
+                )?;
             }
             env.exec.observe_row_fold(true, self.consumer_kept);
             if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {
@@ -551,7 +557,7 @@ pub(super) fn integer_slot(ty: &ColType) -> Option<ScalarType> {
 }
 
 impl IntegerInput {
-    fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+    pub(super) fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
         match expr {
             RExpr::Column(i) => Some(Self::Column(*i, integer_slot(types.get(*i)?)?)),
             RExpr::ConstHost(v) => Some(Self::Literal(engine_kernel::kernel_int_arg(v)?)),

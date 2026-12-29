@@ -113,23 +113,23 @@ func TestHostPackedLaneGather(t *testing.T) {
 		out.Int32 = shared
 		return &LaneError{Row: 3, Err: newError(DataException, "selected prefix")}
 	}
-	b := newFoldBatch(nil, []aggSpec{{plan: planSumInt, operand: call}}, nil)
+	b := newFoldBatch(nil, []aggSpec{{plan: planSumInt, operand: call}}, nil, cols, env)
 	b.filter = &typedScan{bound: true, first: 1, left: n - 1}
 	b.filter.batch.selected[0] = 0xaaaaaaaaaaaaaaaa
 	var lifetime int64
 	m := &costMeter{Limit: 10000, lifetimeLimit: 20000, lifetimeTotal: &lifetime}
 	b.setInput(1, nil, node, n, env, m)
 	clear(shared)
-	if len(b.outputs) != 1 || b.outputs[0] == nil {
+	if len(b.outputs) != 1 || b.outputs[0].direct == nil {
 		t.Fatal("expected typed SUM")
 	}
-	slot := b.outputs[0]
+	slot := b.outputs[0].direct
 	if slot.valid != 7 || slot.answered != 3 || slot.results != nil || slot.out != nil {
 		t.Fatalf("unexpected prefix: valid=%d answered=%d boxed=%t", slot.valid, slot.answered, slot.results != nil)
 	}
 	a := &acc{plan: planSumInt}
 	for _, row := range []int{1, 3} {
-		if ok, err := slot.fold(a, row, m); !ok || err != nil {
+		if ok, err := b.outputs[0].fold(a, node, row, m); !ok || err != nil {
 			t.Fatalf("row %d: used %t, err %v", row, ok, err)
 		}
 	}
@@ -140,7 +140,48 @@ func TestHostPackedLaneGather(t *testing.T) {
 	if v, ok, _, err := b.take(call); !ok || err != nil || v.num != 5 {
 		t.Fatalf("spill result %v, used %t, err %v", v, ok, err)
 	}
-	if ok, err := slot.fold(a, 7, m); !ok || err == nil || err != slot.err {
+	if ok, err := b.outputs[0].fold(a, node, 7, m); !ok || err == nil || err != slot.err {
 		t.Fatalf("expected selected prefix error: used %t, err %v", ok, err)
+	}
+}
+
+// The corpus cannot distinguish direct consumption from a checked,
+// materialized result. Verify the two independent compact positions,
+// including a miss on the right that must leave the left slot untouched.
+func TestHostFoldComposedInteger(t *testing.T) {
+	t.Parallel()
+	sig := scalarSig(scalarInt32)
+	typed := &hostFuncEntry{result: sig, cost: 5, strict: true, laneKernel: func(_ *HostContext, args []Lane, out *LaneOut) error {
+		copy(out.Int32, args[0].Int32)
+		return nil
+	}}
+	typed.laneArgs, typed.laneResult, _ = resolveLaneForms("identity", []hostSigType{sig}, sig)
+	boxed := &hostFuncEntry{result: sig, cost: 7, strict: true, batchKernel: func(_ *HostContext, args [][]Value, out []Value) ([]Value, error) {
+		return append(out, args[0]...), nil
+	}}
+	call := func(f *hostFuncEntry, col int) *rExpr {
+		return &rExpr{kind: reHostFunc, hostFn: f, result: scalarInt32, hostArgs: []hostSigType{sig}, sargs: []*rExpr{{kind: reColumn, index: col}}}
+	}
+	l, r := call(typed, 0), call(boxed, 1)
+	sum := &rExpr{kind: reArith, op: opAdd, result: scalarInt32, lhs: l, rhs: r}
+	op := &rExpr{kind: reArith, op: opMul, result: scalarInt32, lhs: sum, rhs: &rExpr{kind: reParam}}
+	env := &evalEnv{exec: &engine{session: sessionState{env: &Environment{}}}, params: []Value{IntValue(3)}}
+	b := newFoldBatch(nil, []aggSpec{{plan: planSumInt, operand: op}}, nil, []colType{sig.colType(), sig.colType()}, env)
+	node := &pnode{vals: []storedRow{{IntValue(7), NullValue()}, {IntValue(4), IntValue(6)}}}
+	var lifetime int64
+	m := &costMeter{Limit: 100, lifetimeLimit: 200, lifetimeTotal: &lifetime}
+	b.setInput(0, nil, node, 2, env, m)
+	if len(b.outputs) != 1 || b.outputs[0].root == nil || b.slots[0].out != nil || len(b.slots[1].results) != 1 {
+		t.Fatal("expected a typed prefix and a boxed prefix in one expression")
+	}
+	a := &acc{plan: planSumInt}
+	if ok, err := b.outputs[0].fold(a, node, 0, m); ok || err != nil || m.Accrued != 0 || b.ready(l) == nil {
+		t.Fatal("strict miss consumed its sibling or charged the expression")
+	}
+	if ok, err := b.outputs[0].fold(a, node, 1, m); !ok || err != nil || a.sumInt != 30 {
+		t.Fatalf("composed SUM: used %t, err %v, result %d", ok, err, a.sumInt)
+	}
+	if want := typed.cost + boxed.cost + operatorCost(opAdd.catalogName()) + operatorCost(opMul.catalogName()); m.Accrued != want || lifetime != want {
+		t.Fatalf("cost %d, lifetime %d, want %d", m.Accrued, lifetime, want)
 	}
 }

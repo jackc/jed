@@ -47,6 +47,11 @@ callbacks = {
   callbacks["selected_#{cutoff}"] = mix.map { |x| "sum(#{x})::i64 FROM s WHERE k<#{cutoff}" }
 end
 callbacks["selected_group"] = mix.map { |x| "k,sum(#{x})::i64 FROM s WHERE k<4 GROUP BY k" }
+# Hold the callback contract fixed while varying the surrounding expression.
+callbacks["composed"] = mix.map { |x| "sum((v-(#{x}))*3)::i64" }
+callbacks["composed_group"] = mix.map { |x| "k,sum(i64_plus(#{x},v))::i64 FROM s GROUP BY k" }
+mix_id = ["(id*2654435761::i64)%1000003::i64", "bench_mix_row(id)", "bench_mix_batch(id)", "bench_mix_lane(id)"]
+callbacks["composed_pair"] = mix.zip(mix_id).map { |x, y| "sum((#{x})-(#{y}))::i64 FROM s WHERE k<32" }
 # Each expression partitions the same 4,096 rows. SUM(k) distinguishes
 # the groups without depending on a host type's output spelling.
 layouts = {
@@ -70,6 +75,7 @@ layout_setup = [
 # has a fixed flag, so changing case preserves the label partition.
 lanes = {
   "scale" => ["sum(v*w)::i64", "sum(lane_scale(v,w))::i64"],
+  "composed_nullable" => ["sum(v*w+k)::i64", "sum(lane_scale(v,w)+k)::i64"],
   "constant" => ["sum(v*3)::i64", "sum(lane_scale(v,3))::i64"],
   "narrow" => ["sum(-k)", "sum(lane_ord(short_key))"],
   "non_strict" => ["sum(coalesce(v,0::i64))::i64", "ksum(ord_or_zero(o))::i64"],

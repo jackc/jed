@@ -565,6 +565,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     isolating writable lanes from storage. See [layout-classes.md §7.4](spec/design/layout-classes.md).
   - [x] Share packed WHERE selections with batch and lane callbacks and
     consume compatible numeric results in aggregate accumulators.
+  - [x] Compose checked integer arithmetic over prefetched callback results
+    in whole-table and grouped folds. See [layout-classes.md §7.4](spec/design/layout-classes.md).
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
     `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments

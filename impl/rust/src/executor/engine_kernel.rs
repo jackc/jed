@@ -1716,10 +1716,7 @@ pub(crate) fn eval_kernel_arith(
 ) -> Result<Value> {
     let x = kernel_int_arg(a).expect("an integer kernel's operand");
     let y = kernel_int_arg(b).expect("an integer kernel's operand");
-    k.finish_int(eval_arith(op, x, y, result).map(|v| match v {
-        Value::Int(n) => n,
-        _ => unreachable!("integer arithmetic yields an integer"),
-    }))
+    k.finish_int(integer_arith(op, x, y, result))
 }
 
 /// A scalar function kernel's call over its evaluated, non-NULL arguments: an integer-class host

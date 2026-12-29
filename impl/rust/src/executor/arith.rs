@@ -9,6 +9,11 @@ use super::*;
 /// 22003 if the 64-bit op overflows OR the in-range result falls outside the declared
 /// result type (the i16+i16 → i16 boundary — spec/design/functions.md §7).
 pub(crate) fn eval_arith(op: ArithOp, x: i64, y: i64, result: ScalarType) -> Result<Value> {
+    integer_arith(op, x, y, result).map(Value::Int)
+}
+
+/// Shared by ordinary expressions and unboxed integer consumers.
+pub(super) fn integer_arith(op: ArithOp, x: i64, y: i64, result: ScalarType) -> Result<i64> {
     let computed = match op {
         ArithOp::Add => x.checked_add(y),
         ArithOp::Sub => x.checked_sub(y),
@@ -38,7 +43,7 @@ pub(crate) fn eval_arith(op: ArithOp, x: i64, y: i64, result: ScalarType) -> Res
     };
     let v = computed.ok_or_else(|| overflow(result))?;
     if result.in_range(v) {
-        Ok(Value::Int(v))
+        Ok(v)
     } else {
         Err(overflow(result))
     }

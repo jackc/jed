@@ -4397,6 +4397,9 @@ impl Engine {
             return Ok(None);
         }
         let host = HostBatch::for_fold(plan, env);
+        let arithmetic = host
+            .as_ref()
+            .map(|batch| host_batch::ArithmeticFold::bind(batch, &plan.agg_specs, col_types, env));
         let fold_env = EvalEnv {
             host_batch: host.as_ref(),
             ..*env
@@ -4662,6 +4665,18 @@ impl Engine {
                 if let Some(batch) = &host {
                     batch.set_leaf_row(visited - 1, node, i..stop, keep, env, meter);
                 }
+                let direct = |si: usize, acc: &mut Acc, meter: &mut Meter| -> Result<bool> {
+                    let Some(batch) = &host else {
+                        return Ok(false);
+                    };
+                    if let Some(Some(expr)) = arithmetic.as_ref().and_then(|v| v.get(si)) {
+                        return expr.fold(node, i, acc, meter);
+                    }
+                    match &plan.agg_specs[si].operand {
+                        Some(expr) => batch.fold_lane(expr, acc, self, meter),
+                        None => Ok(false),
+                    }
+                };
                 // Aggregate `si`'s operand for this record.
                 let mut operand = |read: OperandRead,
                                    scratch: &mut ScratchRow,
@@ -4724,10 +4739,7 @@ impl Engine {
                             }
                             continue;
                         }
-                        if let Some(batch) = &host
-                            && let Some(expr) = &plan.agg_specs[si].operand
-                            && batch.fold_lane(expr, &mut whole[si], self, meter)?
-                        {
+                        if direct(si, &mut whole[si], meter)? {
                             continue;
                         }
                         let v = operand(*read, &mut scratch, meter)?;
@@ -4775,7 +4787,7 @@ impl Engine {
                         }
                     }
                 }
-                groups.fold(&mut keys, hit, meter, host.as_ref(), |si, m| {
+                groups.fold(&mut keys, hit, meter, direct, |si, m| {
                     operand(operands[si], &mut scratch, m)
                 })?;
                 fold_live += meter.accrued - fold_start;
@@ -4927,7 +4939,7 @@ impl<'a> GroupTable<'a> {
         keys: &mut Row,
         hit: Option<usize>,
         meter: &mut Meter,
-        host: Option<&HostBatch>,
+        direct: impl Fn(usize, &mut Acc, &mut Meter) -> Result<bool>,
         mut operand: impl FnMut(usize, &mut Meter) -> Result<Value>,
     ) -> Result<()> {
         let plan = self.plan;
@@ -4984,13 +4996,7 @@ impl<'a> GroupTable<'a> {
             let before = (self.bounded
                 && super::blocking_spill::acc_is_variable(&plan.agg_specs[si]))
             .then(|| super::blocking_spill::acc_variable_bytes(&accs[si]));
-            let direct = match (host, &plan.agg_specs[si].operand) {
-                (Some(batch), Some(expr)) => {
-                    batch.fold_lane(expr, &mut accs[si], self.db, meter)?
-                }
-                _ => false,
-            };
-            if !direct {
+            if !direct(si, &mut accs[si], meter)? {
                 let v = operand(si, meter)?;
                 accs[si].fold(v, meter)?;
             }

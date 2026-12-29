@@ -16,6 +16,9 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 
+mod arithmetic;
+pub(super) use arithmetic::ArithmeticFold;
+
 /// The largest chunk a site prefetches (extensibility.md §4.2.1).
 pub(crate) const HOST_BATCH_ROWS: usize = 1024;
 
@@ -86,6 +89,43 @@ pub(crate) struct HostBatch {
     /// The site's current row index, set by [`HostBatch::set_row`] before each row's evaluation.
     row: Cell<usize>,
     slots: Vec<Slot>,
+}
+
+impl Slot {
+    fn offset(&self, row: usize) -> Option<usize> {
+        let i = row.checked_sub(self.base.get())?;
+        (i < self.valid.get() && !self.disabled.get()).then_some(i)
+    }
+
+    fn value(&self, hf: &crate::extension::HostFunction, j: usize) -> Result<Value> {
+        if self.typed.get() {
+            hf.lane_result(&mut self.lanes.borrow_mut(), j)
+        } else {
+            Ok(std::mem::replace(
+                &mut self.out.borrow_mut()[j],
+                Value::Null,
+            ))
+        }
+    }
+
+    /// Charge a prefetched call at its expression position.
+    #[inline]
+    fn settle(
+        &self,
+        hf: &crate::extension::HostFunction,
+        i: usize,
+        meter: &mut Meter,
+    ) -> Result<()> {
+        meter.guard()?;
+        meter.charge(hf.cost);
+        meter.checkpoint()?;
+        super::eval::settle_prefetch(
+            hf,
+            self.info.as_ref(),
+            self.sizes.borrow().get(i).copied().unwrap_or(0),
+            meter,
+        )
+    }
 }
 
 /// Whether `e` is free and cannot raise, so a prefetch may evaluate it without a meter: a column or
@@ -341,11 +381,14 @@ impl HostBatch {
         }
     }
 
-    fn current(&self, node: &RExpr) -> Option<(&Slot, usize)> {
+    fn slot(&self, node: &RExpr) -> Option<&Slot> {
         let addr = node as *const RExpr as usize;
-        let slot = self.slots.iter().find(|s| s.node == addr)?;
-        let i = self.row.get().checked_sub(slot.base.get())?;
-        (i < slot.valid.get() && !slot.disabled.get()).then_some((slot, i))
+        self.slots.iter().find(|s| s.node == addr)
+    }
+
+    fn current(&self, node: &RExpr) -> Option<(&Slot, usize)> {
+        let slot = self.slot(node)?;
+        Some((slot, slot.offset(self.row.get())?))
     }
 
     /// Only the exact root call can omit filling its input columns.
@@ -404,15 +447,7 @@ impl HostBatch {
             return Ok(None);
         };
         positions[i] = usize::MAX;
-        meter.guard()?;
-        meter.charge(hf.cost);
-        meter.checkpoint()?;
-        super::eval::settle_prefetch(
-            hf,
-            slot.info.as_ref(),
-            slot.sizes.borrow().get(i).copied().unwrap_or(0),
-            meter,
-        )?;
+        slot.settle(hf, i, meter)?;
         meter.poll()?;
         #[cfg(test)]
         FOLDED_ROWS.set(FOLDED_ROWS.get() + 1);
@@ -430,15 +465,7 @@ impl HostBatch {
         let size = || slot.sizes.borrow().get(i).copied().unwrap_or(0);
         let j = std::mem::replace(&mut slot.positions.borrow_mut()[i], usize::MAX);
         if j != usize::MAX {
-            let result = if slot.typed.get() {
-                hf.lane_result(&mut slot.lanes.borrow_mut(), j)
-            } else {
-                Ok(std::mem::replace(
-                    &mut slot.out.borrow_mut()[j],
-                    Value::Null,
-                ))
-            };
-            return Some((result, size()));
+            return Some((slot.value(hf, j), size()));
         }
         let mut error = slot.error.borrow_mut();
         match &*error {
@@ -1214,6 +1241,22 @@ fn selected_rows_reach_fold_callbacks() {
         assert_eq!(rows, vec![vec![Value::Int(80), Value::Int(240)]; 2]);
         assert_eq!(PACKED_ROWS.get(), 240);
         assert_eq!(FOLDED_ROWS.get(), 240);
+    }
+    // A callback on the right of a NULL input must still be consumed.
+    // The second expression mixes checked boxed and typed siblings.
+    for groups in ["", " GROUP BY k"] {
+        FOLDED_ROWS.set(0);
+        let sql = format!(
+            "SELECT count(v + lane_probe(id,v,false)),
+              sum((lane_probe(id,v,false) + k) - (batch_probe(id) * k))
+             FROM t WHERE keep{groups}"
+        );
+        let Outcome::Query { rows, .. } = db.query_outcome(&sql, &[]).unwrap() else {
+            unreachable!()
+        };
+        let n = if groups.is_empty() { 160 } else { 80 };
+        assert_eq!(rows, vec![vec![Value::Int(n); 2]; 160 / n as usize]);
+        assert_eq!(FOLDED_ROWS.get(), 480);
     }
     FOLDED_ROWS.set(0);
     let Outcome::Query { rows, .. } = db

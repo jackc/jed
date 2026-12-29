@@ -9418,6 +9418,22 @@ def gen_host_fold(seed)
     q(out, "TITT", "SELECT lane_flag_not(f),count(*),#{expr} FROM t WHERE keep " \
       "GROUP BY lane_flag_not(f) ORDER BY lane_flag_not(f)", expected)
   end
+  # Independent compacted lanes, nested arithmetic and an ordinary
+  # column. The right lane can have a value when the left one is NULL.
+  factor = rng.rand(-4..4)
+  expected = [false, true, nil].filter_map do |flag|
+    selected = rows.select { |r| r[4] && r[3] == flag }
+    next if selected.empty?
+    values = selected.filter_map { |id, k, v, *| (v * k - v * 2) * factor + id if k && v }
+    key = flag.nil? ? "NULL" : flag ? "yes" : "no"
+    [key, values.size.to_s, values.empty? ? "NULL" : values.sum.to_s]
+  end
+  composed = "(lane_scale(v,k)-lane_scale(v,2))*#{factor}+id"
+  [[composed, ""], [composed, " FILTER (WHERE TRUE)"], ["v*(k-2)*#{factor}+id", ""]].each do |expr, filter|
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "TIT", "SELECT f,count(#{expr})#{filter},sum(#{expr})#{filter} FROM t " \
+      "WHERE keep GROUP BY f ORDER BY f", expected)
+  end
   # Vary the selection on a nullable argument. Compare applying it before
   # compaction to an aggregate FILTER and a plain arithmetic expression.
   cutoff = rng.rand(-5..6)

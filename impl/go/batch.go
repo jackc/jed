@@ -629,11 +629,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	filterFailed := false
 	if scan {
 		var batch *hostBatch
-		var outputs []*hostBatchSlot
+		var outputs []hostFoldOutput
 		var keySlot *hostBatchSlot
 		var keyFunc *hostFuncEntry
 		if exprOps {
-			batch = newFoldBatch(plan.groupExprs, plan.aggSpecs, db.session.env.hosts)
+			batch = newFoldBatch(plan.groupExprs, plan.aggSpecs, db.session.env.hosts, store.colTypes, env)
 			if batch != nil {
 				outputs = batch.outputs
 				if len(keys) == 1 && keyIdx == len(mask) && len(plan.groupExprs) == 1 && batch.slots[0].node == plan.groupExprs[0] {
@@ -688,8 +688,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		// foldOperand folds record i's operand of aggregate s into a.
 		foldOperand := func(a *acc, n *pnode, i, s int) error {
-			if outputs != nil && outputs[s] != nil {
-				if used, err := outputs[s].fold(a, i, meter); used {
+			if outputs != nil {
+				if used, err := outputs[s].fold(a, n, i, meter); used {
 					return err
 				}
 			}
@@ -1762,7 +1762,7 @@ func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors
 	charge := meter.stateCharge()
 	defer charge.releaseAll()
 
-	env.hostBatch = newFoldBatch(plan.groupExprs, plan.aggSpecs, db.session.env.hosts)
+	env.hostBatch = newFoldBatch(plan.groupExprs, plan.aggSpecs, db.session.env.hosts, nil, nil)
 	defer func() { env.hostBatch = nil }()
 	meter.Charge(costs.AggregateAccumulate * int64(len(survivors)) * int64(len(plan.aggSpecs)))
 	for ri, r := range survivors {

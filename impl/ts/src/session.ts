@@ -5,7 +5,7 @@ import { LifetimeBudget, Meter, newQueryAccount, type QueryAccount } from "./cos
 import { newSessionBindings } from "./session_binding.ts";
 import type { Environment } from "./environment.ts";
 import { StmtRng, type TxClock, newTxClock } from "./seam.ts";
-import type { SequenceDef } from "./catalog.ts";
+import type { ColType, SequenceDef } from "./catalog.ts";
 import { Privileges } from "./privileges.ts";
 import { Snapshot, txStatusOf } from "./snapshot.ts";
 import type { ZoneRef } from "./timezone.ts";
@@ -635,6 +635,7 @@ export function* foldAggWholeSteps(
   zone: ZoneRef,
   env: EvalEnv,
   meter: Meter,
+  types: ColType[],
 ): Steps<Value[]> {
   const accs = specs.map((s) => newAccFromSpec(s, zone));
   // The whole-table group's entry (memory.md §6.2), returned once the group is finalized.
@@ -648,7 +649,7 @@ export function* foldAggWholeSteps(
       // An expression operand is evaluated over the survivor's row (charging its operators, as the
       // row path does per survivor).
       const expr = oc === null ? spec.operand : null;
-      const batch = expr && HostBatch.forFold([], [spec], env);
+      const batch = expr && HostBatch.forFold([], [spec], env, types);
       const operandEnv = batch ? { ...env, hostBatch: batch } : env;
       for (let j = 0; j < nsurv; j++) {
         // Cancellation and the ceilings, at most every 256 records (the Rust core's cadence).
@@ -660,9 +661,9 @@ export function* foldAggWholeSteps(
           v = nullValue(); // COUNT(*) folds no value
         else {
           batch?.setRow(j, at, nsurv, env, meter);
-          const x = batch?.takeNumber(expr, meter);
+          const x = batch?.takeFold(expr, meter, at);
           if (x !== undefined) {
-            foldNumber(accs[si]!, x, meter);
+            foldNumber(accs[si]!, x, meter, spec);
             continue;
           }
           const r = evalExprMaybeSteps(expr, rowAt(j), operandEnv, meter);
@@ -689,11 +690,12 @@ export function* groupByLaneKeySteps(
   zone: ZoneRef,
   env: EvalEnv,
   meter: Meter,
+  types: ColType[],
 ): Steps<GroupOutput> {
   const groups: { keys: Value[]; accs: Acc[] }[] = [];
   const index = new Map<bigint | number | string | null, number>();
   const opCols = specs.map((spec) => operandCol(spec));
-  const batch = HostBatch.forFold(keyExprs, specs, env);
+  const batch = HostBatch.forFold(keyExprs, specs, env, types);
   const foldEnv = batch ? { ...env, hostBatch: batch } : env;
   // The group table's entries (memory.md §6.2): all groups are finalized before any group row is
   // admitted, so the whole table is returned after the last finalize.
@@ -733,9 +735,9 @@ export function* groupByLaneKeySteps(
           if (expr === null)
             v = nullValue(); // COUNT(*) folds no value
           else {
-            const x = batch?.takeNumber(expr, meter);
+            const x = batch?.takeFold(expr, meter, at);
             if (x !== undefined) {
-              foldNumber(accs[si]!, x, meter);
+              foldNumber(accs[si]!, x, meter, specs[si]!);
               continue;
             }
             const r = evalExprMaybeSteps(expr, rowAt(j), foldEnv, meter);

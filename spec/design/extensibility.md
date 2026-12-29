@@ -683,6 +683,10 @@ The executor may consume a typed result at its aggregate without an
 intermediate SQL value. The same declared result type, prefix length,
 row mapping, charges and errors apply. An output that needs a per-value
 check still goes through that check at the call's evaluation point.
+The same rules apply when [arithmetic within the aggregate](layout-classes.md#74-host-lane-kernels)
+combines several prefetched results with ordinary columns. This changes
+how a result is consumed. The eligibility rules for prefetch and the
+host callback interface stay the same.
 
 ### 4.2.2 Host operators — overloads of the built-in symbols and new symbols (decided 2026-12-05; new symbols decided 2026-12-09, builtin-registration.md D11)
 

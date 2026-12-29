@@ -133,6 +133,13 @@ with `filtered`, where arithmetic consumes the callback result, and
 filter profile as well as the aggregate. Count callback inputs in
 focused tests because speculative calls do not appear in logical cost.
 
+Compare arithmetic over the callback result with `filtered` and the
+direct reductions. Include a callback on the right of a subtraction,
+two independent callbacks, a grouped registered addition and a nullable
+operand. Keep the matching SQL, row and boxed variants wherever the
+same function exists. Changing the consumer must preserve checksums,
+cardinalities and cost for each individual query.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

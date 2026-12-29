@@ -125,42 +125,71 @@ func (slot *hostBatchSlot) groupKey(f *hostFuncEntry, row int, m *costMeter) (Va
 	return v, true, err
 }
 
-func (slot *hostBatchSlot) fold(a *acc, row int, m *costMeter) (bool, error) {
-	k, err := slot.takeForFold(slot.typed, row, m)
-	if err != nil || k < 0 {
-		return err != nil, err
-	}
-	if a.plan == planCount {
-		a.count++
-		return true, nil
-	}
+func (slot *hostBatchSlot) integer(k int) int64 {
 	o := &slot.lanes.out
-	f := slot.typed
-	class := f.laneResult.class
-	if class == layoutFloat32 || class == layoutFloat64 {
-		var x float64
-		if class == layoutFloat32 {
-			x = float64(o.Float32[k])
-		} else {
-			x = o.Float64[k]
-		}
-		if a.plan == planMin || a.plan == planMax {
-			a.mergeFloatExtremum(layoutClasses[class].bodyWidth, x)
-		} else {
-			a.floatSum.addNumber(x)
-		}
-		return true, nil
-	}
-	var x int64
-	switch class {
+	switch slot.typed.laneResult.class {
 	case layoutInt16:
-		x = int64(o.Int16[k])
+		return int64(o.Int16[k])
 	case layoutInt32:
-		x = int64(o.Int32[k])
-	case layoutInt64:
-		x = o.Int64[k]
+		return int64(o.Int32[k])
+	default:
+		return o.Int64[k]
+	}
+}
+
+// Keep direct and composed results on the same accumulator update.
+// A direct call needs only its slot lookup and the update per row.
+func (out *hostFoldOutput) fold(a *acc, n *pnode, row int, m *costMeter) (bool, error) {
+	var x int64
+	var host *hostTypeEntry
+	if slot := out.direct; slot != nil {
+		k, err := slot.takeForFold(slot.typed, row, m)
+		if err != nil || k < 0 {
+			return err != nil, err
+		}
+		if a.plan == planCount {
+			a.count++
+			return true, nil
+		}
+		o := &slot.lanes.out
+		f := slot.typed
+		class := f.laneResult.class
+		if class == layoutFloat32 || class == layoutFloat64 {
+			var x float64
+			if class == layoutFloat32 {
+				x = float64(o.Float32[k])
+			} else {
+				x = o.Float64[k]
+			}
+			if a.plan == planMin || a.plan == planMax {
+				a.mergeFloatExtremum(layoutClasses[class].bodyWidth, x)
+			} else {
+				a.floatSum.addNumber(x)
+			}
+			return true, nil
+		}
+		x, host = slot.integer(k), f.result.host
+	} else {
+		if out.root == nil {
+			return false, nil
+		}
+		// A strict NULL, deferred argument or abandoned prefetch requires
+		// ordinary evaluation. Decline before consuming any sibling or cost.
+		for i := range out.calls {
+			s := &out.calls[i]
+			if s.disabled || s.member[row-s.base] < 0 {
+				return false, nil
+			}
+		}
+		v, present, err := out.root.read(n, row, m)
+		if err != nil || !present {
+			return true, err
+		}
+		x, host = v, out.root.host
 	}
 	switch a.plan {
+	case planCount:
+		a.count++
 	case planSumInt:
 		return true, a.addInt(x)
 	case planSumDecimal, planAvg:
@@ -170,7 +199,10 @@ func (slot *hostBatchSlot) fold(a *acc, row int, m *costMeter) (bool, error) {
 		return true, m.Step()
 	case planMin, planMax:
 		if !a.hasCur || a.plan == planMin && x < a.cur.num || a.plan == planMax && x > a.cur.num {
-			a.cur, a.hasCur = f.laneResultValue(o, k), true
+			a.cur, a.hasCur = IntValue(x), true
+			if host != nil {
+				a.cur = hostIntValueOf(host, x)
+			}
 		}
 	}
 	return true, nil

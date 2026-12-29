@@ -421,6 +421,26 @@ until its last consumer in the window. Values retained beyond that point
 need independent storage. Other consumers may materialize a checked
 value. A failed or abandoned batch cannot leave a stale result behind.
 
+**Composition inside a fold.** Bind a bounded tree of checked integer
+arithmetic once per aggregate operand. A leaf may be a column, a bound
+constant or parameter, or the result of an eligible prefetched call.
+An engine arithmetic kernel has the same opportunity as its SQL spelling.
+Consume typed outputs in place and validate boxed outputs before using
+their integers. A shared layout alone never authorizes an operation.
+Use the resolved operation, result type and width at **each** node.
+
+Evaluate a selected row in expression order. Charge the operator on
+entry, evaluate both children from left to right even when the first
+is NULL, and apply the operation only to present operands. Preserve
+intermediate overflow and division errors, including under `COUNT`.
+Settle each callback at its own leaf. This keeps the first visible
+error in row and expression order across independent output lanes.
+Do not reassociate arithmetic or invoke a callback again after consuming
+its result. An unavailable leaf may use ordinary evaluation, or the
+whole expression can decline before its first charge or consumption.
+Use the same rules for whole-table and resident grouped accumulators.
+Keep checked materialization where required for spill.
+
 ### 7.5 Aggregates
 
 A host aggregate ([extensibility.md §4.2.3](extensibility.md), step 6b) needs a typed accumulator

@@ -408,6 +408,9 @@ contract, because it decides what a statement reserves:
   ([extensibility.md §4.2.1](extensibility.md)). The selected positions
   and typed result lanes are bounded scratch for the current window
   ([layout-classes.md §7.4](layout-classes.md#74-host-lane-kernels)).
+  Bind at most 64 expression nodes per composed integer operand, counting
+  each call as a leaf. Reuse the existing call windows and keep intermediate
+  integers local to the current row. Larger trees use ordinary evaluation.
   A group or spill entry never borrows that scratch. Inline producers retain
   their existing eligibility and exclude callbacks in aggregate operands.
   A registration naming an engine kernel uses the kernel's operation and

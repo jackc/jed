@@ -1265,15 +1265,15 @@ function applyNeg(e: Of<"neg">, v: Value, _env: EvalEnv, _m: Meter): Value {
   }
   // A host operand is an integer engine kernel's over a host type of its class (engine_kernel.ts).
   if (v.kind !== "int" && v.kind !== "host") throw typeError("internal: boolean unary minus");
-  const n = -v.int!;
+  const n = checkedIntegerNeg(e, v.int!);
+  return e.kreg?.hostResult ? kernelHostInt(e.kreg, n) : intValue(n);
+}
+
+export function checkedIntegerNeg(e: Of<"neg">, x: bigint): bigint {
+  const n = -x;
   const hostResult = e.kreg?.hostResult ?? null;
-  if (hostResult !== null) {
-    // An integer engine kernel over a host result type: its own out-of-range error.
-    if (!inRange(e.result, n)) throw hostResult.outOfRange();
-    return kernelHostInt(e.kreg!, n);
-  }
-  if (!inRange(e.result, n)) throw overflow(e.result);
-  return intValue(n);
+  if (!inRange(e.result, n)) throw hostResult?.outOfRange() ?? overflow(e.result);
+  return n;
 }
 
 function evalArithNode(e: Of<"arith">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
@@ -1368,9 +1368,10 @@ function applyArith(e: Of<"arith">, a: Value, b: Value, _env: EvalEnv, m: Meter)
     }
     return evalFloatArith(e.op, a.value, b.value, e.result);
   }
-  if (e.kreg !== undefined) return kernelArith(e, a, b);
-  if (a.kind !== "int" || b.kind !== "int") throw typeError("internal: non-integer arithmetic");
-  return evalArith(e.op, a.int, b.int, e.result);
+  if (!e.kreg && (a.kind !== "int" || b.kind !== "int"))
+    throw typeError("internal: non-integer arithmetic");
+  const n = checkedIntegerArith(e, (a as { int: bigint }).int, (b as { int: bigint }).int);
+  return e.kreg?.hostResult ? kernelHostInt(e.kreg, n) : intValue(n);
 }
 
 // kernelIntConvert is an integer conversion kernel's evaluation (int16_to_int32 …, a cast node bound
@@ -1385,21 +1386,16 @@ function kernelIntConvert(e: Of<"cast">, v: Value): Value {
   return k.hostResult !== null ? kernelHostInt(k, n) : intValue(n);
 }
 
-// kernelArith is an integer engine kernel's arithmetic (engine_kernel.ts): the operands' integers
-// (an i64's, or a host value's of the kernel's class), the result bound to the host result type when
-// there is one — whose own out-of-range error replaces the class carrier's.
-function kernelArith(e: Of<"arith">, a: Value, b: Value): Value {
-  const k = e.kreg!;
-  const x = (a as { int: bigint }).int;
-  const y = (b as { int: bigint }).int;
-  if (k.hostResult === null) return evalArith(e.op, x, y, e.result);
-  let v: Value;
+// Row and lane consumers use the same checked operation at every node.
+// A host result type supplies its own out-of-range error.
+export function checkedIntegerArith(e: Of<"arith">, x: bigint, y: bigint): bigint {
+  const k = e.kreg;
+  if (!k?.hostResult) return integerArith(e.op, x, y, e.result);
   try {
-    v = evalArith(e.op, x, y, e.result);
+    return integerArith(e.op, x, y, e.result);
   } catch (err) {
     throw kernelRangeError(k, err);
   }
-  return kernelHostInt(k, (v as { int: bigint }).int);
 }
 
 function evalCompareNode(e: Of<"compare">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
@@ -4344,11 +4340,11 @@ export function likeMatch(subject: string, pattern: string): boolean {
   return pi === p.length;
 }
 
-// evalArith computes an integer op with exact bigint, throwing 22012 on a zero divisor
+// integerArith computes an integer op with exact bigint, throwing 22012 on a zero divisor
 // and 22003 if the result falls outside the declared result type (the i16+i16 →
 // i16 boundary — spec/design/functions.md §7). The MinInt64/-1 cases trap to match the
 // Rust/Go checked-op behaviour (bigint would not overflow on its own).
-export function evalArith(op: BinaryOp, x: bigint, y: bigint, result: ScalarType): Value {
+function integerArith(op: BinaryOp, x: bigint, y: bigint, result: ScalarType): bigint {
   let v: bigint;
   switch (op) {
     case "add":
@@ -4374,7 +4370,7 @@ export function evalArith(op: BinaryOp, x: bigint, y: bigint, result: ScalarType
       break;
   }
   if (!inRange(result, v)) throw overflow(result);
-  return intValue(v);
+  return v;
 }
 
 // evalFloatArith computes one IEEE float operation (float.md §5). The trap model (float.md §3):
