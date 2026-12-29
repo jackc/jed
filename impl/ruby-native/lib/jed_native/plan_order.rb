@@ -138,7 +138,7 @@ module JedNative
       return nil unless columns && keys.map(&:column).uniq.length == keys.length
 
       exact = keys.all? do |key|
-        integer_type?(key.type) || column && key.type == 'text' && table.columns[key.column][:collation].nil?
+        integer_type?(key.type) || column && key.type == 'text' && [nil, 'C'].include?(table.columns[key.column][:collation])
       end
       return nil unless exact && access.terms.length == conjuncts(plan.filter).length
 

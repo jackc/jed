@@ -108,13 +108,28 @@ module JedNative
             end
           end
         end
-        visit.call(statement)
+        visit.call(mutation ? statement.reject { |key, _| key == :returning } : statement)
+        if mutation && statement[:returning]
+          # cost.md "RETURNING": an assigned column's new value is not a storage
+          # read, its old value is, and a deleted row has no new side.
+          sources = ordinals.dup
+          old, new = { old: 'old', new: 'new' }.merge(statement[:returning_aliases] || {}).values_at(:old, :new)
+          ordinals.clear
+          labels = [source[:alias] || source[:name], statement[:kind] == :delete ? old : new]
+          visit.call(statement[:returning])
+          if statement[:kind] == :update
+            assigned = statement[:assignments].map { |assignment| assignment[:column] }
+            ordinals.reject! { |ordinal| assigned.include?(stored[:columns][ordinal][:name]) }
+            labels = [old]
+            visit.call(statement[:returning], true)
+          end
+          ordinals.concat(sources)
+        end
         unless mutation || (statement[:group_by] || []).empty?
           analyzer = ParameterBindings.new(self, statement)
           scope = query_input_columns(statement, @ctes.transform_values(&:columns), [], analyzer)
           visit.call(resolve_group_nodes(statement, scope))
         end
-        stored[:constraints].each { |constraint| visit.call(constraint[:expr]) if constraint[:kind] == :check } if mutation
         result[stored[:name]] = ordinals.uniq.sort
       end
       result

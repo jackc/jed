@@ -338,7 +338,7 @@ module JedNative
       end
       return nil unless allowed.include?(operator)
       left, right = term.args
-      left, right = right, left if operator == '=' && same_key_expression?(key, right)
+      left, right = right, left if (operator == '=' || kind == 'gin' && operator == '&&') && same_key_expression?(key, right)
       return nil unless same_key_expression?(key, left) && scan_constant?(right)
       # The element overload `range @> e` stays a full scan (gist.md §5).
       return nil if kind == 'gist' && operator == '@>' && Types::RANGES.key?(key.type) && !Types::RANGES.key?(right.type) && !%w[unknown text null].include?(right.type)

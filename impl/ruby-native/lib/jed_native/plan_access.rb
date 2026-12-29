@@ -225,10 +225,9 @@ module JedNative
       end
     end
 
-    # The index's keys when all of them are plain columns.
+    # The index's keys when all of them are declared as plain columns.
     def index_columns(metadata)
-      columns = metadata[:expressions].map { |key| key.kind == :column ? key.value : nil }
-      columns.include?(nil) ? nil : columns
+      metadata[:columns].include?(nil) ? nil : metadata[:columns]
     end
 
     def secondary_indexes(table)

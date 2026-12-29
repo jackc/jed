@@ -281,7 +281,7 @@ module JedNative
     def refresh_secondary_indexes
       inputs = index_build_inputs
       @tables.each do |name, stored|
-        next if !stored.key?(:native_secondary_indexes) && stored[:indexes].empty? && stored[:constraints].none? { |constraint| constraint[:kind] == :unique }
+        next if !stored.key?(:native_secondary_indexes) && stored[:indexes].empty? && stored[:constraints].none? { |constraint| %i[unique exclude].include?(constraint[:kind]) }
         signature = [stored[:rows].object_id, stored[:columns].object_id, stored[:indexes].object_id,
                      stored[:constraints].object_id]
         next if stored[:native_secondary_signature] == signature && stored[:native_secondary_inputs] == inputs
@@ -600,7 +600,8 @@ module JedNative
       elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
       expressions = elements.map do |element|
         validate_index_expression(element[:expr], scope)
-        compile(element[:expr], scope)
+        # Index keys fold as query expressions do, so the two still match (planner.md §3.7).
+        fold_constants(compile(element[:expr], scope))
       end
       predicate = index[:where] && (validate_index_expression(index[:where], scope); compile_source_order_filter(index[:where], scope))
       { definition: index, kind: index[:method] || 'btree', elements: elements,

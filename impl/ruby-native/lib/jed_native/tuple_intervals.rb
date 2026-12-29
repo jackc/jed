@@ -241,7 +241,7 @@ module JedNative
 
     def tuple_source_points(expression, key, encoder)
       if expression.kind == :binary && expression.value == 'or'
-        return expression.args.flat_map { |part| tuple_source_points(part, key, encoder) }
+        return or_disjuncts(expression).flat_map { |part| tuple_source_points(part, key, encoder) }
       end
       if expression.kind == :binary && expression.value == 'and'
         point, clip = expression.args
