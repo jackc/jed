@@ -677,7 +677,7 @@ module JedNative
         compiled.each { |expression| ensure_comparable_type(expression.type) } if plain_distinct
         validate_aggregate_scope(stmt, rel.columns, grouped) if respond_to?(:validate_aggregate_scope)
         contexts = if folded
-          folded
+          surviving_groups(folded)
         elsif grouped && respond_to?(:build_aggregate_contexts)
           build_aggregate_contexts(stmt, rel, group_nodes)
         elsif grouped

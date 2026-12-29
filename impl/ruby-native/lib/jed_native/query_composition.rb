@@ -83,10 +83,6 @@ module JedNative
           end
         end
       end
-      unless operation == 'union' && stmt[:all]
-        lrows.each { |row| charge_hash_keys(row) }
-        rrows.each { |row| charge_hash_keys(row) }
-      end
       if @query_memory
         memory_owner = query_memory_owner
         [left, right].each do |relation|
@@ -96,6 +92,14 @@ module JedNative
             owner.bytes = 0
           end
         end
+        reserve_coercion_growth(memory_owner, left.rows, lrows)
+        reserve_coercion_growth(memory_owner, right.rows, rrows)
+      end
+      unless operation == 'union' && stmt[:all]
+        lrows.each { |row| charge_hash_keys(row) }
+        rrows.each { |row| charge_hash_keys(row) }
+      end
+      if @query_memory
         state_owner = query_memory_owner
         types = columns.map { |column| column[:type] }
         remember = lambda do |set, row|
@@ -180,6 +184,12 @@ module JedNative
     end
 
     private
+
+    # An arm converted to the common column types holds the converted values.
+    def reserve_coercion_growth(owner, rows, converted)
+      growth = converted.each_with_index.sum { |row, index| query_memory_row_bytes(row) - query_memory_row_bytes(rows[index]) }
+      query_memory_add(owner, growth) if growth.positive?
+    end
 
     def values_cell(expression)
       if expression.kind == :subquery

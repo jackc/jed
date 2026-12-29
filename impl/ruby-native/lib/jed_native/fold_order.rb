@@ -53,7 +53,7 @@ module JedNative
       inputs = fold_inputs(aggregates)
       # Groups hold what their aggregates retain at the same time.
       ordered = !inputs.all? { |input| trap_free?(input) } ||
-                @query_memory && aggregates.any? { |aggregate| aggregate.extra[:distinct] || !running_fold?(aggregate) }
+                @query_memory && aggregates.any? { |aggregate| holds_inputs?(aggregate) }
       return [collect_groups(rows, keys, whole: whole, owners: owners), nil] unless ordered
       if cost_limited? || @query_memory || inputs.any? { |input| volatile_expression?(input) }
         return fold_groups_in_order(rows, keys, aggregates, whole: whole, owners: owners)
@@ -176,41 +176,18 @@ module JedNative
       @query_memory_aggregate_owner = previous
     end
 
-    # COUNT, SUM, AVG, MIN and MAX fold as the rows arrive. The rest keep their
-    # inputs and reduce them at the end.
+    # An aggregate folds its rows as they arrive, unless its own ORDER BY or
+    # WITHIN GROUP must see all of them first.
     def aggregate_run(expression, group, charged: true)
-      return deferred_run(expression, group, charged) unless running_fold?(expression)
-      name = expression.value
-      state = nil
-      count = 0
-      fold = lambda do |values|
-        value = values[0]
-        next if value.nil?
-        count += 1
-        case name
-        when 'sum', 'avg'
-          state = sum_fold(state || cast_value(0, expression.type), cast_value(value, expression.type), expression.type)
-        when 'min', 'max'
-          unless state.nil?
-            minmax_fold_work(state, value)
-            comparison = Types.compare(value, state)
-            next unless name == 'min' ? comparison.negative? : comparison.positive?
-          end
-          state = value
-        end
-      end
-      finish = lambda do
-        next count if name == 'count' || name == 'count_star'
-        next nil if state.nil?
-        %w[sum avg].include?(name) ? sum_result(expression, state, count) : state
-      end
-      AggregateRun.new(aggregate_intake(expression, fold, charged: charged), finish)
+      extra = expression.extra
+      return deferred_run(expression, group, charged) if extra[:within_group] || !(extra[:aggregate_order] || []).empty?
+      state = aggregate_state(expression, group)
+      AggregateRun.new(aggregate_intake(expression, state.add, charged: charged), state.result)
     end
 
-    def running_fold?(expression)
+    def holds_inputs?(expression)
       extra = expression.extra
-      %w[count count_star sum avg min max].include?(expression.value) && !extra[:host_aggregate] && !extra[:within_group] &&
-        (extra[:aggregate_order] || []).empty? && !(%w[sum avg].include?(expression.value) && expression.type == 'interval')
+      extra[:distinct] || extra[:within_group] || !(extra[:aggregate_order] || []).empty? || !aggregate_retention(expression).nil?
     end
 
     def deferred_run(expression, group, charged)

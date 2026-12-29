@@ -173,8 +173,8 @@ module JedNative
     end
 
     # Runs the lane when its checkpoints can decide which error wins: something it
-    # evaluates may fail while a ceiling is armed. Answers the finished groups, or
-    # nil when the ordinary stages must run.
+    # evaluates may fail while a ceiling is armed. Answers the plan with its
+    # finished groups, or nil when the ordinary stages must run.
     def limited_fold(statement, stored, scope, predicate)
       return unless cost_limited? && !spill_query_shape(statement).last.empty? && fold_lane?(statement)
       attempt = meter_mark
@@ -190,7 +190,7 @@ module JedNative
       return unless groups
       finish_groups(plan, set, groups, runs, owners, scope.length)
       finish_aggregate_memory(plan, [owners])
-      plan.contexts
+      plan
     rescue Error => error
       raise if ENDING_STATES.include?(error.sqlstate)
       meter_rewind(attempt)

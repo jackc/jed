@@ -202,27 +202,48 @@ module JedNative
       host_bind_lane(fn.result, value)
     end
 
-    def host_fold_aggregate(expression, group)
-      agg = expression.extra[:host_aggregate]
-      return super unless agg.is_a?(TransitionAggregate)
-      fold_transition_rows(expression, group, agg, aggregate_inputs(expression, group))
+    def host_aggregate_state(expression, group)
+      aggregate = expression.extra[:host_aggregate]
+      aggregate.is_a?(TransitionAggregate) ? transition_state(expression, group, aggregate) : super
     end
 
     def fold_transition_rows(expression, group, agg, rows)
+      state = transition_state(expression, group, agg)
+      rows.each { |values| state.add.call(values) }
+      state.result.call
+    end
+
+    # The inverse is not called for the last contributing row, and a refused
+    # inverse makes the caller fold the frame again.
+    def transition_state(expression, group, agg)
       state = agg.initial
       started = !state.nil?
-      rows.each do |values|
+      count = 0
+      add = lambda do |values|
         if agg.step.strict
-          next if values.any?(&:nil?) || (started && state.nil?)
+          next if values.any?(&:nil?) || started && state.nil?
           unless started
             state, started = values.first, true
+            count += 1
             next
           end
         end
         state = call_transition(agg.step, [state, *values])
         raise Error.new('22004', 'NULL moving transition result') if state.nil? && agg.inverse
+        count += 1
       end
-      finish_transition(expression, group, agg, state)
+      remove = lambda do |values|
+        next true if agg.inverse.strict && values.any?(&:nil?)
+        count -= 1
+        if count.zero?
+          state = agg.initial
+          started = !state.nil?
+          next true
+        end
+        state = call_transition(agg.inverse, [state, *values])
+        !state.nil?
+      end
+      AggregateStates::AggregateState.new(add, -> { finish_transition(expression, group, agg, state) }, agg.inverse && remove)
     end
 
     def moving_transition_allowed?(expr)
@@ -232,48 +253,6 @@ module JedNative
           node.kind == :call && PreparedSelect::STATEFUL_FUNCTIONS.include?(node.value) ||
           node.kind == :host_call && node.value.volatility == :volatile
       end
-    end
-
-    # Slide a contiguous frame. The inverse is not called for the final
-    # contributing row. A refused inverse restarts the entire current frame.
-    def slide_transition(expression, buffer, indices, values_at)
-      agg = expression.extra.fetch(:host_aggregate)
-      low = indices.first || 0
-      high = indices.empty? ? low : indices.last + 1
-      state, count, left, right = buffer.values_at(:state, :count, :left, :right)
-      reset = !left || low < left || high < right || low > right
-      unless reset
-        left.upto(low - 1) do |i|
-          charge_checked
-          args = values_at.call(i)
-          next if agg.inverse.strict && args.any?(&:nil?)
-          count -= 1
-          if count.zero?
-            state = agg.initial
-          else
-            state = call_transition(agg.inverse, [state, *args])
-            if state.nil?
-              reset = true
-              break
-            end
-          end
-        end
-      end
-      state, count, right = agg.initial, 0, low if reset
-      right.upto(high - 1) do |i|
-        charge_checked
-        args = values_at.call(i)
-        next if agg.step.strict && args.any?(&:nil?)
-        state = if agg.step.strict && count.zero? && state.nil?
-                  args.first
-                else
-                  call_transition(agg.step, [state, *args])
-                end
-        raise Error.new('22004', 'NULL moving transition result') if state.nil?
-        count += 1
-      end
-      buffer.merge!(state: state, count: count, left: low, right: high)
-      finish_transition(expression, [], agg, state)
     end
 
     def finish_transition(expression, group, agg, state)

@@ -31,7 +31,7 @@ module JedNative
     end
 
     def run(kernel, index)
-      @position, @bounds, @indices = index, nil, nil
+      @position, @bounds = index, nil
       value = kernel.call(self)
       raise @refused if @refused
       value
@@ -45,20 +45,16 @@ module JedNative
 
     def frame_bounds
       refuse('0A000') unless @sensitive
-      @bounds ||= begin
-        edges = %i[start end].map do |side|
-          @engine.window_frame_edge(@frame[side], side == :end, @frame[:mode], @rows, position, @orders).clamp(0, size)
-        end
-        [edges.first, edges.max].freeze
-      end
+      @bounds ||= @engine.window_frame_bounds(@frame, @rows, position, @orders).freeze
     end
 
     def in_frame(arg, offset, seek)
       refuse('0A000') unless @sensitive
       refuse unless %i[head tail].include?(seek)
-      @indices ||= @engine.window_frame_indices(@frame, @rows, position, @orders)
-      index = seek == :head ? offset : @indices.length - 1 + offset
-      read(arg, @indices[index]) if index.between?(0, @indices.length - 1)
+      low, high = frame_bounds
+      offset += @engine.window_frame_size(@frame, @rows, position, low, high) - 1 if seek == :tail
+      index = @engine.window_frame_row(@frame, @rows, position, low, high, offset)
+      read(arg, index) if index
     end
 
     def in_partition(arg, offset = 0, seek = :current)

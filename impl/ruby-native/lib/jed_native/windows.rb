@@ -34,6 +34,8 @@ module JedNative
         compile(node.except(:over), columns)
         raise Error.new('42809', "#{name} is not a window function or aggregate")
       end
+      # The JSON object aggregates have no window form.
+      raise Error.new('42883', "window function #{name} does not exist") if name.match?(/\Ajsonb?_object_agg/)
       raise Error.new('0A000', 'DISTINCT window aggregates are not supported') if node[:distinct]
       raise Error.new('0A000', 'ordered window aggregate arguments are not supported') if node[:order_by] && !node[:order_by].empty?
       if node[:filter] && !Functions.aggregate_call?(node)
@@ -444,220 +446,6 @@ module JedNative
       frame
     end
 
-    def evaluate_window_partition(node, expression, spec, frame, partition)
-      count = partition.length
-      return if count.zero?
-      name = expression.value
-      args = expression.args
-      memory_owner = query_memory_owner if @query_memory
-      cached_values = if %w[lag lead first_value last_value nth_value].include?(name)
-        partition.map do |entry|
-          value = evaluate(args[0], entry[:row], entry[:group])
-          query_memory_add(memory_owner, LogicalMemory.value_bytes(value, args[0].type)) if @query_memory
-          value
-        end
-      end
-      ntile = nil
-      if name == 'ntile'
-        first = partition.first
-        ntile = evaluate(args.first, first[:row], first[:group])
-        raise Error.new('22014', 'argument of ntile must be greater than zero') if ntile && ntile <= 0
-      end
-      aggregate_rows = nil
-      aggregate_expr = nil
-      if Functions.aggregate?(name)
-        aggregate_rows = Array.new(count)
-        values_at = lambda do |position|
-          aggregate_rows[position] ||= begin
-            entry = partition[position]
-            values = args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, entry[:row], entry[:group]) }
-            moving = frame[:start][:kind] != :unbounded || frame[:exclude] && frame[:exclude] != :no_others || expression.extra[:filter_expr]
-            retaining = name.match?(/\A(?:array_agg|string_agg|jsonb?_agg|jsonb?_object_agg)/)
-            if @query_memory && (moving || retaining)
-              args.each_with_index do |arg, index|
-                query_memory_add(memory_owner, LogicalMemory.value_bytes(values[index], arg.type)) unless arg.kind == :star
-              end
-            end
-            values
-          end
-        end
-        if frame[:start][:kind] != :unbounded && (impl = expression.extra[:host_aggregate]).is_a?(TransitionAggregate) && impl.moving && moving_transition_allowed?(expression)
-          sliding = {} if !expression.extra[:filter_expr] && (!frame[:exclude] || frame[:exclude] == :no_others)
-          expression = expression.dup
-          expression.extra = expression.extra.merge(host_aggregate: impl.moving)
-        end
-        synthetic_args = args.each_with_index.map { |arg, index| Expression.new(kind: :column, type: arg.type, value: index) }
-        aggregate_expr = Expression.new(kind: :call, type: expression.type, value: name, args: synthetic_args,
-                                       extra: expression.extra.merge(over: nil, filter_expr: nil))
-      end
-      # The default frame folds each row once, FILTER or not. An explicit frame
-      # with FILTER or EXCLUDE folds every row's frame again (window.md §8).
-      filter = expression.extra[:filter_expr] if aggregate_expr
-      carried = aggregate_expr && (!spec[:frame] || !filter) && (!frame[:exclude] || frame[:exclude] == :no_others)
-      incremental = carried && %w[count sum avg min max bool_and bool_or every array_agg].include?(name)
-      expanding = carried && !incremental && !sliding && !expression.extra[:host_aggregate] && frame[:start][:kind] == :unbounded
-      prefix = [] if expanding
-      previous_indices = nil
-      previous_result = nil
-      accumulator = { count: 0, value: nil }
-      previous_low = 0
-      previous_high = 0
-      partition.each_with_index do |entry, index|
-        charge_checked
-        value = case name
-                when 'row_number' then index + 1
-                when 'rank' then entry[:peer_start] + 1
-                when 'dense_rank' then entry[:peer] + 1
-                when 'percent_rank' then count == 1 ? 0.0 : entry[:peer_start].to_f / (count - 1)
-                when 'cume_dist' then entry[:peer_end].to_f / count
-                when 'ntile'
-                  if ntile
-                    base, remainder = count.divmod(ntile)
-                    threshold = (base + 1) * remainder
-                    index < threshold ? index / (base + 1) + 1 : (index - threshold) / [base, 1].max + remainder + 1
-                  end
-                when 'lag', 'lead'
-                  offset = args[1] ? evaluate(args[1], entry[:row], entry[:group]) : 1
-                  if offset
-                    target = index + (name == 'lead' ? offset : -offset)
-                    if target.between?(0, count - 1)
-                      cached_values[target]
-                    elsif args[2]
-                      evaluate(args[2], entry[:row], entry[:group])
-                    end
-                  end
-                else
-                  indices = window_frame_indices(frame, partition, index, spec[:order_by])
-                  if name == 'first_value' || name == 'last_value' || name == 'nth_value'
-                    nth = name == 'nth_value' ? evaluate(args[1], entry[:row], entry[:group]) : 1
-                    raise Error.new('22016', 'nth_value argument must be greater than zero') if nth && nth <= 0
-                    target = name == 'last_value' ? indices.last : nth && indices[nth - 1]
-                    if target
-                      cached_values[target]
-                    end
-                  else
-                    if sliding
-                      slide_transition(aggregate_expr, sliding, indices, values_at)
-                    elsif incremental
-                      low = indices.first || 0
-                      high = indices.empty? ? low : indices.last + 1
-                      reset = low < previous_low || high < previous_high || (low != previous_low && name != 'count')
-                      if reset
-                        accumulator = { count: 0, value: nil }
-                        previous_low = low
-                        previous_high = low
-                      end
-                      if name == 'count'
-                        previous_low.upto([low, previous_high].min - 1) do |position|
-                          charge_checked
-                          accumulator[:count] -= 1 unless values_at.call(position)[0].nil?
-                        end
-                      end
-                      [previous_high, low].max.upto(high - 1) do |position|
-                        charge_checked
-                        next if filter && !window_filter_passes?(filter, partition[position])
-                        window_accumulate(accumulator, values_at.call(position)[0], name, expression.type)
-                      end
-                      if name == 'array_agg' && (reset || high != previous_high)
-                        # Peers share a snapshot. Later rows may extend the running frame.
-                        previous_result = aggregate_array_value(expression, accumulator[:value].to_a.dup)
-                      end
-                      previous_low, previous_high = low, high
-                      name == 'array_agg' ? previous_result : window_accumulator_value(accumulator, name, expression.type)
-                    elsif expanding
-                      high = indices.length
-                      if high > previous_high || index.zero?
-                        aggregate_expr.extra[:window_fold_charged] = true
-                        previous_high.upto(high - 1) do |position|
-                          charge_checked
-                          next if filter && !window_filter_passes?(filter, partition[position])
-                          prefix << values_at.call(position)
-                          # Each row pays for its own fold; the prefix is only read again.
-                          aggregate(aggregate_expr, [prefix.last])
-                        end
-                        previous_high = high
-                        previous_result = unmetered_storage_scope { aggregate(aggregate_expr, prefix) }
-                      end
-                      previous_result
-                    else
-                      # A row whose frame equals the previous row's reuses its
-                      # result, except under an explicit frame with FILTER.
-                      reusable = !expression.extra[:filter_expr] || !spec[:frame]
-                      if reusable && (!frame[:exclude] || frame[:exclude] == :no_others) && indices == previous_indices
-                        previous_result
-                      elsif expression.extra[:filter_expr]
-                        selected = indices.filter_map do |position|
-                          charge_checked
-                          next unless window_filter_passes?(filter, partition[position])
-                          values_at.call(position)
-                        end
-                        aggregate_expr.extra[:window_fold_charged] = true
-                        previous_indices = indices
-                        previous_result = aggregate(aggregate_expr, selected)
-                      else
-                        previous_indices = indices
-                        previous_result = aggregate(aggregate_expr, indices.map { |position| values_at.call(position) })
-                      end
-                    end
-                  end
-                end
-        @window_values[[node.object_id, entry[:row].object_id, entry[:group]&.object_id]] = value
-      end
-    ensure
-      query_memory_release(memory_owner) if @query_memory && memory_owner
-    end
-
-    def window_filter_passes?(filter, entry) = evaluate(filter, entry[:row], entry[:group]) == true
-
-    def window_accumulate(state, value, name, type)
-      if name == 'array_agg'
-        (state[:value] ||= []) << value
-        return
-      end
-      return if value.nil?
-      state[:count] += 1
-      case name
-      when 'count' then nil
-      when 'sum', 'avg'
-        number = Types.cast(value, type)
-        state[:value] = sum_fold(state[:value] || cast_value(0, type), number, type)
-      when 'min'
-        minmax_fold_work(state[:value], value) unless state[:value].nil?
-        state[:value] = value if state[:value].nil? || Types.compare(value, state[:value]).negative?
-      when 'max'
-        minmax_fold_work(state[:value], value) unless state[:value].nil?
-        state[:value] = value if state[:value].nil? || Types.compare(value, state[:value]).positive?
-      when 'bool_and', 'every'
-        state[:value] = state[:value].nil? ? value : state[:value] && value
-      when 'bool_or'
-        state[:value] = state[:value].nil? ? value : state[:value] || value
-      end
-    end
-
-    def window_accumulator_value(state, name, type)
-      return state[:count] if name == 'count'
-      return nil if state[:count].zero?
-      total = state[:value]
-      return Types.binary('/', total, Types.cast(state[:count], type), type: type) if name == 'avg'
-      # The decimal cap applies to a frame's total, not to the running sum.
-      total.is_a?(Decimal) ? total.in_range : total
-    end
-
-    def window_frame_indices(frame, partition, index, orders)
-      low = window_frame_edge(frame[:start], false, frame[:mode], partition, index, orders)
-      high = window_frame_edge(frame[:end], true, frame[:mode], partition, index, orders)
-      low = [[low, 0].max, partition.length].min
-      high = [[high, 0].max, partition.length].min
-      return [] if low >= high
-      indices = (low...high).to_a
-      case frame[:exclude]
-      when :current_row then indices.reject { |position| position == index }
-      when :group then indices.reject { |position| partition[position][:peer] == partition[index][:peer] }
-      when :ties then indices.reject { |position| position != index && partition[position][:peer] == partition[index][:peer] }
-      else indices
-      end
-    end
-
     def window_frame_edge(bound, ending, mode, partition, index, orders)
       entry = partition[index]
       if bound[:kind] == :unbounded
@@ -685,30 +473,14 @@ module JedNative
       sign = -sign if descending
       offset = bound[:offset]
       threshold = sign.positive? ? key + offset : key - offset
-      if ending
-        position = partition.length
-        partition.each_with_index do |candidate, candidate_index|
-          comparison = order_compare(candidate[:order].first, threshold, order)
-          if comparison.positive?
-            position = candidate_index
-            break
-          end
-        end
-        position
-      else
-        position = partition.length
-        partition.each_with_index do |candidate, candidate_index|
-          comparison = order_compare(candidate[:order].first, threshold, order)
-          if comparison >= 0
-            position = candidate_index
-            break
-          end
-        end
-        position
+      edge = partition.bsearch_index do |candidate|
+        comparison = order_compare(candidate[:order].first, threshold, order)
+        ending ? comparison.positive? : comparison >= 0
       end
+      edge || partition.length
     end
 
-    public :window_frame_indices, :window_frame_edge
+    public :window_frame_edge
   end
 
   Engine.prepend(WindowExecution)

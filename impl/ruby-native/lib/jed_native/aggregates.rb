@@ -15,6 +15,9 @@ module JedNative
     MOMENTS = %w[var_pop var_samp variance stddev_pop stddev_samp stddev].freeze
     OVERLOADED_UNARY = (%w[sum avg bit_and bit_or bit_xor array_agg] + MOMENTS).freeze
     PAIRS = %w[covar_pop covar_samp corr regr_count regr_avgx regr_avgy regr_sxx regr_syy regr_sxy regr_slope regr_intercept regr_r2].freeze
+    # Two operands make one row value, an operation of its own.
+    ROW_OPERANDS = (PAIRS + %w[string_agg json_object_agg json_object_agg_strict json_object_agg_unique json_object_agg_unique_strict
+                               jsonb_object_agg jsonb_object_agg_strict jsonb_object_agg_unique jsonb_object_agg_unique_strict]).freeze
     NUMERIC = %w[i16 i32 i64 decimal f32 f64 unknown null].freeze
 
     def select(statement)
@@ -179,7 +182,7 @@ module JedNative
     # What a grouped SELECT computes, resolved once. +signatures+ and +key_slots+
     # find a grouping expression by its resolved form and by its syntax node.
     AggregatePlan = Struct.new(:sets, :keys, :compiled, :signatures, :key_slots, :having, :aggregates, :contexts, :rows_owner,
-                               :synthetic_rows)
+                               :synthetic_rows, :columnar)
 
     def aggregate_plan(statement, columns, group_nodes)
       sets = expand_grouping_sets(group_nodes)
@@ -203,7 +206,8 @@ module JedNative
                                keys.each_with_index.to_h, compile_filter(statement[:having], columns), aggregates, [])
       if @query_memory
         plan.rows_owner = query_memory_owner
-        plan.synthetic_rows = [] if @query_memory_contexts.last[:vector_group]
+        plan.synthetic_rows = []
+        plan.columnar = @query_memory_contexts.last[:vector_group]
       end
       plan
     end
@@ -239,12 +243,12 @@ module JedNative
       finish_aggregate_memory(plan, owners)
       query_memory_release(relation) if @query_memory
       query_memory_release(appended) if appended
-      plan.contexts
+      surviving_groups(plan)
     end
     EMPTY_GROUP_KEYS = ->(_, _) { [] }
 
-    # Reduces every group of one grouping set, in creation order, and keeps those
-    # that pass HAVING as [representative row, group rows].
+    # Reduces every group of one grouping set, in creation order, to
+    # [representative row, group rows].
     def finish_groups(plan, set, groups, runs, owners, width)
       positions = plan.keys.map { |key| set.index(key) }
       groups.each do |values, group|
@@ -258,20 +262,31 @@ module JedNative
           row[expression.value] = nil if !index && expression.kind == :column
         end
         @aggregate_group_states[group.object_id] = state
-        accepted = results = nil
-        with_fold_owner(owners && owners[values]) do
-          results = runs ? finish_runs(plan.aggregates, runs.fetch(values), group) : plan.aggregates.map { |expression| aggregate(expression, group) }
-          accepted = !plan.having || evaluate(plan.having, row, group) == true
+        results = with_fold_owner(owners && owners[values]) do
+          runs ? finish_runs(plan.aggregates, runs.fetch(values), group) : plan.aggregates.map { |expression| aggregate(expression, group) }
         end
         if owners
-          query_memory_release(owners[values]) unless plan.synthetic_rows
-          if accepted
-            synthetic = plan.signatures.map { |signature| state[:keys][signature] } + results
-            plan.synthetic_rows ? plan.synthetic_rows << synthetic : query_memory_add_row(plan.rows_owner, synthetic)
+          synthetic = plan.signatures.map { |signature| state[:keys][signature] } + results
+          plan.synthetic_rows << synthetic
+          unless plan.columnar
+            query_memory_release(owners[values])
+            query_memory_add_row(plan.rows_owner, synthetic)
           end
         end
-        plan.contexts << [row, group] if accepted
+        plan.contexts << [row, group]
       end
+    end
+
+    # HAVING reads the finished groups, once all of them are admitted.
+    def surviving_groups(plan)
+      return plan.contexts unless plan.having
+      kept = plan.contexts.each_with_index.select do |(row, group), index|
+        guard
+        accepted = evaluate(plan.having, row, group) == true
+        query_memory_release(plan.rows_owner, query_memory_row_bytes(plan.synthetic_rows[index])) if !accepted && @query_memory
+        accepted
+      end
+      kept.map(&:first)
     end
 
     def finish_runs(aggregates, runs, group)
@@ -286,7 +301,7 @@ module JedNative
     # The columnar lane returns its entries after the last group is finished and
     # only then admits the finished rows (memory.md §5.4).
     def finish_aggregate_memory(plan, owners)
-      return unless plan.synthetic_rows
+      return unless plan.columnar
       owners.each { |set_owners| set_owners.each_value { |owner| query_memory_release(owner) } }
       plan.synthetic_rows.each { |row| query_memory_add_row(plan.rows_owner, row) }
     end
@@ -492,46 +507,15 @@ module JedNative
     def compute_aggregate(expression, group)
       kernel = native_compiled_aggregate(expression) unless @taken_aggregate_inputs
       return kernel.call(self, group, @params) if kernel
-      return ordered_aggregate(expression, group) if expression.extra[:within_group]
-      rows = aggregate_inputs(expression, group)
-      name = expression.value
-      values = rows.map { |row| row[0] }
-      nonnull = values.compact
-      case name
-      when 'count', 'count_star' then nonnull.length
-      when 'sum', 'avg'
-        return nil if nonnull.empty?
-        if nonnull.first.is_a?(IntervalValue)
-          sum = nonnull.reduce(IntervalValue.new) { |total, value| total + value }
-          return name == 'sum' ? sum : sum * (1.0 / nonnull.length)
-        end
-        sum = cast_value(0, expression.type)
-        nonnull.each do |value|
-          sum = sum_fold(sum, cast_value(value, expression.type), expression.type)
-        end
-        sum_result(expression, sum, nonnull.length)
-      when 'min', 'max' then minmax_fold(nonnull, name)
-      when 'bool_and', 'every' then nonnull.empty? ? nil : nonnull.all?
-      when 'bool_or' then nonnull.empty? ? nil : nonnull.any?
-      when 'bit_and' then nonnull.empty? ? nil : nonnull.reduce { |a, b| a & b }
-      when 'bit_or' then nonnull.empty? ? nil : nonnull.reduce { |a, b| a | b }
-      when 'bit_xor' then nonnull.empty? ? nil : nonnull.reduce { |a, b| a ^ b }
-      when 'array_agg' then aggregate_array_value(expression, values)
-      when 'string_agg'
-        output = nil
-        rows.each do |value, delimiter|
-          next if value.nil?
-          value = value.to_s if value.is_a?(Bytea)
-          delimiter = delimiter.to_s if delimiter.is_a?(Bytea)
-          output = output.nil? ? value.dup : output + (delimiter || '') + value
-        end
-        expression.type == 'bytea' && output ? Bytea.new(output) : output
-      when *MOMENTS then aggregate_moment(name, nonnull, expression.type)
-      when *PAIRS then aggregate_pair_moment(name, rows)
-      when /\Ajsonb?_agg/ then aggregate_json_array(name, values, expression)
-      when /\Ajsonb?_object_agg/ then aggregate_json_object(name, rows, expression)
-      else raise Error.new('0A000', "aggregate #{name} is not implemented")
+      return ordered_aggregate(expression, group) if expression.extra[:within_group] && !expression.extra[:host_aggregate]
+      state = aggregate_state(expression, group)
+      if (expression.extra[:aggregate_order] || []).empty?
+        take = aggregate_intake(expression, state.add)
+        group.each { |row| take.call(row) }
+      else
+        ordered_inputs(expression, group).each { |values| state.add.call(values) }
       end
+      state.result.call
     end
 
     # The decimal result cap applies to the finished total alone.
@@ -546,19 +530,6 @@ module JedNative
       total.is_a?(Decimal) ? total.in_range : total
     end
 
-    def aggregate_array_value(expression, values)
-      return nil if values.empty?
-      input = expression.args.first.type
-      return cast_value(values, expression.type) unless input.end_with?('[]')
-
-      raise Error.new('22004', 'cannot accumulate null arrays') if values.any?(&:nil?)
-      raise Error.new('2202E', 'cannot accumulate empty arrays') if values.any?(&:empty?)
-      shape = values.first.dimensions
-      bounds = values.first.lower_bounds
-      raise Error.new('2202E', 'cannot accumulate arrays of differing dimensions') unless values.all? { |value| value.dimensions == shape && value.lower_bounds == bounds }
-      ArrayValue.new(values, element_type: input.delete_suffix('[]'))
-    end
-
     # A strict DISTINCT transition never sees NULL, so NULL takes no state.
     def distinct_keeps_null?(expression)
       host = expression.extra[:host_aggregate]
@@ -566,23 +537,23 @@ module JedNative
       expression.value.match?(/\A(?:array_agg|jsonb?_agg)/)
     end
 
-    def aggregate_inputs(expression, group)
+    # The argument values of an ordered aggregate in key order.
+    def ordered_inputs(expression, group)
       rows = @taken_aggregate_inputs
       @taken_aggregate_inputs = nil
       unless rows
         rows = []
-        take = aggregate_intake(expression, rows.method(:<<), charged: !expression.extra[:window_fold_charged])
+        take = aggregate_intake(expression, rows.method(:<<))
         group.each { |row| take.call(row) }
       end
-      orderings = expression.extra[:aggregate_order] || []
-      return rows if orderings.empty?
+      orderings = expression.extra[:aggregate_order]
       ordered = rows.each_with_index.sort do |(left, a), (right, b)|
         comparison = compare_ordered_inputs(left[1], right[1], orderings)
         comparison.zero? ? a <=> b : comparison
       end.map { |(values, _), _| values }
       owner = @query_memory && @query_memory_aggregate_owner
-      retain = aggregate_retention(expression, owner) if owner
-      ordered.each { |values| retain.call(values) } if retain
+      retained = aggregate_retention(expression) if owner
+      ordered.each { |values| query_memory_add(owner, retained.call(values)) } if retained
       ordered
     end
 
@@ -604,9 +575,9 @@ module JedNative
       distinct = extra[:distinct]
       filter = extra[:filter_expr]
       name = expression.value
-      extra_charge = PAIRS.include?(name) || name == 'string_agg' || name.include?('object_agg')
+      extra_charge = ROW_OPERANDS.include?(name)
       owner = @query_memory && @query_memory_aggregate_owner
-      retain = aggregate_retention(expression, owner) if owner && !ordered
+      retained = aggregate_retention(expression) if owner && !ordered
       seen = {} if distinct
       keeps_null = distinct && distinct_keeps_null?(expression)
       argument_kernel = native_compiled_aggregate_arguments(expression)
@@ -641,66 +612,25 @@ module JedNative
             end
             query_memory_add_row(owner, measured + [argument])
           end
-          retain&.call(values)
         end
         sink.call(ordered ? [values, keys] : values)
+        query_memory_add(owner, retained.call(values)) if retained
       end
     end
 
-    # The per-input charge of an aggregate that keeps its inputs (memory.md
+    # The bytes an aggregate that keeps its inputs holds for one row (memory.md
     # §6.3), or nil. An ordered aggregate pays it when it folds in key order.
-    def aggregate_retention(expression, owner)
+    def aggregate_retention(expression)
       name = expression.value
       transition = expression.extra[:host_aggregate]
       transition = nil unless transition.is_a?(TransitionAggregate)
       return unless transition&.retains || name.match?(/\A(?:array_agg|string_agg|jsonb?_agg|jsonb?_object_agg)/)
       types = expression.args.map(&:type)
       lambda do |values|
-        next if transition&.step&.strict && values.any?(&:nil?)
-        next if name == 'string_agg' && values.first.nil? || name.end_with?('_strict') && values.last.nil?
-        query_memory_add(owner, query_memory_key_bytes(values, types))
+        next 0 if transition&.step&.strict && values.any?(&:nil?)
+        next 0 if name == 'string_agg' && values.first.nil? || name.end_with?('_strict') && values.last.nil?
+        query_memory_key_bytes(values, types)
       end
-    end
-
-    def aggregate_json_array(name, values, expression)
-      return nil if values.empty?
-      binary = name.start_with?('jsonb')
-      values = values.compact if name.end_with?('_strict')
-      converted = values.map do |value|
-        charge_checked
-        json_image_value(value, expression.args[0].type, expression.args[0], binary: binary)
-      end
-      data = converted.map(&:value)
-      source = unless binary
-        '[' + converted.each_with_index.map do |item, i|
-          separator = i.zero? ? '' : values[i].is_a?(ArrayValue) || values[i].is_a?(CompositeValue) ? ", \n " : ', '
-          separator + item.to_s
-        end.join + ']'
-      end
-      JsonValue.new(data, binary: binary, source: source)
-    end
-
-    def aggregate_json_object(name, rows, expression)
-      return nil if rows.empty?
-      binary = name.start_with?('jsonb')
-      strict = name.end_with?('_strict')
-      unique = name.include?('_unique')
-      data = {}
-      pairs = []
-      seen = {}
-      rows.each do |key, value|
-        raise Error.new(binary ? '22023' : '22004', 'JSON object key must not be null') if key.nil?
-        raise Error.new('22023', 'JSON object key must be scalar') if key.is_a?(Array) || key.is_a?(JsonValue)
-        key = json_key_text(key, expression.args[0].type)
-        raise Error.new('22030', 'duplicate JSON object key') if unique && seen[key]
-        seen[key] = true
-        next if strict && value.nil?
-        charge_checked
-        converted = json_image_value(value, expression.args[1].type, expression.args[1], binary: binary)
-        data[key] = converted.value
-        pairs << JsonValue.escape(key) + ' : ' + converted.to_s
-      end
-      JsonValue.new(data, binary: binary, source: binary ? nil : '{ ' + pairs.join(', ') + ' }')
     end
 
     def within_group_intake(expression, rows)
@@ -792,105 +722,6 @@ module JedNative
       low, high = low.to_f, high.to_f
       return low if position.floor == position.ceil
       low + (position - position.floor) * (high - low)
-    end
-
-    def aggregate_moment(name, values, type)
-      sample = %w[var_samp variance stddev_samp stddev].include?(name)
-      return nil if values.empty? || (sample && values.length < 2)
-      stddev = name.start_with?('stddev')
-      if type == 'decimal'
-        sum = Decimal.new(0)
-        square_sum = Decimal.new(0)
-        values.each do |value|
-          value = Decimal.parse(value)
-          decimal_aggregate_work(value, value, :*)
-          square = value * value
-          decimal_aggregate_work(sum, value, :+)
-          sum += value
-          decimal_aggregate_work(square_sum, square, :+)
-          square_sum += square
-        end
-        count = Decimal.new(values.length)
-        numerator = count * square_sum - sum * sum
-        return Decimal.new(0) unless numerator.positive?
-        denominator = count * Decimal.new(sample ? values.length - 1 : values.length)
-        variance = numerator / denominator
-        return stddev ? aggregate_decimal_sqrt(variance, variance.scale) : variance
-      end
-      n = 0.0
-      sum = 0.0
-      squares = 0.0
-      values.each do |number|
-        number = number.to_f
-        old_sum = sum
-        next_n = n + 1.0
-        sum += number
-        if n.positive?
-          delta = number * next_n - sum
-          squares += delta * delta / (next_n * n)
-          if sum.infinite? || squares.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_sum.finite? && number.finite?
-            squares = Float::NAN
-          end
-        elsif !number.finite?
-          squares = Float::NAN
-        end
-        n = next_n
-      end
-      result = squares / (sample ? n - 1 : n)
-      stddev ? Math.sqrt(result) : result
-    end
-
-    def aggregate_pair_moment(name, rows)
-      count = 0.0
-      sx = sy = sxx = syy = sxy = 0.0
-      rows.each do |y, x|
-        next if x.nil? || y.nil?
-        x, y = x.to_f, y.to_f
-        old_x, old_y = sx, sy
-        n = count + 1.0
-        sx += x
-        sy += y
-        if count.positive?
-          tx = x * n - sx
-          ty = y * n - sy
-          factor = 1.0 / (n * count)
-          sxx += tx * tx * factor
-          syy += ty * ty * factor
-          sxy += tx * ty * factor
-          if sx.infinite? || sxx.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_x.finite? && x.finite?
-            sxx = Float::NAN
-          end
-          if sy.infinite? || syy.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_y.finite? && y.finite?
-            syy = Float::NAN
-          end
-          if sxy.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_x.finite? && x.finite? && old_y.finite? && y.finite?
-            sxy = Float::NAN
-          end
-        else
-          sxx = sxy = Float::NAN unless x.finite?
-          syy = sxy = Float::NAN unless y.finite?
-        end
-        count = n
-      end
-      return count.to_i if name == 'regr_count'
-      return nil if count.zero?
-      case name
-      when 'covar_pop' then sxy / count
-      when 'covar_samp' then count < 2 ? nil : sxy / (count - 1)
-      when 'corr' then sxx.zero? || syy.zero? ? nil : sxy / Math.sqrt(sxx * syy)
-      when 'regr_avgx' then sx / count
-      when 'regr_avgy' then sy / count
-      when 'regr_sxx' then sxx
-      when 'regr_syy' then syy
-      when 'regr_sxy' then sxy
-      when 'regr_slope' then sxx.zero? ? nil : sxy / sxx
-      when 'regr_intercept' then sxx.zero? ? nil : (sy - sx * sxy / sxx) / count
-      when 'regr_r2' then sxx.zero? ? nil : syy.zero? ? 1.0 : (sxy * sxy) / (sxx * syy)
-      end
     end
 
     def aggregate_decimal_sqrt(value, scale)

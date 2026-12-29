@@ -842,39 +842,23 @@ module JedNative
       super
     end
 
-    def compute_aggregate(expression, group)
-      return host_fold_aggregate(expression, group) if expression.extra.is_a?(Hash) && expression.extra[:host_aggregate]
-      name = expression.value
-      argument = expression.args&.first
-      unless %w[min max].include?(name) && argument && host_scalar_type?(argument.type) && !expression.extra[:within_group]
-        return super
+    def aggregate_state(expression, group = [])
+      return host_aggregate_state(expression, group) if expression.extra.is_a?(Hash) && expression.extra[:host_aggregate]
+      if %w[min max].include?(expression.value) && host_scalar_type?(expression.args.first.type)
+        return extreme_state(expression.value) { |extreme, value| scalar_work('<', extreme, value) }
       end
-      extreme = nil
-      aggregate_inputs(expression, group).each do |row|
-        value = row[0]
-        next if value.nil?
-        if extreme.nil?
-          extreme = value
-          next
-        end
-        scalar_work('<', extreme, value)
-        comparison = Types.compare(value, extreme)
-        extreme = value if name == 'min' ? comparison.negative? : comparison.positive?
-      end
-      extreme
+      super
     end
 
     # The strict-transition fold (extensibility.md §4.2.3): a NULL argument skips the row; with no
     # initial state the first passing row's first argument is the state; a NULL state stays NULL.
-    def host_fold_aggregate(expression, group)
+    def host_aggregate_state(expression, _group)
       aggregate = expression.extra[:host_aggregate]
-      rows = aggregate_inputs(expression, group)
       state = aggregate.initial
       started = !state.nil?
       dead = false
-      rows.each do |values|
-        next if values.any?(&:nil?)
-        next if dead
+      add = lambda do |values|
+        next if dead || values.any?(&:nil?)
         unless started
           state = values.first
           started = true
@@ -882,11 +866,13 @@ module JedNative
         end
         aggregate.cost.times { charge_checked } if aggregate.cost.positive?
         state = host_aggregate_step(aggregate, state, values)
-        dead = true if state.nil?
+        dead = state.nil?
       end
-      return nil if state.nil?
-      return host_bind_lane(aggregate.result, state) unless aggregate.final
-      host_bind_lane(aggregate.result, aggregate.final.call(host_aggregate_copy(state)))
+      result = lambda do
+        next if state.nil?
+        host_bind_lane(aggregate.result, aggregate.final ? aggregate.final.call(host_aggregate_copy(state)) : state)
+      end
+      AggregateStates::AggregateState.new(add, result)
     end
 
     def host_aggregate_step(aggregate, state, values)
