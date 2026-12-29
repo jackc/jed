@@ -144,7 +144,10 @@ fn decimal_operand(expr: &RExpr, types: &[ColType]) -> bool {
 
 // Carriers stay unboxed until a key or extremum escapes the fold. CASE
 // and COALESCE preserve their arms' common type, including through NULLs.
-fn integer_tag<'a>(expr: &'a RExpr, types: &'a [ColType]) -> Option<&'a HostEntry> {
+pub(in crate::executor) fn integer_tag<'a>(
+    expr: &'a RExpr,
+    types: &'a [ColType],
+) -> Option<&'a HostEntry> {
     match expr {
         RExpr::Column(c) => match types.get(*c)? {
             ColType::Host(h) if h.is_int() => Some(&h.entry),

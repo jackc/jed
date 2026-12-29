@@ -758,7 +758,11 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   materialized mixed-width arithmetic with the same generated groups.
   Check all five reductions on both widths together, reversing the order
   of SUM and AVG between operands to exercise state sharing. Also compare
-  whole-table reductions of a repeated real product.
+  whole-table reductions of a repeated real product and compare
+  explicit widening on either side to implicit promotion.
+  **host_fold** compares ordinary, FILTER and typed callback inputs to
+  bounded reductions. Include signed remainders, independently nullable
+  operands and selected rows spanning multiple checkpoints.
   **grouped_fold** — the bounded-spill aggregate folding its resident group state map in place
   ([memory.md §6.6.2](memory.md)): multi-key `GROUP BY` queries with count/sum/min/max, a growing
   decimal sum, `DISTINCT`, `FILTER`, `HAVING`, and a `WHERE`, against correlated scalar subqueries over

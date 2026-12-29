@@ -60,32 +60,60 @@ impl Word {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum WordInput {
     Column(usize),
+    Widen(usize),
     Literal(i64),
 }
 impl WordInput {
     fn bind(expr: &RExpr, types: &[ColType]) -> Option<(Self, Word)> {
         match expr {
             RExpr::Column(c) => Some((Self::Column(*c), Word::bind(types.get(*c)?)?)),
+            RExpr::Cast {
+                inner,
+                target,
+                kreg: None,
+                to_entry: None,
+                ..
+            } if target.is_float64() => {
+                let RExpr::Column(c) = **inner else {
+                    return None;
+                };
+                (Word::bind(types.get(c)?)? == Word::Single)
+                    .then_some((Self::Widen(c), Word::Double))
+            }
             RExpr::ConstFloat32(x) => Some((Self::Literal(x.to_bits() as i64), Word::Single)),
             RExpr::ConstFloat64(x) => Some((Self::Literal(x.to_bits() as i64), Word::Double)),
             _ => None,
+        }
+    }
+    fn cost(self) -> i64 {
+        if matches!(self, Self::Widen(_)) {
+            COSTS.operator_eval
+        } else {
+            0
         }
     }
     #[inline]
     fn read(self, row: Source, ty: Word) -> std::result::Result<Option<i64>, ()> {
         let c = match self {
             Self::Literal(n) => return Ok(Some(n)),
-            Self::Column(c) => c,
+            Self::Column(c) | Self::Widen(c) => c,
         };
-        match row {
-            Source::Slots(slots) => Ok(slots[c]),
-            Source::Block(cols, i) => Ok(cols[c][i]),
-            Source::Leaf(node, i) if ty != Word::Boolean => node.float_bits_at(i, c),
+        let bits = match row {
+            Source::Slots(slots) => slots[c],
+            Source::Block(cols, i) => cols[c][i],
+            Source::Leaf(node, i) if ty != Word::Boolean => node.float_bits_at(i, c)?,
             Source::Leaf(node, i) => match node.col_at(i, c).map_err(|_| ())? {
-                Value::Bool(x) => Ok(Some(i64::from(x))),
-                Value::Null => Ok(None),
-                _ => Err(()),
+                Value::Bool(x) => Some(i64::from(x)),
+                Value::Null => None,
+                _ => return Err(()),
             },
+        };
+        // Widen only after loading the original binary32 slot. A different
+        // operand can still read the same column at its stored width.
+        if matches!(self, Self::Widen(_)) {
+            Ok(bits.map(|x| Word::Single.float(x).to_bits() as i64))
+        } else {
+            Ok(bits)
         }
     }
 }
@@ -133,10 +161,9 @@ impl WordProjection {
         })
     }
     pub fn cost(&self) -> i64 {
-        self.steps
-            .iter()
-            .map(|s| operator_cost(s.0.op_name()))
-            .sum()
+        self.steps.iter().fold(self.first.cost(), |n, s| {
+            n + operator_cost(s.0.op_name()) + s.1.cost()
+        })
     }
     pub fn eval(&self, row: Source) -> std::result::Result<Option<i64>, ()> {
         let Some(first) = self.first.read(row, self.start)? else {

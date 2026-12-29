@@ -4424,9 +4424,21 @@ impl Engine {
             .filter
             .get()
             .map(|f| LaneFilter::compile(f, col_types, mask, env));
-        let mut fold_filter = host
-            .as_ref()
-            .and_then(|_| span_filter::FoldFilter::bind(span.as_ref()?, col_types, env.params));
+        let mut program = if host.is_none()
+            && !spillable
+            && plan.group_exprs.is_empty()
+            && gset.key_cols.len() <= 1
+        {
+            typed::Program::bind(&plan.agg_specs, col_types, env.params, grouped)
+        } else {
+            None
+        };
+        let mut fold_filter = if host.is_some() || program.is_some() {
+            span.as_ref()
+                .and_then(|f| span_filter::FoldFilter::bind(f, col_types, env.params))
+        } else {
+            None
+        };
         let mut window = host
             .as_ref()
             .and_then(|batch| {
@@ -4438,6 +4450,11 @@ impl Engine {
                     col_types,
                     env,
                 )
+            })
+            .or_else(|| {
+                program
+                    .as_ref()
+                    .map(|p| host_batch::FoldWindow::fixed(p.bound))
             })
             .unwrap_or_default();
         let filter_units = fold_filter
@@ -4591,20 +4608,18 @@ impl Engine {
                 None
             };
             let direct = !spillable && window.can_reduce(&whole);
-            let mut integers = if !spillable && !direct {
-                arithmetic.as_deref().and_then(|ops| {
+            let mut integers =
+                if !spillable && !direct && (program.is_some() || arithmetic.is_some()) {
                     typed::IntegerWindow::bind(
                         plan,
                         &gset.key_cols,
                         col_types,
-                        ops,
+                        arithmetic.as_deref(),
                         self.session.work_mem,
                     )
-                })
-            } else {
-                None
-            };
-            let reduce = host.as_ref().filter(|_| direct || integers.is_some());
+                } else {
+                    None
+                };
             let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if window.pending.is_some()
@@ -4668,7 +4683,7 @@ impl Engine {
                 }
                 let keep = selection_base.map(|first| &selected[i - first..stop - first]);
                 if visited >= retry_at
-                    && let Some(host) = reduce
+                    && (direct || integers.is_some())
                     && node.packed.is_some()
                     && table.as_ref().is_none_or(|t| t.spilled.is_none())
                     && (span.is_none() || keep.is_some())
@@ -4679,15 +4694,24 @@ impl Engine {
                     let work = if kept == 0 {
                         Some(0)
                     } else {
-                        host.set_leaf_row(visited, node, i..stop, keep, env, meter);
-                        if !host.covers_window(visited, n) {
+                        let ready = if let Some(batch) = &host {
+                            batch.set_leaf_row(visited, node, i..stop, keep, env, meter);
+                            batch.covers_window(visited, n)
+                                && (direct
+                                    || batch.integer_window(visited, env.exec.host_registry()))
+                        } else {
+                            program.as_mut().is_some_and(|p| {
+                                p.prepare(node, i..stop, keep, self.paths.as_deref())
+                                    .is_ok()
+                            })
+                        };
+                        if !ready {
                             None
-                        } else if let Some(fold) = &mut integers
-                            && host.integer_window(visited, env.exec.host_registry())
-                        {
+                        } else if let Some(fold) = &mut integers {
                             let mut p = typed::Progress::default();
                             let result = fold.fold(
                                 &window,
+                                program.as_ref(),
                                 node,
                                 i..stop,
                                 keep,

@@ -13,7 +13,7 @@ type Mask = [u64; 4];
 
 // Record a decode only where the packed bytes are consumed. A later key
 // or reduction that borrows these slots does no additional decoder work.
-pub(super) fn decode(
+pub(in crate::executor) fn decode(
     packed: &crate::format::PackedLeaf,
     col: usize,
     span: Range<usize>,

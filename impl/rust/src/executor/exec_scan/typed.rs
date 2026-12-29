@@ -1,7 +1,10 @@
-//! Ordered integer transitions over a complete callback window. Group
+//! Ordered integer transitions over a bounded expression window. Group
 //! entries live in the ordinary table, including at a mid-window spill.
+mod expressions;
+
 use super::*;
 use crate::pmap::Node;
+pub(super) use expressions::Program;
 use host_batch::{ArithmeticFold, FoldWindow};
 use pipeline::IntegerSum;
 
@@ -53,6 +56,8 @@ impl Keys {
 pub(super) struct IntegerWindow<'a> {
     arithmetic: &'a [Option<ArithmeticFold<'a>>],
     keys: Option<Keys>,
+    // Only a winning extremum leaves this window as a typed SQL value.
+    tags: Vec<Option<HostEntry>>,
     whole_sums: Vec<Option<IntegerSum>>,
     budget: i64,
 }
@@ -69,14 +74,14 @@ impl<'a> IntegerWindow<'a> {
         plan: &SelectPlan,
         key_cols: &[usize],
         types: &[ColType],
-        arithmetic: &'a [Option<ArithmeticFold<'a>>],
+        arithmetic: Option<&'a [Option<ArithmeticFold<'a>>]>,
         work_mem: usize,
     ) -> Option<Self> {
         if !plan.agg_specs.iter().all(|s| {
             matches!(
                 s.plan,
                 AggPlan::Count | AggPlan::SumInt | AggPlan::SumDecimal | AggPlan::Avg
-            )
+            ) || (arithmetic.is_none() && matches!(s.plan, AggPlan::Min | AggPlan::Max))
         }) {
             return None;
         }
@@ -91,8 +96,21 @@ impl<'a> IntegerWindow<'a> {
             }),
             _ => return None,
         };
+        let mut tags = Vec::new();
+        for (i, spec) in plan.agg_specs.iter().enumerate() {
+            if matches!(spec.plan, AggPlan::Min | AggPlan::Max)
+                && let Some(tag) = pipeline::integer_tag(spec.operand.as_ref()?, types)
+            {
+                if !tag.comparable() || tag.custom_key() {
+                    return None;
+                }
+                tags.resize(i + 1, None);
+                tags[i] = Some(tag.clone());
+            }
+        }
         Some(Self {
-            arithmetic,
+            arithmetic: arithmetic.unwrap_or_default(),
+            tags,
             keys,
             whole_sums: Vec::new(),
             budget: i64::try_from(work_mem).unwrap_or(i64::MAX),
@@ -106,6 +124,7 @@ impl<'a> IntegerWindow<'a> {
     pub fn fold(
         &mut self,
         window: &FoldWindow,
+        program: Option<&Program>,
         node: &Node,
         span: std::ops::Range<usize>,
         keep: Option<&[bool]>,
@@ -114,15 +133,37 @@ impl<'a> IntegerWindow<'a> {
         meter: &mut Meter,
         progress: &mut Progress,
     ) -> Result<()> {
+        if let Some(program) = program
+            && table.is_none()
+            && !whole.iter().any(|acc| matches!(acc, Acc::SumInt { .. }))
+        {
+            progress.read = span.len();
+            progress.kept = program.selected;
+            progress.work = program.reduce(whole, &self.tags)?;
+            return Ok(());
+        }
         // A whole-table numerator can stay in integer form until the
         // next checkpoint. Resume lazily from the ordinary accumulator
         // on the first present value, including after a fallback row.
         self.whole_sums.resize_with(whole.len(), || None);
+        let read = |si, i, offset, meter: &mut Meter, work: &mut i64| {
+            if let Some(program) = program {
+                Ok(program.read(si, offset, work))
+            } else {
+                window.integer(si, self.arithmetic, node, i, offset, meter, work)
+            }
+        };
         for (offset, i) in span.enumerate() {
             progress.read += 1;
             if keep.is_some_and(|mask| !mask[offset]) {
                 continue;
             }
+            // Host slots retain original offsets. Pure SQL slots are compact.
+            let offset = if program.is_some() {
+                progress.kept
+            } else {
+                offset
+            };
             progress.kept += 1;
             let work = &mut progress.work;
             if let Some(groups) = table.as_deref_mut() {
@@ -133,12 +174,11 @@ impl<'a> IntegerWindow<'a> {
                     .unwrap()
                     .group(groups, node, i, meter, &mut rejected)?;
                 for si in 0..groups.plan.agg_specs.len() {
-                    let Some(x) =
-                        window.integer(si, self.arithmetic, node, i, offset, meter, work)?
-                    else {
+                    let Some(x) = read(si, i, offset, meter, work)? else {
                         continue;
                     };
-                    let delta = transition(&mut groups.groups[g].1[si], x, work, None)?;
+                    let delta =
+                        transition(&mut groups.groups[g].1[si], x, work, None, &self.tags, si)?;
                     if groups.bounded && delta != 0 {
                         groups.resize(delta, &mut rejected);
                     }
@@ -149,10 +189,8 @@ impl<'a> IntegerWindow<'a> {
                 }
             } else {
                 for (si, acc) in whole.iter_mut().enumerate() {
-                    if let Some(x) =
-                        window.integer(si, self.arithmetic, node, i, offset, meter, work)?
-                    {
-                        transition(acc, x, work, Some(&mut self.whole_sums[si]))?;
+                    if let Some(x) = read(si, i, offset, meter, work)? {
+                        transition(acc, x, work, Some(&mut self.whole_sums[si]), &self.tags, si)?;
                     }
                 }
             }
@@ -177,10 +215,25 @@ fn transition(
     x: i64,
     work: &mut i64,
     pending: Option<&mut Option<IntegerSum>>,
+    tags: &[Option<HostEntry>],
+    si: usize,
 ) -> Result<i64> {
     let (sum, present) = match acc {
         Acc::Count(n) => {
             *n += 1;
+            return Ok(0);
+        }
+        Acc::MinMax { cur, is_min, .. } => {
+            if cur
+                .as_ref()
+                .and_then(engine_kernel::kernel_int_arg)
+                .is_none_or(|old| if *is_min { x < old } else { x > old })
+            {
+                *cur = Some(match tags.get(si) {
+                    Some(Some(tag)) => crate::host_type::host_int_value_of(tag, x),
+                    _ => Value::Int(x),
+                });
+            }
             return Ok(0);
         }
         Acc::SumInt { sum, seen } => {

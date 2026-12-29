@@ -2680,3 +2680,8 @@ reason = "WITH TIES is deferred, 0A000 (grammar.md §9)."
 file = "query/generate_series_timestamp.test"
 sql = "SELECT * FROM generate_series(date '2024-01-01', date '2024-01-02', interval '1 day')"
 reason = "jed has no implicit cast from date to timestamptz (date.md), so no overload matches: 42883 (functions.md §10)."
+
+[[override]]
+file = "aggregates/ordinary_folds.test"
+sql = "SELECT k,count((id*37::bigint)%11::bigint),sum((v*17::bigint)%13::bigint) FROM samples WHERE id<514 GROUP BY k"
+reason = "The selected arithmetic and aggregate work exceeds the statement budget (cost.md §6.1). PostgreSQL has no matching cost ceiling."

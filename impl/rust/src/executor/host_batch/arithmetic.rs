@@ -17,6 +17,13 @@ pub(in crate::executor) struct FoldWindow<'a> {
 }
 
 impl<'a> FoldWindow<'a> {
+    pub(in crate::executor) fn fixed(units: i64) -> Self {
+        Self {
+            bound: Some(units),
+            ..Self::default()
+        }
+    }
+
     pub(in crate::executor) fn bind(
         batch: &'a HostBatch,
         arithmetic: &[Option<ArithmeticFold<'_>>],

@@ -223,7 +223,7 @@ export function integerTest(op: BinaryOp, k: number) {
 
 export function integerOp(expr: RExpr, conditional = false) {
   if (expr.kind !== "arith") return { lhs: expr, rhs: null, cost: 0n, apply: null };
-  const { op, lhs, rhs, result } = expr;
+  const { op, rhs, result } = expr;
   if (
     !isInteger(result) ||
     (op !== "mul" &&
@@ -233,6 +233,14 @@ export function integerOp(expr: RExpr, conditional = false) {
       !(conditional && op === "div" && rhs.kind === "column"))
   )
     return null;
+  return numberOp(expr, conditional);
+}
+
+// The ordered fold has already checked the result type and both operands.
+// Its divisors can be expressions or parameters. NaN requests the exact
+// checked operation, including the SQL error for division by zero.
+export function numberOp(expr: Extract<RExpr, { kind: "arith" }>, conditional = false) {
+  const { op, lhs, rhs, result } = expr;
   const min = Number(minOf(result));
   const max = Number(maxOf(result));
   if (op === "div" || op === "mod") {

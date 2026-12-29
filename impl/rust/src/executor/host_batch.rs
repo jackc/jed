@@ -19,6 +19,7 @@ use std::cell::{Cell, RefCell};
 mod arithmetic;
 mod reduce;
 pub(super) use arithmetic::{ArithmeticFold, FoldWindow};
+pub(super) use reduce::integers;
 
 /// The largest chunk a site prefetches (extensibility.md §4.2.1).
 pub(crate) const HOST_BATCH_ROWS: usize = 1024;

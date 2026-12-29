@@ -98,7 +98,7 @@ pub(super) struct IntegerSeries {
 }
 
 #[inline]
-pub(super) fn checked_integer(
+pub(in crate::executor) fn checked_integer(
     op: ArithOp,
     ty: ScalarType,
     x: i64,
@@ -109,6 +109,7 @@ pub(super) fn checked_integer(
         ArithOp::Sub => x.checked_sub(y),
         ArithOp::Mul => x.checked_mul(y),
         ArithOp::Div => x.checked_div(y),
+        ArithOp::Mod if y == -1 => Some(0),
         ArithOp::Mod => x.checked_rem(y),
     };
     value.filter(|&v| ty.in_range(v)).ok_or(())

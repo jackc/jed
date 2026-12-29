@@ -1,0 +1,329 @@
+//! Pure integer inputs to the same ordered window as typed callbacks.
+//! Operations run over selected rows, ahead of any accumulator changes.
+//! A checked fault leaves the entire window to the ordered SQL evaluator.
+use super::*;
+use pipeline::IntegerInput;
+
+const ROWS: usize = 256;
+const SLOTS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Column(usize, ScalarType),
+    Constant(Option<i64>),
+    Cast(usize, ScalarType),
+    Binary(ArithOp, usize, usize, ScalarType),
+}
+
+struct Output {
+    slot: usize,
+    units: i64,
+    // Only a non-trapping bound value is eligible as a default. Its
+    // conversion still costs work only where the first argument is NULL.
+    otherwise: Option<(Option<i64>, i64)>,
+}
+
+pub(in crate::executor::exec_scan) struct Program {
+    ops: Vec<Op>,
+    slots: Vec<Vec<Option<i64>>>,
+    outputs: Vec<Output>,
+    pub(super) selected: usize,
+    pub(in crate::executor::exec_scan) bound: i64,
+}
+
+struct Binder<'a> {
+    types: &'a [ColType],
+    params: &'a [Value],
+    remaining: usize,
+    units: i64,
+    ops: Vec<Op>,
+}
+
+impl Binder<'_> {
+    fn intern(&mut self, op: Op) -> usize {
+        // Identical trees, including each intermediate width, may share
+        // the work. The price of each occurrence is already included.
+        if let Some(i) = self.ops.iter().position(|&o| o == op) {
+            return i;
+        }
+        self.ops.push(op);
+        self.ops.len() - 1
+    }
+
+    fn bind(&mut self, e: &RExpr) -> Option<usize> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let op = match e {
+            RExpr::Arith {
+                op,
+                lhs,
+                rhs,
+                result,
+                ..
+            } if result.is_integer() => {
+                self.units += operator_cost(op.op_name());
+                Op::Binary(*op, self.bind(lhs)?, self.bind(rhs)?, *result)
+            }
+            RExpr::Neg {
+                operand, result, ..
+            } if result.is_integer() => {
+                self.units += operator_cost("neg");
+                Op::Binary(
+                    ArithOp::Sub,
+                    self.intern(Op::Constant(Some(0))),
+                    self.bind(operand)?,
+                    *result,
+                )
+            }
+            RExpr::Cast {
+                inner,
+                target,
+                to_entry: None,
+                ..
+            } if target.is_integer() => {
+                self.units += COSTS.operator_eval;
+                let source = self.bind(inner)?;
+                if let Op::Constant(value) = self.ops[source] {
+                    if value.is_some_and(|n| !target.in_range(n)) {
+                        return None;
+                    }
+                    return Some(source);
+                }
+                Op::Cast(source, *target)
+            }
+            RExpr::ConstNull => Op::Constant(None),
+            RExpr::Param(i) => Op::Constant(match self.params.get(*i)? {
+                Value::Null => None,
+                Value::Int(x) => Some(*x),
+                // A nominal parameter can escape via MIN/MAX or COALESCE.
+                // Retain its original value with the general evaluator.
+                _ => return None,
+            }),
+            _ => match IntegerInput::bind(e, self.types)? {
+                IntegerInput::Column(c, ty) => Op::Column(c, ty),
+                IntegerInput::Literal(x) => Op::Constant(Some(x)),
+            },
+        };
+        Some(self.intern(op))
+    }
+
+    fn operand(&mut self, e: &RExpr) -> Option<Output> {
+        self.units = 0;
+        if let RExpr::Coalesce {
+            args,
+            coerce_decimal: false,
+        } = e
+        {
+            let [first, other] = args.as_slice() else {
+                return None;
+            };
+            self.remaining = self.remaining.checked_sub(1)?;
+            let slot = self.bind(first)?;
+            let units = self.units;
+            let alt = self.bind(other)?;
+            let Op::Constant(x) = self.ops[alt] else {
+                return None;
+            };
+            let otherwise = Some((x, self.units - units));
+            return Some(Output {
+                slot,
+                units: units + COSTS.operator_eval,
+                otherwise,
+            });
+        }
+        let slot = self.bind(e)?;
+        Some(Output {
+            slot,
+            units: self.units,
+            otherwise: None,
+        })
+    }
+}
+
+impl Program {
+    pub(in crate::executor::exec_scan) fn bind(
+        specs: &[AggSpec],
+        types: &[ColType],
+        params: &[Value],
+        grouped: bool,
+    ) -> Option<Self> {
+        if specs.len() > SLOTS
+            || !specs.iter().any(|s| {
+                matches!(
+                    s.operand,
+                    Some(
+                        RExpr::Arith { .. }
+                            | RExpr::Neg { .. }
+                            | RExpr::Cast { .. }
+                            | RExpr::Coalesce { .. }
+                    )
+                )
+            })
+        {
+            return None;
+        }
+        let mut b = Binder {
+            types,
+            params,
+            remaining: SLOTS,
+            units: 0,
+            ops: vec![],
+        };
+        let mut outputs = Vec::new();
+        let mut bound = if grouped { COSTS.state_entry } else { 0 };
+        for s in specs {
+            let output = b.operand(s.operand.as_ref()?)?;
+            bound += output.units + output.otherwise.map_or(0, |x| x.1);
+            if matches!(s.plan, AggPlan::SumDecimal | AggPlan::Avg) {
+                bound += 9 * COSTS.decimal_work;
+            }
+            outputs.push(output);
+        }
+        if b.ops.len() > SLOTS {
+            return None;
+        }
+        let slots = b
+            .ops
+            .iter()
+            .map(|op| match op {
+                Op::Constant(x) => vec![*x; ROWS],
+                _ => vec![None; ROWS],
+            })
+            .collect();
+        Some(Self {
+            ops: b.ops,
+            slots,
+            outputs,
+            selected: 0,
+            bound,
+        })
+    }
+
+    pub(in crate::executor::exec_scan) fn prepare(
+        &mut self,
+        node: &Node,
+        span: std::ops::Range<usize>,
+        keep: Option<&[bool]>,
+        log: Option<&paths::PathLog>,
+    ) -> std::result::Result<(), ()> {
+        // Dense arithmetic over compact positions avoids evaluating rejected
+        // expressions and revisiting the mask at every operation.
+        let mut rows = [0u8; ROWS];
+        let n = if let Some(bits) = keep {
+            let mut n = 0;
+            for (j, &bit) in bits.iter().enumerate() {
+                rows[n] = j as u8;
+                n += usize::from(bit);
+            }
+            n
+        } else {
+            span.len()
+        };
+        self.selected = n;
+        let mut scratch = [0; ROWS];
+        for (i, &op) in self.ops.iter().enumerate() {
+            let (args, out) = self.slots.split_at_mut(i);
+            let dst = &mut out[0][..n];
+            match op {
+                Op::Constant(_) => (),
+                Op::Column(c, ty) => {
+                    let pos = |i| if keep.is_some() { rows[i] as usize } else { i };
+                    if let Some(p) = &node.packed
+                        && pipeline::selection::decode(
+                            p,
+                            c,
+                            span.clone(),
+                            &mut scratch[..span.len()],
+                            log,
+                        )
+                    {
+                        let wide = ty.class_body_width() == 8;
+                        for (j, x) in dst.iter_mut().enumerate() {
+                            let k = pos(j);
+                            let v = scratch[k];
+                            *x = (v != i64::MAX || wide && !node.col_is_null(span.start + k, c))
+                                .then_some(v);
+                        }
+                    } else {
+                        for (j, x) in dst.iter_mut().enumerate() {
+                            *x = node.integer_at(span.start + pos(j), c, ty);
+                        }
+                    }
+                }
+                Op::Cast(a, ty) => {
+                    dst.copy_from_slice(&args[a][..n]);
+                    if dst.iter().flatten().any(|&v| !ty.in_range(v)) {
+                        return Err(());
+                    }
+                }
+                Op::Binary(op, a, b, ty) => {
+                    let lhs = &args[a][..n];
+                    let rhs = &args[b][..n];
+                    for ((x, &l), &r) in dst.iter_mut().zip(lhs).zip(rhs) {
+                        *x = match (l, r) {
+                            (Some(l), Some(r)) => Some(pipeline::checked_integer(op, ty, l, r)?),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // The complete input expressions have succeeded. A checked i64 SUM
+    // still needs row order for possible errors. All other admitted
+    // accumulators can consume one compact lane at a time.
+    pub(super) fn reduce(&self, whole: &mut [Acc], tags: &[Option<HostEntry>]) -> Result<i64> {
+        let mut work = 0;
+        let mut compact = [0i64; ROWS];
+        for (si, (acc, out)) in whole.iter_mut().zip(&self.outputs).enumerate() {
+            work += self.selected as i64 * out.units;
+            let input = &self.slots[out.slot][..self.selected];
+            if let Acc::Count(count) = acc {
+                let present = input.iter().filter(|v| v.is_some()).count();
+                *count += present as i64;
+                if let Some((fallback, charge)) = out.otherwise {
+                    let missing = (self.selected - present) as i64;
+                    work += missing * charge;
+                    if fallback.is_some() {
+                        *count += missing;
+                    }
+                }
+                continue;
+            }
+            let mut n = 0;
+            for &value in input {
+                if let Some(x) = value.or_else(|| {
+                    let (fallback, charge) = out.otherwise?;
+                    work += charge;
+                    fallback
+                }) {
+                    compact[n] = x;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            let values = compact[..n].iter().copied();
+            if let Acc::MinMax { is_min, .. } = acc {
+                let x = if *is_min { values.min() } else { values.max() };
+                transition(acc, x.unwrap(), &mut work, None, tags, si)?;
+            } else {
+                work += host_batch::integers(acc, values)?;
+            }
+        }
+        Ok(work)
+    }
+
+    #[inline]
+    pub(super) fn read(&self, si: usize, j: usize, work: &mut i64) -> Option<i64> {
+        let o = &self.outputs[si];
+        *work += o.units;
+        self.slots[o.slot][j].or_else(|| {
+            let (v, price) = o.otherwise?;
+            *work += price;
+            v
+        })
+    }
+}

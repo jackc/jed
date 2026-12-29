@@ -168,6 +168,17 @@ with independent NULLs. Verify full typed coverage for these cases
 and their existing grouped and arithmetic counterparts. Measure the
 original suite separately so that new cases do not change the baseline.
 
+Measure ordinary aggregate expressions against the corresponding
+typed callbacks as well as against each query's previous timing.
+Record how much of each input reaches the typed or packed reduction
+without materializing rows. The arithmetic controls include explicit
+casts, branches on both sides of an operator, grouped and ungrouped
+folds, conditional inputs and extrema. `signed_remainder` combines
+a product over independently nullable operands with signed remainder
+and negation. Keep the original SQL and callback charges, including
+work on repeated expressions. Equivalent results can have different
+costs when they involve different operations.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

@@ -268,7 +268,7 @@ import {
   typeHasComposite,
 } from "./domain.ts";
 import { executionStopped, Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
-import { type FoldCharges, type FoldLane, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
+import { bindOrderedFold, type FoldCharges, type FoldLane, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
 import {
   classInteger,
   classKeyWidth,
@@ -36765,16 +36765,22 @@ export class Engine {
         const exprOps = laneEvaluatesExpressions(plan);
         const colTypes = store.columnTypes();
         const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env, colTypes) : null;
-        const selection = callbacks && plan.filter
-          ? bindFoldSelection(plan.filter, colTypes, params) : null;
         // An integer key owes only the possible insertion charge. More
         // general keys may perform variable-size work or call host code.
-        const charges = callbacks && (!span || selection) &&
-          (!grouped || (gset.keyCols.length === 1 && integerColumn(keyType) && !plan.groupExprs.length))
-          ? callbacks.bindCharges(plan.aggSpecs, selection?.cost ?? 0n, grouped) : undefined;
-        const reduction = !spillable && charges
-          ? callbacks!.bindReduction(plan.aggSpecs, colTypes, params, grouped ? keyCol : undefined)
-          : undefined;
+        const fixedKey = !grouped ||
+          (gset.keyCols.length === 1 && integerColumn(keyType) && !plan.groupExprs.length);
+        const ordinary = !callbacks && exprOps && !spillable && fixedKey;
+        const selectable = (callbacks || ordinary) && plan.filter
+          ? bindFoldSelection(plan.filter, colTypes, params) : null;
+        const key = grouped ? keyCol : undefined;
+        const filter = selectable?.cost ?? 0n;
+        const sql = ordinary && (!span || selectable)
+          ? bindOrderedFold(plan.aggSpecs, colTypes, params, key, filter) : undefined;
+        const selection = callbacks || sql ? selectable : null;
+        const charges = sql?.charges ?? (callbacks && fixedKey && (!span || selection)
+          ? callbacks.bindCharges(plan.aggSpecs, filter, grouped) : undefined);
+        const reduction = sql ?? (!spillable && charges
+          ? callbacks?.bindReduction(plan.aggSpecs, colTypes, params, key) : undefined);
         const foldEnv = callbacks ? { ...env, hostBatch: callbacks } : env;
         // A prefetched call already gathered every argument. Keep ordinary
         // scratch reads for unsupported expressions, misses and context users.
@@ -36985,7 +36991,7 @@ export class Engine {
               nextBatch = end;
               const size = end - i;
               if ((reduction.kind === "ordered" || safeLaneSums(whole, size)) &&
-                  reduction.fill(i, end, at!, env, meter, n.packed, selected)) {
+                  (!reduction.fill || reduction.fill(i, end, at!, env, meter, n.packed, selected))) {
                 const before = nsurv;
                 let used = size;
                 if (reduction.kind === "ordered") {
@@ -59031,12 +59037,12 @@ export function foldNumber(a: Acc, x: bigint | number | null, m: Meter, spec: Ag
     case "max": {
       // Only class-order integer extrema bind here. Retain a typed value
       // for the winner, including when this state is later spilled.
-      const n = BigInt(x);
       if (a.cur !== null) {
-        m.guard();
+        if (!charges?.active) m.guard();
         const cur = (a.cur as { int: bigint }).int;
-        if (a.plan === "min" ? cur <= n : cur >= n) return;
+        if (a.plan === "min" ? cur <= x : cur >= x) return;
       }
+      const n = BigInt(x);
       a.cur = spec.integerResult ? intEntryValue(spec.integerResult, n) : intValue(n);
       break;
     }

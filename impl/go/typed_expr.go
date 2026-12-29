@@ -27,11 +27,13 @@ type typedInput struct {
 type typedExpr struct {
 	text        *typedTextOp
 	branch      *typedBranch
+	multiplier  *integerMultiplier
 	slot        int
 	cost        int64 // per reached row, including both children
 	divisor     int64 // nonzero for same-width division or remainder proven safe at bind
 	result      scalarType
 	op          binaryOp
+	constant    bool // immutable, non-NULL integer for this execution
 	left, right *typedExpr
 }
 
@@ -172,7 +174,16 @@ func (p *typedExpressions) bindScalar(e *rExpr, types []colType, env *evalEnv) *
 		var v Value
 		var cost int64
 		var ok bool
-		if e.kind == reCast {
+		if e.kind == reCast && e.result.IsInteger() && e.castElem == nil && e.kreg == nil &&
+			(e.operand.kind == reConstInt || e.operand.kind == reParam) {
+			// Retain the per-use cast debit. A failing conversion stays
+			// under its original selection and error ordering.
+			v, cost, ok = constantOperand(e.operand, env)
+			if !ok || v.kind != ValInt || !e.result.InRange(v.num) {
+				return p.bindBranch(e, types, env)
+			}
+			cost += costs.OperatorEval
+		} else if e.kind == reCast {
 			v, cost, ok = floatOperandConstant(e, env)
 			if !ok {
 				return p.bindBranch(e, types, env)
@@ -189,6 +200,10 @@ func (p *typedExpressions) bindScalar(e *rExpr, types []colType, env *evalEnv) *
 			class = layoutBool
 		case ValInt:
 			class = layoutInt64
+			if e.kind == reCast {
+				layout, _ := e.result.layout()
+				class = layout.class
+			}
 		case ValHost:
 			if !v.hostIsInt() || !leafIntegerLayout(&colType{Scalar: v.hostType().carrier(), Host: v.hostType()}) {
 				return nil
@@ -204,6 +219,7 @@ func (p *typedExpressions) bindScalar(e *rExpr, types []colType, env *evalEnv) *
 		x := p.add(class)
 		if x != nil {
 			x.cost = cost
+			x.constant = layoutClasses[class].integer
 			c := &p.batch.columns[x.slot]
 			if v.kind == ValHost {
 				c.host = v.hostType()
@@ -234,21 +250,37 @@ func (p *typedExpressions) arithmetic(x *typedExpr, e *rExpr, types []colType, e
 			return nil
 		}
 		x.cost = operatorCost(e.op.catalogName()) + x.right.cost
-		// With a same-width numerator, only zero and -1 can trap.
-		// Literal and parameter slots are immutable for this execution.
-		if (e.op == opDiv || e.op == opMod) && layoutClasses[class].integer && e.result.isClass(class) &&
-			p.batch.columns[x.left.slot].class == class && (e.rhs.kind == reConstInt || e.rhs.kind == reParam) {
-			d := p.batch.columns[x.right.slot].integer(0)
-			if d != -1 && e.result.InRange(d) {
-				x.divisor = d
-			}
-		}
 	}
 	if x.left == nil || !p.compatible(x.left, class) {
 		return nil
 	}
 	x.cost += x.left.cost
+	p.bindFixedInteger(x, class)
 	return x
+}
+
+// Only commute a known present, infallible factor. Its cost remains
+// in the parent's fixed charge even when the other input is NULL.
+func (p *typedExpressions) bindFixedInteger(x *typedExpr, class layoutClass) {
+	if x.right == nil || !layoutClasses[class].integer || !x.result.isClass(class) {
+		return
+	}
+	if x.op == opMul && x.left.constant {
+		x.left, x.right = x.right, x.left
+	}
+	if !x.right.constant {
+		return
+	}
+	k := p.batch.columns[x.right.slot].integer(0)
+	switch x.op {
+	case opMul:
+		x.multiplier = bindMultiplier(k, x.result)
+	case opDiv, opMod:
+		// With a same-width numerator, only zero and -1 can trap.
+		if k != -1 && x.result.InRange(k) && p.batch.columns[x.left.slot].class == class {
+			x.divisor = k
+		}
+	}
 }
 
 func (p *typedExpressions) compatible(x *typedExpr, result layoutClass) bool {
@@ -456,6 +488,22 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 	if a == nil {
 		return nil
 	}
+	if x.multiplier != nil {
+		out.nulls = a.nulls
+		var ok bool
+		switch out.class {
+		case layoutInt16:
+			ok = multiplyColumn(out.i16, a, x.multiplier, active)
+		case layoutInt32:
+			ok = multiplyColumn(out.i32, a, x.multiplier, active)
+		case layoutInt64:
+			ok = multiplyColumn(out.i64, a, x.multiplier, active)
+		}
+		if !ok {
+			return nil
+		}
+		return out
+	}
 	if x.divisor != 0 {
 		out.nulls = a.nulls
 		switch out.class {
@@ -542,6 +590,54 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 		}
 	}
 	return out
+}
+
+// The inverse image of the result range is a single interval. Division
+// truncates toward zero, giving the two inclusive bounds. Avoid MIN/-1.
+type integerMultiplier struct {
+	factor, low int64
+	span        uint64
+}
+
+func bindMultiplier(k int64, result scalarType) *integerMultiplier {
+	lo, hi := result.Min(), result.Max()
+	switch {
+	case k == 0:
+		lo, hi = math.MinInt64, math.MaxInt64
+	case k == -1 && lo == math.MinInt64:
+		lo = -hi
+	case k > 0:
+		lo, hi = lo/k, hi/k
+	default:
+		lo, hi = hi/k, lo/k
+	}
+	return &integerMultiplier{k, lo, uint64(hi - lo)}
+}
+
+func multiplyColumn[T int16 | int32 | int64](out []T, in *batchColumn, m *integerMultiplier, active *[4]uint64) bool {
+	for j, word := range active {
+		live := word &^ binary.BigEndian.Uint64(in.nulls[8*j:])
+		if live == math.MaxUint64 {
+			dst := out[j*64 : j*64+64]
+			for i := range dst {
+				x := in.integer(j*64 + i)
+				if uint64(x-m.low) > m.span {
+					return false
+				}
+				dst[i] = T(x * m.factor)
+			}
+			continue
+		}
+		for ; live != 0; live &= live - 1 {
+			i := 64*j + 63 - bits.TrailingZeros64(live)
+			x := in.integer(i)
+			if uint64(x-m.low) > m.span {
+				return false
+			}
+			out[i] = T(x * m.factor)
+		}
+	}
+	return true
 }
 
 // Keep the division in the input width. Costs are charged with the

@@ -106,7 +106,10 @@ impl FoldWindow<'_> {
 
 /// The exact transition used for stored columns also tracks the
 /// decimal work of every running prefix in compact input order.
-fn integers(acc: &mut Acc, values: impl ExactSizeIterator<Item = i64>) -> Result<i64> {
+pub(in crate::executor) fn integers(
+    acc: &mut Acc,
+    values: impl ExactSizeIterator<Item = i64>,
+) -> Result<i64> {
     let n = values.len() as i64;
     let (sum, present) = match acc {
         Acc::SumInt { sum, seen } => {

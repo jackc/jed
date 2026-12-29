@@ -90,6 +90,7 @@ func (w *hostFoldWindow) expression(x *hostFoldExpr, types []colType, env *evalE
 		if e.right == nil {
 			return nil
 		}
+		w.bindFixedInteger(e, layout.class)
 	}
 	return e
 }

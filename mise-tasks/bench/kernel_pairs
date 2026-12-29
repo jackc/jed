@@ -95,6 +95,11 @@ lanes = {
   "narrow" => ["sum(-k)", "sum(lane_ord(short_key))"],
   "non_strict" => ["sum(coalesce(v,0::i64))::i64", "ksum(ord_or_zero(o))::i64"],
   "ratio" => ["sum(x::f64/y)::i64", "sum(lane_ratio(x,y))::i64"],
+  # Signed dividends and two independent NULL maps. Apply the same
+  # checked arithmetic to a stored product and a typed callback result.
+  "signed_remainder" => ["v*w", "lane_scale(v,w)"].map do |x|
+    "sum(-((#{x})%97))::i64 FROM s WHERE k<47"
+  end,
   "label" => ["sum(k) FROM s GROUP BY l", "sum(k) FROM s GROUP BY lane_tag(l,b)"]
 }
 lane_setup = [
@@ -169,8 +174,8 @@ BenchRun.lock do
       sql = cases.find { |c| c["name"] == name }.fetch("sql")
       kind = sql.include?("GROUP BY") ? "group" : "aggregate"
       # Computed group keys are separate from typed aggregate operands.
-      typed_operand = (callbacks.key?(family) && i == 3 && family != "computed") ||
-                      (lanes.key?(family) && i == 1 && family != "label")
+      paired_operand = (callbacks.key?(family) && family != "computed" && [0, 3].include?(i)) ||
+                       (lanes.key?(family) && family != "label")
       rows.select { |r| r["bench"] == name }.each do |r|
         checksum ||= r["checksum"]
         abort "#{name} answer mismatch" unless r["checksum"] == checksum
@@ -179,10 +184,14 @@ BenchRun.lock do
         labels = events.map(&:first)
         # Both an empty output lane and a compact lane still account
         # for every input. A label alone would miss a partial fallback.
-        if typed_operand
-          typed = events.find { |event| event.first == "#{kind}/typed" }
-          unless typed && typed[2, 2] == [4096, 0] && !labels.include?("#{kind}/column")
-            abort "#{name} lost the typed #{kind} window on #{r["lang"]}"
+        if paired_operand
+          # SQL can also reduce the expression directly on packed data.
+          allowed = ["#{kind}/typed"]
+          allowed << "#{kind}/packed" if i.zero?
+          folds = events.select { |event| event.first.start_with?("#{kind}/") }
+          unless folds.all? { |event| allowed.include?(event.first) && event[3] == 0 } &&
+                 folds.sum { |event| event[2] } == 4096
+            abort "#{name} lost the direct #{kind} window on #{r["lang"]}: #{folds.inspect}"
           end
         end
         if families.key?(family) && labels.sort != samples.fetch(control).first.last.map(&:first).sort

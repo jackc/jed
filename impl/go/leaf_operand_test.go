@@ -6,6 +6,82 @@ import (
 	"testing"
 )
 
+// The parameter is rebound on each execution. Compare both sides of
+// the multiplier's precomputed interval with scalar overflow checks,
+// including the last slot of a full word and a sparse tail.
+func TestLeafTypedFixedInteger(t *testing.T) {
+	for _, ty := range []scalarType{scalarInt16, scalarInt32, scalarInt64} {
+		types := []colType{{Scalar: ty}}
+		arg := &rExpr{kind: reCast, result: ty, operand: &rExpr{kind: reParam}}
+		column := &rExpr{kind: reColumn}
+		expr := &rExpr{kind: reArith, op: opMul, result: ty, lhs: arg, rhs: column}
+		for _, k := range []int64{ty.Min(), -79, -2, -1, 0, 1, 3, 89, ty.Max()} {
+			var p typedExpressions
+			x := p.bind(expr, types, &evalEnv{params: []Value{IntValue(k)}})
+			if x == nil || x.multiplier == nil || x.multiplier.factor != k ||
+				x.cost != costs.OperatorEval+operatorCost(opMul.catalogName()) {
+				t.Fatalf("failed to bind checked product by %d at width %v", k, ty)
+			}
+			c := &p.batch.columns[x.left.slot]
+			lo := x.multiplier.low
+			hi := lo + int64(x.multiplier.span)
+			for _, n := range []int64{ty.Min(), lo - 1, lo, 0, hi, hi + 1, ty.Max()} {
+				if !ty.InRange(n) {
+					continue
+				}
+				want, err := checkedInteger(opMul, n, k, ty)
+				for _, i := range []int{63, 67} {
+					c.put(i, IntValue(n))
+					var mask [4]uint64
+					selectionWords(&mask, nil, 68, false)
+					got := x.eval(&p.batch, &mask)
+					if (got == nil) != (err != nil) || got != nil && got.integer(i) != want {
+						t.Fatalf("%d * %d at width %v, slot %d: expected %d, %v", n, k, ty, i, want, err)
+					}
+					mask[i/64] &^= uint64(1) << (63 - i%64)
+					if x.eval(&p.batch, &mask) == nil {
+						t.Fatal("rejected row raised overflow")
+					}
+					c.put(i, NullValue())
+					selectionWords(&mask, nil, 68, false)
+					if out := x.eval(&p.batch, &mask); out == nil || !out.missing(i) {
+						t.Fatal("lost NULL or evaluated its stale payload")
+					}
+					c.nulls[i/8] = 0
+					c.put(i, IntValue(0))
+				}
+			}
+		}
+	}
+}
+
+// The fixed operands sit below arithmetic nodes after resolution.
+// Check that both casts are hoisted and charged on each selected row.
+func TestLeafTypedFixedCast(t *testing.T) {
+	s := laneSession(t, "", []string{"CREATE TABLE r (p i32)"})
+	db := s.engine
+	stmt, err := db.parse("SELECT count((p*37::i64)%11::i64) FROM r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := db.planSelect(stmt.Select, nil, nil, &paramTypes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fold, ok := compileRangeFold(plan, []colType{{Scalar: scalarInt32}}, nil, &evalEnv{exec: db})
+	if !ok || fold.operands == nil || len(fold.operands.roots) != 1 {
+		t.Fatal("expected a typed operand")
+	}
+	x := fold.operands.roots[0].expr
+	if x.divisor != 11 || x.left.multiplier == nil || x.left.multiplier.factor != 37 {
+		t.Fatal("did not bind both integer constants")
+	}
+	want := 2*costs.OperatorEval + operatorCost(opMul.catalogName()) + operatorCost(opMod.catalogName())
+	if fold.operands.charge != want {
+		t.Fatalf("charge per input %d, want %d", fold.operands.charge, want)
+	}
+}
+
 // Use separately resolved aggregate calls to verify that a real query binds
 // one product, keeps the original plan intact and charges all four uses.
 func TestLeafMultiOperandPreflight(t *testing.T) {

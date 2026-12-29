@@ -181,6 +181,10 @@ test("path capture preserves packed execution, plans, charges and results", () =
     const plan = db.session({ ...limits, capturePlan: true });
     const paths = db.session({ ...limits, capturePaths: true });
     const both = db.session({ ...limits, capturePaths: true, capturePlan: true });
+    const expressions = [
+      "SELECT sum(-((id*65537::i64)%257::i64)),min(v*flag-(id*3)),max(coalesce(v,1/(id-1))) FROM t WHERE flag<9",
+      "SELECT v,count((id*3::i64)%5::i64),sum((v*3::i64)%7::i64-(id*flag)%47) FROM t WHERE flag<9 GROUP BY v ORDER BY v",
+    ];
     const groupedReaders = [
       "WITH c AS MATERIALIZED (SELECT v,flag FROM t) SELECT v/4 AS k,count(*),sum(flag) FROM c GROUP BY v/4 HAVING sum(flag)>0 ORDER BY k",
       "WITH c AS MATERIALIZED (SELECT id,v*flag AS v FROM t ORDER BY id LIMIT 800 OFFSET 120) SELECT (id%257)*4096 AS k,count(*),sum(v+id) FROM c WHERE v>=0 GROUP BY 1 ORDER BY 1",
@@ -191,6 +195,7 @@ test("path capture preserves packed execution, plans, charges and results", () =
     ];
     for (const sql of [
       ...groupedReaders,
+      ...expressions,
       "SELECT count(*), sum(v) FROM t WHERE v>=0",
       "SELECT v,count(*) FROM t GROUP BY v ORDER BY v",
       "SELECT v/4,count(*),sum(v) FROM t GROUP BY v/4 ORDER BY v/4",
@@ -233,6 +238,24 @@ test("path capture preserves packed execution, plans, charges and results", () =
         assert.equal(packed?.rows, 1000n);
         assert.equal(packed?.materializedRows, 0n);
         assert.ok(captured.paths.some((p) => p.path === "decode/integer" && p.decodedBytes > 0n));
+      }
+      if (expressions.includes(sql)) {
+        const grouped = sql === expressions[1];
+        const kind = grouped ? "group" : "aggregate";
+        const typed = captured.paths.find((p) => p.path === kind + "/typed");
+        assert.equal(typed?.rows, 1000n, sql);
+        assert.equal(typed.materializedRows, 0n, sql);
+        const ordinary = db.session({ ...limits, capturePlan: true, capturePaths: true });
+        try {
+          if (grouped) ordinary.setWorkMem(1);
+          else laneCeiling.off = true;
+          const alt = observe(ordinary);
+          if (grouped) assert.ok(alt.paths.some((p) => p.path === "group/column" && p.rows > 0n));
+          assert.deepEqual({ ...alt, paths: [] }, base, sql);
+        } finally {
+          laneCeiling.off = false;
+          ordinary.close();
+        }
       }
       if (groupedReaders.includes(sql)) {
         const typed = captured.paths.find((p) => p.path === "group/typed");

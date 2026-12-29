@@ -473,6 +473,38 @@ whole expression can decline before its first charge or consumption.
 Use the same rules for whole-table and resident grouped accumulators.
 Keep checked materialization where required for spill.
 
+**Ordinary aggregate expressions.** Eligibility for a bounded numeric
+window depends on the resolved operations and the inputs they require.
+An expression with only columns and constants can use the same
+selection and accumulator machinery as one containing typed calls.
+A [registered engine kernel](builtin-registration.md) and its SQL
+spelling keep the same opportunities. A core can retain a more direct
+packed reduction where it already applies.
+
+An implementation may bind constants and safe integer casts once per execution.
+Retain the charge of each cast and operation on every active input,
+including repeated subexpressions. Check each intermediate width
+before its parent, including under COUNT and before division or
+remainder. Apply [integer division and remainder](types.md#3-integer-overflow-trap)
+with the resolved sign and width. A checked multiplication by a fixed
+factor may test a precomputed interval of legal inputs. Never narrow
+a wide operand through a rounded representation.
+
+For a widening float cast, read the source at its stored width and
+convert the value before the enclosing operation. A mixed-width
+operator already widens its input. Only an explicit cast node carries
+the additional charge ([float.md §2](float.md)). Keep the widened
+result separate from any use of the original bits.
+
+For eager arithmetic, evaluate both branches even if the first gives
+NULL. Evaluate a conditional alternative only on the positions reaching
+it. A constant whose evaluation could fail cannot raise an error at
+binding time. Preserve the error order of the selected inputs, the
+[scan checkpoints and attribution](cost.md#61-the-columnar-lanes-under-a-ceiling),
+and the ordinary admission and spill decisions. Keep the tree and
+scratch bounded as in [memory.md](memory.md). Record the input range
+under the typed or packed consumer that actually ran it.
+
 **Grouped and composed windows.** A bounded consumer may combine the
 selection, typed calls, integer arithmetic and accumulator transitions
 without visiting the general expression evaluator. Bind the operator

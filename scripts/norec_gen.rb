@@ -9458,6 +9458,24 @@ def gen_host_fold(seed)
   # Stop on either side of a scan checkpoint. Compare a combined debit
   # over non-null inputs to a separate aggregate FILTER and plain SQL.
   stop = [255, 256, 257, 511, 512, 513, 819].sample(random: rng)
+  # Reordering the operands of a product must not lose an intermediate
+  # width, change the sign of a remainder, or skip a selected NULL.
+  # Ruby % rounds toward the divisor. SQL truncates toward zero.
+  factor = [-997, -1, 0, 1, 997].sample(random: rng)
+  divisor = [-97, -1, 1, 97].sample(random: rng)
+  rem = ->(x) { x.negative? ? -(x.abs % divisor.abs) : x % divisor.abs }
+  terms = rows.take(stop).filter_map do |id, k, v, *|
+    rem.call(v * k) - rem.call(id * factor) if v && k
+  end
+  answers = [terms.size, terms.sum, terms.min, terms.max].map(&:to_s)
+  ["v*k", "k*v", "lane_scale(v,k)"].each_with_index do |product, i|
+    expr = "((#{product})%((#{divisor})::i64)) - ((id*(#{factor})::i64)%((#{divisor})::i64))"
+    aggs = %w[count sum min max].map do |fn|
+      "#{fn}(#{expr})" + (i == 1 ? " FILTER (WHERE TRUE)" : "")
+    end
+    out << "# max_cost: 100000" << "# max_query_memory_bytes: 1048576"
+    q(out, "ITII", "SELECT #{aggs.join(',')} FROM t WHERE id<#{stop}", answers)
+  end
   # Revisit small signed keys and sparse wide keys, including NULL.
   # The two lanes compact differently. An empty sum still makes a group.
   %w[k v].each_with_index do |key, j|
@@ -9706,9 +9724,12 @@ def gen_leaf_float_operand(seed)
       vs.unshift(k) if grouped
       vs.map { |v| v.nil? ? "NULL" : v.to_s }
     end
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    # Explicit widening on either side has the same value as implicit
+    # promotion. Keep the original single-width inputs live too.
+    [["", "a+y", "x-b"], ["", "a::f64+y", "x-b::f64"],
+     [" FILTER (WHERE TRUE)", "a::f64+y", "x-b::f64"]].each do |filter, plus, minus|
       sql = "SELECT #{grouped ? 'k, ' : ''}count(*)#{filter}, count(a*b), sum(a*b), " \
-            "sum(x/y), min(a+y), max(x-b) FROM t WHERE y<>0 AND (a<0 OR x>0)"
+            "sum(x/y), min(#{plus}), max(#{minus}) FROM t WHERE y<>0 AND (a<0 OR x>0)"
       sql += " GROUP BY k ORDER BY k" if grouped
       q(out, grouped ? "IIIRRRR" : "IIRRRR", sql, expected)
     end
