@@ -137,6 +137,12 @@ module JedNative
     # (an enclosing level of its filter), unless `hash_keys` joins the whole
     # target to the source on `on`; `unmatched` is the scan NOT MATCHED BY
     # SOURCE needs.
-    MutationPlan = Struct.new(:statement, :kind, :name, :detail, :source, :defaults, :target, :on, :hash_keys, :unmatched, keyword_init: true)
+    #
+    # `assignments` holds an UPDATE's or an ON CONFLICT DO UPDATE's writes as
+    # [column, expression] and `conflict_filter` the latter's WHERE, over the
+    # target row, then EXCLUDED. `returning` reads the slots of
+    # `returning_scope`: the current row, then the OLD and NEW rows it names.
+    MutationPlan = Struct.new(:statement, :kind, :name, :detail, :source, :defaults, :target, :on, :hash_keys, :unmatched,
+                              :assignments, :conflict_filter, :returning, :returning_scope, :returning_columns, keyword_init: true)
   end
 end

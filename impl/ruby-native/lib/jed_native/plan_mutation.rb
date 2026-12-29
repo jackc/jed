@@ -28,8 +28,16 @@ module JedNative
       scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name])
       filter = statement[:where] && compile_filter(statement[:where], scope)
       read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
+      assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
       QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
-                                  detail: statement[:kind] == :update ? "sets=#{statement[:assignments].length}" : '')
+                                  detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
+    end
+
+    def plan_assignments(stored, assignments, scope) = @engine.send(:resolve_assignments, stored, assignments, scope)
+
+    def plan_returning(statement, stored)
+      scope, expressions, columns = @engine.send(:mutation_returning, statement, stored, statement[:kind])
+      { returning: expressions, returning_scope: scope, returning_columns: columns }
     end
 
     # How a write reads its target. A partial index may serve an unbounded scan.
@@ -53,8 +61,16 @@ module JedNative
         QueryPlan::ValuesPlan.new(statement: statement, rows: rows, columns: [])
       end
       conflict = statement[:on_conflict]
+      if conflict
+        stored = table.stored
+        scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name]) +
+                @engine.send(:table_columns, stored, 'excluded').map { |column| column.merge(qualified_only: true) }
+        assignments = plan_assignments(stored, conflict[:assignments] || [], scope)
+        filter = conflict[:where] && compile(conflict[:where], scope)
+      end
       QueryPlan::MutationPlan.new(statement: statement, kind: :insert, name: name, source: source, defaults: defaults,
-                                  detail: conflict ? "on conflict do #{conflict[:action]}" : '')
+                                  detail: conflict ? "on conflict do #{conflict[:action]}" : '',
+                                  assignments: assignments, conflict_filter: filter, **plan_returning(statement, table.stored))
     end
 
     def plan_merge(original)
