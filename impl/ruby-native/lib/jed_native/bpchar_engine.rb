@@ -8,8 +8,8 @@ module JedNative
       return super unless column[:type] == 'bpchar'
 
       source_type = source&.type || Types.infer(value)
-      if value.is_a?(String) && %w[text bpchar unknown].include?(Types.base(source_type))
-        value = Bpchar.new(value) unless value.is_a?(Bpchar)
+      if %w[text bpchar unknown].include?(source_type)
+        value = Bpchar.new(value) if value.is_a?(String)
         source = nil
       end
       mod = column[:type_mod] || column[:typmod]
@@ -46,6 +46,14 @@ module JedNative
       case expression.kind
       when :binary then bpchar_binary(expression)
       when :in then bpchar_in(expression)
+      when :quantified, :width_bucket_array
+        # a bare ARRAY of string literals reads as the bpchar operand's type (array-functions.md
+        # §11.5 item 15); any other text array compares with it as text (bpchar.md §5)
+        left, right = expression.args
+        written = node[:kind] == :quantified ? node[:right] : node[:args].last
+        if left.type == 'bpchar' && written[:kind] == :array && right.kind == :array && !right.args.empty? && right.args.all? { |arg| site_bare_literal?(arg) }
+          expression.args = [left, Expression.new(kind: :cast, type: 'bpchar[]', args: [right])]
+        end
       when :call
         if expression.value == 'nullif'
           bpchar_nullif(expression)
@@ -84,7 +92,7 @@ module JedNative
     private
 
     def bpchar_literal_node?(node)
-      node.is_a?(Hash) && node[:kind] == :literal && node[:untyped] && node[:value].is_a?(String)
+      Types.untyped_string?(node)
     end
 
     def bpchar_literal_cast(node) = { kind: :cast, expr: node, type: 'bpchar', type_mod: nil }

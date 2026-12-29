@@ -33,7 +33,7 @@ module JedNative
         CollatedBpchar.new(value, label)
       elsif value.is_a?(ArrayValue) && value.element_type == 'bpchar'
         ArrayValue.new(value.map { |item| item && CollatedBpchar.new(item, label) }, element_type: 'bpchar', dimensions: value.dimensions, lower_bounds: value.lower_bounds)
-      elsif value.is_a?(String) && !value.is_a?(Bytea) && !value.is_a?(UUID)
+      elsif value.is_a?(String) && !value.is_a?(Bytea) && !value.is_a?(UUID) && !value.is_a?(EnumValue)
         CollatedText.new(value, label)
       elsif value.is_a?(ArrayValue) && value.element_type == 'text'
         ArrayValue.new(value.map { |item| item && CollatedText.new(item, label) }, element_type: 'text', dimensions: value.dimensions, lower_bounds: value.lower_bounds)
@@ -214,6 +214,8 @@ module JedNative
 
     def collation_points(value)
       return value.length if value.is_a?(String)
+      # A bpchar's sort key is built from its stripped text (bpchar.md §4).
+      return value.stripped.length if value.is_a?(Bpchar)
       return value.sum { |item| collation_points(item) } if value.is_a?(Array)
       0
     end

@@ -25,7 +25,7 @@ module JedNative
     end
 
     def evaluate(expression, row, group = nil)
-      if expression.kind == :binary && OPERATORS.include?(expression.value) && expression.args.any? { |arg| %w[decimal text bytea].include?(Types.base(arg.type)) }
+      if expression.kind == :binary && OPERATORS.include?(expression.value) && expression.args.any? { |arg| %w[decimal text bpchar bytea].include?(Types.base(arg.type)) }
         charge_checked
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         scalar_work(expression.value, left, right)
@@ -35,7 +35,7 @@ module JedNative
     end
 
     def scalar_work(operator, left, right)
-      return if left.nil? || right.nil?
+      return if left.nil? || right.nil? || left.is_a?(EnumValue) || left.is_a?(UUID)
       if (left.is_a?(Decimal) || right.is_a?(Decimal)) && [left, right].all? { |value| value.is_a?(Decimal) || value.is_a?(Integer) }
         left, right = Decimal.parse(left), Decimal.parse(right)
         return if %w[/ %].include?(operator) && right.zero?
@@ -53,6 +53,11 @@ module JedNative
         else [groups.call(aligned_first), groups.call(aligned_second)].max
         end
         charge_checked(units - 1) if units > 1
+      elsif operator.start_with?('is ')
+        # IS [NOT] DISTINCT FROM charges no varlen_compare (cost.md).
+      elsif left.is_a?(Bpchar) && right.is_a?(Bpchar)
+        # As the texts it compares, whose padding is stripped (bpchar.md §11).
+        scalar_work(operator, left.stripped, right.stripped)
       elsif Resolution::COMPARISONS.include?(operator) && left.is_a?(String) && right.is_a?(String)
         length = [left.is_a?(Bytea) ? left.bytesize : left.length, right.is_a?(Bytea) ? right.bytesize : right.length].min
         charge_checked(length - 1) if length > 1
@@ -68,8 +73,10 @@ module JedNative
   # group's first non-NULL input as GREATEST/LEAST do (cost.md "Aggregate folds").
   module MinMaxFoldWork
     def minmax_fold_work(running, value)
-      running, value = Bpchar.as_text(running), Bpchar.as_text(value) if running.is_a?(Bpchar)
-      return unless running.is_a?(String) && value.is_a?(String) && !running.is_a?(UUID) && !value.is_a?(UUID)
+      if running.is_a?(Bpchar) && value.is_a?(Bpchar)
+        running, value = Bpchar.as_text(running), Bpchar.as_text(value)
+      end
+      return unless running.is_a?(String) && value.is_a?(String) && !running.is_a?(EnumValue) && !running.is_a?(UUID)
       label = CollationRules.combine([CollationRules.label(running), CollationRules.label(value)])
       if label&.table
         charge_checked(collation_comparison_points(running, value))

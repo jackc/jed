@@ -10,7 +10,7 @@ module JedNative
     # One sort-key value: collate per code point for a collated text or text[]
     # key, otherwise sort_key per payload byte.
     def charge_sort_key(value)
-      units = if (value.is_a?(String) || value.is_a?(Array)) && (label = CollationRules.label(value)) && label.table && !label.conflict
+      units = if (value.is_a?(String) || value.is_a?(Bpchar) || value.is_a?(Array)) && (label = CollationRules.label(value)) && label.table && !label.conflict
         collation_points(value)
       else
         LogicalMemory.payload(value)
