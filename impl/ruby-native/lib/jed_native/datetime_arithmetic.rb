@@ -44,13 +44,13 @@ module JedNative
       super
     end
 
-    def shift_zoned_timestamp(left, right, sign = 1)
+    def shift_zoned_timestamp(left, right, sign = 1, zone: nil)
       return left if left.micros.is_a?(Float)
       instant = left.micros
       [[:months, right.months], [:days, right.days]].each do |field, amount|
         next if amount.zero?
         charge_checked
-        zone = resolve_timezone
+        zone ||= resolve_timezone
         wall = TimestampValue.new(zone.instant_to_local(instant))
         step = IntervalValue.new(field == :months ? amount : 0, field == :days ? amount : 0, 0)
         wall = Types.datetime_binary(sign == 1 ? '+' : '-', wall, step)

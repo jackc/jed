@@ -106,28 +106,12 @@ module JedNative
             count = [count, limit + offset.to_i].min if limit
           end
         elsif call[:name] == 'generate_series'
-          first, last, step = args.map { |arg| plan_constant(arg) }
-          step ||= 1
-          values = [first, last, step]
-          if values.any? { |value| value.is_a?(Decimal) } && values.all? { |value| value.is_a?(Decimal) || value.is_a?(Integer) }
-            # The numeric overload at the largest scale: the integer rule over
-            # the unscaled values when each fits i64 (estimator.md §7.2).
-            decimals = values.map { |value| Decimal.parse(value) }
-            scale = decimals.map(&:scale).max
-            first, last, step = decimals.map { |value| value.coefficient * 10**(scale - value.scale) }
-            if [first, last, step].all? { |value| value.between?(-(1 << 63), (1 << 63) - 1) }
-              raise Error.new('22023', 'series step cannot be zero') if step.zero?
-              count = (last - first) * step < 0 ? 0 : (last - first) / step + 1
-            end
-          elsif values.all? { |value| value.is_a?(Integer) }
-            raise Error.new('22023', 'series step cannot be zero') if step.zero?
-            count = (last - first) * step < 0 ? 0 : (last - first) / step + 1
-          elsif first.nil? || last.nil? || step.nil?
-            count = 0
-          end
+          bounds = args.map { |arg| plan_constant(arg) }
+          bounds << 1 if bounds.length == 2
+          count = (SeriesForms.estimate(bounds) if bounds.length == 3) || count
         end
         work = args.sum { |arg| expression_work(arg) } + (sig ? count * sig.cost : (call[:name] == 'generate_series' ? 0 : 1))
-        plan_node("SRF #{call[:name]}", '-', count, count + work)
+        plan_node("SRF #{call[:name]}", '-', count, [count + work, QueryPlans::MAX_ESTIMATE].min)
       when :table
         name = source[:name]
         if introspection_relation?(name)

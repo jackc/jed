@@ -116,6 +116,14 @@ module JedNative
       @native_select_plans&.clear if timezone != name
       @timezone = name.dup.freeze
     end
+    # A zone a statement names, whose error quotes it (22023).
+    def named_timezone(name)
+      resolve_timezone(name)
+    rescue Error => error
+      raise unless error.sqlstate == '22023'
+      raise Error.new('22023', "time zone \"#{name}\" not recognized")
+    end
+
     def resolve_timezone(name = nil)
       name ||= timezone
       @environment ||= Environment.new

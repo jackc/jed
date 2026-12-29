@@ -943,36 +943,10 @@ module JedNative
       when :function, :call, :srf
         call = source[:expr] || source[:call] || source
         name = call[:name]
-        if %w[generate_series unnest].include?(name)
-          compiled = (call[:args] || []).map { |a| compile(a, []) }
-          args = compiled.map { |expression| evaluate(expression, []) }
-        end
+        args = (call[:args] || []).map { |a| evaluate(compile(a, []), []) } if name == 'unnest'
         case name
         when 'generate_series'
-          types = compiled.map(&:type)
-          raise Error.new('42883', 'function generate_series does not exist for float arguments') if types.any? { |type| %w[f32 f64].include?(type) || host_scalar_type?(type) }
-          numeric = types.include?('decimal')
-          first, last, step = numeric ? args.map { |value| value.nil? ? nil : cast_value(value, 'decimal') } : args
-          step = (numeric ? cast_value(1, 'decimal') : 1) if args.length < 3
-          raise Error.new('22023', 'zero series step') if step && step.zero?
-          rows = []
-          memory_owner = query_memory_owner if @query_memory
-          unless first.nil? || last.nil? || step.nil?
-            # The numeric overload (functions.md §10): each element is the
-            # previous plus step; the bound compare and the add charge
-            # decimal_work (cost.md §3).
-            loop do
-              scalar_work(step.positive? ? '<=' : '>=', first, last) if numeric
-              break unless step.positive? ? Types.compare(first, last) <= 0 : Types.compare(first, last) >= 0
-              charge
-              query_memory_add_row(memory_owner, [first]) if @query_memory
-              rows << [first]
-              scalar_work('+', first, step) if numeric
-              first = numeric ? Types.binary('+', first, step, type: 'decimal') : first + step
-            end
-          end
-          rel = Relation.new(columns: [{ name: name, type: Functions.series_type(types) }], rows: rows)
-          query_memory_attach(rel, memory_owner) if @query_memory
+          rel = generate_series(call)
         when 'unnest'
           raise Error.new('42883', 'unnest requires an array') if args.empty?
           values = args.first

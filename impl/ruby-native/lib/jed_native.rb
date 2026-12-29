@@ -88,6 +88,8 @@ require_relative 'jed_native/array_semantics'
 require_relative 'jed_native/function_resolution'
 require_relative 'jed_native/arg_coercion'
 require_relative 'jed_native/scalar_edges'
+require_relative 'jed_native/generate_series'
+JedNative::Engine.prepend(JedNative::GenerateSeries)
 require_relative 'jed_native/capabilities'
 require_relative 'jed_native/filter_predicates'
 require_relative 'jed_native/sorted_select'
