@@ -19,7 +19,6 @@ module JedNative
       @root = (codec.select_meta(image, page_size)[:root_page] rescue FileFormat::ROOT_PAGE)
       @page_count.times { |page| @pages[page] = image.byteslice(page * page_size, page_size) }
       @free = state ? state.fetch(:free_pages, []) : []
-      @live_pages = state ? state.fetch(:live_pages) : Set[2]
       @last_written = []
       @live_at_compaction = @page_count - @free.length
       reader = codec.reader
@@ -28,12 +27,13 @@ module JedNative
       @page_ids, @overflow_ids = {}.compare_by_identity, {}.compare_by_identity
       @version = state&.dig(:meta, :txid) || 0
       @state = state || { tables: [], types: [], sequences: [], views: [], collations: [] }
+      @live = live_pages.count
     end
 
     def prepare(state, limit: 0, stages_rows: -> { true })
       plan = build(state)
       unless fits?(plan, limit)
-        reached = @live_pages.to_set | @last_written.to_set
+        reached = live_pages.to_set | @last_written.to_set
         free = reuse_allowed? ? (2...@page_count).reject { |page| reached.include?(page) } : @free
         if free.length > @free.length
           @free = free
@@ -53,23 +53,25 @@ module JedNative
       @pages.merge!(plan.pages.pages)
       @page_count, @free = plan.pages.page_count, plan.allocator.remaining
       @root = plan.root
-      @live_pages, @last_written = plan.all_live_pages, plan.pages.pages.keys
-      @page_ids, @overflow_ids = plan.adopt, plan.overflow_ids
+      @live, @last_written = plan.live, plan.pages.pages.keys
+      plan.adopt(@page_ids, @overflow_ids)
       @catalog = { tree: plan.catalog_tree, entries: plan.catalog_entries }
       @state = state
       @version += 1
       unlisted = @page_count - @free.length
       if reuse_allowed? && unlisted > FreeListPlan::COMPACT_MIN_PAGES && unlisted > FreeListPlan::COMPACT_GROWTH * @live_at_compaction
-        reached = @live_pages.to_set | @last_written.to_set
+        reached = live_pages.to_set | @last_written.to_set
         @free = (2...@page_count).reject { |page| reached.include?(page) }
         @live_at_compaction = reached.length
       end
     end
 
+    def live_pages = LivePages.new(@state[:tables], @catalog[:tree], page_ids: @page_ids, overflow_ids: @overflow_ids)
+
     private
 
     def build(state)
-      CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, reuse_allowed? ? @free : []), page_ids: @page_ids, overflow_ids: @overflow_ids, catalog: @catalog)
+      CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, reuse_allowed? ? @free : []), page_ids: @page_ids, overflow_ids: @overflow_ids, catalog: @catalog, committed: [live_pages, @live])
     end
 
     def reuse_allowed? = !@reuse_allowed_provider || @reuse_allowed_provider.call

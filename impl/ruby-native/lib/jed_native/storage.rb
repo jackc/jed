@@ -214,16 +214,17 @@ module JedNative
 
         slot = (@durability_floor_slot || @meta[:slot] || (@meta[:txid] & 1)) ^ 1
         pending = @durability_pending
-        old_live = plan.previous_live_pages || @snapshot.fetch(:live_pages).to_set
-        retired = old_live - plan.live_pages
+        retired = plan.retired
         unless @snapshot[:foreign_commit]
           retired.merge(@meta[:manifest_pages] || [])
         else
           # A foreign commit forgets the owner's auxiliary retirement inventory.
           # Those pages are leaks recovered by the shared backstop threshold. The catalog tree (v56)
           # is one more B-tree in the orphan walk, so its replaced nodes are listed.
+          # A page held back earlier may since have become live again.
+          @held_orphans -= @snapshot.fetch(:live_pages).to_a if @held_orphans&.any?
           visit_gist = lambda do |node|
-            next if !node || plan.retained_gist.key?(node[:page])
+            next if !node || plan.kept?(node[:page])
             retired.delete(node[:page])
             node[:children].each { |_, child| visit_gist.call(child) } unless node[:leaf]
           end
@@ -263,8 +264,6 @@ module JedNative
         @meta = { txid: txid, root_page: root, page_count: pages.page_count,
                   free_head: free_plan.head, live: live, slot: slot, protected: free_plan.protected, remap: free_plan.remap, free_chain: free_plan.free_chain, manifest_pages: free_plan.manifest_ids }
         @held_orphans = free_plan.held_orphans
-        @page_ids = plan.adopt
-        @overflow_ids = plan.overflow_ids
         previous_retirements = @free_retirements || {}
         @free_retirements = free_plan.free.to_h { |page| [page, previous_retirements.fetch(page, txid)] }
         @retirement_txid = txid
@@ -410,37 +409,53 @@ module JedNative
       reader.set_types(snapshot.fetch(:types, []))
       pool = LeafPool.new(reader, image, @page_size, image.cache_pages)
       previous = @snapshot.fetch(:tables, []).to_h { |table| [table[:name], table] }
-      physical = snapshot.fetch(:tables, []).to_h { |table| [table[:name], table[:physical_tree]] }
+      exported = snapshot.fetch(:tables, []).to_h { |table| [table[:name], table] }
       tables = plan.table_catalog.map do |entry|
-        old = previous[entry[:name]]
-        rows = if old && old[:root_data_page] == entry[:root_data_page] && old[:columns] == entry[:columns] && old[:rows].is_a?(PagedRows) && old[:rows].tree.equal?(physical[entry[:name]])
+        old, table = previous[entry[:name]], exported.fetch(entry[:name])
+        tree = table[:physical_tree]
+        known = old && old[:columns] == entry[:columns] && old[:rows].is_a?(PagedRows)
+        entry = entry.merge(columns: old[:columns]) if known
+        rows = if known && old[:rows].tree.equal?(tree)
                  old[:rows]
-               else
-                 tree = physical[entry[:name]]
+               elsif tree && tree[:children].empty? && !tree[:recs].any? { |record| record[:forms]&.any? { |form| form == :external || form == :external_comp } }
                  # large-values.md §15.2: a root leaf is re-read from the page the commit just wrote,
                  # so a value that went to an overflow chain keeps that chain at the next rewrite. A
                  # leaf with no chain is byte-identical either way and stays resident.
-                 if tree && tree[:children].empty? && !tree[:recs].any? { |record| record[:forms]&.any? { |form| form == :external || form == :external_comp } }
-                   leaf = ResidentLeaf.new(pool, entry[:root_data_page], entry[:columns], tree[:recs])
-                   PagedRows.new(pool, 0, entry[:columns], entry[:row_count], tree: leaf)
-                 else
-                   PagedRows.new(pool, entry[:root_data_page], entry[:columns], entry[:row_count])
-                 end
+                 PagedRows.new(pool, 0, entry[:columns], entry[:row_count], tree: ResidentLeaf.new(pool, entry[:root_data_page], entry[:columns], tree[:recs]))
+               elsif known
+                 PagedRows.new(pool, 0, entry[:columns], entry[:row_count], tree: published_tree(plan, pool, entry[:columns], tree))
+               else
+                 PagedRows.new(pool, entry[:root_data_page], entry[:columns], entry[:row_count])
                end
+        written = table.fetch(:indexes, []).to_h { |index| [index[:name], index] }
         entry[:indexes].each do |index|
-          prior = old && old[:indexes].find { |item| item[:name] == index[:name] && item[:root_page] == index[:root_page] }
           if index[:kind] == 'gist'
             operations = reader.gist_opclasses_for(entry, index)
             index[:gist_profile] = PagedGistNode.profile(pool, index[:root_page], operations)
-          elsif prior && prior[:tree_profile] && plan.remap == (@meta[:remap] || {})
-            index[:tree_profile] = prior[:tree_profile]
-          else
-            index[:tree_profile] = PagedRows.new(pool, index[:root_page], reader.index_leaf_columns(index[:kind]), nil).profile
+            next
           end
+          prior = old && old[:indexes].find { |item| item[:name] == index[:name] && item[:kind] == index[:kind] }&.dig(:tree_profile)
+          tree = written.dig(index[:name], :physical_tree)
+          index[:tree_profile] = if prior && prior[:tree].equal?(tree)
+                                   prior
+                                 else
+                                   columns = reader.index_leaf_columns(index[:kind])
+                                   PagedRows.new(pool, 0, columns, nil, tree: published_tree(plan, pool, columns, tree)).profile
+                                 end
         end
         entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
       end
-      snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: DeferredLivePages.new(plan.live_pages - plan.new_gist_pages, tables), catalog_tree: PagedRows.new(LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), plan.root, FileFormat::CATALOG_COLS, nil).tree, catalog_entries: plan.catalog_entries, foreign_commit: false)
+      catalog = PagedRows.new(LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), plan.root, FileFormat::CATALOG_COLS, nil).tree
+      snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: LivePages.new(tables, catalog), catalog_tree: catalog, catalog_entries: plan.catalog_entries, foreign_commit: false)
+    end
+
+    # A tree over the pages the commit gave its new nodes. The subtrees it kept stay as they are.
+    def published_tree(plan, pool, columns, node)
+      return unless node
+      page = plan.written_page(node) or return node
+      return PagedLeaf.new(pool, page, columns) if node[:children].empty?
+      children = node[:children].map { |child| published_tree(plan, pool, columns, child) }
+      { page: page, keys: node[:keys], recs: [], children: children, adopted: true }
     end
 
     def reclamation_due?
@@ -462,7 +477,7 @@ module JedNative
       allowed = allowed.select { |page| @durability_floor_free.include?(page) } unless @durability_pending.empty?
       @durability_deferred_free = @free_pages - allowed
       CommitPlan.new(@codec, snapshot, @page_size, PageAllocator.new(@meta.fetch(:page_count), allowed),
-                     page_ids: @page_ids || {}.compare_by_identity, overflow_ids: @overflow_ids || {}.compare_by_identity, previous: @snapshot, force_page: @synchronous == :off, committed_free: @free_pages)
+                     previous: @snapshot, force_page: @synchronous == :off, committed_free: @free_pages)
     rescue NotImplementedError => error
       raise Error.new('0A000', error.message)
     rescue Error

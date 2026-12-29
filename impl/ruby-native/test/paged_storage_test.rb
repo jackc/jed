@@ -140,8 +140,8 @@ module RubyPagedStorageTest
       writer.execute("UPDATE t SET v = 'pending' WHERE id = 239")
       pending = writer.engine.instance_variable_get(:@tables).fetch('t')[:rows]
       assert(pending.is_a?(JedNative::PagedRows), 'pending update materialized committed rows')
-      changed = pending.instance_variable_get(:@leaves).count { |leaf| leaf.is_a?(JedNative::RecordLeaf) }
-      assert(changed.positive? && changed < pending.instance_variable_get(:@leaves).length, 'point update copied every primary leaf')
+      changed = pending.send(:leaves).count { |leaf| leaf.is_a?(JedNative::RecordLeaf) }
+      assert(changed.positive? && changed < pending.send(:leaves).length, 'point update copied every primary leaf')
       assert(writer.query('SELECT v FROM t WHERE id = 239').rows == [['pending']], 'pending tree did not expose its new value')
       assert(reader.query('SELECT v FROM t WHERE id = 239').rows == [['value-239']], 'pending write escaped its transaction')
       writer.execute('ROLLBACK')

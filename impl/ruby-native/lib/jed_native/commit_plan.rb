@@ -25,17 +25,17 @@ module JedNative
   # Encoding is a preparation step: neither the file nor a node's committed page
   # identity changes until every page and manifest has been validated and synced.
   class CommitPlan
-    attr_reader :previous_live_pages, :new_gist_pages, :retained_gist
-    attr_reader :pages, :root, :live, :allocator, :assignments, :live_pages, :overflow_ids, :table_catalog, :remap,
+    attr_reader :retired, :live_pages, :pages, :root, :live, :allocator, :assignments, :table_catalog, :remap,
                 :catalog_tree, :catalog_entries, :catalog_grew
 
     # `catalog` is the committed catalog tree and its entries ({ tree:, entries: key => body }); it
     # defaults to `previous`'s. `force_page`: the commit must write a page (a relaxed commit, or a
     # page client's), so with no tree page to write it puts the database entry (format.md *Catalog*,
     # *Commit* step 2). `committed_free` is the committed free list, against which the migration page
-    # is chosen (format.md *Deferral* step 1); it defaults to the allocator's list.
+    # is chosen (format.md *Deferral* step 1); it defaults to the allocator's list. `committed` is the
+    # committed generation's pages and how many there are; it defaults to `previous`'s.
     def initialize(codec, snapshot, page_size, allocator, page_ids: {}.compare_by_identity, overflow_ids: {}.compare_by_identity,
-                   previous: nil, force_page: false, catalog: nil, committed_free: nil)
+                   previous: nil, force_page: false, catalog: nil, committed_free: nil, committed: nil)
       @codec, @page_size, @allocator = codec, page_size, allocator
       @retained, @forced = {}.compare_by_identity, {}.compare_by_identity
       @remap = {}
@@ -43,9 +43,10 @@ module JedNative
       @migration = previous && !committed_free.empty? && !committed_free.include?(allocator.high_water - 1) ? allocator.high_water - 1 : 0
       @page_ids, @next_page_ids = page_ids, {}.compare_by_identity
       @old_overflow_ids, @overflow_ids = overflow_ids, {}.compare_by_identity
+      @committed, committed_live = committed || previous && [previous.fetch(:live_pages), previous[:meta].fetch(:live)]
+      # The pages this commit writes or rewrites in place, and the clean subtrees it refers to.
       @live_pages = Set.new
-      @new_gist_pages = Set.new
-      @retained_gist = {}
+      @kept = {}
       @disk = !previous.nil?
       @capacity = codec.payload_capacity(page_size)
       @body, @assignments, @live = {}, [], 0
@@ -89,15 +90,17 @@ module JedNative
       @catalog_tree = edit_catalog(catalog, records, force_page)
       plan_catalog(catalog && catalog[:tree]) if previous
       @root = write_tree(@catalog_tree)
-      if previous && !@retained_gist.empty?
-        @previous_live_pages = previous.fetch(:live_pages).except_gist(@retained_gist)
-        shared = previous[:meta].fetch(:live) - @previous_live_pages.size
-        raise Error.new('XX001', 'invalid GiST live count') if shared < @retained_gist.size
+      @live = @live_pages.size
+      if @committed
+        replaced = @committed.except(@kept)
+        shared = committed_live - replaced.size
+        raise Error.new('XX001', 'invalid live page count') if shared < @kept.size
         @live += shared
+        @retired = replaced - @live_pages
       end
       @pages = PageBuffer.new(page_size, @allocator.high_water, compact: true)
       @body.each { |page, descriptor| @codec.write_descriptor(@pages, @page_size, page, descriptor) }
-      @remap = (codec.remap || {}).select { |(parent, _), (page, _)| @live_pages.include?(parent) && @live_pages.include?(page) } unless @fold
+      @remap = (codec.remap || {}).reject { |(parent, _), (page, _)| @retired.include?(parent) || @retired.include?(page) } unless @fold
       @retained.each do |node, parent|
         node[:children].each_with_index do |child, slot|
           page = @next_page_ids[child] || @page_ids[child] || child[:page]
@@ -108,15 +111,24 @@ module JedNative
       end
     end
 
-    def adopt
-      @next_page_ids
+    # The page of each node this commit wrote, and of each interior it kept in place.
+    def written_page(node) = @next_page_ids[node]
+
+    # Whether a committed page still roots an unchanged subtree.
+    def kept?(page) = @kept.key?(page)
+
+    # Bring the resident nodes' pages and chains up to date.
+    def adopt(page_ids, overflow_ids)
+      @committed.walked.each do |node|
+        page_ids.delete(node)
+        overflow_ids.delete(node)
+      end
+      page_ids.merge!(@next_page_ids)
+      overflow_ids.merge!(@overflow_ids)
     end
 
-    # Full free-list rebuilds also need the pages below retained roots.
-    def all_live_pages
-      return @live_pages if @retained_gist.empty?
-      DeferredLivePages.new(@live_pages, [], @retained_gist.values)
-    end
+    # Every live page, for a full rebuild of the free list.
+    def all_live_pages = @committed ? @live_pages + (@committed.to_set - @retired) : @live_pages
 
     private
 
@@ -247,28 +259,46 @@ module JedNative
       end
     end
 
+    # The committed interior pages that no node of the new `roots` is or stays on.
+    def replaced_interiors(roots)
+      kept = @retained.values.to_h { |page| [page, true] }
+      clean = {}
+      visit = lambda do |node|
+        page = page_of(node)
+        next clean[page] = true if page
+        node[:children].each { |child| visit.call(child) }
+      end
+      roots.each { |root| visit.call(root) }
+      gone = Set.new
+      walk = lambda do |node|
+        page = page_of(node)
+        next if node[:children].empty? || clean.key?(page)
+        gone.add(page) unless kept.key?(page)
+        node[:children].each { |child| walk.call(child) }
+      end
+      @committed.data_roots.each { |root| walk.call(root) }
+      gone
+    end
+
     # Decide retention and the exact entry count before allocating. Origins
     # name the persisted one-for-one predecessor, never a chain of edits.
     def prepare_deferral(tables, catalog_root)
       roots = tables.flat_map do |table|
         [table[:physical_tree]] + table.fetch(:indexes, []).reject { |index| index[:kind] == 'gist' }.map { |index| index[:physical_tree] }
       end.compact
-      parents = Set.new
       visit = lambda do |node|
-        next if node[:children].empty?
-        page = @page_ids[node] || node[:page]
+        next if node[:children].empty? || page_of(node)
         origin = node[:origin]
-        if !page && origin && origin[:keys] == node[:keys]
-          old_page = @page_ids[origin] || origin[:page]
+        if origin && origin[:keys] == node[:keys]
+          old_page = page_of(origin)
           @retained[node] = old_page if old_page && old_page != @migration
         end
-        parents.add(page || @retained[node]) if page || @retained[node]
         node[:children].each { |child| visit.call(child) }
       end
       roots.each { |root| visit.call(root) }
       # v56: the catalog tree is not yet edited; the entries its committed interiors key stay in E.
-      visit.call(catalog_root) if catalog_root
-      keys = (@codec.remap || {}).keys.select { |parent, _| parents.include?(parent) }.to_set
+      gone = replaced_interiors(roots)
+      keys = (@codec.remap || {}).keys.reject { |parent, _| gone.include?(parent) }.to_set
       @retained.each do |node, parent|
         node[:children].each_with_index do |child, slot|
           old = node[:origin][:children][slot]
@@ -319,14 +349,13 @@ module JedNative
     def write_tree(node)
       return 0 unless node
       if !@forced[node] && (page = @page_ids[node] || node[:page])
-        @live += remember_tree(node)
+        @kept[page] = node
         return page
       end
       children = node[:children].map { |child| write_tree(child) }
       if (page = @retained[node])
         @next_page_ids[node] = page
         @live_pages.add(page)
-        @live += 1
         return page
       end
       if children.empty?
@@ -344,7 +373,6 @@ module JedNative
           @live_pages.add(id)
         end
         @overflow_ids[node] = (kept + overflow.keys).freeze
-        @live += kept.length + overflow.length
         kind = FileFormat::PAGE_LEAF
       else
         kind = FileFormat::PAGE_INTERIOR
@@ -356,9 +384,7 @@ module JedNative
       page = @allocator.allocate
       @assignments << [node, page]
       @next_page_ids[node] = page
-      @overflow_ids[page] = @overflow_ids[node] if children.empty?
       @live_pages.add(page)
-      @live += 1
       @codec.page_out(@body, @page_size, page, kind, node[:keys].length, payload)
       page
     end
@@ -366,11 +392,7 @@ module JedNative
     def write_gist(node, operations)
       return 0 unless node
       if (page = @page_ids[node] || node[:page])
-        if @disk
-          retain_gist(page, node)
-        else
-          @live += remember_tree(node, gist: true)
-        end
+        retain_gist(page, node)
         return page
       end
       # Decide each child first: its page takes part in the parent's comparison.
@@ -392,37 +414,13 @@ module JedNative
       @assignments << [node, page]
       @next_page_ids[node] = page
       @live_pages.add(page)
-      @new_gist_pages.add(page)
       @codec.page_out(@body, @page_size, page, kind, count, payload)
-      @live += 1
       page
     end
 
     def retain_gist(page, node)
-      raise Error.new('XX001', 'GiST indexes share a page') if @retained_gist.key?(page)
-      @retained_gist[page] = node
-    end
-
-    def remember_tree(node, gist: false)
-      page = @page_ids[node] || node[:page]
-      if gist && node.is_a?(PagedGistNode)
-        retain_gist(page, node)
-        return 0
-      end
-      @next_page_ids[node] = page if page
-      @live_pages.add(page) if page
-      children = gist ? (node[:leaf] ? [] : node[:children].map(&:last)) : node[:children]
-      count = page ? 1 : 0
-      if !gist && children.empty?
-        cache_key = node.is_a?(PagedLeaf) ? page : node
-        overflow = @old_overflow_ids[cache_key] || @old_overflow_ids[node] || node[:overflow_pages] || []
-        overflow = overflow.freeze
-        @overflow_ids[cache_key] = overflow
-        @live_pages.merge(overflow)
-        count += overflow.length
-      end
-      children.each { |child| count += remember_tree(child, gist: gist) }
-      count
+      raise Error.new('XX001', 'GiST indexes share a page') if @kept.key?(page)
+      @kept[page] = node
     end
   end
 end

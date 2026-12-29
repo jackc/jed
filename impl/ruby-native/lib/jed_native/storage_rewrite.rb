@@ -323,7 +323,6 @@ module JedNative
         @codec.crypto = writer.crypto if writer.encrypted?
         @snapshot = decode_file
         @meta = @snapshot.fetch(:meta)
-        @page_ids, @overflow_ids = {}.compare_by_identity, {}.compare_by_identity
         @free_pages, @free_generation = [], @meta[:txid]
         @live_at_compaction = @meta[:live]
         @needs_stabilization = @needs_directory_sync = false

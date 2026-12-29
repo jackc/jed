@@ -197,8 +197,6 @@ module JedNative
       @storage.instance_variable_set(:@free_pages, snapshot[:free_pages])
       @storage.instance_variable_set(:@free_generation, meta[:txid])
       @storage.instance_variable_set(:@live_at_compaction, meta[:live])
-      @storage.instance_variable_set(:@page_ids, {}.compare_by_identity)
-      @storage.instance_variable_set(:@overflow_ids, {}.compare_by_identity)
     end
 
     def commit(snapshot, commit_set = nil)
@@ -212,8 +210,7 @@ module JedNative
       @codec.instance_variable_set(:@remap, base[:remap] || {})
       allocator = PageAllocator.new(base[:page_count], @grant ? @storage.instance_variable_get(:@free_pages) : [])
       plan = CommitPlan.new(@codec, snapshot, @page_size, allocator,
-                            page_ids: @storage.instance_variable_get(:@page_ids) || {}.compare_by_identity,
-                            overflow_ids: @storage.instance_variable_get(:@overflow_ids) || {}.compare_by_identity, previous: @storage.instance_variable_get(:@snapshot),
+                            previous: @storage.instance_variable_get(:@snapshot),
                             # A page client's commit must list a page (catalog-tree.md §13.1).
                             force_page: true, committed_free: @storage.instance_variable_get(:@free_pages))
       maximum = @storage.instance_variable_get(:@max_storage_bytes)
@@ -274,8 +271,6 @@ module JedNative
       @storage.instance_variable_set(:@snapshot, prepared.merge(meta: meta, free_pages: persisted_free))
       @storage.instance_variable_set(:@free_pages, persisted_free)
       @storage.instance_variable_set(:@free_generation, txid)
-      @storage.instance_variable_set(:@page_ids, plan.adopt)
-      @storage.instance_variable_set(:@overflow_ids, plan.overflow_ids)
       @state_mutex.synchronize { @write_txid = nil }
       meta
     end

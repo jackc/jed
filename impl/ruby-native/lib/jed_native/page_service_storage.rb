@@ -159,7 +159,6 @@ module JedNative
             reset_durability_floor(@meta)
             @free_generation = @meta[:txid]
             @live_at_compaction = @meta[:page_count] - @free_pages.length
-            @page_ids, @overflow_ids = {}.compare_by_identity, {}.compare_by_identity
             @needs_stabilization = @needs_directory_sync = true
             initialize_service_owner
           end
@@ -271,7 +270,6 @@ module JedNative
         # Clients only consume the owner's free list. They never add newly
         # orphaned pages, so the reuse watermark remains its rebuild generation.
         @free_pages = free
-        @page_ids, @overflow_ids = {}.compare_by_identity, {}.compare_by_identity
         @snapshot, @foreign_snapshot = nil, true
         @image.invalidate([slot])
         flags, tables = delta[:set] || [2, []]

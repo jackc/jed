@@ -4525,7 +4525,7 @@ module JedNative
       { types: types, sequences: sequences, collations: collations, tables: tables,
         statistics: statistics, views: views, definitions: decoded[:definitions], meta: meta, free_pages: free_pages,
         catalog_tree: catalog[:tree], catalog_entries: catalog[:entries].to_h,
-        live_pages: paged ? DeferredLivePages.new(reached, tables) : reached.to_a }
+        live_pages: lazy ? LivePages.new(tables, catalog[:tree]) : reached.to_a }
     end
 
     # --- v56: reading the catalog tree (format.md *Catalog*) ------------------------------------------

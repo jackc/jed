@@ -262,7 +262,7 @@ module JedNative
         storage.instance_variable_get(:@image).decoded_leaf_cache.size
       elsif (domain = @engine.instance_variable_get(:@memory_domains)['main'])
         pages = domain.instance_variable_get(:@pages)
-        domain.instance_variable_get(:@live_pages).count { |page| pages[page]&.getbyte(0) == FileFormat::PAGE_LEAF }
+        domain.live_pages.count { |page| pages[page]&.getbyte(0) == FileFormat::PAGE_LEAF }
       else
         0
       end

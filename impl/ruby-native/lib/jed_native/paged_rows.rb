@@ -1,44 +1,97 @@
 # frozen_string_literal: true
 
 module JedNative
-  class DeferredLivePages
-    include Enumerable
-    def initialize(known, tables, roots = [])
-      @known, @tables, @roots = known, tables, roots
-    end
-    def each
-      return enum_for(:each) unless block_given?
-      except_gist({}).each { |page| yield page }
+  # The size of a B+tree. An interior node remembers its own, since a published node never changes.
+  module TreeShape
+    module_function
+
+    def nodes(node)
+      return 0 unless node
+      children = node[:children]
+      return 1 if children.empty?
+      return node[:nodes] if node[:nodes]
+      count = 1 + children.sum { |child| nodes(child) }
+      node[:nodes] = count unless node.frozen?
+      count
     end
 
-    # Retirement walks only replaced paths. The old generation's live count
-    # includes every page below a retained reference, even on a cold pager.
-    def except_gist(retained)
-      reached = @known.dup
-      seen = Set.new
-      walk = lambda do |node|
-        next unless node
-        reached.add(node[:page])
-        reached.merge(node[:overflow_pages] || [])
-        node[:children].each { |child| walk.call(child) }
+    def height(node)
+      height = 0
+      while node
+        height += 1
+        node = node[:children].first
       end
-      walk_gist = lambda do |node|
-        next unless node
-        page = node[:page]
-        raise Error.new('XX001', 'GiST page reached twice') unless seen.add?(page)
-        next if retained.key?(page)
-        raise Error.new('XX001', 'GiST page has multiple owners') unless reached.add?(page)
-        node[:children].each { |_, child| walk_gist.call(child) } unless node[:leaf]
-      end
-      @roots.each { |node| walk_gist.call(node) }
-      @tables.each do |table|
-        walk.call(table[:rows].tree) if table[:rows].is_a?(PagedRows)
-        table[:indexes].each do |index|
-          walk.call(index[:tree_profile][:tree]) if index.dig(:tree_profile, :paged_rows)
-          walk_gist.call(index[:gist_profile][:tree]) if index[:gist_profile]
+      height
+    end
+  end
+
+  # The pages of one committed generation, found from its roots when asked for.
+  class LivePages
+    include Enumerable
+
+    # `tables` are committed or exported tables; `catalog` is the catalog tree. A resident tree's nodes
+    # have their pages in `page_ids`, and its leaves their chains in `overflow_ids`.
+    def initialize(tables, catalog, page_ids: nil, overflow_ids: nil)
+      @page_ids, @overflow_ids = page_ids, overflow_ids
+      @roots, @gists = [catalog], []
+      tables.each do |table|
+        @roots << (table[:rows].is_a?(PagedRows) ? table[:rows].tree : table[:physical_tree])
+        table.fetch(:indexes, []).each do |index|
+          if index[:kind] == 'gist'
+            @gists << (index.key?(:physical_gist) ? index[:physical_gist] : index.dig(:gist_profile, :tree))
+          else
+            @roots << (index.key?(:physical_tree) ? index[:physical_tree] : index.dig(:tree_profile, :tree))
+          end
         end
       end
+    end
+
+    def each(&block)
+      return enum_for(:each) unless block
+      except({}).each(&block)
+    end
+
+    # The B+tree roots, without the catalog's.
+    def data_roots = @roots.drop(1).compact
+
+    # The pages outside the subtrees `kept` names by page. A commit reads only the paths it replaced.
+    def except(kept)
+      reached = Set.new
+      nodes = []
+      walk = lambda do |node|
+        page = page_of(node)
+        next if kept.key?(page)
+        claim(reached, page)
+        nodes << node
+        if node[:children].empty?
+          overflow_of(node).each { |id| claim(reached, id) }
+        else
+          node[:children].each { |child| walk.call(child) }
+        end
+      end
+      @roots.each { |root| walk.call(root) if root }
+      walk_gist = lambda do |node|
+        page = page_of(node)
+        next if kept.key?(page)
+        claim(reached, page)
+        nodes << node
+        node[:children].each { |_, child| walk_gist.call(child) } unless node[:leaf]
+      end
+      @gists.each { |root| walk_gist.call(root) if root }
+      @walked = nodes
       reached
+    end
+
+    # The nodes the last `except` read.
+    attr_reader :walked
+
+    private
+
+    def page_of(node) = @page_ids && @page_ids[node] || node[:page]
+    def overflow_of(leaf) = @overflow_ids && @overflow_ids[leaf] || leaf[:overflow_pages] || []
+    def claim(reached, page)
+      raise Error.new('XX001', 'a committed node has no page') unless page
+      raise Error.new('XX001', "page #{page} has multiple owners") unless reached.add?(page)
     end
   end
 
@@ -307,9 +360,8 @@ module JedNative
     attr_reader :tree, :pool, :columns, :raw, :profile, :entries
     def initialize(pool, root, columns, row_count, converter: nil, raw: nil, tree: :load)
       @pool, @columns, @converter, @raw = pool, columns, converter, raw
-      @leaves, seen = [], Set.new
-      @tree, height = tree == :load ? load_skeleton(root, seen) : adopt_tree(tree, seen)
-      @profile = { tree: @tree, height: height, node_count: seen.length, paged_rows: self }
+      @tree = tree == :load ? load_skeleton(root, Set.new).first : adopt_tree(tree)
+      @profile = { tree: @tree, height: TreeShape.height(@tree), node_count: TreeShape.nodes(@tree), paged_rows: self }
       length = row_count || -> { actual_count }
       super(length, ->(index) { leaf, slot = locate(index); leaf && PagedRow.new(leaf, slot, @converter) },
             ->(&block) { each_leaf_row { |leaf, slot, _| block.call(PagedRow.new(leaf, slot, @converter)) } })
@@ -379,7 +431,7 @@ module JedNative
 
     def ordinal_for_leaf_slot(leaf, slot)
       ensure_offsets
-      @leaf_numbers ||= @leaves.each_with_index.to_h
+      @leaf_numbers ||= leaves.each_with_index.to_h
       @offsets[@leaf_numbers.fetch(leaf)] + slot
     end
 
@@ -419,22 +471,23 @@ module JedNative
 
     private
 
-    def adopt_tree(node, seen)
-      return [nil, 0] unless node
-      seen.add(node.object_id)
-      if node[:children].empty?
-        leaf = node.is_a?(PagedLeaf) || node.is_a?(RecordLeaf) ? node : RecordLeaf.new(node, @columns, @pool.codec, @pool.codec.payload_capacity(@pool.page_size))
-        @leaves << leaf
-        return [leaf, 1]
-      end
-      height = 0
-      children = node[:children].map do |child|
-        adopted, height = adopt_tree(child, seen)
-        adopted
-      end
+    # The tree with its new leaves behind the cursor interface. `adopted` marks a node whose whole
+    # subtree has it, so only the paths of an edit are read.
+    def adopt_tree(node)
+      return node if node.nil? || node.is_a?(PagedLeaf) || node.is_a?(RecordLeaf) || node[:adopted]
+      return RecordLeaf.new(node, @columns, @pool.codec, @pool.codec.payload_capacity(@pool.page_size)) if node[:children].empty?
+      children = node[:children].map { |child| adopt_tree(child) }
       # A node that needed no adoption keeps its identity, which names the row store in a commit.
-      same = children.each_with_index.all? { |child, index| child.equal?(node[:children][index]) }
-      [same ? node : node.merge(children: children), height + 1]
+      node = node.merge(children: children) unless children.each_with_index.all? { |child, index| child.equal?(node[:children][index]) }
+      node[:adopted] = true
+      node
+    end
+
+    def leaves
+      @leaves ||= [].tap do |leaves|
+        walk = ->(node) { node[:children].empty? ? leaves << node : node[:children].each(&walk) }
+        walk.call(@tree) if @tree
+      end
     end
 
     def load_skeleton(page, seen)
@@ -442,9 +495,7 @@ module JedNative
       raise Error.new('XX001', 'B-tree page reached twice') unless seen.add?(page)
       raw = @pool.page(page)
       if raw[:type] == FileFormat::PAGE_LEAF
-        leaf = PagedLeaf.new(@pool, page, @columns)
-        @leaves << leaf
-        return [leaf, 1]
+        return [PagedLeaf.new(@pool, page, @columns), 1]
       end
       raise Error.new('XX001', 'expected a B-tree interior') unless raw[:type] == FileFormat::PAGE_INTERIOR
       pointers = Array.new(raw[:item_count] + 1) { |index| raw[:payload].byteslice(index * 4, 4).unpack1('N') }
@@ -453,21 +504,19 @@ module JedNative
       pointers.each do |child|
         if height == 1
           raise Error.new('XX001', 'B-tree page reached twice') unless seen.add?(child)
-          leaf = PagedLeaf.new(@pool, child, @columns)
-          children << leaf
-          @leaves << leaf
+          children << PagedLeaf.new(@pool, child, @columns)
         else
           node, child_height = load_skeleton(child, seen)
           raise Error.new('XX001', 'unbalanced B-tree') unless child_height == height
           children << node
         end
       end
-      [{ page: page, keys: @pool.codec.interior_keys(raw), recs: [], children: children }, height + 1]
+      [{ page: page, keys: @pool.codec.interior_keys(raw), recs: [], children: children, adopted: true }, height + 1]
     end
 
     def each_leaf_row
       ordinal = 0
-      @leaves.each do |leaf|
+      leaves.each do |leaf|
         leaf.data[:count].times do |slot|
           yield leaf, slot, ordinal
           ordinal += 1
@@ -476,14 +525,14 @@ module JedNative
     end
 
     def ensure_offsets
-      @offsets ||= @leaves.each_with_object([0]) { |leaf, offsets| offsets << offsets.last + leaf.count }
+      @offsets ||= leaves.each_with_object([0]) { |leaf, offsets| offsets << offsets.last + leaf.count }
     end
 
     def locate(index)
       ensure_offsets
       return [nil, nil] unless index.between?(0, @offsets.last - 1)
       leaf = @offsets.bsearch_index { |offset| offset > index } - 1
-      [@leaves[leaf], index - @offsets[leaf]]
+      [leaves[leaf], index - @offsets[leaf]]
     end
   end
 end

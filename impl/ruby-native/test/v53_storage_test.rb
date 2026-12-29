@@ -19,6 +19,7 @@ module RubyV53StorageTest
       retained_root = storage.load[:tables].find { |table| table[:name] == 't' }[:root_data_page]
       # Simulate a hold surviving an ownership change after its page was reused.
       storage.instance_variable_set(:@held_orphans, [retained_root])
+      storage.instance_variable_get(:@snapshot)[:foreign_commit] = true
       db.execute('CREATE TABLE held_probe (id i32 PRIMARY KEY)')
       assert(!storage.load[:free_pages].include?(retained_root), 'stale hold freed a live tree')
       expected = 7200 * 7201 / 2
