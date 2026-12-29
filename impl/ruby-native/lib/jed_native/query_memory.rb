@@ -211,6 +211,12 @@ module JedNative
       context = { statement: statement, depth: @query_memory_contexts.length, owners: [] }
       context[:vector_group] = fold_lane?(statement) || index_fold?(statement)
       @query_memory_contexts << context
+      if context[:vector_group] && (statement[:group_by] || []).empty?
+        # A whole-table lane opens its one group before it reads a row.
+        group = query_memory_owner
+        query_memory_add(group, MemorySchedule::ENTRY)
+        query_memory_release(group)
+      end
       result = super
       result
     ensure
@@ -319,6 +325,14 @@ module JedNative
       owner = query_memory_owner
       relation.rows.each { |row| query_memory_add_row(owner, row, relation.columns, mask) }
       query_memory_attach(relation, owner, mask)
+    end
+
+    # Releases a buffered relation and reserves the +rows+ of it that are kept.
+    def query_memory_readmit(relation, rows)
+      owner = relation.instance_variable_get(:@native_memory_owner) or return
+      mask = relation.instance_variable_get(:@native_memory_mask)
+      query_memory_release(owner)
+      rows.each { |row| query_memory_add_row(owner, row, relation.columns, mask) }
     end
 
     def query_memory_filter(relation)

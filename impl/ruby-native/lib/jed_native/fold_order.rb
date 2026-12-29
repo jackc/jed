@@ -51,7 +51,9 @@ module JedNative
     # the fold ran in row order, each group's runs.
     def fold_groups(rows, keys, aggregates, whole:, owners:)
       inputs = fold_inputs(aggregates)
-      ordered = !inputs.all? { |input| trap_free?(input) }
+      # Groups hold what their aggregates retain at the same time.
+      ordered = !inputs.all? { |input| trap_free?(input) } ||
+                @query_memory && aggregates.any? { |aggregate| aggregate.extra[:distinct] || !running_fold?(aggregate) }
       return [collect_groups(rows, keys, whole: whole, owners: owners), nil] unless ordered
       if cost_limited? || @query_memory || inputs.any? { |input| volatile_expression?(input) }
         return fold_groups_in_order(rows, keys, aggregates, whole: whole, owners: owners)

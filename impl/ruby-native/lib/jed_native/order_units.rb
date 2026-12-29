@@ -78,14 +78,16 @@ module JedNative
 
     # Sorts the row contexts of the query and, for DISTINCT ON, keeps the first
     # of each run of its leading +dedup_width+ keys.
-    def sort_contexts(contexts, keys, orders, units:, dedup_width: nil)
+    # A computed key stays charged to +key_owner+ with the row it was appended to.
+    # A top-k sort (+keep+ rows) drops the rest of +source+ (memory.md §5.3).
+    def sort_contexts(contexts, keys, orders, units:, dedup_width: nil, key_owner: nil, keep: nil, source: nil)
       charge_order_work(contexts.length, units)
       owner = query_memory_owner if @query_memory
       computed = keys.each_index.reject { |i| keys[i].kind == :column }
       entries = contexts.map do |context|
         row, group = context
         values = keys.map { |key| evaluate(key, row, group) }
-        query_memory_add(owner, computed.sum { |i| LogicalMemory.value_bytes(values[i], keys[i].type) }) if owner && !computed.empty?
+        query_memory_add(key_owner, computed.sum { |i| LogicalMemory.value_bytes(values[i], keys[i].type) }) if key_owner && !computed.empty?
         [context, values]
       end
       entries.each do |_, values|
@@ -103,6 +105,14 @@ module JedNative
         end
       end
       query_memory_release(owner) if owner
+      if keep
+        entries = entries.first(keep)
+        if key_owner
+          query_memory_release(key_owner)
+          query_memory_readmit(source, entries.map { |(row, _), _| row })
+          entries.each { |_, values| query_memory_add(key_owner, computed.sum { |i| LogicalMemory.value_bytes(values[i], keys[i].type) }) }
+        end
+      end
       entries.map(&:first)
     end
 

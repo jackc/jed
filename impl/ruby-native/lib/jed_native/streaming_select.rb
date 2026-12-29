@@ -25,6 +25,10 @@ module JedNative
       access = scan_access_plan(stored, predicate, statement) unless point
       order = point ? :none : access[:order]
       return super if order == :blocking || statement[:distinct_on] && order == :none
+      if @query_memory && buffered_projection?(statement, expressions)
+        return super if statement[:offset] || !%i[full primary].include?(access[:kind])
+        gathered_owner = query_memory_owner
+      end
       # DISTINCT ON over its own sort order (planner.md §4): the previous kept
       # row's ON key decides each row's run, compared unmetered.
       if statement[:distinct_on]
@@ -66,6 +70,7 @@ module JedNative
         seen_owner = query_memory_owner if @query_memory && seen.is_a?(Hash)
       end
       previous_key = nil
+      gathered = [] if gathered_owner
       unless limit == 0
         if pipeline
           pipeline.call(self, input, @params, output, offset, limit)
@@ -101,6 +106,10 @@ module JedNative
                 offset -= 1
                 next
               end
+              if gathered
+                gathered << expressions.map { |expression| evaluate(expression, row) }
+                next
+              end
               charge_checked
               result_row = (projection_kernel ? projection_kernel.call(self, row, @params) : expressions.map { |expression| evaluate(expression, row) }) unless seen
               query_memory_add_row(memory_owner, result_row, columns) if memory_owner
@@ -112,6 +121,17 @@ module JedNative
           end
         end
       end
+      if gathered
+        # The columnar projection reserves its lanes once, after the scan
+        # (memory.md §6.5), and then emits them.
+        lanes = expressions.each_index.uniq { |index| expressions[index].value }
+        query_memory_add(gathered_owner, gathered.sum { |row| lanes.sum { |index| LogicalMemory.value_bytes(row[index], expressions[index].type) } })
+        gathered.each do |row|
+          charge_checked
+          query_memory_add_row(memory_owner, row, columns) if memory_owner
+          output << row
+        end
+      end
       profile_inherit(:filter, :scan) if @explain_profile_frames
       profile_inherit(:distinct, predicate ? :filter : :scan) if @explain_profile_frames && distinct_keys
       profile_checkpoint(:root) if @explain_profile_frames
@@ -121,7 +141,15 @@ module JedNative
     ensure
       seen.close if seen && !seen.is_a?(Hash)
       query_memory_release(seen_owner) if seen_owner
+      query_memory_release(gathered_owner) if gathered_owner
       @native_stream_scan, @native_reverse_scan, @native_scan_columns, @native_ordered_scan = previous if previous
+    end
+
+    # A scan streams its rows to the host only when a projection computes a
+    # value; bare columns keep a buffer, which is their output (memory.md §5.4).
+    def buffered_projection?(statement, expressions)
+      return false if statement[:limit] || statement[:distinct] || statement[:distinct_on]
+      (statement[:order_by] || []).empty? && expressions.all? { |expression| expression.kind == :column }
     end
 
     def streaming_select_shape?(statement)
@@ -134,7 +162,7 @@ module JedNative
       name = statement[:from][0][:name]
       return false unless @tables.key?(name) && !@ctes.key?(name)
       return false if columnar_cursor?(statement)
-      return false unless statement[:limit] || statement[:offset] || !(statement[:order_by] || []).empty? || statement[:distinct_on] || cursor_output? || statement[:columns].any? { |column| column[:expr][:kind] != :column && column[:expr][:kind] != :star }
+      return false unless statement[:limit] || statement[:offset] || @query_memory && statement[:where] || !(statement[:order_by] || []).empty? || statement[:distinct_on] || cursor_output? || statement[:columns].any? { |column| column[:expr][:kind] != :column && column[:expr][:kind] != :star }
       true
     end
 

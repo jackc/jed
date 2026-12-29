@@ -210,6 +210,13 @@ module JedNative
         end
       end
       owners = []
+      # A computed key is appended to its buffered row (memory.md §5.1).
+      computed = plan.compiled.each_index.reject { |slot| plan.compiled[slot].kind == :column }
+      if @query_memory && !computed.empty? && !@query_memory_contexts.last[:vector_group]
+        appended = query_memory_owner
+        types = computed.map { |slot| plan.compiled[slot].type }
+        key_values.each { |values| query_memory_add(appended, query_memory_key_bytes(values.values_at(*computed), types)) }
+      end
       plan.sets.each do |set|
         slots = set.map { |key| plan.key_slots.fetch(key) }
         # Grouping-set membership is fixed for this query. Read a resolved slot
@@ -222,6 +229,7 @@ module JedNative
       end
       finish_aggregate_memory(plan, owners)
       query_memory_release(relation) if @query_memory
+      query_memory_release(appended) if appended
       plan.contexts
     end
     EMPTY_GROUP_KEYS = ->(_, _) { [] }
@@ -559,10 +567,14 @@ module JedNative
       end
       orderings = expression.extra[:aggregate_order] || []
       return rows if orderings.empty?
-      rows.each_with_index.sort do |(left, a), (right, b)|
+      ordered = rows.each_with_index.sort do |(left, a), (right, b)|
         comparison = compare_ordered_inputs(left[1], right[1], orderings)
         comparison.zero? ? a <=> b : comparison
       end.map { |(values, _), _| values }
+      owner = @query_memory && @query_memory_aggregate_owner
+      retain = aggregate_retention(expression, owner) if owner
+      ordered.each { |values| retain.call(values) } if retain
+      ordered
     end
 
     def compare_ordered_inputs(left, right, orderings)
@@ -585,13 +597,7 @@ module JedNative
       name = expression.value
       extra_charge = PAIRS.include?(name) || name == 'string_agg' || name.include?('object_agg')
       owner = @query_memory && @query_memory_aggregate_owner
-      if owner
-        retains_values = name.match?(/\A(?:array_agg|string_agg|jsonb?_agg|jsonb?_object_agg)/)
-        transition = expression.extra[:host_aggregate]
-        retains_values ||= transition.is_a?(TransitionAggregate) && transition.retains
-        retained_types = expression.args.map(&:type) if retains_values
-        strict = name.end_with?('_strict')
-      end
+      retain = aggregate_retention(expression, owner) if owner && !ordered
       seen = {} if distinct
       keeps_null = distinct && distinct_keeps_null?(expression)
       argument_kernel = native_compiled_aggregate_arguments(expression)
@@ -604,15 +610,17 @@ module JedNative
           keys = extra[:direct_args] ? values : orderings.map { |compiled, _| evaluate(compiled, row) }
           charge_sort_keys(keys)
         end
+        # Several arguments are one row value to DISTINCT and to the ORDER BY buffer.
+        argument = values.length > 1 ? values : values.first
         if distinct
-          next if values.first.nil? && !keeps_null
-          charge_hash_key(values.first)
+          next if argument.nil? && !keeps_null
+          charge_hash_key(argument) unless argument.nil?
         end
         if distinct
           key = grouping_key(values)
           next if seen.key?(key)
           seen[key] = true
-          query_memory_add(owner, MemorySchedule::ENTRY + query_memory_key_bytes(values)) if owner
+          query_memory_add(owner, MemorySchedule::ENTRY + LogicalMemory.value_bytes(argument)) if owner
           charge_state_entry
         end
         if owner
@@ -622,15 +630,26 @@ module JedNative
               label = CollationRules.label(key)
               !key.nil? && label&.table ? Bytea.new(collated_key_bytes(label.table, key)) : key
             end
-            query_memory_add_row(owner, measured + values)
+            query_memory_add_row(owner, measured + [argument])
           end
-          retained = retains_values
-          retained &&= values.none?(&:nil?) if transition.is_a?(TransitionAggregate) && transition.step.strict
-          retained &&= !values.first.nil? if name == 'string_agg'
-          retained &&= !values.last.nil? if strict
-          query_memory_add(owner, query_memory_key_bytes(values, retained_types)) if retained
+          retain&.call(values)
         end
         sink.call(ordered ? [values, keys] : values)
+      end
+    end
+
+    # The per-input charge of an aggregate that keeps its inputs (memory.md
+    # §6.3), or nil. An ordered aggregate pays it when it folds in key order.
+    def aggregate_retention(expression, owner)
+      name = expression.value
+      transition = expression.extra[:host_aggregate]
+      transition = nil unless transition.is_a?(TransitionAggregate)
+      return unless transition&.retains || name.match?(/\A(?:array_agg|string_agg|jsonb?_agg|jsonb?_object_agg)/)
+      types = expression.args.map(&:type)
+      lambda do |values|
+        next if transition&.step&.strict && values.any?(&:nil?)
+        next if name == 'string_agg' && values.first.nil? || name.end_with?('_strict') && values.last.nil?
+        query_memory_add(owner, query_memory_key_bytes(values, types))
       end
     end
 

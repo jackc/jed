@@ -18,6 +18,9 @@ module JedNative
       return super unless access[:order] == :blocking
       orders = statement[:order_by]
       keys = sorted_order_keys(orders, expressions, columns, projections, scope)
+      # A computed key is appended to its buffered row before any row is dropped
+      # (memory.md §5.1), so a resident host sorts it in the buffering executor.
+      return super if @query_memory && !spill_available? && keys.any? { |expression| expression.kind != :column }
       keys.each { |expression| ensure_comparable_type(expression.type) }
       kernels = native_compiled_kernels(resolved, predicate, expressions, keys, orders: orders)
       predicate_kernel, projection_kernel, key_kernel = kernels&.predicate, kernels&.projection, kernels&.keys

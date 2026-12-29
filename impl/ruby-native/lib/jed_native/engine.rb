@@ -713,13 +713,16 @@ module JedNative
         unless keys.empty? || projected_slots || windowed_scan || ordered_join
           top_k = top_k_rows(limit, offset) unless grouped || windowed || plain_distinct || distinct_on
           units = windowed && row_number_order?(stmt, orders, keys, rel.columns) ? 0 : order_units(top_k)
-          contexts = sort_contexts(contexts, keys, orders, units: units, dedup_width: dedup_width)
+          key_owner = query_memory_owner if @query_memory
+          contexts = sort_contexts(contexts, keys, orders, units: units, dedup_width: dedup_width,
+                                                                key_owner: key_owner, keep: top_k, source: rel)
         end
         output_owner = query_memory_owner if @query_memory && (plain_distinct || query_memory_collect_result?)
         if plain_distinct
           profile_checkpoint(:sort) if @explain_profile_frames && !projected_slots
           results = distinct_rows(contexts, compiled, columns, output_owner)
           query_memory_release(rel) if @query_memory
+          query_memory_release(key_owner) if key_owner
           profile_checkpoint(:distinct) if @explain_profile_frames
           results = sort_projected_rows(results, projected_slots, orders) if projected_slots
         else
