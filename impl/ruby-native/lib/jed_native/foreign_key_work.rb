@@ -10,6 +10,8 @@ module JedNative
 
     def enforce_references(parent, changes, operation)
       return if changes.empty?
+      # An action reads and writes the tables this statement's own rows are in.
+      merge_cte_write if @cte_mutation && !@cte_mutation[:merged]
       if @reverse_check_statement != @foreign_key_checks.object_id
         @reverse_check_statement = @foreign_key_checks.object_id
         @reverse_checks = []

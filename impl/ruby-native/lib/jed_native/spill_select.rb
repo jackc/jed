@@ -25,14 +25,8 @@ module JedNative
         sources, joins, where = rewritten
       end
       input_sources = sources + joins.map { |join| join[:relation] }
-      scopes = input_sources.map { |source| spill_source_columns(source) }
+      scopes = spill_input_scopes(sources, joins)
       scope = scopes.flatten(1)
-      joins.each_with_index do |join, index|
-        if %i[left left_outer].include?(join[:kind])
-          start = scopes.take(sources.length + index).sum(&:length)
-          scopes[sources.length + index].length.times { |i| scope[start + i] = scope[start + i].merge(whole_nullable: true) }
-        end
-      end
       projections = expand_stars(statement[:columns], scope)
       expressions = projections.map { |item| fold_constants(compile(item[:expr], scope)) }
       columns = projections.zip(expressions).map { |item, expression| { name: item[:alias] || expression_name(item[:expr]), type: expression.type } }
@@ -66,7 +60,7 @@ module JedNative
         inner = physical_plan[:inner].merge(native_join_algorithm: physical_plan[:algorithm], native_index_plan: physical_plan[:index])
         joins = [joins.first.merge(relation: inner)]
         input_sources = sources + [inner]
-        scopes = input_sources.map { |source| spill_source_columns(source) }
+        scopes = spill_input_scopes(sources, joins)
       end
       # A fully fixed prefix keeps authored slots in the spill lane. Use
       # the same access identities (and profile nodes) as the in-memory lane.
@@ -407,11 +401,20 @@ module JedNative
       (FIXED_SPILL_AGGREGATES + COLLECTION_SPILL_AGGREGATES).include?(node[:name]) && !node[:within_group] && (node[:order_by] || []).empty?
     end
 
+    # Each input's columns, marked where an outer join may NULL-extend them.
+    def spill_input_scopes(sources, joins)
+      sources.map { |source| spill_source_columns(source) } + joins.map do |join|
+        columns = spill_source_columns(join[:relation])
+        next columns unless %i[left left_outer].include?(join[:kind])
+        columns.map { |column| column.merge(whole_nullable: true) }
+      end
+    end
+
     def spill_source_columns(source)
       if source[:kind] == :table && (stored = @tables[source[:name]]) && !@ctes.key?(source[:name])
         table_columns(stored, source[:alias] || source[:name])
       else
-        ParameterBindings.new(self, {}).relation_columns(source)
+        ParameterBindings.new(self, {}).relation_columns(source, @outer.flat_map(&:first))
       end
     end
 
@@ -467,14 +470,16 @@ module JedNative
       end
       visit.call(statement)
       # A virtual column reads as its expression over the stored columns of
-      # its own relation (generated-columns.md §5.1).
+      # its own relation (generated-columns.md §5.1), and tests a stored one
+      # where an outer join may NULL-extend that relation (§5.3).
       scope.each_with_index do |column, index|
         info = touched[index] && column[:virtual]
         next unless info
         names = generation_column_names(info[:expr])
         scope.each_with_index do |other, position|
           ordinal = other[:source_ordinal]
-          touched[position] = true if other[:table] == column[:table] && ordinal && names.include?(info[:names][ordinal])
+          touched[position] = true if other[:table] == column[:table] && ordinal &&
+                                     (names.include?(info[:names][ordinal]) || column[:whole_nullable] && ordinal == info[:guard])
         end
       end
       touched

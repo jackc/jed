@@ -235,6 +235,9 @@ module JedNative
               declared = column.dup
               column[:type] = Types.normalize(action[:type])
               column[:type_mod] = action[:type_mod]
+              # What the file held of a host type is not of the new one.
+              column.delete(:host_storage)
+              column.delete(:host_default)
               if action.key?(:domain)
                 action[:domain] ? column[:domain] = action[:domain] : column.delete(:domain)
               end

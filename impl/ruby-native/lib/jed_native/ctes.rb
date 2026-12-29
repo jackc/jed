@@ -178,11 +178,6 @@ module JedNative
       with_cte_mutation(statement) { super }
     end
 
-    def enforce_references(table, changes, operation, *rest)
-      merge_cte_write if @cte_mutation && !@cte_mutation[:merged]
-      super
-    end
-
     private
 
     def validate_cte_structure(node, top_level = false)
