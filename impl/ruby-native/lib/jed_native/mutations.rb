@@ -250,6 +250,7 @@ module JedNative
         else
           expr = fold_constants(compile(node, scope))
           require_assignable(expr, t[:columns][target])
+          expr = assignment_conversion(expr, t[:columns][target])
         end
         if expr.kind == :literal && expr.value.is_a?(String)
           column = t[:columns][target]
@@ -277,6 +278,17 @@ module JedNative
       end
 
       raise Error.new('42804', "column #{column[:name]} is of type #{column[:type]} but expression is of type #{expression.type}")
+    end
+
+    # A SET expression whose conversion to the column's type is a node of its own, metered per row.
+    def assignment_conversion(expression, column)
+      type = column[:type]
+      if composite_type?(type.delete_suffix('[]')) && expression.kind == :array && expression.args.any? { |arg| arg.type == 'record' }
+        raise Error.new('42804', "column #{column[:name]} is of type #{type} but expression is of type record[]")
+      end
+      return expression unless composite_type?(type) && site_bare_literal?(expression) || type == 'bpchar[]' && expression.type == 'text[]'
+
+      Expression.new(kind: :cast, type: type, args: [expression])
     end
 
     def mutation_copy_row(table, original)

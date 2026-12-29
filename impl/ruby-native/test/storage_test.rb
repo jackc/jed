@@ -425,18 +425,18 @@ module RubyStorageTest
          array[row(timestamptz '-infinity', 1)::stamp, row(timestamptz '2024-01-15 12:00:00+00', 2)::stamp, row(timestamptz 'infinity', 3)::stamp],
          '[-infinity,infinity]'::tstzrange)
       SQL
-      expected = db.query('select dates::text, stamps::text, span::text from t').rows
+      expected = db.query('select dates::text, stamps::text, lower(span), upper(span) from t').rows
       db.close
       database.close
       database = JedNative.open(path)
       db = database.session
-      assert(db.query('select dates::text, stamps::text, span::text from t').rows == expected, 'temporal container storage round trip changed values')
+      assert(db.query('select dates::text, stamps::text, lower(span), upper(span) from t').rows == expected, 'temporal container storage round trip changed values')
       db.execute('insert into t select 2, dates, stamps, span from t')
       db.close
       database.close
       database = JedNative.open(path)
       db = database.session
-      assert(db.query('select dates::text, stamps::text, span::text from t order by id').rows == expected * 2)
+      assert(db.query('select dates::text, stamps::text, lower(span), upper(span) from t order by id').rows == expected * 2)
       db.close
       database.close
     end

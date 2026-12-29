@@ -380,8 +380,9 @@ module JedNative
         if column[:identity] == :always && clause[:overriding] != 'system'
           raise Error.new('428C9', "cannot insert a non-DEFAULT value into column #{column[:name]}")
         end
-        provided[ordinal] = compile(node, scope)
+        provided[ordinal] = fold_constants(compile(node, scope))
         require_assignable(provided[ordinal], column)
+        provided[ordinal] = assignment_conversion(provided[ordinal], column)
       end
       { provided: provided, defaults: merge_insert_defaults(t, provided), generation: generation_plan(t) }
     end
