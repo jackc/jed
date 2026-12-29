@@ -175,7 +175,7 @@ module JedNative
       if statement[:kind] == :reindex
         reindex_targets(statement).each { |table, _| materialize_paged_table(table) }
       end
-      if %i[truncate alter_table reindex].include?(statement[:kind])
+      if %i[alter_table reindex].include?(statement[:kind])
         table = @tables[statement[:table] || statement[:name]]
         original = table if table && table[:rows].is_a?(PagedRows) && %i[insert update delete].include?(statement[:kind])
         materialize_paged_table(table) if table

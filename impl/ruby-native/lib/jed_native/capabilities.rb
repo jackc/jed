@@ -93,7 +93,7 @@ module JedNative
         end
         if kind == :select && node[:into]
           authorize_ddl(node[:into].merge(kind: :create_table))
-        elsif kind.to_s.start_with?('create_', 'alter_', 'drop_') || %i[truncate analyze reindex].include?(kind)
+        elsif kind.to_s.start_with?('create_', 'alter_', 'drop_') || %i[analyze reindex].include?(kind)
           authorize_ddl(node)
           if %i[alter_view alter_table].include?(kind) && (view = @views[node[:name]])
             changes_definer = (node[:actions] || []).any? do |action|
@@ -122,6 +122,8 @@ module JedNative
           end
         elsif %i[insert update delete].include?(kind)
           authorize_mutation(node, ctes, tables, seen_views)
+        elsif kind == :truncate
+          authorize_truncate(node)
         elsif kind == :analyze
           require_privilege(node[:table], :select) if @tables.key?(node[:table])
         elsif kind == :reindex && %i[table index].include?(node[:object])
@@ -145,6 +147,19 @@ module JedNative
           authorize_node(child, ctes, tables, seen_views)
         end
       end
+    end
+
+    # TRUNCATE is a write: DELETE on every table it empties (session.md §5.3).
+    # A target that does not resolve contributes its own name; execution reports it.
+    def authorize_truncate(statement)
+      statement[:names].each { |name| require_privilege(name, :delete) }
+      return unless statement[:cascade]
+      emptied = begin
+        truncate_tables(statement)
+      rescue Error
+        []
+      end
+      emptied.each { |name| require_privilege(name, :delete) }
     end
 
     def authorize_ddl(statement)

@@ -331,15 +331,6 @@ module JedNative
       Result.new
     end
 
-    def truncate(stmt)
-      (stmt[:tables] || stmt[:names] || [stmt[:table] || stmt[:name]]).each do |name|
-        t = table(name)
-        @tables[t[:name]] = t.merge(rows: [], rowids: [], next_rowid: 1)
-      end
-      @dirty = true
-      Result.new
-    end
-
     def assign(value, column, source = nil)
       target = column[:type]
       source_type = source&.type || Types.infer(value)
@@ -496,7 +487,6 @@ module JedNative
     end
 
     def update(stmt)
-      raise Error.new('0A000', 'UPDATE FROM is not implemented') if stmt[:from] && !stmt[:from].empty?
       t = table(stmt[:table])
       cols = table_columns(t, stmt[:alias] || t[:name])
       predicate = compile_filter(stmt[:where], cols)
@@ -524,7 +514,6 @@ module JedNative
     end
 
     def delete(stmt)
-      raise Error.new('0A000', 'DELETE USING is not implemented') if stmt[:using] && !stmt[:using].empty?
       t = table(stmt[:table])
       cols = table_columns(t, stmt[:alias] || t[:name])
       predicate = compile_filter(stmt[:where], cols)

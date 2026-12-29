@@ -87,6 +87,7 @@ module JedNative
     def virtual_expansion(scope, index, depth)
       entry = scope[index]
       info = entry[:virtual]
+      return Expression.new(kind: :literal, type: info[:type], value: nil) if entry[:version_absent]
       require_parsed_definition(info[:expr]) if respond_to?(:require_parsed_definition, true)
       siblings = virtual_siblings(scope, index)
       bind = lambda do |ordinal|
@@ -97,7 +98,7 @@ module JedNative
       rewritten = virtual_rebind(info[:expr], info[:names], bind)
       target = depth ? [] : scope
       expression = virtual_coerce(compile_bound(rewritten, target, []), info)
-      return expression unless virtual_nullable?(entry) && !null_propagating?(info[:expr])
+      return expression unless entry[:whole_nullable] && !null_propagating?(info[:expr])
       guard = info[:guard]
       unless guard && siblings[guard]
         raise Error.new('0A000', "cannot read virtual generated column \"#{info[:name]}\" of a relation an outer join may NULL-extend")
@@ -145,10 +146,6 @@ module JedNative
       end
     end
 
-    def virtual_nullable?(entry)
-      entry[:whole_nullable] || entry[:row_version]
-    end
-
     # Null-propagating (§5.3): a syntactic, conservative rule.
     def null_propagating?(node)
       return false unless node.is_a?(Hash)
@@ -156,7 +153,7 @@ module JedNative
       when :column then true
       when :cast then null_propagating?(node[:expr])
       when :unary
-        %w[- +].include?(node[:op].to_s) && null_propagating?(node[:expr] || node[:operand])
+        node[:op].to_s == '-' && null_propagating?(node[:expr] || node[:operand])
       when :binary
         NULL_PROPAGATING_BINARY.include?(node[:op].to_s) && (null_propagating?(node[:left]) || null_propagating?(node[:right]))
       when :paren, :parenthesized then null_propagating?(node[:expr])

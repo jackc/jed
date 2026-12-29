@@ -162,6 +162,24 @@ module JedNative
       result
     end
 
+    # TABLE and ONLY are keywords only when a name follows (grammar.md §65).
+    def truncate_statement
+      expect('truncate')
+      advance if at?('table') && identifier_token?(1)
+      targets = separated do
+        advance if at?('only') && identifier_token?(1)
+        name, database = qualified_name
+        accept('*')
+        { name: name, database: database }
+      end
+      restart = accept('restart')
+      expect('identity') if restart || accept('continue')
+      cascade = accept('cascade')
+      accept('restrict') unless cascade
+      { kind: :truncate, name: targets.first[:name], database: targets.first[:database], names: targets.map { |target| target[:name] },
+        targets: targets, restart_identity: restart, cascade: cascade }
+    end
+
     def name_list
       expect('(')
       names = separated { identifier }
@@ -225,6 +243,7 @@ module JedNative
       when 'explain' then explain_statement
       when 'reindex' then reindex_statement
       when 'refresh' then refresh_statement
+      when 'truncate' then truncate_statement
       else
         syntax('expected SQL statement')
       end
@@ -314,7 +333,7 @@ module JedNative
           materialized = true
         end
         expect('(')
-        body = nested { statement }
+        body = nested { with_body }
         expect(')')
         cte = { name: name, columns: columns, query: body, materialized: materialized }
         if accept('search')
@@ -344,9 +363,14 @@ module JedNative
         end
         cte
       end
-      body = statement
-      syntax('multiple WITH clauses') if body[:with]
-      body.merge(with: definitions, recursive: recursive)
+      syntax('multiple WITH clauses') if at?('with')
+      with_body.merge(with: definitions, recursive: recursive)
+    end
+
+    # What a WITH list may precede or hold: a query or a data-modifying statement.
+    def with_body
+      return statement if %w[select values ( with insert update delete merge].any? { |word| at?(word) }
+      syntax('expected SELECT, VALUES, INSERT, UPDATE, DELETE or MERGE')
     end
 
     def query
@@ -2048,28 +2072,13 @@ module JedNative
 
     def assignments
       separated do
-        if at?('(')
-          columns = name_list
-          expect('=')
-          { columns: columns, expr: expression }
-        else
-          column = identifier
-          fields = []
-          fields << identifier while accept('.')
-          specs = []
-          while accept('[')
-            low = at?(':') ? nil : expression
-            slice = accept(':')
-            high = slice && !at?(']') ? expression : nil
-            expect(']')
-            specs << { index: slice ? nil : low, low: slice ? low : nil, high: high, slice: slice }
-          end
-          expect('=')
-          value = { column: column, expr: expression }
-          value[:subscripts] = specs unless specs.empty?
-          value[:field] = fields.first unless fields.empty?
-          value
-        end
+        column = identifier
+        fields = []
+        fields << identifier while accept('.')
+        expect('=')
+        value = { column: column, expr: expression }
+        value[:field] = fields.first unless fields.empty?
+        value
       end
     end
 
@@ -2084,7 +2093,7 @@ module JedNative
       table_alias = target_alias('set')
       expect('set')
       result = { kind: :update, table: table, database: database, alias: table_alias, assignments: assignments }
-      result[:from], result[:joins] = from_clause if accept('from')
+      return joined_write(result) if accept('from')
       result[:where] = expression if accept('where')
       parse_returning(result)
       result
@@ -2096,7 +2105,7 @@ module JedNative
       table, database = qualified_name
       table_alias = target_alias
       result = { kind: :delete, table: table, database: database, alias: table_alias }
-      result[:using], result[:joins] = from_clause if accept('using')
+      return joined_write(result) if accept('using')
       result[:where] = expression if accept('where')
       parse_returning(result)
       result

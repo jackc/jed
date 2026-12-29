@@ -437,8 +437,9 @@ module JedNative
             [item.merge(alias: item[:alias] || expression_name(node))]
           end
         end
+        versions = view_version_columns(statement, view, plan, aliases)
         rewritten[:returning] = projections.map do |item|
-          item.merge(expr: rewrite_view_value(item[:expr], plan[:columns], qualifiers, label))
+          item.merge(expr: rewrite_view_value(item[:expr], plan[:columns], qualifiers, label, versions: versions))
         end
       end
       previous_checks, previous_visibility = @view_write_checks, @view_conflict_visibility
@@ -523,27 +524,31 @@ module JedNative
 
     def rewrite_view_assignments(assignments, view, plan, qualifiers, label)
       assignments.map do |assignment|
-        names = assignment[:columns] || [assignment[:column]]
-        targets = names.map { |name| writable_view_column(plan, name) }
+        name = assignment[:column]
+        target = writable_view_column(plan, name)
         node = assignment[:expr]
         if node[:kind] == :default
-          node = view[:defaults]&.[](names.first) || { kind: :literal, type: 'unknown', value: nil }
+          node = view[:defaults]&.[](name) || { kind: :literal, type: 'unknown', value: nil }
         else
           node = rewrite_view_value(node, plan[:columns], qualifiers, label)
         end
-        assignment.merge(column: targets.first, columns: assignment[:columns] && targets, expr: node)
+        assignment.merge(column: target, expr: node)
       end
     end
 
-    def rewrite_view_value(value, mapping, qualifiers, current_label, local_names = [])
+    # versions maps a RETURNING qualifier to the view's columns in that row version.
+    def rewrite_view_value(value, mapping, qualifiers, current_label, local_names = [], versions: {})
       case value
-      when Array then value.map { |child| rewrite_view_value(child, mapping, qualifiers, current_label, local_names) }
+      when Array then value.map { |child| rewrite_view_value(child, mapping, qualifiers, current_label, local_names, versions: versions) }
       when Hash
         if value[:kind] == :column
           qualifier = value[:table]
           return value if qualifier ? !qualifiers.include?(qualifier) : local_names.include?(value[:name])
-          replacement = mapping[value[:name]]
+          replacement = versions.fetch(qualifier, mapping)[value[:name]]
           raise Error.new('42703', "unknown view column #{value[:name]}") unless replacement
+          if replacement[:kind] == :unreadable_version
+            raise Error.new('0A000', "cannot read virtual generated column \"#{value[:name]}\" of a relation an outer join may NULL-extend")
+          end
           replacement = Marshal.load(Marshal.dump(replacement))
           version = current_label ? qualifier || current_label : qualifier
           visit_view_nodes(replacement) { |node| node[:table] = version if node[:kind] == :column && node[:view_target] }
@@ -555,10 +560,10 @@ module JedNative
           local_qualifiers = sources.map { |source| source[:alias] || source[:name] }
           active_qualifiers = qualifiers - local_qualifiers
           value.transform_values do |child|
-            rewrite_view_value(child, mapping, active_qualifiers, current_label, local_names + local_columns.map { |column| column[:name] })
+            rewrite_view_value(child, mapping, active_qualifiers, current_label, local_names + local_columns.map { |column| column[:name] }, versions: versions)
           end
         else
-          value.transform_values { |child| rewrite_view_value(child, mapping, qualifiers, current_label, local_names) }
+          value.transform_values { |child| rewrite_view_value(child, mapping, qualifiers, current_label, local_names, versions: versions) }
         end
       else value
       end

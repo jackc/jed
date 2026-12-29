@@ -74,6 +74,19 @@ module JedNative
       parse_returning(result)
       result
     end
+
+    # UPDATE ... FROM and DELETE ... USING are a MERGE with one unconditional
+    # WHEN MATCHED clause (grammar.md §64); :origin keeps the statement written.
+    def joined_write(write)
+      from, joins = from_clause
+      condition = accept('where') ? expression : { kind: :literal, value: true, type: 'boolean' }
+      clause = { match: :matched, action: write[:kind] }
+      clause[:assignments] = write[:assignments] if write[:kind] == :update
+      result = { kind: :merge, origin: write[:kind], table: write[:table], database: write[:database], alias: write[:alias],
+                 source: { from: from, joins: joins }, on: condition, clauses: [clause] }
+      parse_returning(result)
+      result
+    end
   end
   Parser.include(MergeSyntax)
 
@@ -112,7 +125,11 @@ module JedNative
       versions = %w[old new].flat_map do |name|
         @engine.table_columns(table, aliases[name.to_sym] || name).map { |column| column.merge(binding_scope: @scope_depth, qualified_only: true) }
       end
-      returning_scope = source + target + versions + [{ name: '?merge_action?', type: 'text', qualified_only: true, native_merge_action: true }] + outer
+      returning_scope = if node[:origin]
+        target + source + versions + outer
+      else
+        source + target + versions + [Merge::MERGE_ACTION_COLUMN] + outer
+      end
       (node[:returning] || []).flat_map do |item|
         expr = item[:expr]
         if expr[:kind] == :star
@@ -285,14 +302,17 @@ module JedNative
           node = item[:expr]
           if node[:kind] == :star && (!node[:table] || qualifiers.include?(node[:table]))
             columns = view_schema(view).map { |column| { expr: { kind: :column, name: column[:name], table: node[:table] || label }, alias: column[:name] } }
-            node[:table] ? columns : [{ expr: { kind: :star, native_merge_source: true } }] + columns
+            next columns if node[:table]
+            source = { expr: { kind: :star, native_merge_source: true } }
+            statement[:origin] ? columns + [source] : [source] + columns
           else
             [item.merge(alias: item[:alias] || expression_name(node))]
           end
         end
+        versions = view_version_columns(statement, view, top, aliases)
         rewritten[:returning] = projections.map do |item|
           next item if item[:expr][:native_merge_source]
-          item.merge(expr: rewrite_view_value(item[:expr], top[:columns], qualifiers, label, local))
+          item.merge(expr: rewrite_view_value(item[:expr], top[:columns], qualifiers, label, local, versions: versions))
         end
       end
       base_columns = table_columns(table(top[:table]), label)
@@ -405,10 +425,12 @@ module JedNative
       t = table(statement[:table])
       label = statement[:alias] || statement[:table]
       source_label = merge_source_label(statement)
-      raise Error.new('42712', "table name \"#{label}\" specified more than once") if source_label && source_label == label
+      raise Error.new('42712', "name \"#{local_domain_name(label)}\" specified more than once") if !statement[:origin] && source_label == label
       raw_source = merge_source_columns(statement)
-      label = statement[:alias] || statement[:table]
-      raise Error.new('42P09', 'ambiguous target alias') if raw_source.any? { |c| c[:table] == label }
+      if raw_source.any? { |column| column[:table] == label }
+        raise Error.new('42712', "table name #{local_domain_name(label)} specified more than once") if statement[:origin]
+        raise Error.new('42P09', 'ambiguous target alias')
+      end
       visible = raw_source.reject { |column| column[:qualified_only] || column[:star_hidden] }
       hidden = raw_source.select { |column| column[:qualified_only] && !column[:star_hidden] }
       source_scope = visible + hidden
@@ -439,10 +461,10 @@ module JedNative
       end
       return_scope, return_exprs, return_columns = merge_returning(statement, t, label, source_label, source_scope)
       filter = view_context && view_context[:filter] && compile_filter(view_context[:filter], target_scope)
-      touched = merge_touched(width, on, clauses, return_exprs, source_width)
+      touched = merge_touched(width, on, clauses, return_exprs, source_width, statement[:origin])
       access = correlated(source_scope, Array.new(source_width)) { scan_access_plan(t, probe, statement) }
       prepared = { t: t, label: label, source_scope: source_scope, query: query, width: width, source_width: source_width,
-                   on: on, probe: probe, clauses: clauses, filter: filter, touched: touched, access: access,
+                   origin: statement[:origin], on: on, probe: probe, clauses: clauses, filter: filter, touched: touched, access: access,
                    return_scope: return_scope, return_exprs: return_exprs, return_columns: return_columns,
                    by_source: clauses.any? { |clause| clause[:match] == :by_source } }
       keys = access[:kind] == :full && hash_join_keys(on, width, costed: true)
@@ -525,7 +547,7 @@ module JedNative
       loop_cost = @cost - start
       probe_cost = 0
       actions, affected, matched = [], {}, {}
-      by_source = prepared[:by_source]
+      by_source, joined = prepared.values_at(:by_source, :origin)
       choose = lambda do |match, context|
         clauses.find { |clause| clause[:match] == match && (!clause[:condition] || evaluate(clause[:condition], context) == true) }
       end
@@ -548,6 +570,8 @@ module JedNative
         accepted = evaluate(on, context) == true
         loop_cost += @cost - mark
         next false unless accepted
+        # A joined write changes a target row once: a later pair stops here (grammar.md §64).
+        next true if joined && affected[merge_identity(row)]
         matched[merge_identity(row)] = true if by_source
         plan_action.call(choose.call(:matched, context), row, context, source_row)
         true
@@ -614,13 +638,15 @@ module JedNative
       @native_scan_columns, @native_scan_statement = previous_columns, previous_statement
     end
 
-    def merge_touched(width, on, clauses, return_exprs, source_width)
+    def merge_touched(width, on, clauses, return_exprs, source_width, joined)
       ordinals = []
       visit = lambda do |expression, limit, modulo|
         expression_nodes(expression).each do |node|
           next unless node.kind == :column && node.value.is_a?(Integer)
           index = node.value
           if modulo
+            # RETURNING reads [source | target | old | new], or for a joined write [target | source | old | new].
+            index += index < width ? source_width : index < width + source_width ? -width : 0 if joined
             next if index < source_width || index >= source_width + 3 * width
             ordinals << (index - source_width) % width
           elsif index < limit
@@ -641,21 +667,22 @@ module JedNative
     def merge_returning(statement, t, label, source_label, source_scope)
       return [nil, nil, nil] unless statement[:returning]
       explicit = statement[:returning_aliases] || {}
-      taken = [label, source_label].compact
+      taken = [label, source_label, *source_scope.map { |column| column[:table] }].compact
       aliases = { old: 'old', new: 'new' }.reject { |version, name| !explicit.key?(version) && (explicit.value?(name) || taken.include?(name)) }.merge(explicit)
-      raise Error.new('42712', 'duplicate RETURNING alias') if explicit.values.uniq.length != explicit.length || explicit.values.include?(label)
+      raise Error.new('42712', 'duplicate RETURNING alias') if explicit.values.uniq.length != explicit.length || explicit.values.any? { |name| taken.include?(name) }
       target = table_columns(t, label)
-      scope = source_scope + target
-      %i[old new].each do |version|
-        name = aliases[version]
-        columns = table_columns(t, name || "?#{version}?").map { |column| column.merge(qualified_only: true, row_version: version) }
-        scope.concat(columns)
+      joined = statement[:origin]
+      scope = joined ? target + source_scope : source_scope + target
+      returning_versions(statement).each do |version, presence|
+        columns = table_columns(t, aliases[version] || "?#{version}?")
+        scope.concat(columns.map { |column| row_version_column(column, version, presence) })
       end
-      scope << MERGE_ACTION_COLUMN
+      scope << MERGE_ACTION_COLUMN unless joined
+      source_start = joined ? target.length : 0
       items = statement[:returning].flat_map do |item|
         next [item] unless item[:expr][:native_merge_source]
         source_scope.each_index.reject { |i| source_scope[i][:qualified_only] }.map do |i|
-          { expr: { kind: :column, table: source_scope[i][:table], name: source_scope[i][:name], native_ordinal: i }, alias: source_scope[i][:name] }
+          { expr: { kind: :column, table: source_scope[i][:table], name: source_scope[i][:name], native_ordinal: source_start + i }, alias: source_scope[i][:name] }
         end
       end
       projections = expand_stars(items, scope)
@@ -719,7 +746,8 @@ module JedNative
         memory_owner = query_memory_owner if @query_memory
         output = actions.map do |kind, old_row, new_row, source_row|
           current = kind == :delete ? old_row : new_row
-          context = MutationFrame.new([source_row || null_source, current, old_row || null_target, new_row || null_target, [kind.to_s.upcase]])
+          pair = prepared[:origin] ? [current, source_row] : [source_row || null_source, current]
+          context = MutationFrame.new([*pair, old_row || null_target, new_row || null_target, [kind.to_s.upcase]])
           charge
           values = return_exprs.map { |expression| evaluate(expression, context) }
           query_memory_add_row(memory_owner, values, return_columns) if @query_memory
@@ -778,7 +806,8 @@ module JedNative
         children << tail
       end
       by_source = children[1]
-      root = plan_node("Merge #{t[:local_name] || t[:name]}", "when=#{original[:clauses].length}",
+      root = plan_node("#{(original[:origin] || :merge).to_s.capitalize} #{t[:local_name] || t[:name]}",
+                       original[:origin] ? 'joined' : "when=#{original[:clauses].length}",
                        saturate.call(rows + (by_source ? by_source.rows : 0)), saturate.call(loop.cost + (by_source ? by_source.cost : 0)), children)
       plan_nodes(root).each { |node| node.actual ||= 0 }
       root.instance_variable_set(:@native_merge_profile, profile)

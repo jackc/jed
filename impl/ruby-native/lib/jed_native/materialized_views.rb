@@ -164,10 +164,6 @@ module JedNative
       return if @views.empty?
       case statement[:kind]
       when :insert, :update, :delete, :merge then refuse_matview_write(statement[:table])
-      when :truncate
-        (statement[:tables] || statement[:names] || [statement[:table] || statement[:name]]).each do |name|
-          raise Error.new('42809', "\"#{name}\" is not a table") if matview?(name)
-        end
       end
     end
 

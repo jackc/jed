@@ -145,7 +145,6 @@ module JedNative
     end
 
     def update(stmt)
-      raise Error.new('0A000', 'UPDATE FROM is not implemented') if stmt[:from] && !stmt[:from].empty?
       t = table(stmt[:table])
       scope = table_columns(t, stmt[:alias] || t[:name])
       assignments = resolve_assignments(t, stmt[:assignments], scope)
@@ -198,7 +197,6 @@ module JedNative
     end
 
     def delete(stmt)
-      raise Error.new('0A000', 'DELETE USING is not implemented') if stmt[:using] && !stmt[:using].empty?
       t = table(stmt[:table])
       scope = table_columns(t, stmt[:alias] || t[:name])
       predicate = compile_filter(stmt[:where], scope)
@@ -262,32 +260,30 @@ module JedNative
     end
 
     def resolve_assignments(t, assignments, scope)
-      names = assignments.flat_map { |assignment| assignment[:columns] || [assignment[:column]] }
+      names = assignments.map { |assignment| assignment[:column] }
       assignments.each { |assignment| reject_field_assignment(t, assignment) if assignment[:field] }
       mutation_target_indices(t, names)
       assignments.map do |assignment|
-        targets = mutation_target_indices(t, assignment[:columns] || [assignment[:column]])
-        raise Error.new('0A000', 'subscript assignment is not implemented') if assignment[:subscripts]
+        target = mutation_target_indices(t, [assignment[:column]]).first
         node = assignment[:expr]
-        if node[:kind] != :default && targets.any? { |i| t[:columns][i][:identity] == :always }
+        if node[:kind] != :default && t[:columns][target][:identity] == :always
           raise Error.new('428C9', 'GENERATED ALWAYS requires DEFAULT')
         end
         if node[:kind] == :default
-          raise Error.new('42601', 'DEFAULT requires one target column') unless targets.length == 1
-          node = column_default_node(t[:columns][targets[0]]) || { kind: :literal, type: 'unknown', value: nil }
+          node = column_default_node(t[:columns][target]) || { kind: :literal, type: 'unknown', value: nil }
           expr = fold_constants(compile(node, []))
         else
           expr = fold_constants(compile(node, scope))
         end
-        if targets.size == 1 && expr.kind == :literal && expr.value.is_a?(String)
-          column = t[:columns][targets.first]
+        if expr.kind == :literal && expr.value.is_a?(String)
+          column = t[:columns][target]
           host = host_type(column[:type].delete_suffix('[]'))
           if host&.typmod_input && (mod = host_column_typmod(column))
             value = read_host_text(expr.value, host, mod, column[:type].end_with?('[]'))
             expr = Expression.new(kind: :literal, value: value, type: column[:type])
           end
         end
-        [targets, expr]
+        [target, expr]
       end
     end
 
@@ -300,14 +296,8 @@ module JedNative
 
     def apply_assignments(t, original, context, assignments, retain: false)
       replacement = retain ? mutation_copy_row(t, original) : original.dup
-      assignments.each do |targets, expression|
-        value = evaluate(expression, context)
-        values = targets.length == 1 ? [value] : value
-        raise Error.new('42601', 'row assignment has wrong width') unless values.is_a?(Array) && values.length == targets.length
-        targets.each_with_index do |ordinal, index|
-          source = targets.length == 1 ? expression : expression.args&.at(index)
-          replacement[ordinal] = assign(values[index], t[:columns][ordinal].merge(nullable: true), source)
-        end
+      assignments.each do |target, expression|
+        replacement[target] = assign(evaluate(expression, context), t[:columns][target].merge(nullable: true), expression)
       end
       replacement
     end
@@ -337,8 +327,9 @@ module JedNative
         raise Error.new('42712', 'duplicate RETURNING alias')
       end
       scope = table_columns(t, name)
-      %i[old new].each do |version|
-        scope.concat(table_columns(t, aliases[version]).map { |c| c.merge(qualified_only: true, row_version: version) }) if aliases[version] && aliases[version] != name
+      returning_versions(stmt).each do |version, presence|
+        next unless aliases[version] && aliases[version] != name
+        scope.concat(table_columns(t, aliases[version]).map { |column| row_version_column(column, version, presence) })
       end
       projections = expand_stars(stmt[:returning], scope)
       expressions = projections.map { |projection| fold_constants(compile(projection[:expr], scope)) }

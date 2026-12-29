@@ -158,16 +158,13 @@ module JedNative
       return super if generated.empty?
       kept, targets = [], []
       assignments.each do |assignment|
-        names = assignment[:columns] || [assignment[:column]]
-        hits = names.filter_map { |name| t[:columns].find { |column| column[:name] == name && column[:generated] } }
-        unless hits.empty?
-          unless assignment[:expr]&.dig(:kind) == :default && names.length == 1
-            raise Error.new('428C9', "column \"#{hits.first[:name]}\" can only be updated to DEFAULT")
-          end
+        name = assignment[:column]
+        if t[:columns].any? { |column| column[:name] == name && column[:generated] }
+          raise Error.new('428C9', "column \"#{name}\" can only be updated to DEFAULT") unless assignment[:expr][:kind] == :default
           next
         end
         kept << assignment
-        targets.concat(names)
+        targets << name
       end
       result = super(t, kept, scope)
       recompute = generated.select { |ordinal| (generation_references(t[:columns][ordinal]) & targets).any? }

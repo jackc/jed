@@ -185,8 +185,9 @@ module JedNative
     end
 
     def truncate(statement)
+      names = truncate_tables(statement)
       result = super
-      query_memory_forget_tables(statement[:names] || [statement[:name] || statement[:table]])
+      query_memory_forget_tables(names)
       result
     end
 
