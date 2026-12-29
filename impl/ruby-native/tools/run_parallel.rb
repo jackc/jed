@@ -19,13 +19,20 @@ jobs = Integer(ENV.fetch('JED_JOBS', [Etc.nprocessors, 8].min.to_s))
 abort 'JED_JOBS must be positive' unless jobs.positive?
 kind = ARGV.shift
 
-def run_all(commands)
-  children = commands.map do |environment, command, log|
-    [Process.spawn(environment, *command, %i[out err] => log), log]
-  end
-  children.map { |pid, log| [Process.wait2(pid).last.success?, log] }
-ensure
-  (children || []).each { |pid, _| Process.kill(:TERM, pid) rescue nil } if $ERROR_INFO
+# Run every job, at most `limit` at a time; yields each index and whether it succeeded.
+def run_queue(count, limit)
+  queue = Queue.new
+  count.times { |index| queue << index }
+  queue.close
+  results = Array.new(count)
+  Array.new([limit, count].min) do
+    Thread.new do
+      while (index = queue.pop)
+        results[index] = Process.wait2(yield(index)).last.success?
+      end
+    end
+  end.each(&:join)
+  results
 end
 
 Dir.mktmpdir('jed-ruby-parallel') do |directory|
@@ -35,18 +42,20 @@ Dir.mktmpdir('jed-ruby-parallel') do |directory|
     corpus = ENV.fetch('JED_NATIVE_CORPUS_ROOT', File.join(ROOT, '../../spec/conformance/suites'))
     count = Dir[File.join(corpus, '**/*.test')].count { |path| path.include?(filter) }
     abort "no corpus paths match #{filter.inspect}" if count.zero?
-    shards = [jobs, count].min
-    results = run_all(Array.new(shards) do |index|
+    # More shards than jobs, so one slow file does not leave the other workers idle.
+    shards = [jobs * 8, count].min
+    results = run_queue(shards, jobs) do |index|
       environment = { 'JED_NATIVE_SHARD' => "#{index}/#{shards}", 'JED_NATIVE_REPORT' => File.join(directory, "#{index}.json") }
       if (transcript = ENV['JED_CONFORMANCE_TRANSCRIPT'])
         environment['JED_CONFORMANCE_TRANSCRIPT'] = "#{transcript}.#{index}"
       end
-      [environment, [RbConfig.ruby, File.join(ROOT, 'bin/conformance.rb'), filter], File.join(directory, "#{index}.log")]
-    end)
+      Process.spawn(environment, RbConfig.ruby, File.join(ROOT, 'bin/conformance.rb'), filter,
+                    %i[out err] => File.join(directory, "#{index}.log"))
+    end
     merged = {}
-    results.each_with_index do |(_, log), index|
+    shards.times do |index|
       report = File.join(directory, "#{index}.json")
-      abort "shard #{index} wrote no report:\n#{File.read(log)}" unless File.exist?(report)
+      abort "shard #{index} wrote no report:\n#{File.read(File.join(directory, "#{index}.log"))}" unless File.exist?(report)
       JSON.parse(File.read(report)).each do |key, value|
         merged[key] = case value
                       when Array then (merged[key] || []) + value
@@ -69,26 +78,16 @@ Dir.mktmpdir('jed-ruby-parallel') do |directory|
     merged['shards'] = shards
     File.write(ENV['JED_NATIVE_REPORT'], "#{JSON.pretty_generate(merged)}\n") if ENV['JED_NATIVE_REPORT']
     puts JSON.generate(merged.except('failures'))
-    exit(results.all?(&:first) ? 0 : 1)
+    exit(results.all? ? 0 : 1)
   when 'tests'
     names = ENV['JED_NATIVE_TEST_FILES']&.split(',') || Dir[File.join(ROOT, 'test/*_test.rb')].map { |path| File.basename(path) }.sort
-    queue = Queue.new
-    names.each { |name| queue << name }
-    queue.close
-    failures = Queue.new
-    output = Mutex.new
-    Array.new([jobs, names.length].min) do
-      Thread.new do
-        while (name = queue.pop)
-          log = File.join(directory, "#{name}.log")
-          pid = Process.spawn({ 'JED_NATIVE_TEST_FILES' => name }, RbConfig.ruby, File.join(__dir__, 'run_tests.rb'), %i[out err] => log)
-          success = Process.wait2(pid).last.success?
-          failures << name unless success
-          output.synchronize { puts File.read(log) } unless success
-        end
-      end
-    end.each(&:join)
-    failed = Array.new(failures.size) { failures.pop }.sort
+    results = run_queue(names.length, jobs) do |index|
+      Process.spawn({ 'JED_NATIVE_TEST_FILES' => names[index] }, RbConfig.ruby, File.join(__dir__, 'run_tests.rb'),
+                    %i[out err] => File.join(directory, "#{index}.log"))
+    end
+    failed = names.each_index.reject { |index| results[index] }
+    failed.each { |index| puts File.read(File.join(directory, "#{index}.log")) }
+    failed.map! { |index| names[index] }
     puts "ruby-native host tests: #{names.length - failed.length}/#{names.length} files passed"
     abort "failed: #{failed.join(', ')}" unless failed.empty?
   else
