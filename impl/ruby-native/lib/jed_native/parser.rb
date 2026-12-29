@@ -381,7 +381,9 @@ module JedNative
       if accept('order')
         expect('by')
         syntax('multiple ORDER BY clauses') if result[:order_by] && !result[:order_by].empty?
-        result[:order_by] = separated { order_term }
+        terms = separated { order_term }
+        terms.each { |term| resolve_collated_alias(term, result[:columns]) } if result[:kind] == :select
+        result[:order_by] = terms
       end
       row_limits(result)
       result.merge(native_query_base: query_base, native_depth: @depth_peak - query_base)
@@ -473,7 +475,6 @@ module JedNative
         distinct_on = parenthesized_expressions
         raise Error.new('42601', 'DISTINCT ON requires at least one expression') if distinct_on.empty?
       end
-      accept('all') unless distinct
       result = { kind: :select, columns: select_items, from: [], joins: [], distinct: distinct,
                  group_by: [], order_by: [], windows: {} }
       result[:distinct_on] = distinct_on if distinct_on
@@ -511,13 +512,34 @@ module JedNative
 
     def select_items
       separated do
-        expr = accept('*') ? { kind: :star } : expression
+        expr = star_item || expression
         explicit = accept('as')
         quoted = current.kind == :identifier
         name = identifier if explicit || alias_available?(LABEL_STOPS)
         syntax('a star projection cannot have an alias') if name && expr[:kind] == :star
         { expr: expr, alias: name, alias_quoted: quoted, alias_explicit: explicit }
       end
+    end
+
+    # `*` and `t.*` are select-list items only (grammar.md §15).
+    def star_item
+      return { kind: :star } if accept('*')
+      return unless identifier_token? && at?('.', 1) && at?('*', 2)
+      quoted = current.kind == :identifier
+      table = identifier
+      @index += 2
+      { kind: :star, table: table, table_quoted: quoted }
+    end
+
+    # A bare name keeps naming an output column under an explicit COLLATE
+    # (grammar.md §10). The definition of a stored query keeps the text written.
+    def resolve_collated_alias(term, items)
+      key = term[:expr]
+      return unless key[:kind] == :collate && key[:expr][:kind] == :column && !key[:expr][:table]
+      item = items.find { |candidate| candidate[:alias] == key[:expr][:name] }
+      return unless item
+      term[:written] = key
+      term[:expr] = key.merge(expr: Marshal.load(Marshal.dump(item[:expr])))
     end
 
     def alias_available?(stops)
@@ -778,7 +800,6 @@ module JedNative
             break unless precedence && precedence >= minimum
             syntax('comparison operators cannot be chained') if precedence == 30 && compared
             compared = precedence == 30 if precedence <= 30
-            syntax('star is only valid as a projection') if left[:kind] == :star
             advance
             if precedence == 30 && %w[any some all].any? { |word| at?(word) } && at?('(', 1)
               quantifier = advance.value
@@ -788,7 +809,6 @@ module JedNative
               left = { kind: :quantified, op: op, left: left, right: right, quantifier: quantifier == 'some' ? 'any' : quantifier }
             else
               right = expression(precedence + 1)
-              syntax('star is only valid as a projection') if right[:kind] == :star
               left = { kind: :binary, op: op, left: left, right: right }
             end
           end
@@ -847,12 +867,10 @@ module JedNative
         expect(')')
         node
       elsif accept('between')
-        symmetric = accept('symmetric')
-        accept('asymmetric') unless symmetric
         low = expression(31)
         expect('and')
         high = expression(31)
-        between_node(left, low, high, negated, symmetric)
+        between_node(left, low, high, negated)
       elsif similar_to?(0)
         # SIMILAR TO keeps its own node so stored text round-trips; resolution
         # desugars it to `~ similar_to_escape(p [, e])` (regex.md §8f.2).
@@ -896,9 +914,13 @@ module JedNative
         end
         return { kind: :unary, op: op, expr: value }
       end
+      # Only a parenthesized base, and a field of one, has fields (grammar.ebnf postfix).
+      fields = at?('(')
       value = primary
       chain = 0
       loop do
+        break syntax('field access needs a parenthesized base') if at?('.') && !fields
+        fields = at?('.')
         if accept('::')
           type, modifier = type_name
           value = with_type_text({ kind: :cast, expr: value, type: type, type_mod: modifier })
@@ -958,9 +980,10 @@ module JedNative
         table_quoted = current.kind == :identifier
         table = identifier
         expect('.')
-        return { kind: :star, table: table, table_quoted: table_quoted } if accept('*')
         quoted = current.kind == :identifier
-        return { kind: :column, name: identifier, table: table, quoted: quoted, table_quoted: table_quoted }
+        name = identifier
+        syntax('a column reference has at most one qualifier') if at?('.')
+        return { kind: :column, name: name, table: table, quoted: quoted, table_quoted: table_quoted }
       end
       quoted = current.kind == :identifier
       name = advance.value
@@ -993,7 +1016,7 @@ module JedNative
           return { kind: :exists, query: body }
         when 'array'
           if accept('[')
-            args = at?(']') ? [] : separated { at?('[') ? nested_array : expression }
+            args = at?(']') ? [] : separated { expression }
             expect(']')
             return { kind: :array, args: args }
           elsif accept('(')
@@ -1053,7 +1076,7 @@ module JedNative
         name = accept('varying') ? 'character varying' : 'bpchar'
       end
       if current.kind == :string && (quoted || !RESERVED_WORDS.key?(name))
-        value = { kind: :cast, expr: literal(advance.value, 'text'), type: TYPE_ALIASES.fetch(name, name), type_mod: nil }
+        value = { kind: :cast, expr: literal(advance.value, 'text', true), type: TYPE_ALIASES.fetch(name, name), type_mod: nil, typed_literal: true }
         value[:type_mod] = interval_modifier if name == 'interval' && interval_field?
         return value
       end
@@ -1106,15 +1129,6 @@ module JedNative
       value
     end
 
-    def nested_array
-      nested do
-        expect('[')
-        args = at?(']') ? [] : separated { at?('[') ? nested_array : expression }
-        expect(']')
-        { kind: :array, args: args }
-      end
-    end
-
     def case_expression
       operand = at?('when') ? nil : expression
       branches = []
@@ -1126,8 +1140,8 @@ module JedNative
       syntax('CASE requires WHEN') if branches.empty?
       fallback = accept('else') ? expression : literal(nil, 'null')
       expect('end')
-      # Each branch computes an aggregate or window operand of its own.
-      if operand && operand[:kind] == :call && (operand[:over] || plain_aggregate_call?(operand))
+      # Each branch computes an aggregate, window or subquery operand of its own.
+      if repeated_subject?(operand)
         branches.map! do |condition, value|
           [{ kind: :binary, op: '=', left: Marshal.load(Marshal.dump(operand)), right: condition }, value]
         end
@@ -1176,7 +1190,6 @@ module JedNative
       end
       distinct = accept('distinct')
       syntax('DISTINCT requires an argument') if distinct && (at?(')') || at?('*'))
-      accept('all') unless distinct
       args = []
       names = []
       variadic = false
@@ -1664,24 +1677,23 @@ module JedNative
       column
     end
 
-    # An aggregate BETWEEN subject is two aggregate calls, each accumulated and
-    # charged as in the written-out `x >= lo AND x <= hi` (grammar.md §21), so
-    # it is written out here, where aggregates are collected from the tree.
-    def between_node(left, low, high, negated, symmetric)
-      node = { kind: :between, expr: left, low: low, high: high, negated: negated, symmetric: symmetric }
-      return node if symmetric || !plain_aggregate_call?(left)
+    # An aggregate, window call or subquery in the BETWEEN subject is two of them, each run
+    # and charged as in the written-out `x >= lo AND x <= hi` (grammar.md §21), so
+    # it is written out here, where they are collected from the tree.
+    def between_node(left, low, high, negated)
+      return { kind: :between, expr: left, low: low, high: high, negated: negated } unless repeated_subject?(left)
       body = { kind: :binary, op: 'and', left: { kind: :binary, op: '>=', left: left, right: low },
                right: { kind: :binary, op: '<=', left: Marshal.load(Marshal.dump(left)), right: high } }
       negated ? { kind: :unary, op: 'not', expr: body } : body
     end
 
-    def plain_aggregate_call?(node)
+    def repeated_subject?(node)
       case node
-      when Array then node.any? { |child| plain_aggregate_call?(child) }
+      when Array then node.any? { |child| repeated_subject?(child) }
       when Hash
-        return false if %i[subquery exists array_query].include?(node[:kind]) || node[:query]
-        return true if node[:kind] == :call && !node[:over] && Functions.aggregate_call?(node)
-        node.each_value.any? { |child| plain_aggregate_call?(child) }
+        return true if node[:query]
+        return true if node[:kind] == :call && (node[:over] || Functions.aggregate_call?(node))
+        node.each_value.any? { |child| repeated_subject?(child) }
       else false
       end
     end

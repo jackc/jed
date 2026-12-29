@@ -373,7 +373,7 @@ module JedNative
         values = node[:query] ? catalog_query(node[:query]) : (node[:values] || node[:list]).map { |arg| catalog_expression(arg) }.join(' , ')
         "#{catalog_expression(node[:expr] || node[:left])} #{node[:negated] ? 'not ' : ''}in ( #{values} )"
       when :between
-        "#{catalog_expression(node[:expr])} #{node[:negated] ? 'not ' : ''}between #{node[:symmetric] ? 'symmetric ' : ''}#{catalog_expression(node[:low] || node[:lower])} and #{catalog_expression(node[:high] || node[:upper])}"
+        "#{catalog_expression(node[:expr])} #{node[:negated] ? 'not ' : ''}between #{catalog_expression(node[:low] || node[:lower])} and #{catalog_expression(node[:high] || node[:upper])}"
       when :row, :array
         args = node[:args] || node[:elements] || []
         open, close = node[:kind] == :row ? ['(', ')'] : ['[', ']']
@@ -479,7 +479,7 @@ module JedNative
     end
 
     def catalog_order(order)
-      text = catalog_expression(order[:expr])
+      text = catalog_expression(order[:written] || order[:expr])
       text += " #{order[:direction]}" if order[:direction]
       text += " nulls #{order[:nulls]}" if order[:nulls]
       text

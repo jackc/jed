@@ -57,7 +57,11 @@ module JedNative
       when :row
         values = super
         CompositeValue.new(values, type_name: 'record', field_names: values.each_index.map { |index| "f#{index + 1}" })
-      when :initplan then initplan_value(expression)
+      when :initplan
+        value = initplan_value(expression)
+        # A folded composite is a ROW of its fields' constants, nested ones too.
+        charge_checked(composite_nodes(value)) if value.is_a?(CompositeValue) || expression.extra[:row_value] && value
+        value
       when :query_value
         charge
         relation = correlated(expression.extra[:scope], row) { nested_execution { select(expression.value) } }
@@ -134,6 +138,8 @@ module JedNative
     end
 
     private
+
+    def composite_nodes(value) = 1 + value.sum { |field| field.is_a?(CompositeValue) ? composite_nodes(field) : 0 }
 
     def compile_query_expression(node, columns, row_fields: nil)
       query = node[:query]
