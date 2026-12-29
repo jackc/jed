@@ -473,6 +473,14 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     size; shared-memory result transport and batch consumption
     ([delivery report](bench/ts/results/2026-10-19-delivery-optimization/report.md)); optional Rust
     delivery parity.
+- [ ] **Idiomatic TypeScript API** — decided, not built → [ts-api.md](spec/design/ts-api.md), steps
+  in §7. _(size: L)_
+  - [ ] Calls, typed rows, `EngineError.code` and exports; ship in one release with the next step.
+  - [ ] Value conversion: large numbers, `Decimal`, JSON, arrays and `Date`.
+  - [ ] Transactions, the default lock timeout, option types and the `all()` limit.
+  - [ ] A compiled package with an install test in CI (independent of the other steps).
+  - [ ] The missing async operations: `attach`, `detach`, `upgradeCollations`, `dataVersion` and
+    commit events.
 - [x] **jed-migrate.** → [migrate/design.md](migrate/design.md)
   - [ ] _decide (maintainer):_ allow a redo (`-d -+N`, down then up) in one transaction?
     `--single-transaction` currently rejects it ([design.md §6.3](migrate/design.md)).
