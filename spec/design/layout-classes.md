@@ -418,6 +418,21 @@ A failed call must neither truncate another call's input nor cause an
 answered call to run twice.
 Bound the scratch by the existing window and its bound arguments.
 
+**Overlapping nullable arguments.** Strict calls can share an input
+column even when the other arguments exclude different rows. For each
+call, intersect the selected positions with the present positions of
+its own arguments. Enumerate the survivors in input order. Reusing a
+source's validity bits or decoded values requires the same stored
+column, representation and row range in this window. Read shared
+values by source position before compacting them for each call.
+Equal survivor counts alone prove nothing about positions.
+
+Only inspect packed data whose validity can be determined safely.
+Keep deferred reads, coercions and errors at their ordinary evaluation
+points. Preserve non-strict inputs and NULL masks, writable isolation,
+charges per occurrence, cancellation and the normal spill handoff.
+Bound temporary masks and decoded values independently of table size.
+
 **Repeated immutable results.** A packed aggregate window may evaluate
 an identical immutable floating-point lane call once for several consumers.
 In addition to the input checks above, require the same bound function,

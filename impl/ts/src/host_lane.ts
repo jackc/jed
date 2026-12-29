@@ -534,6 +534,90 @@ function prepareOut(b: LaneBuffer, form: LaneForm, n: number): LaneOut {
   }
 }
 
+// One strict source shared by several distinct tuples. Keep values at
+// their original offsets: two kernels may compact different survivors
+// to exactly the same length. Neither scratch array is exposed to a host.
+type SharedClass = "float32" | "float64" | "int16" | "int32" | "int64";
+
+export class PackedInput {
+  readonly key: string;
+  readonly column: number;
+  readonly cls: SharedClass;
+  readonly rows: Uint16Array;
+  readonly values: Float64Array;
+  readonly wide?: bigint[];
+  count = 0;
+  private pass = -1;
+  private size = 0;
+
+  static supports(c: LayoutClass): c is SharedClass {
+    return c === "float32" || c === "float64" || c === "int16" || c === "int32" || c === "int64";
+  }
+
+  constructor(key: string, column: number, cls: SharedClass, capacity: number) {
+    this.key = key;
+    this.column = column;
+    this.cls = cls;
+    this.rows = new Uint16Array(capacity);
+    this.values = cls === "int64" ? EMPTY_F64 : new Float64Array(capacity);
+    if (cls === "int64") this.wide = new Array<bigint>(capacity);
+  }
+
+  // Each prefetch pass fixes the leaf, selection and start. Budgets
+  // can still shorten a single site's range.
+  ready(pass: number, size: number) {
+    return pass === this.pass && this.size === size;
+  }
+
+  load(pass: number, p: PackedLeaf, start: number, size: number, selected?: FoldSelection) {
+    // A shorter or longer attempt can overwrite the previous prefix
+    // before it declines. Publish only a completely decoded range.
+    this.pass = -1;
+    this.count = 0;
+    const t = p.colTypes[this.column];
+    if (
+      t?.kind !== "scalar" ||
+      t.fixedDec ||
+      t.host?.storedValid ||
+      size > this.rows.length ||
+      scalarLayout(t.scalar)?.class !== this.cls
+    )
+      return false;
+    const base = selected ? start - selected.first : 0;
+    let n = 0;
+    if (this.cls === "float32" || this.cls === "float64") {
+      const read = p.bindFloatSlot(this.column, this.cls === "float32" ? "f32" : "f64");
+      if (!read) return false;
+      for (let i = 0; i < size; i++) {
+        if (selected && !selected.keep[base + i]) continue;
+        const x = read(start + i);
+        if (x === null) continue;
+        this.values[i] = x;
+        this.rows[n++] = i;
+      }
+    } else {
+      const read = p.bindNumSlot(this.column);
+      if (!read) return false;
+      const wide = this.wide;
+      for (let i = 0; i < size; i++) {
+        if (selected && !selected.keep[base + i]) continue;
+        const x = read(start + i);
+        if (x === Infinity) continue;
+        // Convert a safe i64 to bigint once. Leave a wider slot to
+        // packedColumn's exact byte reader at each call's survivors.
+        if (Number.isNaN(x)) return false;
+        if (wide) wide[i] = BigInt(x);
+        else this.values[i] = x;
+        this.rows[n++] = i;
+      }
+    }
+    this.count = n;
+    this.pass = pass;
+    this.size = size;
+    return true;
+  }
+}
+
 // Read the column's actual storage class into the declared lane. Always
 // write our own buffer, even when the page already holds contiguous bytes.
 // A deferred body or an unsupported codec declines the whole window before
@@ -547,6 +631,8 @@ function packedColumn(
   member: number[],
   n: number,
   sp: Span,
+  positions?: Uint16Array,
+  common?: PackedInput,
 ): Lane | null {
   const t = p.colTypes[c];
   if (t?.kind !== "scalar" || t.fixedDec || t.host?.storedValid) return null;
@@ -559,7 +645,17 @@ function packedColumn(
       const lane =
         form.cls === "int64" ? b.i64Of(n) : form.cls === "int32" ? b.i32Of(n) : b.i16Of(n);
       if (classBodyWidth(t.scalar) > lane.BYTES_PER_ELEMENT) return null;
+      if (positions && common?.column === c && common.cls === form.cls) {
+        const values = common.wide ?? common.values;
+        for (let i = 0; i < n; i++) lane[i] = values[positions[i]!]!;
+        return lane;
+      }
       const read = p.bindNumSlot(c);
+      if (positions && read && form.cls !== "int64") {
+        // A present narrow slot is always exact in a number.
+        for (let i = 0; i < n; i++) lane[i] = read(start + positions[i]!);
+        return lane;
+      }
       for (let k = 0; k < member.length; k++) {
         const i = member[k]!;
         if (i < 0) continue;
@@ -579,9 +675,18 @@ function packedColumn(
     case "float32":
     case "float64": {
       if (cls !== "float32" && cls !== form.cls) return null;
-      const read = p.bindFloatSlot(c, cls === "float32" ? "f32" : "f64");
-      if (!read) return null;
       const lane = form.cls === "float32" ? b.f32Of(n) : b.f64Of(n);
+      if (positions && common?.column === c && common.cls === form.cls) {
+        const values = common.values;
+        for (let i = 0; i < n; i++) lane[i] = values[positions[i]!]!;
+        return lane;
+      }
+      const read = p.bindFloatSlot(c, cls === "float32" ? "f32" : "f64", !!positions);
+      if (!read) return null;
+      if (positions) {
+        for (let i = 0; i < n; i++) lane[i] = read(start + positions[i]!)!;
+        return lane;
+      }
       for (let k = 0; k < member.length; k++) {
         const i = member[k]!;
         if (i >= 0) lane[i] = read(start + k) ?? 0;
@@ -646,6 +751,7 @@ export class HostLaneScratch {
   numeric?: { values?: Exclude<LaneOut, FixedLane | Uint8Array[]>; answered: number };
   private readonly argBufs: LaneBuffer[] = [];
   private missing?: Uint8Array;
+  private positions?: Uint16Array;
   readonly args: Lane[] = [];
   private outBuf: LaneBuffer | null = null;
   // Each argument lane's NULL mask, as the last lanes() call filled them: null for a lane with no
@@ -700,6 +806,8 @@ export class HostLaneScratch {
     member: number[],
     strict: boolean,
     selected?: FoldSelection,
+    common?: PackedInput,
+    pass = 0,
   ): number | null {
     if (forms.length !== sources.length) return null;
     // Combine strict arguments once. A missing input at any position
@@ -708,11 +816,18 @@ export class HostLaneScratch {
     let missing: Uint8Array | undefined;
     const offset = start & 7;
     if (strict) {
+      if (
+        common &&
+        !common.ready(pass, member.length) &&
+        !common.load(pass, p, start, member.length, selected)
+      )
+        common = undefined;
       const bytes = Math.ceil((offset + member.length) / 8);
       if (!this.missing || this.missing.length < bytes) this.missing = new Uint8Array(bytes);
       missing = this.missing.fill(0, 0, bytes);
       for (const src of sources) {
         if (typeof src === "number") {
+          if (src === common?.column) continue;
           if (p.mergeFixedNulls(src, start, start + member.length, missing)) continue;
         } else if (src.kind !== "null") continue;
         missing = undefined;
@@ -720,23 +835,36 @@ export class HostLaneScratch {
       }
     }
     let n = 0;
-    for (let k = 0; k < member.length; k++) {
-      member[k] = -1;
-      if (selected && !selected.keep[start + k - selected.first]) continue;
-      let skip = false;
-      if (missing) {
+    let positions: Uint16Array | undefined;
+    if (common && missing) {
+      this.positions ??= new Uint16Array(common.rows.length);
+      positions = this.positions;
+      member.fill(-1);
+      for (let j = 0; j < common.count; j++) {
+        const k = common.rows[j]!;
         const bit = offset + k;
-        skip = (missing[bit >> 3]! & (0x80 >> (bit & 7))) !== 0;
-      } else if (strict) {
-        for (const src of sources) {
-          if (typeof src === "number" ? p.isNull(start + k, src) : src.kind === "null") {
-            skip = true;
-            break;
+        if (missing[bit >> 3]! & (0x80 >> (bit & 7))) continue;
+        positions[n] = k;
+        member[k] = n++;
+      }
+    } else
+      for (let k = 0; k < member.length; k++) {
+        member[k] = -1;
+        if (selected && !selected.keep[start + k - selected.first]) continue;
+        let skip = false;
+        if (missing) {
+          const bit = offset + k;
+          skip = (missing[bit >> 3]! & (0x80 >> (bit & 7))) !== 0;
+        } else if (strict) {
+          for (const src of sources) {
+            if (typeof src === "number" ? p.isNull(start + k, src) : src.kind === "null") {
+              skip = true;
+              break;
+            }
           }
         }
+        if (!skip) member[k] = n++;
       }
-      if (!skip) member[k] = n++;
-    }
     if (!n) return 0;
     const sp = { buf: p.payload, start: 0, end: 0 };
     this.args.length = this.nulls.length = sources.length;
@@ -747,7 +875,7 @@ export class HostLaneScratch {
       const form = forms[j]!;
       let mask: Uint8Array | null = null;
       if (typeof src === "number") {
-        const lane = packedColumn(b, form, p, src, start, member, n, sp);
+        const lane = packedColumn(b, form, p, src, start, member, n, sp, positions, common);
         if (!lane) return null;
         this.args[j] = lane;
         if (!strict) {

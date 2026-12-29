@@ -7670,10 +7670,17 @@ impl FloatColumn<'_> {
         if self.nulls[i / 8] & (0x80 >> (i % 8)) != 0 {
             return None;
         }
-        Some(match self.values {
+        Some(self.present_bits(i))
+    }
+
+    /// The caller has already intersected the column's presence mask.
+    #[inline]
+    pub(crate) fn present_bits(&self, i: usize) -> i64 {
+        debug_assert_eq!(self.nulls[i / 8] & (0x80 >> (i % 8)), 0);
+        match self.values {
             FloatBytes::Single(xs) => i64::from(u32::from_be_bytes(xs[i])),
             FloatBytes::Double(xs) => i64::from_be_bytes(xs[i]),
-        })
+        }
     }
 }
 
@@ -7856,15 +7863,21 @@ impl PackedLeaf {
     // Keep the packed read inside Node::integer_at in the per-value loop.
     #[inline(always)]
     pub(crate) fn integer_slot(&self, c: usize, i: usize, ty: ScalarType) -> Option<i64> {
-        let payload = self.payload();
-        if self.dirs.is_null(payload, c, i) {
+        if self.dirs.is_null(self.payload(), c, i) {
             return None;
         }
+        Some(self.present_integer(c, i, ty))
+    }
+
+    /// The caller has already intersected the column's presence mask.
+    #[inline(always)]
+    pub(crate) fn present_integer(&self, c: usize, i: usize, ty: ScalarType) -> i64 {
+        debug_assert!(!self.is_null(c, i));
         // Keep the offset decoder's word in a register. Truncate to the
         // declared width before unbiasing and sign extending, as slot does.
-        let word = self.dirs.fixed_u64(payload, c, i);
+        let word = self.dirs.fixed_u64(self.payload(), c, i);
         let shift = 64 - ty.width_bytes() * 8;
-        Some((((word << shift) as i64) ^ i64::MIN) >> shift)
+        (((word << shift) as i64) ^ i64::MIN) >> shift
     }
 
     /// The column's storage carrier, including any typmod-dependent change
@@ -7959,12 +7972,6 @@ impl PackedLeaf {
         )
     }
 
-    /// A strict gather can keep the selection unchanged when the whole
-    /// window is present. Variable-width columns need individual checks.
-    pub(crate) fn fixed_all_present(&self, c: usize, r: std::ops::Range<usize>) -> bool {
-        fixed_value_width(&self.shape.col_types[c]).is_some() && self.fixed_null_count(c, r) == 0
-    }
-
     /// Count only bits in the requested span. The first and last byte
     /// may include another batch, another key range, or padding.
     pub(crate) fn fixed_null_count(&self, c: usize, r: std::ops::Range<usize>) -> usize {
@@ -7986,14 +7993,17 @@ impl PackedLeaf {
     }
 
     /// Transpose the stored MSB-first bitmap to selection order, aligned
-    /// to the first row of this window. Bits past the window are inactive.
-    pub(crate) fn integer_nulls(&self, c: usize, r: std::ops::Range<usize>) -> [u64; 4] {
+    /// to the first row of this window. The caller masks off any bits
+    /// past the window. Variable-width regions have no such bitmap.
+    pub(crate) fn fixed_nulls(&self, c: usize, r: std::ops::Range<usize>) -> Option<[u64; 4]> {
         debug_assert!(r.len() <= 256);
         let mut out = [0; 4];
         let bitmap = match self.dirs.regions[c] {
-            RegionDir::Elided { .. } => return out,
-            RegionDir::Fixed { bitmap, .. } | RegionDir::For { bitmap, .. } => bitmap,
-            _ => unreachable!("integer column"),
+            RegionDir::Elided { .. } => return Some(out),
+            RegionDir::Fixed { bitmap, .. }
+            | RegionDir::For { bitmap, .. }
+            | RegionDir::Bits { bitmap, .. } => bitmap,
+            _ => return None,
         };
         let first = r.start / 8;
         let bytes = &self.payload()[bitmap + first..bitmap + r.end.div_ceil(8)];
@@ -8008,7 +8018,7 @@ impl PackedLeaf {
                 *word |= u64::from(carry.reverse_bits()) << (64 - shift);
             }
         }
-        out
+        Some(out)
     }
 
     /// A 16/32-bit integer run as a signed origin and unsigned
@@ -14588,7 +14598,7 @@ mod tests {
             for start in 0..8 {
                 for len in [1, 63, 64, 65, 129, 191, 255, 256] {
                     let span = start..start + len;
-                    let bits = packed.integer_nulls(c, span.clone());
+                    let bits = packed.fixed_nulls(c, span.clone()).unwrap();
                     let mut xs = [0; 256];
                     assert!(
                         packed

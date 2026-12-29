@@ -169,6 +169,17 @@ lanes["float_group_nullable"] = lanes.fetch("ratio_group_stats")
 lanes["float_group_mixed"] = different.map do |a, b|
   "k,count(#{a}),count(#{b}),sum(#{a})::i64,sum(#{b})::i64 FROM s WHERE k<47 GROUP BY k"
 end
+# Hold the calls and grouping fixed while varying just the NULL maps.
+# The split lanes have the same size and no common row. A 64-row
+# rotation makes every group visit both sides over the full scan.
+mixed_setups = {
+  "float_mixed_dense" => ["2::f64", "4::f64"],
+  "float_mixed_split" => ["CASE WHEN g%128<64 THEN 2::f64 END", "CASE WHEN g%128>=64 THEN 4::f64 END"],
+  "float_mixed_sparse" => ["CASE WHEN g%17=0 THEN 2::f64 END", "CASE WHEN g%19=0 THEN 4::f64 END"]
+}.transform_values do |y, z|
+  [float_setup.first, "INSERT INTO s SELECT g,g%64,(g-2048)::f32,#{y},#{z} FROM generate_series(1,4096) g"]
+end
+mixed_setups.each_key { |name| lanes[name] = lanes.fetch("float_group_mixed") }
 layout_queries = layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } }
 groups = families.merge(callbacks).merge(layout_queries).merge(lanes)
 cases = groups.flat_map do |family, variants|
@@ -177,7 +188,7 @@ cases = groups.flat_map do |family, variants|
   elsif family.start_with?("strided_")
     strided_setup
   elsif family.start_with?("float_")
-    float_setup
+    mixed_setups.fetch(family, float_setup)
   elsif lanes.key?(family)
     lane_setup
   else
@@ -189,7 +200,7 @@ cases = groups.flat_map do |family, variants|
     count = case family
     when "boolean" then 2
     when "selected_group" then 4
-    when "group_mixed", "group_nullable", "float_group_mixed" then 47
+    when "group_mixed", "group_nullable", "float_group_mixed", *mixed_setups.keys then 47
     else sql.include?("GROUP BY") ? 64 : 1
     end
     {"name" => "kernel_#{family}_#{i}", "kind" => "query", "dataset" => "scratch",

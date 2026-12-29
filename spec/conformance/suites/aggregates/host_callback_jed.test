@@ -425,6 +425,42 @@ NULL
 4
 1
 
+# The two compact results have equal lengths and disjoint membership.
+# A nonzero start crosses byte, word and window boundaries.
+statement ok
+CREATE TABLE alternating(id i32 PRIMARY KEY, k i32, x f32, y f64, z f64)
+
+statement ok
+INSERT INTO alternating SELECT g,g%4,g::f32,CASE WHEN g%2=0 THEN 2::f64 END,
+  CASE WHEN g%2=1 THEN 4::f64 END FROM generate_series(1,1025) g
+
+# max_cost: 50000
+# max_query_memory_bytes: 1048576
+query IIIRR nosort
+SELECT k,count(lane_ratio(x,y)),count(lane_ratio(x,z)),sum(lane_ratio(x,y)),sum(lane_ratio(x,z))
+FROM alternating WHERE id>1 GROUP BY k ORDER BY k
+----
+0
+256
+0
+65792
+NULL
+1
+0
+256
+NULL
+32960
+2
+256
+0
+65536
+NULL
+3
+0
+256
+NULL
+32832
+
 # A successful earlier window cannot satisfy a failing final one.
 # max_cost: 50000
 statement error 22012 division by zero

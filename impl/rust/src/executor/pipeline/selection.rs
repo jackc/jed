@@ -331,7 +331,10 @@ impl Selection {
             if let Some(p) = &node.packed
                 && (!read || decode(p, input.col, span.clone(), &mut input.values[..n], log))
             {
-                input.nulls = bitmap.then(|| p.integer_nulls(input.col, span.clone()));
+                input.nulls = bitmap.then(|| {
+                    p.fixed_nulls(input.col, span.clone())
+                        .expect("integer column")
+                });
                 continue;
             }
             let mut bits = [0u64; 4];
@@ -357,7 +360,7 @@ impl Selection {
     }
 }
 
-fn prefix(n: usize) -> Mask {
+pub(in crate::executor) fn prefix(n: usize) -> Mask {
     std::array::from_fn(|i| {
         let len = n.saturating_sub(i * 64).min(64);
         if len == 0 { 0 } else { u64::MAX >> (64 - len) }
@@ -397,7 +400,7 @@ const BYTE_POSITIONS: [u64; 256] = {
 };
 
 #[inline]
-fn positions(yes: Mask, rows: &mut [u8; INTEGER_BATCH]) -> usize {
+pub(in crate::executor) fn positions(yes: Mask, rows: &mut [u8; INTEGER_BATCH]) -> usize {
     let mut kept = 0;
     for (i, mut word) in yes.into_iter().enumerate() {
         if word.count_ones() >= 24 {

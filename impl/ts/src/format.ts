@@ -11102,7 +11102,7 @@ export function decodeLeafNode(
         return paxForNum(reg, payload, i);
       };
     },
-    bindFloatSlot(c, width) {
+    bindFloatSlot(c, width, present) {
       const t = colTypes[c];
       const r = regions[c];
       if (
@@ -11117,6 +11117,10 @@ export function decodeLeafNode(
       // need not be aligned, and the page is always big-endian.
       const { bitmap, body } = r;
       const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      if (present)
+        return width === "f32"
+          ? (i) => view.getFloat32(body + i * 4, false)
+          : (i) => view.getFloat64(body + i * 8, false);
       return width === "f32"
         ? (i) =>
             (payload[bitmap + (i >> 3)]! & (0x80 >> (i & 7))) !== 0

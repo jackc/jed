@@ -14,7 +14,7 @@
 //! the batch-of-one pull would have raised it (§4.2.1 "In-hand and pulled sites").
 
 use super::*;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 mod arithmetic;
 mod reduce;
@@ -29,7 +29,94 @@ pub(crate) const HOST_BATCH_ROWS: usize = 1024;
 #[derive(Clone, Copy)]
 enum BatchSource<'a, 'r> {
     Held(&'a dyn Fn(usize) -> &'r [Value]),
-    Leaf(&'a crate::pmap::Node, usize, Option<&'a [bool]>),
+    Leaf(&'a crate::pmap::Node, usize, &'a Selection<'a>),
+}
+
+/// One refill may contain different strict argument sets. Only the
+/// WHERE mask is shared, and only for this leaf range. Apply each
+/// site's budget cap and its own NULLs before enumerating positions.
+struct Selection<'a> {
+    keep: Option<&'a [bool]>,
+    mask: OnceCell<[u64; 4]>,
+}
+
+impl Selection<'_> {
+    fn gather(
+        &self,
+        slot: &Slot,
+        leaf: &crate::format::PackedLeaf,
+        first: usize,
+        n: usize,
+        members: &mut Vec<usize>,
+    ) {
+        members.clear();
+        if slot.strict && n <= 256 {
+            let mut absent = [0u64; 4];
+            let fixed = slot.args.iter().all(|arg| {
+                let RExpr::Column(c) = arg else { return true };
+                let Some(nulls) = leaf.fixed_nulls(*c, first..first + n) else {
+                    return false;
+                };
+                for (word, bits) in absent.iter_mut().zip(nulls) {
+                    *word |= bits;
+                }
+                true
+            });
+            if fixed {
+                if self.keep.is_none() && absent == [0; 4] {
+                    members.extend(0..n);
+                } else {
+                    self.intersect(n, absent, members);
+                }
+                return;
+            }
+        }
+        if let Some(keep) = self.keep {
+            members.extend((0..n).filter(|&k| keep[k]));
+        } else {
+            members.extend(0..n);
+        }
+        // Non-strict calls receive the selected positions and preserve
+        // the independent NULL masks filled by the lane reader.
+        if slot.strict {
+            for arg in &slot.args {
+                if let RExpr::Column(c) = arg {
+                    members.retain(|&k| !leaf.is_null(*c, first + k));
+                }
+            }
+        }
+    }
+
+    fn intersect(&self, n: usize, absent: [u64; 4], members: &mut Vec<usize>) {
+        let mut active = pipeline::selection::prefix(n);
+        if let Some(keep) = self.keep {
+            let selected = self.mask.get_or_init(|| {
+                let mut mask = [0; 4];
+                for (word, flags) in mask.iter_mut().zip(keep.chunks(64)) {
+                    let (bytes, tail) = flags.as_chunks::<8>();
+                    // Collect the low bit of each 0/1 byte into the high
+                    // byte of the product, earliest position first.
+                    for (i, group) in bytes.iter().enumerate() {
+                        let x = u64::from_le_bytes(group.map(u8::from));
+                        *word |= (x.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
+                    }
+                    for (i, &flag) in tail.iter().enumerate() {
+                        *word |= u64::from(flag) << (8 * bytes.len() + i);
+                    }
+                }
+                mask
+            });
+            for (word, bits) in active.iter_mut().zip(selected) {
+                *word &= bits;
+            }
+        }
+        for (word, bits) in active.iter_mut().zip(absent) {
+            *word &= !bits;
+        }
+        let mut rows = [0; 256];
+        let len = pipeline::selection::positions(active, &mut rows);
+        members.extend(rows[..len].iter().copied().map(usize::from));
+    }
 }
 
 /// The largest read-ahead window a pulled site fills (extensibility.md §4.2.1): the window keeps its
@@ -462,7 +549,14 @@ impl HostBatch {
         self.set_source_row(
             visited,
             visited + range.len(),
-            BatchSource::Leaf(node, range.start, selected),
+            BatchSource::Leaf(
+                node,
+                range.start,
+                &Selection {
+                    keep: selected,
+                    mask: OnceCell::new(),
+                },
+            ),
             env,
             meter,
             read_only,
@@ -713,12 +807,7 @@ fn prefetch(
             && match source {
                 BatchSource::Leaf(node, first, selected) => {
                     node.packed.as_ref().is_some_and(|leaf| {
-                        members.clear();
-                        if let Some(keep) = selected {
-                            members.extend((0..n).filter(|&k| keep[k]));
-                        } else {
-                            members.extend(0..n);
-                        }
+                        selected.gather(slot, leaf, first, n, &mut members);
                         gather_lanes(slot, hf, leaf, first, n, env, &mut members).is_some()
                     })
                 }
@@ -824,15 +913,6 @@ fn gather_lanes(
     members: &mut Vec<usize>,
 ) -> Option<()> {
     let sig = hf.lane.as_ref()?;
-    if slot.strict {
-        for a in &slot.args {
-            if let RExpr::Column(c) = a
-                && !leaf.fixed_all_present(*c, first..first + n)
-            {
-                members.retain(|&k| !leaf.is_null(*c, first + k));
-            }
-        }
-    }
     let mut sizes = slot.sizes.borrow_mut();
     sizes.clear();
     if hf.per_byte > 0 {
@@ -841,8 +921,7 @@ fn gather_lanes(
     let mut lanes = slot.lanes.borrow_mut();
     for ((lane, form), arg) in lanes.inputs(sig).zip(&slot.args) {
         if let RExpr::Column(c) = arg {
-            let rows = members.iter().map(|&k| first + k);
-            lane.fill_packed(form, leaf, *c, rows, slot.strict)?;
+            lane.fill_packed(form, leaf, *c, first..first + n, members, slot.strict)?;
         } else {
             // All other trivial arguments are invariant over this window.
             if unfetched(arg, &[], env) {
@@ -885,7 +964,9 @@ fn gather_values(
     'rows: for k in 0..n {
         let row = match source {
             BatchSource::Held(at) => at(start + k),
-            BatchSource::Leaf(_, _, Some(keep)) if !keep[k] => continue,
+            BatchSource::Leaf(_, _, selected) if selected.keep.is_some_and(|bits| !bits[k]) => {
+                continue;
+            }
             BatchSource::Leaf(..) => &[],
         };
         let len = members.len();
@@ -1309,6 +1390,34 @@ thread_local! {
 }
 
 #[test]
+fn strict_masks_respect_each_calls_range_and_positions() {
+    for byte in 0..=255u8 {
+        let keep: [bool; 256] =
+            std::array::from_fn(|i| byte.rotate_left((i / 8) as u32) & (1 << (i % 8)) != 0);
+        for len in [7, 8, 9, 63, 64, 65, 129, 191, 255, 256] {
+            let selection = Selection {
+                keep: Some(&keep[..len]),
+                mask: OnceCell::new(),
+            };
+            // The first site may have less budget than the second.
+            for (n, pattern) in [
+                (len / 2, 0xaaaa_aaaa_aaaa_aaaa),
+                (len, 0x5555_5555_5555_5555),
+                (len, 0),
+            ] {
+                let mut members = Vec::new();
+                selection.intersect(n, [pattern; 4], &mut members);
+                let expected = (0..n).filter(|&i| keep[i] && pattern & (1 << (i % 64)) == 0);
+                assert!(
+                    members.into_iter().eq(expected),
+                    "mask {byte}, window {len}, cap {n}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn packed_lane_inputs_reach_the_kernel() {
     use crate::{Database, Environment, HostFunction, OpenOptions, Outcome, Volatility};
     let path = std::env::temp_dir().join(format!("{}-jed-leaf-lanes.jed", std::process::id()));
@@ -1428,18 +1537,38 @@ fn packed_float_results_are_shared_only_after_success() {
             .unwrap()
             .session(Default::default());
         db.execute(
-            "CREATE TABLE t(id i32 PRIMARY KEY, k i32, a i32, b i32)",
+            "CREATE TABLE t(id i32 PRIMARY KEY, k i32, a i32, b i32, c i32)",
             &[],
         )
         .unwrap();
         db.execute(
             "INSERT INTO t SELECT g,g%5,CASE WHEN g%3<>0 THEN g END,
-                    CASE WHEN g%2<>0 THEN g END FROM generate_series(1,600) g",
+                    CASE WHEN g%2<>0 THEN g END, CASE WHEN g%2=0 THEN g END
+                    FROM generate_series(1,600) g",
             &[],
         )
         .unwrap();
     }
     let mut builder = Environment::builder();
+    builder = builder
+        .register_function(
+            HostFunction::lanes(
+                "lane_pair",
+                vec!["i32", "i32"],
+                "f64",
+                Box::new(|_, args, out| {
+                    let left = args[0].as_i32();
+                    assert_eq!(left, args[1].as_i32());
+                    SUBMITTED.set(SUBMITTED.get() + left.len());
+                    for (dst, &id) in out.as_f64().iter_mut().zip(left) {
+                        *dst = f64::from(id);
+                    }
+                    Ok(())
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )
+        .unwrap();
     for name in [
         "wide", "narrower", "negated", "steady", "priced", "prepared", "charging", "stopped",
     ] {
@@ -1528,6 +1657,41 @@ fn packed_float_results_are_shared_only_after_success() {
             }
         }
     }
+    // The first argument has a shared NULL pattern, while the other
+    // two split the remaining survivors evenly between disjoint lanes.
+    SUBMITTED.set(0);
+    COMPACT_ROWS.set(0);
+    DETACHED.set(0);
+    let rows = db
+        .query(
+            "SELECT k,count(lane_pair(a,b)),count(lane_pair(a,c)),
+                       sum(lane_pair(a,b)),sum(lane_pair(a,c))
+                       FROM t WHERE k<2 GROUP BY k ORDER BY k",
+            &[],
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    for k in 0..2 {
+        let sum = |parity| {
+            (1..=600)
+                .filter(|&g| g % 5 == k && g % 3 != 0 && g % 2 == parity)
+                .sum::<i64>()
+        };
+        assert_eq!(
+            rows[k as usize],
+            vec![
+                Value::Int(k),
+                Value::Int(40),
+                Value::Int(40),
+                Value::Float64(sum(1) as f64),
+                Value::Float64(sum(0) as f64)
+            ]
+        );
+    }
+    assert_eq!(SUBMITTED.get(), 160);
+    assert_eq!(COMPACT_ROWS.get(), 320);
+    assert_eq!(DETACHED.get(), 0);
     // Force a handoff inside the first checked window. The suffix
     // resumes with private positions but no additional kernel calls.
     let sql = "SELECT k,count(wide(a)),sum(wide(a)),count(wide(b)),max(wide(b))

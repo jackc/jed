@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { Meter } from "../src/cost.ts";
 import { FoldCharges, HostBatch } from "../src/host_batch.ts";
-import { HostLaneScratch } from "../src/host_lane.ts";
+import { HostLaneScratch, PackedInput } from "../src/host_lane.ts";
 import {
   createDatabase,
   createMemoryDatabase,
@@ -667,6 +667,99 @@ test("whole folds consume compact answers without visiting individual results", 
   assert.equal(window.rows + suffix.rows, 513n);
   s.close();
   db.close();
+});
+
+test("overlapping float arguments share a decode without sharing compact positions", (t) => {
+  const loads = t.mock.method(PackedInput.prototype, "load");
+  const gathers = t.mock.method(HostLaneScratch.prototype, "packed");
+  const b = Environment.builder();
+  let submitted = 0;
+  b.registerFunction({
+    name: "test_ratio",
+    argTypes: ["f32", "f64"],
+    result: "f64",
+    volatility: "immutable",
+    cost: 3n,
+    laneKernel: (_ctx, args, out) => {
+      const x = args[0] as Float32Array,
+        y = args[1] as Float64Array;
+      submitted += x.length;
+      for (let i = 0; i < x.length; i++) (out as Float64Array)[i] = x[i]! / y[i]!;
+      x.fill(-999);
+      y.fill(0);
+    },
+  });
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY,k i32,x f32,y f64,z f64)");
+    // Equal total cardinality, disjoint NULL positions in the two denominators.
+    s.execute(
+      "INSERT INTO t SELECT g,(g/2)%4,CASE WHEN g%16>=2 THEN g::f32 END,CASE WHEN g%2=0 THEN 1::f64 END,CASE WHEN g%2=1 THEN 2::f64 END FROM generate_series(0,1023) g",
+    );
+    const sql = (a: string, b: string) =>
+      `SELECT k,count(${a}),count(${b}),sum(${a}),sum(${b}) FROM t WHERE k<3 GROUP BY k ORDER BY k`;
+    const expected = rowsOf(s, sql("x::f64/y", "x::f64/z"));
+    const q = s.query(sql("test_ratio(x,y)", "test_ratio(x,z)"), []);
+    assert.deepEqual([...q], expected);
+    q.close();
+    assert.equal(q.stats.paths.find((p) => p.path === "group/typed")?.rows, 1024n);
+    assert.equal(submitted, 640);
+    assert.ok(loads.mock.calls.length > 1);
+    assert.equal(gathers.mock.calls.length, 2 * loads.mock.calls.length);
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
+test("overlapping i64 arguments share safe windows and decline wide slots without a stale prefix", (t) => {
+  const loads = t.mock.method(PackedInput.prototype, "load");
+  const gathers = t.mock.method(HostLaneScratch.prototype, "packed");
+  const b = Environment.builder();
+  b.registerFunction({
+    name: "test_mod",
+    argTypes: ["i64", "i32"],
+    result: "i32",
+    volatility: "immutable",
+    cost: 3n,
+    laneKernel: (_ctx, args, out) => {
+      const v = args[0] as BigInt64Array,
+        w = args[1] as Int32Array;
+      for (let i = 0; i < v.length; i++) (out as Int32Array)[i] = Number(v[i]! % 97n) + w[i]!;
+      v.fill(-1n);
+    },
+  });
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY,v i64,w i32,k i32)");
+    const check = () =>
+      assert.deepEqual(
+        rowsOf(s, "SELECT sum(test_mod(v,w)),sum(test_mod(v,k)) FROM t WHERE k<47"),
+        rowsOf(s, "SELECT sum((v%97)::i32+w),sum((v%97)::i32+k) FROM t WHERE k<47"),
+      );
+    s.execute(
+      "INSERT INTO t SELECT g,CASE WHEN g%7<>0 THEN (g-512)::i64 END,CASE WHEN g%11<>0 THEN g%13 END,g%64 FROM generate_series(1,1024) g",
+    );
+    check();
+    assert.ok(loads.mock.calls.length > 1);
+    assert.equal(gathers.mock.calls.length, 2 * loads.mock.calls.length);
+    const [pass, leaf, start] = loads.mock.calls[0]!.arguments;
+    const input = new PackedInput("v", 1, "int64", 4);
+    assert.ok(input.load(pass, leaf, start, 2));
+    assert.ok(input.ready(pass, 2));
+    assert.ok(!input.ready(pass, 3));
+    const declined = { ...leaf, bindNumSlot: () => (i: number) => (i === start + 2 ? NaN : 0) };
+    assert.ok(!input.load(pass, declined, start, 3));
+    assert.ok(!input.ready(pass, 2));
+    assert.equal(input.count, 0);
+    s.execute("UPDATE t SET v=9007199254740992::i64+id");
+    check();
+  } finally {
+    s.close();
+    db.close();
+  }
 });
 
 test("identical immutable float lanes share only successful private results", (t) => {

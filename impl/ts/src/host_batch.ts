@@ -31,7 +31,7 @@ import {
   type HostFunctions,
 } from "./extension.ts";
 import { HostContext } from "./host_context.ts";
-import { HostLaneScratch, laneResultValue } from "./host_lane.ts";
+import { HostLaneScratch, laneResultValue, PackedInput } from "./host_lane.ts";
 import type { HostSig } from "./host_type.ts";
 import { integerColumn, numberOp, NULL_INTEGER } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
@@ -139,6 +139,9 @@ type Slot = {
   // Only complete packed gathers can supply the next compatible site.
   copyTo?: Slot;
   copied?: { pass: number; count: number };
+  // Distinct strict tuples can still share one source column before
+  // the other arguments remove their own NULLs.
+  common?: PackedInput;
   // Identical immutable floating calls may consume a complete result.
   // The owner's snapshot is never handed to a host as a writable lane.
   sameResult?: Slot;
@@ -162,6 +165,7 @@ function linkPackedInputs(slots: Slot[]): void {
   const tails = new Map<string, Slot>();
   const types = new Map<HostSig, number>();
   let results: Map<HostFuncEntry, Map<string, Slot>> | undefined;
+  let columns: Map<string, Slot> | undefined;
   sites: for (const slot of slots) {
     const { args, fn, argTypes, strict } = slot.node;
     if (!fn.laneForms || argTypes !== fn.argTypes) continue;
@@ -238,6 +242,23 @@ function linkPackedInputs(slots: Slot[]): void {
     if (prior) {
       prior.copyTo = slot;
       slot.copied = { pass: -1, count: 0 };
+    } else if (strict) {
+      // Use a single common source as the initial candidate list.
+      // Match both the storage column and the resolved representation.
+      for (let j = 0; j < args.length; j++) {
+        const arg = args[j]!;
+        const form = fn.laneForms.args[j]!;
+        if (arg.kind !== "column" || !PackedInput.supports(form.cls)) continue;
+        columns ??= new Map();
+        const source = arg.index + ":" + types.get(argTypes[j]!);
+        const other = columns.get(source);
+        if (!other) columns.set(source, slot);
+        else if (other !== slot && (!other.common || other.common.key === source)) {
+          other.common ??= new PackedInput(source, arg.index, form.cls, FOLD_BATCH_ROWS);
+          slot.common = other.common;
+          break;
+        }
+      }
     }
     tails.set(key, slot);
   }
@@ -1121,6 +1142,8 @@ export class HostBatch {
         slot.member,
         call.strict,
         selected,
+        slot.common,
+        this.pass,
       );
     } catch {
       // The normal gather defers any read error to the row reaching the call.

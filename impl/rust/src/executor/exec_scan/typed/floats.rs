@@ -11,6 +11,9 @@ struct Input {
     values: Box<[Option<i64>]>,
     direct: Option<usize>,
     source: usize,
+    // A checked direct source owns its own group map. Allocate it only
+    // when strict argument holes make the dense ordinals insufficient.
+    compact: Vec<usize>,
 }
 
 pub(in crate::executor::exec_scan) struct FloatWindow<'a> {
@@ -78,6 +81,7 @@ impl<'a> FloatWindow<'a> {
                 },
                 direct: call,
                 source: inputs.len(),
+                compact: Vec::new(),
             });
         }
         let keys = Keys::bind(keys, types)?;
@@ -187,21 +191,33 @@ impl<'a> FloatWindow<'a> {
             // Resolve all group IDs before dropping strict holes. A
             // repeated result also has identical compact positions.
             let ids = &ids[..progress.kept];
-            let mut sparse = CompactGroups::default();
-            for (si, input) in self.inputs.iter().enumerate() {
-                let source = &self.inputs[input.source];
+            for si in 0..self.inputs.len() {
+                // A source precedes its borrowers. Interleaved inputs
+                // can have equal cardinality and disjoint positions.
+                let index = self.inputs[si].source;
+                let source = &mut self.inputs[index];
                 if let Some(slot) = source.direct {
                     self.batch
                         .with_numeric(slot, self.db, |lane, positions, count| {
                             let ids = if count == kept {
                                 ids
                             } else {
-                                sparse.for_lane(
-                                    slot,
-                                    ids,
-                                    positions,
-                                    keep.map(|_| &self.selected[..]),
-                                )
+                                if index == si {
+                                    source.compact.clear();
+                                    source.compact.reserve(count);
+                                    for (i, &g) in ids.iter().enumerate() {
+                                        let offset =
+                                            keep.map_or(i, |_| usize::from(self.selected[i]));
+                                        if positions[offset] != usize::MAX {
+                                            debug_assert_eq!(
+                                                positions[offset],
+                                                source.compact.len()
+                                            );
+                                            source.compact.push(g);
+                                        }
+                                    }
+                                }
+                                &source.compact[..]
                             };
                             #[cfg(test)]
                             host_batch::COMPACT_ROWS
@@ -233,7 +249,7 @@ impl<'a> FloatWindow<'a> {
                         .iter()
                         .zip(&*source.values)
                         .filter_map(|(&g, &x)| Some((g, x?)));
-                    transition_float(groups, si, input.expr.ty, rows);
+                    transition_float(groups, si, source.expr.ty, rows);
                 }
             }
             if spill {
@@ -273,49 +289,6 @@ impl<'a> FloatWindow<'a> {
             }
         }
         Ok(())
-    }
-}
-
-/// Only the current prefix is admitted. A strict hole drops that
-/// transition without removing the group or advancing the compact lane.
-struct CompactGroups {
-    source: Option<usize>,
-    ids: [usize; ROWS],
-    count: usize,
-}
-
-impl Default for CompactGroups {
-    fn default() -> Self {
-        Self {
-            source: None,
-            ids: [0; ROWS],
-            count: 0,
-        }
-    }
-}
-
-impl CompactGroups {
-    fn for_lane(
-        &mut self,
-        slot: usize,
-        ids: &[usize],
-        positions: &[usize],
-        selected: Option<&[u8]>,
-    ) -> &[usize] {
-        if self.source != Some(slot) {
-            self.count = 0;
-            for (i, &g) in ids.iter().enumerate() {
-                let offset = selected.map_or(i, |rows| usize::from(rows[i]));
-                let j = positions[offset];
-                if j != usize::MAX {
-                    debug_assert_eq!(j, self.count);
-                    self.ids[self.count] = g;
-                    self.count += 1;
-                }
-            }
-            self.source = Some(slot);
-        }
-        &self.ids[..self.count]
     }
 }
 

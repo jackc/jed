@@ -764,8 +764,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   bounded reductions. Include signed remainders, independently nullable
   operands and selected rows spanning multiple checkpoints. Compare
   interleaved, repeated argument tuples with distinct NULL positions
-  against independent arithmetic and aggregate FILTER evaluation. Compare
-  mixed-width division in SQL and a strict floating-point callback,
+  against independent arithmetic and aggregate FILTER evaluation.
+  Start scans on both sides of bitmap byte, word and window boundaries.
+  Compare mixed-width division in SQL and a strict floating-point callback,
   both on its own and inside arithmetic. Interleave two repeated divisions
   with independently nullable divisors and compare counts and sums with
   the row-wise callback and SQL arithmetic. Repeat with ordinary and

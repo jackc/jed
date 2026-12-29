@@ -1653,18 +1653,38 @@ impl LaneCols {
         form: LaneForm,
         leaf: &crate::format::PackedLeaf,
         c: usize,
-        rows: impl Iterator<Item = usize> + Clone,
+        span: std::ops::Range<usize>,
+        members: &[usize],
         strict: bool,
     ) -> Option<()> {
         use crate::layout_gen::LayoutClass as C;
         let ty = leaf.lane_carrier(c)?;
         let stored = ty.layout().class;
+        let rows = members.iter().map(|&k| span.start + k);
+        // Strict calls already excluded NULLs. Other calls need a mask
+        // in compact order. Reuse that mask for zero placeholders instead
+        // of reading the page's NULL bits again during numeric decoding.
         if strict {
             self.has_nulls = false;
+        } else if span.len() <= 256
+            && let Some(absent) = leaf.fixed_nulls(c, span.clone())
+        {
+            self.set_nulls(
+                members
+                    .iter()
+                    .map(|&k| absent[k / 64] & (1 << (k % 64)) != 0),
+            );
         } else {
             self.set_nulls(rows.clone().map(|i| leaf.is_null(c, i)));
         }
-        let integer = |i| leaf.integer_slot(c, i, ty).unwrap_or_default();
+        let missing = |j: usize| self.has_nulls && self.null_mask[j];
+        let integer = |(j, i)| {
+            if missing(j) {
+                0
+            } else {
+                leaf.present_integer(c, i, ty)
+            }
+        };
         match form.class {
             C::Bool if stored == C::Bool => {
                 self.bools.clear();
@@ -1678,27 +1698,31 @@ impl LaneCols {
             }
             C::Int16 if stored == C::Int16 => {
                 self.i16s.clear();
-                self.i16s.extend(rows.map(|i| integer(i) as i16));
+                self.i16s
+                    .extend(rows.enumerate().map(|i| integer(i) as i16));
             }
             C::Int32 if matches!(stored, C::Int16 | C::Int32) => {
                 self.i32s.clear();
-                self.i32s.extend(rows.map(|i| integer(i) as i32));
+                self.i32s
+                    .extend(rows.enumerate().map(|i| integer(i) as i32));
             }
             C::Int64 if ty.class_integer() => {
                 self.i64s.clear();
-                self.i64s.extend(rows.map(integer));
+                self.i64s.extend(rows.enumerate().map(integer));
             }
             C::Float32 if stored == C::Float32 => {
                 let col = leaf.float_column(c)?;
                 self.f32s.clear();
-                self.f32s
-                    .extend(rows.map(|i| f32::from_bits(col.bits(i).unwrap_or_default() as u32)));
+                self.f32s.extend(rows.enumerate().map(|(j, i)| {
+                    let bits = if missing(j) { 0 } else { col.present_bits(i) };
+                    f32::from_bits(bits as u32)
+                }));
             }
             C::Float64 if matches!(stored, C::Float32 | C::Float64) => {
                 let col = leaf.float_column(c)?;
                 self.f64s.clear();
-                self.f64s.extend(rows.map(|i| {
-                    let bits = col.bits(i).unwrap_or_default();
+                self.f64s.extend(rows.enumerate().map(|(j, i)| {
+                    let bits = if missing(j) { 0 } else { col.present_bits(i) };
                     if stored == C::Float32 {
                         f64::from(f32::from_bits(bits as u32))
                     } else {

@@ -61,6 +61,7 @@ type hostBatchSlot struct {
 	// inputs before invoking the kernel. Only setInput's forward pass
 	// uses these links. Staged inputs are consumed in that same pass.
 	nextInput *hostBatchSlot
+	shared    []*hostPackedColumn // by argument, only for overlapping strict gathers
 	staged    bool
 	stagedN   int
 	needSizes bool
@@ -88,6 +89,7 @@ type hostBatch struct {
 	// scratch is the meter a prefetch evaluates arguments under; trivially evaluable arguments never
 	// charge it.
 	scratch costMeter
+	shared  []*hostPackedColumn
 	// Optional WHERE selection shared by all slots of a direct fold.
 	filter     *typedScan
 	outputs    []hostFoldOutput
@@ -200,7 +202,7 @@ func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []co
 		first = end
 	}
 	if types != nil && len(slots) > 1 {
-		linkPackedInputs(slots, ext)
+		b.shared = linkPackedInputs(slots, ext)
 	}
 	return b
 }
@@ -222,6 +224,11 @@ func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env 
 // or gives the remaining rows to the ordinary visitor.
 func (b *hostBatch) prefetchInput(i int, rows []storedRow, leaf *pnode, end int, env *evalEnv, meter *costMeter, borrow bool) {
 	b.row = i
+	// Leaf and start are common within this pass. The end can still
+	// differ between calls with different declared costs.
+	for _, c := range b.shared {
+		c.rows = 0
+	}
 	var filter *typedScan
 	if b.filter != nil && b.filter.bound {
 		filter = b.filter

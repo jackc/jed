@@ -173,6 +173,57 @@ func TestHostPackedLaneGather(t *testing.T) {
 		}
 	})
 
+	t.Run("overlapping nullable inputs", func(t *testing.T) {
+		// The floating source is shared. Column 0 omits row 24 and
+		// column 1 omits row 3, so equal lengths conceal different maps.
+		sig := []hostSigType{types[3], types[1]}
+		var plans []aggSpec
+		var start, end int
+		var limit int64
+		var calls [2]int
+		for col, cost := range []int64{2, 10} {
+			f := &hostFuncEntry{strict: true, cost: cost, result: types[3]}
+			f.laneArgs, f.laneResult, _ = resolveLaneForms("overlap", sig, f.result)
+			f.laneKernel = func(_ *HostContext, in []Lane, out *LaneOut) error {
+				calls[col]++
+				var want []float32
+				for i := start; i < min(end, start+int(limit/cost)+1); i++ {
+					if !rows[i][3].IsNull() && !rows[i][col].IsNull() {
+						want = append(want, rows[i][3].f32())
+					}
+				}
+				if !slices.Equal(in[0].Float32, want) {
+					t.Fatalf("column %d received %v instead of %v", col, in[0].Float32, want)
+				}
+				copy(out.Float32, in[0].Float32)
+				clear(in[0].Float32)
+				if col == 0 && calls[col] == 2 {
+					return &LaneError{Row: 2, Err: newError(DataException, "first prefix")}
+				}
+				return nil
+			}
+			e := &rExpr{kind: reHostFunc, hostFn: f, hostArgs: sig, result: scalarFloat32, sargs: []*rExpr{args[3], args[col]}}
+			plans = append(plans, aggSpec{plan: planCount, operand: e})
+		}
+		b := newFoldBatch(nil, plans, nil, cols, env)
+		if len(b.shared) != 1 || b.slots[0].shared[0] != b.slots[1].shared[0] {
+			t.Fatal("expected a single shared source")
+		}
+		for round, budget := range []int64{10000, 80, 10000} {
+			start, limit = 1+round%2, budget
+			end = start + 25
+			var lifetime int64
+			m := &costMeter{Limit: 10000, lifetimeTotal: &lifetime, lifetimeLimit: limit}
+			b.reset()
+			b.setInput(start, nil, node, end, env, m)
+			c := b.shared[0]
+			if !c.decoded || c.rows != min(25, int(limit/10)+1) || c.values.f32[0] != rows[start][3].f32() ||
+				calls != [2]int{round + 1, round + 1} || b.slots[1].err != nil {
+				t.Fatalf("round %d: shared rows=%d calls=%v", round, c.rows, calls)
+			}
+		}
+	})
+
 	t.Run("repeated float result", func(t *testing.T) {
 		// Alternate two different sources. Even if the host mutates an
 		// input and returns the same output storage, each answered prefix
@@ -507,6 +558,48 @@ func TestHostFoldComposedInteger(t *testing.T) {
 	}
 	if m.Accrued != before+want || lifetime != m.Accrued || b.ready(r) == nil {
 		t.Fatal("an arithmetic failure consumed or charged its right sibling")
+	}
+}
+
+// Refilling a partial prefix can shift a selection by an arbitrary
+// number of bits relative to both the leaf and the new member map.
+func TestHostPackedPositions(t *testing.T) {
+	t.Parallel()
+	const first = 9
+	filter := &typedScan{first: first}
+	p := &paxLeaf{regions: []paxRegion{{width: 4, elided: true}, {width: 8, bitmap: make([]byte, 34)}}}
+	for i := range typedBatchRows {
+		if i%5 != 2 {
+			filter.batch.selected[i/64] |= 1 << (63 - i%64)
+		}
+		if i%7 == 4 {
+			p.regions[1].bitmap[(first+i)/8] |= 0x80 >> ((first + i) % 8)
+		}
+	}
+	for _, offset := range []int{0, 1, 31, 63, 64, 65, 129, 200, 254} {
+		s := hostBatchSlot{
+			base: first + offset, member: make([]int32, typedBatchRows-offset),
+			node: &rExpr{sargs: []*rExpr{{kind: reColumn}, {kind: reColumn, index: 1}}},
+		}
+		var positions [typedBatchRows]uint8
+		rows, ok := s.packedPositions(p, true, filter, &positions)
+		next := 0
+		for i, m := range s.member {
+			want := int32(-1)
+			if filter.selectedAt(s.base+i) && !p.isNull(1, s.base+i) {
+				want = int32(next)
+				if rows != len(s.member) && int(positions[next]) != i {
+					t.Fatalf("offset %d: position %d maps to %d instead of %d", offset, next, positions[next], i)
+				}
+				next++
+			}
+			if m != want {
+				t.Fatalf("offset %d: member %d maps to %d instead of %d", offset, i, m, want)
+			}
+		}
+		if !ok || rows != next {
+			t.Fatalf("offset %d: got %d positions, want %d", offset, rows, next)
+		}
 	}
 }
 

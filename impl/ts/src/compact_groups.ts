@@ -65,6 +65,45 @@ export function bindCompactGroups(
     price += read.price;
   }
   const inputs = [...byLane.values()];
+  // Independent floating totals with optional counts need only one
+  // lookup per input. Visit all of them while the group is in hand,
+  // using each lane's own compact position for the same source row.
+  if (
+    inputs.length > 1 &&
+    inputs.every(
+      (x) =>
+        x.min === undefined &&
+        x.max === undefined &&
+        (x.sumFloat === undefined) !== (x.avgFloat === undefined),
+    )
+  ) {
+    const totals = inputs.map((x) => ({
+      lane: x.lane,
+      member: x.member,
+      total: x.sumFloat ?? x.avgFloat!,
+      count: x.count,
+    }));
+    return {
+      add(_id: number, accs: Acc[], j: number) {
+        debit.pending += price;
+        for (let i = 0; i < totals.length; i++) {
+          const t = totals[i]!;
+          const pos = t.member[j]!;
+          if (pos < 0) continue;
+          const a = accs[t.total]!;
+          addFloatInput(a, t.lane.values![pos] as number);
+          a.seen = true;
+          const prior = a.count;
+          a.count = prior + 1n;
+          if (t.count !== undefined) {
+            const count = accs[t.count]!;
+            count.count = count.count === prior ? a.count : count.count + 1n;
+          }
+        }
+      },
+      finish() {},
+    };
+  }
   // Each admitted position belongs to a single chain. Zero ends it,
   // leaving all 256 input offsets (including 0) available.
   const next = new Uint16Array(INTEGER_BATCH);

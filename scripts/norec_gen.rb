@@ -9458,16 +9458,22 @@ def gen_host_fold(seed)
   # Two nonadjacent uses of each tuple. A NULL k must remove a row
   # from (v,k) without removing it from (v,id). All products fit i64.
   active = rows.select(&:last)
-  by_key = active.filter_map { |_, k, v, *| v * k if k && v }
-  by_id = active.filter_map { |id, _, v, *| v * id if v }
-  answers = [by_key.size, by_id.size, by_key.min, by_id.max].map { |v| v.nil? ? "NULL" : v.to_s }
-  [["lane_scale(v,k)", "lane_scale(v,id)", false],
-   ["lane_scale(v,k)", "lane_scale(v,id)", true],
-   ["v*k", "v*id", false]].each do |x, y, filtered|
-    ops = ["count(#{x})", "count(#{y})", "min(#{x})", "max(#{y})"]
-    ops.map! { |op| "#{op} FILTER (WHERE keep)" } if filtered
-    out << "# max_cost: 80000"
-    q(out, "IIII", "SELECT #{ops.join(',')} FROM t#{' WHERE keep' unless filtered}", answers)
+  # A lower bound can start a gather in the middle of a bitmap word.
+  starts = [1, 7, 8, 31, 32, 63, 64, 65, 127, 255, 256, 257]
+  start = starts[seed % starts.size]
+  [["keep", active], ["id>=#{start}", rows.drop(start)]].each do |predicate, selected|
+    by_key = selected.filter_map { |_, k, v, *| v * k if k && v }
+    by_id = selected.filter_map { |id, _, v, *| v * id if v }
+    answers = [by_key.size, by_id.size, by_key.min, by_id.max].map { |v| v.nil? ? "NULL" : v.to_s }
+    [["lane_scale(v,k)", "lane_scale(v,id)", false],
+     ["lane_scale(v,k)", "lane_scale(v,id)", true],
+     ["v*k", "v*id", false]].each do |x, y, filtered|
+      ops = ["count(#{x})", "count(#{y})", "min(#{x})", "max(#{y})"]
+      ops.map! { |op| "#{op} FILTER (WHERE #{predicate})" } if filtered
+      out << "# max_cost: 80000"
+      where = filtered ? "" : " WHERE #{predicate}"
+      q(out, "IIII", "SELECT #{ops.join(',')} FROM t#{where}", answers)
+    end
   end
   # Direct and composed consumers of the same tuple share a grouped
   # window. A NULL group key leaves every strict result absent.

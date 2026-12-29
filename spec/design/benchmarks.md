@@ -154,6 +154,13 @@ Use `float_group_mixed` to combine a selection with two interleaved
 divisions whose result positions differ. Check both whole-window
 coverage and zero input materialization.
 
+Hold the `float_group_mixed` query fixed and vary the inputs. Use
+`float_mixed_dense` for two complete lanes, `float_mixed_split` for
+equal numbers of results in disjoint positions, and `float_mixed_sparse`
+for two thin, partially overlapping sets of rows. Compare grouped
+results with the ungrouped `float_interleaved` and integer `shared_mixed`
+pairs to distinguish argument gathering from grouped transitions.
+
 The `selected_4`, `selected_32` and `selected_60` families send 4, 32
 and 60 of every 64 rows to the same sum. Compare the direct operand
 with `filtered`, where arithmetic consumes the callback result, and

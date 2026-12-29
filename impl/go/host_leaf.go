@@ -2,13 +2,23 @@ package jed
 
 import (
 	"math"
+	"math/bits"
 	"unicode/utf8"
 )
+
+// A shared source stays in physical row order. Only private compact
+// lanes are handed to callbacks. Values are decoded on first sparse use.
+type hostPackedColumn struct {
+	rows    int
+	nulls   [4]uint64
+	values  batchColumn
+	decoded bool
+}
 
 // Intern ordered argument prefixes once per fold, so even interleaved
 // calls need neither a search per window nor pairwise comparisons.
 // The leaf, selection and bindings are common to one setInput call.
-func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) {
+func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) []*hostPackedColumn {
 	type source struct {
 		prefix       int
 		kind         rExprKind
@@ -28,6 +38,17 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) {
 		collatable bool
 		coll       hostInputColl
 	}
+	type column struct {
+		index int
+		sig   hostSigType
+		form  laneForm
+	}
+	type use struct {
+		slot *hostBatchSlot
+		arg  int
+	}
+	var shared []*hostPackedColumn
+	columns := make(map[column]use)
 	ids := make(map[source]int)
 	last := make(map[int]*hostBatchSlot)
 	results := make(map[result]*hostBatchSlot)
@@ -86,6 +107,32 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) {
 		}
 		if prev := last[id]; prev != nil {
 			prev.nextInput = slot
+		} else if call.hostStrict(hf) {
+			// Only distinct argument tuples can need separate gathers.
+			for j, arg := range call.sargs {
+				form := hf.laneArgs[j]
+				if arg.kind != reColumn || !(layoutClasses[form.class].integer || form.class == layoutFloat32 || form.class == layoutFloat64) {
+					continue
+				}
+				key := column{arg.index, call.hostArgs[j], form}
+				prev, found := columns[key]
+				if !found {
+					columns[key] = use{slot, j}
+					continue
+				}
+				if prev.slot.shared == nil {
+					prev.slot.shared = make([]*hostPackedColumn, len(prev.slot.node.sargs))
+				}
+				if prev.slot.shared[prev.arg] == nil {
+					c := &hostPackedColumn{}
+					shared = append(shared, c)
+					prev.slot.shared[prev.arg] = c
+				}
+				if slot.shared == nil {
+					slot.shared = make([]*hostPackedColumn, len(call.sargs))
+				}
+				slot.shared[j] = prev.slot.shared[prev.arg]
+			}
 		}
 		slot.needSizes = hf.perByte > 0
 		last[id] = slot
@@ -95,6 +142,7 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) {
 			slots[i].needSizes = true
 		}
 	}
+	return shared
 }
 
 // The source's replacement output, if any, has already been checked and
@@ -149,68 +197,97 @@ func (s *hostBatchSlot) stagePacked(src *hostBatchSlot, forms []laneForm, rows i
 	}
 }
 
-// gatherPacked fills a lane call from a direct fold's current window.
-// A decline is still speculative. No host code has run, so gatherValues
-// can handle any conversion, deferred body or fallible decoder as usual.
-func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter, filter *typedScan) (int, bool) {
+// Intersect WHERE with all strict arguments before numbering any rows.
+// The visitor needs the forward map. Numeric gathers also use its inverse
+// to visit just the surviving source positions, without a branch per row.
+func (s *hostBatchSlot) packedPositions(p *paxLeaf, strict bool, filter *typedScan, positions *[typedBatchRows]uint8) (int, bool) {
 	first, n := s.base, len(s.member)
-	if n > typedBatchRows {
-		return 0, false
-	}
-	args := s.node.sargs
-	// A strict call needs the intersection of all columns' present rows.
-	// The common all-present case only needs a bitmap check per column.
-	// Produce compact positions in the same pass as the selection.
-	// Renumber only if a strict argument suppressed further rows.
-	rows := n
-	if filter == nil {
-		for i := range s.member {
-			s.member[i] = int32(i)
-		}
-	} else {
-		rows = 0
-		for i := range s.member {
-			if filter.selectedAt(first + i) {
-				s.member[i] = int32(rows)
-				rows++
-			} else {
-				s.member[i] = -1
+	var active [4]uint64
+	selectionWords(&active, nil, n, false)
+	if filter != nil {
+		// A refill after a partial answer can start inside the selection.
+		for j := 0; j < n; j += 64 {
+			at := first + j - filter.first
+			word, shift := at/64, at%64
+			mask := filter.batch.selected[word] << shift
+			if shift != 0 && word+1 < len(active) {
+				mask |= filter.batch.selected[word+1] >> (64 - shift)
 			}
+			active[j/64] &= mask
 		}
 	}
-	selected := rows
 	if strict {
-		for _, a := range args {
+		for j, a := range s.node.sargs {
 			if a.kind != reColumn {
 				continue
 			}
-			r := &p.dirs.regions[a.index]
+			r := &p.regions[a.index]
 			if r.lazy != nil {
 				return 0, false
 			}
-			if r.width > 0 && countFixed(r.bitmap, first, first+n) == n {
-				continue
-			}
-			for i := range s.member {
-				if p.dirs.isNull(a.index, first+i) && s.member[i] >= 0 {
-					s.member[i] = -1
-					rows--
+			if r.width == 0 {
+				// A variable region encodes NULLs as empty spans.
+				for i := range s.member {
+					if p.isNull(a.index, first+i) {
+						active[i/64] &^= 1 << (63 - i%64)
+					}
+				}
+			} else if s.shared != nil && s.shared[j] != nil {
+				c := s.shared[j]
+				if c.rows != n {
+					c.rows, c.decoded = n, false
+					if len(r.bitmap) != 0 {
+						for i := 0; i < n; i += 64 {
+							c.nulls[i/64] = leafBitmapWord(r.bitmap, first+i)
+						}
+					} else {
+						clear(c.nulls[:]) // elided primary key
+					}
+				}
+				for i := range active {
+					active[i] &^= c.nulls[i]
+				}
+			} else if len(r.bitmap) != 0 {
+				for i := 0; i < n; i += 64 {
+					active[i/64] &^= leafBitmapWord(r.bitmap, first+i)
 				}
 			}
 		}
 	}
-	if rows == 0 {
-		return 0, true
+	if selectedCount(&active) == n {
+		for i := range s.member {
+			s.member[i] = int32(i)
+		}
+		return n, true
 	}
-	if rows != selected {
-		var dest int32
-		for i, m := range s.member {
-			if m >= 0 {
-				s.member[i] = dest
-				dest++
-			}
+	for i := range s.member {
+		s.member[i] = -1
+	}
+	rows := 0
+	for j, word := range active {
+		for mask := bits.Reverse64(word); mask != 0; mask &= mask - 1 {
+			i := 64*j + bits.TrailingZeros64(mask)
+			positions[rows] = uint8(i)
+			s.member[i] = int32(rows)
+			rows++
 		}
 	}
+	return rows, true
+}
+
+// gatherPacked fills a lane call from a direct fold's current window.
+// A decline is still speculative. No host code has run, so gatherValues
+// can handle any conversion, deferred body or fallible decoder as usual.
+func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter, filter *typedScan) (int, bool) {
+	if len(s.member) > typedBatchRows {
+		return 0, false
+	}
+	var positions [typedBatchRows]uint8
+	rows, ok := s.packedPositions(p.dirs, strict, filter, &positions)
+	if !ok || rows == 0 {
+		return rows, ok
+	}
+	args := s.node.sargs
 	if hf.perByte > 0 || s.needSizes {
 		s.sizes = zeroed(s.sizes, rows)
 	}
@@ -220,7 +297,7 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 		l.reset()
 		l.Stride = form.stride
 		if a.kind == reColumn {
-			if !s.gatherColumn(p, a.index, j, form, rows, strict) {
+			if !s.gatherColumn(p, a.index, j, form, positions[:rows], strict) {
 				return 0, false
 			}
 			continue
@@ -262,8 +339,9 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 
 // The column's use (including its typmod) determines how to decode it.
 // The callback signature determines the destination lane.
-func (s *hostBatchSlot) gatherColumn(p *packedLeaf, c, j int, form laneForm, rows int, strict bool) bool {
+func (s *hostBatchSlot) gatherColumn(p *packedLeaf, c, j int, form laneForm, positions []uint8, strict bool) bool {
 	first, member := s.base, s.member
+	rows := len(positions)
 	l, nulls := &s.lanes.args[j], &s.lanes.nulls[j]
 	t, r := &p.colTypes[c], &p.dirs.regions[c]
 	src, ok := t.Scalar.layout()
@@ -340,7 +418,11 @@ func (s *hostBatchSlot) gatherColumn(p *packedLeaf, c, j int, form laneForm, row
 			return false
 		}
 	}
-	return l.gatherNumeric(p.dirs, r, form.class, first, member, rows)
+	var shared *hostPackedColumn
+	if rows < n && s.shared != nil {
+		shared = s.shared[j]
+	}
+	return l.gatherNumeric(p.dirs, r, form.class, first, n, positions, shared)
 }
 
 // Copy into invocation-owned scratch. Never expose page bytes,
@@ -379,58 +461,85 @@ func (s *hostBatchSlot) gatherBytes(p *packedLeaf, c int, l *Lane) bool {
 	return true
 }
 
-// Reuse the projection decoders, pointing their output directly at
-// the lane. Numeric slots, including FOR exceptions, need no Values.
-func (l *Lane) gatherNumeric(p *paxLeaf, r *paxRegion, class layoutClass, first int, member []int32, rows int) bool {
-	n := len(member)
-	b := batchColumn{class: class}
+// A dense or single-use column decodes directly into writable lane
+// storage. Sparse overlapping calls can read one private source vector
+// through two different sets of compact positions.
+func (l *Lane) gatherNumeric(p *paxLeaf, r *paxRegion, class layoutClass, first, n int, positions []uint8, shared *hostPackedColumn) bool {
+	var local batchColumn
+	b := &local
+	if shared != nil {
+		b = &shared.values
+		if !shared.decoded {
+			if b.class != class && !b.init(class) {
+				return false
+			}
+			b.loadFixed(p, r, first, 0, n)
+			shared.decoded = true
+		}
+	} else {
+		b.class = class
+		switch class {
+		case layoutInt16:
+			l.Int16 = laneBuffer(l.Int16, n)
+			b.i16 = l.Int16
+		case layoutInt32:
+			l.Int32 = laneBuffer(l.Int32, n)
+			b.i32 = l.Int32
+		case layoutInt64:
+			l.Int64 = laneBuffer(l.Int64, n)
+			b.i64 = l.Int64
+		case layoutFloat32:
+			l.Float32 = laneBuffer(l.Float32, n)
+			b.f32 = l.Float32
+		case layoutFloat64:
+			l.Float64 = laneBuffer(l.Float64, n)
+			b.f64 = l.Float64
+		default:
+			return false
+		}
+		b.loadFixed(p, r, first, 0, n)
+	}
 	switch class {
 	case layoutInt16:
-		b.i16 = zeroed(l.Int16, n)
+		l.Int16 = compactLane(l.Int16, b.i16, positions, l.Nulls)
 	case layoutInt32:
-		b.i32 = zeroed(l.Int32, n)
+		l.Int32 = compactLane(l.Int32, b.i32, positions, l.Nulls)
 	case layoutInt64:
-		b.i64 = zeroed(l.Int64, n)
+		l.Int64 = compactLane(l.Int64, b.i64, positions, l.Nulls)
 	case layoutFloat32:
-		v := zeroed(l.Float32, n)
-		r.unpackReal(first, v)
-		l.Float32 = compactLane(v, member, rows, l.Nulls)
-		return true
+		l.Float32 = compactLane(l.Float32, b.f32, positions, l.Nulls)
 	case layoutFloat64:
-		v := zeroed(l.Float64, n)
-		r.unpackFloats(first, v)
-		l.Float64 = compactLane(v, member, rows, l.Nulls)
-		return true
+		l.Float64 = compactLane(l.Float64, b.f64, positions, l.Nulls)
 	default:
 		return false
 	}
-	b.loadFixed(p, r, first, 0, n)
-	l.Int16 = compactLane(b.i16, member, rows, l.Nulls)
-	l.Int32 = compactLane(b.i32, member, rows, l.Nulls)
-	l.Int64 = compactLane(b.i64, member, rows, l.Nulls)
 	return true
+}
+
+// Every element is overwritten by the decoder or compact gather.
+func laneBuffer[T any](dst []T, n int) []T {
+	if cap(dst) < n {
+		return make([]T, n)
+	}
+	return dst[:n]
 }
 
 // Strict calls compact in order (destination never exceeds source).
 // Both kinds skip rejected rows. Non-strict calls zero the NULL placeholders.
-func compactLane[T any](v []T, member []int32, rows int, nulls []bool) []T {
-	if len(v) == 0 {
-		return nil
-	}
-	if rows != len(member) {
-		for i, m := range member {
-			if m >= 0 {
-				v[m] = v[i]
-			}
+func compactLane[T any](dst, src []T, positions []uint8, nulls []bool) []T {
+	dst = laneBuffer(dst, len(positions))
+	if len(positions) != len(src) {
+		for i, pos := range positions {
+			dst[i] = src[pos]
 		}
 	}
 	if nulls != nil {
 		var zero T
 		for i, null := range nulls {
 			if null {
-				v[i] = zero
+				dst[i] = zero
 			}
 		}
 	}
-	return v[:rows]
+	return dst
 }

@@ -108,7 +108,12 @@ export interface PackedLeaf {
   bindNumSlot(c: number): ((i: number) => number) | undefined;
   // Borrow a plain IEEE column. Every bit pattern can be a value, so the
   // reader represents SQL NULL separately from NaN and both infinities.
-  bindFloatSlot(c: number, width: "f32" | "f64"): ((i: number) => number | null) | undefined;
+  // With present=true, the caller has already excluded NULLs by bitmap.
+  bindFloatSlot(
+    c: number,
+    width: "f32" | "f64",
+    present?: boolean,
+  ): ((i: number) => number | null) | undefined;
   // The retained page payload (packed-leaf.md §11 Track A4).
   readonly payload: Uint8Array;
   // The payload's content length: the leaf's serialized size, content-dependent savings included
