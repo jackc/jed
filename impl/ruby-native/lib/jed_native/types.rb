@@ -785,6 +785,11 @@ end
       raise Error.new('22P02', 'invalid input syntax for integer') unless pattern.match?(text)
       sign * Integer(text.delete('_'), base)
     end
+    # An untyped quoted literal node. A numeric literal's node carries its spelling too.
+    def untyped_string?(node)
+      node.is_a?(Hash) && node[:kind] == :literal && node[:untyped] && node[:value].is_a?(String) && node[:type] != 'decimal'
+    end
+
     def promote(left, right)
       left, right = normalize(left), normalize(right)
       return right if left == 'unknown'

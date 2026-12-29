@@ -26,7 +26,7 @@ module JedNative
     def select_values(stmt, relation_only: false)
       raise Error.new('42803', 'aggregate functions are not allowed in VALUES') if local_aggregate?(stmt[:rows])
       width = stmt[:rows].first&.length || 0
-      raise Error.new('42601', 'VALUES width mismatch') unless stmt[:rows].all? { |row| row.length == width }
+      raise Error.new('42601', 'VALUES lists must all be the same length') unless stmt[:rows].all? { |row| row.length == width }
       compiled = stmt[:rows].map do |row|
         row.map do |node|
           raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot') if node[:kind] == :default
@@ -68,7 +68,11 @@ module JedNative
           literal_sides[index] = literal.last
           next column.merge(type: literal.first, table: nil)
         end
-        column.merge(type: common_type(column[:type], right.columns[index][:type]), table: nil)
+        types = [column[:type], right.columns[index][:type]]
+        if types.include?('text') && types.any? { |type| @enums.key?(type) } && [stmt[:left], stmt[:right]].none? { |arm| set_arm_bare_literal?(arm, index) }
+          raise Error.new('42804', "#{stmt[:op].to_s.upcase} types #{types.join(' and ')} cannot be matched")
+        end
+        column.merge(type: common_type(*types), table: nil)
       end
       operation = stmt[:op].to_s
       unless operation == 'union' && stmt[:all]

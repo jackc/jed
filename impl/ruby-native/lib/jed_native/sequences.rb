@@ -198,7 +198,7 @@ module JedNative
       when Hash
         if node[:kind] == :call && %w[nextval currval setval].include?(node[:name])
           first = node[:args]&.first
-          yield first if first.is_a?(Hash) && first[:kind] == :literal && first[:untyped] && first[:value].is_a?(String)
+          yield first if Types.untyped_string?(first)
         end
         node.each_value { |child| each_sequence_argument(child, &block) if child.is_a?(Hash) || child.is_a?(Array) }
       end

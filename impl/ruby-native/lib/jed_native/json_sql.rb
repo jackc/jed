@@ -264,7 +264,7 @@ module JedNative
         if node[:kind] == :nested
           json_table_columns(node[:columns])
         else
-          type = node[:kind] == :ordinality ? 'i64' : Types.normalize(node[:type])
+          type = node[:kind] == :ordinality ? 'i32' : Types.normalize(node[:type])
           [erase_domain_member(node.slice(:name, :type_mod, :domain).merge(type: type))]
         end
       end
@@ -275,7 +275,8 @@ module JedNative
       nodes.map do |node|
         case node[:kind]
         when :nested
-          node.merge(program: JsonPathValue.parse(node[:path]), columns: compile_json_table_columns(node[:columns]))
+          program = JsonPathValue.parse(node[:path])
+          node.merge(program: program, path: program.to_s, columns: compile_json_table_columns(node[:columns]))
         when :ordinality then node
         else
           node = erase_domain_member(node)
@@ -286,8 +287,8 @@ module JedNative
           end
           kind = node[:kind] == :exists ? :json_exists : query ? :json_query : :json_value
           spec = compile_json_spec(node.merge(kind: kind, returning: type), [], table_column: true)
-          path = node[:path] || '$.' + JsonValue.escape(node[:name])
-          node.merge(spec: spec, program: JsonPathValue.parse(path), path: path)
+          program = JsonPathValue.parse(node[:path] || '$.' + JsonValue.escape(node[:name]))
+          node.merge(spec: spec, program: program, path: program.to_s)
         end
       end
     end

@@ -70,7 +70,7 @@ module JedNative
 
     def projection_string_adapts?(query, projection, ordinal)
       node = projection[:expr]
-      return false unless node[:kind] == :literal && node[:untyped] && node[:value].is_a?(String)
+      return false unless Types.untyped_string?(node)
       return false if query[:distinct]
       keys = (query[:group_by] || []) + (query[:order_by] || []).map { |order| order[:expr] }
       keys.none? do |key|

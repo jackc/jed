@@ -1310,7 +1310,7 @@ module JedNative
     ADOPTING_CATEGORIES = %w[U D T].freeze
 
     def untyped_string_node?(node)
-      node.is_a?(Hash) && node[:kind] == :literal && node[:untyped] && node[:value].is_a?(String)
+      Types.untyped_string?(node)
     end
 
     def null_node?(node) = node.is_a?(Hash) && node[:kind] == :literal && node[:value].nil? && %w[null unknown].include?(node[:type].to_s)

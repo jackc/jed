@@ -22,7 +22,7 @@ module JedNative
       slots
     end
 
-    def deferred?(node) = node[:kind] == :literal && node[:untyped] && node[:value].is_a?(String)
+    def deferred?(node) = Types.untyped_string?(node)
 
     # The exact element count of an integer series, within the estimate domain.
     def count(first, last, step)

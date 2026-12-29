@@ -314,6 +314,7 @@ module JedNative
       when :values
         rows = node[:rows] || []
         width = rows.first&.length || 0
+        raise Error.new('42601', 'VALUES lists must all be the same length') if rows.any? { |row| row.length != width }
         Array.new(width) do |i|
           nodes = rows.map { |row| row[i] }
           { name: "column#{i + 1}", type: unify(nodes, outer, targets&.[](i)&.dig(:type)), record_fields: common_record_fields(nodes.map { |item| record_fields(item, outer) }) }
@@ -578,12 +579,12 @@ module JedNative
         return 'boolean'
       end
       lt, rt = expression(left, scope), expression(right, scope)
-      if left[:kind] == :literal && left[:untyped] && left[:value].is_a?(String)
+      if Types.untyped_string?(left)
         lt = rt if rt.end_with?('[]') || Types::RANGES.key?(rt)
         lt = 'interval' if op == '+' && %w[timestamp timestamptz].include?(rt)
         lt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && rt == 'time'
       end
-      if right[:kind] == :literal && right[:untyped] && right[:value].is_a?(String)
+      if Types.untyped_string?(right)
         rt = lt if lt.end_with?('[]') || Types::RANGES.key?(lt)
         rt = op == '+' ? 'interval' : lt if %w[+ -].include?(op) && %w[timestamp timestamptz].include?(lt)
         rt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && lt == 'time'
@@ -652,7 +653,7 @@ module JedNative
       end
       # A bare string literal takes the type the other inputs choose when that
       # type reads it (types.md §5 "At a common-type site").
-      bare = nodes.each_index.select { |i| nodes[i][:kind] == :literal && nodes[i][:untyped] && nodes[i][:value].is_a?(String) }
+      bare = nodes.each_index.select { |i| Types.untyped_string?(nodes[i]) }
       unless bare.empty? || bare.length == nodes.length
         chosen = types.each_index.reject { |i| bare.include?(i) }.map { |i| types[i] }.reduce(wanted || UNKNOWN) { |a, b| common(a, b) }
         bare.each { |i| types[i] = chosen } if known?(chosen) && @engine.site_literal_target?(chosen)
@@ -700,7 +701,7 @@ module JedNative
         args.each_with_index do |arg, index|
           slot = dedicated[[index, dedicated.length - 1].min]
           types[index] = expression(arg, scope, slot) if arg[:kind] == :param && !known?(types[index])
-          if arg[:kind] == :literal && arg[:untyped] && arg[:value].is_a?(String)
+          if Types.untyped_string?(arg)
             types[index] = slot
           end
         end
@@ -708,7 +709,7 @@ module JedNative
       # These JSON image functions contextually type an untyped pretty flag.
       # Keep the actual cast in compile so invalid text retains its 22P02 error.
       if %w[array_to_json row_to_json].include?(name) && args.length == 2 &&
-          args[1][:kind] == :literal && (args[1][:value].nil? || args[1][:untyped] && args[1][:value].is_a?(String))
+          args[1][:kind] == :literal && (args[1][:value].nil? || Types.untyped_string?(args[1]))
         types[1] = 'boolean'
       end
       signatures = FunctionCatalog::SIGNATURES[name]

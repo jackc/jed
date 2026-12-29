@@ -30,7 +30,8 @@ module JedNative
         [[left, right], [right, left]].each do |constant, other|
           next unless constant.kind == :literal && constant.extra&.dig(:untyped) && !constant.value.nil?
           next if other.kind == :literal && other.extra&.dig(:untyped) || %w[unknown null].include?(other.type)
-          unless literal_adapts?(constant, other.type)
+          # A string literal reads as a float in a store or a cast, not beside a float operand.
+          if !literal_adapts?(constant, other.type) || constant.value.is_a?(String) && %w[f32 f64].include?(other.type)
             raise Error.new('42883', 'literal is incompatible with comparison type')
           end
         end
