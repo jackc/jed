@@ -688,6 +688,7 @@ module JedNative
       if %w[coalesce greatest least nullif].include?(name)
         return unify(args, scope, wanted)
       end
+      window_parameters(name, args, scope) if node[:over] && Functions::WINDOWS.include?(name)
       types = args.map { |arg| expression(arg, scope) }
       args.each_with_index { |arg, index| types[index] = UNKNOWN if typed_later?(arg) }
       if @final && args.length == 1 && args.first[:kind] == :param && !known?(types.first) &&
@@ -752,6 +753,17 @@ module JedNative
       window_expressions(node[:over], scope) if node[:over].is_a?(Hash)
       (node[:order_by] || []).each { |order| expression(order[:expr], scope) }
       Functions.return_type(name, types)
+    end
+
+    # A bare $N is an i32 as a bucket count, a position or an offset, and takes
+    # the value's type as the default of lag and lead (window.md §4).
+    def window_parameters(name, args, scope)
+      integer = { 'ntile' => 0, 'nth_value' => 1, 'lag' => 1, 'lead' => 1 }[name]
+      return unless integer
+      expression(args[integer], scope, 'i32') if args[integer] && args[integer][:kind] == :param
+      return unless %w[lag lead].include?(name) && args[2] && args[2][:kind] == :param
+      value = expression(args[0], scope)
+      expression(args[2], scope, value) if known?(value) && value != 'null'
     end
 
     # Dedicated resolvers' concrete slots (functions.md §9.1).

@@ -43,8 +43,28 @@ module JedNative
         raise Error.new('42P20', 'window function calls cannot be nested') unless window_nodes(arg).empty?
       end
       result = super
+      validate_window_arguments(name, node[:args], result.args) if WINDOW_ARITIES.key?(name)
       result.extra = result.extra.merge(window_id: node.object_id)
       result
+    end
+
+    WINDOW_INTEGERS = { 'ntile' => [0, 'argument'], 'nth_value' => [1, 'position'], 'lag' => [1, 'offset'], 'lead' => [1, 'offset'] }.freeze
+
+    # A count, position or offset is an integer, and the default of lag and lead
+    # has the value's type (window.md §4). A numeric literal takes that type.
+    def validate_window_arguments(name, nodes, args)
+      position, label = WINDOW_INTEGERS[name]
+      integer = args[position] if position
+      if integer && integer.kind != :param && !%w[i16 i32 i64 unknown null].include?(integer.type)
+        raise Error.new('42804', "#{label} of #{name} must be integer")
+      end
+      return unless %w[lag lead].include?(name) && args[2] && args[2].kind != :param
+      value, default = args[0].type, args[2].type
+      return if default == value || %w[unknown null].include?(default)
+      literal = nodes[2][:value] if nodes[2][:kind] == :literal
+      return if literal.is_a?(Integer) && Types::INTEGER_BITS.key?(value) && literal.bit_length < Types::INTEGER_BITS[value]
+      return if literal && %w[f32 f64].include?(value) && %w[i32 i64 decimal].include?(default)
+      raise Error.new('42804', "default of #{name} must match the value type")
     end
 
     def aggregate_expr?(expression)
@@ -311,16 +331,16 @@ module JedNative
 
     def resolve_window_spec(spec, definitions)
       if spec.is_a?(String)
-        return definitions.fetch(spec) { raise Error.new('42704', "window #{spec} does not exist") }
+        return definitions.fetch(spec) { raise Error.new('42704', "window \"#{spec}\" does not exist") }
       end
       result = { partition_by: [], order_by: [] }.merge(spec)
       if spec[:base]
-        base = definitions.fetch(spec[:base]) { raise Error.new('42704', "window #{spec[:base]} does not exist") }
-        raise Error.new('42P20', 'cannot override PARTITION BY of a window') unless result[:partition_by].empty?
+        base = definitions.fetch(spec[:base]) { raise Error.new('42704', "window \"#{spec[:base]}\" does not exist") }
+        raise Error.new('42P20', "cannot override PARTITION BY clause of window \"#{spec[:base]}\"") unless result[:partition_by].empty?
         if !base[:order_by].empty? && !result[:order_by].empty?
-          raise Error.new('42P20', 'cannot override ORDER BY of a window')
+          raise Error.new('42P20', "cannot override ORDER BY clause of window \"#{spec[:base]}\"")
         end
-        raise Error.new('42P20', 'cannot copy a window with a frame clause') if base[:frame]
+        raise Error.new('42P20', "cannot copy window \"#{spec[:base]}\" because it has a frame clause") if base[:frame]
         result[:partition_by] = base[:partition_by]
         result[:order_by] = base[:order_by] if result[:order_by].empty?
       end
@@ -470,8 +490,13 @@ module JedNative
         aggregate_expr = Expression.new(kind: :call, type: expression.type, value: name, args: synthetic_args,
                                        extra: expression.extra.merge(over: nil, filter_expr: nil))
       end
-      incremental = aggregate_expr && %w[count sum avg min max bool_and bool_or every array_agg].include?(name) &&
-                    !expression.extra[:filter_expr] && (!frame[:exclude] || frame[:exclude] == :no_others)
+      # The default frame folds each row once, FILTER or not. An explicit frame
+      # with FILTER or EXCLUDE folds every row's frame again (window.md §8).
+      filter = expression.extra[:filter_expr] if aggregate_expr
+      carried = aggregate_expr && (!spec[:frame] || !filter) && (!frame[:exclude] || frame[:exclude] == :no_others)
+      incremental = carried && %w[count sum avg min max bool_and bool_or every array_agg].include?(name)
+      expanding = carried && !incremental && !sliding && !expression.extra[:host_aggregate] && frame[:start][:kind] == :unbounded
+      prefix = [] if expanding
       previous_indices = nil
       previous_result = nil
       accumulator = { count: 0, value: nil }
@@ -529,6 +554,8 @@ module JedNative
                         end
                       end
                       [previous_high, low].max.upto(high - 1) do |position|
+                        charge_checked
+                        next if filter && !window_filter_passes?(filter, partition[position])
                         window_accumulate(accumulator, values_at.call(position)[0], name, expression.type)
                       end
                       if name == 'array_agg' && (reset || high != previous_high)
@@ -537,20 +564,31 @@ module JedNative
                       end
                       previous_low, previous_high = low, high
                       name == 'array_agg' ? previous_result : window_accumulator_value(accumulator, name, expression.type)
+                    elsif expanding
+                      high = indices.length
+                      if high > previous_high || index.zero?
+                        aggregate_expr.extra[:window_fold_charged] = true
+                        previous_high.upto(high - 1) do |position|
+                          charge_checked
+                          next if filter && !window_filter_passes?(filter, partition[position])
+                          prefix << values_at.call(position)
+                          # Each row pays for its own fold; the prefix is only read again.
+                          aggregate(aggregate_expr, [prefix.last])
+                        end
+                        previous_high = high
+                        previous_result = unmetered_storage_scope { aggregate(aggregate_expr, prefix) }
+                      end
+                      previous_result
                     else
-                      # The default frame (a running aggregate, or the whole
-                      # partition with no ORDER BY) is one pass: a row whose frame
-                      # equals the previous row's reuses that result, FILTER or not,
-                      # so each frame row is visited and filtered once. An explicit
-                      # frame with FILTER re-folds each row's frame.
+                      # A row whose frame equals the previous row's reuses its
+                      # result, except under an explicit frame with FILTER.
                       reusable = !expression.extra[:filter_expr] || !spec[:frame]
                       if reusable && (!frame[:exclude] || frame[:exclude] == :no_others) && indices == previous_indices
                         previous_result
                       elsif expression.extra[:filter_expr]
                         selected = indices.filter_map do |position|
                           charge_checked
-                          input = partition[position]
-                          next unless evaluate(expression.extra[:filter_expr], input[:row], input[:group]) == true
+                          next unless window_filter_passes?(filter, partition[position])
                           values_at.call(position)
                         end
                         aggregate_expr.extra[:window_fold_charged] = true
@@ -569,8 +607,9 @@ module JedNative
       query_memory_release(memory_owner) if @query_memory && memory_owner
     end
 
+    def window_filter_passes?(filter, entry) = evaluate(filter, entry[:row], entry[:group]) == true
+
     def window_accumulate(state, value, name, type)
-      charge_checked
       if name == 'array_agg'
         (state[:value] ||= []) << value
         return
@@ -581,7 +620,7 @@ module JedNative
       when 'count' then nil
       when 'sum', 'avg'
         number = Types.cast(value, type)
-        state[:value] = state[:value].nil? ? number : Types.binary('+', state[:value], number, type: type)
+        state[:value] = sum_fold(state[:value] || cast_value(0, type), number, type)
       when 'min'
         minmax_fold_work(state[:value], value) unless state[:value].nil?
         state[:value] = value if state[:value].nil? || Types.compare(value, state[:value]).negative?
@@ -598,11 +637,10 @@ module JedNative
     def window_accumulator_value(state, name, type)
       return state[:count] if name == 'count'
       return nil if state[:count].zero?
-      if name == 'avg'
-        Types.binary('/', state[:value], Types.cast(state[:count], type), type: type)
-      else
-        state[:value]
-      end
+      total = state[:value]
+      return Types.binary('/', total, Types.cast(state[:count], type), type: type) if name == 'avg'
+      # The decimal cap applies to a frame's total, not to the running sum.
+      total.is_a?(Decimal) ? total.in_range : total
     end
 
     def window_frame_indices(frame, partition, index, orders)
