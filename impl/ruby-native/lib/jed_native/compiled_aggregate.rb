@@ -2,8 +2,8 @@
 
 module JedNative
   # Specialize one primitive aggregate inside the existing grouping executor.
-  # Keep argument evaluation and reduction as separate phases: a later input
-  # error must still precede an overflow found while reducing earlier inputs.
+  # Each row is reduced before the next is read, as in the evaluator, so an
+  # overflow over the first rows precedes the input error of a later one.
   # The generated method owns only its immutable scalar pool, never a group,
   # engine, resolved expression, or parameter binding.
   class CompiledAggregate < CompiledExpression
@@ -62,7 +62,8 @@ module JedNative
       line('def call(engine, group, params)')
       @indent += 1
       line('pool = @pool')
-      line('values = []')
+      counting = name.start_with?('count')
+      line(counting ? 'result = 0' : 'result = nil')
       line('index = 0')
       line('while index < group.length')
       @indent += 1
@@ -76,20 +77,19 @@ module JedNative
       if argument.kind == :star
         raise Unsupported if @node_count >= MAX_NODES
         @node_count += 1
-        line('values << 1')
+        line('result += 1')
       else
         value = emit(argument, 1)
-        line("values << #{value} unless #{value}.nil?")
+        if counting
+          line("result += 1 unless #{value}.nil?")
+        else
+          emit_reduction(name, argument.type, value)
+        end
       end
       @indent -= 1
       line('end')
 
-      if name == 'count' || name == 'count_star'
-        line('values.length')
-      else
-        line('return nil if values.empty?')
-        emit_reduction(name, argument.type)
-      end
+      line('result')
       @indent -= 1
       line('end')
       Program.new(@lines.join, @node_count, @pool)
@@ -102,37 +102,24 @@ module JedNative
         %w[unknown null].include?(argument.type) && argument.kind == :literal && argument.value.nil?
     end
 
-    def emit_reduction(name, type)
+    def emit_reduction(name, type, value)
+      line("next if #{value}.nil?")
       if name == 'sum'
-        line('result = 0')
-        line('index = 0')
-      else
-        line('result = values[0]')
-        line('index = 1')
+        line("result = (result || 0) + #{value}")
+        return checked_integer('result', 'i64')
       end
-      line('while index < values.length')
-      @indent += 1
-      line('value = values[index]')
-      case name
-      when 'sum'
-        line('result += value')
-        checked_integer('result', 'i64')
-      when 'min', 'max'
-        if type == 'boolean'
-          line(name == 'min' ? 'result &&= value' : 'result ||= value')
-        else
-          line("result = value if value #{name == 'min' ? '<' : '>'} result")
-        end
-      when 'bool_and', 'every' then line('result &&= value')
-      when 'bool_or' then line('result ||= value')
-      when 'bit_and' then line('result &= value')
-      when 'bit_or' then line('result |= value')
-      when 'bit_xor' then line('result ^= value')
-      end
-      line('index += 1')
-      @indent -= 1
-      line('end')
-      line('result')
+      reduced = case name
+                when 'min', 'max'
+                  if type == 'boolean' then name == 'min' ? "result && #{value}" : "result || #{value}"
+                  else "#{value} #{name == 'min' ? '<' : '>'} result ? #{value} : result"
+                  end
+                when 'bool_and', 'every' then "result && #{value}"
+                when 'bool_or' then "result || #{value}"
+                when 'bit_and' then "result & #{value}"
+                when 'bit_or' then "result | #{value}"
+                when 'bit_xor' then "result ^ #{value}"
+                end
+      line("result = result.nil? ? #{value} : #{reduced}")
     end
   end
 end

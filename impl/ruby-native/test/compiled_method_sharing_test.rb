@@ -117,9 +117,8 @@ module NativeCompiledMethodSharingTests
           rows.each_with_object([]) do |row, output|
             current.charge_checked if mode == :stream
             next unless current.evaluate(predicate, row) == true
-            values = expressions.map { |expression| current.evaluate(expression, row) }
             current.charge_checked if mode == :stream
-            output << values
+            output << expressions.map { |expression| current.evaluate(expression, row) }
           end
         end
       end

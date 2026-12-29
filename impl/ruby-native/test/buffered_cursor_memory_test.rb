@@ -98,8 +98,8 @@ module NativeBufferedCursorMemoryTests
       INSERT INTO c VALUES (21, 1), (22, 2), (23, 3);
     SQL
     cases = [
-      ['SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.v >= 20 AND EXISTS (SELECT 1 FROM c WHERE c.id = 22) ORDER BY a.id, b.id', [], [[2, 12], [2, 13]], 31],
-      ['SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE b.w > (SELECT max(k) FROM c) AND a.v < 100 ORDER BY a.id, b.id', [], [[1, 11], [2, 13]], 43],
+      ['SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.v >= 20 AND EXISTS (SELECT 1 FROM c WHERE c.id = 22) ORDER BY a.id, b.id', [], [[2, 12], [2, 13]], 60],
+      ['SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE b.w > (SELECT max(k) FROM c) AND a.v < 100 ORDER BY a.id, b.id', [], [[1, 11], [2, 13]], 76],
       ['SELECT DISTINCT k FROM c WHERE k <= (SELECT max(k) FROM c) ORDER BY k', [], [[1], [2], [3]], nil],
       ['SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE b.w > (SELECT k FROM c WHERE id = $1) AND a.v < 100 ORDER BY a.id, b.id', [23], [[1, 11], [2, 13]], nil]
     ]

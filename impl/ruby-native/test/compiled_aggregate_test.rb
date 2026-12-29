@@ -123,21 +123,21 @@ module NativeCompiledAggregateTests
     end
   end
 
-  def evaluation_precedes_reduction
+  def rows_reduce_in_order
     # Synthetic typed rows can reach an i64 SUM overflow without billions of
-    # real i32 inputs. The later argument fault must win before reduction begins.
+    # real i32 inputs. The overflow must win over a later argument fault.
     column = JedNative::Expression.new(kind: :column, type: 'i32', value: 0)
     expression, = resolve('SELECT sum(v)')
     expression.args = [column]
     huge = (1 << 63) - 1
     direct_compare('synthetic sum overflow', expression: expression, values: [[huge], [1]], expected: [:error, '22003'])
-    direct_compare('input fault before synthetic sum overflow', expression: expression,
-      values: [[huge], [1], [0]], failure: [2, 0], expected: [:error, 'XX001'])
+    direct_compare('synthetic sum overflow before input fault', expression: expression,
+      values: [[huge], [1], [0]], failure: [2, 0], expected: [:error, '22003'])
     # Column reads have no implicit cast. The expression result is statically
     # i32, while its direct argument values can exercise the reducer's boundary.
     resolved, = resolve('SELECT sum(greatest(v, 10 / id))')
-    direct_compare('later division before sum overflow', expression: resolved,
-      values: [[10, huge, true], [10, 1, true], [0, 0, false]], expected: [:error, '22012'])
+    direct_compare('sum overflow before later division', expression: resolved,
+      values: [[10, huge, true], [10, 1, true], [0, 0, false]], expected: [:error, '22003'])
   end
 
   def admission_and_source
@@ -460,7 +460,7 @@ module NativeCompiledAggregateTests
 
   def run
     direct_kernels
-    evaluation_precedes_reduction
+    rows_reduce_in_order
     admission_and_source
     JedNative.memory do |database|
       setup(database)
@@ -472,7 +472,7 @@ module NativeCompiledAggregateTests
     cache_bounds_and_pool_identity
     kernel_lifetime
     file_fallback
-    puts 'ruby-native compiled aggregate: admission, two-phase reduction, guard prefixes, warmed APIs, callbacks and cursor lifetimes passed'
+    puts 'ruby-native compiled aggregate: admission, row-order reduction, guard prefixes, warmed APIs, callbacks and cursor lifetimes passed'
   end
 end
 

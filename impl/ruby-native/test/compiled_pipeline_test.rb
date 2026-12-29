@@ -97,9 +97,8 @@ module NativeCompiledPipelineTests
           offset -= 1
           next
         end
-        values = projections.map { |expression| instance.evaluate(expression, row) }
         instance.charge_checked
-        output << values
+        output << projections.map { |expression| instance.evaluate(expression, row) }
         break if limit && output.length >= limit
       end
     end

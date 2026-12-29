@@ -196,7 +196,9 @@ module NativeScanCostTests
           actual = cost_outcome(database, api, sql, setting, ceiling)
           assert(actual == expected, "#{api} changed #{setting}=#{ceiling}: #{actual.inspect} != #{expected.inspect}")
         end
-        assert(expected[0] == :ok, 'exact final unguarded output must complete') if ceiling == 21
+        # A session whose lifetime budget is spent stops even at a drained statement.
+        next unless ceiling == 21
+        assert(expected[0] == (setting == :max_cost ? :ok : '54P02'), 'exact final unguarded output must complete')
       end
     end
   ensure

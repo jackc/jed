@@ -150,11 +150,11 @@ module JedNative
       charge_checked(1) # storage_row_read
       charge_checked(1) # the original integer equality residual
       return finish unless row[stored[:native_primary_ordinal]] == @key
+      charge_checked(1) # row_produced, before projection/decode
       values = Array.new(@plan.ordinals.length) do |index|
         column = @plan.ordinals[index]
         HostValues.copy(CollationRules.wrap(row[column], @plan.labels[index]))
       end
-      charge_checked(1) # row_produced, after projection/decode
       Row.new(values, @plan.names)
     rescue Exception
       finish

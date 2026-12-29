@@ -81,12 +81,15 @@ module RubyCompressedCostTest
     end
   end
 
+  # Every stored row pays row_write beside its compression attempts.
+  ROW_WRITE = JedNative::CostSchedule::ROW_WRITE
+
   def insert_attempts
     with_database do |session|
       session.execute('CREATE TABLE t (id i32 PRIMARY KEY, body text)')
-      assert_equal(0, cost(session, "INSERT INTO t VALUES (1, 'small')"), 'inline insert')
-      assert_equal(3, cost(session, "INSERT INTO t VALUES (2, '#{'x' * 600}')"), 'adopted compression attempt')
-      assert_equal(3, cost(session, "INSERT INTO t VALUES (3, '#{filler_text(600)}')"), 'rejected compression attempt')
+      assert_equal(ROW_WRITE, cost(session, "INSERT INTO t VALUES (1, 'small')"), 'inline insert')
+      assert_equal(ROW_WRITE + 3, cost(session, "INSERT INTO t VALUES (2, '#{'x' * 600}')"), 'adopted compression attempt')
+      assert_equal(ROW_WRITE + 3, cost(session, "INSERT INTO t VALUES (3, '#{filler_text(600)}')"), 'rejected compression attempt')
     end
   end
 
@@ -126,7 +129,7 @@ module RubyCompressedCostTest
       session.execute('CREATE TABLE t (id i32 PRIMARY KEY, d numeric)')
       # The 801-digit coefficient occupies 201 base-10000 groups: 407 raw
       # payload bytes, or ceil(407/240) = two slabs in either direction.
-      assert_equal(2, cost(session, "INSERT INTO t VALUES (1, #{digits})"), 'decimal compression attempt')
+      assert_equal(ROW_WRITE + 2, cost(session, "INSERT INTO t VALUES (1, #{digits})"), 'decimal compression attempt')
       session.execute('CREATE TABLE control (id i32 PRIMARY KEY, d numeric)')
       session.execute('INSERT INTO control VALUES (1, 7)')
       assert_equal(2, cost(session, 'SELECT * FROM t') - cost(session, 'SELECT * FROM control'), 'decimal decompression slabs')
@@ -156,11 +159,11 @@ module RubyCompressedCostTest
     with_database do |session|
       session.execute('CREATE TABLE t (id i32 PRIMARY KEY, body text, n i32)')
       session.execute("INSERT INTO t VALUES (1, 'small', 0)")
-      # One page, one row, and the equality predicate. Assignment itself adds
+      # One page, one row, the equality predicate, and the write. Assignment itself adds
       # no unit; its RHS operators and compression attempts add their own.
-      assert_equal(3, cost(session, 'UPDATE t SET n = 1 WHERE id = 1'), 'constant assignment cost')
-      assert_equal(4, cost(session, 'UPDATE t SET n = n + 1 WHERE id = 1'), 'arithmetic assignment cost')
-      assert_equal(6, cost(session, "UPDATE t SET body = '#{'x' * 600}' WHERE id = 1"), 'assignment with compression cost')
+      assert_equal(ROW_WRITE + 3, cost(session, 'UPDATE t SET n = 1 WHERE id = 1'), 'constant assignment cost')
+      assert_equal(ROW_WRITE + 4, cost(session, 'UPDATE t SET n = n + 1 WHERE id = 1'), 'arithmetic assignment cost')
+      assert_equal(ROW_WRITE + 6, cost(session, "UPDATE t SET body = '#{'x' * 600}' WHERE id = 1"), 'assignment with compression cost')
     end
   end
 

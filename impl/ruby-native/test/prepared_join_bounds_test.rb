@@ -398,7 +398,7 @@ module NativePreparedJoinBoundTests
     singleton = 'SELECT o.id,r.v FROM jb_fixed_o o LEFT JOIN jb_fixed_r r ON r.id=o.k WHERE o.id=$1 ORDER BY o.id'
     APIS.each do |api|
       actual = compare(database, repeated, [], api: api, trace: true)
-      assert(actual[0] == :rows && actual[1] == [[1, 20], [2, 50], [3, nil], [4, nil]] && actual[-2] == 16,
+      assert(actual[0] == :rows && actual[1] == [[1, 20], [2, 50], [3, nil], [4, nil]] && actual[-2] == 48,
         'shared indexed LEFT fixture changed its known result/cost')
       enabled, disabled = @last_counts
       assert(enabled[:probes] > 1 && enabled[:probes] == disabled[:probes] && enabled[:comparisons] < disabled[:comparisons],
