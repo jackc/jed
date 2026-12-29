@@ -15,16 +15,12 @@ module JedNative
       t = original.merge(columns: original[:columns].map(&:dup), constraints: Marshal.load(Marshal.dump(original[:constraints])), indexes: copy_index_definitions(original[:indexes] || []), rows: original[:rows].map(&:dup))
       name_schema_constraints(t)
       prior_constraints = t[:constraints].dup
-      scanned = false
+      sources = {}.compare_by_identity
+      t[:columns].each_with_index { |column, index| sources[column] = index }
+      scanned = validated = false
       scan = lambda do
-        unless scanned
-          unless original[:rows].empty?
-            debit(full_scan_pages(original))
-            charge_each(original[:rows].length)
-            charge_scan_payload(original, nil, (0...original[:columns].length).to_a)
-          end
-          scanned = true
-        end
+        charge_alter_scan(original, (0...original[:columns].length).to_a) unless scanned
+        scanned = true
       end
       retype = false
       rekey = false
@@ -141,7 +137,7 @@ module JedNative
               [name, sequence]
             end.to_h
           when :add_constraint
-            scan.call
+            action[:constraint][:kind] == :primary_key ? scan.call : validated = true
             constraint = action[:constraint].dup
             rekey = true if constraint[:kind] == :primary_key
             raise Error.new('42710', 'duplicate constraint') if constraint[:name] && t[:constraints].any? { |c| c[:name] == constraint[:name] }
@@ -168,7 +164,8 @@ module JedNative
             t[:constraints] << constraint
             name_schema_constraints(t)
           when :drop_constraint, :drop_primary_key
-            found = t[:constraints].find { |c| action[:kind] == :drop_primary_key ? c[:kind] == :primary_key : c[:name] == action[:name] }
+            # A primary key has no name to drop it by (alter.md §3.4).
+            found = t[:constraints].find { |c| action[:kind] == :drop_primary_key ? c[:kind] == :primary_key : c[:kind] != :primary_key && c[:name] == action[:name] }
             raise Error.new('42704', 'constraint does not exist') unless found || action[:if_exists]
             drop_incoming_foreign_keys(t, found[:columns], action[:cascade]) if found && %i[primary_key unique].include?(found[:kind])
             scan.call if found && found[:kind] == :primary_key
@@ -215,8 +212,8 @@ module JedNative
               record_default(column, action[:expr])
             when :drop_default then column.delete(:default)
             when :set_not_null
-              scan.call
               if column[:virtual]
+                scan.call
                 column[:nullable] = false
                 check_virtual_not_null(t, index)
               else
@@ -229,7 +226,7 @@ module JedNative
             when :set_type
               scan.call
               retype = true
-              expr = action[:using] ? compile(action[:using], table_columns(t)) : nil
+              source_columns = table_columns(t)
               old_type = column[:type]
               declared = column.dup
               column[:type] = Types.normalize(action[:type])
@@ -248,19 +245,11 @@ module JedNative
                 # The slot stays NULL; reads evaluate under the new type (§6.4).
                 check_virtual_not_null(t, index)
               else
-                # Without USING the conversion is explicit: a host typmod cuts rather than raising (host-types.md §2.5).
-                explicit, @native_retype_explicit = @native_retype_explicit, expr.nil?
-                begin
-                  checked_length = !expr && column[:type_mod] && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
-                  t[:rows].each do |row|
-                    if checked_length
-                      charge_checked if old_type != column[:type]
-                      charge_checked
-                    end
-                    row[index] = assign(expr ? evaluate(expr, row) : row[index], column, expr)
-                  end
-                ensure
-                  @native_retype_explicit = explicit
+                convert, checked = column_conversion(column, declared, action, source_columns)
+                t[:rows].each do |row|
+                  value = evaluate(convert, row)
+                  charge_checked if checked
+                  row[index] = assign(value, column, convert)
                 end
               end
             end
@@ -268,6 +257,14 @@ module JedNative
           end
         end
       end
+      # A rewrite reads the table once, and its rows then serve the added
+      # constraints. A column that becomes NOT NULL is read again (alter.md §2).
+      narrowed = t[:columns].filter_map do |column|
+        source = sources[column]
+        source if source && !column[:virtual] && column[:nullable] == false && original[:columns][source][:nullable] != false
+      end
+      charge_alter_scan(original, narrowed) unless narrowed.empty?
+      scan.call if validated
       rebind_index_types(original, t) if retype
       validate_definition(t)
       constraints = if stmt[:action]
@@ -283,14 +280,15 @@ module JedNative
           # Imported UNIQUE constraints retain their backing index for paging.
           # Their keys were checked above, just as for an in-memory constraint.
           next if t[:constraints].any? { |constraint| constraint[:kind] == :unique && constraint[:name] == index[:name] }
-          debit unless t[:rows].empty?
-          charge_each(t[:rows].length)
           columns = table_columns(t)
           expressions = (index[:elements] || []).map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
           predicate = compile_bound_predicate(index, columns)
-          t[:rows].each do |row|
-            next if predicate && evaluate(predicate, row) != true
-            expressions.each { |expression| evaluate(expression, row) }
+          # The rewrite's scan already paid for the rows an index is rebuilt from.
+          unmetered_storage_scope do
+            t[:rows].each do |row|
+              next if predicate && evaluate(predicate, row) != true
+              expressions.each { |expression| evaluate(expression, row) }
+            end
           end
         end
       end
@@ -300,6 +298,13 @@ module JedNative
     end
 
     private
+
+    def charge_alter_scan(table, columns)
+      return if table[:rows].empty?
+      debit(full_scan_pages(table))
+      charge_each(table[:rows].length)
+      charge_scan_payload(table, nil, columns)
+    end
 
     def validate_alter_constraints(table, constraints)
       columns = table_columns(table)

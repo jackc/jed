@@ -39,7 +39,7 @@ module JedNative
     def retype_column_default(column, old, action)
       node = old[:default]
       return unless node
-      length = column[:type_mod] && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
+      length = character_length?(column)
       type, modifier = length ? [column[:type], nil] : [action[:type], action[:type_mod]]
       text = length ? SQLRender.type_name(type, nil) : action[:type_text] || SQLRender.type_name(type, modifier)
       if literal_default?(node) && !expression_default?(old)
@@ -61,7 +61,21 @@ module JedNative
       column[:default] = cast
     end
 
+    # The conversion ALTER COLUMN TYPE applies to each row, and whether the row
+    # then takes a length check. Without USING the value converts to the
+    # unbounded type and is assigned to the length (alter.md §3.3).
+    def column_conversion(column, old, action, columns)
+      checked = !action[:using] && character_length?(column)
+      source = action[:using] || { kind: :column, name: old[:name] }
+      type, modifier = checked ? [column[:type], nil] : [action[:type], action[:type_mod]]
+      [compile(default_cast(source, type, modifier, nil), columns), checked]
+    end
+
     private
+
+    def character_length?(column)
+      !column[:type_mod].nil? && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
+    end
 
     def cast_default_constant(value, old, column, type, modifier)
       # A domain's constraints apply when its default does, not now.

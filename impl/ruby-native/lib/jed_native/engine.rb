@@ -1325,6 +1325,15 @@ module JedNative
       end
     end
 
+    BARE_IDENTITY_TYPES = %w[text bpchar bytea uuid date time timestamp timestamptz interval].freeze
+
+    # A cast of a value to its own type is the value itself for these types; the
+    # others keep the node, and its cost (builtin-registration.md §7).
+    def bare_identity_cast?(operand)
+      return false if operand.kind == :literal || operand.kind == :param
+      BARE_IDENTITY_TYPES.include?(operand.type) || @types.key?(operand.type) || !!@enums&.key?(operand.type)
+    end
+
     def project(rel, projections)
       projections = expand_stars(projections, rel.columns)
       compiled = projections.map { |p| compile(p[:expr], rel.columns) }
@@ -1510,7 +1519,9 @@ module JedNative
         # ARRAY[]::T[] is the empty array: the cast supplies the element type (array.md §1).
         node = node.merge(expr: { kind: :literal, type: 'text', value: '{}', untyped: true }) if type.end_with?('[]') && empty_array_constructor?(node[:expr])
         validate_type(type, node[:type_mod]) if node[:type_mod] && (UNMODIFIABLE_TYPES.include?(type.delete_suffix('[]')) || Types::RANGES.key?(type))
-        Expression.new(kind: kind, type: type, args: [compile(node[:expr], columns)], extra: node)
+        operand = compile(node[:expr], columns)
+        return operand if operand.type == type && !node[:type_mod] && bare_identity_cast?(operand)
+        Expression.new(kind: kind, type: type, args: [operand], extra: node)
       when :unary
         arg = compile(node[:expr] || node[:operand], columns)
         op = node[:op].to_s.downcase
