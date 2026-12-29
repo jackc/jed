@@ -370,6 +370,7 @@ class NativeCorpus
         params = pending['params'] ? CorpusParams.parse(pending['params']).map { |value| bind_value(value) } : []
         error = nil
         result = nil
+        spent = db.engine.lifetime_cost
         api = @query_api
         @summary[api == 'query' ? :query_api_records : :execute_api_records] += 1
         result = begin
@@ -384,6 +385,11 @@ class NativeCorpus
           raise "expected #{want}, got #{error ? error.sqlstate : 'success'}" unless error && error.sqlstate == want
         else
           raise error if error
+          # Each statement adds exactly its own cost to the session (session.md §5.4).
+          spent = db.engine.lifetime_cost - spent
+          if spent != result.cost && !sql.join("\n").lstrip.match?(/\Aexplain/i)
+            raise "session cost grew by #{spent}, statement cost #{result.cost}"
+          end
           if line.start_with?('query')
             tags, sort = line.split[1, 2]
             # The shared runners use tags to group flat values for comparison;
