@@ -531,7 +531,7 @@ module JedNative
         raise Error.new('42601', 'SELECT * with no tables specified is not valid') if from.empty? && (stmt[:columns] || []).any? { |item| item.dig(:expr, :kind) == :star }
         rel = Relation.new(columns: [], rows: [[]])
         predicate = nil
-        unresolved = meter_mark
+        unresolved = [@cost, @session_cost.total]
         where_node = stmt[:where]
         if where_node
           analyzer = ParameterBindings.new(self, nil)
@@ -677,7 +677,7 @@ module JedNative
         raise unless unresolved
         failure = error.sqlstate.start_with?('42') ? error : select_resolution_error(stmt)
         raise unless failure
-        meter_rewind(unresolved)
+        @cost, @session_cost.total = unresolved
         raise failure
       ensure
         @ctes = old_ctes
