@@ -108,7 +108,7 @@ module JedNative
         return 3 + 4 * level if value.empty?
         4 + 4 * level + (2 + 4 * (level + 1)) * value.length - 2 + value.sum { |item| json_pretty_bytes(item, level + 1) }
       when Hash
-        return 2 if value.empty?
+        return 3 + 4 * level if value.empty?
         4 + 4 * level + (2 + 4 * (level + 1)) * value.length - 2 + value.sum { |key, item| JsonValue.escape(key).bytesize + 2 + json_pretty_bytes(item, level + 1) }
       else
         JsonValue.render(value).bytesize

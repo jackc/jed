@@ -70,7 +70,7 @@ module JedNative
         return "[\n#{' ' * (4 * (level + 1))}#{children.join(",\n" + ' ' * (4 * (level + 1)))}\n#{' ' * (4 * level)}]" if pretty
         '[' + children.join(spaces ? ', ' : ',') + ']'
       when Hash
-        return '{}' if value.empty?
+        return pretty ? "{\n#{' ' * (4 * level)}}" : '{}' if value.empty?
         keys = value.keys.sort_by { |k| [k.bytesize, k.b] }
         children = keys.map { |k| escape(k) + (spaces ? ': ' : ':') + render(value[k], spaces: spaces, pretty: pretty, level: level + 1) }
         return "{\n#{' ' * (4 * (level + 1))}#{children.join(",\n" + ' ' * (4 * (level + 1)))}\n#{' ' * (4 * level)}}" if pretty
