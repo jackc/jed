@@ -57,6 +57,13 @@ type hostBatchSlot struct {
 	out []Value
 	// lanes is a lane kernel's argument and output lanes, reused from chunk to chunk as cols is.
 	lanes hostLaneScratch
+	// A complete packed gather can seed the next call with the same
+	// inputs before invoking the kernel. Only setInput's forward pass
+	// uses these links. Staged inputs are consumed in that same pass.
+	nextInput *hostBatchSlot
+	staged    bool
+	stagedN   int
+	needSizes bool
 	// sizes is each batch row's size-scaled argument charge (hostFuncEntry.sizeCharge), measured
 	// when the function declares one, so replay charges it without re-evaluating the arguments.
 	sizes []int64
@@ -170,6 +177,9 @@ func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []co
 		return nil
 	}
 	b := &hostBatch{slots: slots, scratch: costMeter{scalarLimit: defaultScalarBytes}}
+	if types != nil && len(slots) > 1 {
+		linkPackedInputs(slots, ext)
+	}
 	// Bind each operand to its own contiguous calls once the slot array
 	// is stable. A buffered site has no packed inputs to bind.
 	for first < len(slots) {
@@ -209,14 +219,15 @@ func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env 
 	}
 	for k := range b.slots {
 		slot := &b.slots[k]
-		if slot.disabled {
-			continue
-		}
-		if i < slot.base || i >= slot.base+slot.valid {
+		if slot.needsInput(i) {
 			headroom, metered := meter.headroom()
 			slot.prefetch(i, rows, leaf, end, env, &b.scratch, meter, headroom, metered, filter)
 		}
 	}
+}
+
+func (slot *hostBatchSlot) needsInput(i int) bool {
+	return !slot.disabled && (i < slot.base || i >= slot.base+slot.valid)
 }
 
 // reset forgets every chunk — the site's row indexes restart (a new read-ahead window). nil-safe.
@@ -315,18 +326,35 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 		}
 	}
 	slot.base = start
-	if cap(slot.member) < n {
-		slot.member = make([]int32, n)
-	}
-	slot.member = slot.member[:n]
-	slot.sizes = slot.sizes[:0]
-	var batchRows int
-	var direct bool
-	if leaf != nil && leaf.packed != nil && hf.laneKernel != nil {
-		batchRows, direct = slot.gatherPacked(leaf.packed, hf, strict, env, scratch, filter)
+	// A sibling can have a different declared cost. Accept its gather
+	// only after independently bounding this invocation's row range.
+	batchRows, direct := slot.stagedN, slot.staged && len(slot.member) == n
+	slot.staged = false
+	if !direct {
+		if cap(slot.member) < n {
+			slot.member = make([]int32, n)
+		}
+		slot.member = slot.member[:n]
+		slot.sizes = slot.sizes[:0]
+		if leaf != nil && leaf.packed != nil && hf.laneKernel != nil {
+			batchRows, direct = slot.gatherPacked(leaf.packed, hf, strict, env, scratch, filter)
+		}
 	}
 	slot.strictPacked = direct && strict
-	if !direct {
+	if direct {
+		if next := slot.nextInput; next != nil && next.needsInput(start) {
+			next.stagePacked(slot, hf.laneArgs, batchRows)
+		}
+		// The gather records payload sizes. Each consumer applies its
+		// own declared price after passing on the unscaled inputs.
+		if hf.perByte == 0 {
+			slot.sizes = slot.sizes[:0]
+		} else {
+			for i, size := range slot.sizes {
+				slot.sizes[i] = saturatingCostMul(hf.perByte, size)
+			}
+		}
+	} else {
 		batchRows = slot.gatherValues(rows, leaf, hf, strict, env, scratch, filter)
 	}
 	slot.results, slot.err, slot.answered = nil, nil, 0

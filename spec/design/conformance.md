@@ -763,6 +763,8 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **host_fold** compares ordinary, FILTER and typed callback inputs to
   bounded reductions. Include signed remainders, independently nullable
   operands and selected rows spanning multiple checkpoints. Compare
+  interleaved, repeated argument tuples with distinct NULL positions
+  against independent arithmetic and aggregate FILTER evaluation. Compare
   mixed-width division in SQL and a strict floating-point callback,
   both on its own and inside arithmetic. Check filtered statistics and
   grouped sums and averages against an independent power-of-two fixture.

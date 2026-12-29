@@ -123,7 +123,7 @@ impl HostBatch {
     ) -> bool {
         use crate::extension::Lane;
         self.slots.iter().all(|s| {
-            if s.base.get() != first || !s.typed.get() || s.error.borrow().is_some() {
+            if s.base.get() != first || s.typed_rows.get().is_none() || s.error.borrow().is_some() {
                 return false;
             }
             let hf = s.def.as_deref().unwrap_or_else(|| registry.function(s.id));
@@ -394,7 +394,7 @@ impl IntegerExpr<'_> {
                 if !FIXED {
                     slot.settle(hf, at, meter)?;
                 }
-                if slot.typed.get()
+                if slot.typed_rows.get().is_some()
                     && let Some(LaneScalar::Integer(n)) =
                         slot.lanes.borrow().scalar(hf.lane.as_ref().unwrap(), j)
                 {

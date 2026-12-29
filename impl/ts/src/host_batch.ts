@@ -32,6 +32,7 @@ import {
 } from "./extension.ts";
 import { HostContext } from "./host_context.ts";
 import { HostLaneScratch, laneResultValue } from "./host_lane.ts";
+import type { HostSig } from "./host_type.ts";
 import { integerColumn, numberOp, NULL_INTEGER } from "./integer_pipeline.ts";
 import { floatProjection, type FloatBind, type FloatRead } from "./pipeline_float.ts";
 import type { PackedLeaf } from "./pmap.ts";
@@ -131,6 +132,9 @@ type Slot = {
   lanes: HostLaneScratch;
   // A packed argument reads a column number or repeats one constant value.
   sources?: (number | Value)[];
+  // Only complete packed gathers can supply the next compatible site.
+  copyTo?: Slot;
+  copied?: { pass: number; count: number };
   // Each batch row's size-scaled argument charge (HostFuncEntry.sizeCharge), measured when the
   // function declares one, so replay charges it without re-evaluating the arguments.
   sizes: bigint[];
@@ -141,6 +145,51 @@ type Slot = {
   // the kernel batch-of-one.
   disabled: boolean;
 };
+
+// Link each packed consumer to the next one with the same ordered
+// sources and declared types. The signature fixes the lane form and
+// preserves nominal identity. Conversions and other literals keep the
+// ordinary gather. No search or type comparison remains in a window.
+function linkPackedInputs(slots: Slot[]): void {
+  const tails = new Map<string, Slot>();
+  const types = new Map<HostSig, number>();
+  sites: for (const slot of slots) {
+    const { args, fn, argTypes, strict } = slot.node;
+    if (!fn.laneForms || argTypes !== fn.argTypes) continue;
+    let key = strict ? "!" : "?";
+    for (let j = 0; j < args.length; j++) {
+      const type = argTypes[j]!;
+      if (!types.has(type)) types.set(type, types.size);
+      const arg = args[j]!;
+      key += ":" + types.get(type);
+      switch (arg.kind) {
+        case "column":
+          key += "c" + arg.index;
+          break;
+        case "param":
+          key += "p" + arg.index;
+          break;
+        case "constInt":
+          key += "i" + arg.value;
+          break;
+        case "constBool":
+          key += arg.value ? "t" : "f";
+          break;
+        case "constNull":
+          key += "n";
+          break;
+        default:
+          continue sites;
+      }
+    }
+    const prior = tails.get(key);
+    if (prior) {
+      prior.copyTo = slot;
+      slot.copied = { pass: -1, count: 0 };
+    }
+    tails.set(key, slot);
+  }
+}
 
 // The result lane itself enforces the width and type of each primitive.
 // Keep ordinary result checks for generic signatures, constrained carriers
@@ -463,6 +512,9 @@ function collect(e: RExpr, registry: HostFunctions, out: Slot[]): void {
 export class HostBatch {
   // The site's current row index, set by setRow before each row's evaluation.
   private row = 0;
+  // One pass has a single leaf, start and selection. An interrupted
+  // pass cannot donate pending inputs to the next one.
+  private pass = 0;
   private readonly slots: Slot[];
   private readonly registry: HostFunctions;
   private arithmeticCost = 0n;
@@ -524,6 +576,7 @@ export class HostBatch {
         batch.bindArithmetic(s.operand, slots.slice(next), types, env.params);
       }
     }
+    if (slots.length > 1) linkPackedInputs(slots);
     return slots.length === 0 ? null : (batch ?? new HostBatch(slots, registry));
   }
 
@@ -569,6 +622,7 @@ export class HostBatch {
       leaf: PackedLeaf,
       selected: FoldSelection | null,
     ): boolean => {
+      this.pass++;
       for (const slot of this.slots) {
         if (slot.disabled || (slot.valid > 0 && first < slot.base + slot.valid)) return false;
         const complete = this.prefetch(
@@ -621,6 +675,7 @@ export class HostBatch {
     selected?: FoldSelection,
   ): void {
     this.row = i;
+    this.pass++;
     for (const slot of this.slots) {
       if (slot.disabled) continue;
       if (i < slot.base || i >= slot.base + slot.valid) {
@@ -1008,8 +1063,30 @@ export class HostBatch {
     if (slot.lanes.numeric) slot.lanes.numeric.answered = 0;
     slot.sizes.length = 0;
     const member = slot.member;
+    const copied = slot.copied;
+    // Each call's own budget can shorten the requested range.
+    const ready = copied?.pass === this.pass && member.length === n;
     member.length = n;
-    const packed = leaf ? this.gatherPacked(slot, leaf, start, env, selected) : null;
+    const packed = ready
+      ? copied.count
+      : leaf
+        ? this.gatherPacked(slot, leaf, start, env, selected)
+        : null;
+    // Forward pristine inputs before the host can write to them. Never
+    // overwrite a position map that still serves an earlier prefetch.
+    const next = slot.copyTo;
+    if (
+      packed !== null &&
+      next &&
+      !next.disabled &&
+      (!next.valid || start >= next.base + next.valid)
+    ) {
+      next.member.length = n;
+      for (let k = 0; k < n; k++) next.member[k] = member[k]!;
+      if (packed) next.lanes.copyPacked(slot.lanes);
+      next.copied!.pass = this.pass;
+      next.copied!.count = packed;
+    }
     const batchRows = packed ?? this.gather(slot, start, rows, env, selected);
     if (batchRows === 0) return packed !== null && n === end - start;
     if (packed !== null && hf.perByte > 0n)

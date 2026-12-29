@@ -9455,6 +9455,33 @@ def gen_host_fold(seed)
     out << "# max_cost: 80000"
     q(out, "ITII", "SELECT #{stats.join(',')}#{from}", [products.size.to_s, totals.first, *extrema])
   end
+  # Two nonadjacent uses of each tuple. A NULL k must remove a row
+  # from (v,k) without removing it from (v,id). All products fit i64.
+  active = rows.select(&:last)
+  by_key = active.filter_map { |_, k, v, *| v * k if k && v }
+  by_id = active.filter_map { |id, _, v, *| v * id if v }
+  answers = [by_key.size, by_id.size, by_key.min, by_id.max].map { |v| v.nil? ? "NULL" : v.to_s }
+  [["lane_scale(v,k)", "lane_scale(v,id)", false],
+   ["lane_scale(v,k)", "lane_scale(v,id)", true],
+   ["v*k", "v*id", false]].each do |x, y, filtered|
+    ops = ["count(#{x})", "count(#{y})", "min(#{x})", "max(#{y})"]
+    ops.map! { |op| "#{op} FILTER (WHERE keep)" } if filtered
+    out << "# max_cost: 80000"
+    q(out, "IIII", "SELECT #{ops.join(',')} FROM t#{' WHERE keep' unless filtered}", answers)
+  end
+  # Direct and composed consumers of the same tuple share a grouped
+  # window. A NULL group key leaves every strict result absent.
+  grouped = active.group_by { |r| r[1] }
+  answers = grouped.keys.sort_by { |k| [k.nil? ? 1 : 0, k] }.flat_map do |k|
+    values = grouped[k].filter_map { |_, _, v, *| v * k if v && k }
+    total = values.sum { |v| v + k } unless values.empty?
+    [k, values.size, total, *values.minmax].map { |v| v.nil? ? "NULL" : v.to_s }
+  end
+  [["lane_scale(v,k)", ""], ["lane_scale(v,k)", " FILTER (WHERE TRUE)"], ["v*k", ""]].each do |x, filter|
+    aggs = ["count(#{x})", "sum((#{x})+k)", "min(#{x})", "max(#{x})"].map { |op| op + filter }
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "IITII", "SELECT k,#{aggs.join(',')} FROM t WHERE keep GROUP BY k ORDER BY k", answers)
+  end
   # Stop on either side of a scan checkpoint. Compare a combined debit
   # over non-null inputs to a separate aggregate FILTER and plain SQL.
   stop = [255, 256, 257, 511, 512, 513, 819].sample(random: rng)

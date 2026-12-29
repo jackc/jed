@@ -462,6 +462,8 @@ test("packed fold inputs are compacted together and independent of storage and o
         variable.blob.fill(0);
         variable.ends.fill(0);
         param.blob.fill(0);
+        masks[1]?.fill(0);
+        wide.fill(-1n);
         assert.ok(same.blob.every((x) => x === 65));
         fixed.bytes = replacement;
         variable.blob = replacement;
@@ -497,9 +499,74 @@ test("packed fold inputs are compacted together and independent of storage and o
     };
     assert.equal(cost(`${fn}_sized`) - cost(fn), 5n * 3n * BigInt(count));
   }
+  // Interleave two signatures with different compact positions and
+  // different size charges. Each later kernel repeats the checks above.
+  gather.mock.resetCalls();
+  const copy = t.mock.method(HostLaneScratch.prototype, "copyPacked");
+  const args = "(id,w,k,f,v,v,$1,b)";
+  const sums = ["strict", "nullable", "strict_sized", "nullable_sized"].map(
+    (name) => `sum(probe_${name}${args})`,
+  );
+  const r = queryOutcome(s, `SELECT ${sums.join(",")} FROM t`, [param]);
+  assert.equal(r.kind, "query");
+  assert.deepEqual(r.rows[0]!.map(show), ["400", "600", "400", "600"]);
+  assert.ok(copy.mock.calls.length > 1);
+  assert.equal(copy.mock.calls.length, gather.mock.calls.filter((c) => c.result).length);
+  assert.ok(replacement.every((x) => x === 17));
   assert.equal(show(oneVal(s, "SELECT count(*) FROM t WHERE v='A' AND f='deadbeef'")), "600");
   s.close();
   db.close();
+});
+
+test("nonadjacent grouped consumers gather each argument tuple once and invoke every kernel", (t) => {
+  const gather = t.mock.method(HostLaneScratch.prototype, "packed");
+  const copy = t.mock.method(HostLaneScratch.prototype, "copyPacked");
+  const b = Environment.builder();
+  let calls = 0;
+  for (const name of ["probe_mul", "probe_other"]) {
+    b.registerFunction({
+      name,
+      argTypes: ["i64", "i32"],
+      result: "i64",
+      cost: name === "probe_mul" ? 2n : 3n,
+      volatility: "immutable",
+      laneKernel: (_ctx, args, out) => {
+        const x = args[0] as BigInt64Array,
+          y = args[1] as Int32Array;
+        calls++;
+        for (let i = 0; i < x.length; i++) (out as BigInt64Array)[i] = x[i]! * BigInt(y[i]!);
+        x.fill(0n);
+        y.fill(-1);
+      },
+    });
+  }
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY,k i32,v i64,w i32)");
+    s.execute(
+      "INSERT INTO t SELECT g,g%5,CASE WHEN g%7<>0 THEN g END,CASE WHEN g%11<>0 THEN g%13 END FROM generate_series(1,513) g",
+    );
+    const tail = " FROM t WHERE k<3 GROUP BY k ORDER BY k";
+    const expected = rowsOf(s, "SELECT k,count(v*w),min(v*k),sum(v*w+k),max(v*k),min(v*w)" + tail);
+    const rows = s.query(
+      "SELECT k,count(probe_mul(v,w)),min(probe_mul(v,k)),sum(probe_other(v,w)+k),max(probe_other(v,k)),min(probe_mul(v,w))" +
+        tail,
+      [],
+    );
+    assert.deepEqual([...rows], expected);
+    rows.close();
+    const typed = rows.stats.paths.find((p) => p.path === "group/typed");
+    assert.equal(typed?.rows, 513n);
+    assert.equal(typed.materializedRows, 0n);
+    const active = gather.mock.calls.filter((c) => c.result).length;
+    assert.ok(active > 2);
+    assert.equal(copy.mock.calls.length, (3 * active) / 2);
+    assert.equal(calls, (5 * active) / 2);
+  } finally {
+    s.close();
+    db.close();
+  }
 });
 
 test("a fold settles multiple rows at once and flushes through a failing callback", (t) => {
@@ -545,6 +612,10 @@ test("whole folds consume compact answers without visiting individual results", 
   const calls: number[] = [];
   const b = Environment.builder();
   b.registerFunction(twiceLane(calls, 300n, new EngineError("cost_limit_exceeded", "stop")));
+  const before: number[] = [],
+    after: number[] = [];
+  b.registerFunction({ ...twiceLane(before, null), name: "before_failure" });
+  b.registerFunction({ ...twiceLane(after, null), name: "after_failure" });
   const db = createMemoryDatabase({ environment: b.build() });
   const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n, capturePaths: true });
   s.execute("CREATE TABLE t(id i64 PRIMARY KEY, k i32, v i64)");
@@ -570,6 +641,15 @@ test("whole folds consume compact answers without visiting individual results", 
   calls.length = 0;
   assert.equal(errOf(() => oneVal(s, "SELECT sum(host_twice(id)) FROM t"))?.code(), "54P01");
   assert.ok(take.mock.calls.length > 0);
+  assert.ok(calls.reduce((a, b) => a + b) <= 512);
+  // The middle call fails after forwarding pristine inputs. The prefix
+  // consumer keeps all earlier answers and the later call gets its
+  // whole window, independent of the failing call's shortened prefix.
+  calls.length = 0;
+  const failed = "SELECT sum(before_failure(id)+host_twice(id)+after_failure(id)) FROM t";
+  assert.equal(errOf(() => oneVal(s, failed))?.code(), "54P01");
+  assert.deepEqual(before, calls);
+  assert.deepEqual(after, calls);
   assert.ok(calls.reduce((a, b) => a + b) <= 512);
   // The first window fits the conservative SUM bound. The rest
   // completes with ordinary checks, with no overlap in attribution.

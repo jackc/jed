@@ -1,6 +1,107 @@
 package jed
 
-import "unicode/utf8"
+import (
+	"math"
+	"unicode/utf8"
+)
+
+// Intern ordered argument prefixes once per fold, so even interleaved
+// calls need neither a search per window nor pairwise comparisons.
+// The leaf, selection and bindings are common to one setInput call.
+func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) {
+	type source struct {
+		prefix       int
+		kind         rExprKind
+		index, level int
+		sig          hostSigType
+		form         laneForm
+		bits         uint64
+		text         string
+		other        *rExpr
+	}
+	ids := make(map[source]int)
+	next := make(map[int]*hostBatchSlot)
+	for i := len(slots) - 1; i >= 0; i-- {
+		slot := &slots[i]
+		call := slot.node
+		hf := call.hostEntry(ext)
+		if hf.laneKernel == nil {
+			continue
+		}
+		// Distinct roots for strict and CALLED ON NULL INPUT.
+		id := 0
+		if call.hostStrict(hf) {
+			id = 1
+		}
+		for j, arg := range call.sargs {
+			key := source{prefix: id, kind: arg.kind, sig: call.hostArgs[j], form: hf.laneArgs[j]}
+			switch arg.kind {
+			case reColumn, reParam, reOuterColumn:
+				key.index, key.level = arg.index, arg.level
+			case reConstNull:
+			case reConstInt:
+				key.bits = uint64(arg.cInt)
+			case reConstBool:
+				if arg.cBool {
+					key.bits = 1
+				}
+			case reConstFloat32, reConstFloat64:
+				key.bits = math.Float64bits(arg.cFloat)
+			case reConstText, reConstBpchar:
+				key.text = arg.cText
+			default:
+				key.other = arg // require the very same bound expression
+			}
+			id = ids[key]
+			if id == 0 {
+				id = len(ids) + 2
+				ids[key] = id
+			}
+		}
+		slot.nextInput = next[id]
+		slot.needSizes = hf.perByte > 0 || slot.nextInput != nil && slot.nextInput.needSizes
+		next[id] = slot
+	}
+}
+
+// Copy forward once, before the source's kernel can overwrite anything.
+// Each slot owns its row map, writable input storage and output prefix.
+// Nothing is retained beyond the buffers already needed by the calls.
+func (s *hostBatchSlot) stagePacked(src *hostBatchSlot, forms []laneForm, rows int) {
+	s.staged, s.stagedN = true, rows
+	s.member = append(s.member[:0], src.member...)
+	s.sizes = append(s.sizes[:0], src.sizes...)
+	if rows == 0 {
+		return
+	}
+	s.lanes.prepareArgs(len(forms))
+	for j, form := range forms {
+		dst, from := &s.lanes.args[j], &src.lanes.args[j]
+		dst.reset()
+		if from.Nulls != nil {
+			s.lanes.nulls[j] = append(s.lanes.nulls[j][:0], from.Nulls...)
+			dst.Nulls = s.lanes.nulls[j]
+		}
+		switch form.class {
+		case layoutBool:
+			dst.Bool = append(dst.Bool, from.Bool...)
+		case layoutInt16:
+			dst.Int16 = append(dst.Int16, from.Int16...)
+		case layoutInt32:
+			dst.Int32 = append(dst.Int32, from.Int32...)
+		case layoutInt64:
+			dst.Int64 = append(dst.Int64, from.Int64...)
+		case layoutFloat32:
+			dst.Float32 = append(dst.Float32, from.Float32...)
+		case layoutFloat64:
+			dst.Float64 = append(dst.Float64, from.Float64...)
+		case layoutBytes, layoutVarbytes:
+			dst.Stride = from.Stride
+			dst.Bytes = append(dst.Bytes, from.Bytes...)
+			dst.Ends = append(dst.Ends, from.Ends...)
+		}
+	}
+}
 
 // gatherPacked fills a lane call from a direct fold's current window.
 // A decline is still speculative. No host code has run, so gatherValues
@@ -64,7 +165,7 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 			}
 		}
 	}
-	if hf.perByte > 0 {
+	if hf.perByte > 0 || s.needSizes {
 		s.sizes = zeroed(s.sizes, rows)
 	}
 	s.lanes.prepareArgs(len(args))
@@ -99,7 +200,7 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 				l.Nulls[i] = true
 			}
 		}
-		if hf.perByte > 0 {
+		if len(s.sizes) != 0 {
 			size := memPayloadBytes(v)
 			for i := range s.sizes {
 				s.sizes[i] = saturatingCostAdd(s.sizes[i], size)
@@ -109,9 +210,6 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 		for range rows {
 			l.appendNullable(form, v)
 		}
-	}
-	for i, size := range s.sizes {
-		s.sizes[i] = saturatingCostMul(hf.perByte, size)
 	}
 	return rows, true
 }

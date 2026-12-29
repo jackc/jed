@@ -65,8 +65,13 @@ struct Slot {
     /// From a chunk position to its compacted output index. Unselected,
     /// skipped and consumed positions have no result.
     positions: RefCell<Vec<usize>>,
-    /// A packed call can leave its answer in the typed output lane.
-    typed: Cell<bool>,
+    /// Number of compact inputs for a direct lane invocation, including
+    /// an empty gather whose output scratch may still hold older results.
+    typed_rows: Cell<Option<usize>>,
+    /// Earlier call with the same ordered inputs. Only a completed
+    /// packed gather in this same refill is eligible to lend its lanes.
+    input_owner: Option<usize>,
+    gathered: Cell<usize>,
     /// The chunk row the kernel reported failing, with its error. Taken on replay.
     error: RefCell<Option<(usize, EngineError)>>,
     /// The argument columns and result storage handed to the kernel, reused from chunk to chunk
@@ -99,8 +104,9 @@ impl Slot {
         (i < self.valid.get() && !self.disabled.get()).then_some(i)
     }
 
+    #[inline]
     fn value(&self, hf: &crate::extension::HostFunction, j: usize) -> Result<Value> {
-        if self.typed.get() {
+        if self.typed_rows.get().is_some() {
             hf.lane_result(&mut self.lanes.borrow_mut(), j)
         } else {
             Ok(std::mem::replace(
@@ -119,7 +125,7 @@ impl Slot {
         i: usize,
         probe: impl FnOnce(crate::extension::LaneScalar) -> Option<T>,
     ) -> Option<T> {
-        if !self.typed.get() {
+        if self.typed_rows.get().is_none() {
             return None;
         }
         let mut positions = self.positions.borrow_mut();
@@ -271,7 +277,9 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                     base: Cell::new(0),
                     valid: Cell::new(0),
                     positions: RefCell::new(Vec::new()),
-                    typed: Cell::new(false),
+                    typed_rows: Cell::new(None),
+                    input_owner: None,
+                    gathered: Cell::new(0),
                     error: RefCell::new(None),
                     cols: RefCell::new(args.iter().map(|_| Vec::new()).collect()),
                     members: RefCell::new(Vec::new()),
@@ -293,14 +301,71 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
     }
 }
 
+// Preserve argument order, source identity and literal representation.
+// In particular the bits of two zero or NaN literals can be different.
+#[derive(PartialEq, Eq, Hash)]
+enum Input<'a> {
+    Column(usize),
+    Param(usize),
+    Integer(i64, Option<ScalarType>),
+    Single(u32),
+    Double(u64),
+    Bool(bool),
+    Text(&'a str),
+    Null,
+}
+
+impl<'a> Input<'a> {
+    fn bind(arg: &'a RExpr) -> Option<Self> {
+        Some(match arg {
+            RExpr::Column(i) => Self::Column(*i),
+            RExpr::Param(i) => Self::Param(*i),
+            RExpr::ConstInt(n, ty) => Self::Integer(*n, *ty),
+            RExpr::ConstFloat32(x) => Self::Single(x.to_bits()),
+            RExpr::ConstFloat64(x) => Self::Double(x.to_bits()),
+            RExpr::ConstBool(b) => Self::Bool(*b),
+            RExpr::ConstText(s) => Self::Text(s),
+            RExpr::ConstNull => Self::Null,
+            _ => return None,
+        })
+    }
+}
+
 impl HostBatch {
     pub(crate) fn for_fold(plan: &SelectPlan, env: &EvalEnv) -> Option<Self> {
-        Self::for_expr_iter(
+        let registry = env.exec.host_registry();
+        let mut batch = Self::for_expr_iter(
             plan.group_exprs
                 .iter()
                 .chain(plan.agg_specs.iter().filter_map(|s| s.operand.as_ref())),
-            env.exec.host_registry(),
-        )
+            registry,
+        )?;
+        if batch.slots.len() > 1 {
+            // Bind once, even for nonadjacent occurrences. Equal size
+            // rates permit reuse of the input sizes, never their debit.
+            let mut owners = std::collections::HashMap::new();
+            for (i, slot) in batch.slots.iter_mut().enumerate() {
+                let hf = slot
+                    .def
+                    .as_deref()
+                    .unwrap_or_else(|| registry.function(slot.id));
+                let Some(sig) = &hf.lane else { continue };
+                let Some(args) = slot
+                    .args
+                    .iter()
+                    .map(Input::bind)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let key = (args, &slot.arg_types, &sig.args, slot.strict, hf.per_byte);
+                let first = *owners.entry(key).or_insert(i);
+                if first != i {
+                    slot.input_owner = Some(first);
+                }
+            }
+        }
+        Some(batch)
     }
 
     /// The batch for a site that evaluates every expression of `exprs` once per row, or `None` when
@@ -391,12 +456,16 @@ impl HostBatch {
     ) {
         self.row.set(i);
         for slot in &self.slots {
+            // A retained outcome, even at the same ordinal, says
+            // nothing about this leaf or the current selection.
+            slot.gathered.set(0);
             if slot.disabled.get() {
                 continue;
             }
             let base = slot.base.get();
             if i < base || i >= base + slot.valid.get() {
-                prefetch(slot, i, source, end, env, meter);
+                let owner = slot.input_owner.map(|j| &self.slots[j]);
+                prefetch(slot, owner, i, source, end, env, meter);
             }
         }
     }
@@ -496,6 +565,7 @@ impl HostBatch {
 
     /// Move a boxed result once, or materialize just the requested typed
     /// result when a key, enclosing expression or spill needs a Value.
+    #[inline(always)]
     pub(crate) fn take(
         &self,
         node: &RExpr,
@@ -520,6 +590,7 @@ impl HostBatch {
 /// context otherwise disables the slot (`Slot::disabled`).
 fn prefetch(
     slot: &Slot,
+    owner: Option<&Slot>,
     start: usize,
     source: BatchSource,
     end: usize,
@@ -542,29 +613,49 @@ fn prefetch(
     slot.base.set(start);
     slot.valid.set(n);
     slot.error.replace(None);
-    let mut positions = slot.positions.borrow_mut();
-    positions.clear();
-    positions.resize(n, usize::MAX);
-    let mut members = slot.members.borrow_mut();
-    let direct = match source {
-        BatchSource::Leaf(node, first, selected) => node.packed.as_ref().is_some_and(|leaf| {
-            members.clear();
-            if let Some(keep) = selected {
-                members.extend((0..n).filter(|&k| keep[k]));
-            } else {
-                members.extend(0..n);
-            }
-            gather_lanes(slot, hf, leaf, first, n, env, &mut members).is_some()
-        }),
-        BatchSource::Held(_) => false,
+    // Different declared costs can cap otherwise identical refills at
+    // different lengths. The full input remains valid even if the
+    // owner's kernel answered only a prefix.
+    let shared = owner.filter(|s| n != 0 && s.gathered.get() == n);
+    let direct = if let Some(s) = shared {
+        if hf.per_byte > 0 {
+            slot.sizes.borrow_mut().clone_from(&s.sizes.borrow());
+        }
+        true
+    } else {
+        let mut members = slot.members.borrow_mut();
+        // The boxed gather builds its own position list in source
+        // order. Skip the lane selection entirely for boxed kernels.
+        let packed = hf.lane.is_some()
+            && match source {
+                BatchSource::Leaf(node, first, selected) => {
+                    node.packed.as_ref().is_some_and(|leaf| {
+                        members.clear();
+                        if let Some(keep) = selected {
+                            members.extend((0..n).filter(|&k| keep[k]));
+                        } else {
+                            members.extend(0..n);
+                        }
+                        gather_lanes(slot, hf, leaf, first, n, env, &mut members).is_some()
+                    })
+                }
+                BatchSource::Held(_) => false,
+            };
+        if packed {
+            slot.gathered.set(n);
+        } else {
+            gather_values(slot, source, start, n, env, hf.per_byte, &mut members);
+        }
+        packed
     };
-    slot.typed.set(direct);
+    let members = shared.unwrap_or(slot).members.borrow();
+    slot.typed_rows.set(direct.then_some(members.len()));
+    let mut positions = slot.positions.borrow_mut();
     let mut out = slot.out.borrow_mut();
     out.clear();
-    if !direct {
-        gather_values(slot, source, start, n, env, hf.per_byte, &mut members);
-    }
     if members.is_empty() {
+        positions.clear();
+        positions.resize(n, usize::MAX);
         return;
     }
     let call = HostCallView::of(hf, slot.info.as_ref());
@@ -579,7 +670,17 @@ fn prefetch(
     let (answered, error) = if direct {
         #[cfg(test)]
         PACKED_ROWS.set(PACKED_ROWS.get() + members.len());
-        hf.invoke_lanes(&mut ctx, members.len(), &mut slot.lanes.borrow_mut())
+        let borrowed = shared.map(|s| s.lanes.borrow());
+        #[cfg(test)]
+        if borrowed.is_some() {
+            SHARED_ROWS.set(SHARED_ROWS.get() + members.len());
+        }
+        hf.invoke_lanes(
+            &mut ctx,
+            members.len(),
+            &mut slot.lanes.borrow_mut(),
+            borrowed.as_deref(),
+        )
     } else {
         let mut cols = slot.cols.borrow_mut();
         let error = hf.call_batch_into(
@@ -603,8 +704,20 @@ fn prefetch(
         slot.valid.set(0);
         return;
     }
-    for (j, &k) in members[..answered].iter().enumerate() {
-        positions[k] = j;
+    if let Some(s) = shared
+        && error.is_none()
+        && s.valid.get() == n
+        && s.error.borrow().is_none()
+    {
+        // Both callbacks answered all compact positions. Each consumer
+        // still removes entries independently during ordered evaluation.
+        positions.clone_from(&s.positions.borrow());
+    } else {
+        positions.clear();
+        positions.resize(n, usize::MAX);
+        for (j, &k) in members[..answered].iter().enumerate() {
+            positions[k] = j;
+        }
     }
     if let Some(e) = error {
         // The chunk settles through the failing row; a later row starts a new chunk.
@@ -1105,6 +1218,7 @@ pub(crate) fn read_ahead_cap(meter: &Meter, unit: i64, remaining: Option<i64>) -
 thread_local! {
     // The public lane ABI intentionally hides the gather used by a call.
     static PACKED_ROWS: Cell<usize> = const { Cell::new(0) };
+    static SHARED_ROWS: Cell<usize> = const { Cell::new(0) };
     static FOLDED_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -1195,6 +1309,21 @@ fn packed_lane_inputs_reach_the_kernel() {
             arithmetic::FOLD_DEBITS.get(),
             if per_byte == 0 { 2 } else { 0 }
         );
+        // The second consumer can borrow input lanes (including the
+        // f32 -> f64 conversion and NULL masks) despite a size charge.
+        SHARED_ROWS.set(0);
+        let Outcome::Query { rows, .. } = db
+            .query_outcome(
+                "SELECT count(packed_input(id,a,b,c,d,e,$1)),
+                 min(packed_input(id,a,b,c,d,e,$1)) FROM t",
+                &[Value::Text("tag".into())],
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(rows, vec![vec![Value::Int(n), Value::Int(1)]]);
+        assert_eq!(SHARED_ROWS.get(), n as usize);
     }
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
@@ -1203,6 +1332,9 @@ fn packed_lane_inputs_reach_the_kernel() {
 #[test]
 fn selected_rows_reach_fold_callbacks() {
     use crate::{Database, Environment, HostFunction, LaneError, OpenOptions, Outcome, Volatility};
+    thread_local! {
+        static SUBMITTED: Cell<usize> = const { Cell::new(0) };
+    }
     let path = std::env::temp_dir().join(format!("{}-jed-fold-calls.jed", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
@@ -1229,6 +1361,7 @@ fn selected_rows_reach_fold_callbacks() {
                 vec!["i32", "i32", "bool"],
                 "i32",
                 Box::new(|ctx, a, out| {
+                    SUBMITTED.set(SUBMITTED.get() + a[0].len());
                     for (i, &id) in a[0].as_i32().iter().enumerate() {
                         assert!(id % 5 < 2, "WHERE rejected {id}");
                         let missing = ctx.lane_nulls(1).is_some_and(|m| m[i]);
@@ -1240,6 +1373,32 @@ fn selected_rows_reach_fold_callbacks() {
                             ));
                         }
                         out.as_i32()[i] = if missing { 0 } else { 1 };
+                    }
+                    Ok(())
+                }),
+            )
+            .strict(false)
+            .volatility(Volatility::Immutable),
+        )
+        .unwrap();
+    let builder = builder
+        .register_function(
+            HostFunction::lanes(
+                "lane_other",
+                vec!["i32", "i32", "bool"],
+                "i64",
+                Box::new(|ctx, a, out| {
+                    SUBMITTED.set(SUBMITTED.get() + a[0].len());
+                    for (i, &id) in a[0].as_i32().iter().enumerate() {
+                        let missing = ctx.lane_nulls(1).is_some_and(|m| m[i]);
+                        assert_eq!(missing, id % 3 == 0);
+                        if id == 11 && a[2].as_bool()[i] {
+                            return Err(LaneError::new(
+                                i,
+                                EngineError::new(SqlState::CostLimitExceeded, "lane stop"),
+                            ));
+                        }
+                        out.as_i64()[i] = if missing { 0 } else { 2 };
                     }
                     Ok(())
                 }),
@@ -1299,6 +1458,7 @@ fn selected_rows_reach_fold_callbacks() {
         // The non-strict lane has 240 answers, the strict one only
         // 160. The physical path must account for all 600 inputs once.
         FOLDED_ROWS.set(0);
+        SHARED_ROWS.set(0);
         let sql = format!(
             "SELECT count(lane_probe(id,v,false)),sum(lane_probe(id,v,false)),
              min(lane_probe(id,v,false)),max(lane_probe(id,v,false)),sum(lane_wide(v))
@@ -1320,6 +1480,7 @@ fn selected_rows_reach_fold_callbacks() {
             Value::Decimal(Decimal::from_unscaled_i128(160 * i128::from(i64::MAX), 0))
         );
         assert_eq!(FOLDED_ROWS.get(), 240 * 4 + 160);
+        assert_eq!(SHARED_ROWS.get(), 240 * 3);
         let stats = q.stats();
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
         assert!(
@@ -1388,6 +1549,61 @@ fn selected_rows_reach_fold_callbacks() {
         // window. The reduced output alone cannot prove batching.
         assert!((3..240).contains(&arithmetic::FOLD_DEBITS.get()));
     }
+    // Two interleaved argument sets. Each sees its own strict holes,
+    // and the second non-strict function produces a different result.
+    SHARED_ROWS.set(0);
+    PACKED_ROWS.set(0);
+    let mut q = db
+        .query(
+            "SELECT count(lane_wide(v)),count(lane_probe(id,v,false)),
+          sum(lane_wide(v)-k),max(lane_other(id,v,false)),min(lane_wide(v))
+         FROM t WHERE keep GROUP BY k ORDER BY k",
+            &[],
+        )
+        .unwrap();
+    let rows = q.by_ref().collect::<Result<Vec<_>>>().unwrap();
+    for (k, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row,
+            &vec![
+                Value::Int(80),
+                Value::Int(120),
+                Value::Decimal(Decimal::from_unscaled_i128(
+                    80 * (i128::from(i64::MAX) - k as i128),
+                    0
+                )),
+                Value::Int(2),
+                Value::Int(i64::MAX),
+            ]
+        );
+    }
+    assert_eq!(rows.len(), 2);
+    assert_eq!(SHARED_ROWS.get(), 2 * 160 + 240);
+    assert_eq!(PACKED_ROWS.get(), 3 * 160 + 2 * 240);
+    assert!(
+        q.stats()
+            .paths
+            .iter()
+            .any(|p| p.path == "group/typed" && p.rows == 600 && p.materialized_rows == 0)
+    );
+    drop(q);
+    // Both kernels fail on the fifth selected input. The first error
+    // stops execution, so a separate SQL error retry cannot obscure a
+    // repeated call. Both kernels still receive the same full gather.
+    PACKED_ROWS.set(0);
+    SHARED_ROWS.set(0);
+    SUBMITTED.set(0);
+    let Err(e) = db.query_outcome(
+        "SELECT count(lane_other(id,v,true)),max(lane_probe(id,v,true)) FROM t WHERE keep",
+        &[],
+    ) else {
+        panic!("expected prefix failure")
+    };
+    assert_eq!(e.code(), "54P01");
+    assert_eq!(e.message, "lane stop");
+    assert!(SHARED_ROWS.get() >= 5);
+    assert_eq!(PACKED_ROWS.get(), 2 * SHARED_ROWS.get());
+    assert_eq!(SUBMITTED.get(), PACKED_ROWS.get());
     // A callback on the right of a NULL input must still be consumed.
     // The second expression mixes checked boxed and typed siblings.
     for groups in ["", " GROUP BY k"] {

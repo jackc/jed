@@ -4205,6 +4205,9 @@ const HOST_INLINE_ARGS: usize = 4;
 /// path a compiled `match` on the closed `ScalarFunc` enum cannot offer a host. `strict` is the
 /// node's NULL handling, `coll` its input collation (§4.2.4) and `generic` a generic function's
 /// per-call types (§4.2.6).
+// The single caller already uses outline for stack isolation. Keep this
+// work in that frame instead of forwarding every argument a second time.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn eval_host_func(
     node: &RExpr,
@@ -4241,6 +4244,23 @@ fn eval_host_func(
         // §3.1 item 3). The arguments go to this call's own storage (on the stack up to
         // HOST_INLINE_ARGS): a host call nested in an argument runs to completion while this call
         // is still gathering.
+        None if args.len() == 1 => {
+            // Pass the evaluated argument directly. A unary call has
+            // no siblings to collect and no unused argument slots.
+            let mut value = args[0].eval(row, env, m)?;
+            if strict && matches!(value, Value::Null) {
+                return Ok(Value::Null);
+            }
+            call_host_one(
+                hf,
+                coll,
+                info,
+                std::slice::from_mut(&mut value),
+                arg_types,
+                env,
+                m,
+            )?
+        }
         None if args.len() <= HOST_INLINE_ARGS => {
             let mut inline = [Value::Null, Value::Null, Value::Null, Value::Null];
             let vals = &mut inline[..args.len()];

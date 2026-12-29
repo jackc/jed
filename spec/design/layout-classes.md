@@ -400,6 +400,23 @@ the representation or perform required validation. Avoid eager reads of
 deferred bodies. Changing the gather method must never invoke a callback
 twice or change logical sizes, metering or result types.
 
+**Shared callback inputs.** Within one packed fold window the engine may
+gather a compatible set of arguments once for several call sites. Match
+the bound sources in argument order, their resolved representations and
+the compact positions each call receives. The leaf, row range, selection,
+strictness and argument NULLs must agree. Do not infer compatibility from
+function identity or layout alone. Keep a separate map from input rows to
+answers for each consumer. A different window, an incomplete gather or
+an unavailable source cannot supply the next call's arguments.
+
+Share only engine-owned input data. Immutable lanes may be borrowed.
+Give every writable argument its own contents before calling the host,
+including its NULL mask. Never copy from a buffer after a callback could
+have modified it. Keep each call's invocation, result validation, failure
+prefix, context and charges independent. A failed call must neither
+truncate another call's input nor cause an answered call to run twice.
+Bound the scratch by the existing window and its bound arguments.
+
 **Filtering a fold window.** A bounded, side-effect-free predicate over
 available inputs can produce a selection before dispatch. Share it with
 the scan. Submit only positions where `WHERE` is TRUE to both batch and

@@ -96,6 +96,82 @@ func TestHostPackedLaneGather(t *testing.T) {
 		}
 	}
 
+	t.Run("shared inputs", func(t *testing.T) {
+		// Different functions, an intervening strict call, two aliased
+		// input columns, a parameter and separate size prices. Only this
+		// test can see the prepared inputs before the first invocation.
+		first, other, last := *hf, *hf, *hf
+		first.perByte, other.strict, last.perByte, last.cost = 0, true, 7, 10
+		operand := func(f *hostFuncEntry) *rExpr {
+			inputs := make([]*rExpr, len(args))
+			for i, a := range args {
+				inputs[i] = &rExpr{kind: a.kind, index: a.index}
+			}
+			return &rExpr{kind: reHostFunc, hostFn: f, hostArgs: types, sargs: inputs, result: scalarInt32}
+		}
+		specs := []aggSpec{
+			{plan: planSumInt, operand: operand(&first)},
+			{plan: planCount, operand: operand(&other)},
+			{plan: planMax, operand: operand(&last)},
+		}
+		var batch *hostBatch
+		var pristine string
+		var calls [3]int
+		first.laneKernel = func(_ *HostContext, in []Lane, out *LaneOut) error {
+			calls[0]++
+			if !batch.slots[2].staged || batch.slots[1].staged {
+				t.Fatal("expected only the non-strict sibling to have a staged gather")
+			}
+			pristine = fmt.Sprint(in)
+			in[1].Nulls[1] = false
+			in[2].Int64[0] = -1
+			in[3].Float32[0] = 17
+			in[6].Bytes[0] ^= 127
+			in[7].Bytes[0] ^= 127
+			in[7].Ends[0]++
+			in[9].Bytes[0] ^= 127
+			return &LaneError{Row: 1, Err: newError(DataException, "first prefix")}
+		}
+		other.laneKernel = func(_ *HostContext, in []Lane, out *LaneOut) error {
+			calls[1]++
+			if in[1].Nulls != nil || len(in[1].Int32) >= n/2 {
+				t.Fatal("strict call received non-strict input positions")
+			}
+			return nil
+		}
+		last.laneKernel = func(_ *HostContext, in []Lane, out *LaneOut) error {
+			calls[2]++
+			if len(in[1].Int32) == n/2 && fmt.Sprint(in) != pristine {
+				t.Fatal("a sibling mutated the compact arguments")
+			}
+			copy(out.Int32, in[1].Int32)
+			return nil
+		}
+		batch = newFoldBatch(nil, specs, nil, cols, env)
+		batch.filter = &typedScan{bound: true, first: 1, left: n - 1}
+		batch.filter.batch.selected[0] = 0xaaaaaaaaaaaaaaaa
+		// The middle window has less headroom for the expensive call.
+		// A copied input must not authorize extra invocations.
+		for round, limit := range []int64{10000, 90, 10000} {
+			var lifetime int64
+			m := &costMeter{Limit: 10000, lifetimeTotal: &lifetime, lifetimeLimit: limit}
+			batch.reset()
+			batch.setInput(1, nil, node, n, env, m)
+			a, z := &batch.slots[0], &batch.slots[2]
+			want := min(n-1, int(limit/last.cost)+1)
+			if a.valid != 3 || a.err == nil || z.valid != want || z.answered != (want+1)/2 || z.err != nil || z.staged {
+				t.Fatalf("first valid=%d, last valid=%d answers=%d, want %d input rows", a.valid, z.valid, z.answered, want)
+			}
+			if len(a.sizes) != 0 || z.sizes[0] != last.perByte*int64(len("row1parameter")) || calls != [3]int{round + 1, round + 1, round + 1} {
+				t.Fatalf("incorrect prices or calls: %v, %v, %v", a.sizes, z.sizes, calls)
+			}
+			batch.take(a.node)
+			if v, ok, _, err := batch.take(z.node); !ok || err != nil || v.num != rows[1][1].num {
+				t.Fatal("the two calls did not retain independent row maps and results")
+			}
+		}
+	})
+
 	// Bind a non-strict direct SUM. The kernel must get compact null
 	// masks, and replacing its output must leave an owned prefix in
 	// the slot, with no boxed result array. A spill can take a scalar

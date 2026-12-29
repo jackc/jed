@@ -93,11 +93,27 @@ impl<'a> IntegerWindow<'a> {
         arithmetic: Option<&'a [Option<ArithmeticFold<'a>>]>,
         work_mem: usize,
     ) -> Option<Self> {
-        if !plan.agg_specs.iter().all(|s| {
-            matches!(
-                s.plan,
-                AggPlan::Count | AggPlan::SumInt | AggPlan::SumDecimal | AggPlan::Avg
-            ) || (arithmetic.is_none() && matches!(s.plan, AggPlan::Min | AggPlan::Max))
+        if !plan.agg_specs.iter().all(|s| match s.plan {
+            AggPlan::Count | AggPlan::SumInt | AggPlan::SumDecimal | AggPlan::Avg => true,
+            // A bare lane's carrier can also represent a date or a
+            // nominal host value. Only a declared SQL integer may
+            // escape as Value::Int. Registered expressions keep their
+            // declared result tag and ordering checks below.
+            AggPlan::Min | AggPlan::Max => {
+                arithmetic.is_none()
+                    || match &s.operand {
+                        Some(RExpr::HostFunc {
+                            result: SigType::Scalar(t),
+                            generic: None,
+                            ..
+                        }) => t.is_integer(),
+                        Some(RExpr::Arith { result, .. } | RExpr::Neg { result, .. }) => {
+                            result.is_integer()
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
         }) {
             return None;
         }

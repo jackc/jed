@@ -27,7 +27,7 @@ impl FoldWindow<'_> {
     ) -> Result<Option<i64>> {
         for (direct, acc) in self.direct.iter().zip(accs.iter()) {
             let (slot, hf) = direct.expect("bound direct operand");
-            if !slot.typed.get() || slot.error.borrow().is_some() {
+            if slot.typed_rows.get().is_none() || slot.error.borrow().is_some() {
                 return Ok(None);
             }
             let lanes = slot.lanes.borrow();
@@ -55,7 +55,7 @@ impl FoldWindow<'_> {
             // Every survivor enters the expression. A strict NULL
             // still owes its declared cost but has no kernel result.
             work += kept as i64 * hf.cost;
-            let n = slot.members.borrow().len();
+            let n = slot.typed_rows.get().expect("complete typed lane");
             if n == 0 {
                 // An empty gather never invokes the kernel. Its
                 // scratch may still contain the previous window.
@@ -197,7 +197,10 @@ impl HostBatch {
         dst: &mut [Option<i64>],
     ) -> std::result::Result<(), ()> {
         let slot = &self.slots[id];
-        if slot.base.get() != first || !slot.typed.get() || slot.error.borrow().is_some() {
+        if slot.base.get() != first
+            || slot.typed_rows.get().is_none()
+            || slot.error.borrow().is_some()
+        {
             return Err(());
         }
         let hf = slot

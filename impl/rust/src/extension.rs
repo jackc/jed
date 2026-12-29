@@ -1198,7 +1198,7 @@ impl HostFunction {
                 for ((cols, form), col) in lanes.inputs(sig).zip(args) {
                     cols.fill(form, col.iter());
                 }
-                let (answered, failure) = self.invoke_lanes(ctx, n, lanes);
+                let (answered, failure) = self.invoke_lanes(ctx, n, lanes, None);
                 for i in 0..answered {
                     match self.lane_result(lanes, i) {
                         Ok(value) => out.push(value),
@@ -1262,11 +1262,14 @@ impl HostFunction {
     /// Invoke the kernel over filled inputs. The typed output remains in
     /// scratch. Only its answered prefix is valid, ending before a failed
     /// row. As for a boxed batch, malformed failures belong to row zero.
+    /// A packed fold can lend the immutable arguments (including NULL
+    /// masks) of a compatible call. Output and context stay private.
     pub(crate) fn invoke_lanes(
         &self,
         ctx: &mut HostContext<'_>,
         n: usize,
         ls: &mut LaneScratch,
+        shared: Option<&LaneScratch>,
     ) -> (usize, Option<EngineError>) {
         let Kernel::Lane(k) = &self.kernel else {
             unreachable!("only a lane kernel has lane inputs")
@@ -1281,6 +1284,7 @@ impl HostFunction {
             out: out_cols,
             var,
         } = ls;
+        let arg_cols = shared.map_or(&*arg_cols, |inputs| &inputs.args);
         let res = {
             let mut lane_out = out_cols.output(sig.result, n, var);
             let mut lane_ctx = ctx.with_lanes(&arg_cols[..sig.args.len()]);
@@ -1483,7 +1487,7 @@ const LANE_INLINE_ARGS: usize = 4;
 
 /// The lane form of one declared type of a lane kernel: its layout class and, for `bytes(n)`, the
 /// stride `n`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LaneForm {
     class: crate::layout_gen::LayoutClass,
     stride: usize,
@@ -1492,7 +1496,7 @@ pub(crate) struct LaneForm {
 /// A lane kernel's argument and result forms, and the registered entry of a host result type
 /// (`None` for a built-in result), fixed at registration.
 pub(crate) struct LaneSig {
-    args: Vec<LaneForm>,
+    pub(crate) args: Vec<LaneForm>,
     result: LaneForm,
     result_entry: Option<crate::host_type::HostEntry>,
 }

@@ -281,6 +281,42 @@ class LaneBuffer {
     return v;
   }
 
+  // An earlier call might have replaced a lane or one of its fields.
+  // Always take the destination from the engine's own backing buffers.
+  copyOf(src: Lane): Lane {
+    if ("bytes" in src) {
+      this.fixed.stride = src.stride;
+      this.fixed.bytes = this.u8Of(src.bytes.length);
+      this.fixed.bytes.set(src.bytes);
+      return this.fixed;
+    }
+    if ("blob" in src) {
+      this.var.blob = this.u8Of(src.blob.length);
+      this.var.blob.set(src.blob);
+      this.var.ends = this.endsOf(src.ends.length);
+      this.var.ends.set(src.ends);
+      return this.var;
+    }
+    if (src instanceof BigInt64Array) {
+      const dst = this.i64Of(src.length);
+      dst.set(src);
+      return dst;
+    }
+    const n = src.length;
+    const dst =
+      src instanceof Int32Array
+        ? this.i32Of(n)
+        : src instanceof Float64Array
+          ? this.f64Of(n)
+          : src instanceof Float32Array
+            ? this.f32Of(n)
+            : src instanceof Int16Array
+              ? this.i16Of(n)
+              : this.u8Of(n);
+    dst.set(src);
+    return dst;
+  }
+
   // reserve grows the byte buffer to at least n bytes, keeping its first `keep` bytes.
   reserve(n: number, keep: number): void {
     if (this.u8.length >= n) return;
@@ -615,6 +651,24 @@ export class HostLaneScratch {
   // Each argument lane's NULL mask, as the last lanes() call filled them: null for a lane with no
   // NULL row (HostLaneKernel's nulls).
   readonly nulls: (Uint8Array | null)[] = [];
+
+  // Called only before the source is handed to a kernel. The recipient
+  // has its own writable lanes and masks, including variable byte bodies.
+  copyPacked(source: HostLaneScratch): void {
+    const n = source.args.length;
+    this.args.length = this.nulls.length = n;
+    for (let j = 0; j < n; j++) {
+      this.argBufs[j] ??= new LaneBuffer();
+      const b = this.argBufs[j];
+      this.args[j] = b.copyOf(source.args[j]!);
+      const mask = source.nulls[j];
+      if (mask) {
+        const dst = b.maskOf(mask.length);
+        dst.set(mask);
+        this.nulls[j] = dst;
+      } else this.nulls[j] = null;
+    }
+  }
 
   // lanes fills the argument lanes from args (column-major, n ≥ 1 rows, already coerced), and nulls
   // with their NULL masks.

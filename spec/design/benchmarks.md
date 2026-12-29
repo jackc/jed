@@ -126,6 +126,14 @@ float widths and a variable-length argument with a Boolean flag. Compare
 each callback against its own baseline. Keep the boxed and row forms of
 the integer function as controls for changes to shared callback handling.
 
+Measure repeated argument gathering with `ratio_stats`, `ratio_group`,
+`lane_stats` and `meter_multi`. The `shared_nullable` and `shared_mixed`
+pairs use two columns with different NULL positions. The first repeats
+one tuple and the second interleaves a second tuple with a different
+compaction map. Use `shared_group` for a grouped expression with several
+consumers. Compare the same SQL before and after, and keep single calls
+and independent input tuples as controls.
+
 The `selected_4`, `selected_32` and `selected_60` families send 4, 32
 and 60 of every 64 rows to the same sum. Compare the direct operand
 with `filtered`, where arithmetic consumes the callback result, and

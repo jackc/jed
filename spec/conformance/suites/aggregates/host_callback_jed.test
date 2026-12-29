@@ -279,6 +279,21 @@ SELECT sum(lane_scale(id,w)),sum(lane_ratio(x,x)) FROM slots WHERE id<516
 133895
 514
 
+# The two ordered argument lists share their first column. Only the
+# second list has a result on row 515. Revisit each list after the
+# other to exercise both compact maps, including the wide integer.
+# All four calls retain their charges over the 515 selected rows.
+# max_cost: 50000
+# cost: 5154
+query IIII nosort
+SELECT count(lane_scale(v,w)),count(lane_scale(v,id)),min(lane_scale(v,w)),max(lane_scale(v,id))
+FROM slots WHERE id<516
+----
+513
+514
+-18014398509481986
+4611686018427388416
+
 # The compacted result and the stored columns have different NULL maps.
 # Count and reduce exactly once across two full batches and a tail.
 # max_cost: 50000
@@ -382,6 +397,10 @@ SELECT count(*),sum(id) FROM slots GROUP BY lane_tag(t,b) ORDER BY sum(id)
 # already reported a later error during prefetch.
 # max_cost: 50000
 statement error 22003 lane_ord out of range
+SELECT count(lane_ratio(x,y)),max(lane_ord(o)),min(lane_ratio(x,y)),count(lane_ord(o)) FROM slots
+
+# max_cost: 50000
+statement error 22003 lane_ord out of range
 SELECT sum(lane_ratio(x,y)),max(lane_ord(o)) FROM slots
 
 # max_cost: 50000
@@ -417,6 +436,18 @@ SELECT count(*),count(lane_scale(v,k)),sum(lane_scale(v,k)),sum(lane_ratio(x,d))
 3.5
 -512
 640
+
+# A non-strict call keeps its NULLs even when interleaved with strict
+# operands. Two of each three selected rows supply a NULL to ord_or_zero.
+# max_cost: 80000
+query IITI nosort
+SELECT count(ord_or_zero(o)),count(lane_scale(v,k)),max(ord_or_zero(o)),max(lane_scale(v,k))
+FROM picked WHERE k<3
+----
+384
+256
+#0
+0
 
 # Rejected rows contain zero divisors. Reuse the same key and operand
 # across batches, including the callback on the right of a product.

@@ -118,6 +118,18 @@ lanes["ratio_stats"] = ratios.map do |r|
 end
 lanes["ratio_group"] = ratios.map { |r| "k,sum(#{r})::i64,avg(#{r})::i64 FROM s GROUP BY k" }
 lanes["ratio_chain"] = ratios.map { |r| "sum((#{r})*y+x::f64)::i64" }
+# Repeated arguments, then two interleaved sets with different strict
+# NULL positions. Each occurrence still invokes and pays for its call.
+products = ["v*w", "lane_scale(v,w)"]
+lanes["shared_nullable"] = products.map do |x|
+  "count(#{x}),sum(#{x})::i64,min(#{x}),max(#{x}) FROM s WHERE k<47"
+end
+lanes["shared_mixed"] = products.zip(["v*k", "lane_scale(v,k)"]).map do |x, y|
+  "count(#{x}),count(#{y}),min(#{x}),max(#{y}) FROM s WHERE k<47"
+end
+lanes["shared_group"] = products.map do |x|
+  "k,count(#{x}),sum((#{x})+k)::i64,min(#{x}) FROM s GROUP BY k"
+end
 layout_queries = layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } }
 groups = families.merge(callbacks).merge(layout_queries).merge(lanes)
 cases = groups.flat_map do |family, variants|
