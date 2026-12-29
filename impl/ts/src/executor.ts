@@ -328,7 +328,7 @@ import {
 } from "./actual_rows.ts";
 import { bindSelection } from "./integer_selection.ts";
 import { bindCardinalities, bindCardinality, bindWholeFold, TextLength } from "./whole_fold.ts";
-import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipeline.ts";
+import { bindIntegerFold, INTEGER_BATCH, integerColumn, integerPredicate } from "./integer_pipeline.ts";
 import { mutationFilter } from "./mutation_scan.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -7125,7 +7125,7 @@ export class Engine {
         // predicate and other consumers use the original width (§11.2).
         if (
           aggregateOperand &&
-          e.kreg === undefined &&
+          !e.kreg?.usesHostTypes &&
           e.args.length === 1 &&
           sp.rels.length === 1 &&
           sp.filter
@@ -36659,7 +36659,7 @@ export class Engine {
     const keyType = grouped ? store.columnTypes()[keyCol] : undefined;
     const readKeyValue =
       keyType?.kind === "scalar" &&
-      (isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar) ||
+      (keyType.host?.storedValid || isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar) ||
         isDecimal(keyType.scalar) || byteGroupColumn(keyType));
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
@@ -36752,8 +36752,7 @@ export class Engine {
         const decScale = plan.aggSpecs.map((spec, s) => {
           if ((spec.plan !== "sumDecimal" && spec.plan !== "avg") || opKind[s] !== 3) return -1;
           const ty = colTypes[opCol[s]!]!;
-          // A host value is not a number to a decimal fold.
-          if (ty.kind !== "scalar" || ty.host !== undefined) return -1;
+          if (ty.kind !== "scalar" || (ty.host && !integerColumn(ty))) return -1;
           // A 16-byte slot or a negative scale folds through the general path (its unscaled integer
           // is not the fold's safe-integer coefficient).
           if (ty.fixedDec !== undefined) {
@@ -43635,7 +43634,7 @@ function wideTableDensity(engine: Engine, rel: ScopeRel): { rows: bigint; width:
 
 function sizeColumn(expr: Extract<RExpr, { kind: "scalarFunc" }>): Extract<RExpr, { kind: "column" }> | null {
   const arg = expr.args[0];
-  return expr.kreg === undefined && (expr.func === "octet_length" || expr.func === "bit_length") &&
+  return !expr.kreg?.usesHostTypes && (expr.func === "octet_length" || expr.func === "bit_length") &&
     expr.args.length === 1 && arg?.kind === "column" ? arg : null;
 }
 
@@ -52424,7 +52423,7 @@ function metadataColumns(
       if (spec.filter) visit(spec.filter);
       const e = spec.operand;
       if (!e) continue;
-      if (textLengths && e.kind === "scalarFunc" && e.func === "length" && e.kreg === undefined &&
+      if (textLengths && e.kind === "scalarFunc" && e.func === "length" && !e.kreg?.usesHostTypes &&
           e.args.length === 1 && e.args[0]?.kind === "column") {
         const c = e.args[0].index;
         const ty = types[c];
@@ -57805,6 +57804,8 @@ export type AggPlan =
 export type AggSpec = {
   plan: AggPlan;
   operand: RExpr | null;
+  // Packed extrema carry integers until the winning value leaves the fold.
+  integerResult?: HostTypeEntry;
   floatWidth?: ScalarType;
   distinct?: boolean;
   // The resolved FILTER (WHERE cond) boolean predicate (SUM(x) FILTER (WHERE cond) —
@@ -60734,6 +60735,7 @@ export function resolveAggregate(
   ag.specs.push({
     plan,
     operand,
+    integerResult: result.kind === "host" && result.t.isInt ? result.t : undefined,
     floatWidth,
     distinct: e.distinct,
     filter,
@@ -64823,7 +64825,7 @@ function groupLaneResult(t: ResolvedType): boolean {
     case "int":
       return classInteger(t.ty);
     case "host":
-      return t.t.inline && t.t.valueKind !== null && classInteger(t.t.carrier);
+      return classInteger(t.t.carrier);
     default:
       return false;
   }

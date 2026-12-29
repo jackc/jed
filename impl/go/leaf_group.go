@@ -48,6 +48,7 @@ type groupFold struct {
 	text                 *textGroups
 	wordKey              bool
 	wordClass            layoutClass
+	wordHost             *hostTypeEntry
 	keyBytes, hashCharge int64
 	floatKeys            *[256]uint64 // normalized once before partitioning or promotion
 	// Bind the existing group accumulators once, including groups that

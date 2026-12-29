@@ -348,6 +348,7 @@ function engineKernelNode(
   const kreg: KernelBinding = {
     fn: id,
     argTypes: argSigs,
+    usesHostTypes: hostResult !== null || argSigs.some(sigIsRegistered),
     label,
     op,
     hostResult,

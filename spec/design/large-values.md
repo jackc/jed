@@ -825,9 +825,11 @@ for these operations can dominate the cost of the entire query. Apply
 the lazy read rule to the information consumed by the operation.
 
 For a **direct column** after binding, use the following facts when the
-record supplies them. The resolved built-in and its argument's layout
-must establish the equivalence. Never substitute a stored length for
-the result of a cast, a host function or a computed argument.
+record supplies them. The resolved operation and its argument's layout
+must establish the equivalence. An alias bound to the same engine
+kernel qualifies, including a SQL function declared with `LANGUAGE
+internal`. Never substitute a stored length for the result of a cast,
+a host callback or a computed argument.
 
 | Operation | Required information |
 |---|---|
@@ -883,7 +885,8 @@ from the same record header, even when the record fails the filter.
 
 ## 21. Character counts on stored text
 
-For a direct built-in character count of unpadded UTF-8 text, a consumer
+For a direct count of unpadded UTF-8 text by the built-in character
+count kernel (including a registered alias), a consumer
 can count validated code points without constructing a SQL string. This
 still reads the body. Follow the same overflow chain and validate every
 page and the record framing. For compressed text a successful

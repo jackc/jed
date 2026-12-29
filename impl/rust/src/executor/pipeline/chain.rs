@@ -10,6 +10,7 @@ mod tuple;
 use super::predicate::{Test, compare_charge};
 use super::*;
 use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
+use crate::host_type::{HostEntry, host_int_value_of};
 pub(crate) use output::GroupOutput;
 use render::Render;
 use scalar::{Branch, Word, WordProjection};
@@ -141,9 +142,37 @@ fn decimal_operand(expr: &RExpr, types: &[ColType]) -> bool {
     }
 }
 
+// Carriers stay unboxed until a key or extremum escapes the fold. CASE
+// and COALESCE preserve their arms' common type, including through NULLs.
+fn integer_tag<'a>(expr: &'a RExpr, types: &'a [ColType]) -> Option<&'a HostEntry> {
+    match expr {
+        RExpr::Column(c) => match types.get(*c)? {
+            ColType::Host(h) if h.is_int() => Some(&h.entry),
+            _ => None,
+        },
+        RExpr::ConstHost(Value::Host(h)) if h.ty.is_int() => Some(&h.ty),
+        RExpr::Case { arms, els, .. } => arms
+            .iter()
+            .find_map(|(_, result)| integer_tag(result, types))
+            .or_else(|| integer_tag(els, types)),
+        RExpr::Coalesce { args, .. } => args.iter().find_map(|e| integer_tag(e, types)),
+        _ => expr.kreg()?.host_result.as_ref().filter(|h| h.is_int()),
+    }
+}
+
 fn typed_whole(plan: &SelectPlan, types: &[ColType]) -> bool {
+    // The packed reduction consumes direct filter columns. A computed
+    // comparison can instead run over the typed aggregate's input slots.
+    if let Some((lhs, _)) = plan.filter.get().and_then(IntegerPredicate::comparison)
+        && IntegerProjection::operation(lhs).is_some()
+    {
+        return true;
+    }
     plan.agg_specs.iter().any(|spec| match spec.plan {
         AggPlan::SumFloat(_) | AggPlan::AvgFloat(_) => true,
+        AggPlan::SumDecimal | AggPlan::Avg => matches!(
+            &spec.operand, Some(RExpr::Arith { result, .. }) if result.is_integer()
+        ),
         AggPlan::Min | AggPlan::Max => spec.operand.as_ref().is_some_and(|e| {
             decimal_operand(e, types)
                 || WordProjection::bind(e, types).is_some_and(|p| p.ty != Word::Boolean)
@@ -320,7 +349,7 @@ impl Project {
                 ),
             };
             if exact {
-                decimal[c] = Some(if leaf && direct.is_some() && !plan.group_keys.is_empty() {
+                decimal[c] = Some(if leaf && direct.is_some() {
                     fixed.bind_group(expr, types, &mut bindings)?
                 } else {
                     fixed.bind(expr, types, &mut bindings)?
@@ -947,6 +976,7 @@ struct Chain {
     stages: Vec<Project>,
     test: Option<Test>,
     groups: Groups,
+    integer_tags: Vec<(usize, HostEntry)>,
     recent: Option<Box<integer_groups::Recent>>,
     folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
@@ -1115,6 +1145,26 @@ impl Chain {
             return None;
         }
         let width = plan.group_keys.len();
+        let mut integer_tags = Vec::new();
+        for (i, &c) in plan.group_keys.iter().enumerate() {
+            let tag = match schema.get(c) {
+                Some(ColType::Host(h)) if h.is_int() => &h.entry,
+                None if let ResolvedType::Host(h) = &plan.group_expr_types[c - schema.len()]
+                    && h.is_int() =>
+                {
+                    h
+                }
+                _ => continue,
+            };
+            integer_tags.push((i, tag.clone()));
+        }
+        for (i, spec) in plan.agg_specs.iter().enumerate() {
+            if matches!(spec.plan, AggPlan::Min | AggPlan::Max)
+                && let Some(tag) = integer_tag(spec.operand.as_ref()?, schema)
+            {
+                integer_tags.push((width + i, tag.clone()));
+            }
+        }
         let key = |i: usize| {
             if direct || computed {
                 i
@@ -1175,6 +1225,7 @@ impl Chain {
             stages,
             test,
             groups,
+            integer_tags,
             recent: None,
             folds,
             totals: totals.into_iter().map(|_| Vec::new()).collect(),
@@ -1411,6 +1462,7 @@ impl Chain {
             std::mem::take(&mut self.folds),
             std::mem::take(&mut self.totals),
             std::mem::take(&mut self.floats),
+            std::mem::take(&mut self.integer_tags),
             plan,
             meter,
         )

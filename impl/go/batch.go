@@ -2279,7 +2279,7 @@ func groupLaneResult(t resolvedType) bool {
 	case rtInt:
 		return t.intTy.classInteger()
 	case rtHost:
-		return t.host.inline && t.host.valueKind != 0 && layoutClasses[t.host.class()].integer
+		return t.host.isIntClass()
 	}
 	return false
 }

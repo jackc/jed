@@ -208,12 +208,10 @@ impl Selection {
         }
         impl Bind<'_> {
             fn slot(&mut self, c: usize, read: bool) -> Option<usize> {
-                let ColType::Scalar(ty) = self.types.get(c)? else {
-                    return None;
+                let ty = match self.types.get(c)? {
+                    ColType::Scalar(t) if !read && t.is_text() => *t,
+                    t => integer_slot(t)?,
                 };
-                if !ty.is_integer() && (read || !ty.is_text()) {
-                    return None;
-                }
                 let i = self
                     .inputs
                     .iter()
@@ -221,7 +219,7 @@ impl Selection {
                     .unwrap_or_else(|| {
                         self.inputs.push(Input {
                             col: c,
-                            ty: *ty,
+                            ty,
                             values: Vec::new(),
                             text: ty.is_text().then(Box::default),
                             nulls: None,
@@ -236,19 +234,17 @@ impl Selection {
             fn compile(&mut self, e: &RExpr) -> Option<Box<Expr>> {
                 self.left = self.left.checked_sub(1)?;
                 let (op, unit) = match e {
-                    RExpr::And(a, b, None) => (
+                    RExpr::And(a, b, _) => (
                         Op::And(self.compile(a)?, self.compile(b)?),
                         operator_cost("and"),
                     ),
-                    RExpr::Or(a, b, None) => (
+                    RExpr::Or(a, b, _) => (
                         Op::Or(self.compile(a)?, self.compile(b)?),
                         operator_cost("or"),
                     ),
-                    RExpr::Not(x, None) => (Op::Not(self.compile(x)?), operator_cost("not")),
+                    RExpr::Not(x, _) => (Op::Not(self.compile(x)?), operator_cost("not")),
                     RExpr::IsNull {
-                        operand,
-                        negated,
-                        kreg: None,
+                        operand, negated, ..
                     } => {
                         let RExpr::Column(c) = **operand else {
                             return None;

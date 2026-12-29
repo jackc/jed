@@ -1614,10 +1614,11 @@ Width alone gives no continuation count. Assume zero unknown
 continuations. Do not run a Unicode scan to price a literal or parameter.
 Only direct input columns own width statistics.
 
-An ordered comparison of a direct built-in `octet_length` or `bit_length`
+An ordered comparison of a direct `octet_length` or `bit_length` kernel
 on unpadded text with an integer literal or parameter in either order
-supplies a size boundary. Exclude casts of the column and overridden
-functions or comparisons. Where a value is needed, use the ordinary
+supplies a size boundary. Use the same rule for a registration bound
+to that engine kernel. Exclude casts of the column, host callbacks and
+overridden comparisons. Where a value is needed, use the ordinary
 custom-plan lookup. Unknown, NULL and nonpositive values supply no
 numeric cut. Normalize a positive value to a byte cut T. For `< k` and
 `>= k` use k − 1, otherwise k. Divide by eight, rounding down, for bits.

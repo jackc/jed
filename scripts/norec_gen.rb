@@ -9336,6 +9336,47 @@ def gen_leaf_relation(seed)
   out.join("\n") + "\n"
 end
 
+# Compare a built-in spelling, a registered alias and a host carrier
+# against a FILTER aggregate and the original integers. Include values
+# outside the exact Number range as well as all-NULL groups.
+def gen_registered_kernel(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
+           query.select query.group_by query.order_by query.aggregates query.aggregate_filter
+           host.types host.engine_kernels host.aggregates host.engine_aggregates
+           expr.arithmetic types.i32 types.i64 types.decimal null.three_valued
+           resource.cost_limit resource.query_memory]
+  out = header(seed, req, "registered engine kernels in grouped reductions")
+  out.insert(-2, "# load-extension: layouts")
+  stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, g i32, v i64, o ord64)")
+  domain = [nil, -9_007_199_254_740_993, 9_007_199_254_740_993, 0] +
+           Array.new(17) { rng.rand(-200..200) }
+  rows = Array.new(768) do |i|
+    g = i % 13
+    [i, g, g.zero? ? nil : domain.sample(random: rng)]
+  end
+  rows.each_slice(128) do |chunk|
+    tuples = chunk.map { |id, g, v| "(#{id},#{g},#{v || 'NULL'},#{v ? "'##{v}'" : 'NULL'})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(',')}")
+  end
+  groups = rows.group_by { |_, g, _| g }.sort.flat_map do |g, members|
+    values = members.map(&:last).compact
+    [g.to_s, members.size.to_s, values.empty? ? "NULL" : (3 * values.sum).to_s]
+  end
+  ["sum((v+v)+v)", "sum(i64_plus(i64_plus(v,v),v))", "ksum(ord_plus(ord_plus(o,o),o))",
+   "ksum(ord_plus(ord_from_sum(v,v),o)) FILTER (WHERE TRUE)"].each do |expr|
+    out << "# max_cost: 100000" << "# max_query_memory_bytes: 1048576"
+    q(out, "IIT", "SELECT g,count(*),#{expr} FROM t GROUP BY g ORDER BY g", groups)
+  end
+  counts = rows.map(&:last).tally.sort_by { |v, _| [v.nil? ? 1 : 0, v || 0] }
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 100000" << "# max_query_memory_bytes: 1048576"
+    q(out, "TI", "SELECT ord_plus(o,o),count(*)#{filter} FROM t GROUP BY ord_plus(o,o) ORDER BY ord_plus(o,o)",
+      counts.flat_map { |v, n| [v ? "##{2 * v}" : "NULL", n.to_s] })
+  end
+  out.join("\n") + "\n"
+end
+
 # CASE keeps the control on ordinary evaluation. The dividend can be
 # negative, so use signed remainder and integer division towards zero.
 def gen_leaf_typed(seed)
@@ -12170,6 +12211,7 @@ SCENARIOS = {
   "leaf_whole" => method(:gen_leaf_whole),
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_typed" => method(:gen_leaf_typed),
+  "registered_kernel" => method(:gen_registered_kernel),
   "leaf_pipeline_chain" => method(:gen_leaf_pipeline_chain),
   "leaf_pipeline_group" => method(:gen_leaf_pipeline_group),
   "leaf_pipeline_aggregate" => method(:gen_leaf_pipeline_aggregate),

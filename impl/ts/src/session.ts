@@ -16,7 +16,6 @@ import {
   type Engine,
   closeExistenceSets,
   discardSafe,
-  rexprCallsHost,
   distinctRowKey,
   rowKey,
   exprCallsHostFunction,
@@ -597,7 +596,7 @@ export function vectorizedSpecEligible(spec: AggSpec): boolean {
       return (
         spec.operand !== null &&
         (spec.operand.kind === "column" ||
-          (discardSafe(spec.operand) && !rexprCallsHost(spec.operand)))
+          (discardSafe(spec.operand) && !exprCallsHostFunction(spec.operand)))
       );
     default:
       return false;

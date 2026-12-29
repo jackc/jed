@@ -188,13 +188,10 @@ impl Engine {
             let Some((c, test)) = IntegerPredicate::bind(expr) else {
                 return Ok(None);
             };
-            let Some(ColType::Scalar(t)) = types.get(c) else {
+            let Some(t) = types.get(c).and_then(integer_slot) else {
                 return Ok(None);
             };
-            if !t.is_integer() {
-                return Ok(None);
-            }
-            Some((IntegerInput::Column(c, *t), test))
+            Some((IntegerInput::Column(c, t), test))
         } else {
             None
         };

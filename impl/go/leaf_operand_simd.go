@@ -20,7 +20,7 @@ type operandPair32 struct {
 // Each such expression charges exactly one operator per survivor, even
 // for NULL arguments. More general trees use the shared expression evaluator.
 func pairOperand32(e *rExpr, types []colType) bool {
-	if e.kind != reArith || e.kreg != nil || !e.result.isClass(layoutInt32) ||
+	if e.kind != reArith || !e.result.isClass(layoutInt32) ||
 		(e.op != opMul && e.op != opAdd && e.op != opSub) {
 		return false
 	}
@@ -29,7 +29,7 @@ func pairOperand32(e *rExpr, types []colType) bool {
 			return false
 		}
 		t := &types[arg.index]
-		return leafIntegerType(t) && t.Host == nil && t.Scalar.IsInteger() && t.Scalar.classBodyWidth() <= 4
+		return leafIntegerType(t) && t.Scalar.IsInteger() && t.Scalar.classBodyWidth() <= 4
 	}
 	return input(e.lhs) && input(e.rhs)
 }

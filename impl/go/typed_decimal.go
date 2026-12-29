@@ -223,7 +223,7 @@ func decimalWordBytes(v u128, scale int16) int64 {
 // once per execution. Leave failed conversions and wider constants to
 // the ordinary evaluator, which observes short-circuit evaluation.
 func (p *typedExpressions) decimalOperand(e *rExpr, types []colType, env *evalEnv) *typedExpr {
-	if e.kreg != nil {
+	if e.kreg != nil && e.kreg.hostResult != nil {
 		return nil
 	}
 	switch e.kind {

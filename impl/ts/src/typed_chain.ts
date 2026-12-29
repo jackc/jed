@@ -7,6 +7,7 @@ import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { EngineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import type { RExpr, SelectPlan } from "./executor.ts";
+import type { HostTypeEntry } from "./host_type.ts";
 import {
   bindDecimal,
   decimalComparison,
@@ -60,6 +61,7 @@ export type GroupFold =
   | {
       kind: "integer";
       op: "countStar" | "count" | "sumInt" | "min" | "max";
+      host?: HostTypeEntry;
       c: number;
       lane?: TextSlot | ByteGroupSlot;
       slot?: DecimalSlot;
@@ -176,9 +178,11 @@ function decimalOperand(expr: RExpr, store: TableStore | null, prior: DecimalSlo
 // Whole-table integer and bitmap-only counts already have packed kernels.
 // Prefer the typed chain for floating reductions and exact decimal extrema.
 export function hasTypedReduction(plan: SelectPlan, store: TableStore) {
+  if (plan.filter?.kind === "compare" && plan.filter.lhs.kind === "arith") return true;
   return plan.aggSpecs.some(({ plan: op, operand }) => {
     if (op === "sumFloat" || op === "avgFloat") return true;
     if (!operand) return false;
+    if (operand.kind === "arith" && isInteger(operand.result)) return true;
     if (op === "count" && operand.kind === "arith") return isFloat(operand.result);
     if (op !== "min" && op !== "max") return false;
     if (decimalOperand(operand, store, [])) return true;
@@ -223,7 +227,7 @@ function aggregateFields(plan: SelectPlan, store: TableStore | null, prior: Deci
 }
 
 function branch(expr: RExpr, inputs: IntegerInputs, slots: Slots | undefined, work: BatchWork) {
-  if (expr.kind === "cast" && !expr.kreg && !expr.to && isInteger(expr.target)) {
+  if (expr.kind === "cast" && !expr.to && isInteger(expr.target)) {
     const p = integerProjection(expr.operand, inputs, slots);
     if (!p) return null;
     const lo = Number(minOf(expr.target)),
@@ -312,13 +316,7 @@ function bindProject(
         cols.push(null);
         continue;
       }
-      if (
-        direct &&
-        !slots &&
-        plan.groupKeys.length &&
-        expr.kind === "arith" &&
-        isInteger(expr.result)
-      ) {
+      if (direct && !slots && expr.kind === "arith" && isInteger(expr.result)) {
         const program = bindIntegerSeries(expr, inputs);
         if (!program) return null;
         const slot: DecimalSlot = { value: null, mulGroups: 0, scale: 0 };
@@ -423,7 +421,7 @@ function bindProject(
       continue;
     }
     const p =
-      slots && expr.kind === "arith" && expr.lhs.kind === "arith"
+      expr.kind === "arith" && expr.lhs.kind === "arith"
         ? bindIntegerSeries(expr, inputs, slots)
         : (integerProjection(expr, inputs, slots) ?? branch(expr, inputs, slots, work));
     if (!p) return null;
@@ -883,6 +881,19 @@ export function* typedChainSteps(
   const { pass, testCost } = residual;
   const keys = aggregate ? plan.groupKeys.map((_, i) => i) : plan.groupKeys;
   const groups = new GroupIndex(keys, values, decimal, text, words, aggregate?.fields);
+  // Grouping compares carriers. Tag each output once so projection,
+  // HAVING and ordered reads all materialize the declared value.
+  const producer = producers.at(-1);
+  for (const [i, key] of groups.columns().entries()) {
+    if (key.kind !== "integer") continue;
+    const c = plan.groupKeys[i]!;
+    const column = base?.store.columnTypes()[c];
+    if (column?.kind === "scalar") key.host = column.host;
+    else {
+      const type = producer?.columnTypes[c] ?? plan.groupExprTypes[c - plan.rels[0]!.colCount];
+      if (type?.kind === "host") key.host = type.t;
+    }
+  }
   const totals = new Map<DecimalSlot, DecimalTotals>();
   const floatTotals = new Map<Word, FloatTotals>();
   const folds: GroupFold[] = [];
@@ -923,6 +934,7 @@ export function* typedChainSteps(
         kind: "integer",
         op,
         c,
+        host: spec.integerResult,
         lane: lane ?? body,
         slot,
         word,

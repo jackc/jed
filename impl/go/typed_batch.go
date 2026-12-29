@@ -62,6 +62,9 @@ func initBlockColumns(cols []batchColumn, schema []colType, retained bool) bool 
 		if !ok || !cols[j].init(layout.class) {
 			return false
 		}
+		if layoutClasses[layout.class].integer {
+			cols[j].host = schema[j].Host
+		}
 	}
 	return true
 }
@@ -82,6 +85,7 @@ type batchColumn struct {
 	text     *[typedBatchRows][]byte      // owned or borrowed UTF-8, nil span means NULL
 	spans    *textSpans                   // compact alternative for retained UTF-8
 	binary   *[typedBatchRows]Value       // retained hash join operands
+	host     *hostTypeEntry               // declared type of an integer kernel slot
 }
 
 // Forward projections can share span headers. An owned result, a scan
@@ -182,6 +186,16 @@ func typedLayout(t *colType) (layoutClass, bool) {
 	}
 	l, _ := t.Scalar.layout()
 	return l.class, true
+}
+
+// These slots preserve a host integer's tag. A column typmod can narrow
+// the physical width, so read its layout rather than the registry default.
+func typedValueLayout(t *colType) (layoutClass, bool) {
+	if t.Host != nil && t.Host.isIntClass() && leafIntegerLayout(t) {
+		l, _ := t.Scalar.layout()
+		return l.class, true
+	}
+	return typedLayout(t)
 }
 
 type executionPaths struct {

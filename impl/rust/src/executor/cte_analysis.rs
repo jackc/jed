@@ -1077,7 +1077,7 @@ pub(crate) fn group_lane_result(t: &ResolvedType) -> bool {
         | ResolvedType::Text
         | ResolvedType::Decimal => true,
         ResolvedType::Int(s) => s.class_integer(),
-        ResolvedType::Host(h) => h.preloaded() && h.value_kind.is_some() && h.is_int(),
+        ResolvedType::Host(h) => h.is_int() && (!h.preloaded() || h.value_kind.is_some()),
         _ => false,
     }
 }

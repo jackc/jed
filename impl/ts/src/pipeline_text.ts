@@ -131,7 +131,7 @@ export function bindRenderedKey(
       };
     }
     cost += COSTS.operatorEval;
-    if (e.kind === "casing" && !e.kreg) {
+    if (e.kind === "casing" && !e.kreg?.usesHostTypes) {
       const input = bind(e.arg, depth - 1);
       if (!input) return null;
       return (node, i) => {
@@ -141,7 +141,7 @@ export function bindRenderedKey(
         return put(result, utf8Length(result));
       };
     }
-    if (e.kind === "scalarFunc" && e.func === "text_concat" && !e.kreg) {
+    if (e.kind === "scalarFunc" && e.func === "text_concat" && !e.kreg?.usesHostTypes) {
       const [a, b] = e.args;
       const prefix = a!.kind === "constText";
       const literal = prefix ? a! : b!;

@@ -21,6 +21,7 @@ func (p *groupFold) appendDense(g laneGroup) {
 			b.key = batchColumn{class: layoutVarbytes, text: p.text.blocks[d.n/typedBatchRows]}
 		case p.wordKey:
 			b.key.init(p.wordClass)
+			b.key.host = p.wordHost
 		case g.tuple != nil:
 			b.tuples = make([][]Value, typedBatchRows)
 		default:

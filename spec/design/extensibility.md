@@ -1180,6 +1180,23 @@ resolves it by name), and an expression index matches only the same function's c
 are the built-in node's, since they are the kernel's. A generation
 expression calling one is `0A000`, as for any host function.
 
+**Execution eligibility.** Resolve the operation and its argument and result
+representations before choosing a kernel. A registration by itself cannot
+disqualify an expression from a packed or typed implementation. Two calls
+of the same engine operation with the same representations can share that
+implementation while each retains its own identity for binding, diagnostics
+and persistence. This also applies when one registered operation feeds
+another, including an aggregate.
+
+Keep a host value in its native carrier between compatible operations when
+the kernel contract permits it. At a boundary that observes the SQL type,
+preserve its nominal identity, validation, NULL handling and error behavior,
+including the type named on overflow. Layout alone never grants permission
+to apply an operation. A consumer that cannot honor those requirements
+must use a compatible implementation. The same work charges, memory rules,
+cost checkpoints and profiling apply with either spelling. A host callback
+has its own execution contract (§4.2.1).
+
 **Enumeration.** `jed.EngineKernels() []EngineKernelInfo` lists every offered kernel in catalog order — its
 name, argument and result slots (`EngineKernelSlot{Classes, Types}`), volatility, strictness, traps
 and the SQLSTATEs it may raise, preserves-equality, and its cost and result byte cost in units.

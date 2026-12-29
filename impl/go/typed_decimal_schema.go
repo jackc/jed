@@ -18,7 +18,7 @@ func retainedDecimal(e *rExpr, inputs []colType) (uint8, int16) {
 // scale alignment apply. A 128-bit input's absolute minimum already exceeds
 // that range. It can be forwarded unchanged, but cannot enter this proof.
 func coefficientBound(e *rExpr, inputs []colType) (u128, int16, bool) {
-	if e.kreg != nil {
+	if e.kreg != nil && e.kreg.hostResult != nil {
 		return u128{}, 0, false
 	}
 	var width int

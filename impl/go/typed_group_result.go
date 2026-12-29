@@ -13,6 +13,9 @@ type groupOutput struct {
 }
 
 func groupExpressionType(t resolvedType) (colType, bool) {
+	if t.kind == rtHost && t.host.isIntClass() {
+		return colType{Scalar: t.host.carrier(), Host: t.host}, true
+	}
 	st, ok := resolvedToScalar(t)
 	return colType{Scalar: st}, ok && t.kind != rtHost
 }
@@ -55,10 +58,11 @@ func groupResultTypes(p *selectPlan, input []colType) []colType {
 		case planMin, planMax:
 			if s.operand.kind == reColumn {
 				t = input[s.operand.index]
-			} else if s.operandScalar != nil {
-				t.Scalar = *s.operandScalar
 			} else {
-				return nil
+				var ok bool
+				if t, ok = s.expressionType(); !ok {
+					return nil
+				}
 			}
 		default:
 			return nil
@@ -78,7 +82,7 @@ func groupLayout(t *colType) (layoutClass, bool) {
 	if variableDecimal(t) {
 		return layoutDecimal, true
 	}
-	return typedLayout(t)
+	return typedValueLayout(t)
 }
 
 // A resident output probe can replay HAVING and ORDER BY against the
@@ -99,7 +103,7 @@ func observesGroupAccount(e *rExpr) bool {
 	if e == nil {
 		return false
 	}
-	if e.kind == reInitPlan || e.kind == reSubquery || e.kind == reHostFunc || e.kreg != nil {
+	if e.kind == reInitPlan || e.kind == reSubquery || e.kind == reHostFunc {
 		return true
 	}
 	for _, child := range rexprChildren(e) {
@@ -218,8 +222,8 @@ func (out *groupOutput) orderBytes(size int64, bounded bool) int64 {
 func (dst *typedRelation) initGroupBlocks(d *denseGroups, n, keys int, reuse aggregateReuse) bool {
 	installed := false
 	if d != nil && n != 0 && d.blocks[0].values == nil && d.blocks[0].tuples == nil && d.blocks[0].spans == nil {
-		class, ok := typedLayout(&dst.types[0])
-		installed = ok && class == d.blocks[0].key.class
+		class, ok := typedValueLayout(&dst.types[0])
+		installed = ok && class == d.blocks[0].key.class && dst.types[0].Host == d.blocks[0].key.host
 	}
 	dst.n = n
 	dst.blocks = make([]typedBlock, (n+typedBatchRows-1)/typedBatchRows)

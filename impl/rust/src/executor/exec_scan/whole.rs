@@ -15,6 +15,7 @@ struct Column {
     col: usize,
     // COUNT(column) needs only the bitmap, including for wide fixed types.
     values: Option<ScalarType>,
+    tag: Option<crate::host_type::HostEntry>,
     need_extrema: bool,
     need_sum: bool,
     exact: Option<Box<Exact>>,
@@ -220,10 +221,7 @@ impl WholeFold {
         let mut columns = Vec::<Column>::new();
         let mut slots = Vec::with_capacity(plan.agg_specs.len());
         let mut has_sum = false;
-        let integer = |c: usize| match types.get(c)? {
-            ColType::Scalar(t) if t.is_integer() => Some(*t),
-            _ => None,
-        };
+        let integer = |c: usize| pipeline::integer_slot(types.get(c)?);
         let mut selection = None;
         let test = if let Some(expr) = plan.filter.get() {
             // Decimal folds need selected offsets even for a single
@@ -328,6 +326,9 @@ impl WholeFold {
                         return None;
                     }
                     columns[idx].values = Some(ty);
+                    if let ColType::Host(h) = &types[col] {
+                        columns[idx].tag = Some(h.entry.clone());
+                    }
                     columns[idx].need_extrema |= spec.plan != AggPlan::SumInt;
                     columns[idx].need_sum |= spec.plan == AggPlan::SumInt;
                     has_sum |= spec.plan == AggPlan::SumInt;
@@ -458,11 +459,15 @@ impl WholeFold {
                 }
                 Acc::MinMax { cur, is_min, .. } => {
                     let x = if *is_min { col.lo } else { col.hi };
-                    if let Some(Value::Int(old)) = cur {
-                        *old = if *is_min { x.min(*old) } else { x.max(*old) };
-                    } else {
-                        *cur = Some(Value::Int(x));
+                    if let Some(old) = cur.as_ref().and_then(engine_kernel::kernel_int_arg)
+                        && if *is_min { x >= old } else { x <= old }
+                    {
+                        continue;
                     }
+                    *cur = Some(match &col.tag {
+                        Some(tag) => crate::host_type::host_int_value_of(tag, x),
+                        None => Value::Int(x),
+                    });
                 }
                 _ => unreachable!("bound whole-table aggregate"),
             }

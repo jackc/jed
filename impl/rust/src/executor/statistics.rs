@@ -1417,7 +1417,6 @@ pub(super) fn size_column(expr: &RExpr) -> Option<(&RExpr, bool)> {
     let RExpr::ScalarFunc {
         func: func @ (ScalarFunc::OctetLength | ScalarFunc::BitLength),
         args,
-        kreg: None,
         ..
     } = expr
     else {

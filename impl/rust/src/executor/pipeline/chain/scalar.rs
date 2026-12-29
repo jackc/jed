@@ -112,7 +112,7 @@ impl WordProjection {
             op,
             rhs,
             result,
-            kreg: None,
+            ..
         } = expr
         {
             if !result.is_float() {
@@ -207,7 +207,6 @@ impl Branch {
             RExpr::Cast {
                 inner,
                 target,
-                kreg: None,
                 to_entry: None,
                 ..
             } if target.is_integer() => {
@@ -252,7 +251,7 @@ impl Branch {
                 lhs,
                 rhs,
                 result,
-                kreg: None,
+                ..
             } if result.is_integer() => Some(Some(IntegerProjection {
                 left: IntegerInput::bind(lhs, types)?,
                 arithmetic: Some((ArithOp::Div, IntegerInput::bind(rhs, types)?, *result)),

@@ -89,13 +89,13 @@ export function floatProjection(
       cost: 0n,
       read: () => expr.value,
     };
-  if (expr.kind === "cast" && expr.target === "f64" && !expr.to && !expr.kreg) {
+  if (expr.kind === "cast" && expr.target === "f64" && !expr.to && !expr.kreg?.usesHostTypes) {
     const p = floatProjection(expr.operand, inputs, slots, depth - 1);
     return (
       p && { width: "f64", key: `f64(${p.key})`, cost: p.cost + COSTS.operatorEval, read: p.read }
     );
   }
-  if (expr.kind !== "arith" || expr.kreg || !isFloat(expr.result)) return null;
+  if (expr.kind !== "arith" || expr.kreg?.usesHostTypes || !isFloat(expr.result)) return null;
   const left = floatProjection(expr.lhs, inputs, slots, depth - 1);
   const right = floatProjection(expr.rhs, inputs, slots, depth - 1);
   if (!left || !right) return null;

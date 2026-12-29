@@ -214,13 +214,7 @@ pub(super) struct StringLength {
 
 impl StringLength {
     pub(super) fn bind(expr: &RExpr, types: &[ColType], mask: &[bool]) -> Option<Self> {
-        let RExpr::ScalarFunc {
-            func,
-            args,
-            kreg: None,
-            ..
-        } = expr
-        else {
+        let RExpr::ScalarFunc { func, args, .. } = expr else {
             return None;
         };
         let [RExpr::Column(col)] = args.as_slice() else {
@@ -258,7 +252,7 @@ impl LengthTest {
             lhs,
             rhs,
             collation: None,
-            kreg: None,
+            ..
         } = expr
         else {
             return None;
@@ -433,7 +427,6 @@ impl CharacterLength {
         let RExpr::ScalarFunc {
             func: ScalarFunc::Length,
             args,
-            kreg: None,
             ..
         } = expr
         else {
@@ -870,9 +863,7 @@ fn compile_atom<'a>(
     };
     match e {
         RExpr::IsNull {
-            operand,
-            negated,
-            kreg: None,
+            operand, negated, ..
         } => {
             let col = column(operand)?;
             // A composite's IS NULL is the all-fields rule (composite.md §5) — not nullness.

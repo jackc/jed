@@ -1467,13 +1467,10 @@ impl RExpr {
             }),
             RExpr::InList(operands) => outline(|| eval_in_list(operands, row, env, m)),
             RExpr::IsNull {
-                operand,
-                negated,
-                kreg,
+                operand, negated, ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
-                if kreg.is_none()
-                    && let RExpr::Column(c) = operand.as_ref()
+                if let RExpr::Column(c) = operand.as_ref()
                     && let Value::Unfetched(u) = &row[*c]
                     && u.stored_type()
                         .is_some_and(|ty| !matches!(ty, ColType::Composite { .. }))
@@ -2337,8 +2334,7 @@ impl RExpr {
                 if matches!(
                     func,
                     ScalarFunc::Length | ScalarFunc::OctetLength | ScalarFunc::BitLength
-                ) && kreg.is_none()
-                    && let [RExpr::Column(c)] = args.as_slice()
+                ) && let [RExpr::Column(c)] = args.as_slice()
                 {
                     if let Value::Unfetched(u) = &row[*c] {
                         if u.stored_type().is_some_and(|ty| stored_length(*func, ty))

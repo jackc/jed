@@ -1035,10 +1035,11 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		}
 		if spec.operand.kind == reColumn {
 			r.operands[j] = types[spec.operand.index]
-		} else if spec.operandScalar != nil {
-			r.operands[j].Scalar = *spec.operandScalar
 		} else {
-			return false
+			var ok bool
+			if r.operands[j], ok = spec.expressionType(); !ok {
+				return false
+			}
 		}
 		x := r.bindProjection(spec.operand, types, r.env)
 		if x == nil {

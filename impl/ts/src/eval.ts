@@ -2527,12 +2527,12 @@ export function hostCallResult(e: Of<"hostFunc">, hf: HostFuncEntry, out: Value)
   return out;
 }
 
-// Only direct built-in calls on verbatim string payloads can read the
+// Only direct kernels on verbatim string payloads can read the
 // recorded byte length. Text length counts code points, and bit_length
 // on bpchar goes through a padding-stripping cast (large-values.md §20).
 export function storedLength(e: Of<"scalarFunc">, ty: ColType | undefined): boolean {
   if (
-    e.kreg !== undefined ||
+    e.kreg?.usesHostTypes ||
     ty?.kind !== "scalar" ||
     !stringPayload(ty) ||
     e.args.length !== 1 ||

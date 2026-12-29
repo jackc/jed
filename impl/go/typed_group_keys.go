@@ -171,6 +171,7 @@ func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int)
 		k.integerText = bindIntegerTextIndex(k.roots[0], b)
 	} else {
 		p.wordClass, p.wordKey = class, true
+		p.wordHost = b.columns[k.roots[0].slot].host
 	}
 }
 

@@ -67,7 +67,7 @@ func typedConsumerShape(p *selectPlan, env *evalEnv, m *costMeter) bool {
 			if !ok || m.cancel != nil || !discardSafe(e) {
 				return false
 			}
-			if class, ok := typedLayout(&t); !ok || class == layoutVarbytes && !computedText(e) {
+			if class, ok := typedValueLayout(&t); !ok || class == layoutVarbytes && !computedText(e) {
 				return false
 			}
 		}

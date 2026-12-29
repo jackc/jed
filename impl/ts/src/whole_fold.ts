@@ -13,11 +13,17 @@ import {
   type SmallSum,
 } from "./executor.ts";
 import { fixedValueWidth, narrowSlot, textCharactersSteps } from "./format.ts";
-import { INTEGER_BATCH, integerPredicate, NULL_INTEGER } from "./integer_pipeline.ts";
+import { intEntryValue, type HostTypeEntry } from "./host_type.ts";
+import {
+  INTEGER_BATCH,
+  integerColumn,
+  integerPredicate,
+  NULL_INTEGER,
+} from "./integer_pipeline.ts";
 import { classBodyWidth } from "./layout.ts";
 import { colIsNull, type PackedLeaf, type PNode, storedIndex, storedLeaf } from "./pmap.ts";
 import { arrayElementCodec, type ElemCodec, inlineArrayLength } from "./span_filter.ts";
-import { isInteger, maxOf, minOf } from "./types.ts";
+import { maxOf, minOf } from "./types.ts";
 import { bufferedPayloadLen, intValue, nullValue, type Unfetched, type Value } from "./value.ts";
 
 type Test = NonNullable<ReturnType<typeof integerPredicate>>;
@@ -138,6 +144,7 @@ export class TextLength {
 class Column {
   private readonly present = new Uint8Array(INTEGER_BATCH);
   readonly index: number;
+  host?: HostTypeEntry;
   values = false;
   needSum = false;
   count = 0;
@@ -464,9 +471,10 @@ class WholeFold {
           const value = BigInt(x);
           if (
             a.cur === null ||
-            (a.cur.kind === "int" && (min ? value < a.cur.int : value > a.cur.int))
+            ((a.cur.kind === "int" || a.cur.kind === "host") &&
+              (min ? value < a.cur.int! : value > a.cur.int!))
           )
-            a.cur = intValue(value);
+            a.cur = col.host ? intEntryValue(col.host, value) : intValue(value);
         }
       }
     }
@@ -494,13 +502,7 @@ export function bindWholeFold(
 ): WholeFold | null {
   const integer = (c: number, wide = false) => {
     const t = types[c];
-    return (
-      t?.kind === "scalar" &&
-      t.host === undefined &&
-      t.fixedDec === undefined &&
-      isInteger(t.scalar) &&
-      (wide || classBodyWidth(t.scalar) <= 4)
-    );
+    return t?.kind === "scalar" && integerColumn(t) && (wide || classBodyWidth(t.scalar) <= 4);
   };
   let filter = plan.filter;
   if (cardinalities.length) {
@@ -568,7 +570,7 @@ export function bindWholeFold(
       if (spec.plan === "sumInt") {
         col.needSum = true;
         fold.hasSum = true;
-      }
+      } else col.host = spec.integerResult;
     } else return null;
     fold.slots.push(col);
   }

@@ -388,7 +388,8 @@ contract, because it decides what a statement reserves:
 - *Shape.* One base table under a full or primary-key-bounded scan, with one
   grouping set and no `GROUPING()`. The set is `()` (whole-table),
   or one or more keys. Each key can be a bare column or a grouping
-  expression. Both qualify with an integer layout class (an integer,
+  expression. Both qualify with an integer layout class (including a
+  registered integer-class value or engine-kernel result, an integer,
   `date`, `time`, `timestamp` or `timestamptz`,
   [layout-classes.md](layout-classes.md) §3), a float32 or float64 layout
   with the scalar float carrier, or a scalar text, Boolean or decimal carrier.
@@ -398,8 +399,11 @@ contract, because it decides what a statement reserves:
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
   `count(*)`, `count`, `sum`, `avg`, `min`, `max` (`sum`/`avg` over an integer,
   decimal, or float) over a bare column or over an expression on the allowlist that calls no
-  host code (an aggregate operand is a host batching site, extensibility.md §4.2.1), with
-  no `DISTINCT`, `FILTER`, or in-aggregate `ORDER BY`; no window or `DISTINCT`. A
+  host callback (an aggregate operand is a host batching site, extensibility.md §4.2.1).
+  A registration naming an engine kernel uses the kernel's operation and
+  physical representation for these checks. Keep the declared SQL type
+  for grouping, output and errors. Exclude aggregate `DISTINCT`, `FILTER`
+  and in-aggregate `ORDER BY`, as well as windows and query-level `DISTINCT`. A
   `HAVING` and an `ORDER BY` over the result are part of the shape in every form.
 - *Multiple columns.* Use the same lane for a tuple of qualifying
   keys in grouping order. Compare each position by its own equality,

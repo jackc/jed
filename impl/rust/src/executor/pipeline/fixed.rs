@@ -128,7 +128,7 @@ impl Program {
             lhs,
             rhs,
             result,
-            kreg: None,
+            ..
         } = expr
         else {
             return self.bind(expr, types, stage);
@@ -244,7 +244,7 @@ impl Program {
                 lhs,
                 rhs,
                 result,
-                kreg: None,
+                ..
             } if result.is_decimal() => {
                 let a = self.bind(lhs, types, stage)?;
                 let b = self.bind(rhs, types, stage)?;

@@ -723,6 +723,7 @@ impl Node {
             Some((p, at)) => p.integer_slot(c, at, ty),
             None => match self.vals[self.private_slot(i)][c] {
                 Value::Int(x) => Some(x),
+                Value::Host(ref h) => Some(h.as_int().expect("integer class")),
                 Value::Null => None,
                 _ => unreachable!("integer column"),
             },

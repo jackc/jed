@@ -530,13 +530,31 @@ pub(super) enum IntegerInput {
     Literal(i64),
 }
 
+// Binding has already authorized the operation. Read an integer operand
+// at its stored width, which can differ from a kernel's result width.
+// A codec with a stored-range check must still use the validating reader.
+pub(super) fn integer_slot(ty: &ColType) -> Option<ScalarType> {
+    match ty {
+        ColType::Scalar(t) if t.is_integer() => Some(*t),
+        ColType::Host(h)
+            if h.is_int()
+                && !h.entry.preloaded()
+                && h.entry.comparable()
+                && !h.entry.custom_key()
+                && h.entry.stored_valid.is_none()
+                && h.entry.stored_range.is_none() =>
+        {
+            Some(h.carrier())
+        }
+        _ => None,
+    }
+}
+
 impl IntegerInput {
     fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
         match expr {
-            RExpr::Column(i) => match types.get(*i)? {
-                ColType::Scalar(t) if t.is_integer() => Some(Self::Column(*i, *t)),
-                _ => None,
-            },
+            RExpr::Column(i) => Some(Self::Column(*i, integer_slot(types.get(*i)?)?)),
+            RExpr::ConstHost(v) => Some(Self::Literal(engine_kernel::kernel_int_arg(v)?)),
             RExpr::ConstInt(n, _) => Some(Self::Literal(*n)),
             _ => None,
         }
@@ -566,12 +584,12 @@ impl IntegerPredicate {
             op,
             lhs,
             rhs,
-            kreg: None,
             collation: None,
+            ..
         } = expr
             && let RExpr::Column(c) = **lhs
             && let RExpr::Param(i) = **rhs
-            && let Value::Int(rhs) = *params.get(i)?
+            && let Some(rhs) = engine_kernel::kernel_int_arg(params.get(i)?)
         {
             return Some((c, Self { op: *op, rhs }));
         }
@@ -591,15 +609,17 @@ impl IntegerPredicate {
             lhs,
             rhs,
             collation: None,
-            kreg: None,
+            ..
         } = expr
         else {
             return None;
         };
-        let RExpr::ConstInt(n, _) = &**rhs else {
-            return None;
+        let rhs = match &**rhs {
+            RExpr::ConstInt(n, _) => *n,
+            RExpr::ConstHost(v) => engine_kernel::kernel_int_arg(v)?,
+            _ => return None,
         };
-        Some((lhs, Self { op: *op, rhs: *n }))
+        Some((lhs, Self { op: *op, rhs }))
     }
 
     // In the sign-flipped i32 slot domain every comparison is one
@@ -649,7 +669,7 @@ impl IntegerProjection {
                 lhs,
                 rhs,
                 result,
-                kreg: None,
+                ..
             } if result.is_integer()
                 && (matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
                     || matches!((op, &**rhs), (ArithOp::Div | ArithOp::Mod, RExpr::ConstInt(n, _)) if *n != 0 && *n != -1)) =>
@@ -735,13 +755,10 @@ impl Pipeline {
                 let Some((c, test)) = IntegerPredicate::bind(f) else {
                     return Ok(());
                 };
-                let Some(ColType::Scalar(t)) = types.get(c) else {
+                let Some(t) = types.get(c).and_then(integer_slot) else {
                     return Ok(());
                 };
-                if !t.is_integer() {
-                    return Ok(());
-                }
-                Some((IntegerInput::Column(c, *t), test))
+                Some((IntegerInput::Column(c, t), test))
             }
         };
         let residual = match filter {

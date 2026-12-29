@@ -10,13 +10,15 @@ import {
   NULL_INTEGER,
   type IntegerInputs,
   integerCase,
+  integerColumn,
+  integerConstant,
   integerOp,
 } from "./integer_pipeline.ts";
 import type { GroupKey } from "./group_output.ts";
 import type { PNode, PackedLeaf } from "./pmap.ts";
 import type { GroupFold } from "./typed_chain.ts";
 import type { GroupIndex } from "./typed_group_keys.ts";
-import { isInteger, maxOf, minOf } from "./types.ts";
+import { maxOf, minOf } from "./types.ts";
 
 type Fold = Extract<GroupFold, { kind: "integer" }>;
 type FloatFold = Extract<GroupFold, { kind: "float" }>;
@@ -171,16 +173,12 @@ function series(
   slots?: (Float64Array | undefined)[],
 ): IntegerSeries | null {
   function atom(e: RExpr): Atom | null {
-    if (e.kind === "constInt") {
-      const literal = Number(e.value);
-      return Number.isSafeInteger(literal) ? { literal } : null;
+    if (e.kind !== "column") {
+      const literal = integerConstant(e);
+      return literal === null ? null : { literal };
     }
-    if (e.kind !== "column") return null;
     if (slots) return slots[e.index] ? { col: e.index } : null;
-    const t = types[e.index];
-    return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar)
-      ? { col: e.index }
-      : null;
+    return integerColumn(types[e.index]) ? { col: e.index } : null;
   }
   const steps: IntegerSeries["steps"] = [];
   let cost = 0n;
@@ -468,10 +466,7 @@ export function bindIntegerGroups(
   create: () => number,
 ) {
   if (plan.groupKeys.length < 1 || plan.groupKeys.length > 2) return null;
-  const integer = (col: number) => {
-    const t = types[col];
-    return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar);
-  };
+  const integer = (col: number) => integerColumn(types[col]);
   const columns = groups.columns();
   let cases: CaseInputs | undefined;
   function bindKey(part: number): KeyPart | null {

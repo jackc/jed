@@ -99,6 +99,18 @@ empty strings. `binary_length_filter` compares bytes and bits in the
 same conjunction. Check filter and scan costs separately in native
 profiles. Keep integer and ordinary text predicates as controls.
 
+### Registered engine kernels
+
+`mise run bench:kernel_pairs` compares expressions using the same engine
+kernel on the same inputs. Include ordinary SQL, a second spelling over
+built-in types and a registration over an integer-class host type. Check
+answers, estimates and actual costs across spellings and cores. Capture
+execution paths outside the timed runs and compare the labels within
+each core against its built-in control. Grouped queries use
+order-independent checksums. All cases run with both cost budgets and
+the query memory limit. Use `--time-ms` to change the 100 ms target or
+`--resume` to finish a saved run.
+
 ### Join and reuse diagnostics
 
 Pair `hash_join_where` with `hash_join_equijoin` to measure the same

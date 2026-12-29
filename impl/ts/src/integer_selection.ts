@@ -6,11 +6,16 @@ import { COSTS } from "./costs.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
 import { dictionaryCodes } from "./format.ts";
-import { integerPredicate, INTEGER_BATCH, NULL_INTEGER } from "./integer_pipeline.ts";
+import {
+  integerColumn,
+  integerPredicate,
+  INTEGER_BATCH,
+  NULL_INTEGER,
+} from "./integer_pipeline.ts";
 import { classBodyWidth } from "./layout.ts";
 import { bindTextTest, TextSlot } from "./pipeline_text.ts";
 import type { PackedLeaf } from "./pmap.ts";
-import { isInteger, isText } from "./types.ts";
+import { isText } from "./types.ts";
 import type { Value } from "./value.ts";
 
 type Test = NonNullable<ReturnType<typeof integerPredicate>>;
@@ -183,8 +188,7 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
   let cost = 0n,
     maxUnit = 0n;
   function input(c: number) {
-    const t = types[c];
-    if (t?.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
+    if (!integerColumn(types[c])) return null;
     let x = inputs.get(c);
     if (!x) {
       x = new Float64Array(INTEGER_BATCH);

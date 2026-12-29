@@ -164,10 +164,6 @@ impl<'a> IntegerGroups<'a> {
         if !fold.text_cols.is_empty() {
             return None;
         }
-        let integer = |c| match types.get(c)? {
-            ColType::Scalar(t) if t.is_integer() => Some(*t),
-            _ => None,
-        };
         // The direct aggregate projection puts keys in leading slots.
         // A plan key itself may be a synthetic ordinal beyond the schema.
         let stage = &fold.stages[0];
@@ -227,7 +223,7 @@ impl<'a> IntegerGroups<'a> {
             let Some(RExpr::Column(col)) = spec.operand.as_ref() else {
                 return None;
             };
-            let ty = integer(*col)?;
+            let ty = integer_slot(types.get(*col)?)?;
             if !matches!(op, Fold::Integer(..)) {
                 return None;
             }

@@ -39,10 +39,11 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 		if e == nil || e.kind == reColumn {
 			continue
 		}
-		if s.operandScalar == nil {
+		out, ok := s.expressionType()
+		if !ok {
 			return nil, nil, nil
 		}
-		ty := *s.operandScalar
+		ty := out.Scalar
 		decimal := ty.isClass(layoutDecimal) && decimalExpression(e)
 		text := ty.isClass(layoutVarbytes) && computedText(e)
 		if !ty.IsInteger() && !ty.IsFloat() && !decimal && !text {
@@ -53,7 +54,7 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 		start := max(0, len(exprs)-16)
 		j := len(exprs) - 1
 		for ; j >= start; j-- {
-			if extended[len(types)+j].Scalar == ty && rexprEqShifted(e, exprs[j], 0) {
+			if prev := &extended[len(types)+j]; prev.Scalar == ty && prev.Host == out.Host && rexprEqShifted(e, exprs[j], 0) {
 				break
 			}
 		}
@@ -61,7 +62,6 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 			j = len(exprs)
 			exprs = append(exprs, e)
 			copies = append(copies, 0)
-			out := colType{Scalar: ty}
 			if decimal {
 				out.DecSlot = 16
 			}
@@ -100,7 +100,7 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 				continue
 			}
 		}
-		numeric := ty == e.result && e.kreg == nil && (e.kind == reArith || e.kind == reNeg ||
+		numeric := ty == e.result && (e.kind == reArith || e.kind == reNeg ||
 			e.kind == reCase || e.kind == reCoalesce || e.kind == reNullIf || e.kind == reCast)
 		if numeric || ty.isClass(layoutVarbytes) {
 			if b.formulas == nil {
@@ -159,14 +159,19 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 // Direct key references share the same input as expressions such as
 // SUM(id+v). Bind all inputs before handing column pointers to reductions.
 func (b *operandBatch) bindKey(index int) bool {
-	class, ok := typedLayout(&b.types[index])
+	class, ok := typedValueLayout(&b.types[index])
 	if !ok || !layoutClasses[class].integer {
 		return false
 	}
 	if b.formulas == nil {
 		b.formulas = &typedExpressions{}
 	}
-	return b.formulas.input(index, class) != nil
+	x := b.formulas.input(index, class)
+	if x == nil {
+		return false
+	}
+	b.formulas.batch.columns[x.slot].host = b.types[index].Host
+	return true
 }
 
 // Ordinary value regions resolve on each page. Key inputs and computed

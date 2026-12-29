@@ -81,7 +81,7 @@ func (p *typedExpressions) bindProjection(e *rExpr, types []colType, env *evalEn
 	if decimalExpression(e) {
 		return p.decimalArithmetic(e, types, env, nil)
 	}
-	if e.kind == reColumn && e.kreg == nil {
+	if e.kind == reColumn {
 		t := &types[e.index]
 		if leafTextKey(t) {
 			return p.input(e.index, layoutVarbytes)
@@ -94,21 +94,50 @@ func (p *typedExpressions) bindProjection(e *rExpr, types []colType, env *evalEn
 			return x
 		}
 	}
-	return p.bind(e, types, env)
+	return p.bindValue(e, types, env)
 }
 
+// Casts, branch results and formatting that expect a built-in value must
+// not silently consume a host type's integer representation.
 func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedExpr {
-	if e.kreg != nil {
+	x := p.bindValue(e, types, env)
+	if x != nil && p.batch.columns[x.slot].host != nil {
 		return nil
 	}
+	return x
+}
+
+// Registered kernels already carry their checked operation and result
+// width. Keep their SQL identity on the slot and use the same arithmetic,
+// including the same overflow checks, as the corresponding built-in.
+func (p *typedExpressions) bindValue(e *rExpr, types []colType, env *evalEnv) *typedExpr {
+	if e.kreg != nil && e.kreg.hostResult != nil {
+		h := e.kreg.hostResult
+		if !leafIntegerLayout(&colType{Scalar: e.result, Host: h}) {
+			return nil
+		}
+		x := p.bindScalar(e, types, env)
+		if x != nil {
+			p.batch.columns[x.slot].host = h
+		}
+		return x
+	}
+	return p.bindScalar(e, types, env)
+}
+
+func (p *typedExpressions) bindScalar(e *rExpr, types []colType, env *evalEnv) *typedExpr {
 	switch e.kind {
 	case reColumn:
 		t := &types[e.index]
-		class, ok := typedLayout(t)
+		class, ok := typedValueLayout(t)
 		if !ok || class == layoutVarbytes || class == layoutDecimal {
 			return nil
 		}
-		return p.input(e.index, class)
+		x := p.input(e.index, class)
+		if x != nil {
+			p.batch.columns[x.slot].host = t.Host
+		}
+		return x
 	case reConstBool:
 		x := p.add(layoutBool)
 		if x != nil && e.cBool {
@@ -139,7 +168,7 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 			return nil
 		}
 		return p.arithmetic(x, e, types, env, layout.class)
-	case reConstInt, reConstFloat32, reConstFloat64, reParam, reCast:
+	case reConstInt, reConstHost, reConstFloat32, reConstFloat64, reParam, reCast:
 		var v Value
 		var cost int64
 		var ok bool
@@ -160,6 +189,11 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 			class = layoutBool
 		case ValInt:
 			class = layoutInt64
+		case ValHost:
+			if !v.hostIsInt() || !leafIntegerLayout(&colType{Scalar: v.hostType().carrier(), Host: v.hostType()}) {
+				return nil
+			}
+			class = v.hostType().class()
 		case ValFloat32:
 			class = layoutFloat32
 		case ValFloat64:
@@ -171,6 +205,9 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 		if x != nil {
 			x.cost = cost
 			c := &p.batch.columns[x.slot]
+			if v.kind == ValHost {
+				c.host = v.hostType()
+			}
 			for i := range typedBatchRows {
 				c.put(i, v)
 			}
@@ -185,14 +222,14 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 func (p *typedExpressions) arithmetic(x *typedExpr, e *rExpr, types []colType, env *evalEnv, class layoutClass) *typedExpr {
 	x.op, x.result = e.op, e.result
 	if e.kind == reNeg {
-		x.left = p.bind(e.operand, types, env)
+		x.left = p.bindValue(e.operand, types, env)
 		x.cost = operatorCost("neg")
 	} else {
-		x.left = p.bind(e.lhs, types, env)
+		x.left = p.bindValue(e.lhs, types, env)
 		if x.left == nil {
 			return nil
 		}
-		x.right = p.bind(e.rhs, types, env)
+		x.right = p.bindValue(e.rhs, types, env)
 		if x.right == nil || !p.compatible(x.right, class) {
 			return nil
 		}
@@ -394,6 +431,9 @@ func (c *batchColumn) value(i int) Value {
 	case layoutFloat64:
 		return Float64Value(c.f64[i])
 	default:
+		if c.host != nil {
+			return hostIntValueOf(c.host, c.integer(i))
+		}
 		return IntValue(c.integer(i))
 	}
 }
@@ -631,9 +671,6 @@ func typedMatch(op binaryOp, order int) bool {
 }
 
 func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types []colType, env *evalEnv) bool {
-	if e.kreg != nil {
-		return false
-	}
 	x := &typedComparison{op: e.op}
 	switch e.kind {
 	case reIsNull:
@@ -653,8 +690,8 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 			p.charge = operatorCost(e.op.catalogName())
 			break
 		}
-		x.left = program.bind(e.lhs, types, env)
-		x.right = program.bind(e.rhs, types, env)
+		x.left = program.bindValue(e.lhs, types, env)
+		x.right = program.bindValue(e.rhs, types, env)
 		if x.left == nil || x.right == nil {
 			return false
 		}

@@ -180,14 +180,11 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 }
 
 // A parameter-only arithmetic bound, such as $1 + 15, is constant for
-// this execution. Probe only built-in integer arithmetic. A trap declines
+// this execution. Probe only engine integer arithmetic. A trap declines
 // the binding so a short circuit or an empty scan can still hide it.
 func integerBound(e *rExpr) bool {
-	if e.kreg != nil {
-		return false
-	}
 	switch e.kind {
-	case reConstInt, reParam:
+	case reConstInt, reConstHost, reParam:
 		return true
 	case reNeg:
 		return e.result.IsInteger() && integerBound(e.operand)

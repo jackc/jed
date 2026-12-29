@@ -2,7 +2,7 @@ package jed
 
 // Metadata-only expressions (large-values.md §20). Match the *bound* call:
 // even an implicit cast between the column and the function can change its
-// length. A host registration using an engine kernel retains its own rules.
+// length. An engine registration resolves to the same operation and signature.
 func (e *rExpr) metadataArg() *rExpr {
 	switch e.kind {
 	case reIsNull:
@@ -12,7 +12,7 @@ func (e *rExpr) metadataArg() *rExpr {
 	case reScalarFunc:
 		switch e.sfunc {
 		case sfLength, sfOctetLength, sfBitLength:
-			if e.kreg == nil && len(e.sargs) == 1 && e.sargs[0].kind == reColumn {
+			if len(e.sargs) == 1 && e.sargs[0].kind == reColumn {
 				return e.sargs[0]
 			}
 		}

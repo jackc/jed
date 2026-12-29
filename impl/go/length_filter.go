@@ -16,7 +16,7 @@ type lengthTest struct {
 }
 
 func bindLengthTest(e *rExpr, types []colType, mask []bool, env *evalEnv) *lengthTest {
-	if e.kreg != nil || e.collation != nil {
+	if e.collation != nil {
 		return nil
 	}
 	length, bound, op := e.lhs, e.rhs, e.op

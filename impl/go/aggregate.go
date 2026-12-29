@@ -315,6 +315,19 @@ type aggSpec struct {
 	direct []*rExpr
 }
 
+// A synthetic operand column uses the kernel's physical result width.
+// Preserve its declared host type for extrema and result materialization.
+func (s *aggSpec) expressionType() (colType, bool) {
+	if e := s.operand; e.kreg != nil && e.kreg.hostResult != nil {
+		t := colType{Scalar: e.result, Host: e.kreg.hostResult}
+		return t, leafIntegerLayout(&t)
+	}
+	if s.operandScalar != nil {
+		return colType{Scalar: *s.operandScalar}, true
+	}
+	return colType{}, false
+}
+
 // keySort is a single WITHIN GROUP ordering-key sort spec (aggregates.md §13/§19): direction, NULL
 // placement, and an optional collation (text keys only).
 type keySort struct {

@@ -1375,6 +1375,9 @@ export interface KernelBinding {
   readonly fn: number;
   // The bound signature for this call, including a generic registration's resolved slots.
   readonly argTypes: readonly HostSig[];
+  // An entirely built-in signature needs no adaptation at a typed
+  // boundary. Nominal integers use the checked carrier path instead.
+  readonly usesHostTypes: boolean;
   // The call's spelling — the function name, or an operator's symbol when op — which EXPLAIN renders
   // as it renders a callback's call.
   readonly label: string;

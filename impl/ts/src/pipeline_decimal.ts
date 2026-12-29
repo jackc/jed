@@ -4,11 +4,16 @@ import { MEMORY_DECIMAL_GROUP } from "./costs.ts";
 import { Decimal, safeIntegerGroups } from "./decimal.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
-import { type IntegerInputs, type IntegerReader, NULL_INTEGER } from "./integer_pipeline.ts";
+import {
+  integerColumn,
+  type IntegerInputs,
+  type IntegerReader,
+  NULL_INTEGER,
+} from "./integer_pipeline.ts";
 import { colAtNow, colNumSlot, type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
 import type { Check } from "./pipeline_text.ts";
 import type { BatchWork } from "./typed_chain.ts";
-import { isDecimal, isInteger } from "./types.ts";
+import { isDecimal } from "./types.ts";
 
 // mulGroups caches the operand work for a known safe coefficient.
 // Zero means compute it from the exact bigint when multiplication needs it.
@@ -84,7 +89,7 @@ function stored(
     }
     const v = colAtNow(node, i, c);
     if (v?.kind === "null") return null;
-    if (v?.kind === "int") return v.int;
+    if (v?.kind === "int" || v?.kind === "host") return v.int;
     return v?.kind === "decimal" ? coefficient(v.dec) : undefined;
   };
 }
@@ -143,7 +148,7 @@ function column(
     return slot;
   }
   const t = inputs.types[c];
-  if (t?.kind !== "scalar" || t.host || (!t.fixedDec && !isInteger(t.scalar))) return null;
+  if (t?.kind !== "scalar" || (t.fixedDec ? t.host : !integerColumn(t))) return null;
   const scale = t.fixedDec?.scale ?? 0;
   if (scale < -38 || scale > maxScale) return null;
   // Keep the exact value read for integers outside the safe range.
@@ -253,7 +258,7 @@ export function bindDecimal(
     const slot = column(expr.index, inputs, ints, prior, ops);
     return slot && stage.intern(key, slot);
   }
-  if (expr.kind !== "arith" || expr.kreg || !isDecimal(expr.result)) return null;
+  if (expr.kind !== "arith" || expr.kreg?.usesHostTypes || !isDecimal(expr.result)) return null;
   const op = expr.op;
   if (op !== "add" && op !== "sub" && op !== "mul") return null;
   const left = bindDecimal(expr.lhs, inputs, ints, prior, ops, work, stage);

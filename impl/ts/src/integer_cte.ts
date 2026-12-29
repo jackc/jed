@@ -114,6 +114,9 @@ export function* integerBlocksSteps(
   sink: { plan: SelectPlan; filter: RExpr | null } | null,
   costs?: import("./typed_chain.ts").ChainCosts,
 ): Steps<IntegerBlocks | null> {
+  // Owned blocks presently export built-in values. Internal integer
+  // carriers may still feed projections that return built-in types.
+  if ((sink?.plan ?? plan).columnTypes.some((t) => t.kind === "host")) return null;
   const types = store.columnTypes();
   // With no inline sink the filter and column writers visit a range
   // separately. Bound their shared scratch as for the inline stage.

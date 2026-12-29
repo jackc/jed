@@ -29,7 +29,7 @@ func (p *typedExpressions) nativePredicate(e *rExpr, types []colType, env *evalE
 
 func (p *typedExpressions) bindBranch(e *rExpr, types []colType, env *evalEnv) *typedExpr {
 	boolResult := e.kind != reCast && e.result.isClass(layoutBool)
-	if e.caseDecimal || e.castElem != nil || e.kreg != nil || !boolResult && !e.result.IsInteger() && !e.result.IsFloat() {
+	if e.caseDecimal || e.castElem != nil || !boolResult && !e.result.IsInteger() && !e.result.IsFloat() {
 		return nil
 	}
 	layout, _ := e.result.layout()
@@ -49,6 +49,8 @@ func (p *typedExpressions) bindBranch(e *rExpr, types []colType, env *evalEnv) *
 					p.batch.columns[v.slot].nulls[i] = 255
 				}
 			}
+		} else if e.kind == reCast && e.kreg != nil {
+			v = p.bindValue(arg, types, env)
 		} else {
 			v = p.bind(arg, types, env)
 		}

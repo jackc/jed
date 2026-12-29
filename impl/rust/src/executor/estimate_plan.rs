@@ -960,7 +960,6 @@ impl Engine {
         if let RExpr::ScalarFunc {
             func: ScalarFunc::Length,
             args,
-            kreg: None,
             ..
         } = e
             && let [RExpr::Column(column)] = args.as_slice()

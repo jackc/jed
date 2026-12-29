@@ -119,7 +119,8 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	width := 8
 	if p.nativeKeys == nil && p.tuple == nil && p.text == nil {
 		width = p.wordWidth(&regions[p.key])
-		p.wordClass, p.wordKey = typedLayout(&p.types[p.key])
+		p.wordClass, p.wordKey = typedValueLayout(&p.types[p.key])
+		p.wordHost = p.types[p.key].Host
 	}
 	d := p.initDense()
 	d.prefix = len(groups)

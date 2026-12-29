@@ -24,11 +24,7 @@ impl Render {
         db: &Engine,
     ) -> Option<(Self, &'a RExpr, i64)> {
         let case = match key {
-            RExpr::Casing {
-                upper,
-                arg,
-                kreg: None,
-            } => {
+            RExpr::Casing { upper, arg, .. } => {
                 key = arg;
                 Some(*upper)
             }
@@ -42,7 +38,6 @@ impl Render {
             func: ScalarFunc::TextConcat,
             args,
             volatile: false,
-            kreg: None,
             ..
         } = key
         {
@@ -79,7 +74,7 @@ impl Render {
         else {
             return None;
         };
-        if !target.is_text() || rexpr_is_constant(inner) {
+        if !target.is_text() || rexpr_is_constant(inner) || integer_tag(inner, types).is_some() {
             return None;
         }
         if let Some(p) = WordProjection::bind(inner, types) {

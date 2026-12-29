@@ -89,7 +89,7 @@ module BenchCost
     result
   end
 
-  def collect(dir, source, data, budget, filter, resume)
+  def collect(dir, source, data, budget, filter, resume, paths: false)
     corpus = TomlRB.load_file("#{source}/benchmarks.toml")
     cases = corpus.fetch("bench")
     cases.select! { |b| b.fetch("engines", ["jed"]).include?("jed") && (filter.empty? || filter.include?(b["name"])) }
@@ -100,6 +100,7 @@ module BenchCost
     abort "cost manifest roundtrip" unless TomlRB.parse(sql) == corpus
     datasets = File.binread("#{source}/datasets.toml")
     metadata = {"suite" => "cost", "profile_version" => PROFILE_VERSION, "time_ms" => budget, "jed_limits" => BenchRun.limits(true, "512")}
+    metadata["capture_paths"] = true if paths
     run = BenchRun.new(dir, metadata, sql, datasets, cases, resume: resume && File.exist?("#{dir}/run.json"))
     probes = cases.map { |b| probe(b) }
     programs = probes.to_h { |b| [b.fetch("name"), b] }
@@ -119,7 +120,8 @@ module BenchCost
       next if saved.size == cases.size
       warn "Profiling #{driver.key} (#{cases.size - saved.size} cases)"
       cmd = [*driver.command, path, data, File::NULL]
-      abort "cost probe failed" unless system(run.driver_env(driver, saved).merge("JED_BENCH_INSTRUMENTATION" => "plan"), *cmd, out: [file, "a"])
+      mode = paths ? "plan_paths" : "plan"
+      abort "cost probe failed" unless system(run.driver_env(driver, saved).merge("JED_BENCH_INSTRUMENTATION" => mode), *cmd, out: [file, "a"])
       abort "incomplete profile" unless profile(file, programs).size == cases.size
     end
     run.finish(DRIVERS)

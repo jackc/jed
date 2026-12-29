@@ -121,7 +121,7 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 		}
 	case reIsNull, reCompare, reLike:
 		if e.kind == reCompare && (decimalInput(e.lhs, types) || decimalInput(e.rhs, types)) {
-			if e.collation != nil || e.kreg != nil {
+			if e.collation != nil {
 				return nil
 			}
 			left, right := program.decimalOperand(e.lhs, types, env), program.decimalOperand(e.rhs, types, env)
@@ -136,7 +136,7 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			break
 		}
 		if e.kind == reCompare && (computedText(e.lhs) || computedText(e.rhs)) {
-			if e.collation != nil || e.kreg != nil {
+			if e.collation != nil {
 				return nil
 			}
 			l, r := program.bindText(e.lhs, types, env), program.bindText(e.rhs, types, env)
@@ -150,7 +150,7 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			break
 		}
 		if e.kind == reLike && computedText(e.lhs) {
-			if e.collation != nil || e.insensitive || e.kreg != nil {
+			if e.collation != nil || e.insensitive {
 				return nil
 			}
 			a := compilePrefixAtom(e, -1, env)
@@ -164,7 +164,7 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			break
 		}
 		if program.nativeInputs {
-			if e.collation != nil || e.kreg != nil {
+			if e.collation != nil {
 				return nil
 			}
 			if p.bindComputed(program, e, types, env) {

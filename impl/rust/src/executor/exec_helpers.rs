@@ -1613,22 +1613,15 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: D
         && let DirectReads::Bodies(metadata) = direct
     {
         match e {
-            RExpr::ScalarFunc {
-                func,
-                args,
-                kreg: None,
-                ..
-            } if let [RExpr::Column(c)] = args.as_slice()
-                && metadata(*c, Some(*func)) =>
+            RExpr::ScalarFunc { func, args, .. }
+                if let [RExpr::Column(c)] = args.as_slice()
+                    && metadata(*c, Some(*func)) =>
             {
                 return;
             }
-            RExpr::IsNull {
-                operand,
-                kreg: None,
-                ..
-            } if let RExpr::Column(c) = operand.as_ref()
-                && metadata(*c, None) =>
+            RExpr::IsNull { operand, .. }
+                if let RExpr::Column(c) = operand.as_ref()
+                    && metadata(*c, None) =>
             {
                 return;
             }

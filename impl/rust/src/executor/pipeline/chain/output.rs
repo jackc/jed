@@ -14,6 +14,7 @@ enum Column {
     // An uncommon MIN/MAX layout must still reach ordinary emission.
     Other(Vec<Value>),
     Integer(Vec<Option<i64>>),
+    HostInteger(HostEntry, Vec<Option<i64>>),
     Text(Vec<Option<String>>),
     Bytes(tuple::ByteColumn),
     Numeric(Vec<Option<Decimal>>),
@@ -81,6 +82,7 @@ impl Column {
             Self::Double(v) => v[i].map_or(Value::Null, Value::Float64),
             Self::Other(v) => std::mem::replace(&mut v[i], Value::Null),
             Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
+            Self::HostInteger(tag, v) => v[i].map_or(Value::Null, |x| host_int_value_of(tag, x)),
             Self::Fixed(slot, v) => slot.value(v[i]),
             Self::Text(v) => v[i].take().map_or(Value::Null, Value::Text),
             Self::Bytes(v) => v.values[i].take().map_or(Value::Null, |body| {
@@ -98,6 +100,7 @@ impl Column {
             Self::Double(v) => v[i].map_or(Value::Null, Value::Float64),
             Self::Other(v) => v[i].clone(),
             Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
+            Self::HostInteger(tag, v) => v[i].map_or(Value::Null, |x| host_int_value_of(tag, x)),
             Self::Fixed(slot, v) => slot.value(v[i]),
             Self::Text(v) => v[i].clone().map_or(Value::Null, Value::Text),
             Self::Bytes(v) => v.values[i].as_ref().map_or(Value::Null, |body| {
@@ -113,7 +116,8 @@ impl Column {
             | Self::Boolean(_)
             | Self::Single(_)
             | Self::Double(_)
-            | Self::Integer(_) => 0,
+            | Self::Integer(_)
+            | Self::HostInteger(..) => 0,
             Self::Other(v) => crate::memsize::payload_bytes(&v[i]),
             Self::Text(v) => v[i].as_ref().map_or(0, |s| s.len() as i64),
             Self::Bytes(v) => v.payload(v.values[i].as_deref()),
@@ -137,7 +141,7 @@ impl Column {
             Self::Single(v) => move_kept(v, kept),
             Self::Double(v) => move_kept(v, kept),
             Self::Other(v) => move_kept(v, kept),
-            Self::Integer(v) => move_kept(v, kept),
+            Self::Integer(v) | Self::HostInteger(_, v) => move_kept(v, kept),
             Self::Text(v) => move_kept(v, kept),
             Self::Bytes(v) => move_kept(&mut v.values, kept),
             Self::Numeric(v) => move_kept(v, kept),
@@ -151,7 +155,8 @@ impl Column {
             | Self::Boolean(_)
             | Self::Single(_)
             | Self::Double(_)
-            | Self::Integer(_) => 0,
+            | Self::Integer(_)
+            | Self::HostInteger(..) => 0,
             Self::Other(v) => v.iter().map(crate::memsize::payload_bytes).sum(),
             Self::Text(v) => v.iter().flatten().map(|s| s.len() as i64).sum(),
             Self::Bytes(v) if v.variable_payload => {
@@ -178,7 +183,7 @@ impl Column {
                 crate::value::total_cmp_f64(*x, *y)
             }),
             Self::Other(_) => unreachable!("ordinary emission"),
-            Self::Integer(v) => compare(&v[a], &v[b], key, i64::cmp),
+            Self::Integer(v) | Self::HostInteger(_, v) => compare(&v[a], &v[b], key, i64::cmp),
             Self::Text(v) => compare(&v[a], &v[b], key, String::cmp),
             Self::Bytes(v) => compare(&v.values[a], &v.values[b], key, Ord::cmp),
             Self::Fixed(_, v) => compare(&v[a], &v[b], key, i128::cmp),
@@ -221,6 +226,7 @@ pub(super) fn finalize(
     mut folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
     floats: Vec<floats::Input>,
+    integer_tags: Vec<(usize, HostEntry)>,
     plan: &SelectPlan,
     meter: &mut Meter,
 ) -> Result<Option<GroupOutput>> {
@@ -339,6 +345,12 @@ pub(super) fn finalize(
                 _ => unreachable!("bound aggregate layout"),
             }
         }
+    }
+    for (c, tag) in integer_tags {
+        let Column::Integer(values) = &mut cols[c] else {
+            unreachable!("bound integer result")
+        };
+        cols[c] = Column::HostInteger(tag, std::mem::take(values));
     }
     Ok(Some(GroupOutput { cols, n }))
 }

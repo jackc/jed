@@ -50,7 +50,7 @@ impl Predicate {
                 lhs,
                 rhs,
                 collation: None,
-                kreg: None,
+                ..
             } => {
                 let (c, op_col, value) = match (&**lhs, &**rhs) {
                     (RExpr::Column(c), k) => (*c, *op, constant(k, params)?),
@@ -70,7 +70,7 @@ impl Predicate {
                 rhs,
                 negated,
                 insensitive: false,
-                kreg: None,
+                ..
             } => {
                 let RExpr::Column(c) = **lhs else { return None };
                 let prefix = like_prefix(constant(rhs, params)?)?;

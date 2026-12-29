@@ -1,0 +1,211 @@
+# Exact engine kernels over built-in and host carriers. The layouts
+# registrations and LANGUAGE internal names are Jed-specific.
+# requires: host.types, host.operators, host.engine_kernels, host.aggregates, host.engine_aggregates, ddl.create_table, ddl.create_function, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.limit, error.overflow_trap, query.group_by, query.group_by_expr, query.aggregates, query.aggregate_filter, query.derived_table, query.table_alias, expr.arithmetic, expr.case, expr.text_concat, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.text, types.bytea, types.decimal, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+# load-extension: layouts
+
+statement ok
+CREATE TABLE pairs(id i32 PRIMARY KEY, g i32, v i64, o ord64)
+
+statement ok
+INSERT INTO pairs SELECT g,g%4,(g%4)::i64,ord64((g%4)::i64) FROM generate_series(1,512) g
+
+statement ok
+INSERT INTO pairs VALUES (513,4,NULL,NULL),(514,5,9007199254740993,'#9007199254740993'),(515,5,-9007199254740993,'#-9007199254740993')
+
+# A common carrier may be shared internally. The nominal key and
+# extremum still have the extension's type and text representation.
+# max_cost: 30000
+# max_query_memory_bytes: 131072
+query TTIT nosort
+SELECT ord_plus(o,o),kmin(o),count(*),ksum(ord_plus(ord_from_sum(v,v),o)) FROM pairs GROUP BY ord_plus(o,o) ORDER BY ord_plus(o,o)
+----
+#-18014398509481986
+#-9007199254740993
+1
+-27021597764222979
+#0
+#0
+128
+0
+#2
+#1
+128
+384
+#4
+#2
+128
+768
+#6
+#3
+128
+1152
+#18014398509481986
+#9007199254740993
+1
+27021597764222979
+NULL
+NULL
+1
+NULL
+
+# Fused sums, NULL inputs and an exact decimal prefix across signed values.
+# max_cost: 30000
+query ITTTT nosort
+SELECT g,sum(v+v),sum(i64_plus(v,v)),ksum(o+o),ksum(ord_from_sum(v,v)) FROM pairs GROUP BY g ORDER BY g
+----
+0
+0
+0
+0
+0
+1
+256
+256
+256
+256
+2
+512
+512
+512
+512
+3
+768
+768
+768
+768
+4
+NULL
+NULL
+NULL
+NULL
+5
+0
+0
+0
+0
+
+# Reuse the registered result as a key after crossing a derived table.
+# max_cost: 20000
+query TIT nosort
+SELECT k,count(*),ksum(k) FROM (SELECT ord_from_sum(v,v) AS k FROM pairs WHERE g<2) d GROUP BY k ORDER BY k
+----
+#0
+128
+0
+#2
+128
+256
+
+# Project keys and extrema from a dense integer group table.
+statement ok
+CREATE TABLE many(id i32 PRIMARY KEY, o ord64)
+
+statement ok
+INSERT INTO many SELECT g,ord64((g%512)::i64) FROM generate_series(1,1024) g
+
+# max_cost: 40000
+query TTI nosort
+SELECT ord_plus(o,o),kmin(o),count(*) FROM many GROUP BY ord_plus(o,o) ORDER BY ord_plus(o,o) DESC LIMIT 2
+----
+#1022
+#511
+2
+#1020
+#510
+2
+
+# A primary key can be absent from the leaf's ordinary value regions.
+statement ok
+CREATE TABLE keyed(o ord64 PRIMARY KEY, g i32)
+
+statement ok
+INSERT INTO keyed SELECT ord64((g-257)::i64),g%2 FROM generate_series(1,512) g
+
+# max_cost: 30000
+query ITTT nosort
+SELECT g,kmin(o),kmin(ord_plus(o,o)),ksum(o) FROM keyed GROUP BY g ORDER BY g
+----
+0
+#-255
+#-510
+0
+1
+#-256
+#-512
+-256
+
+# max_cost: 30000
+query ITT nosort
+SELECT count(*),kmin(o),ksum(o) FROM keyed WHERE ord_plus(o,o) >= '#504'::ord64
+----
+4
+#252
+1014
+
+statement ok
+CREATE TABLE traps(id i32 PRIMARY KEY, v i64, o ord64, p ord16)
+
+statement ok
+INSERT INTO traps SELECT g,1::i64,'#1'::ord64,'#1'::ord16 FROM generate_series(1,320) g
+
+statement ok
+INSERT INTO traps VALUES (321,9223372036854775807,'#9223372036854775807','#32767'),(322,NULL,NULL,NULL)
+
+# A discarded row must never overflow in an aggregate operand.
+# max_cost: 12000
+query TTT nosort
+SELECT sum(i64_plus(v,v)),ksum(ord_from_sum(v,v)),ksum(o+o) FROM traps WHERE id<>321
+----
+640
+640
+640
+
+statement error 22003 value out of range for type i64
+SELECT sum(i64_plus(v,v)) FROM traps
+
+statement error 22003 value out of range for type ord64
+SELECT ksum(ord_from_sum(v,v)) FROM traps
+
+statement error 22003 value out of range for type ord64
+SELECT count(*) FROM traps GROUP BY ord_plus(o,o)
+
+statement error 22003 value out of range for type ord16
+SELECT count(*) FROM traps GROUP BY ord16_plus(p,p)
+
+# Direct stored lengths and aliases of the same operation. A computed
+# input must still be evaluated. Include empty, NULL and compressed data.
+statement ok
+CREATE FUNCTION chars(text) RETURNS i32 LANGUAGE internal AS 'text_length'
+
+statement ok
+CREATE FUNCTION octets(text) RETURNS i32 LANGUAGE internal AS 'text_octet_length'
+
+statement ok
+CREATE FUNCTION bits(text) RETURNS i32 LANGUAGE internal AS 'text_bit_length'
+
+statement ok
+CREATE FUNCTION binary_count(bytea) RETURNS i32 LANGUAGE internal AS 'bytea_length'
+
+statement ok
+CREATE TABLE strings(id i32 PRIMARY KEY, s text, b bytea)
+
+statement ok
+INSERT INTO strings VALUES (1,NULL,NULL),(2,'','\x'),(3,'é😀','\x00ff'),(4,repeat('漢🙂',2048),repeat('a',8192)::bytea)
+
+# max_cost: 100000
+query IIIIII nosort
+SELECT sum(chars(s)),sum(octets(s)),sum(bits(s)),sum(binary_count(b)),sum(chars(s||'é')),sum(octets(s||'é')) FROM strings
+----
+4098
+14342
+114736
+8194
+4101
+14348
+
+# max_cost: 100000
+query II nosort
+SELECT sum(chars(s)),sum(bits(s)) FROM strings WHERE octets(s)>6
+----
+4096
+114688

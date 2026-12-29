@@ -134,19 +134,38 @@ function readInteger(node: PNode, i: number, c: number): number {
   if (!Number.isNaN(slot)) return slot;
   const v = colAtNow(node, i, c);
   if (v?.kind === "null") return NULL_INTEGER;
-  if (v?.kind !== "int") return Number.NaN;
+  if (v?.kind !== "int" && (v?.kind !== "host" || v.int === undefined)) return Number.NaN;
   const n = Number(v.int);
   return Number.isSafeInteger(n) ? n : Number.NaN;
 }
 
+// A registered integer's stored width can differ from its declared
+// class. Read the use's scalar, leaving nominal tags at value boundaries.
+export function integerColumn(t: ColType | undefined): boolean {
+  return (
+    t?.kind === "scalar" &&
+    !t.fixedDec &&
+    isInteger(t.scalar) &&
+    (!t.host ||
+      (t.host.isInt &&
+        !t.host.isPreloaded &&
+        t.host.comparable &&
+        !t.host.customKey &&
+        !t.host.storedValid))
+  );
+}
+
+export function integerConstant(expr: RExpr): number | null {
+  const x =
+    expr.kind === "constInt" ? expr.value : expr.kind === "constHost" ? expr.value.int : undefined;
+  if (x === undefined) return null;
+  const n = Number(x);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 function integerAtom(expr: RExpr, types: ColType[]) {
-  if (expr.kind === "constInt") {
-    const n = Number(expr.value);
-    return Number.isSafeInteger(n) ? n : null;
-  }
-  if (expr.kind !== "column") return null;
-  const t = types[expr.index];
-  return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar) ? expr : null;
+  if (expr.kind !== "column") return integerConstant(expr);
+  return integerColumn(types[expr.index]) ? expr : null;
 }
 
 type Sources = Pick<IntegerInputs, "types" | "column">;
@@ -173,10 +192,9 @@ export function integerPredicate(expr: RExpr) {
 }
 
 export function integerComparison(expr: RExpr) {
-  if (expr.kind !== "compare" || expr.collation !== null || expr.rhs.kind !== "constInt")
-    return null;
-  const k = Number(expr.rhs.value);
-  if (!Number.isSafeInteger(k)) return null;
+  if (expr.kind !== "compare" || expr.collation !== null) return null;
+  const k = integerConstant(expr.rhs);
+  if (k === null) return null;
   const op = expr.op;
   return { lhs: expr.lhs, cost: operatorCost(op), test: integerTest(op, k), op, k };
 }
@@ -207,7 +225,6 @@ export function integerOp(expr: RExpr, conditional = false) {
   if (expr.kind !== "arith") return { lhs: expr, rhs: null, cost: 0n, apply: null };
   const { op, lhs, rhs, result } = expr;
   if (
-    expr.kreg ||
     !isInteger(result) ||
     (op !== "mul" &&
       op !== "add" &&

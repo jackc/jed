@@ -4,7 +4,7 @@ import { chargeOrderInput } from "./key_meter.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
 import { executionStopped, type Meter, type StateCharge } from "./cost.ts";
 import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
-import { hostValueOf, type HostTypeEntry } from "./host_type.ts";
+import { hostValueOf, intEntryValue, type HostTypeEntry } from "./host_type.ts";
 import { Decimal } from "./decimal.ts";
 import { decimalPayload } from "./pipeline_decimal.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
@@ -42,7 +42,7 @@ import {
 type Column = {
   payload: number;
 } & (
-  | { kind: "integer"; values: Float64Array }
+  | { kind: "integer"; values: Float64Array; host?: HostTypeEntry }
   | { kind: "wide"; values: bigint[] }
   | { kind: "fixed"; values: (bigint | undefined)[]; scale: number }
   | { kind: "bool"; values: boolean[] }
@@ -82,7 +82,7 @@ export function* finalizeGroups(
         columns.push({ kind: "bool", values: fold.values.map(Boolean), payload: 0 });
       else columns.push({ kind: fold.word.kind, values: fold.values, payload: 0 });
     } else if (fold.kind === "integer")
-      columns.push({ kind: "integer", values: fold.values, payload: 0 });
+      columns.push({ kind: "integer", values: fold.values, payload: 0, host: fold.host });
     else if (fold.kind === "extremum")
       columns.push({
         kind: "fixed",
@@ -132,7 +132,8 @@ export function* finalizeGroups(
 function read(col: Column, i: number): Value {
   if (col.kind === "integer") {
     const n = col.values[i]!;
-    return n === NULL_INTEGER ? nullValue() : intValue(BigInt(n));
+    if (n === NULL_INTEGER) return nullValue();
+    return col.host ? intEntryValue(col.host, BigInt(n)) : intValue(BigInt(n));
   }
   if (col.kind === "text") {
     const w = col.values[i];

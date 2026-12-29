@@ -60,19 +60,17 @@ impl Test {
         let mut child =
             |e: &RExpr, q| Self::compile(e, types, text, fixed, q, depth - 1).map(Box::new);
         match expr {
-            RExpr::And(l, r, None) if qual => Some(Self::And(child(l, true)?, child(r, true)?)),
-            RExpr::Or(l, r, None) => Some(Self::Or(child(l, false)?, child(r, false)?)),
+            RExpr::And(l, r, _) if qual => Some(Self::And(child(l, true)?, child(r, true)?)),
+            RExpr::Or(l, r, _) => Some(Self::Or(child(l, false)?, child(r, false)?)),
             RExpr::IsNull {
-                operand,
-                negated,
-                kreg: None,
+                operand, negated, ..
             } => Some(Self::Null(col(operand)?, *negated)),
             RExpr::Like {
                 lhs,
                 rhs,
                 negated,
                 insensitive: false,
-                kreg: None,
+                ..
             } => {
                 let RExpr::ConstText(s) = &**rhs else {
                     return None;
@@ -88,7 +86,7 @@ impl Test {
                 lhs,
                 rhs,
                 collation: None,
-                kreg: None,
+                ..
             } if col(lhs).is_some() => {
                 let RExpr::ConstText(s) = &**rhs else {
                     return None;
@@ -100,7 +98,7 @@ impl Test {
                 lhs,
                 rhs,
                 collation: None,
-                kreg: None,
+                ..
             } => {
                 if let Some((lhs, cmp)) = IntegerPredicate::comparison(expr)
                     && let Some(p) = IntegerProjection::bind(lhs, types)

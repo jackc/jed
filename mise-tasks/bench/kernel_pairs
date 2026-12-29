@@ -1,0 +1,90 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Compare built-in and registered engine kernels with cost limits and native profiles"
+#MISE depends=["bench:workloads:build"]
+#USAGE flag "--time-ms <ms>" help="Target per query and core (default 100)"
+#USAGE flag "--resume <dir>" help="Resume a saved kernel comparison"
+
+require_relative "../../scripts/lib/bench_paths"
+require "tmpdir"
+
+# Same table and 64 groups as the hash-key audit. Inputs v and o hold
+# identical integers. The aggregate casts let the drivers checksum i64s.
+setup = [
+  "CREATE TABLE s(id i32 PRIMARY KEY, k i32 NOT NULL, v i64 NOT NULL, a inet NOT NULL, " \
+  "c cidr NOT NULL, o ord64 NOT NULL, t text NOT NULL, b bytea NOT NULL)",
+  "INSERT INTO s SELECT g, g%64, (g%64)::i64, ('10.'||(g%64)::text||'.0.7')::inet, " \
+  "('10.'||(g%64)::text||'.0.0/16')::cidr, ord64((g%64)::i64), (g%64)::text, " \
+  "((g%64)::text)::bytea FROM generate_series(1,4096) g",
+  "CREATE FUNCTION add32(i32,i32) RETURNS i32 LANGUAGE internal AS 'int32_add'",
+  "CREATE FUNCTION chars(text) RETURNS i32 LANGUAGE internal AS 'text_length'"
+]
+families = {
+  "sum" => ["sum(v)::i64", "ksum(o)::i64"],
+  "group" => ["k,sum(v)::i64 FROM s GROUP BY k", "k,ksum(o)::i64 FROM s GROUP BY k"],
+  "add" => ["sum(v+v)::i64", "sum(i64_plus(v,v))::i64", "ksum(ord_plus(o,o))::i64"],
+  "group_add" => ["k,sum(v+v)::i64 FROM s GROUP BY k", "k,sum(i64_plus(v,v))::i64 FROM s GROUP BY k",
+                  "k,ksum(ord_plus(o,o))::i64 FROM s GROUP BY k", "k,ksum(ord_from_sum(v,v))::i64 FROM s GROUP BY k"],
+  "group_i32" => ["k,sum(k+k) FROM s GROUP BY k", "k,sum(add32(k,k)) FROM s GROUP BY k"],
+  "group_key" => ["sum(k) FROM s GROUP BY v+v", "sum(k) FROM s GROUP BY i64_plus(v,v)", "sum(k) FROM s GROUP BY ord_plus(o,o)"],
+  "filter" => ["sum(k) FROM s WHERE v+v>=64", "sum(k) FROM s WHERE i64_plus(v,v)>=64"],
+  "nested" => ["sum((v+v)+v)::i64", "sum(i64_plus(i64_plus(v,v),v))::i64", "ksum(ord_plus(ord_plus(o,o),o))::i64"],
+  "minimum" => ["k,min(v) FROM s GROUP BY k", "k,kmin(v) FROM s GROUP BY k"],
+  "length" => ["sum(length(t))", "sum(chars(t))"]
+}
+cases = families.flat_map do |family, variants|
+  variants.each_with_index.map do |expr, i|
+    sql = "SELECT #{expr}"
+    sql += " FROM s" unless expr.include?(" FROM ")
+    {"name" => "kernel_#{family}_#{i}", "kind" => "query", "dataset" => "scratch",
+     "seed" => 30, "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
+     "expect_rows_per_iter" => sql.include?("GROUP BY") ? 64 : 1, "setup_sql" => setup, "sql" => sql}
+  end
+end
+
+resume = ENV["usage_resume"]
+abort "resume restores the time target" if resume && ENV["usage_time_ms"]
+dir = resume || "bench/results/kernel-pairs-#{Tasks.stamp}"
+ms = resume ? BenchRun.saved(dir, "cost").fetch("time_ms") : BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
+ENV["JED_BENCH_KEY_EXTENSIONS"] = "1"
+BenchRun.lock do
+  Dir.mktmpdir("kernel-pairs-", "bench/data") do |source|
+    FileUtils.cp("bench/corpus/datasets.toml", source)
+    BenchRun.write("#{source}/benchmarks.toml", TomlRB.dump({"schema_version" => 1, "bench" => cases}))
+    BenchCost.collect(dir, source, "bench/data", ms, [], resume, paths: true)
+  end
+  rows = BenchResults.load_dir(dir)
+  profiles = nil
+  paths = BenchCost::DRIVERS.to_h do |driver|
+    file = "#{dir}/profiles/#{driver.key}.jsonl"
+    data = File.foreach(file).to_h { |line| JSON.parse(line).take(2) }
+    profiles ||= data
+    abort "kernel profile mismatch #{driver.lang}" unless data == profiles
+    [driver.lang, BenchPaths.verify(file, "plan_paths", profiles)]
+  end
+  report = [%w[case core us estimate cost paths sql]]
+  families.each do |family, variants|
+    control = "kernel_#{family}_0"
+    expected = profiles.fetch(control).map { |node| node[1..3] } # estimated rows, estimate, actual
+    checksum = nil
+    variants.each_index do |i|
+      name = "kernel_#{family}_#{i}"
+      abort "#{name} estimates or costs differ from #{control}" unless profiles.fetch(name).map { |node| node[1..3] } == expected
+      sql = cases.find { |c| c["name"] == name }.fetch("sql")
+      rows.select { |r| r["bench"] == name }.each do |r|
+        checksum ||= r["checksum"]
+        abort "#{name} answer mismatch" unless r["checksum"] == checksum
+        samples = paths.fetch(r["lang"])
+        _, cost, events = samples.fetch(name).first
+        labels = events.map(&:first)
+        unless labels.sort == samples.fetch(control).first.last.map(&:first).sort
+          abort "#{name} paths differ from #{control} on #{r["lang"]}"
+        end
+        report << [name, r["lang"], format("%.2f", r["ns_per_op"] / 1000.0), expected.first[1], cost, labels.join(" "), sql]
+      end
+    end
+  end
+  lines = report.map { |row| row.join("\t") }
+  BenchRun.write("#{dir}/report.tsv", lines.join("\n") + "\n")
+  puts lines
+end

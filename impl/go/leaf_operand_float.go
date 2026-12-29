@@ -26,7 +26,7 @@ type floatOperandPair struct {
 }
 
 func (b *operandBatch) bindFloatPair(e *rExpr, out *batchColumn, inputs map[floatInputKey]*floatOperandInput, env *evalEnv) (int64, bool) {
-	if e.kind != reArith || e.kreg != nil || (e.op != opAdd && e.op != opSub && e.op != opMul && e.op != opDiv) {
+	if e.kind != reArith || (e.op != opAdd && e.op != opSub && e.op != opMul && e.op != opDiv) {
 		return 0, false
 	}
 	// Bind constants per execution. Validate both arguments before adding
