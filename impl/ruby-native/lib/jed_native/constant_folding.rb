@@ -10,6 +10,8 @@ module JedNative
   module ConstantFolding
     FOLD_COST_LIMIT = 10_000
     FOLD_SCALARS = %w[i16 i32 i64 decimal f32 f64 boolean text bytea uuid date timestamp interval].freeze
+    # A bpchar constant is an operand, though no fold produces one.
+    FOLD_OPERANDS = (FOLD_SCALARS + %w[bpchar]).freeze
     # Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
     FOLD_CLOCK_TARGETS = %w[date timestamp interval].freeze
     FOLD_LIKE = ['like', 'ilike', 'not like', 'not ilike'].freeze
@@ -196,7 +198,7 @@ module JedNative
       name = expression.value
       return false if expression.extra&.dig(:over) || expression.extra&.dig(:filter_expr) || expression.extra&.dig(:array_operator)
       return false if name.start_with?('regexp_') || %w[similar_to_escape timezone extract nullif].include?(name)
-      return true if %w[div gcd lcm width_bucket num_nulls num_nonnulls].include?(name)
+      return true if %w[mod div gcd lcm width_bucket num_nulls num_nonnulls].include?(name)
       return expression.args.none? { |a| a.type == 'timestamptz' } if name == 'date_trunc'
       rows = FunctionCatalog::VOLATILITY[name]
       return false unless rows
@@ -238,7 +240,7 @@ module JedNative
     # never a plan-time constant (planner.md §3.7).
     def fold_constant?(expression)
       expression.is_a?(Expression) && expression.kind == :literal && !expression.extra&.dig(:subquery_origin) &&
-        fold_value?(expression.value, expression.type)
+        (FOLD_OPERANDS.include?(expression.type) || fold_value?(expression.value, expression.type))
     end
 
     def fold_value?(value, type)

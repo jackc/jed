@@ -4,6 +4,9 @@ module JedNative
   module Resolution
     COMPARISONS = %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from].freeze
     FLOAT_OPERATORS = (COMPARISONS + %w[+ - * / % ^]).freeze
+    # A NULL literal cast to one of these is the typed NULL itself. A numeric or
+    # boolean cast of it stays a cast, which constant folding may still fold.
+    NULL_LITERAL_TYPES = %w[text bpchar bytea uuid json jsonb jsonpath date time timestamp timestamptz interval].freeze
     # Numeric and boolean targets keep a run-time cast node over the typed
     # parameter; these targets type the parameter with no node (api.md §5).
     PARAMETER_CAST_TYPES = %w[text bytea uuid json jsonb date time timestamp timestamptz interval].freeze
@@ -42,8 +45,11 @@ module JedNative
         # An array cast with the same element type is the identity (array.md
         # §7), including a constructor whose elements already have that type.
         return arg if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
-        if arg.kind == :literal && arg.value.nil? && (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || @types.key?(expression.type))
-          return Expression.new(kind: :literal, type: expression.type, value: nil)
+        if arg.kind == :literal && arg.value.nil? &&
+           (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || @types.key?(expression.type) || NULL_LITERAL_TYPES.include?(expression.type))
+          typed = Expression.new(kind: :literal, type: expression.type, value: nil)
+          return typed unless temporal_precision_cast?(expression)
+          expression.args = [arg = typed]
         end
         if expression.type == 'jsonpath' && arg.kind == :cast && arg.args.first.kind == :literal && arg.args.first.value.nil?
           expression.args = [arg.args.first]
@@ -59,10 +65,16 @@ module JedNative
           cast_value(@params[arg.value], expression.type)
           return Expression.new(kind: :param, type: expression.type, value: arg.value, extra: { context_type: true, explicit_cast: true })
         end
-        if arg.kind == :literal && arg.value.is_a?(String) && (expression.type != 'jsonpath' || node[:expr][:kind] == :literal)
+        # Only the string literal itself reads as the target here. A cast of a
+        # cast is an ordinary cast, which constant folding may still fold.
+        if arg.kind == :literal && arg.value.is_a?(String) && node[:expr][:kind] != :cast && (expression.type != 'jsonpath' || node[:expr][:kind] == :literal)
           value = cast_value(arg.value, expression.type, source_type: arg.type)
           value = explicit_modifier(value, expression.type, expression.extra[:type_mod])
           return Expression.new(kind: :literal, type: expression.type, value: value)
+        end
+        # A precision applies after the conversion, as its own charged step.
+        if temporal_precision_cast?(expression) && arg.type != expression.type
+          expression.args = [Expression.new(kind: :cast, type: expression.type, args: [arg])]
         end
       when :binary
         left, right = expression.args
@@ -220,6 +232,10 @@ module JedNative
 
     # Missing scalar and element casts fail while resolving, including on
     # an empty table. The unsupported PostgreSQL pairs retain 0A000.
+    def temporal_precision_cast?(expression)
+      !!expression.extra&.dig(:type_mod) && %w[time timestamp timestamptz].include?(expression.type)
+    end
+
     def validate_explicit_cast(arg, target)
       source = arg.type
       return if source == target || %w[unknown null record].include?(source) || arg.kind == :param

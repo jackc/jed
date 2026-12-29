@@ -197,9 +197,10 @@ module JedNative
         raise Error.new('22P02', 'malformed range literal') unless parts.length == 2 && ['[', '('].include?(value[0]) && [']', ')'].include?(value[-1])
         return RangeValue.new(*parts.map { |part| cast_value(part, 'timestamptz') }, value[0] + value[-1], element_type: 'timestamptz')
       elsif type == 'timestamptz' && value.is_a?(String)
-        explicit = /(?:Z|UTC|[+-]\d{1,2}(?::?\d{2})?(?::?\d{2})?)(?:\s+(?:BC|AD))?\s*\z/i.match?(value) && /[T ]\d{1,2}:\d{2}/.match?(value)
-        parsed = TimestampValue.parse(value, zoned: true)
-        return parsed if explicit || parsed.micros.is_a?(Float)
+        return TimestampValue.parse(value, zoned: true) if %w[infinity +infinity -infinity].include?(value.strip.downcase)
+        text = DatetimeText.new(value, 'timestamptz')
+        parsed = TimestampValue.parse(text, zoned: true)
+        return parsed if text.offset
         charge_checked if source_type == 'text' && !@timezone_literal
         return TimestampValue.new(local_to_instant(parsed.micros), zoned: true)
       elsif type == 'timestamptz' && value.is_a?(DateValue)

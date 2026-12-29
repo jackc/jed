@@ -154,6 +154,35 @@ module JedNative
 
   # Proleptic Gregorian dates, with days counted from the Unix civil epoch.
   # The algorithms use only integer arithmetic, including dates before 1 AD.
+  # The shared text form of a date, a timestamp and a timestamptz (timestamp.md
+  # §3): a date, an optional time, an optional offset and a trailing era.
+  class DatetimeText
+    FORM = /\A\s*(\d+)-(\d+)-(\d+)(?:[ T](\d+):(\d+)(?::(\d+)(\.\d+)?)?)?(?:(Z)|([+-])(\d+)(?::(\d+)(?::(\d+))?)?)?(?:\s+(BC|AD))?\s*\z/i
+    attr_reader :date, :time_micros, :offset
+
+    # offset is the seconds east of UTC the text names, or nil when it names none.
+    def initialize(text, type)
+      m = FORM.match(text)
+      raise Error.new('22007', "invalid input syntax for type #{type}") unless m
+      year = m[1].to_i
+      raise Error.new('22008', 'year out of range') if year.zero? || year > 999_999 && type != 'date'
+      @date = DateValue.from_parts(m[13]&.casecmp?('BC') ? 1 - year : year, m[2].to_i, m[3].to_i)
+      hour, minute, second = m[4].to_i, m[5].to_i, m[6].to_i
+      fraction = m[7] ? Decimal.parse(m[7]) : nil
+      if hour > 24 || minute > 59 || second > 59 || hour == 24 && (minute != 0 || second != 0 || fraction && !fraction.round(6).zero?)
+        raise Error.new('22008', "#{type} time field out of range")
+      end
+      @time_micros = (hour * 3600 + minute * 60 + second) * 1_000_000 + (fraction ? fraction.round(6).coefficient : 0)
+      if m[8]
+        @offset = 0
+      elsif m[9]
+        hours, minutes, seconds = m[10].to_i, m[11].to_i, m[12].to_i
+        raise Error.new('22008', 'time zone offset out of range') if hours > 15 || minutes > 59 || seconds > 59
+        @offset = (hours * 3600 + minutes * 60 + seconds) * (m[9] == '-' ? -1 : 1)
+      end
+    end
+  end
+
   class DateValue
     include Comparable
     attr_reader :days
@@ -181,21 +210,7 @@ module JedNative
       source = text.to_s.strip
       return new(Float::INFINITY) if %w[infinity +infinity].include?(source.downcase)
       return new(-Float::INFINITY) if source.downcase == '-infinity'
-      m = /\A(?:(BC|AD)\s+)?(\d+)-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z|[+-]\d{1,2}(?::\d{2}(?::\d{2})?)?)?(?:\s+(BC|AD))?\z/i.match(source)
-      raise Error.new('22007', 'invalid input syntax for date') unless m
-      year = m[2].to_i
-      raise Error.new('22008', 'year zero is not supported') if year.zero?
-      year = 1 - year if (m[1] || m[10])&.upcase == 'BC'
-      hour, minute, second = m[5].to_i, m[6].to_i, m[7].to_i
-      fraction = m[8] && Decimal.parse(m[8])
-      if hour > 24 || minute > 59 || second > 59 || hour == 24 && (minute != 0 || second != 0 || fraction && !fraction.zero?)
-        raise Error.new('22008', 'date time field out of range')
-      end
-      if m[9] && m[9].upcase != 'Z'
-        hours, minutes, seconds = m[9][1..].split(':').map(&:to_i)
-        raise Error.new('22008', 'date offset out of range') if hours > 15 || (minutes || 0) > 59 || (seconds || 0) > 59
-      end
-      from_parts(year, m[3].to_i, m[4].to_i)
+      DatetimeText.new(source, 'date').date
     end
     def parts
       z = @days + 719_468
@@ -230,20 +245,12 @@ module JedNative
     def self.parse(text, zoned: false)
       return new(text.micros, zoned: zoned) if text.is_a?(self)
       return new(text.days * DAY, zoned: zoned) if text.is_a?(DateValue)
-      special = text.to_s.strip.downcase
+      special = text.is_a?(String) ? text.strip.downcase : nil
       return new(special == '-infinity' ? -Float::INFINITY : Float::INFINITY, zoned: zoned) if %w[infinity +infinity -infinity].include?(special)
-      m = /\A\s*(\d+-\d+-\d+)(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z|[+-]\d{1,2}(?::?\d{2})?|UTC)?\s*(BC|AD)?\s*\z/i.match(text.to_s)
-      raise Error.new('22007', 'invalid input syntax for timestamp') unless m
-      date = DateValue.parse(m[1] + (m[7] ? ' ' + m[7] : ''))
-      hour, minute, second = m[2].to_i, m[3].to_i, m[4].to_i
-      raise Error.new('22008', 'timestamp field value out of range') if hour > 24 || minute > 59 || second > 59 || hour == 24 && (minute != 0 || second != 0 || m[5] && !Decimal.parse(m[5]).zero?)
-      fraction = m[5] ? Decimal.parse(m[5]).round(6).coefficient : 0
-      value = date.days * DAY + (hour * 3600 + minute * 60 + second) * 1_000_000 + fraction
-      if m[6] && (offset = /\A([+-])(\d{1,2})(?::?(\d{2}))?\z/.match(m[6]))
-        raise Error.new('22008', 'timestamp offset out of range') if offset[2].to_i > 15 || offset[3].to_i > 59
-        seconds = (offset[2].to_i * 60 + offset[3].to_i) * 60
-        value -= seconds * 1_000_000 * (offset[1] == '-' ? -1 : 1) if zoned
-      end
+      text = DatetimeText.new(text.to_s, zoned ? 'timestamptz' : 'timestamp') unless text.is_a?(DatetimeText)
+      value = text.date.days * DAY + text.time_micros
+      # A zoneless timestamp checks an offset and drops it.
+      value -= (text.offset || 0) * 1_000_000 if zoned
       raise Error.new('22008', 'timestamp out of range') unless value.between?(-(1 << 63) + 1, (1 << 63) - 2)
       new(value, zoned: zoned)
     end
