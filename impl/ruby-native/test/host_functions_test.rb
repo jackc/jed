@@ -22,7 +22,7 @@ module NativeHostFunctionTests
     env = env.register_function(name: 'twice', args: ['text'], returns: 'text') { |text| text + text }
     env = env.register_function(name: 'abs', args: ['i64'], returns: 'i64') { |_value| 99 }
     error('42723') { env.register_function(name: 'twice', args: ['i64'], returns: 'text') { 'x' } }
-    error('42704') { env.register_function(name: 'bad', args: ['i64[]'], returns: 'i64') { 1 } }
+    error('42704') { env.register_function(name: 'bad', args: ['missing[]'], returns: 'i64') { 1 } }
     error('22023') { env.register_function(name: 'bad', args: [], returns: 'i64', cost: -1) { 1 } }
     JedNative.memory(environment: env) do |core|
       s = core.session

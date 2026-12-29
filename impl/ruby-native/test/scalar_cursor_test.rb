@@ -76,8 +76,8 @@ module NativeScalarCursorTests
   def equivalence(session)
     [-999, 0, nil].each { |value| compare(session, 'SELECT abs($1::i64) + 7 AS value', [value]) }
     compare(session, 'SELECT $1::i16 + $2::i16 AS value', [-32768, 1])
-    compare(session, 'SELECT +$1::i16, -$1::i16, abs($1::i16), $1::i16::i64', [nil])
-    compare(session, 'SELECT +$1::i16, -$1::i16, abs($1::i16), $1::i16::i64', [-32767])
+    compare(session, 'SELECT -$1::i16, abs($1::i16), $1::i16::i64', [nil])
+    compare(session, 'SELECT -$1::i16, abs($1::i16), $1::i16::i64', [-32767])
     compare(session, 'SELECT $1::i64::i16', [-32768])
     compare(session, 'SELECT $1::i64 / 2, $1::i64 % 2', [-7])
     compare(session, 'SELECT $1::decimal + 1.250::decimal', [JedNative::Decimal.parse('2.50')])

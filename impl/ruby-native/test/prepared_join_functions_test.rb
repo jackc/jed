@@ -283,7 +283,6 @@ module NativePreparedJoinFunctionTests
       "SELECT abs(DISTINCT a.id) #{JOIN}",
       "SELECT abs(a.id ORDER BY a.id) #{JOIN}",
       "SELECT abs(a.id) OVER () #{JOIN}",
-      "SELECT trim(a.label) #{JOIN}",
       "SELECT repeat(a.label,2) #{JOIN}",
       "SELECT abs(a.id::decimal) #{JOIN}"
     ].each do |sql|

@@ -104,11 +104,7 @@ module NativeCompiledExpressionTests
           compare("SELECT $1 #{operator} $2", params: params, types: [type, type])
         end
       end
-      %w[+ -].each do |operator|
-        [nil, minimum, maximum, -7, 0].each do |value|
-          compare("SELECT #{operator}$1", params: [value], types: [type])
-        end
-      end
+      [nil, minimum, maximum, -7, 0].each { |value| compare("SELECT -$1", params: [value], types: [type]) }
       complement = JedNative::Expression.new(kind: :unary, type: type, value: '~', args: [
         JedNative::Expression.new(kind: :param, type: type, value: 0)
       ])

@@ -138,6 +138,8 @@ module JedNative
         return expression
       end
       expression = super
+      # A cast to the operand's own type is the operand, which keeps its label.
+      return expression if node[:kind] == :cast && expression.kind != :cast && expression.instance_variable_get(:@native_collation)
       if expression.kind == :binary && expression.value.include?('like') && !expression.args.all? { |arg| %w[text bpchar null unknown].include?(arg.type) }
         raise Error.new('42883', 'LIKE operands must be text')
       end
