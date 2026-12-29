@@ -101,6 +101,7 @@ module JedNative
               generation = compile(column[:generated], table_columns(t))
               t[:rows].each { |row| row << assign(evaluate(generation, row), column, generation) }
             else
+              record_default(column, column[:default]) if column[:default] && !identity && !serial
               default_node = column_default_node(column)
               # The DEFAULT folds at plan time like an INSERT's (planner.md §3.7).
               expression = default_node && fold_constants(compile(default_node, []))
@@ -211,9 +212,7 @@ module JedNative
             end
             case action[:kind]
             when :set_default
-              expression = compile(action[:expr], [])
-              assign(expression.value, column.merge(nullable: true, domain: nil), expression) if expression.kind == :literal
-              column[:default] = action[:expr]
+              record_default(column, action[:expr])
             when :drop_default then column.delete(:default)
             when :set_not_null
               scan.call
@@ -232,9 +231,7 @@ module JedNative
               retype = true
               expr = action[:using] ? compile(action[:using], table_columns(t)) : nil
               old_type = column[:type]
-              # A constant default is a stored value of the old type. ALTER converts it just like a row.
-              constant = constant_default?(column)
-              column[:default] = { kind: :literal, type: old_type, value: constant_default(column) } if constant
+              declared = column.dup
               column[:type] = Types.normalize(action[:type])
               column[:type_mod] = action[:type_mod]
               if action.key?(:domain)
@@ -246,7 +243,7 @@ module JedNative
               end
               validate_schema_foreign_types(t)
               retype_identity_sequence(column, old_type) if column[:identity]
-              retype_column_default(column, action, constant)
+              retype_column_default(column, declared, action)
               if column[:virtual]
                 # The slot stays NULL; reads evaluate under the new type (§6.4).
                 check_virtual_not_null(t, index)
@@ -303,31 +300,6 @@ module JedNative
     end
 
     private
-
-    # alter.md §2.4: an expression default that does not take the new type as it is becomes
-    # `cast ( old as type )`, rendered canonically; a constant default converts on read.
-    def retype_column_default(column, action, constant)
-      node = column[:default]
-      return unless node
-      if constant && column[:type_mod] && %w[text bpchar].include?(column[:type])
-        # The new length is checked when the default is used, so the literal stays an expression.
-        column[:default] = node.merge(deferred: true)
-      elsif constant && constant_default?(column)
-        cast = compile({ kind: :cast, expr: node, type: action[:type], type_mod: action[:type_mod], cast_syntax: true }, [])
-        column[:default] = { kind: :literal, type: column[:type], value: unmetered_storage_scope { evaluate(cast, []) } }
-      end
-      return if node[:kind] == :literal || node[:kind] == :unary && %w[+ -].include?(node[:op]) && node[:expr]&.dig(:kind) == :literal
-      # The retained expression must not truncate before the new column's
-      # assignment check. Only convert its base type here (alter.md §3.3).
-      checked_length = !action[:using] && column[:type_mod] && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
-      type = checked_length ? column[:type] : action[:type]
-      modifier = checked_length ? nil : action[:type_mod]
-      return if checked_length && compile(node, []).type == type
-      cast = { kind: :cast, expr: node, type: type, type_mod: modifier, cast_syntax: true,
-               type_text: checked_length ? type : action[:type_text] || SQLRender.type_name(type, modifier) }
-      compile(cast, [])
-      column[:default] = cast
-    end
 
     def validate_alter_constraints(table, constraints)
       columns = table_columns(table)

@@ -1,0 +1,83 @@
+# frozen_string_literal: true
+
+module JedNative
+  # What a column's DEFAULT is recorded as (constraints.md §2). A literal over a
+  # scalar column is a constant, converted when it is declared. The default of a
+  # composite, array, range or domain column is always an expression, evaluated
+  # for each row that uses it.
+  module ColumnDefaults
+    def expression_default?(column)
+      type = column[:type]
+      !column[:domain].nil? || type.end_with?('[]') || Types::RANGES.key?(type) || @types.key?(type)
+    end
+
+    def literal_default?(node)
+      node[:kind] == :literal && !node[:deferred] || node[:kind] == :unary && %w[+ -].include?(node[:op]) && node[:expr]&.dig(:kind) == :literal
+    end
+
+    def null_default?(node) = node[:kind] == :literal && node[:value].nil?
+
+    # Records a declared default after checking that it converts. DDL checks
+    # neither an element's length nor a domain's constraints: both apply per row.
+    def record_default(column, node)
+      if null_default?(node) && expression_default?(column)
+        column.delete(:default)
+        return
+      end
+      validate_column_default(column.merge(default: node))
+      expression = compile(node, [])
+      if expression.kind == :literal
+        checked = column.merge(nullable: true, domain: nil)
+        checked[:type_mod] = nil if expression_default?(column)
+        assign(expression.value, checked, expression)
+      end
+      column[:default] = node
+    end
+
+    # ALTER COLUMN TYPE keeps the default, converted to the new type
+    # (alter.md §3.3). A length is left to the column's own assignment.
+    def retype_column_default(column, old, action)
+      node = old[:default]
+      return unless node
+      length = column[:type_mod] && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
+      type, modifier = length ? [column[:type], nil] : [action[:type], action[:type_mod]]
+      text = length ? SQLRender.type_name(type, nil) : action[:type_text] || SQLRender.type_name(type, modifier)
+      if literal_default?(node) && !expression_default?(old)
+        expression = compile(node, [])
+        value = assign(evaluate(expression, []), old.merge(nullable: true), expression)
+        value = cast_default_constant(value, old, column, type, modifier)
+        checked = length || expression_default?(column)
+        return column.delete(:default) if value.nil? && checked
+        column[:default] = default_literal(value, column[:type])
+        # Applying the default still checks its length or its domain.
+        column[:default][:deferred] = true if checked
+        return
+      end
+      if node[:kind] == :literal && expression_default?(old) && !old[:domain] && old[:type] != column[:type]
+        node = default_cast(node, old[:type], nil, SQLRender.type_name(old[:type], nil))
+      end
+      cast = default_cast(node, type, modifier, text)
+      compile(cast, [])
+      column[:default] = cast
+    end
+
+    private
+
+    def cast_default_constant(value, old, column, type, modifier)
+      # A domain's constraints apply when its default does, not now.
+      type, modifier = column[:type], nil if column[:domain]
+      source = Expression.new(kind: :column, type: old[:type], value: 0)
+      cast = { kind: :cast, expr: { kind: :resolved_expression, expression: source }, type: type, type_mod: modifier }
+      evaluate(compile(cast, [{ name: old[:name], type: old[:type] }]), [value])
+    end
+
+    def default_literal(value, type)
+      return { kind: :literal, type: type, value: value } if value.nil? || %w[i16 i32 i64 decimal boolean].include?(type)
+      { kind: :literal, type: 'text', value: Types.format(value, type), untyped: true }
+    end
+
+    def default_cast(node, type, modifier, text)
+      { kind: :cast, expr: node, type: type, type_mod: modifier, cast_syntax: true, type_text: text }
+    end
+  end
+end

@@ -258,7 +258,7 @@ module JedNative
       node = column[:default]
       return nil unless node
       return catalog_expression(node) if column[:view_default]
-      if node[:kind] == :literal || node[:kind] == :unary && %w[+ -].include?(node[:op]) && node[:expr]&.dig(:kind) == :literal
+      if literal_default?(node) && !expression_default?(column)
         cost, scalar = @cost, @scalar_bytes
         begin
           expression = compile(node, [])

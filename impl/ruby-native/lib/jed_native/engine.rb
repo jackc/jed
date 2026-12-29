@@ -237,9 +237,7 @@ module JedNative
         end
       end
       cols.each do |column|
-        next unless column[:default]
-        expression = compile(column[:default], [])
-        assign(expression.value, column.merge(nullable: true, domain: nil), expression) if expression.kind == :literal
+        record_default(column, column[:default]) if column[:default] && !column[:identity]
       end
       t = { name: name, columns: cols, rows: rows, rowids: (1..rows.length).to_a, next_rowid: rows.length + 1,
             constraints: constraints, indexes: [], temporary: stmt[:temporary] }

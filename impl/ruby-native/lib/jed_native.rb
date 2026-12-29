@@ -102,6 +102,8 @@ require_relative 'jed_native/contradictions'
 require_relative 'jed_native/opaque_definitions'
 require_relative 'jed_native/predicate_implication'
 require_relative 'jed_native/schema_resolution'
+require_relative 'jed_native/column_defaults'
+JedNative::Engine.prepend(JedNative::ColumnDefaults)
 require_relative 'jed_native/mutation_resolution'
 require_relative 'jed_native/foreign_key_work'
 require_relative 'jed_native/function_relations'
