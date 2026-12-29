@@ -112,7 +112,7 @@ fn export_excludes_uncommitted_changes() {
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     s.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
-    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).unwrap();
     s.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
     // The writer holds the gate; the export never waits for it.
     let bytes = db.serialize("main").unwrap();

@@ -6,7 +6,7 @@
 //!
 //! ```
 //! let env = jed::hostext::inet::register(jed::Environment::builder())?.build();
-//! # Ok::<(), jed::EngineError>(())
+//! # Ok::<(), jed::Error>(())
 //! ```
 
 mod addr;

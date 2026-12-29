@@ -282,15 +282,14 @@ impl AttachSource {
         self
     }
 
-    /// Override the attach/join deadline in milliseconds (`0` = one immediate attempt).
+    /// Override the attach/join timeout. A zero duration tries once.
     pub fn file_lock_timeout(mut self, timeout: std::time::Duration) -> AttachSource {
         self.file_lock_timeout = timeout;
         self
     }
 
     /// Limit the attachment's committed storage to `bytes` (spec/design/memory.md §8.1): an in-memory
-    /// attachment's page high-water (§8.2), a file attachment's live pages (§8.7). Zero or negative is
-    /// unlimited.
+    /// attachment's page high-water (§8.2), a file attachment's live pages (§8.7). The default is unlimited.
     pub fn max_storage_bytes(mut self, bytes: crate::Limit) -> AttachSource {
         self.max_storage_bytes = bytes;
         self
@@ -3878,9 +3877,8 @@ impl Drop for ReaderPin {
 
 /// The host-facing database handle (CLAUDE.md §3, spec/design/session.md §2.4): a thread-safe,
 /// cheaply-clonable **shared core**. `Send + Sync + Clone`; every thread holds its own clone of the
-/// same `Shared` core. It mints independently-usable [`Session`]s
-/// ([`read_session`](Database::read_session) / [`write_session`](Database::write_session) /
-/// [`session`](Database::session)) — the durable per-connection state (transactions across calls,
+/// same `Shared` core. [`Database::session`] creates an independent [`Session`].
+/// Persistent connection state (transactions across calls,
 /// session bindings, the envelope) lives on a `Session`, never on the `Database`. It also offers
 /// bare convenience methods ([`execute`](Database::execute) / [`query`](Database::query) /
 /// [`execute_script`](Database::execute_script) / [`view`](Database::view) /
@@ -4284,7 +4282,7 @@ impl Database {
     }
 
     /// Set the committed-storage limit of database `name` — `main` or an attachment — in bytes
-    /// (spec/design/memory.md §8.1); zero or negative is unlimited. Shared by every session on the
+    /// (spec/design/memory.md §8.1). The default is unlimited. Shared by every session on the
     /// handle and checked at each later commit: an in-memory database's page high-water (§8.2), a
     /// file-backed database's live pages (§8.7). A name that is not attached is `42704`.
     pub fn set_max_storage_bytes(&self, name: &str, limit: crate::Limit) -> Result<()> {
@@ -4942,8 +4940,7 @@ impl Database {
     }
 
     /// Open an **existing** file-backed shared database at `path` with explicit open settings
-    /// (the buffer-pool budget, read-only mode, work-mem). (The shared-core analogue of
-    /// [`Engine::open_with_options`].)
+    /// (the buffer-pool budget, read-only mode, work-mem).
     pub fn open_with_options<P: AsRef<Path>>(path: P, opts: OpenOptions) -> Result<Database> {
         opts.validate()?;
         let locking = crate::coordinator::resolve_mode(opts.locking)?;
@@ -5333,18 +5330,17 @@ impl Database {
     /// Pin a reader for the concurrency harness.
     #[cfg(any(test, feature = "tooling"))]
     #[doc(hidden)]
-    pub fn read_session(&self) -> Session {
+    pub(crate) fn read_session(&self) -> Session {
         self.session_with_access(SessionOptions::default(), true)
             .unwrap()
     }
 
-    /// Open a writer for the concurrency harness.
+    /// Eager writer used only by the schedule and storage harnesses.
     #[cfg(any(test, feature = "tooling"))]
-    #[doc(hidden)]
-    pub fn write_session(&self) -> Session {
-        let mut s = self.session(SessionOptions::default()).unwrap();
-        s.begin_block(Some(true)).expect("harness writer");
-        s
+    pub(crate) fn write_session(&self) -> Result<Session> {
+        let mut s = self.session(SessionOptions::default())?;
+        s.begin_block(Some(true))?;
+        Ok(s)
     }
 
     /// Begin a transaction that owns a fresh session. A write transaction
@@ -5461,11 +5457,9 @@ enum Access {
     ReadWrite,
 }
 
-/// The unified per-caller handle (spec/design/session.md §2.4): the §3 envelope + a private
-/// [`Engine`] + an access mode. Independently usable; a read-only session runs concurrently with —
-/// and never blocks — the one writer. `!Send` (the `Engine` holds `Rc`/`RefCell` state), so a
-/// session is created and used on one thread; the `Send + Sync` [`Database`] is what crosses
-/// threads and mints a session per thread.
+/// Independent connection state for one thread. A session retains temporary
+/// tables, settings and transaction state across statements. To work on
+/// another thread, clone the [`Database`] and create a session there.
 pub struct Session {
     shared: Arc<Shared>,
     /// A private executor handle; `engine.session` is this session's envelope ([`SessionState`]).
@@ -5557,7 +5551,7 @@ impl Session {
         self.engine.session.cancel = token;
     }
 
-    /// [`query_ast`](Session::query_ast) with an optional prepared-statement plan cache: a scan-shaped
+    /// Run a parsed statement with an optional prepared-statement plan cache: a scan-shaped
     /// SELECT plans once and, when `cache` is `Some`, reuses that plan across executes over unchanged
     /// estimator inputs (spec/design/api.md §2.4). Ad-hoc [`query`](Session::query) passes `None`.
     fn query_ast_cached(
@@ -6127,17 +6121,22 @@ impl Session {
         }
     }
 
-    /// Commit an open write block / write session (publish + release the gate, §2.4). With no open
-    /// block this is a lenient no-op (PostgreSQL). The session stays usable (autocommit) afterward.
+    /// Commit the current transaction. A failed block is rolled back and returns `25P02`.
+    /// With no open block this succeeds. The session returns to autocommit in either case.
     pub fn commit(&mut self) -> Result<()> {
+        if self.engine.in_transaction() && self.engine.tx_failed() {
+            self.rollback()?;
+            return Err(EngineError::new(
+                SqlState::InFailedSqlTransaction,
+                "current transaction is aborted, commands ignored until end of transaction block",
+            ));
+        }
+        self.commit_block()
+    }
+
+    // Shared schedules and simulation model SQL COMMIT, including a failed block's rollback.
+    pub(crate) fn commit_block(&mut self) -> Result<()> {
         if self.engine.in_transaction() {
-            if self.engine.tx_failed() {
-                self.rollback()?;
-                return Err(EngineError::new(
-                    SqlState::InFailedSqlTransaction,
-                    "current transaction is aborted, commands ignored until end of transaction block",
-                ));
-            }
             self.end_block(true)?;
         }
         Ok(())
@@ -7200,58 +7199,6 @@ mod compress_memo_tests {
             "an autocommit publish drops it too"
         );
         assert!(s.engine.committed.store("t").compress_memo().is_none());
-    }
-}
-
-#[cfg(test)]
-mod cancel_internal_tests {
-    use super::*;
-    use crate::cancel::CancellationToken;
-
-    /// White-box mid-execution proof (spec/design/api.md §11.4): arm the cancel poll DIRECTLY on the
-    /// running session (bypassing the cancelable wrappers' boundary `check`), run a multi-row scan, and
-    /// assert the abort comes from the meter checkpoint (`57014`) — NOT the boundary. A 57014 here can only
-    /// come from the executor consulting `session.cancel` mid-statement, so this pins that the cancel
-    /// poll threads through `new_meter` into the running statement. Then clear it and confirm the same
-    /// query completes (the poll is the only difference). This reaches the private session state the
-    /// public `tests/cancellation.rs` cannot.
-    ///
-    /// Since S4 (streaming.md §6) `query()` returns a LAZY cursor — a bare scan buffers its input on the
-    /// first pull — so building the cursor no longer runs the scan; the meter checkpoint trips during the
-    /// drain and the `57014` surfaces via `Rows::error()`, not at `query()` time. (This is the very
-    /// surface-during-iteration contract S4 adds; the cancel-threads-through-the-meter proof is unchanged.)
-    #[test]
-    fn cancel_mid_scan_aborts_via_meter() {
-        let mut db = Database::create_memory(MemoryOptions::default()).unwrap();
-        db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
-            .unwrap();
-        for i in 1..=20 {
-            db.query_outcome(&format!("INSERT INTO t VALUES ({i})"), &[])
-                .unwrap();
-        }
-
-        let mut session = db.session(SessionOptions::default()).unwrap();
-        // An always-cancel poll set straight on the session: the boundary `check` in the cancelable
-        // wrappers is bypassed, so the only 57014 path left is the meter's `guard` during the scan.
-        let token = CancellationToken::new();
-        token.cancel();
-        session.engine.session.cancel = Some(token);
-        // Building the lazy cursor is fine; the meter checkpoint aborts during the drain (streaming.md §6).
-        let mut rows = session.query("SELECT id FROM t", &[]).unwrap();
-        let err = rows
-            .by_ref()
-            .find_map(|r| r.err())
-            .expect("the meter checkpoint must abort the running scan");
-        assert_eq!(
-            err.code(),
-            "57014",
-            "the abort came from the meter checkpoint"
-        );
-
-        // Cleared: the same query completes and returns every row (the poll was the only difference).
-        session.engine.session.cancel = None;
-        let rows = session.query("SELECT id FROM t", &[]).unwrap();
-        assert_eq!(rows.map(|r| r.unwrap()).count(), 20);
     }
 }
 

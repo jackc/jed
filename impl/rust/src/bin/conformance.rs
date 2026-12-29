@@ -2259,7 +2259,7 @@ fn end_session(kind: &str, sess: Session) -> Result<(), String> {
         ("close", Session::Write(_)) => {
             Err("close of a write session (use commit/rollback)".into())
         }
-        ("commit", Session::Write(mut h)) => h.commit().map_err(wrap),
+        ("commit", Session::Write(mut h)) => jed::tooling::commit_session(&mut h).map_err(wrap),
         ("commit", Session::Read(_) | Session::Autocommit(_)) => {
             Err("commit requires a write session (use close)".into())
         }
@@ -2353,7 +2353,7 @@ fn run_steps_sequential(steps: &[Step], attaches: &[String]) -> Result<(), Strin
                             ));
                         }
                         let session = if mode == "read" {
-                            Session::Read(db.read_session())
+                            Session::Read(jed::tooling::read_session(&db))
                         } else {
                             Session::Autocommit(db.session(jed::SessionOptions::default()).unwrap())
                         };
@@ -2380,7 +2380,12 @@ fn run_steps_sequential(steps: &[Step], attaches: &[String]) -> Result<(), Strin
                                 "open {sid} write: the gate is held by '{h}' — use `blocks`"
                             ));
                         }
-                        sessions.insert(sid.clone(), Session::Write(db.write_session()));
+                        sessions.insert(
+                            sid.clone(),
+                            Session::Write(
+                                jed::tooling::write_session(&db).map_err(|e| e.to_string())?,
+                            ),
+                        );
                         gate_holder = Some(sid.clone());
                     }
                     other => {
@@ -2423,7 +2428,12 @@ fn run_steps_sequential(steps: &[Step], attaches: &[String]) -> Result<(), Strin
                 if gate_holder.as_deref() == Some(sid.as_str()) {
                     gate_holder = None;
                     if let Some(b) = blocked.take() {
-                        sessions.insert(b.clone(), Session::Write(db.write_session()));
+                        sessions.insert(
+                            b.clone(),
+                            Session::Write(
+                                jed::tooling::write_session(&db).map_err(|e| e.to_string())?,
+                            ),
+                        );
                         gate_holder = Some(b);
                     }
                 }
@@ -2484,7 +2494,7 @@ fn session_worker(
     let mut h = if autocommit {
         db.session(jed::SessionOptions::default()).unwrap()
     } else {
-        db.read_session()
+        jed::tooling::read_session(&db)
     };
     let _ = tx.send(Ok(()));
     while let Ok(cmd) = rx.recv() {
@@ -2508,7 +2518,13 @@ fn session_worker(
 /// and on `commit`/`rollback` ends the transaction (publishing or discarding) then returns.
 #[cfg(test)]
 fn write_worker(db: Database, sid: String, rx: Receiver<Cmd>, tx: Sender<Result<(), String>>) {
-    let mut h = db.write_session();
+    let mut h = match jed::tooling::write_session(&db) {
+        Ok(session) => session,
+        Err(e) => {
+            let _ = tx.send(Err(e.to_string()));
+            return;
+        }
+    };
     let _ = tx.send(Ok(())); // ack the open: the writer gate is held, working set captured
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -2518,7 +2534,7 @@ fn write_worker(db: Database, sid: String, rx: Receiver<Cmd>, tx: Sender<Result<
             Cmd::End(kind) => {
                 let wrap = |e: jed::Error| format!("{}: {}", e.code(), e.message());
                 let r = match kind.as_str() {
-                    "commit" => h.commit().map_err(wrap),
+                    "commit" => jed::tooling::commit_session(&mut h).map_err(wrap),
                     "rollback" => h.rollback().map_err(wrap),
                     other => Err(format!("{other} of a write session (use commit/rollback)")),
                 };
@@ -2531,7 +2547,7 @@ fn write_worker(db: Database, sid: String, rx: Receiver<Cmd>, tx: Sender<Result<
 
 /// The threaded-mode driver state: the live (open-acked) workers, the gate holder, and the
 /// at-most-one writer queued on the gate (Layer 2 `blocks`). A blocked writer's thread is parked
-/// inside `db.write_session()` on the held gate, so its open ack has NOT been received yet; it is drained at
+/// inside `tooling::write_session` on the held gate, so its open ack has NOT been received yet; it is drained at
 /// the gate-releasing step, when its `write()` returns and it sends the deferred ack.
 #[cfg(test)]
 struct Driver {

@@ -47,7 +47,7 @@ pub enum Value {
     Text(String),
     /// A **bpchar** value — `char(n)` / `bpchar` (spec/design/bpchar.md §2): the string WITH its
     /// padding (a `char(n)` value is exactly `n` code points). Equality, hashing and ordering use
-    /// the value with its trailing U+0020 spaces stripped ([`bpchar_trim`]), so every generic path
+    /// the value with its trailing U+0020 spaces stripped, so every generic path
     /// (DISTINCT, GROUP BY, sort, hash join, min/max) gets the bpchar rule; render shows the padding.
     Bpchar(String),
     /// An exact base-10 decimal (spec/design/decimal.md). Its `PartialEq`/`Eq`/`Hash` are
@@ -456,7 +456,7 @@ impl ArrayVal {
         }
     }
 
-    /// A 1-D array with the default lower bound 1; an empty `elements` collapses to [`empty`].
+    /// A 1-D array with the default lower bound 1; an empty `elements` collapses to [`Self::empty`].
     pub fn one_dim(elements: Vec<Value>) -> ArrayVal {
         if elements.is_empty() {
             return ArrayVal::empty();

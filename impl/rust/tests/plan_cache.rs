@@ -242,7 +242,7 @@ fn insert_cache_fills_in_row_only_transaction() {
     let mut s = mem();
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let stmt = s.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
-    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).unwrap();
     s.execute(&stmt, &[Value::Int(1), Value::Int(10)]).unwrap();
     let plan = insert_plan_ptr(&stmt);
     s.execute(&stmt, &[Value::Int(2), Value::Int(20)]).unwrap();
@@ -339,7 +339,7 @@ fn insert_cache_invalidation_identities() {
     assert_ne!(insert_plan_ptr(&stmt), plan, "index DDL did not invalidate");
     plan = insert_plan_ptr(&stmt);
 
-    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).unwrap();
     exec(&mut s, "DROP INDEX t_v_idx");
     s.execute(&stmt, &[Value::Int(4), Value::Int(40)]).unwrap();
     assert_eq!(
@@ -449,7 +449,7 @@ fn insert_cache_rechecks_privilege_and_read_only() {
     assert_eq!(err.code(), "42501");
     assert_eq!(insert_plan_ptr(&stmt), plan);
 
-    writer.execute("BEGIN READ ONLY", &[]).map(|_| ()).unwrap();
+    writer.execute("BEGIN READ ONLY", &[]).unwrap();
     let err = writer
         .execute(&stmt, &[Value::Int(2), Value::Int(20)])
         .unwrap_err();
@@ -706,7 +706,7 @@ fn estimator_revision_rollback_restores_cache_hit() {
         std::rc::Rc::clone(&cache.as_ref().unwrap().plan)
     };
 
-    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).unwrap();
     exec(&mut s, "INSERT INTO t VALUES (2, 10)");
     let (inside, _) = drain(&mut s, &stmt, &[Value::Int(10)]);
     assert_eq!(inside, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);

@@ -66,12 +66,10 @@ impl PreparedStatement {
     }
 }
 
-/// A cursor over a query's rows (spec/design/api.md §4). It is a thin wrapper over a
-/// [`Cursor`](crate::cursor::Cursor) pull source and exposes the column names and the accrued
-/// execution cost. The cursor is `Buffered` for the materialized `execute()` path (the conformance
-/// corpus, byte-unchanged) and `Streaming` (S3, streaming.md §4) for a single-table no-blocking-op
-/// `query()` — a lazy pull pipeline that yields one row at a time over a pinned snapshot. The seam
-/// is the same either way, so callers are unchanged.
+/// A query cursor yielding one `Result<Row>` per pull. Reads can fail during
+/// iteration. [`Rows::cost`] includes the work done so far. Drop the cursor
+/// or call [`Rows::close`] to release the snapshot when stopping early.
+/// Statements that modify data complete before returning a cursor.
 #[must_use = "a cursor does nothing until it is iterated"]
 pub struct Rows {
     delivered: i64,
@@ -421,7 +419,7 @@ impl Rows {
 /// surfaces a mid-drain streaming error (a `54P01` cost abort, `57014` cancellation, or an arithmetic
 /// trap — streaming.md §6) rather than silently dropping it.
 pub(crate) fn drain_affected(mut rows: Rows) -> Result<u64> {
-    for row in rows.by_ref() {
+    while let Some(row) = rows.next_values() {
         row?;
     }
     Ok(rows.rows_affected().unwrap_or(0))
@@ -435,16 +433,25 @@ impl Iterator for Rows {
     type Item = Result<crate::Row>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.next_values().map(|result| {
+            result.map(|values| crate::Row {
+                names: self.column_names.clone(),
+                values,
+            })
+        })
+    }
+}
+
+impl Rows {
+    // Discarding a result in execute needs no reference to the column names.
+    fn next_values(&mut self) -> Option<Result<Vec<Value>>> {
         if self.failed || self.closed || self.exhausted {
             return None;
         }
         match self.cursor.next_row() {
             Ok(Some(row)) => {
                 self.delivered += 1;
-                Some(Ok(crate::Row {
-                    names: self.column_names.clone(),
-                    values: row,
-                }))
+                Some(Ok(row))
             }
             Ok(None) => {
                 self.cursor.finish_plan(&mut self.plan);

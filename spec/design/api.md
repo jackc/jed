@@ -598,29 +598,17 @@ adapter](ts-runtime.md#10-implemented-async-host-contract) decodes extension dat
 `Database` (returned by `create`/`open`, §2.1) is **cheap to clone and safe to share across
 threads** — it holds the committed-roots cell, the single-writer gate, and the live-reader watermark
 (transactions.md §8/§10). Its **default session** (§2.4) is the simple, fast single-handle path.
-For **concurrent readers running alongside a writer**, a host mints **additional sessions**:
+For concurrent readers running alongside a writer, each caller opens its own session.
+A read-only transaction pins a stable snapshot without blocking the writer. A write through it
+fails with `25006`. Ending the transaction releases its reader registration (transactions.md §8).
+Rust uses `begin(AccessMode::ReadOnly)` (§11.9), Go uses `Begin(ctx, TxOptions{AccessMode:
+ReadOnly})` (§11.8), and TypeScript also provides a pinned `readSession` that lasts until close.
 
-(Go has no `ReadSession` / `WriteSession`: a `Session` with `Begin(ctx, TxOptions{AccessMode:
-ReadOnly})` or `Begin(ctx, TxOptions{})` is each one, §11.8.)
-
-- **`db.read_session_with(opts) -> Session`** opens a **READ ONLY** session: it pins the committed
-  snapshot *now* and serves reads from that one stable, immutable version for its life — never
-  blocked by, and never blocking, the writer. A write through it is `25006`. It registers in the
-  live-reader set (transactions.md §8); **`session.close()`** (Go/TS — no destructor) / dropping it
-  (Rust) deregisters, advancing the watermark. `db.oldest_live_txid()` reports the oldest version
-  any open reader still pins.
-- **`db.session(opts) -> Session`** opens a **READ WRITE** session on a writable database. It
-  does **not** hold the writer gate idle (the unified lazy-gate rule, session.md §2.4): an autocommit
-  write acquires the gate, applies, publishes at the next version (the §3 commit window), and
-  releases it; an explicit `BEGIN` pins one snapshot and acquires the gate on its first write,
-  holding it until `commit()`/`rollback()`. At most one writer holds the gate at a time — a second
-  writer **blocks** until it releases (Rust/Go) or is **rejected `25001`** (TS, which cannot block
-  its one thread). Statements run with full transaction semantics (read-your-writes, failed-block
-  poisoning).
-
-All three are the **same `Session` type** (session.md §2/§3) — they differ only in access mode and
-in `opts` (the `SessionOptions` envelope). The default session and these additional sessions share
-the one `Database`'s committed state.
+A regular session on a writable database holds no gate while idle. An autocommit write acquires
+the gate, applies the change, publishes, and releases it. A read-write transaction takes the gate
+on entry and holds it until commit or rollback. A second writer waits in Rust and Go. In TS a
+second writer is rejected with `25001` because it cannot block its one thread. All sessions share
+the database's committed state.
 
 **Per-core reality** (CLAUDE.md §2 — best experience per language): Rust and Go give true OS-thread
 parallelism (reader threads run while a writer commits); TS gives snapshot **isolation** across
@@ -1236,20 +1224,18 @@ specifies lifetimes, limits and delivery.
 | read the handle's environment | `db.environment()` | `db.Environment()` | `db.environment()` |
 | load Unicode / time-zone data (collation.md §4, timezones.md §3.3) | `builder.load_unicode_data(&b)?` / `.load_time_zone_data(&b)?` | `b.LoadUnicodeData(data)` / `b.LoadTimeZoneData(data)` | `builder.loadUnicodeData(bytes)` / `.loadTimeZoneData(bytes)` |
 | install random / clock source (§10) | `builder.random_source(s)` / `.clock_source(c)` | `b.SetRandomSource(s)` / `b.SetClockSource(c)` | `builder.randomSource(s)` / `.clockSource(c)` |
-| upgrade collations — clear a version-skew (collation.md §12) | `db.upgrade_collations() -> usize` | `db.UpgradeCollations() (int, error)` | `db.upgradeCollations(): number` |
+| upgrade collations — clear a version-skew (collation.md §12) | `db.upgrade_collations() -> Result<usize>` | `db.UpgradeCollations() (int, error)` | `db.upgradeCollations(): number` |
 | attach a database (attached-databases.md §4) | `db.attach(name, source, read_only) -> Result<()>` | `db.Attach(ctx, name, source, AttachOptions{ReadOnly}) error` | `db.attach(name, source, readOnly): void` |
 | detach a database | `db.detach(name) -> Result<()>` | `db.Detach(name) error` | `db.detach(name): void` |
-| attach source | `AttachSource::memory()` / `AttachSource::file(path, opts)` | `AttachMemory()` / `AttachFile(path, opts)` | `attachMemory()` / `attachFile(path, opts)` |
+| attach source | `AttachSource::memory()` / `AttachSource::file(path)` | `AttachMemory()` / `AttachFile(path, opts)` | `attachMemory()` / `attachFile(path, opts)` |
 | export / import bytes (§2.8) | `db.serialize(name)` / `Database::deserialize(&b, opts)` | `db.Serialize(ctx, name)` / `Deserialize(b, opts)` | `db.serialize(name)` / `Database.deserialize(b, opts)` |
-| table lookup (catalog — doc-hidden tooling, §6) | `db.table(name) -> Option<&Table>` | `db.Table(name) (*catTable, bool)` | `db.table(name): Table \| undefined` |
+| table lookup (catalog — doc-hidden tooling, §6) | `db.table(name) -> Option<Table>` | `db.Table(name) (*catTable, bool)` | `db.table(name): Table \| undefined` |
 
 **Per-language divergences, deliberate and documented:**
 
 - **Prepared statements are handle-run in all three cores** (§2.4): the statement is a standalone
-  value passed to `execute_prepared`/`query_prepared` on `Database`/`Session`/`Transaction`. Rust
-  arrived at this shape via the borrow checker (a statement holding `&Database` while execution
-  needs `&mut Database` cannot work); Go and TS **converged on it deliberately** — it is also the
-  shape that lets one statement serve many short-lived sessions. Per-language wrinkles: Go's trio
+  value passed to the executing database, session or transaction. Rust passes a borrowed
+  statement directly to `execute`, `query`, `query_row` or `query_map`. Go's trio
   is `QueryPrepared`/`ExecPrepared`/`QueryRowPrepared` taking `(ctx, stmt, args…)`; TS names the
   mint `prepareStatement` because `prepare` is its better-sqlite3-style ergonomic `Statement`
   (which now parses once and rides the same plan cache internally); TS also keeps low-level free
@@ -1497,7 +1483,7 @@ no path around the strict type system**, it only saves the caller from hand-buil
 ### 11.1 Three layers over one `Value` currency
 
 - **Ergonomic (default).** `Query`/`Exec`/`QueryRow` take native args (`...any` in Go, an
-  `IntoValue` bound in Rust, JS values in TS) and a cancellation token (§11.4); the cursor's
+  `ToValue` bound in Rust, JS values in TS) and a cancellation token (§11.4); the cursor's
   `Scan` converts each column into a native destination.
 - **Typed fast path.** Per-type accessors (`Rows.Int(col)`/`Text(col)`/…) read one column with a
   single kind-check, skipping `Scan`'s per-destination type switch — for hot loops over millions

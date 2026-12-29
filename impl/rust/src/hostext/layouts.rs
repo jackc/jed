@@ -32,7 +32,7 @@
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
-//! # Ok::<(), jed::EngineError>(())
+//! # Ok::<(), jed::Error>(())
 //! ```
 
 use crate::{
@@ -945,14 +945,10 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the
 /// wide chain's and twin16's kernel casts, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the nine
-/// context functions, the fourteen engine-kernel functions, the seven engine-kernel aggregates
-/// ([`engine_kernel_aggregates`]), the four operators, the thirteen
-/// generic-signature functions ([`signature_functions`]), the nine call-notation functions
-/// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`, then the
-/// kernels, prefix operators, aggregate extras, set functions ([`set_functions`]) and set kernels
-/// ([`set_kernels`]), the eleven window functions ([`window_functions`]) and three window kernels
-/// ([`window_kernels`]), the ordered-set aggregates and their kernel ([`register_ordered_set`]),
-/// and last `band64` and its GiST opclass ([`register_band`]), all under the one component
+/// context functions, the fourteen engine-kernel functions, the seven engine-kernel aggregates,
+/// the operators, generic signatures, call notation, typed functions, set and window
+/// functions, ordered-set aggregates and their kernels, and `band64` with its GiST
+/// operator class. These all share the component
 /// [`COMPONENT_ID`]
 /// ([`EnvironmentBuilder::component`]), so the overloads among them are ranked together, ambiguous
 /// on a tie (builtin-registration.md D1).

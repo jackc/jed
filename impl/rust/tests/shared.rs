@@ -22,7 +22,7 @@ fn count(r: &mut Session) -> i64 {
 /// Seed a shared db with table `t` holding the given ids, committed via a write handle.
 fn seeded(ids: &[i64]) -> Database {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut w = db.write_session();
+    let mut w = db.write_session().unwrap();
     w.query_outcome("CREATE TABLE t (id bigint PRIMARY KEY)", &[])
         .unwrap();
     for id in ids {
@@ -58,7 +58,7 @@ fn reader_does_not_block_on_an_open_writer() {
     // A reader running while a writer holds an *open, uncommitted* transaction must not block and
     // must see the pre-commit (committed) state — the core "readers parallel with a writer" claim.
     let db = seeded(&[1]);
-    let mut w = db.write_session();
+    let mut w = db.write_session().unwrap();
     w.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap(); // staged, not yet committed
     let mut r = db.read_session(); // does NOT block on the open writer
     assert_eq!(count(&mut r), 1); // sees only the committed row, not the writer's staged one
@@ -78,7 +78,7 @@ fn pinned_reader_is_isolated_from_a_concurrent_writer_thread() {
     let writer = {
         let db = db.clone();
         std::thread::spawn(move || {
-            let mut w = db.write_session();
+            let mut w = db.write_session().unwrap();
             w.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
             w.commit().unwrap();
         })
@@ -103,7 +103,7 @@ fn many_reader_threads_run_in_parallel_with_a_writer() {
         let db = db.clone();
         std::thread::spawn(move || {
             for i in 2..=20 {
-                let mut w = db.write_session();
+                let mut w = db.write_session().unwrap();
                 w.query_outcome(&format!("INSERT INTO t VALUES ({i})"), &[])
                     .unwrap();
                 w.commit().unwrap();
@@ -149,7 +149,7 @@ fn oldest_live_txid_tracks_pinned_readers() {
     assert_eq!(db.oldest_live_txid(), 1);
 
     {
-        let mut w = db.write_session();
+        let mut w = db.write_session().unwrap();
         w.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
         w.commit().unwrap(); // version 2
     }
@@ -170,7 +170,7 @@ fn oldest_live_txid_tracks_pinned_readers() {
 fn rolled_back_writer_publishes_nothing() {
     let db = seeded(&[1]);
     {
-        let mut w = db.write_session();
+        let mut w = db.write_session().unwrap();
         w.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
         w.rollback().unwrap();
     }
@@ -180,7 +180,7 @@ fn rolled_back_writer_publishes_nothing() {
 
     // A dropped (un-ended) writer also rolls back, and releases the gate for the next writer.
     {
-        let mut w = db.write_session();
+        let mut w = db.write_session().unwrap();
         w.query_outcome("INSERT INTO t VALUES (3)", &[]).unwrap();
         // dropped here without commit
     }

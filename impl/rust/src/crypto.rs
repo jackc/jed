@@ -7,7 +7,7 @@
 //! pointer's tag back to be checked and opened. The hosts never see plaintext.
 //!
 //! Every primitive comes from RustCrypto (CLAUDE.md §14 clause 3). Only XAES-256-GCM's key derivation
-//! (https://c2sp.org/XAES-256-GCM — two AES blocks and a GF(2^128) doubling) is written here, over the
+//! (<https://c2sp.org/XAES-256-GCM> — two AES blocks and a GF(2^128) doubling) is written here, over the
 //! library AES, and checked against the C2SP vectors in spec/fileformat/encryption_vectors.toml.
 
 use std::sync::{Arc, Mutex};

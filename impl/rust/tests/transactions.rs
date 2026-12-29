@@ -2,7 +2,7 @@
 //! §2.2 / §6, transactions.md §4.4). The SQL `BEGIN`/`COMMIT`/`ROLLBACK` surface and its visibility /
 //! rollback / read-only / failed-block semantics are pinned by the shared conformance corpus
 //! (suites/transactions/); these per-core tests cover the programmatic surface the corpus does
-//! not exercise: `s.begin(writable)`, the `s.view`/`s.update` closure wrappers, the Drop
+//! not exercise: `s.begin(AccessMode::ReadWrite)`, the `s.view`/`s.update` closure wrappers, the Drop
 //! rollback safety net, and `s.commit`/`s.rollback` as the same mechanism.
 
 use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
@@ -33,11 +33,11 @@ fn count(db: &mut Session, table: &str) -> usize {
 #[test]
 fn begin_execute_commit_is_visible() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY)"]);
-    db.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
-    db.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
-    db.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
+    let mut tx = db.begin(jed::AccessMode::ReadWrite).unwrap();
+    tx.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    tx.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
     // read-your-writes within the transaction
-    match db
+    match tx
         .query("SELECT id FROM t", &[])
         .unwrap()
         .map(|r| r.unwrap())
@@ -46,7 +46,7 @@ fn begin_execute_commit_is_visible() {
         2 => {}
         n => panic!("expected 2 rows visible inside the tx, got {n}"),
     }
-    db.commit().unwrap();
+    tx.commit().unwrap();
     assert_eq!(count(&mut db, "t"), 2);
 }
 
@@ -56,9 +56,9 @@ fn begin_execute_rollback_discards() {
         "CREATE TABLE t (id i32 PRIMARY KEY)",
         "INSERT INTO t VALUES (1)",
     ]);
-    db.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
-    db.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
-    db.rollback().unwrap();
+    let mut tx = db.begin(jed::AccessMode::ReadWrite).unwrap();
+    tx.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    tx.rollback().unwrap();
     assert_eq!(count(&mut db, "t"), 1);
 }
 
@@ -76,7 +76,7 @@ fn dropping_a_session_with_an_open_block_rolls_back() {
     }
     {
         let mut s = db.session(SessionOptions::default()).unwrap();
-        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).unwrap();
         s.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
         // s dropped here without commit/rollback — the safety net rolls the block back
     }
@@ -141,7 +141,7 @@ fn view_is_read_only() {
 #[test]
 fn nested_begin_is_25001() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY)"]);
-    db.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    db.execute("BEGIN READ WRITE", &[]).unwrap();
     db.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
     // a SQL BEGIN inside an already-open transaction is 25001
     assert_eq!(

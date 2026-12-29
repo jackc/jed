@@ -617,7 +617,7 @@ fn runs_beside_an_open_writer() {
     let db = create_file(&path);
     populate(&db);
     let mut writer = db.session(SessionOptions::default()).unwrap();
-    writer.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    writer.execute("BEGIN READ WRITE", &[]).unwrap();
     writer
         .execute(
             "INSERT INTO t SELECT g, g, 'w' FROM generate_series(1000, 1100) g",

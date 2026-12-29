@@ -314,14 +314,14 @@ fn collation_host_ops_rejected_in_read_only_or_failed_block() {
     .unwrap()
     .session(SessionOptions::default())
     .unwrap();
-    db.execute("BEGIN READ ONLY", &[]).map(|_| ()).unwrap();
+    db.execute("BEGIN READ ONLY", &[]).unwrap();
     assert_eq!(
         db.set_default_collation("unicode").unwrap_err().code(),
         "25006"
     );
     assert_eq!(db.upgrade_collations().unwrap_err().code(), "25006");
     db.commit().unwrap();
-    db.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    db.execute("BEGIN READ WRITE", &[]).unwrap();
     assert!(db.query_outcome("SELECT * FROM absent", &[]).is_err());
     assert_eq!(
         db.set_default_collation("unicode").unwrap_err().code(),

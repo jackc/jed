@@ -1537,7 +1537,8 @@ fn packed_float_results_are_shared_only_after_success() {
     {
         let mut db = Database::create(&path, Default::default())
             .unwrap()
-            .session(Default::default());
+            .session(Default::default())
+            .unwrap();
         db.execute(
             "CREATE TABLE t(id i32 PRIMARY KEY, k i32, a i32, b i32, c i32)",
             &[],
@@ -1623,10 +1624,11 @@ fn packed_float_results_are_shared_only_after_success() {
     )
     .unwrap()
     .session(crate::SessionOptions {
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
+        max_cost: crate::Limit::At(100_000),
+        lifetime_max_cost: crate::Limit::At(1_000_000),
         ..Default::default()
-    });
+    })
+    .unwrap();
     // Over several refills, 160 strict survivors of a and 120 of b.
     // The negative function takes the same inputs but has its own
     // consumer pair. The stable control must pay exactly the same.
@@ -1704,7 +1706,7 @@ fn packed_float_results_are_shared_only_after_success() {
         .collect::<Result<Vec<_>>>()
         .unwrap();
     let budget = db.work_mem();
-    db.set_work_mem(64);
+    db.set_work_mem(crate::Limit::At(64)).unwrap();
     SUBMITTED.set(0);
     COMPACT_ROWS.set(0);
     DETACHED.set(0);
@@ -1717,7 +1719,7 @@ fn packed_float_results_are_shared_only_after_success() {
     assert_eq!(SUBMITTED.get(), 160 + 120);
     assert!((1..(2 * (160 + 120))).contains(&COMPACT_ROWS.get()));
     assert!(DETACHED.get() > 0);
-    db.set_work_mem(budget);
+    db.set_work_mem(budget).unwrap();
     // A size-scaled price or prepare hook excludes sharing. A context
     // charge abandons both speculative calls and runs both scalarly.
     for name in ["priced", "prepared", "charging"] {
@@ -1745,7 +1747,7 @@ fn packed_float_results_are_shared_only_after_success() {
     ) else {
         panic!("expected prefix failure");
     };
-    assert_eq!(e.message, "prefix");
+    assert_eq!(e.message(), "prefix");
     assert!(SHARED_ROWS.get() >= 4);
     assert_eq!(SUBMITTED.get(), 2 * SHARED_ROWS.get());
     drop(db);
@@ -2005,10 +2007,9 @@ fn selected_rows_reach_fold_callbacks() {
     assert_eq!(SHARED_ROWS.get(), 2 * 160 + 240);
     assert_eq!(PACKED_ROWS.get(), 3 * 160 + 2 * 240);
     assert!(
-        q.stats()
-            .paths
-            .iter()
-            .any(|p| p.path == "group/typed" && p.rows == 600 && p.materialized_rows == 0)
+        q.stats().paths.iter().any(|p| p.path == "group/typed"
+            && p.rows == Some(600)
+            && p.materialized_rows == Some(0))
     );
     drop(q);
     // Both kernels fail on the fifth selected input. The first error
@@ -2024,7 +2025,7 @@ fn selected_rows_reach_fold_callbacks() {
         panic!("expected prefix failure")
     };
     assert_eq!(e.code(), "54P01");
-    assert_eq!(e.message, "lane stop");
+    assert_eq!(e.message(), "lane stop");
     assert!(SHARED_ROWS.get() >= 5);
     assert_eq!(PACKED_ROWS.get(), 2 * SHARED_ROWS.get());
     assert_eq!(SUBMITTED.get(), PACKED_ROWS.get());

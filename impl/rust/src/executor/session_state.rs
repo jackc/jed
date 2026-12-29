@@ -16,11 +16,9 @@ pub enum CommitDurability {
     Local,
 }
 
-/// The relocatable session settings (spec/design/session.md §3 — the bucket-A envelope subset that
-/// has landed in S1): the per-statement cost ceiling, the input-size limit, and the work-memory
-/// budget. Passed to [`Engine::session`] to mint an additional session; an absent field takes its
-/// default. (The random and clock sources belong to the handle's environment, not here —
-/// spec/design/environment.md.)
+/// Settings for [`Database::session`](crate::Database::session). Sessions have
+/// independent privileges, limits and bindings. They share the database's
+/// environment, including its random source and clock.
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
     /// Cancellation token captured by each execution.
@@ -50,7 +48,7 @@ pub struct SessionOptions {
     /// The table-privilege set granted to **every** table — the `GRANT … ON ALL TABLES` default
     /// (spec/design/session.md §5.3). Default: all four (`SELECT`/`INSERT`/`UPDATE`/`DELETE`), so a
     /// fresh session is unrestricted; `{SELECT}` (via [`PrivilegeSet::EMPTY`]`.with(Select)`) is a
-    /// read-only session. Per-object adjustments are [`SessionState::grant`] / [`SessionState::revoke`].
+    /// read-only session. Per-object adjustments are [`crate::Session::grant`] and [`crate::Session::revoke`].
     pub default_privileges: PrivilegeSet,
     /// Whether **persistent** DDL (CREATE / DROP / ALTER of persistent tables, indexes, types,
     /// sequences) is permitted; a denied schema change is `42501` (session.md §5.3). Default **on**.
@@ -77,8 +75,7 @@ pub struct SessionOptions {
     /// The session **time zone** (spec/design/session.md §6.2, timezones.md §9.4): the zone a
     /// `timestamptz` is decomposed *in* by `date_trunc` / `EXTRACT` / the cross-family datetime casts.
     /// Default `"UTC"`. Accepts `UTC`, a fixed `±HH:MM` offset, or a **named** IANA zone a loaded
-    /// `JTZ` bundle provides; a name no bundle provides is rejected (`22023`) when the session is minted
-    /// — the resolved zone is cached on the [`SessionState`].
+    /// `JTZ` bundle provides; a name no bundle provides is rejected (`22023`) at session creation.
     pub time_zone: String,
 }
 

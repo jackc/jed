@@ -473,4 +473,4 @@ impl std::str::FromStr for SqlState {
 }
 
 /// Result of a jed operation.
-pub type Result<T> = std::result::Result<T, EngineError>;
+pub type Result<T> = std::result::Result<T, Error>;

@@ -103,13 +103,13 @@ fn explicit_transaction_on_a_session_persists_then_rolls_back() {
         s.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
             .unwrap();
         // A committed explicit block is durable.
-        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).unwrap();
         s.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
         s.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
         s.commit().unwrap();
         assert_eq!(count_session(&mut s), 2);
         // A rolled-back block leaves nothing.
-        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).unwrap();
         s.query_outcome("INSERT INTO t VALUES (3)", &[]).unwrap();
         s.rollback().unwrap();
         assert_eq!(count_session(&mut s), 2);
@@ -197,14 +197,17 @@ fn read_only_open_rejects_writes() {
         .query_outcome("INSERT INTO t VALUES (2)", &[])
         .unwrap_err();
     assert_eq!(err.code(), "25006");
-    // A read/write session minted from a read-only core also rejects writes.
-    let mut w = db.write_session();
     assert_eq!(
-        w.query_outcome("INSERT INTO t VALUES (3)", &[])
-            .unwrap_err()
-            .code(),
-        "25006",
+        db.begin(jed::AccessMode::ReadWrite).unwrap_err().code(),
+        "25006"
     );
+    let mut tx = db.begin(jed::AccessMode::ReadOnly).unwrap();
+    assert_eq!(
+        tx.query_row("SELECT id FROM t", (), |r| r.get::<i64>(0))
+            .unwrap(),
+        Some(1)
+    );
+    tx.commit().unwrap();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -252,7 +255,7 @@ fn file_backed_readers_run_concurrently_with_a_committing_writer() {
         let core = core.clone();
         std::thread::spawn(move || {
             for i in 2..=40 {
-                let mut w = core.write_session();
+                let mut w = core.write_session().unwrap();
                 w.query_outcome(&format!("INSERT INTO t VALUES ({i})"), &[])
                     .unwrap();
                 w.commit().unwrap();

@@ -320,7 +320,9 @@ fn unchanged_commits_preserve_bytes_and_skip_barriers() {
         } else {
             result.unwrap();
         }
-        if mode == "tx" || mode == "failed" {
+        if mode == "failed" {
+            assert_eq!(s.commit().unwrap_err().code(), "25P02");
+        } else if mode == "tx" {
             s.commit().unwrap();
         }
         if mode == "rollback" {

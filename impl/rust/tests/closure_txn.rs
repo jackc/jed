@@ -188,7 +188,7 @@ fn close_attach_detach_never_wait_for_an_open_write_block() {
     let mut s = db.session(SessionOptions::default()).unwrap();
     s.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
-    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).unwrap();
     s.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
     // Each would deadlock on this thread if it waited for the gate the open block holds.
     // `close(self)` consumes the handle either way; a clone keeps this test's handle alive.
@@ -213,7 +213,7 @@ fn close_attach_detach_never_wait_for_an_open_write_block() {
 #[test]
 fn lock_timeout_bounds_the_in_process_writer_gate() {
     let db = mem();
-    let mut holder = db.session(SessionOptions::default());
+    let mut holder = db.session(SessionOptions::default()).unwrap();
     holder
         .query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
@@ -223,9 +223,9 @@ fn lock_timeout_bounds_the_in_process_writer_gate() {
         .unwrap();
 
     let mut waiter = db.session(SessionOptions {
-        lock_timeout_ms: 50,
+        lock_timeout: Some(std::time::Duration::from_millis(50)),
         ..SessionOptions::default()
-    });
+    }).unwrap();
     let started = std::time::Instant::now();
     assert_eq!(
         code(waiter.query_outcome("INSERT INTO t VALUES (2)", &[])),

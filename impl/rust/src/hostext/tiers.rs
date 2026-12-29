@@ -6,7 +6,7 @@
 //!
 //! ```
 //! let env = jed::hostext::tiers::register(jed::Environment::builder())?.build();
-//! # Ok::<(), jed::EngineError>(())
+//! # Ok::<(), jed::Error>(())
 //! ```
 
 use crate::{EnvironmentBuilder, HostFunction, HostOperator, Result, Value, Volatility};

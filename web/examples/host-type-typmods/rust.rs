@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &[],
         )
         .expect_err("expected 22001");
-    assert_eq!(err.state, SqlState::StringDataRightTruncation);
+    assert_eq!(err.state(), SqlState::StringDataRightTruncation);
     // An explicit cast cuts instead, and jed_columns names the type with its modifier.
     for row in db.query(
         "SELECT 'a-much-too-long-tag'::tag(6), octets(pair,1,quad) 'abcdefgh',

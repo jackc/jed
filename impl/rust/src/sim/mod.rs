@@ -1539,7 +1539,6 @@ impl<'a> Runner<'a> {
         } else {
             self.cache_bytes as usize
         };
-        let page_size = pager.page_size();
         let mut engine =
             Engine::open_paged(pager, cache_budget(cache), env, self.credential("main"))?;
         // The path marks the engine durable; the simulated filesystem is its only storage.
@@ -2438,7 +2437,26 @@ impl<'a> Runner<'a> {
                     self.fail(i, msg);
                     return;
                 }
-                self.db().write_session()
+                match self.db().write_session() {
+                    Ok(session) => session,
+                    Err(e) => {
+                        // An eager writer can discover a stale key before the first digest.
+                        self.digest_err = Some(e);
+                        if let Some(code) = self.key_stale() {
+                            self.report_stale_open(i, st, &code);
+                        } else {
+                            self.fail(
+                                i,
+                                format!(
+                                    "open writer {}: {}",
+                                    st.sid,
+                                    self.digest_err.as_ref().unwrap()
+                                ),
+                            );
+                        }
+                        return;
+                    }
+                }
             }
             other => {
                 self.fail(i, format!("unknown session mode {}", go_quote(other)));
@@ -2525,6 +2543,10 @@ impl<'a> Runner<'a> {
         } else {
             s.close();
         }
+        self.report_stale_open(i, st, code);
+    }
+
+    fn report_stale_open(&mut self, i: usize, st: &Step, code: &str) {
         self.emit(format!(
             "{{\"i\":{i},\"op\":\"open\",\"sid\":{},\"error\":{}}}",
             go_quote(&st.sid),
@@ -2590,7 +2612,7 @@ impl<'a> Runner<'a> {
             let d = self.digest_of(&mut ss.s, name);
             before.push((d, self.last_digest_text.clone()));
         }
-        let result = ss.s.commit();
+        let result = ss.s.commit_block();
         if let Err(e) = result {
             let code = engine_code(&e);
             self.emit(format!(
@@ -3488,7 +3510,6 @@ impl<'a> Runner<'a> {
             image.clone(),
         )))
         .and_then(|pager| {
-            let ps = pager.page_size();
             Engine::open_paged(
                 pager,
                 cache_budget(DEFAULT_CACHE_BYTES),

@@ -1,9 +1,9 @@
 //! Cooperative statement cancellation (spec/design/api.md §11.4).
 //!
 //! A [`CancellationToken`] is a clonable handle around a shared atomic flag. The host arms a clone
-//! on the session that runs a statement (the cancelable query/execute methods on
-//! [`Session`](crate::Session) / [`Database`](crate::Database) / [`Transaction`](crate::Transaction)),
-//! and the statement's [`Meter`](crate::cost::Meter) carries it through cursor execution.
+//! via [`SessionOptions::cancel`](crate::SessionOptions::cancel) or
+//! [`Session::set_cancellation`](crate::Session::set_cancellation). Each statement
+//! retains its token through cursor execution.
 //! Execution loops poll at row/operator steps and between vectorized batches of up to
 //! 256 records; host-call boundaries poll immediately. Ordinary expression cost guards do not poll. Cost accrual and
 //! deterministic limit enforcement remain independent of cancellation frequency.
@@ -32,7 +32,7 @@ impl CancellationToken {
     }
 
     /// Request cancellation. Idempotent, and callable from any thread — the statement arming a clone
-    /// of this token aborts `57014` at its next [`Meter::guard`](crate::cost::Meter::guard).
+    /// of this token aborts `57014` at its next cancellation checkpoint.
     pub fn cancel(&self) {
         // Relaxed is sufficient: the flag synchronizes no other memory, only signals "abort at the
         // next checkpoint." The abort still surfaces as a clean error on the running thread.

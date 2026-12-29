@@ -118,7 +118,7 @@ pub struct DeserializeOptions {
     /// [`MemoryOptions::environment`]; the image's collation references resolve against it.
     pub environment: Environment,
     /// The committed-storage limit in bytes (spec/design/memory.md §8), as for
-    /// [`MemoryOptions::max_storage_bytes`]. Zero or negative is unlimited (the default).
+    /// [`MemoryOptions::max_storage_bytes`]. The default is unlimited.
     pub max_storage_bytes: crate::Limit,
 }
 
@@ -141,7 +141,7 @@ pub struct MemoryOptions {
     pub environment: Environment,
     /// The committed-storage limit in bytes over the page high-water (`page_count × page_size`,
     /// spec/design/memory.md §8.2): a commit that would grow the database past it fails `54P06`.
-    /// Zero or negative is unlimited (the default). [`Database::set_max_storage_bytes`] changes it.
+    /// The default is unlimited. [`crate::Database::set_max_storage_bytes`] changes it.
     pub max_storage_bytes: crate::Limit,
 }
 
@@ -167,11 +167,8 @@ pub struct CreateOptions {
     pub open: OpenOptions,
 }
 
-/// Open-time settings for a file-backed database (spec/design/api.md §2.1). Unlike
-/// [`DatabaseOptions`] (create-time, fixed into the file), these are **handle** settings — not stored
-/// in the file, so a different host may reopen the same file with different ones.
-///
-/// Not `Copy` since it carries the environment (an `Arc`); still cheap to `Clone`.
+/// Settings for one open handle. Reopening a file with different settings
+/// leaves its stored configuration unchanged.
 #[derive(Clone, Debug)]
 pub struct OpenOptions {
     /// The buffer-pool budget **in bytes**: roughly the maximum memory the resident leaf cache holds
@@ -179,24 +176,17 @@ pub struct OpenOptions {
     /// resident leaf the bytes it holds (its used payload and its descriptors) and evicts until a new
     /// leaf fits, keeping at least one. The bound that lets a database far larger than RAM be served
     /// (pager.md §1); it never changes what a query observes (§3/§5). Default
-    /// [`DEFAULT_CACHE_BYTES`](crate::paging) (256 MiB); `0` also selects the default.
+    /// 256 MiB. Use [`Limit::Unlimited`](crate::Limit::Unlimited) to disable eviction by size.
     pub cache_bytes: crate::Limit,
     /// Open the file **read-only** (api.md §2.1). The handle then behaves like PostgreSQL hot
     /// standby: every transaction defaults to READ ONLY, an explicit READ WRITE request and any
     /// write statement are `25006`, and the file is opened without write access, so it is never
     /// written (works on a read-only filesystem). Default `false`.
     pub read_only: bool,
-    /// The work-memory budget **in bytes** for a blocking operator before it spills to disk
-    /// (spec/design/spill.md §3, api.md §2.1): the `ORDER BY` external merge sort holds at most
-    /// roughly this many bytes of rows resident, then spills sorted runs. `0` ⇒ **the default**
-    /// (256 MiB), identical to leaving it unset — an unbounded/never-spill budget is a *runtime*
-    /// mode reached via [`Session::set_work_mem`](crate::Session::set_work_mem)`(0)`, never a
-    /// bare-options value, so the zero value stays a safe finite budget (matching Go/TS — api.md
-    /// §2.1). It is the **handle's default**: every session minted from the [`Database`](crate::Database)
-    /// (`session` with an unset [`SessionOptions::work_mem`](crate::SessionOptions::work_mem), the bare
-    /// `execute`/`query` conveniences, read/write sessions) starts from it (session.md §8). Like
-    /// `cache_bytes` it is a handle setting that never changes what a query observes (spill.md §6).
-    /// Default [`DEFAULT_WORK_MEM`](crate::spill::DEFAULT_WORK_MEM) (256 MiB).
+    /// How many bytes a blocking operator may keep in memory before spilling to disk.
+    /// Sessions inherit the handle's budget unless they override it. The default is
+    /// [`DEFAULT_WORK_MEM`](crate::DEFAULT_WORK_MEM) (256 MiB).
+    /// [`Limit::Unlimited`](crate::Limit::Unlimited) disables spilling by size.
     pub work_mem: crate::Limit,
     /// Turn off the per-commit fsync (the `fsync=off` host setting, api.md §2.1). A commit still writes
     /// the same bytes in the same order, but the `fdatasync` barrier becomes a no-op — much faster.
@@ -207,9 +197,8 @@ pub struct OpenOptions {
     /// transactions.md §9). A handle setting, not stored in the file; the handle's file attachments
     /// follow it.
     pub synchronous: Synchronous,
-    /// How long a [`Synchronous::Off`] batch may stay pending, in milliseconds, before it is flushed
-    /// (spec/design/validated-cow.md §4.1), measured on the environment's clock. `0` turns the
-    /// time-based flush off. Ignored under [`Synchronous::On`]. Default [`DEFAULT_FLUSH_INTERVAL_MS`].
+    /// Flush a pending [`Synchronous::Off`] batch after this interval on the environment's
+    /// clock. Defaults to [`DEFAULT_FLUSH_INTERVAL`]. Use `None` to disable timed flushes.
     pub flush_interval: Option<Duration>,
     /// Coordination mode for concurrent file access.
     pub locking: Locking,
@@ -222,21 +211,14 @@ pub struct OpenOptions {
     /// environment. A handle setting like the rest — not stored in the file.
     pub environment: Environment,
     /// The committed-storage limit in bytes over the file's live pages (spec/design/memory.md §8.7):
-    /// a commit that would grow `live_pages × page_size` past it fails `54P06`. Zero or negative is
-    /// unlimited (the default). A handle setting, not stored in the file;
-    /// [`Database::set_max_storage_bytes`] changes it.
+    /// a commit that would grow `live_pages × page_size` past it fails `54P06`. The default is
+    /// unlimited. A handle setting, not stored in the file;
+    /// [`crate::Database::set_max_storage_bytes`] changes it.
     pub max_storage_bytes: crate::Limit,
-    /// A page-service owner's idle-in-transaction timeout for client write transactions
-    /// (spec/design/page-service.md §11.1): a client holding the writer gate that sends nothing for
-    /// this long is revoked (`25P03` at its next request). `0` disables it. Only
-    /// the page service ([`Locking::Auto`]) reads it. Default
-    /// [`DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS`] (60 s).
+    /// Revoke an idle page-service writer after this interval (`25P03` at its next request).
+    /// Defaults to [`DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT`]. Use `None` to disable it.
     pub idle_in_transaction_timeout: Option<Duration>,
-    /// The page-service handoff options (spec/pageservice/README.md §6.5): an owner's yield and
-    /// shutdown graces (`None`: [`DEFAULT_YIELD_GRACE_MS`], [`DEFAULT_SHUTDOWN_GRACE_MS`]), its
-    /// idle-session timeout (`None` or `Some(0)`: never), and its connection limit (`0`: unlimited;
-    /// `53300` beyond it). Only the page service ([`Locking::Auto`]) reads them, as an owner's limits; a client keeps
-    /// them for the day it becomes owner.
+    /// Time a page-service owner allows clients to drain during handoff.
     pub yield_grace: Duration,
     /// Time allowed for clients to drain on shutdown.
     pub shutdown_grace: Duration,
@@ -519,8 +501,6 @@ impl Engine {
             &opts.environment,
         );
         db.read_only = opts.read_only;
-        // `0` means "the default budget", not "unlimited" — the zero value is a safe finite budget
-        // (matching Go/TS). Unbounded/never-spill is a runtime-only mode via `set_work_mem(0)`.
         db.session.work_mem = opts.work_budget()?;
         Ok(db)
     }

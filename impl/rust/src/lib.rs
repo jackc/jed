@@ -257,6 +257,21 @@ pub use value::{ArrayVal, RangeVal, Value};
 #[doc(hidden)]
 #[cfg(any(test, feature = "tooling"))]
 pub mod tooling {
+    /// A schedule reader pins its snapshot for the session's lifetime.
+    pub fn read_session(db: &crate::Database) -> crate::Session {
+        db.read_session()
+    }
+
+    /// A schedule writer takes the gate at open and runs records against one working set.
+    pub fn write_session(db: &crate::Database) -> crate::Result<crate::Session> {
+        db.write_session()
+    }
+
+    /// End a schedule block with SQL COMMIT semantics.
+    pub fn commit_session(session: &mut crate::Session) -> crate::Result<()> {
+        session.commit_block()
+    }
+
     // The CLI renders query results + dumps schema using these internal types (returned by
     // `Database::table` / `Session::table`).
     pub use crate::ast::CheckOption;

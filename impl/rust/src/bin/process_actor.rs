@@ -220,7 +220,7 @@ fn run() -> Result<(), EngineError> {
             "DETACH" => database.detach(argument).map(|_| String::new()),
             "QUERY_I64" => decode_sql(argument).and_then(|sql| query_i64(&mut database, &sql)),
             "READ_OPEN" => {
-                reader = Some(database.read_session());
+                reader = Some(jed::tooling::read_session(&database));
                 Ok(String::new())
             }
             "READ_QUERY_I64" => decode_sql(argument).and_then(|sql| {

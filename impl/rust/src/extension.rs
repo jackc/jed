@@ -676,7 +676,7 @@ impl HostFunction {
     ) -> Self {
         HostFunction::with_kernel(
             name,
-            arg_types.into_iter().collect(),
+            arg_types,
             result.into(),
             Kernel::Row(std::sync::Arc::new(kernel)),
         )
@@ -759,7 +759,7 @@ impl HostFunction {
 
     fn with_kernel<A: Into<DeclaredType>>(
         name: impl Into<String>,
-        arg_types: Vec<A>,
+        arg_types: impl IntoIterator<Item = A>,
         result: DeclaredType,
         kernel: Kernel,
     ) -> Self {

@@ -231,7 +231,7 @@ fn backup_does_not_wait_for_the_writer_or_readers() {
     let dir = tmp_dir("backup-concurrent");
     let db = backup_fixture(&dir.join("db.jed"));
     let mut writer = db.session(SessionOptions::default()).unwrap();
-    writer.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    writer.execute("BEGIN READ WRITE", &[]).unwrap();
     writer
         .execute("INSERT INTO t VALUES (5000, 'pending', 1)", &[])
         .unwrap();

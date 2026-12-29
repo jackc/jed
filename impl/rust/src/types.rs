@@ -49,7 +49,7 @@ pub enum ScalarType {
     /// class — the preloaded `uuid`'s or a host type's (builtin-registration.md §3.6 item 5). It
     /// names no type, family or catalog token, no value is of it, and no name resolves to it: its
     /// layout row is the class's own (layout.rs), answering `bytes(16)`'s widths
-    /// ([`CARRIER_BYTES_WIDTH`]); a use of another width takes `n` from its host layout.
+    /// (`CARRIER_BYTES_WIDTH`); a use of another width takes `n` from its host layout.
     #[doc(hidden)]
     CarrierBytes,
     /// No type: the storage carrier of the `varbytes` layout class (host-types.md §8:
@@ -220,8 +220,7 @@ impl ScalarType {
     /// §13.3 item 4), except the `jsonb` class's, whose key is authored but deferred (§2.13) — kept
     /// by name of the class (layout-classes.md §13.7 7j item 3). Used by the composite key gate (§2.15) and the
     /// container-element gates — a composite field or an array element of a non-keyable scalar
-    /// makes the whole key `0A000`. Mirrors the `Type`-level
-    /// [`is_keyable_scalar`](crate::executor::is_keyable_scalar).
+    /// makes the whole key `0A000`.
     pub fn is_keyable(self) -> bool {
         self.has_equality() && !self.is_class(crate::layout_gen::LayoutClass::Jsonb)
     }

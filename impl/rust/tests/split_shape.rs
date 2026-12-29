@@ -100,7 +100,7 @@ fn split_shape_costs_are_pinned() {
     // resulting exact node counts through cost. Rollback must restore the byte-exact committed image
     // and its original costs. This fails if working-tree mutation aliases the committed root.
     let before = shuf_db.to_image(256, 1).unwrap();
-    shuf.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    shuf.execute("BEGIN READ WRITE", &[]).unwrap();
     run(&mut shuf, "UPDATE t SET v = 42 WHERE id = 1209");
     for id in 1210..=2209 {
         run(

@@ -18,7 +18,7 @@ use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session,
 /// Seed an in-memory shared db with `t(id i32 PK, v i32)` holding `1..=n` (v = id * 10).
 fn seeded(n: i64) -> Database {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut w = db.write_session();
+    let mut w = db.write_session().unwrap();
     w.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     for i in 1..=n {
@@ -146,7 +146,7 @@ fn streaming_cursor_pins_its_snapshot_and_watermark() {
     // open. This is the focused committed-root alias guard for insert-transient work: the pinned
     // root must remain byte/value-stable through every mutation, then a fresh reader must see them.
     {
-        let mut w = db.write_session();
+        let mut w = db.write_session().unwrap();
         for id in 4..=67 {
             w.query_outcome(&format!("INSERT INTO t VALUES ({id}, {})", id * 10), &[])
                 .unwrap();
@@ -186,7 +186,7 @@ fn streaming_cursor_pins_its_snapshot_and_watermark() {
 fn write_transaction_cursor_is_stable_across_later_inserts() {
     let db = seeded(3);
     let mut writer = db.session(SessionOptions::default()).unwrap();
-    writer.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    writer.execute("BEGIN READ WRITE", &[]).unwrap();
     writer
         .query_outcome("INSERT INTO t VALUES (4, 40)", &[])
         .unwrap();
@@ -439,7 +439,7 @@ fn buffered_cursor_pins_its_snapshot_and_watermark() {
 
     // A concurrent writer commits two more rows (version 2) while the cursor is open.
     {
-        let mut w = db.write_session();
+        let mut w = db.write_session().unwrap();
         w.query_outcome("INSERT INTO t VALUES (4, 40), (5, 50)", &[])
             .unwrap();
         w.commit().unwrap();
@@ -586,7 +586,7 @@ fn sorted_spill_merge_streams_lazily() {
     .unwrap();
     db.set_spill_dir_for_test(dir.clone()); // isolate live-run assertions from parallel OS-temp spills
     {
-        let mut w = db.write_session();
+        let mut w = db.write_session().unwrap();
         w.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, k i32)", &[])
             .unwrap();
         for id in 0..200i64 {
@@ -771,7 +771,7 @@ fn deferred_cursor_pins_its_snapshot_and_watermark() {
 
     // A concurrent writer commits more rows (version 2) while the cursor is open.
     {
-        let mut w = db.write_session();
+        let mut w = db.write_session().unwrap();
         w.query_outcome("INSERT INTO t VALUES (4, 40), (5, 50)", &[])
             .unwrap();
         w.commit().unwrap();
@@ -982,7 +982,7 @@ fn prepared_query_pins_its_snapshot_and_watermark() {
     assert_eq!(db.oldest_live_txid(), 1, "open prepared cursor pins v1");
 
     {
-        let mut w = db.write_session();
+        let mut w = db.write_session().unwrap();
         w.query_outcome("INSERT INTO t VALUES (4, 40), (5, 50)", &[])
             .unwrap();
         w.commit().unwrap();
@@ -1097,7 +1097,7 @@ fn terminal_window_resumes_on_the_first_unpaid_position_under_either_ceiling() {
 #[test]
 fn terminal_window_owns_text_across_a_declined_pull() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut w = db.write_session();
+    let mut w = db.write_session().unwrap();
     w.query_outcome(
         "CREATE TABLE t (id i32 PRIMARY KEY, s text, a text, b text, c text, d text)",
         &[],
@@ -1132,7 +1132,7 @@ fn terminal_window_owns_text_across_a_declined_pull() {
 #[test]
 fn terminal_window_retries_decimal_work_at_the_current_pull() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut w = db.write_session();
+    let mut w = db.write_session().unwrap();
     w.query_outcome(
         "CREATE TABLE t (id i32 PRIMARY KEY, p numeric(12,2), n i32)",
         &[],

@@ -217,7 +217,7 @@ fn compaction_preconditions_fail_without_writing() {
 
     // An open write transaction blocks it; compaction never waits for the writer gate.
     let mut writer = db.session(SessionOptions::default()).unwrap();
-    writer.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    writer.execute("BEGIN READ WRITE", &[]).unwrap();
     assert_eq!(code(db.compact("main")), "55006");
     writer.rollback().unwrap();
     drop((s, writer));

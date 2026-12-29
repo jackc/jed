@@ -158,7 +158,7 @@ fn a_block_reports_once_and_a_rollback_not_at_all() {
     let base = db.data_version("main").unwrap();
     let log = record(&db);
     let mut s = db.session(SessionOptions::default()).unwrap();
-    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).unwrap();
     s.execute("INSERT INTO b VALUES (1)", &[]).unwrap();
     s.execute("INSERT INTO a VALUES (1)", &[]).unwrap();
     s.execute("CREATE TABLE c (id i64 PRIMARY KEY)", &[])
@@ -168,7 +168,7 @@ fn a_block_reports_once_and_a_rollback_not_at_all() {
     s.commit().unwrap();
     assert_eq!(take(&log), vec![format!("main {} a,b,c schema", base + 1)]);
 
-    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).unwrap();
     s.execute("INSERT INTO a VALUES (2)", &[]).unwrap();
     s.rollback().unwrap();
     // A writable CTE and an empty block.
@@ -177,7 +177,7 @@ fn a_block_reports_once_and_a_rollback_not_at_all() {
         &[],
     )
     .unwrap();
-    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).unwrap();
     s.commit().unwrap();
     assert_eq!(take(&log), vec![format!("main {} a,b", base + 2)]);
     assert_eq!(db.data_version("main").unwrap(), base + 2);

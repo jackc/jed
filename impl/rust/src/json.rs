@@ -55,11 +55,11 @@ impl JsonNode {
 
     /// The PG `jsonb` total btree order (spec/design/json.md §5) of two WHOLE documents. A definite
     /// ordering (no SQL NULLs inside a document), driving both `<` and `ORDER BY` from one
-    /// comparator so they agree by construction. It is [`JsonNode::cmp_nested`] plus PostgreSQL's
+    /// comparator so they agree by construction. It is `JsonNode::cmp_nested` plus PostgreSQL's
     /// one root-level quirk: a top-level scalar is stored as a one-element "raw scalar"
     /// pseudo-array, and `compareJsonbContainers` checks the element count AFTER the raw-scalar
     /// flag, so a scalar sorts after the empty array and before every non-empty array
-    /// (`[]` < null < "a" < 1 < true < [1] < {}). Inside a container the ordinary type rank
+    /// (`[] < null < "a" < 1 < true < [1] < {}`). Inside a container the ordinary type rank
     /// applies (`[null]` < `[[]]`).
     pub fn cmp(&self, other: &JsonNode) -> Ordering {
         if let (true, JsonNode::Array(b)) = (self.is_scalar(), other) {

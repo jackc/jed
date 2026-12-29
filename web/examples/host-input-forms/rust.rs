@@ -110,7 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let err = db
         .execute("CREATE INDEX ev_t ON ev ((t::stamp))", &[])
         .expect_err("expected 42P17");
-    println!("{} {}", err.code(), err.message);
+    println!("{} {}", err.code(), err.message());
 
     Ok(())
 }

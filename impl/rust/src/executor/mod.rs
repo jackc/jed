@@ -451,7 +451,7 @@ pub const DEFAULT_PAGE_SIZE: u32 = 8192;
 /// cost.md §7). The §13 input-size gate's default ceiling: generous for hand-written / ORM SQL,
 /// yet bounds the parse tree to a few MB so unbounded untrusted input cannot exhaust memory. A
 /// caller raises it (trusted bulk loads) or sets `0` for unlimited via
-/// [`Engine::set_max_sql_length`]. Identical across cores (§8).
+/// [`crate::Session::set_max_sql_length`]. Identical across cores (§8).
 pub const DEFAULT_MAX_SQL_LENGTH: usize = 1 << 20;
 
 /// The default per-session RESIDENT budget for SESSION-LOCAL temporary tables, in **bytes**

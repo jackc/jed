@@ -41,7 +41,12 @@ fn prepared_stream_and_early_exit() -> jed::Result<()> {
         db.query_map(&sql, params_from_iter(&[42]), |r| r.get::<i64>(0))?,
         [42]
     );
-    assert_eq!(db.execute("DELETE FROM t", &[])?, 2);
+    // Returning just the first row must still complete the entire write.
+    assert!(
+        db.query_row("DELETE FROM t RETURNING id", (), |r| r.get::<i32>(0))?
+            .is_some()
+    );
+    assert_eq!(db.execute("DELETE FROM t", &[])?, 0);
     Ok(())
 }
 
