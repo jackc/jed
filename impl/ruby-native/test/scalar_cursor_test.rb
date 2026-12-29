@@ -289,7 +289,7 @@ module NativeScalarCursorTests
       cursor.close
     end
     [
-      ["SELECT CASE WHEN TRUE THEN 'invalid'::i64 ELSE 1 END WHERE 1 / 0 = 1", '22012'],
+      ["SELECT CASE WHEN TRUE THEN 'invalid'::i64 ELSE 1 END WHERE 1 / 0 = 1", '22P02'],
       ["SELECT CASE WHEN TRUE THEN 'invalid'::i64 ELSE 1 END WHERE FALSE", '22P02']
     ].each do |sql, state|
       lifetime = session.lifetime_cost

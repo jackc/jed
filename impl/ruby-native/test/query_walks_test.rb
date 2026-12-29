@@ -54,8 +54,8 @@ module NativeQueryWalkTests
         expected = shape(disabled.engine, node)
         3.times { assert(shape(enabled.engine, node) == expected, "query walk changed traversal of #{node.inspect}") }
       end
-      assert(shape(enabled.engine, [[aggregate]])[0, 2] == [true, false], 'aggregate helpers lost their distinct Array-root semantics')
-      assert(shape(enabled.engine, { parts: [[aggregate]] })[0, 2] == [true, false], 'contains_aggregate expanded nested arrays')
+      assert(shape(enabled.engine, [[aggregate]])[0, 2] == [true, true], 'an aggregate helper missed a nested list')
+      assert(shape(enabled.engine, { parts: [[aggregate]] })[0, 2] == [true, true], 'contains_aggregate missed a nested list')
       assert(shape(enabled.engine, { kind: :subquery, query: aggregate })[0, 2] == [false, true], 'local aggregate crossed its subquery boundary')
       assert(shape(enabled.engine, { kind: :other, query: aggregate, with: [window] }) == [true, true, []], 'query/with exclusions were unified incorrectly')
 

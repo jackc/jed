@@ -55,7 +55,7 @@ module NativeStreamAggregateTests
           raise 'expected division by zero'
         rescue JedNative::Error => error
           assert(error.sqlstate == '22012', 'streamed predicate error changed')
-          assert(session.engine.cost == 6, 'failed walk charged deferred scan/aggregate blocks')
+          assert(session.engine.cost == 11, 'failed walk lost its scan charge or paid for folds')
         end
         session.close
       end

@@ -236,7 +236,7 @@ module NativeCompiledExpressionTests
 
   def bounded_fallback
     unsupported = ['SELECT 1.25::decimal', 'SELECT 1::f64', 'SELECT ARRAY[1, 2]',
-      'SELECT ROW(1, 2)', 'SELECT CASE 1 WHEN 1 THEN 2 ELSE 3 END', 'SELECT lower(\'a\')', 'SELECT now()']
+      'SELECT ROW(1, 2)', 'SELECT CASE now() WHEN now() THEN 2 ELSE 3 END', 'SELECT lower(\'a\')', 'SELECT now()']
     unsupported.each do |sql|
       expression, registry = resolve(sql)
       assert(build(expression, registry).nil?, "unsupported expression compiled: #{sql}")
