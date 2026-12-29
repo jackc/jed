@@ -208,7 +208,7 @@ module JedNative
     def select(statement)
       return super unless @query_memory
       context = { statement: statement, depth: @query_memory_contexts.length, owners: [] }
-      context[:vector_group] = query_memory_vector_group?(statement)
+      context[:vector_group] = fold_lane?(statement)
       @query_memory_contexts << context
       result = super
       result
@@ -360,92 +360,6 @@ module JedNative
     def query_memory_guard
       guard
       raise Error.new('54P05', "query memory exceeded the limit of #{@query_memory.limit} bytes")
-    end
-
-    def compile_filter(node, columns)
-      expression = super
-      context = @query_memory_contexts&.last
-      if context && context[:vector_group] && node.equal?(context[:statement][:where]) && expression
-        # Exact-type membership retains point-list bookkeeping and uses the
-        # eager input account, matching the shared discard-safety contract.
-        if expression_nodes(expression).any? { |part| part.kind == :query_membership && !part.extra[:row_value] && point_source_types?(part.args.first.type, part.extra[:element_type]) }
-          context[:vector_group] = false
-        end
-      end
-      expression
-    end
-
-    # memory.md §5.4 "Folded membership lists": the same base scalar type, or
-    # both in the integer and decimal family without both being decimal.
-    def point_source_types?(left, right)
-      left, right = Types.normalize(left.to_s), Types.normalize(right.to_s)
-      scalar = ->(type) { !%w[null unknown record].include?(type) && !type.end_with?('[]') && !Types::RANGES.key?(type) && !@types.key?(type) }
-      return false unless scalar.call(left) && scalar.call(right)
-      return true if left == right || [left, right].sort == %w[f32 f64]
-      exact = ->(type) { Types::INTEGER_BITS.key?(type) || type == 'decimal' }
-      exact.call(left) && exact.call(right) && !(left == 'decimal' && right == 'decimal')
-    end
-
-    def query_memory_vector_group?(statement)
-      return false unless statement[:kind] == :select && !statement[:with] && (statement[:joins] || []).empty?
-      sources = statement[:from] || []
-      return false unless sources.length == 1 && sources.first[:kind] == :table && (stored = @tables[sources.first[:name]])
-      aggregates = projection_aggregates([statement[:columns], statement[:having], statement[:order_by]])
-      return false if aggregates.empty? || !window_nodes(statement[:columns]).empty?
-      return false unless aggregates.all? { |node| %w[count sum avg min max bool_and bool_or every bit_and bit_or bit_xor].include?(node[:name]) && !node[:distinct] && !node[:filter] && (node[:order_by] || []).empty? }
-      groups = statement[:group_by] || []
-      return true if groups.empty?
-      return false unless groups.length == 1
-      group = groups[0]
-      return stored[:columns].any? { |column| column[:name] == group[:name] && lane_group_key_type?(column[:type]) } if group[:kind] == :column
-      # One integer grouping expression on the safe-to-discard allowlist
-      # (memory.md §5.4, cost.md §6.1).
-      return false if %i[grouping_sets rollup cube literal].include?(group[:kind])
-      scope = table_columns(stored, sources.first[:alias] || stored[:name])
-      expression = compile(group, scope)
-      return false unless lane_group_key_type?(expression.type) && discard_safe?(expression)
-      # An expression key makes the run an attempt, which also needs its
-      # WHERE on the allowlist.
-      [statement[:where]].compact.all? { |node| discard_safe?(compile(node, scope)) }
-    rescue Error
-      false
-    end
-
-    # Integer layout classes take the lane: the integers and the temporal
-    # types (layout-classes.md §3 "Integer GROUP BY lane").
-    LANE_TEMPORAL_KEYS = %w[date time timestamp timestamptz].freeze
-
-    def lane_group_key_type?(type)
-      type = Types.normalize(type.to_s)
-      Types::INTEGER_BITS.key?(type) || LANE_TEMPORAL_KEYS.include?(type)
-    end
-
-    DISCARD_SAFE_TYPES = %w[i16 i32 i64 boolean text decimal f32 f64 bytea uuid timestamp timestamptz date interval null unknown].freeze
-    DISCARD_SAFE_BINARY = ['and', 'or', '+', '-', '*', '/', '%', '=', '<>', '!=', '<', '<=', '>', '>=', 'is distinct from',
-                           'is not distinct from', 'like', 'ilike', 'not like', 'not ilike', *Bitwise::OPERATORS].freeze
-
-    # The safe-to-discard allowlist of resolved nodes (cost.md §6.1).
-    def discard_safe?(expression)
-      args = expression.args || []
-      case expression.kind
-      when :column, :param then true
-      when :literal then !expression.extra&.dig(:subquery_origin) && DISCARD_SAFE_TYPES.include?(expression.type)
-      when :unary then ['not', '-', '~', 'is null', 'is not null'].include?(expression.value) && args.all? { |arg| discard_safe?(arg) }
-      when :binary then DISCARD_SAFE_BINARY.include?(expression.value) && args.all? { |arg| discard_safe?(arg) }
-      when :cast
-        source = args.first
-        DISCARD_SAFE_TYPES.include?(expression.type) && DISCARD_SAFE_TYPES.include?(source.type) && discard_safe?(source)
-      when :case
-        operand, branches, fallback = args
-        (!operand || discard_safe?(operand)) && branches.all? { |pair| pair.all? { |part| discard_safe?(part) } } && discard_safe?(fallback)
-      when :call
-        name = expression.value
-        return false if Functions.aggregate?(name) || expression.extra&.dig(:over) || name.start_with?('regexp_')
-        entries = FunctionCatalog::VOLATILITY[name]
-        known = %w[coalesce nullif greatest least].include?(name) || entries && entries.none? { |_, volatility| volatility == 'volatile' }
-        known && args.all? { |arg| arg.kind == :star || discard_safe?(arg) }
-      else false
-      end
     end
 
     def query_memory_check_pending

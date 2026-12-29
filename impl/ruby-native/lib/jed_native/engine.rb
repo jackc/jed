@@ -698,8 +698,11 @@ module JedNative
           scope = table_columns(stored, source[:alias] || source[:name])
           predicate = compile_filter(stmt[:where], scope)
           windowed_scan, reverse_windowed = window_ordered_relation(stmt, stored, scope, predicate)
-          scan = primary_scan(stored, predicate) unless windowed_scan
-          if windowed_scan
+          folded = limited_fold(stmt, stored, scope, predicate) unless windowed_scan
+          scan = primary_scan(stored, predicate) unless windowed_scan || folded
+          if folded
+            rel = Relation.new(columns: scope, rows: [])
+          elsif windowed_scan
             rel = windowed_scan
           elsif scan
             charge_each(scan.length)
@@ -712,9 +715,11 @@ module JedNative
           rel, where_node, ordered_join = materialize_from(from, stmt[:joins] || [], where_node)
         end
         predicate ||= compile_filter(where_node, rel.columns)
-        profile_checkpoint(:scan) if @explain_profile_frames && !windowed_scan
-        filter_kernel = native_compiled_relation_filter(predicate, memory: !!@query_memory) if rel.rows.is_a?(Array) && !windowed_scan
-        rel = if windowed_scan
+        profile_checkpoint(:scan) if @explain_profile_frames && !windowed_scan && !folded
+        filter_kernel = native_compiled_relation_filter(predicate, memory: !!@query_memory) if rel.rows.is_a?(Array) && !windowed_scan && !folded
+        rel = if folded
+          rel
+        elsif windowed_scan
           windowed_scan
         elsif filter_kernel
           if @query_memory
@@ -730,7 +735,7 @@ module JedNative
         else
           Relation.new(columns: rel.columns, rows: rel.rows.select { |row| !predicate || evaluate(predicate, row) == true })
         end
-        profile_checkpoint(:filter) if @explain_profile_frames
+        profile_checkpoint(:filter) if @explain_profile_frames && !folded
         projections = expand_stars(stmt[:columns] || stmt[:projections], rel.columns)
         compiled = projections.map { |p| fold_constants(compile(p[:expr], rel.columns)) }
         group_nodes = respond_to?(:resolve_group_nodes) ? resolve_group_nodes(stmt, rel.columns) : (stmt[:group_by] || [])
@@ -741,7 +746,9 @@ module JedNative
         group_exprs.each { |expression| ensure_comparable_type(expression.type) }
         compiled.each { |expression| ensure_comparable_type(expression.type) } if plain_distinct
         validate_aggregate_scope(stmt, rel.columns, grouped) if respond_to?(:validate_aggregate_scope)
-        contexts = if grouped && respond_to?(:build_aggregate_contexts)
+        contexts = if folded
+          folded
+        elsif grouped && respond_to?(:build_aggregate_contexts)
           build_aggregate_contexts(stmt, rel, group_nodes)
         elsif grouped
           groups = {}

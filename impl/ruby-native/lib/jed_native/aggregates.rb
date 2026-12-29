@@ -41,10 +41,6 @@ module JedNative
           (mask << 1) | (state[:active].include?(signature) ? 0 : 1)
         end
       end
-      if state && expression.kind != :call
-        signature = aggregate_expression_key(expression)
-        return state[:keys][signature] if state[:keys].key?(signature)
-      end
       super
     end
 
@@ -164,25 +160,16 @@ module JedNative
       end
     end
 
-    def build_aggregate_contexts(statement, relation, group_nodes)
+    # What a grouped SELECT computes, resolved once. +signatures+ and +key_slots+
+    # find a grouping expression by its resolved form and by its syntax node.
+    AggregatePlan = Struct.new(:sets, :keys, :compiled, :signatures, :key_slots, :having, :aggregates, :contexts, :rows_owner,
+                               :synthetic_rows)
+
+    def aggregate_plan(statement, columns, group_nodes)
       sets = expand_grouping_sets(group_nodes)
       keys = sets.flatten(1).uniq
-      compiled = keys.map { |key| fold_constants(compile(key, relation.columns)) }
-      signatures = compiled.map { |expression| aggregate_expression_key(expression) }
-      # Grouping-set membership is fixed for this query. Resolve those slots
-      # once instead of hashing an AST for every key of every input row.
-      key_slots = keys.each_with_index.to_h
-      unless keys.empty?
-        key_kernel = native_compiled_relation_keys(compiled) if relation.rows.is_a?(Array)
-        key_values = if key_kernel
-          key_kernel.call(self, relation.rows, @params)
-        else
-          relation.rows.map { |row| compiled.map { |expression| evaluate(expression, row) } }
-        end
-      end
-      empty_key = [].freeze
-      having = compile_filter(statement[:having], relation.columns)
-      materialized = projection_aggregates([statement[:columns], statement[:having], statement[:order_by]]).map { |node| compile(node, relation.columns) }
+      compiled = keys.map { |key| fold_constants(compile(key, columns)) }
+      aggregates = projection_aggregates([statement[:columns], statement[:having], statement[:order_by]]).map { |node| compile(node, columns) }
       # An ORDER BY ordinal or alias resolves its select expression afresh. Its
       # aggregate occurrences have independent accumulator slots, as explicit
       # aggregate sort expressions do.
@@ -194,73 +181,90 @@ module JedNative
           statement[:columns].find { |item| (item[:alias] || expression_name(item[:expr])) == key[:name] }
         end
         next unless projection
-        projection_aggregates(projection[:expr]).each { |node| materialized << compile(node.dup, relation.columns) }
+        projection_aggregates(projection[:expr]).each { |node| aggregates << compile(node.dup, columns) }
       end
-      contexts = []
+      plan = AggregatePlan.new(sets, keys, compiled, compiled.map { |expression| aggregate_expression_key(expression) },
+                               keys.each_with_index.to_h, compile_filter(statement[:having], columns), aggregates, [])
       if @query_memory
-        rows_owner = query_memory_owner
-        group_owners = []
-        vector = @query_memory_contexts.last[:vector_group]
-        synthetic_rows = []
+        plan.rows_owner = query_memory_owner
+        plan.synthetic_rows = [] if @query_memory_contexts.last[:vector_group]
       end
-      sets.each do |set|
-        slots = set.map { |key| key_slots.fetch(key) }
-        positions = keys.map { |key| set.index(key) }
-        groups = {}
-        owners = {} if @query_memory
-        relation.rows.each_with_index do |row, index|
-          key = slots.empty? ? empty_key : slots.map { |slot| key_values[index][slot] }
-          charge_hash_keys(key)
-          key = grouping_key(key)
-          if @query_memory && !groups.key?(key)
-            owners[key] = query_memory_owner
-            query_memory_add(owners[key], MemorySchedule::ENTRY + query_memory_key_bytes(key))
-            group_owners << owners[key]
-          end
-          (groups[key] ||= []) << row
-        end
-        charge_state_entry(groups.length) unless set.empty?
-        if @query_memory && set.empty? && groups.empty?
-          owners[[]] = query_memory_owner
-          query_memory_add(owners[[]], MemorySchedule::ENTRY)
-          group_owners << owners[[]]
-        end
-        groups[[]] ||= [] if set.empty?
-        groups.each do |values, group|
-          row = (group.first || Array.new(relation.columns.length)).dup
-          state = { keys: {}, active: [] }
-          compiled.each_with_index do |expression, key_index|
-            signature = signatures[key_index]
-            index = positions[key_index]
-            state[:keys][signature] = index ? values[index] : nil
-            state[:active] << signature if index
-            row[expression.value] = nil if !index && expression.kind == :column
-          end
-          @aggregate_group_states[group.object_id] = state
-          if @query_memory
-            previous_aggregate_owner = @query_memory_aggregate_owner
-            @query_memory_aggregate_owner = owners[values]
-          end
-          aggregate_values = materialized.map { |expression| aggregate(expression, group) }
-          accepted = !having || evaluate(having, row, group) == true
-          if @query_memory
-            @query_memory_aggregate_owner = previous_aggregate_owner
-            query_memory_release(owners[values]) unless vector
-            synthetic = signatures.map { |signature| state[:keys][signature] } + aggregate_values
-            if accepted
-              vector ? synthetic_rows << synthetic : query_memory_add_row(rows_owner, synthetic)
-            end
-          end
-          next unless accepted
-          contexts << [row, group]
+      plan
+    end
+
+    def build_aggregate_contexts(statement, relation, group_nodes)
+      plan = aggregate_plan(statement, relation.columns, group_nodes)
+      unless plan.keys.empty?
+        key_kernel = native_compiled_relation_keys(plan.compiled) if relation.rows.is_a?(Array)
+        key_values = if key_kernel
+          key_kernel.call(self, relation.rows, @params)
+        else
+          relation.rows.map { |row| plan.compiled.map { |expression| evaluate(expression, row) } }
         end
       end
-      if @query_memory
-        group_owners.each { |owner| query_memory_release(owner) } if vector
-        synthetic_rows.each { |row| query_memory_add_row(rows_owner, row) } if vector
-        query_memory_release(relation)
+      owners = []
+      plan.sets.each do |set|
+        slots = set.map { |key| plan.key_slots.fetch(key) }
+        # Grouping-set membership is fixed for this query. Read a resolved slot
+        # instead of hashing an AST for every key of every input row.
+        keys = slots.empty? ? EMPTY_GROUP_KEYS : ->(_, index) { values = key_values[index]; slots.map { |slot| values[slot] } }
+        set_owners = {} if @query_memory
+        groups, runs = fold_groups(relation.rows, keys, plan.aggregates, whole: set.empty?, owners: set_owners)
+        finish_groups(plan, set, groups, runs, set_owners, relation.columns.length)
+        owners << set_owners if set_owners
       end
-      contexts
+      finish_aggregate_memory(plan, owners)
+      query_memory_release(relation) if @query_memory
+      plan.contexts
+    end
+    EMPTY_GROUP_KEYS = ->(_, _) { [] }
+
+    # Reduces every group of one grouping set, in creation order, and keeps those
+    # that pass HAVING as [representative row, group rows].
+    def finish_groups(plan, set, groups, runs, owners, width)
+      positions = plan.keys.map { |key| set.index(key) }
+      groups.each do |values, group|
+        row = (group.first || Array.new(width)).dup
+        state = { keys: {}, active: [] }
+        plan.compiled.each_with_index do |expression, key_index|
+          signature = plan.signatures[key_index]
+          index = positions[key_index]
+          state[:keys][signature] = index ? values[index] : nil
+          state[:active] << signature if index
+          row[expression.value] = nil if !index && expression.kind == :column
+        end
+        @aggregate_group_states[group.object_id] = state
+        accepted = results = nil
+        with_fold_owner(owners && owners[values]) do
+          results = runs ? finish_runs(plan.aggregates, runs.fetch(values), group) : plan.aggregates.map { |expression| aggregate(expression, group) }
+          accepted = !plan.having || evaluate(plan.having, row, group) == true
+        end
+        if owners
+          query_memory_release(owners[values]) unless plan.synthetic_rows
+          if accepted
+            synthetic = plan.signatures.map { |signature| state[:keys][signature] } + results
+            plan.synthetic_rows ? plan.synthetic_rows << synthetic : query_memory_add_row(plan.rows_owner, synthetic)
+          end
+        end
+        plan.contexts << [row, group] if accepted
+      end
+    end
+
+    def finish_runs(aggregates, runs, group)
+      aggregates.each_with_index.map do |expression, index|
+        value = runs[index].finish.call
+        cache_id = expression.extra[:aggregate_cache_id]
+        @aggregate_cached_results[[cache_id, group.object_id]] = value if cache_id
+        value
+      end
+    end
+
+    # The columnar lane returns its entries after the last group is finished and
+    # only then admits the finished rows (memory.md §5.4).
+    def finish_aggregate_memory(plan, owners)
+      return unless plan.synthetic_rows
+      owners.each { |set_owners| set_owners.each_value { |owner| query_memory_release(owner) } }
+      plan.synthetic_rows.each { |row| query_memory_add_row(plan.rows_owner, row) }
     end
 
     def expand_grouping_sets(nodes)
@@ -462,7 +466,7 @@ module JedNative
     end
 
     def compute_aggregate(expression, group)
-      kernel = native_compiled_aggregate(expression)
+      kernel = native_compiled_aggregate(expression) unless @taken_aggregate_inputs
       return kernel.call(self, group, @params) if kernel
       return ordered_aggregate(expression, group) if expression.extra[:within_group]
       rows = aggregate_inputs(expression, group)
@@ -539,7 +543,33 @@ module JedNative
     end
 
     def aggregate_inputs(expression, group)
-      rows = []
+      rows = @taken_aggregate_inputs
+      @taken_aggregate_inputs = nil
+      unless rows
+        rows = []
+        take = aggregate_intake(expression, rows.method(:<<), charged: !expression.extra[:window_fold_charged])
+        group.each { |row| take.call(row) }
+      end
+      orderings = expression.extra[:aggregate_order] || []
+      return rows if orderings.empty?
+      rows.each_with_index.sort do |(left, a), (right, b)|
+        comparison = compare_ordered_inputs(left[1], right[1], orderings)
+        comparison.zero? ? a <=> b : comparison
+      end.map { |(values, _), _| values }
+    end
+
+    def compare_ordered_inputs(left, right, orderings)
+      orderings.each_with_index do |(_, order), index|
+        comparison = order_compare(left[index], right[index], order)
+        return comparison unless comparison.zero?
+      end
+      0
+    end
+
+    # What one row of a group contributes to an aggregate: its filter, charges,
+    # arguments, ORDER BY keys and DISTINCT test. +sink+ receives the argument
+    # values, or [values, keys] for an ordered aggregate.
+    def aggregate_intake(expression, sink, charged: true)
       extra = expression.extra
       orderings = extra[:aggregate_order] || []
       ordered = !orderings.empty?
@@ -558,9 +588,9 @@ module JedNative
       seen = {} if distinct
       keeps_null = distinct && distinct_keeps_null?(expression)
       argument_kernel = native_compiled_aggregate_arguments(expression)
-      group.each_with_index do |row, ordinal|
+      lambda do |row|
         next if filter && evaluate(filter, row) != true
-        charge_checked unless extra[:window_fold_charged]
+        charge_checked if charged
         values = argument_kernel ? argument_kernel.call(self, row, @params) : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }
         charge_checked if extra_charge
         if ordered
@@ -593,18 +623,8 @@ module JedNative
           retained &&= !values.last.nil? if strict
           query_memory_add(owner, query_memory_key_bytes(values, retained_types)) if retained
         end
-        rows << (ordered ? [values, keys, ordinal] : values)
+        sink.call(ordered ? [values, keys] : values)
       end
-      return rows unless ordered
-      rows.sort! do |left, right|
-        comparison = 0
-        orderings.each_with_index do |(_, order), index|
-          comparison = order_compare(left[1][index], right[1][index], order)
-          break unless comparison.zero?
-        end
-        comparison.zero? ? left[2] <=> right[2] : comparison
-      end
-      rows.map!(&:first)
     end
 
     def aggregate_json_array(name, values, expression)
@@ -648,10 +668,9 @@ module JedNative
       JsonValue.new(data, binary: binary, source: binary ? nil : '{ ' + pairs.join(', ') + ' }')
     end
 
-    def ordered_aggregate(expression, group)
+    def within_group_intake(expression, rows)
       orders = expression.extra[:aggregate_order]
-      rows = []
-      group.each do |row|
+      lambda do |row|
         next if expression.extra[:filter_expr] && evaluate(expression.extra[:filter_expr], row) != true
         charge_checked
         values = orders.map { |compiled, _| evaluate(compiled, row) }
@@ -667,14 +686,18 @@ module JedNative
         end
         rows << values
       end
-      rows.sort! do |left, right|
-        comparison = 0
-        orders.each_with_index do |(_, order), index|
-          comparison = order_compare(left[index], right[index], order)
-          break unless comparison.zero?
-        end
-        comparison
+    end
+
+    def ordered_aggregate(expression, group)
+      orders = expression.extra[:aggregate_order]
+      rows = @taken_aggregate_inputs
+      @taken_aggregate_inputs = nil
+      unless rows
+        rows = []
+        take = within_group_intake(expression, rows)
+        group.each { |row| take.call(row) }
       end
+      rows.sort! { |left, right| compare_ordered_inputs(left, right, orders) }
       name = expression.value
       direct = expression.args.map { |arg| evaluate(arg, group.first || []) }
       if HYPOTHETICAL.include?(name)

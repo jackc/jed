@@ -17,9 +17,6 @@ module JedNative
     end
 
     def evaluate(expression, row, group = nil)
-      # ROLLUP/CUBE can replace an entire grouping expression with a stored
-      # grouping key (including NULL); evaluating its children would be wrong.
-      return super if group && @aggregate_group_states&.key?(group.object_id)
       case expression.kind
       when :literal
         return expression.value unless collatable_type?(expression.type)

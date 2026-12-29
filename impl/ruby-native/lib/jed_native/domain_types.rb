@@ -139,7 +139,7 @@ module JedNative
         inner = compile(node.merge(type: erased[0], type_mod: erased[1]), columns)
         domain_plan(erased[2].delete_suffix('[]'))
         result = Expression.new(kind: :domain_check, type: inner.type, value: erased[2], args: [inner],
-                                extra: { charge: inner.kind != :cast, type_mod: erased[1] })
+                                extra: { charge: true, type_mod: erased[1] })
         label = inner.instance_variable_get(:@native_collation)
         label = collation_label(erased[3]) if erased[3] && !label&.explicit
         result.instance_variable_set(:@native_collation, label) if label

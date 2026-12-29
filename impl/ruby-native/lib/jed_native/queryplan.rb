@@ -12,11 +12,11 @@ module JedNative
       explain_query(statement)
     end
 
-    def profile_checkpoint(phase)
+    def profile_checkpoint(phase, cost = @cost)
       frame = @explain_profile_frames&.last
       return unless frame
       frame[:nodes].each do |node|
-        node.actual = @cost - frame[:start] if node.phase == phase
+        node.actual = cost - frame[:start] if node.phase == phase
       end
     end
 

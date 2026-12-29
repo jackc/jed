@@ -67,6 +67,12 @@ module JedNative
       charge(units)
     end
 
+    # What the ceilings still allow.
+    def cost_headroom
+      room = @max_cost > 0 ? @max_cost - @cost : MAX_COST
+      @lifetime_max_cost > 0 ? [room, @lifetime_max_cost - @session_cost.total].min : room
+    end
+
     # A subquery, derived table, inline CTE body or set-operation arm runs on its
     # own statement counter under the same ceiling. The session pays as it runs.
     # The enclosing statement takes the total in one debit, for its next

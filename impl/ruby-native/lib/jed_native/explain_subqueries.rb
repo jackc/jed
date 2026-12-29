@@ -22,7 +22,7 @@ module JedNative
       @native_subquery_plan_frame = previous
     end
 
-    def profile_checkpoint(phase)
+    def profile_checkpoint(phase, cost = @cost)
       super
       frame = @explain_profile_frames&.last
       return unless phase == :scan && frame && frame[:hidden_subquery_work]

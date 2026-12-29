@@ -148,15 +148,15 @@ module JedNative
       result
     end
 
-    def profile_checkpoint(phase)
+    def profile_checkpoint(phase, cost = @cost)
       frame = @explain_profile_frames&.last
       return unless frame
       owner = frame[:plan].instance_variable_get(:@native_plan_owner)
       main = @explain_cte_main&.[](owner)
       root, start = main && main[:start] ? [main[:plan], main[:start]] : [frame[:plan], frame[:start]]
       nodes = owned_plan_nodes(root)
-      nodes.each { |node| node.actual = @cost - start if node.phase == phase }
-      root.actual = @cost - start if phase == :root
+      nodes.each { |node| node.actual = cost - start if node.phase == phase }
+      root.actual = cost - start if phase == :root
     end
 
     def profile_accumulate(phase, amount)
