@@ -533,7 +533,7 @@ impl BlockStore for ScratchBlockStore {
 }
 
 fn io_error(e: std::io::Error) -> EngineError {
-    EngineError::new(SqlState::IoError, format!("I/O error: {e}"))
+    EngineError::new(SqlState::IoError, format!("I/O error: {e}")).with_io(e)
 }
 
 fn checked_end(offset: u64, len: usize) -> Result<usize> {

@@ -1,15 +1,41 @@
-//! Rust core of the engine (CLAUDE.md §2).
+//! An embedded SQL database. Clone a [Database] to share it between threads.
+//! Use a [Session] for temporary tables, limits and other connection state.
 //!
-//! A downstream consumer of /spec — the canonical source of truth. This crate
-//! implements the step-1 surface (integer DDL/DML/SELECT) and ships a conformance
-//! harness (`src/bin/conformance.rs`) that runs the shared corpus.
+//! ```
+//! use jed::{AccessMode, Database};
+//! # fn main() -> jed::Result<()> {
+//! let db = Database::create_memory(Default::default())?;
+//! db.execute("CREATE TABLE notes (id i64 PRIMARY KEY, body text)", ())?;
+//! let mut tx = db.begin(AccessMode::ReadWrite)?;
+//! tx.execute("INSERT INTO notes VALUES ($1, $2)", (1, "hello"))?;
+//! tx.commit()?; // An earlier return drops the guard and rolls back.
 //!
-//! Boring, explicit modules with small footprints (CLAUDE.md §10).
+//! let stmt = db.prepare("SELECT body FROM notes WHERE id = $1")?;
+//! let body = db.query_row(&stmt, (1,), |row| row.get::<String>("body"))?;
+//! assert_eq!(body.as_deref(), Some("hello"));
+//! # Ok(()) }
+//! ```
+//!
+//! Iterate [Rows] to stream a result. Each pull can fail. Use [Option] for
+//! nullable columns, or [Row::into_values] to take all raw values.
+//!
+//! ```
+//! # fn main() -> jed::Result<()> {
+//! # let db = jed::Database::default();
+//! for row in db.query("SELECT 42 AS answer", ())? {
+//!     assert_eq!(row?.get::<i64>(0)?, 42);
+//! }
+//! # Ok(()) }
+//! ```
 
 // Now that the modules are private (the API-narrowing change), internal items whose only callers are
 // the in-crate tests read as dead code in the non-test `cargo build`. Allow that there; the `cargo
 // test` build (which compiles the tests) still flags genuinely-unused code.
 #![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(
+    not(any(test, feature = "tooling")),
+    deny(missing_docs, missing_debug_implementations)
+)]
 
 // The engine is internal machinery; the public API is the curated re-export façade below (CLAUDE.md
 // §2 — the embedding surface). Every module is private (`mod`), so only the items re-exported here
@@ -76,6 +102,8 @@ mod layout;
 mod layout_gen;
 mod leaf_vec;
 mod lexer;
+mod limit;
+pub use limit::Limit;
 mod lz4;
 mod memsize;
 mod notify;
@@ -123,19 +151,17 @@ mod integration_tests;
 pub mod sim;
 
 // --- public façade: the host-embedding API (CLAUDE.md §2). ---
-// The primary embedding surface is Database/Session (the converged §2.4 handle). `Engine` is the
-// lower-level single-threaded handle the in-repo conformance bin and the Ruby/WASM C-ABI wraps build
-// on (CLAUDE.md §2 — wrapping the Rust core wraps at this level); it stays public for them, but new
-// embedders should reach for Database/Session. `execute`/`execute_params` are its one-shot helpers.
-pub use api::{ExecutionPath, ExecutionStats, PlanNode, PreparedStatement, Rows, Transaction};
+pub use api::{
+    AccessMode, ExecutionPath, ExecutionStats, PlanNode, PreparedStatement, Rows, Transaction,
+};
 pub use cancel::CancellationToken;
 pub use crypto::{Argon2Params, Credential};
 pub use decimal::Decimal;
-// The rusqlite-style ergonomic layer (spec/design/api.md §11): native-typed params + typed row
-// scanning over the raw `Database`/`Session`/`Transaction` handles. Additive — the raw `&[Value]`
-// path is unchanged.
-pub use ergonomic::{Array, FromValue, Params, Row, ToValue};
-pub use error::{EngineError, Result, SqlState};
+pub use ergonomic::{
+    Array, ColumnIndex, FromValue, Params, Row, Statement, ToValue, params_from_iter,
+};
+pub(crate) use error::EngineError;
+pub use error::{Error, Result, SqlState};
 pub use executor::{
     CollationInfo, CommitDurability, DEFAULT_MAX_SQL_LENGTH, DEFAULT_MAX_TEMP_STORAGE_BYTES,
     DEFAULT_PAGE_SIZE, DEFAULT_TEMP_BUFFERS, ScriptSummary, SessionOptions, TxStatus,
@@ -201,9 +227,10 @@ pub(crate) use executor::Engine;
 // white-box test drain helper (`query_outcome`), never nameable outside the crate.
 pub(crate) use executor::Outcome;
 pub use file::{
-    CreateOptions, DEFAULT_FLUSH_INTERVAL_MS, DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS,
-    DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_YIELD_GRACE_MS, DeserializeOptions, Locking, MemoryOptions,
-    OpenOptions, Ownership, ScratchEncryption, Synchronous,
+    CreateOptions, DEFAULT_FILE_LOCK_TIMEOUT, DEFAULT_FLUSH_INTERVAL,
+    DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT, DEFAULT_SHUTDOWN_GRACE, DEFAULT_YIELD_GRACE,
+    DeserializeOptions, Locking, MemoryOptions, OpenOptions, Ownership, ScratchEncryption,
+    Synchronous,
 };
 pub use notify::{CommitEvent, CommitHook};
 pub use privileges::{Privilege, PrivilegeSet, Privileges};
@@ -228,6 +255,7 @@ pub use value::{ArrayVal, RangeVal, Value};
 /// low-level `Engine` (which is fully internal). Hosts introspect through SQL — the `jed_` catalog
 /// relations (introspection.md) — never these accessors.
 #[doc(hidden)]
+#[cfg(any(test, feature = "tooling"))]
 pub mod tooling {
     // The CLI renders query results + dumps schema using these internal types (returned by
     // `Database::table` / `Session::table`).

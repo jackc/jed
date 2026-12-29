@@ -17,16 +17,23 @@ Transaction callbacks commit on success and roll back on error. Rust offers `upd
 for writes and `await db.transaction(fn, { readOnly: true })` for a read-only snapshot.
 A database creates a fresh session for the callback. You can also call these helpers on a session.
 
-For explicit control, begin on a session and commit or roll back the transaction. Go also
-supports `Begin` on the database. TypeScript's `await session.begin({ readOnly, signal })`
+For explicit control, begin on a session and commit or roll back the transaction. Go and Rust
+also support beginning a transaction on the database.
+
+In Rust, `db.begin(AccessMode::ReadWrite)?` acquires the writer gate and owns a fresh session.
+`session.begin(AccessMode::ReadOnly)?` borrows that session and pins its snapshot. Either
+mode works on either handle. Commit or roll back the returned guard explicitly, or let it
+drop to roll back, including on early return or panic. Host commit reports `25P02` after
+rolling back a failed block.
+
+TypeScript's `await session.begin({ readOnly, signal })`
 returns a transaction that owns the session until it ends. Use `tx` for every statement
 inside a callback. A competing write through `db` waits for the writer, then fails with
 `55P03` after five seconds by default. Set `lockTimeoutMs` on open or on the session
 to change the wait. Zero waits indefinitely. A transaction's `signal` applies to its
 statements, fetches and commit. Rollback remains available after cancellation.
 
-The closure owns the transaction's lifetime: issuing `COMMIT` or `ROLLBACK` from inside it (as SQL,
-or by calling `tx.commit()` / `tx.rollback()`) is refused with `2D000`, and the SQL form fails the
+Rust closures borrow the guard, so only the caller can consume it. In a transaction guard, issuing `COMMIT` or `ROLLBACK` as SQL is refused with `2D000` and fails the
 block like any other error. If your closure swallows a statement error and returns normally,
 `update` reports `25P02` instead of pretending to commit — a failed transaction commits nothing.
 Savepoints (below) work inside the closure as usual. (The async TypeScript runtime drives the block

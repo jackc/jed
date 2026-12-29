@@ -79,11 +79,11 @@ fn versioned_band_env(
                 "band_has",
                 vec!["band", "i64"],
                 "boolean",
-                Box::new(|_ctx, args: &[Value]| {
+                |_ctx, args: &[Value]| {
                     Ok(Value::Bool(
                         band_floor(int_of(&args[0])) == int_of(&args[1]),
                     ))
-                }),
+                },
             )
             .volatility(Volatility::Immutable)
             .component_id(BAND_COMPONENT),
@@ -136,7 +136,7 @@ fn create_band_file(path: &std::path::Path) {
 fn band_plan(db: &mut Database, sql: &str) -> String {
     match db
         .query_outcome(&format!("EXPLAIN {sql}"), &[])
-        .unwrap_or_else(|e| panic!("EXPLAIN {sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("EXPLAIN {sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -155,12 +155,12 @@ fn full_check(db: &Database) -> jed::IntegrityReport {
         "main",
         &IntegrityCheckOptions {
             level: IntegrityLevel::Full,
-            max_findings: 0,
+            max_findings: crate::Limit::Unlimited,
             constraints: false,
             cancel: None,
         },
     )
-    .unwrap_or_else(|e| panic!("integrity: {}", e.message))
+    .unwrap_or_else(|e| panic!("integrity: {}", e.message()))
 }
 
 const BAND_QUERY: &str = "SELECT id FROM b WHERE v ~= 1 ORDER BY id";
@@ -189,15 +189,10 @@ fn equality_class(name: &str, version: u32) -> HostGistOpclass {
 #[test]
 fn predicate_registration_and_prepare() {
     let function = |name, strict, volatility| {
-        HostFunction::new(
-            name,
-            vec!["i64", "band", "f64"],
-            "boolean",
-            Box::new(|_, args| {
-                assert!(matches!(args[2], Value::Float64(_)));
-                Ok(Value::Bool(int_of(&args[0]) == int_of(&args[1])))
-            }),
-        )
+        HostFunction::new(name, vec!["i64", "band", "f64"], "boolean", |_, args| {
+            assert!(matches!(args[2], Value::Float64(_)));
+            Ok(Value::Bool(int_of(&args[0]) == int_of(&args[1])))
+        })
         .strict(strict)
         .volatility(volatility)
     };
@@ -270,17 +265,12 @@ fn predicate_registration_and_prepare() {
 #[test]
 fn ordering_registration_and_prepare() {
     let function = |name, strict, volatility| {
-        HostFunction::new(
-            name,
-            vec!["band", "f64"],
-            "f64",
-            Box::new(|_, args| {
-                let Value::Float64(q) = args[1] else {
-                    panic!("expected converted f64 argument");
-                };
-                Ok(Value::Float64((int_of(&args[0]) as f64 - q).abs()))
-            }),
-        )
+        HostFunction::new(name, vec!["band", "f64"], "f64", |_, args| {
+            let Value::Float64(q) = args[1] else {
+                panic!("expected converted f64 argument");
+            };
+            Ok(Value::Float64((int_of(&args[0]) as f64 - q).abs()))
+        })
         .strict(strict)
         .volatility(volatility)
     };
@@ -461,12 +451,12 @@ fn gist_expression_reopen() {
                     "project_band",
                     vec!["i64"],
                     "band",
-                    Box::new(move |_, args: &[Value]| {
+                    move |_, args: &[Value]| {
                         Ok(Value::host_int(
                             "band",
                             int_of(&args[0]) + i64::from(function_version),
                         ))
-                    }),
+                    },
                 )
                 .volatility(Volatility::Immutable)
                 .component_id(BAND_COMPONENT)
@@ -553,12 +543,9 @@ fn label_env(fixed: bool, typ: u32, function: u32, class: u32, tz: bool) -> Envi
     if function != 0 {
         b = b
             .register_function(
-                HostFunction::new(
-                    "as_label",
-                    vec!["text"],
-                    "label",
-                    Box::new(|_, args| Ok(Value::host("label", args[0].render().into_bytes()))),
-                )
+                HostFunction::new("as_label", vec!["text"], "label", |_, args| {
+                    Ok(Value::host("label", args[0].render().into_bytes()))
+                })
                 .component_id("test/as_label")
                 .volatility(Volatility::Immutable)
                 .semantic_version(function),
@@ -778,13 +765,13 @@ fn host_opclass_bool_class() {
                 "yes_is",
                 vec!["yes", "boolean"],
                 "boolean",
-                Box::new(|_ctx, args: &[Value]| {
+                |_ctx, args: &[Value]| {
                     let host = args[0].as_host_bool().expect("a yes value");
                     let Value::Bool(b) = args[1] else {
                         unreachable!("a boolean argument")
                     };
                     Ok(Value::Bool(host == b))
-                }),
+                },
             )
             .volatility(Volatility::Immutable)
             .component_id("com.example/yes"),

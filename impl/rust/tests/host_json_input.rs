@@ -20,7 +20,8 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         run(&mut db, s);
     }
@@ -29,13 +30,13 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 fn rows_p(db: &mut Session, sql: &str, params: &[Value]) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, params)
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -68,7 +69,7 @@ fn outcome(db: &mut Session, sql: &str) -> String {
     match db.query_outcome(sql, &[]) {
         Ok(Outcome::Query { rows, .. }) => format!("rows {rows:?}"),
         Ok(Outcome::Statement { rows_affected, .. }) => format!("affected {rows_affected:?}"),
-        Err(e) => format!("error {} {}", e.code(), e.message),
+        Err(e) => format!("error {} {}", e.code(), e.message()),
     }
 }
 
@@ -102,11 +103,9 @@ fn host_json_result_is_read_through_json_in() {
         "row_doc",
         vec![ScalarType::Text],
         "json",
-        Box::new(
-            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
-                Ok(Value::Json(doc(&text_of(&args[0]))))
-            },
-        ),
+        |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+            Ok(Value::Json(doc(&text_of(&args[0]))))
+        },
     );
     let batch = HostFunction::batched(
         "batch_doc",
@@ -141,7 +140,7 @@ fn host_json_result_is_read_through_json_in() {
     for f in [row, batch, lane] {
         b = b
             .register_function(f.volatility(Volatility::Immutable))
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     let mut s = db_ext(
         b.build(),
@@ -182,11 +181,9 @@ fn host_jsonpath_result_is_canonical() {
         "row_path",
         vec![ScalarType::Text],
         "jsonpath",
-        Box::new(
-            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
-                Ok(Value::JsonPath(text_of(&args[0])))
-            },
-        ),
+        |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+            Ok(Value::JsonPath(text_of(&args[0])))
+        },
     );
     let lane = HostFunction::lanes(
         "lane_path",
@@ -205,7 +202,7 @@ fn host_jsonpath_result_is_canonical() {
     for f in [row, lane] {
         b = b
             .register_function(f.volatility(Volatility::Immutable))
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     let mut s = db_ext(
         b.build(),
@@ -295,7 +292,7 @@ fn json_parameters_read_through_input() {
             ])),
         ],
     )
-    .unwrap_or_else(|e| panic!("insert: {}", e.message));
+    .unwrap_or_else(|e| panic!("insert: {}", e.message()));
     let rows = rows_p(&mut s, "SELECT p, ps, j, b, b -> 'a' FROM p", &[]);
     let got: Vec<String> = rows[0].iter().map(Value::render).collect();
     assert_eq!(

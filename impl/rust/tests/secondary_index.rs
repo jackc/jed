@@ -15,7 +15,7 @@ fn tmp(name: &str) -> PathBuf {
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
 }
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
@@ -50,7 +50,8 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 fn db20() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)");
     for i in 1..=20 {
         run(
@@ -74,7 +75,8 @@ fn db20() -> Session {
 fn auto_naming_matches_postgres() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE T (A i32 PRIMARY KEY, B i32)");
     run(&mut db, "CREATE INDEX ON T (B)"); // t_b_idx
     run(&mut db, "CREATE INDEX ON T (B)"); // t_b_idx1
@@ -116,7 +118,8 @@ fn auto_naming_matches_postgres() {
 fn ddl_errors_match_postgres() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (a i32 PRIMARY KEY, s f64)");
     // Table existence first (even with a bad column).
     assert_eq!(
@@ -209,7 +212,8 @@ fn round_trips_through_the_on_disk_image() {
     let img = db.to_image(8192, 1).unwrap();
     let mut loaded = Database::from_image(&img, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(loaded.to_image(8192, 1).unwrap(), img, "byte-stable reload");
     let t = loaded.table("t").unwrap();
     assert_eq!(t.indexes.len(), 1);
@@ -261,7 +265,8 @@ fn file_backed_paged_reopen_uses_the_index() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)");
     for i in 1..=20 {
         run(
@@ -281,7 +286,8 @@ fn file_backed_paged_reopen_uses_the_index() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     // The paged open reads the index tree as a skeleton; the logical cost is unchanged.
     assert_eq!(
         cost(&mut reopened, "SELECT id FROM t WHERE v = 3"),
@@ -303,7 +309,8 @@ fn file_backed_paged_reopen_uses_the_index() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         ids(&mut again, "SELECT id FROM t WHERE v = 3 ORDER BY id"),
         vec![3, 4, 8, 18]
@@ -317,9 +324,9 @@ fn file_backed_paged_reopen_uses_the_index() {
 #[test]
 fn create_index_honors_the_cost_ceiling() {
     let mut db = db20();
-    db.set_max_cost(10); // the build scan costs 21
+    db.set_max_cost(crate::Limit::At(10)).unwrap(); // the build scan costs 21
     assert_eq!(err_code(&mut db, "CREATE INDEX t_v_idx ON t (v)"), "54P01");
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     assert!(db.table("t").unwrap().indexes.is_empty());
     run(&mut db, "CREATE INDEX t_v_idx ON t (v)");
 }

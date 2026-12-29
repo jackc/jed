@@ -91,21 +91,21 @@ pub fn run(
                     let _ = render::write_query(out, opts.format, &columns, &rows, cost);
                 }
                 Err(e) => {
-                    let _ = writeln!(err, "{name}:{line}: ERROR {}: {}", e.code(), e.message);
+                    let _ = writeln!(err, "{name}:{line}: ERROR {}: {}", e.code(), e.message());
                     // psql's error cursor, then the structured Detail and Hint as psql's
                     // following lines (spec/design/cli.md §5).
-                    if let Some(cursor) = e.position.and_then(|p| cursor_lines(&sql, p)) {
+                    if let Some(cursor) = e.position().and_then(|p| cursor_lines(&sql, p)) {
                         let _ = writeln!(err, "{cursor}");
                     }
-                    if let Some(detail) = &e.detail {
+                    if let Some(detail) = &e.detail() {
                         let _ = writeln!(err, "DETAIL:  {detail}");
                     }
-                    if let Some(hint) = &e.hint {
+                    if let Some(hint) = &e.hint() {
                         let _ = writeln!(err, "HINT:  {hint}");
                     }
                     // The database holding the error's table, when it is not `main` — a host
                     // attachment or `temp` (error-fields.md §12).
-                    if let Some(db) = e.database_name.as_deref().filter(|d| *d != "main") {
+                    if let Some(db) = e.database_name().filter(|d| *d != "main") {
                         let _ = writeln!(err, "DATABASE:  {db}");
                     }
                     if let Some(hint) = hint_for(e.code()) {

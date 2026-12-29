@@ -19,7 +19,8 @@ fn one(db: &mut Session, sql: &str) -> Value {
 fn bool_i32_round_trip_smoke() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(one(&mut db, "SELECT CAST(TRUE AS i32)"), Value::Int(1));
     assert_eq!(one(&mut db, "SELECT FALSE::int"), Value::Int(0));
     assert_eq!(

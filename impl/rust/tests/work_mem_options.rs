@@ -43,7 +43,7 @@ fn open_options_work_mem_zero_is_default_budget() {
     let db = Engine::open_with_options(
         &path,
         OpenOptions {
-            work_mem: 0,
+            work_mem: crate::Limit::Default,
             ..Default::default()
         },
     )
@@ -54,7 +54,7 @@ fn open_options_work_mem_zero_is_default_budget() {
     let db = Engine::open_with_options(
         &path,
         OpenOptions {
-            work_mem: 1 << 20,
+            work_mem: crate::Limit::At(1 << 20),
             ..Default::default()
         },
     )
@@ -78,23 +78,28 @@ fn set_work_mem_zero_is_unlimited() {
 /// back-to-default setter input). Covers a created and a reopened file; an in-memory handle keeps the
 /// default.
 fn assert_handle_work_mem(db: &Database) {
-    assert_eq!(db.session(SessionOptions::default()).work_mem(), 1 << 20);
-    let explicit = db.session(SessionOptions {
-        work_mem: 2 << 20,
-        ..Default::default()
-    });
-    assert_eq!(explicit.work_mem(), 2 << 20);
-    let mut s = db.session(SessionOptions::default());
-    s.set_work_mem(0);
+    assert_eq!(
+        db.session(SessionOptions::default()).unwrap().work_mem(),
+        crate::Limit::At(1 << 20)
+    );
+    let explicit = db
+        .session(SessionOptions {
+            work_mem: crate::Limit::At(2 << 20),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(explicit.work_mem(), crate::Limit::At(2 << 20));
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    s.set_work_mem(crate::Limit::Unlimited).unwrap();
     assert_eq!(
         s.work_mem(),
-        0,
+        crate::Limit::Unlimited,
         "runtime 0 is unlimited, not the handle default"
     );
     // Read and write sessions mint from the handle too.
-    assert_eq!(db.read_session().work_mem(), 1 << 20);
+    assert_eq!(db.read_session().work_mem(), crate::Limit::At(1 << 20));
     let mut w = db.write_session();
-    assert_eq!(w.work_mem(), 1 << 20);
+    assert_eq!(w.work_mem(), crate::Limit::At(1 << 20));
     w.rollback().unwrap();
 }
 
@@ -103,7 +108,7 @@ fn sessions_inherit_handle_work_mem() {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("wm_handle_default.jed");
     let _ = std::fs::remove_file(&path);
     let open = OpenOptions {
-        work_mem: 1 << 20,
+        work_mem: crate::Limit::At(1 << 20),
         locking: Locking::None,
         skip_fsync: true,
         ..Default::default()
@@ -125,7 +130,7 @@ fn sessions_inherit_handle_work_mem() {
 
     let mem = Database::create_memory(MemoryOptions::default()).unwrap();
     assert_eq!(
-        mem.session(SessionOptions::default()).work_mem(),
-        DEFAULT_WORK_MEM
+        mem.session(SessionOptions::default()).unwrap().work_mem(),
+        crate::Limit::effective((DEFAULT_WORK_MEM) as u64)
     );
 }

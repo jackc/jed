@@ -363,7 +363,7 @@ const RESERVED: &[(&str, u8)] = &[
 fn assert_violation(result: jed::Result<impl std::fmt::Debug>, what: &str) {
     match result {
         Ok(v) => panic!("{what}: decoded without error: {v:?}"),
-        Err(e) => assert_eq!(e.state, SqlState::ProtocolViolation, "{what}: {e:?}"),
+        Err(e) => assert_eq!(e.state(), SqlState::ProtocolViolation, "{what}: {e:?}"),
     }
 }
 
@@ -607,6 +607,6 @@ fn read_frame_streams_frames() {
     for cut in [2, 4, end_read.len() - 1] {
         let mut short = std::io::Cursor::new(end_read[..cut].to_vec());
         let err = read_frame(&mut short, 0).unwrap_err();
-        assert_eq!(err.state, SqlState::ConnectionFailure, "cut at {cut}");
+        assert_eq!(err.state(), SqlState::ConnectionFailure, "cut at {cut}");
     }
 }

@@ -1,4 +1,4 @@
-//! Session surface (spec/design/session.md §2): a **stateful session** minted by `db.session(opts)`
+//! Session surface (spec/design/session.md §2): a **stateful session** minted by `db.session(opts).unwrap()`
 //! over a shared [`Database`] core (each owns its private engine, shares committed storage through
 //! the core, carries an independent envelope, and runs autocommit with the lazy gate — no swap) —
 //! holding an open block across separate calls (the PG/SQLite connection model), and **additional**
@@ -22,7 +22,8 @@ fn default_session_is_stateful_across_calls() {
     // §2.1), and `db.status()` exposes the explicit state machine.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(db.status(), TxStatus::Idle);
 
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
@@ -46,7 +47,8 @@ fn failed_block_is_the_failed_state() {
     // ROLLBACK/COMMIT is 25P02 (§2.2 / transactions.md §6), and ROLLBACK returns to Idle.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("BEGIN", &[]).unwrap();
     assert_eq!(
         db.query_outcome("SELECT * FROM missing", &[])
@@ -69,19 +71,21 @@ fn additional_session_shares_storage_with_independent_settings() {
     // Two sessions over one shared Database core: each owns its private Engine, but committed storage
     // is shared through the core (§2.4) — no swap. Settings (the cost ceiling) are independent.
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut a = db.session(SessionOptions::default());
+    let mut a = db.session(SessionOptions::default()).unwrap();
     a.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     a.query_outcome("INSERT INTO t VALUES (1, 10)", &[])
         .unwrap();
 
     // A second session with its own cost ceiling — `a`'s is untouched.
-    let mut s = db.session(SessionOptions {
-        max_cost: 21,
-        ..SessionOptions::default()
-    });
-    assert_eq!(s.max_cost(), 21);
-    assert_eq!(a.max_cost(), 0);
+    let mut s = db
+        .session(SessionOptions {
+            max_cost: crate::Limit::At(21),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+    assert_eq!(s.max_cost(), crate::Limit::At(21));
+    assert_eq!(a.max_cost(), crate::Limit::Unlimited);
 
     // It sees `a`'s committed data (committed storage is shared via the core).
     assert_eq!(
@@ -102,7 +106,7 @@ fn additional_session_shares_storage_with_independent_settings() {
 
     // Each session keeps its own state/settings: `a` is still Idle and unlimited.
     assert_eq!(a.status(), TxStatus::Idle);
-    assert_eq!(a.max_cost(), 0);
+    assert_eq!(a.max_cost(), crate::Limit::Unlimited);
 }
 
 #[test]
@@ -110,7 +114,7 @@ fn additional_session_cost_ceiling_is_enforced() {
     // The session's *settings* drive the execution path: a tiny ceiling aborts the scan with 54P01,
     // while an unlimited session runs it fine — both over the same shared core.
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut a = db.session(SessionOptions::default());
+    let mut a = db.session(SessionOptions::default()).unwrap();
     a.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     a.query_outcome("INSERT INTO t VALUES (1), (2), (3)", &[])
@@ -118,10 +122,12 @@ fn additional_session_cost_ceiling_is_enforced() {
 
     a.query_outcome("SELECT * FROM t", &[]).unwrap(); // unlimited
 
-    let mut s = db.session(SessionOptions {
-        max_cost: 1,
-        ..SessionOptions::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            max_cost: crate::Limit::At(1),
+            ..SessionOptions::default()
+        })
+        .unwrap();
     assert_eq!(
         s.query_outcome("SELECT * FROM t", &[])
             .err()
@@ -132,17 +138,17 @@ fn additional_session_cost_ceiling_is_enforced() {
 
     // The unlimited session is unaffected.
     a.query_outcome("SELECT * FROM t", &[]).unwrap();
-    assert_eq!(a.max_cost(), 0);
+    assert_eq!(a.max_cost(), crate::Limit::Unlimited);
 }
 
 #[test]
 fn additional_session_update_closure_commits_to_shared_storage() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut a = db.session(SessionOptions::default());
+    let mut a = db.session(SessionOptions::default()).unwrap();
     a.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.update(|tx| {
         tx.query_outcome("INSERT INTO t VALUES (1)", &[])?;
         tx.query_outcome("INSERT INTO t VALUES (2)", &[])?;

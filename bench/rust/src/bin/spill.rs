@@ -30,19 +30,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Database::open_with_options(
             &args[2],
             OpenOptions {
-                cache_bytes: cache,
+                cache_bytes: if cache == 0 {
+                    jed::Limit::Default
+                } else {
+                    jed::Limit::At(cache as u64)
+                },
                 locking: Locking::None,
                 ..Default::default()
             },
         )?
     };
-    let mut session = db.session(SessionOptions::default());
+    let mut session = db.session(SessionOptions::default()).unwrap();
+    let budget = if budget == 0 {
+        jed::Limit::Unlimited
+    } else {
+        jed::Limit::At(budget as u64)
+    };
     if args[1] == "temp" {
         // Temp-table spill (spec/design/temp-tables.md §6): the budget is the resident temp_buffers.
-        session.set_temp_buffers(budget);
-        session.set_max_temp_storage_bytes(0);
+        session.set_temp_buffers(budget)?;
+        session.set_max_temp_storage_bytes(jed::Limit::Unlimited)?;
     } else {
-        session.set_work_mem(budget);
+        session.set_work_mem(budget)?;
     }
     for line in BufReader::new(std::fs::File::open(&args[4])?).lines() {
         let line = line?;

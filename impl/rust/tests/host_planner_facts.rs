@@ -14,7 +14,7 @@ use jed::{
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -42,11 +42,9 @@ fn declared_traps_moves_a_conjunct() {
             name,
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(
-                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
-                    Ok(a[0].clone())
-                },
-            ),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                Ok(a[0].clone())
+            },
         )
         .volatility(v)
     };
@@ -59,14 +57,15 @@ fn declared_traps_moves_a_conjunct() {
     ] {
         b = b
             .register_function(f)
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     let mut db = Database::create_memory(MemoryOptions {
         environment: b.build(),
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in [
         "CREATE TABLE a (id i32 PRIMARY KEY, x i64)",
         "CREATE TABLE b (id i32 PRIMARY KEY, aid i32)",
@@ -74,7 +73,7 @@ fn declared_traps_moves_a_conjunct() {
         "INSERT INTO b VALUES (10, 1), (11, 2), (12, 3)",
     ] {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     for (name, moves) in [
         ("nt_imm", true),

@@ -263,7 +263,7 @@ pub(super) fn validate(
 ) -> Result<Option<HashSet<u32>>> {
     match validate_inner(meta, physical, window, &mut read) {
         Ok(ids) => Ok(Some(ids)),
-        Err(e) if e.state == SqlState::DataCorrupted => Ok(None),
+        Err(e) if e.state() == SqlState::DataCorrupted => Ok(None),
         Err(e) => Err(e),
     }
 }

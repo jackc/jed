@@ -13,7 +13,8 @@ fn create(db: &mut Session, sql: &str) -> jed::Result<Outcome> {
 fn creates_table_with_resolved_types_and_pk() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let out = create(
         &mut db,
         "CREATE TABLE nums (id i32 PRIMARY KEY, small i16, big i64)",
@@ -47,7 +48,8 @@ fn creates_table_with_resolved_types_and_pk() {
 fn sql_standard_type_aliases_resolve() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     create(
         &mut db,
         "CREATE TABLE t (a smallint, b integer, c int, d bigint)",
@@ -65,7 +67,8 @@ fn bare_names_fold_and_host_lookup_is_exact() {
     // A bare name folds to lowercase; the host API looks a name up exactly (grammar.md §3).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     create(&mut db, "create table T (Id I32 primary key)").unwrap();
     assert!(db.table("t").is_some());
     assert!(db.table("T").is_none());
@@ -79,7 +82,8 @@ fn bare_names_fold_and_host_lookup_is_exact() {
 fn duplicate_table_is_rejected() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     create(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)").unwrap();
     let err = create(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)").unwrap_err();
     assert_eq!(err.code(), "42P07");
@@ -89,7 +93,8 @@ fn duplicate_table_is_rejected() {
 fn duplicate_column_is_rejected() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let err = create(&mut db, "CREATE TABLE t (a i32, a i16)").unwrap_err();
     assert_eq!(err.code(), "42701");
 }
@@ -98,7 +103,8 @@ fn duplicate_column_is_rejected() {
 fn unknown_type_is_rejected() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let err = create(&mut db, "CREATE TABLE t (a int128)").unwrap_err();
     assert_eq!(err.code(), "42704");
     // The old jed bit-names are a CLEAN BREAK — replaced by the i/f prefix, no longer
@@ -125,7 +131,8 @@ fn pg_byte_shorthand_type_names_are_accepted() {
     // int8-means-8-bit collision, and a future 8-bit i8 stays free.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     create(
         &mut db,
         "CREATE TABLE t (a int2, b int4, c int8, d float4, e float8)",
@@ -148,7 +155,8 @@ fn pg_byte_shorthand_type_names_are_accepted() {
 fn multiple_primary_keys_are_rejected() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let err = create(
         &mut db,
         "CREATE TABLE t (a i32 PRIMARY KEY, b i32 PRIMARY KEY)",
@@ -161,7 +169,8 @@ fn multiple_primary_keys_are_rejected() {
 fn syntax_errors_are_reported() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         create(&mut db, "CREATE TABLE t").unwrap_err().code(),
         "42601"
@@ -181,7 +190,8 @@ fn syntax_errors_are_reported() {
 fn catalog_order_is_exact_name_bytes_across_reload() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "CREATE TABLE a (id i32 PRIMARY KEY)",
         "CREATE TABLE \"C\" (id i32 PRIMARY KEY)",
@@ -196,7 +206,8 @@ fn catalog_order_is_exact_name_bytes_across_reload() {
     let image = db.to_image(8192, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         loaded.table_names(),
         vec!["B".to_string(), "C".to_string(), "a".to_string()]
@@ -214,6 +225,7 @@ fn catalog_order_is_exact_name_bytes_across_reload() {
     // nextval above advanced "Seq", so compare against a fresh reload of the original image.
     let fresh = Database::from_image(&image, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(fresh.to_image(8192, 1).unwrap(), image);
 }

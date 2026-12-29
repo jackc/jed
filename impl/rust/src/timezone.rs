@@ -80,7 +80,9 @@ pub enum ZoneRef {
 /// Introspection row for `db.LoadedTimeZones` (timezones.md §3.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimeZoneInfo {
+    /// Time zone name.
     pub name: String,
+    /// Version of the loaded time zone data.
     pub tzdata_version: String,
 }
 

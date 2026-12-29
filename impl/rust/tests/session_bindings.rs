@@ -15,17 +15,19 @@ fn database(environment: Environment) -> Database {
 }
 
 fn reader(name: &str, key: SessionKey<i64>) -> HostFunction {
-    HostFunction::new(
-        name,
-        Vec::<&str>::new(),
-        "i64",
-        Box::new(move |ctx, _| Ok(key.get(ctx)?.map_or(Value::Null, |v| Value::Int(*v)))),
-    )
+    HostFunction::new(name, Vec::<&str>::new(), "i64", move |ctx, _| {
+        Ok(key.get(ctx)?.map_or(Value::Null, |v| Value::Int(*v)))
+    })
     .volatility(Volatility::Stable)
 }
 
 fn row(s: &mut Session, sql: &str) -> Vec<Value> {
-    s.query(sql, &[]).unwrap().next().unwrap().unwrap()
+    s.query(sql, &[])
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .into_values()
 }
 
 #[test]
@@ -49,11 +51,12 @@ fn typed_keys_are_independent_and_bound_to_the_executing_session() {
     db.execute("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
         .unwrap();
     db.execute("INSERT INTO t VALUES (1), (2)", &[]).unwrap();
-    let mut a = db.session(opts(42));
-    let mut b = db.read_session_with(opts(17));
+    let mut a = db.session(opts(42)).unwrap();
+    let mut b = db.session(opts(17)).unwrap();
+    let mut b = b.begin(jed::AccessMode::ReadOnly).unwrap();
     let stmt = a.prepare("SELECT first_id(), second_id() FROM t").unwrap();
-    let mut rows_a = a.query_prepared(&stmt, &[]).unwrap();
-    let mut rows_b = b.query_prepared(&stmt, &[]).unwrap();
+    let mut rows_a = a.query(&stmt, &[]).unwrap();
+    let mut rows_b = b.query(&stmt, &[]).unwrap();
     a.close();
     drop(b);
     for _ in 0..2 {
@@ -66,14 +69,18 @@ fn typed_keys_are_independent_and_bound_to_the_executing_session() {
             [Value::Int(42), Value::Int(0)]
         );
     }
-    let mut w = db.write_session_with(opts(99));
-    assert_eq!(row(&mut w, "SELECT first_id()"), [Value::Int(99)]);
+    let mut w = db.session(opts(99)).unwrap();
+    let mut w = w.begin(jed::AccessMode::ReadWrite).unwrap();
     assert_eq!(
-        db.query_prepared(&stmt, &[])
+        w.query("SELECT first_id()", ())
             .unwrap()
             .next()
             .unwrap()
             .unwrap(),
+        [Value::Int(99)]
+    );
+    assert_eq!(
+        db.query(&stmt, &[]).unwrap().next().unwrap().unwrap(),
         [Value::Null, Value::Null],
     );
 }
@@ -84,10 +91,12 @@ fn explicit_close_releases_the_sessions_reference() {
     let key = SessionKey::new();
     let data = Arc::new(42);
     let weak = Arc::downgrade(&data);
-    let mut session = db.session(SessionOptions {
-        bindings: SessionBindings::new([key.bind(data)]).unwrap(),
-        ..Default::default()
-    });
+    let mut session = db
+        .session(SessionOptions {
+            bindings: SessionBindings::new([key.bind(data)]).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
     assert!(weak.upgrade().is_some());
     session.close();
     assert!(weak.upgrade().is_none());
@@ -102,23 +111,18 @@ fn lazy_initialization_is_per_session_even_for_frozen_cursors() {
         AtomicI64::new(0)
     });
     let kernel_key = key.clone();
-    let f = HostFunction::new(
-        "sequence_id",
-        Vec::<&str>::new(),
-        "i64",
-        Box::new(move |ctx, _| {
-            let value = kernel_key.get(ctx)?.unwrap();
-            Ok(Value::Int(value.fetch_add(1, Ordering::Relaxed)))
-        }),
-    )
+    let f = HostFunction::new("sequence_id", Vec::<&str>::new(), "i64", move |ctx, _| {
+        let value = kernel_key.get(ctx)?.unwrap();
+        Ok(Value::Int(value.fetch_add(1, Ordering::Relaxed)))
+    })
     .volatility(Volatility::Volatile);
     let db = database(Environment::builder().register_function(f).unwrap().build());
     db.execute("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
         .unwrap();
     db.execute("INSERT INTO t VALUES (1), (2)", &[]).unwrap();
     let opts = SessionOptions::default();
-    let mut s = db.session(opts.clone());
-    let mut other = db.session(opts);
+    let mut s = db.session(opts.clone()).unwrap();
+    let mut other = db.session(opts).unwrap();
     let mut cursor = s.query("SELECT sequence_id() FROM t", &[]).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     assert_eq!(cursor.next().unwrap().unwrap(), [Value::Int(0)]);
@@ -129,10 +133,12 @@ fn lazy_initialization_is_per_session_even_for_frozen_cursors() {
     s.execute("ROLLBACK", &[]).unwrap();
     assert_eq!(row(&mut s, "SELECT sequence_id()"), [Value::Int(3)]);
     assert_eq!(row(&mut other, "SELECT sequence_id()"), [Value::Int(0)]);
-    let mut explicit = db.session(SessionOptions {
-        bindings: SessionBindings::new([key.bind(AtomicI64::new(80))]).unwrap(),
-        ..Default::default()
-    });
+    let mut explicit = db
+        .session(SessionOptions {
+            bindings: SessionBindings::new([key.bind(AtomicI64::new(80))]).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(row(&mut explicit, "SELECT sequence_id()"), [Value::Int(80)]);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
@@ -142,15 +148,10 @@ fn forbidden_reads_fail_even_when_ignored_and_never_initialize() {
     let key = SessionKey::<i64>::with_initializer(|| panic!("initializer must not run"));
     let imm = key.clone();
     let prepare = key.clone();
-    let f = HostFunction::new(
-        "imm",
-        Vec::<&str>::new(),
-        "i64",
-        Box::new(move |ctx, _| {
-            let _ = imm.get(ctx);
-            Ok(Value::Int(1))
-        }),
-    )
+    let f = HostFunction::new("imm", Vec::<&str>::new(), "i64", move |ctx, _| {
+        let _ = imm.get(ctx);
+        Ok(Value::Int(1))
+    })
     .volatility(Volatility::Immutable);
     let prepared = reader("prepared", SessionKey::new()).prepare(Box::new(move |ctx| {
         let _ = prepare.get(ctx);
@@ -183,8 +184,8 @@ fn forbidden_reads_fail_even_when_ignored_and_never_initialize() {
         ("SELECT 'x'::probe", "0A000"),
     ] {
         let e = db.execute(sql, &[]).unwrap_err();
-        assert_eq!(e.code(), code, "{sql}: {}", e.message);
-        assert!(e.message.contains("session bindings"), "{}", e.message);
+        assert_eq!(e.code(), code, "{sql}: {}", e.message());
+        assert!(e.message().contains("session bindings"), "{}", e.message());
     }
 }
 
@@ -210,7 +211,7 @@ fn speculative_batch_defers_first_read_to_replay() {
     )
     .volatility(Volatility::Stable);
     let db = database(Environment::builder().register_function(f).unwrap().build());
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
         .unwrap();
     s.execute(

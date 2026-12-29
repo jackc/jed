@@ -45,7 +45,7 @@ fn effective_link(
 
 /// Whether the 42704 of a type that does not exist.
 fn is_missing_type(e: &EngineError) -> bool {
-    e.state == SqlState::UndefinedObject
+    e.state() == SqlState::UndefinedObject
 }
 
 /// A set of operator, aggregate and cast definitions dropped together.
@@ -751,7 +751,7 @@ impl Engine {
                 &slots,
             ) {
                 Ok(_) => Ok(()),
-                Err(e) if e.state == SqlState::InvalidFunctionDefinition => {
+                Err(e) if e.state() == SqlState::InvalidFunctionDefinition => {
                     Err(invalid(&format!("cannot determine {what} data type")))
                 }
                 Err(e) => Err(e),

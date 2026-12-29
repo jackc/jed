@@ -40,7 +40,7 @@ fn code<T>(r: Result<T, jed::EngineError>) -> String {
 #[test]
 fn update_closure_sql_commit_is_2d000_and_never_discards_writes() {
     let db = mem();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
@@ -72,7 +72,7 @@ fn update_closure_sql_commit_is_2d000_and_never_discards_writes() {
 
     // The gate was released: this session and another both write again.
     s.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
-    let mut other = db.session(SessionOptions::default());
+    let mut other = db.session(SessionOptions::default()).unwrap();
     other
         .query_outcome("INSERT INTO t VALUES (3)", &[])
         .unwrap();
@@ -82,7 +82,7 @@ fn update_closure_sql_commit_is_2d000_and_never_discards_writes() {
 #[test]
 fn closure_handle_commit_rollback_is_2d000_without_aborting() {
     let db = mem();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     s.update(|tx| {
@@ -106,7 +106,7 @@ fn closure_handle_commit_rollback_is_2d000_without_aborting() {
 #[test]
 fn savepoints_work_inside_update_closure() {
     let db = mem();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     s.update(|tx| {
@@ -139,8 +139,8 @@ fn savepoints_work_inside_update_closure() {
 #[test]
 fn parse_stage_errors_poison_an_open_block() {
     let db = mem();
-    let mut s = db.session(SessionOptions::default());
-    s.set_max_sql_length(64);
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    s.set_max_sql_length(crate::Limit::At(64)).unwrap();
     s.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     fn expect_poisoned(s: &mut Session, what: &str) {
@@ -185,10 +185,10 @@ fn parse_stage_errors_poison_an_open_block() {
 fn close_attach_detach_never_wait_for_an_open_write_block() {
     let db = mem();
     db.attach("aux", AttachSource::memory(), false).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
-    s.begin(true).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     s.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
     // Each would deadlock on this thread if it waited for the gate the open block holds.
     // `close(self)` consumes the handle either way; a clone keeps this test's handle alive.

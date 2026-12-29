@@ -75,19 +75,23 @@ fn open(path: &Path, credential: Option<Credential>) -> jed::Result<Database> {
 
 fn exec(db: &Database, sql: &str) {
     db.session(SessionOptions::default())
+        .unwrap()
         .execute(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 fn try_rows(db: &Database, sql: &str) -> jed::Result<Vec<Vec<Value>>> {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let mut rows = s.query(sql, &[])?;
-    let out: Vec<Vec<Value>> = rows.by_ref().collect::<jed::Result<_>>()?;
+    let out: Vec<Vec<Value>> = rows
+        .by_ref()
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<jed::Result<_>>()?;
     Ok(out)
 }
 
 fn rows(db: &Database, sql: &str) -> Vec<Vec<Value>> {
-    try_rows(db, sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+    try_rows(db, sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
 }
 
 const SUMMARY: &str = "SELECT count(*), sum(id), max(note), sum(length(blob)), count(*) FILTER (WHERE span && i32range(10, 20)) FROM t";
@@ -405,7 +409,7 @@ fn credential_change_errors() {
         "22023"
     );
     exec(&db, "CREATE TABLE t (id i32 PRIMARY KEY)");
-    let mut writer = db.session(SessionOptions::default());
+    let mut writer = db.session(SessionOptions::default()).unwrap();
     writer.execute("BEGIN", &[]).unwrap();
     writer.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
     assert_eq!(
@@ -605,16 +609,16 @@ fn an_encrypted_database_spills_to_sealed_scratch() {
         &db,
         "INSERT INTO t SELECT g, g % 37, 'secret-' || (g * 7919 % 1000) FROM generate_series(1, 3000) g",
     );
-    let mut session = db.session(SessionOptions::default());
+    let mut session = db.session(SessionOptions::default()).unwrap();
     let queries = [
         "SELECT s, id FROM t ORDER BY s DESC, id",
         "SELECT k, count(DISTINCT s), max(s) FROM t GROUP BY k ORDER BY k",
         "SELECT a.id, b.id FROM t a JOIN t b ON a.s = b.s ORDER BY a.id, b.id",
     ];
     for sql in queries {
-        session.set_work_mem(0);
+        session.set_work_mem(crate::Limit::Unlimited).unwrap();
         let resident = session.query_outcome(sql, &[]).unwrap();
-        session.set_work_mem(256);
+        session.set_work_mem(crate::Limit::At(256)).unwrap();
         let mut cursor = session.query(sql, &[]).unwrap();
         assert!(cursor.next().is_some());
         let files = scratch_files(&dir);
@@ -630,7 +634,7 @@ fn an_encrypted_database_spills_to_sealed_scratch() {
     }
     // A temp table past temp_buffers spills its pages to a sealed scratch store.
     let spills = jed::tooling::TEMP_SPILLS.load(std::sync::atomic::Ordering::Relaxed);
-    session.set_temp_buffers(8192);
+    session.set_temp_buffers(crate::Limit::At(8192)).unwrap();
     session
         .execute("CREATE TEMP TABLE tt AS SELECT id, s FROM t", &[])
         .unwrap();
@@ -928,7 +932,7 @@ fn rekey_errors() {
     );
     exec(&db, "CREATE TABLE t (id i32 PRIMARY KEY)");
     exec(&db, "INSERT INTO t VALUES (1), (2)");
-    let mut reader = db.session(SessionOptions::default());
+    let mut reader = db.session(SessionOptions::default()).unwrap();
     let mut cursor = reader.query("SELECT id FROM t", &[]).unwrap();
     assert!(cursor.next().is_some());
     assert_eq!(
@@ -976,7 +980,7 @@ fn a_rekey_the_target_cannot_store_leaves_the_file_untouched() {
     let err = db
         .rekey("main", Some(Credential::Key(KEY)), Argon2Params::default())
         .expect_err("the key does not fit the encrypted layout");
-    assert_ne!(err.code(), "XX001", "{}", err.message);
+    assert_ne!(err.code(), "XX001", "{}", err.message());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(rows(&db, "SELECT length(k) FROM t")[0][0], Value::Int(len));
     db.close().unwrap();
@@ -1016,7 +1020,7 @@ fn a_large_rekey_spills_its_scratch_domain() {
         &path,
         OpenOptions {
             skip_fsync: true,
-            cache_bytes: 64 * 1024,
+            cache_bytes: crate::Limit::At(64 * 1024),
             credential: Some(Credential::Key(KEY)),
             locking: jed::Locking::Exclusive,
             ..OpenOptions::default()

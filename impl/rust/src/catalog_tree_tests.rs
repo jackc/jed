@@ -77,13 +77,13 @@ fn assert_clean(db: &Database, when: &str) {
                 ..Default::default()
             },
         )
-        .unwrap_or_else(|e| panic!("{when}: integrity check: {}", e.message));
+        .unwrap_or_else(|e| panic!("{when}: integrity check: {}", e.message()));
     assert!(report.findings.is_empty(), "{when}: {:#?}", report.findings);
 }
 
 fn exec(s: &mut Session, sql: &str) {
     s.execute(sql, &[])
-        .unwrap_or_else(|e| panic!("{:.80}: {}", sql, e.message));
+        .unwrap_or_else(|e| panic!("{:.80}: {}", sql, e.message()));
 }
 
 /// A catalog of several levels, with a body on an overflow chain: its interiors keep their page
@@ -104,7 +104,7 @@ fn catalog_tree_defers_and_migrates() {
         },
     )
     .expect("create file db");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for i in 0..60 {
         exec(
             &mut s,
@@ -158,7 +158,7 @@ fn catalog_tree_defers_and_migrates() {
         interiors.len()
     );
     assert_clean(&db, "after reopen");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(&mut s, "DROP TABLE big");
     let high_water = |db: &Database| db.0.storage.lock().unwrap().page_count;
     let peak = high_water(&db);
@@ -207,6 +207,7 @@ fn catalog_tree_defers_and_migrates() {
             &[],
         )
         .unwrap()
+        .map(|r| r.map(jed::Row::into_values))
         .collect::<Result<_>>()
         .unwrap()
     };
@@ -215,7 +216,7 @@ fn catalog_tree_defers_and_migrates() {
     db.close().unwrap();
     let db = open(&path);
     assert_clean(&db, "after the second reopen");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     assert_eq!(count(&mut s), want, "after reopen");
     exec(&mut s, "SELECT nextval('sq')");
 
@@ -223,13 +224,14 @@ fn catalog_tree_defers_and_migrates() {
     // view's body with everything else (spec/pageservice/README.md §6.6).
     let dest = tmp("catalog-tree-backup.jed");
     db.backup(&dest, BackupForm::PageIdentical)
-        .unwrap_or_else(|e| panic!("page-identical backup: {}", e.message));
+        .unwrap_or_else(|e| panic!("page-identical backup: {}", e.message()));
     let cp = open(&dest);
     assert_clean(&cp, "the backup");
-    let mut cs = cp.session(SessionOptions::default());
+    let mut cs = cp.session(SessionOptions::default()).unwrap();
     let rows: Vec<Vec<Value>> = cs
         .query("SELECT count(*) FROM longv", &[])
         .unwrap()
+        .map(|r| r.map(jed::Row::into_values))
         .collect::<Result<_>>()
         .unwrap();
     assert_eq!(rows.len(), 1, "the backup's long view");
@@ -241,7 +243,7 @@ fn catalog_tree_defers_and_migrates() {
 #[test]
 fn catalog_tree_growth_survives_replan() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v text)");
     exec(
         &mut s,
@@ -250,8 +252,11 @@ fn catalog_tree_growth_survives_replan() {
     // The update's old path is on the free list (incremental-reclaim.md §10), reusable by the next
     // commit.
     exec(&mut s, "UPDATE t SET v = v || 'y' WHERE id < 20");
-    db.set_max_storage_bytes("main", db.storage_bytes("main").unwrap())
-        .unwrap();
+    db.set_max_storage_bytes(
+        "main",
+        crate::Limit::effective((db.storage_bytes("main").unwrap()) as u64),
+    )
+    .unwrap();
     // A view whose definition needs more pages than the update freed. It stages no row.
     let mut x: u64 = 88172645463325252;
     let literals: Vec<String> = (0..400)
@@ -306,7 +311,7 @@ fn catalog_tree_image_ignores_ddl_history() {
     let image = |db: &Database| committed(db).to_image(8192, 1).unwrap();
 
     let a = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut sa = a.session(SessionOptions::default());
+    let mut sa = a.session(SessionOptions::default()).unwrap();
     for i in 0..TABLES {
         fill(&mut sa, i);
     }
@@ -315,7 +320,7 @@ fn catalog_tree_image_ignores_ddl_history() {
     }
 
     let b = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut sb = b.session(SessionOptions::default());
+    let mut sb = b.session(SessionOptions::default()).unwrap();
     for i in (0..TABLES).rev() {
         exec(
             &mut sb,

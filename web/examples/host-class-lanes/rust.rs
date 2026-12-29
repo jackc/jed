@@ -1,6 +1,4 @@
-use jed::{
-    Database, EngineError, Environment, HostFloatClass, HostType, MemoryOptions, SqlState,
-};
+use jed::{Database, Environment, Error, HostFloatClass, HostType, MemoryOptions, SqlState};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // celsius is a float64-class type with its own text form: '21.5C' or '21.5'. It is stored,
@@ -10,12 +8,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "example.com/units",
         HostFloatClass::Float64,
         |text: &str| {
-            text.strip_suffix('C').unwrap_or(text).parse::<f64>().map_err(|_| {
-                EngineError::new(
-                    SqlState::InvalidTextRepresentation,
-                    format!("invalid input syntax for type celsius: \"{text}\""),
-                )
-            })
+            text.strip_suffix('C')
+                .unwrap_or(text)
+                .parse::<f64>()
+                .map_err(|_| {
+                    Error::new(
+                        SqlState::InvalidTextRepresentation,
+                        format!("invalid input syntax for type celsius: \"{text}\""),
+                    )
+                })
         },
         |v: f64| format!("{v}C"),
     );
@@ -30,14 +31,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .register_type(money2)?
         .register_type(lapse)?
         .build();
-    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    let db = Database::create_memory(MemoryOptions {
+        environment: env,
+        ..Default::default()
+    })?;
     db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
     db.execute(
         "CREATE TABLE issue_conditions (issue_id i64 REFERENCES issues(id), temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))",
         &[],
     )?;
-    db.execute("CREATE INDEX reading_price ON issue_conditions (price)", &[])?;
+    db.execute(
+        "CREATE INDEX reading_price ON issue_conditions (price)",
+        &[],
+    )?;
     db.execute(
         "INSERT INTO issue_conditions VALUES (1, '21.5C', '19.994', '1 hour 2.37 seconds'), (2, '-40', '3', '90 seconds')",
         &[],

@@ -19,7 +19,7 @@ env["JED_CONFORMANCE_FILTER"] = ENV["usage_filter"] if ENV["usage_filter"]
 Dir.mktmpdir("jed-encrypted-corpus") do |dir|
   transcripts = %w[rust go ts].to_h { |core| [core, File.join(dir, "#{core}.tsv")] }
   with = ->(core) { env.merge("JED_CONFORMANCE_TRANSCRIPT" => transcripts[core]) }
-  sh "cargo", "run", "--release", "--quiet", "--bin", "conformance", "--manifest-path", RUST_MANIFEST, "--", "disk",
+  sh "cargo", "run", "--release", "--quiet", "--features", "tooling", "--bin", "conformance", "--manifest-path", RUST_MANIFEST, "--", "disk",
      env: with.("rust")
   sh "go", "run", "-tags", "jedtooling", "./cmd/conformance", "disk", env: with.("go"), chdir: GO_DIR
   sh "node", "src/bin/conformance.ts", "disk", env: with.("ts"), chdir: TS_DIR

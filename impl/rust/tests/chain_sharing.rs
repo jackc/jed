@@ -52,6 +52,7 @@ fn create(path: &std::path::Path) -> Session {
     )
     .unwrap()
     .session(SessionOptions::default())
+    .unwrap()
 }
 
 fn open(path: &std::path::Path) -> Database {
@@ -121,7 +122,7 @@ fn page_crc(page: &[u8]) -> u32 {
 /// Rewrite the file as its from-scratch image with every overflow page's payload set to 0xFF
 /// (headers and checksums kept valid): any read of a chain's bytes now fails `XX001`.
 fn corrupt_overflow_payloads(path: &std::path::Path) {
-    let db = open(path).session(SessionOptions::default());
+    let db = open(path).session(SessionOptions::default()).unwrap();
     let mut bytes = db.to_image(PAGE_SIZE, db.txid()).unwrap();
     drop(db);
     let ps = PAGE_SIZE as usize;
@@ -163,7 +164,7 @@ fn rewrites_never_read_a_kept_chain() {
     }
     corrupt_overflow_payloads(&path);
     {
-        let mut db = open(&path).session(SessionOptions::default());
+        let mut db = open(&path).session(SessionOptions::default()).unwrap();
         db.query_outcome("UPDATE t SET n = n + 100", &[]).unwrap();
         db.query_outcome("INSERT INTO t VALUES (13, 'new', 13)", &[])
             .unwrap();
@@ -174,7 +175,7 @@ fn rewrites_never_read_a_kept_chain() {
             vec![vec!["1291".to_string()]]
         );
     }
-    let mut db = open(&path).session(SessionOptions::default());
+    let mut db = open(&path).session(SessionOptions::default()).unwrap();
     for id in [0, 1] {
         let err = db
             .query_outcome(&format!("SELECT body FROM t WHERE id = {id}"), &[])
@@ -202,7 +203,7 @@ fn upsert_and_table_rewrite_never_read_a_kept_chain() {
     }
     corrupt_overflow_payloads(&path);
     {
-        let mut db = open(&path).session(SessionOptions::default());
+        let mut db = open(&path).session(SessionOptions::default()).unwrap();
         db.query_outcome(
             "INSERT INTO t VALUES (1, 'a', 0), (2, 'b', 0) ON CONFLICT (id) DO UPDATE SET n = t.n + 100",
             &[],
@@ -217,7 +218,7 @@ fn upsert_and_table_rewrite_never_read_a_kept_chain() {
             vec![vec!["278".to_string()]]
         );
     }
-    let mut db = open(&path).session(SessionOptions::default());
+    let mut db = open(&path).session(SessionOptions::default()).unwrap();
     for id in [1, 2] {
         let err = db
             .query_outcome(&format!("SELECT body FROM t WHERE id = {id}"), &[])
@@ -275,7 +276,7 @@ fn read_but_unassigned_values_keep_their_chains() {
     let before = overflow_pages(&path);
     assert_eq!(before.len(), 4);
     let want = {
-        let mut db = open(&path).session(SessionOptions::default());
+        let mut db = open(&path).session(SessionOptions::default()).unwrap();
         db.query_outcome("UPDATE t SET n = -n WHERE length(body) > 3", &[])
             .unwrap();
         db.query_outcome("UPDATE t SET id = id + 100 WHERE id <= 2", &[])
@@ -285,7 +286,7 @@ fn read_but_unassigned_values_keep_their_chains() {
     assert_eq!(overflow_pages(&path), before, "no chain page written");
 
     let db = open(&path);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     assert_eq!(
         rendered(&mut s, "SELECT id, body, n FROM t ORDER BY id"),
         want
@@ -296,7 +297,7 @@ fn read_but_unassigned_values_keep_their_chains() {
         .collect();
     drop(s);
     db.compact("main").unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     assert_eq!(
         rendered(&mut s, "SELECT id, body, n FROM t ORDER BY id"),
         want
@@ -322,13 +323,14 @@ fn rewrite_costs_do_not_depend_on_residency() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     seed(&mut mem);
     {
         let mut db = create(&path);
         seed(&mut db);
     }
-    let mut paged = open(&path).session(SessionOptions::default());
+    let mut paged = open(&path).session(SessionOptions::default()).unwrap();
     for sql in [
         "UPDATE t SET n = n + 1",
         "UPDATE t SET n = 7 WHERE body > 'a'",
@@ -396,7 +398,8 @@ fn kept_chains_stay_exclusive_across_savepoints_and_rekeys() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     seed(&mut mem);
     {
         let mut db = create(&path);
@@ -407,7 +410,7 @@ fn kept_chains_stay_exclusive_across_savepoints_and_rekeys() {
         "SELECT body FROM t WHERE id IN (1, 2) ORDER BY id",
     );
     for phase in OWNERSHIP_PHASES {
-        let mut db = open(&path).session(SessionOptions::default());
+        let mut db = open(&path).session(SessionOptions::default()).unwrap();
         for sql in phase {
             let sql = ownership_sql(sql);
             mem.query_outcome(&sql, &[]).unwrap();
@@ -416,7 +419,7 @@ fn kept_chains_stay_exclusive_across_savepoints_and_rekeys() {
         let q = "SELECT id, body, n FROM t ORDER BY id";
         assert_eq!(rendered(&mut db, q), rendered(&mut mem, q));
     }
-    let mut db = open(&path).session(SessionOptions::default());
+    let mut db = open(&path).session(SessionOptions::default()).unwrap();
     let q = "SELECT id, body, n FROM t ORDER BY id";
     assert_eq!(rendered(&mut db, q), rendered(&mut mem, q));
     assert_eq!(

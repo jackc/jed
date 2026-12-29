@@ -354,7 +354,7 @@ fn failing_transport_reports_its_stderr() {
         ],
         "remote:nowhere",
         OpenOptions {
-            file_lock_timeout_ms: 300,
+            file_lock_timeout: std::time::Duration::from_millis(300),
             ..OpenOptions::default()
         },
     ) else {
@@ -362,9 +362,9 @@ fn failing_transport_reports_its_stderr() {
     };
     assert_eq!(error.code(), "08006");
     assert!(
-        error.message.contains("Connection refused"),
+        error.message().contains("Connection refused"),
         "message: {}",
-        error.message
+        error.message()
     );
 }
 

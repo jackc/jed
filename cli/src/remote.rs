@@ -133,7 +133,7 @@ pub fn open(
     #[cfg(not(unix))]
     {
         let _ = (url, name, read_only, credential);
-        Err(jed::EngineError::new(
+        Err(jed::Error::new(
             jed::SqlState::FeatureNotSupported,
             "ssh:// databases are not supported on this platform",
         ))
@@ -189,7 +189,7 @@ pub fn pages(argv: &[String]) -> u8 {
     #[cfg(not(unix))]
     let served: jed::Result<()> = {
         let _ = (&path, read_only);
-        Err(jed::EngineError::new(
+        Err(jed::Error::new(
             jed::SqlState::FeatureNotSupported,
             "jed pages is not supported on this platform",
         ))
@@ -197,7 +197,7 @@ pub fn pages(argv: &[String]) -> u8 {
     match served {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("jed pages: ERROR {}: {}", e.code(), e.message);
+            eprintln!("jed pages: ERROR {}: {}", e.code(), e.message());
             1
         }
     }

@@ -22,6 +22,7 @@ fn db_ext(environment: Environment) -> Session {
     })
     .unwrap()
     .session(SessionOptions::default())
+    .unwrap()
 }
 
 fn register(fs: Vec<HostFunction>) -> Environment {
@@ -29,7 +30,7 @@ fn register(fs: Vec<HostFunction>) -> Environment {
         .fold(Environment::builder(), |b, f| {
             let name = f.name.clone();
             b.register_function(f)
-                .unwrap_or_else(|e| panic!("register {name}: {}", e.message))
+                .unwrap_or_else(|e| panic!("register {name}: {}", e.message()))
         })
         .build()
 }
@@ -38,7 +39,7 @@ fn register(fs: Vec<HostFunction>) -> Environment {
 fn one_val_p(db: &mut Session, sql: &str, params: &[Value]) -> String {
     match db
         .query_outcome(sql, params)
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => {
             assert_eq!(rows.len(), 1, "{sql}");
@@ -67,7 +68,7 @@ fn want_code(r: jed::Result<EnvironmentBuilder>, code: &str) -> EngineError {
     match r {
         Ok(_) => panic!("registered, want {code}"),
         Err(e) => {
-            assert_eq!(e.state.code(), code, "{}", e.message);
+            assert_eq!(e.state().code(), code, "{}", e.message());
             e
         }
     }
@@ -95,7 +96,7 @@ fn checked_array_shape() {
         (vec![1], vec![i32::MAX], 1, "54000"),
     ] {
         let e = ArrayVal::try_new(dims, lbs, vec![Value::Null; n]).unwrap_err();
-        assert_eq!(e.code(), code, "{}", e.message);
+        assert_eq!(e.code(), code, "{}", e.message());
     }
     // Exercise the count limit without allocating a huge input.
     assert!(jed::value::check_array_size(134_217_727).is_ok());
@@ -116,12 +117,9 @@ fn raw_array_shape_checked_at_host_boundaries() {
     };
     let bad = malformed.clone();
     let mut db = db_ext(register(vec![
-        HostFunction::new(
-            "malformed",
-            vec!["i32"],
-            "i32[]",
-            Box::new(move |_, _| Ok(Value::Array(bad.clone()))),
-        ),
+        HostFunction::new("malformed", vec!["i32"], "i32[]", move |_, _| {
+            Ok(Value::Array(bad.clone()))
+        }),
         HostFunction::new("echo_array", vec!["i32[]"], "i32[]", identity()),
     ]));
     let e = err_of_p(&mut db, "SELECT $1::i32[]", &[Value::Array(malformed)]);
@@ -214,7 +212,7 @@ fn host_array_operator_registration() {
                 "mixed",
                 vec![left, right],
                 "text",
-                Box::new(|_, _| Ok(Value::Text("mixed".into()))),
+                |_, _| Ok(Value::Text("mixed".into())),
             ))
             .unwrap()
             .register_operator(HostOperator::new("##", "mixed", left, right))
@@ -333,9 +331,9 @@ fn generic_signature_registration_errors() {
             code,
         );
         assert!(
-            e.message.contains(message),
+            e.message().contains(message),
             "{label}: message {:?}, want it to contain {message:?}",
-            e.message
+            e.message()
         );
     }
     // The signatures PostgreSQL's CREATE FUNCTION accepts are accepted.
@@ -354,7 +352,7 @@ fn generic_signature_registration_errors() {
         let label = format!("{args:?} -> {result}");
         b = b
             .register_function(HostFunction::new("ok", args, result, identity()))
-            .unwrap_or_else(|e| panic!("{label}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{label}: {}", e.message()));
     }
     // One signature per name: a one-member family is its type, and T[][] is T[].
     let dup = |b: &EnvironmentBuilder, args: Vec<&str>, result: &str| {
@@ -507,36 +505,26 @@ fn generic_result_checked() {
             "as_text",
             vec!["anyelement"],
             "anyelement",
-            Box::new(|_ctx, _args| Ok(Value::Text("x".into()))),
+            |_ctx, _args| Ok(Value::Text("x".into())),
         ),
         HostFunction::new(
             "big",
             vec!["family:integer"],
             "same_as_input",
-            Box::new(|_ctx, _args| Ok(Value::Int(40000))),
+            |_ctx, _args| Ok(Value::Int(40000)),
         ),
-        HostFunction::new(
-            "mixed",
-            vec!["anyelement"],
-            "anyarray",
-            Box::new(|_ctx, _args| {
-                Ok(Value::Array(ArrayVal::one_dim(vec![
-                    Value::Int(1),
-                    Value::Text("y".into()),
-                ])))
-            }),
-        ),
-        HostFunction::new(
-            "fixed_arr",
-            vec!["i32"],
-            "i64[]",
-            Box::new(|_ctx, _args| {
-                Ok(Value::Array(ArrayVal::one_dim(vec![
-                    Value::Int(1),
-                    Value::Null,
-                ])))
-            }),
-        ),
+        HostFunction::new("mixed", vec!["anyelement"], "anyarray", |_ctx, _args| {
+            Ok(Value::Array(ArrayVal::one_dim(vec![
+                Value::Int(1),
+                Value::Text("y".into()),
+            ])))
+        }),
+        HostFunction::new("fixed_arr", vec!["i32"], "i64[]", |_ctx, _args| {
+            Ok(Value::Array(ArrayVal::one_dim(vec![
+                Value::Int(1),
+                Value::Null,
+            ])))
+        }),
     ]);
     let mut db = db_ext(env);
     for (sql, code) in [
@@ -545,7 +533,7 @@ fn generic_result_checked() {
         ("SELECT mixed(CAST(1 AS i64))", "22000"),
     ] {
         let e = err_of(&mut db, sql);
-        assert_eq!(e.state.code(), code, "{sql}: {}", e.message);
+        assert_eq!(e.state().code(), code, "{sql}: {}", e.message());
     }
     assert_eq!(one_val(&mut db, "SELECT as_text('a'::text)"), "x");
     assert_eq!(one_val(&mut db, "SELECT big(CAST(1 AS i32))"), "40000");
@@ -557,18 +545,15 @@ fn generic_result_checked() {
 #[test]
 fn generic_tie_most_exact() {
     let env = register(vec![
-        HostFunction::new(
-            "tie",
-            vec!["i64", "i64"],
-            "text",
-            Box::new(|_ctx, _args| Ok(Value::Text("concrete".into()))),
-        )
+        HostFunction::new("tie", vec!["i64", "i64"], "text", |_ctx, _args| {
+            Ok(Value::Text("concrete".into()))
+        })
         .strict(false),
         HostFunction::new(
             "tie",
             vec!["anyelement", "anyelement"],
             "text",
-            Box::new(|_ctx, _args| Ok(Value::Text("generic".into()))),
+            |_ctx, _args| Ok(Value::Text("generic".into())),
         )
         .strict(false),
     ]);
@@ -583,7 +568,7 @@ fn generic_tie_most_exact() {
     // Two NULLs: both admit them at no cost, neither counts an exact argument, and the unknown
     // positions' categories (N against P) leave both: ambiguous (42725).
     assert_eq!(
-        err_of(&mut db, "SELECT tie(NULL, NULL)").state.code(),
+        err_of(&mut db, "SELECT tie(NULL, NULL)").state().code(),
         "42725"
     );
 }
@@ -604,10 +589,10 @@ fn generic_parameters() {
             "twice",
             vec!["family:integer"],
             "same_as_input",
-            Box::new(|_ctx, args| match &args[0] {
+            |_ctx, args| match &args[0] {
                 Value::Int(n) => Ok(Value::Int(2 * n)),
                 _ => Ok(Value::Null),
-            }),
+            },
         ),
     ]);
     let mut db = db_ext(env);
@@ -621,7 +606,7 @@ fn generic_parameters() {
     );
     assert_eq!(
         err_of_p(&mut db, "SELECT same($1)", &[Value::Int(1)])
-            .state
+            .state()
             .code(),
         "42804"
     );

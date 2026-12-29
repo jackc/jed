@@ -20,7 +20,7 @@ Separate limits cover scalar allocations, query memory and storage.
 - **`lifetime_max_cost` per session** stops the running statement with `54P02` when the
   session exhausts its cumulative budget.
 
-Both default to `0` (unlimited). The smaller remaining budget wins. A tie goes to the
+Both default to unlimited. The smaller remaining budget wins. A tie goes to the
 statement. The engine checks before
 continuing work. An empty scan can finish on its last page without needing another
 check. Its result is returned and its cost still counts toward the session budget.
@@ -30,6 +30,12 @@ For example, if a batch takes a query from 99,000 to 102,000 units with a 100,00
 statement limit, jed stops at the checkpoint and charges 100,000 units in total.
 The extra work within the final batch does not increase the debit. Use cancellation
 when you also need a wall-clock deadline.
+
+In Rust, set a positive ceiling with `jed::Limit::At(n)`. Use `Limit::Default` to restore
+the default or inherit the database's work memory. `Limit::Unlimited` disables a ceiling,
+except for scalar allocation, which must stay bounded. Invalid settings, including
+`At(0)`, return `22023`. Setters return a result and leave the previous setting intact
+on error. A Rust cursor's caller-owned `.collect()` is outside the query-memory budget.
 
 In Go, every size and count limit follows one rule instead: a positive value is the limit, `0`
 selects the documented default, `jed.Unlimited` removes the limit, and any other negative value
@@ -63,9 +69,9 @@ budgeted over its lifetime.
 ## Scalar allocation budget
 
 `max_scalar_bytes` defaults to **64 MiB per statement**. Set it through session options or
-`set_max_scalar_bytes(bytes)` (Rust), `SetMaxScalarBytes(bytes)` (Go), or
+`set_max_scalar_bytes(Limit::At(bytes))?` (Rust), `SetMaxScalarBytes(bytes)` (Go), or
 `await session.configure({ maxScalarBytes: bytes })` (TypeScript).
-Non-positive values restore the finite default (in Go, `0` restores it and `jed.Unlimited` removes
+In TypeScript, non-positive values restore the finite default (in Go, `0` restores it and `jed.Unlimited` removes
 the budget). A reservation above it fails with **`54P04`**;
 exact equality is allowed. The budget resets for each statement and accumulates across nested
 calls, rows, subqueries and CTEs. A cursor keeps its original budget until it closes.
@@ -124,14 +130,14 @@ a linguistic collation. OFFSET and LIMIT apply after sorting.
 `max_query_memory_bytes` bounds the **rows and operator state a statement holds at once**:
 materialized relations, join results, grouped and `DISTINCT` rows, set-operation and CTE buffers,
 `RETURNING` results, and the rows the engine's own collect-everything helpers (such as Rust
-`query_rows`) gather — plus the working state of the operators that produce them:
+`query_map`) gather — plus the working state of the operators that produce them:
 hash-join tables, group and dedup tables, aggregate inputs such as `json_agg`'s, window
 partitions and the operand values a window caches, sort buffers, the sort keys a collated sort
 builds, and the rows a spilled sort reads back to merge. It also holds the writes an open transaction has staged but not yet
 committed (see below). It is **unlimited by default** — like `max_cost`, a host serving untrusted
 SQL opts in. Set it through session options or `set_max_query_memory_bytes(bytes)` /
 `SetMaxQueryMemoryBytes(bytes)` / `await session.configure({ maxQueryMemoryBytes: bytes })`;
-non-positive values restore unlimited. A statement that would exceed it fails with **`54P05`**;
+`Limit::Unlimited` restores unlimited in Rust. A statement that would exceed it fails with **`54P05`**;
 exact equality is allowed.
 
 Updating a GiST index can visit several branches to find one old entry. Each
@@ -178,10 +184,10 @@ transactions each fit them. Without it, a session that can insert can grow an in
 until RAM runs out, or a file until the disk fills. It belongs to the database rather than to a
 session, so every session shares it. Set it in the create options (`max_storage_bytes` /
 `MaxStorageBytes` / `maxStorageBytes`) or in the open options of a file. Rust and Go also accept it
-on an attachment's source. Change it later with `set_max_storage_bytes(name, bytes)` (Rust),
+on an attachment's source. Change it later with `set_max_storage_bytes(name, Limit::At(bytes))?` (Rust),
 `SetMaxStorageBytes(name, bytes)` (Go), or `await db.setMaxStorageBytes(name, bytes)` (TypeScript),
 where `name` is `main` or an attachment. It is **unlimited by default**;
-non-positive values restore unlimited (in Go, `0` or `jed.Unlimited`). It is a handle setting, not
+`Limit::Unlimited` restores unlimited in Rust (in Go, `0` or `jed.Unlimited`). It is a handle setting, not
 stored in the file.
 
 A commit that would grow the database past the limit fails with **`54P06`** and commits nothing. A
@@ -246,7 +252,7 @@ page cache section above). On native file hosts,
 sort, hash JOIN, aggregation, and DISTINCT spill when they exceed `work_mem` — and also when the
 query-memory budget would otherwise reject them, so a large sort or aggregate spills rather than
 fails and releases its charge as it spills. Row buffers that cannot spill, such as a derived
-table's result, still fail at the budget; `work_mem = 0` disables spilling entirely. Spill scratch storage preserves results and deterministic costs;
+table's result, still fail at the budget; `work_mem = Limit::Unlimited` disables spilling entirely in Rust. Spill scratch storage preserves results and deterministic costs;
 in-memory and OPFS databases remain resident. `max_temp_storage_bytes` limits retained temporary
 storage (`54P03`); `temp_buffers` bounds how much of it stays in memory before a file-backed
 database spills temp tables to a scratch file.

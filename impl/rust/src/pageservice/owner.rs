@@ -76,19 +76,15 @@ pub(crate) struct OwnerLimits {
 
 impl OwnerLimits {
     pub(crate) fn from_options(opts: &crate::file::OpenOptions) -> OwnerLimits {
-        let positive = |ms: u64| (ms > 0).then(|| Duration::from_millis(ms));
         OwnerLimits {
-            idle_in_transaction: positive(opts.idle_in_transaction_timeout_ms),
-            idle_session: opts.idle_session_timeout_ms.and_then(positive),
-            yield_grace: Duration::from_millis(
-                opts.yield_grace_ms
-                    .unwrap_or(crate::file::DEFAULT_YIELD_GRACE_MS),
-            ),
-            shutdown_grace: Duration::from_millis(
-                opts.shutdown_grace_ms
-                    .unwrap_or(crate::file::DEFAULT_SHUTDOWN_GRACE_MS),
-            ),
-            max_connections: opts.max_connections,
+            idle_in_transaction: opts.idle_in_transaction_timeout,
+            idle_session: opts.idle_session_timeout,
+            yield_grace: opts.yield_grace,
+            shutdown_grace: opts.shutdown_grace,
+            max_connections: opts
+                .max_connections
+                .count("max_connections", 0)
+                .expect("validated open options"),
         }
     }
 }
@@ -1270,7 +1266,7 @@ impl PageServiceOwner {
                 Ok(Some(frame)) => frame,
                 Ok(None) => return,
                 Err(e) => {
-                    if e.state != SqlState::ConnectionFailure {
+                    if e.state() != SqlState::ConnectionFailure {
                         conn.fail(0, &e);
                     }
                     return;
@@ -1978,7 +1974,7 @@ fn violation(message: impl Into<String>) -> EngineError {
 fn error_reply(error: &EngineError, flags: u8) -> Message {
     Message::Error(ErrorReply {
         sqlstate: error.code().to_string(),
-        message: error.message.clone(),
+        message: error.message().to_owned(),
         detail: String::new(),
         flags,
     })

@@ -8,22 +8,24 @@ fn main() -> jed::Result<()> {
           (id, title, priority, project_id, author_id, milestone_id, status, created, updated)
         VALUES ($1, $2, $3, 1, 3, 1, 1, 20454, 20454)";
     let args = (101_i64, "Fix export", 2_i64);
-    let node: Option<String> = db.query_row(&format!("EXPLAIN {insert}"), args, |row| {
-        row.get_by_name("node")
-    })?;
+    let node: Option<String> =
+        db.query_row(&format!("EXPLAIN {insert}"), args, |row| row.get("node"))?;
     if let Some(node) = node {
         println!("{node}"); // Insert issues
     }
 
-    // run() executes the INSERT and returns the affected-row count.
-    let affected = db.run(insert, args)?;
+    // execute() runs the INSERT and returns the affected-row count.
+    let affected = db.execute(insert, args)?;
     println!("inserted {affected} row");
 
     // query_row maps the FIRST row through a closure, returning Option<T> (None when nothing
     // matched). row.get::<T>(i) converts column i to a native type (FromValue); Option<T> is the
     // only target that accepts SQL NULL — a bare scalar rejects it with 22004.
-    let priority: Option<i64> =
-        db.query_row("SELECT priority FROM issues WHERE id = $1", (101_i64,), |row| row.get(0))?;
+    let priority: Option<i64> = db.query_row(
+        "SELECT priority FROM issues WHERE id = $1",
+        (101_i64,),
+        |row| row.get(0),
+    )?;
     println!("priority = {priority:?}");
 
     // LIMIT can stop a single-reader scan while the filter stays outside.
@@ -34,7 +36,8 @@ fn main() -> jed::Result<()> {
     }
 
     // Count open issues among the first ten by id.
-    let first_ten = "SELECT count(*) FROM (SELECT status FROM issues ORDER BY id LIMIT 10) a WHERE status = 1";
+    let first_ten =
+        "SELECT count(*) FROM (SELECT status FROM issues ORDER BY id LIMIT 10) a WHERE status = 1";
     if let Some(count) = db.query_row(first_ten, (), |row| row.get::<i64>(0))? {
         println!("open issues in the first ten {count}");
     }
@@ -45,9 +48,9 @@ fn main() -> jed::Result<()> {
         SELECT p.project_name, count(*) AS n
         FROM backlog JOIN projects p ON p.id = backlog.project_id
         GROUP BY p.project_name ORDER BY p.project_name";
-    for (name, count) in db.query_map(grouped, (), |r| {
-        Ok((r.get::<String>(0)?, r.get::<i64>(1)?))
-    })? {
+    for (name, count) in
+        db.query_map(grouped, (), |r| Ok((r.get::<String>(0)?, r.get::<i64>(1)?)))?
+    {
         println!("{name} {count}");
     }
 
@@ -84,18 +87,24 @@ ORDER BY i.id LIMIT 1";
         println!("open issues: {ids}");
     }
 
-    // query_map maps every row; read columns by index or by name.
+    // Stream typed rows from a prepared statement with native parameters.
+    let by_project = db.prepare("SELECT title FROM issues WHERE project_id = $1 ORDER BY id")?;
+    for row in db.query(&by_project, (1_i64,))? {
+        println!("{}", row?.get::<String>("title")?);
+    }
+
+    // query_map collects every mapped result.
     let names: Vec<String> = db.query_map("SELECT title FROM issues ORDER BY id", (), |row| {
-        row.get_by_name("title")
+        row.get("title")
     })?;
     println!("{} issue(s): {names:?}", names.len());
 
     let mut session = db.session(SessionOptions {
-        max_cost: 100_000,
+        max_cost: jed::Limit::At(100_000),
         capture_plan: true,
         capture_paths: true,
         ..SessionOptions::default()
-    });
+    })?;
     let sql = "SELECT count(*) FROM issues";
     let mut rows = session.query(sql, &[])?;
     for row in rows.by_ref() {
@@ -105,19 +114,24 @@ ORDER BY i.id LIMIT 1";
     if stats.complete {
         for p in stats.paths {
             println!(
-                "{} {} {} {} {}",
+                "{} {} {:?} {:?} {:?}",
                 p.path, p.calls, p.rows, p.materialized_rows, p.decoded_bytes
             );
         }
         for op in stats.plan {
             println!(
-                "{} {} {} {} {} {}",
-                op.node, op.detail, op.estimated_rows, op.actual_rows, op.estimated_cost, op.actual_cost
+                "{} {} {} {:?} {} {}",
+                op.node,
+                op.detail,
+                op.estimated_rows,
+                op.actual_rows,
+                op.estimated_cost,
+                op.actual_cost
             );
         }
         // Replay the same access path with ordinary cost limits.
         let replay = session.prepare_with_plan(sql, stats.plan_choices)?;
-        session.execute_prepared(&replay, &[])?;
+        session.execute(&replay, &[])?;
     }
 
     Ok(())

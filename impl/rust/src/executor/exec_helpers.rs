@@ -344,14 +344,14 @@ pub(crate) struct CachedPlan {
 
 #[derive(Clone)]
 pub(crate) struct ResultMetadata {
-    pub(crate) column_names: std::rc::Rc<[String]>,
+    pub(crate) column_names: std::sync::Arc<[String]>,
     pub(crate) column_types: std::rc::Rc<[String]>,
 }
 
 impl ResultMetadata {
     pub(crate) fn from_plan(plan: &SelectPlan) -> Self {
         Self {
-            column_names: std::rc::Rc::from(plan.column_names.clone()),
+            column_names: std::sync::Arc::from(plan.column_names.clone()),
             column_types: std::rc::Rc::from(type_names(&plan.column_types)),
         }
     }
@@ -471,15 +471,15 @@ impl crate::cursor::RowStream for StreamingScan {
         let nodes = std::rc::Rc::make_mut(plan);
         let last = nodes.len().saturating_sub(1);
         for (i, op) in nodes.iter_mut().enumerate() {
-            op.loops = 1;
+            op.loops = Some(1);
             if i == last {
-                op.input_rows = visited;
-                op.actual_rows = visited;
+                op.input_rows = u64::try_from(visited).ok();
+                op.actual_rows = u64::try_from(visited).ok();
             } else if op.node == "Filter" {
-                op.input_rows = visited;
-                op.actual_rows = kept;
+                op.input_rows = u64::try_from(visited).ok();
+                op.actual_rows = u64::try_from(kept).ok();
             } else if op.node == "Distinct" {
-                op.actual_rows = self.passed;
+                op.actual_rows = u64::try_from(self.passed).ok();
             }
             op.actual_cost = if i == 0 {
                 self.meter.accrued

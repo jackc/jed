@@ -1148,9 +1148,9 @@ mod tests {
             let err = decode_type_dir_entry(bad.name.clone(), &type_dir_entry_body(&bad, &[]))
                 .unwrap_err();
             assert!(
-                err.code() == "XX001" && err.message.contains("invalid flags"),
+                err.code() == "XX001" && err.message().contains("invalid flags"),
                 "{bad:?}: {}",
-                err.message
+                err.message()
             );
         }
         // A use of a bit-7 type: its typmod must be a numeric(p,s) packing.
@@ -1167,9 +1167,9 @@ mod tests {
         for tm in [0, 1001 << 16, 1 << 16 | 0x1000] {
             let err = ld.read_type(&reference(tm), &mut 0).unwrap_err();
             assert!(
-                err.code() == "XX001" && err.message.contains("invalid type modifier"),
+                err.code() == "XX001" && err.message().contains("invalid type modifier"),
                 "typmod {tm:#x}: {}",
-                err.message
+                err.message()
             );
         }
         for tm in [-1, 8 << 16 | 2, 38 << 16 | 0xFFFE] {

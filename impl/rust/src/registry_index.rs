@@ -115,7 +115,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let mut s = db.session(crate::SessionOptions::default());
+        let mut s = db.session(crate::SessionOptions::default()).unwrap();
         for sql in [
             "CREATE FUNCTION ix_f(i32) RETURNS i32 LANGUAGE internal AS 'int32_abs'",
             "CREATE FUNCTION ix_h(i32, i32) RETURNS i32 LANGUAGE internal AS 'int32_add'",
@@ -123,7 +123,7 @@ mod tests {
             "CREATE AGGREGATE ix_agg(i32) (SFUNC = ix_h, STYPE = i32)",
         ] {
             s.query_outcome(sql, &[])
-                .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+                .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
         }
         let r = s.test_engine().host_registry();
         check(r);

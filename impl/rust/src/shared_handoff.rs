@@ -174,7 +174,7 @@ impl Shared {
         let mut opts = OpenOptions {
             read_only,
             locking: Locking::Auto,
-            file_lock_timeout_ms: source.file_lock_timeout_ms,
+            file_lock_timeout: source.file_lock_timeout,
             environment: self.env.clone(),
             max_storage_bytes: source.max_storage_bytes,
             credential: source.credential.clone(),
@@ -190,17 +190,18 @@ impl Shared {
             } else {
                 crate::file::Synchronous::On
             },
-            flush_interval_ms,
+            flush_interval: (flush_interval_ms > 0)
+                .then(|| std::time::Duration::from_millis(flush_interval_ms)),
             ..OpenOptions::default()
         };
         if let Some(handoff) = self.handoff.get() {
             // A handle under the page service lends its ownership preference and owner limits to
             // its attachments (README.md §6.6).
             opts.ownership = handoff.opts.ownership;
-            opts.idle_in_transaction_timeout_ms = handoff.opts.idle_in_transaction_timeout_ms;
-            opts.idle_session_timeout_ms = handoff.opts.idle_session_timeout_ms;
-            opts.yield_grace_ms = handoff.opts.yield_grace_ms;
-            opts.shutdown_grace_ms = handoff.opts.shutdown_grace_ms;
+            opts.idle_in_transaction_timeout = handoff.opts.idle_in_transaction_timeout;
+            opts.idle_session_timeout = handoff.opts.idle_session_timeout;
+            opts.yield_grace = handoff.opts.yield_grace;
+            opts.shutdown_grace = handoff.opts.shutdown_grace;
             opts.max_connections = handoff.opts.max_connections;
         }
         let hosts = ServiceHosts {
@@ -441,7 +442,7 @@ impl Shared {
             &handoff.host,
             &handoff.path,
             &ElectOptions {
-                timeout_ms: handoff.opts.file_lock_timeout_ms,
+                timeout_ms: crate::limit::millis(handoff.opts.file_lock_timeout)?,
                 read_only: handoff.opts.read_only,
                 never: handoff.opts.ownership == Ownership::Never,
                 pause_until,
@@ -451,7 +452,7 @@ impl Shared {
             },
         )
         .map_err(|e| {
-            if e.state == SqlState::ObjectInUse {
+            if e.state() == SqlState::ObjectInUse {
                 no_owner()
             } else {
                 e
@@ -674,7 +675,7 @@ impl Shared {
                         ));
                     }
                     // The begin was never answered: re-elect and send it again.
-                    Err(e) if e.state == SqlState::ConnectionFailure && conn.is_broken() => {
+                    Err(e) if e.state() == SqlState::ConnectionFailure && conn.is_broken() => {
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -699,7 +700,7 @@ impl Shared {
                     continue;
                 }
                 if let Err(e) = owner.gate.acquire(timeout_ms, &|| false) {
-                    if e.state == SqlState::ConnectionFailure
+                    if e.state() == SqlState::ConnectionFailure
                         && let Some(handoff) = self.handoff.get()
                     {
                         // The gate closed: the owner may be releasing ownership. A release holds
@@ -740,7 +741,7 @@ impl Shared {
                         *self.writer_role.lock().expect("writer role lock poisoned") = Some(role);
                         return Ok(());
                     }
-                    Err(e) if e.state == SqlState::ConnectionFailure && conn.is_broken() => {
+                    Err(e) if e.state() == SqlState::ConnectionFailure && conn.is_broken() => {
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -868,7 +869,9 @@ impl Shared {
             paging.pager().refresh_allocated_pages()?;
             let engine = match Engine::open_shared_paging(Arc::clone(paging), &self.env) {
                 Ok(engine) => engine,
-                Err(e) if e.state == SqlState::DataCorrupted && !held_key_authenticates(paging) => {
+                Err(e)
+                    if e.state() == SqlState::DataCorrupted && !held_key_authenticates(paging) =>
+                {
                     return Err(stale_key());
                 }
                 Err(e) => return Err(e),
@@ -1097,7 +1100,7 @@ pub(super) fn start_service_owner(
         storage.record_commits = true;
         storage.set_synchronous(
             handoff.opts.synchronous == crate::file::Synchronous::Off,
-            handoff.opts.flush_interval_ms,
+            crate::limit::optional_ms(handoff.opts.flush_interval)?,
             &shared.env,
         );
         (storage.paging.clone(), storage.page_size)
@@ -1173,7 +1176,7 @@ pub(crate) fn open_service_with(
         &host,
         &real,
         &ElectOptions {
-            timeout_ms: opts.file_lock_timeout_ms,
+            timeout_ms: crate::limit::millis(opts.file_lock_timeout)?,
             read_only: opts.read_only,
             never: opts.ownership == Ownership::Never,
             pause_until: None,
@@ -1211,7 +1214,7 @@ pub(crate) fn open_service_with(
                 .lock()
                 .expect("storage lock not poisoned")
                 .budget
-                .limit = opts.max_storage_bytes;
+                .limit = opts.max_storage_bytes.budget("max_storage_bytes")?;
             start_service_owner(db, &real, coordinator, opts, hosts)
         }
         Election::Client(conn, engine) => {
@@ -1222,10 +1225,10 @@ pub(crate) fn open_service_with(
                 storage.service_client = true;
                 // The owner publishes this process's commits; the client adopts its own from the meta.
                 storage.record_commits = true;
-                storage.budget.limit = opts.max_storage_bytes;
+                storage.budget.limit = opts.max_storage_bytes.budget("max_storage_bytes")?;
                 storage.set_synchronous(
                     opts.synchronous == crate::file::Synchronous::Off,
-                    opts.flush_interval_ms,
+                    crate::limit::optional_ms(opts.flush_interval)?,
                     &db.0.env,
                 );
             }

@@ -56,7 +56,7 @@ new file and fails with `22023`.
 ```rust
 let db = Database::create("tracker.jed", CreateOptions {
     page_size: 4096,
-    open: OpenOptions { cache_bytes: 64 << 20, ..Default::default() },
+    open: OpenOptions { cache_bytes: jed::Limit::At(64 << 20), ..Default::default() },
     ..Default::default()
 })?;
 ```
@@ -156,41 +156,17 @@ opened with `synchronous` off adds its commits to the owning process's batch, wh
 on makes each of its commits durable before it returns, whatever the other processes chose.
 
 `close` reports a flush that failed. After any failed flush the handle refuses further reads and
-writes until you reopen it. Set the interval with `flush_interval_ms` (Rust), `FlushInterval` (Go),
-or `flushIntervalMs` (TypeScript); `0` turns the timed flush off, so an idle database stays unflushed
+writes until you reopen it. Set the interval with `flush_interval: Some(Duration::from_secs(1))` (Rust), `FlushInterval` (Go),
+or `flushIntervalMs` (TypeScript); `None` in Rust or `0` in TypeScript turns the timed flush off, so an idle database stays unflushed
 until its next batch fills or it closes. The interval is measured on the database's clock source, so
 a test that installs a manual clock controls exactly when it fires. This is different from `skip_fsync`, which skips
 the flushes entirely and can leave a corrupted file after an OS crash: use it only for scratch data.
 
-### Waiting for a commit to be durable
+Rust uses `std::time::Duration` for timeouts. Use `None` to disable an optional deadline.
+For file locking, `Duration::ZERO` makes one immediate attempt. Session construction
+returns a result, including `22023` for an unknown time zone.
 
-A server that handles many requests at once usually wants both: no acknowledged write lost, and
-more than one commit per flush. Open the database with `synchronous` off and give the sessions that
-must not lose a commit the commit durability `local`: `commit_durability: CommitDurability::Local`
-(Rust), `CommitDurability: jed.CommitLocal` (Go), or `{ commitDurability: "local" }` (TypeScript).
-Such a session's commit is written and published like any other, lets the next writer in, and
-returns once a flush covers it. Commits that arrive while a flush is running share the next one, so
-the busier the database, the more commits each flush carries. With one writer at a time it costs
-the same as `synchronous` on.
-
-<CodeTabs topic="durable-commits" />
-
-- **Other sessions can read the commit before it is durable.** A request that also writes and waits
-  is safe, because commits become durable in order. A request that only reads, and must not show
-  a user something a power loss could take back, waits for what it read: take `data_version` and
-  pass it to `wait_durable`.
-- **`durable_version`** is the newest commit known durable, at most `data_version`. After an open it
-  is `0` until the first flush, because jed cannot tell whether the last process to write the file
-  closed it cleanly.
-- **`flush`** makes every commit durable now.
-- **A failed flush** is reported as `58030` to every commit and call waiting for it, and the handle
-  then refuses reads and writes until you reopen it. A commit that fails this way was already
-  visible to other sessions and may not have survived, unlike any other failed commit.
-- These calls are not available in a process that reaches the file through another process's
-  handle (`0A000`); see [sharing a file](#sharing-a-file-between-processes).
-
-The setting belongs to the host: no SQL statement reads or changes it.
-
+            commit_durability: CommitDurability::Visible,
 ## Opening a file from a newer jed
 
 Different file-format versions cannot be opened this way: v0.3.0 uses format 54 and cannot open
@@ -221,14 +197,14 @@ The open/create `locking` option chooses this. `auto` (the default) uses the pag
 that support it (Unix local files) and behaves like `exclusive` elsewhere (Windows, for now).
 `exclusive` owns the file without serving it, so another process's open waits and then fails with
 `55006`. `none` skips coordination and is only for when an external coordinator provides the same
-safety. `file_lock_timeout_ms` / `FileLockTimeout` / `fileLockTimeoutMs` bounds how long an open
+safety. `file_lock_timeout` / `FileLockTimeout` / `fileLockTimeoutMs` bounds how long an open
 waits to own the file or reach its owner (default 5 seconds); the separate session
-`lock_timeout_ms` / `LockTimeout` / `lockTimeoutMs` bounds writer waiting and reports `55P03`. The TypeScript worker defaults to five seconds. Set `lockTimeoutMs: 0` to wait indefinitely.
+`lock_timeout` / `LockTimeout` / `lockTimeoutMs` bounds writer waiting and reports `55P03`. The TypeScript worker defaults to five seconds. Set `lockTimeoutMs: 0` to wait indefinitely.
 An attached file uses the page service too: the first process to attach (or open) it owns and serves
 it, and any other process that attaches it reads and commits through that owner, taking over when it
 leaves. A write transaction takes the writer lock of the main database and of every read-write
 attached file, in the same order in every process, so writers in processes that share several files
-wait in line rather than deadlock; each wait is bounded by `lock_timeout_ms` (`55P03`). One
+wait in line rather than deadlock; each wait is bounded by `lock_timeout` (`55P03`). One
 transaction still writes at most one file-backed database.
 
 Node uses a small first-party native helper solely for OS file locks because Node has no standard

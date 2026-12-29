@@ -5558,6 +5558,7 @@ impl Engine {
 /// non-VALUES source passes through.
 pub(crate) fn locate_value_slot(rows: &[Vec<InsertValue>], e: EngineError) -> EngineError {
     match e
+        .0
         .slot
         .and_then(|(r, p)| rows.get(r).and_then(|row| row.get(p)))
     {
@@ -5573,10 +5574,10 @@ pub(crate) fn locate_lit(iv: &InsertValue, e: EngineError) -> EngineError {
     let InsertValue::Lit(lit, pos) = iv else {
         return e;
     };
-    let positioned = e.state == SqlState::DatatypeMismatch
+    let positioned = e.state() == SqlState::DatatypeMismatch
         || (matches!(lit, Literal::Text(_))
             && e.code().starts_with("22")
-            && e.state != SqlState::StringDataRightTruncation);
+            && e.state() != SqlState::StringDataRightTruncation);
     if positioned {
         e.with_position(pos.0)
     } else {

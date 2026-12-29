@@ -11,7 +11,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 fn err(db: &mut Session, sql: &str) -> String {
@@ -26,7 +26,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -40,7 +40,8 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 fn create_type_registers_fields() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TYPE addr AS (street text NOT NULL, zip i32)",
@@ -61,7 +62,8 @@ fn create_type_registers_fields() {
 fn drop_type_removes_it() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (a i32)");
     run(&mut db, "DROP TYPE addr");
     assert!(db.composite_type("addr").is_none());
@@ -73,7 +75,8 @@ fn drop_type_removes_it() {
 fn nested_composite_value_roundtrip() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE point AS (x i32, y i32)");
     run(&mut db, "CREATE TYPE seg AS (a point, b point)");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, s seg)");
@@ -97,7 +100,8 @@ fn nested_composite_value_roundtrip() {
 fn composite_values_persist_through_image() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE TABLE p (id i32 PRIMARY KEY, home addr)");
     run(&mut db, "INSERT INTO p VALUES (1, ROW('Main', 90210))");
@@ -105,7 +109,8 @@ fn composite_values_persist_through_image() {
     let image = db.to_image(256, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("reload")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query(&mut loaded, "SELECT id, home FROM p ORDER BY id"),
         vec![
@@ -121,7 +126,8 @@ fn composite_values_persist_through_image() {
 fn field_access_selects_field() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(
         &mut db,
@@ -146,7 +152,8 @@ fn field_access_selects_field() {
 fn composite_equality_3vl() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE rec AS (a i32, b i32)");
     // Equal rows.
     assert_eq!(
@@ -176,7 +183,8 @@ fn composite_equality_3vl() {
 fn composite_column_compare_and_order() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE TABLE p (id i32 PRIMARY KEY, home addr)");
     run(&mut db, "INSERT INTO p VALUES (1, ROW('Oak', 30))");
@@ -209,7 +217,8 @@ fn composite_column_compare_and_order() {
 fn composite_is_null_non_recursive() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE point AS (x i32, y i32)");
     run(&mut db, "CREATE TYPE seg AS (a point, b point)");
     // The two inner rows are non-null values → the outer row is NOT all-(SQL-)null → IS NULL false,
@@ -236,7 +245,8 @@ fn composite_is_null_non_recursive() {
 fn nested_type_self_or_forward_reference_is_42704() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // Forward reference (point not yet defined) — and self-reference — are unknown types.
     assert_eq!(err(&mut db, "CREATE TYPE line AS (a point)"), "42704");
     assert_eq!(err(&mut db, "CREATE TYPE t AS (a t)"), "42704");
@@ -248,7 +258,8 @@ fn nested_type_self_or_forward_reference_is_42704() {
 fn types_persist_through_image() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TYPE point AS (x i32 NOT NULL, y i32 NOT NULL)",
@@ -260,7 +271,8 @@ fn types_persist_through_image() {
     let image = db.to_image(256, 1).unwrap();
     let loaded = Database::from_image(&image, jed::Environment::default())
         .expect("reload")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
 
     let point = loaded.composite_type("point").expect("point persists");
     assert_eq!(point.fields.len(), 2);
@@ -288,7 +300,8 @@ fn types_persist_through_image() {
 fn create_type_with_array_field_registers() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE poly AS (name text, pts i32[])");
     let ct = db.composite_type("poly").expect("type poly");
     assert_eq!(ct.fields.len(), 2);
@@ -305,7 +318,8 @@ fn create_type_with_array_field_registers() {
 fn composite_with_array_field_image_roundtrip() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE poly AS (name text, pts i32[])");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, p poly)");
     run(
@@ -316,7 +330,8 @@ fn composite_with_array_field_image_roundtrip() {
     let image = db.to_image(256, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("reload")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let ct = loaded.composite_type("poly").expect("poly persists");
     assert_eq!(
         ct.fields[1].ty,
@@ -334,7 +349,8 @@ fn composite_with_array_field_image_roundtrip() {
 fn composite_with_array_of_composite_field() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE TYPE person AS (name text, homes addr[])");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, who person)");
@@ -347,7 +363,8 @@ fn composite_with_array_of_composite_field() {
     let image = db.to_image(256, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("reload")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The persisted array-of-composite field re-resolves and the value round-trips.
     assert_eq!(
         query(&mut loaded, "SELECT (who).homes[1] FROM t WHERE id = 1"),
@@ -361,7 +378,8 @@ fn composite_with_array_of_composite_field() {
 fn drop_type_blocked_by_array_field_dependent() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE TYPE person AS (name text, homes addr[])");
     assert_eq!(err(&mut db, "DROP TYPE addr"), "2BP01");
@@ -375,7 +393,8 @@ fn drop_type_blocked_by_array_field_dependent() {
 fn drop_type_blocked_by_array_column_dependent() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, items addr[])");
     assert_eq!(err(&mut db, "DROP TYPE addr"), "2BP01");
@@ -387,7 +406,8 @@ fn drop_type_blocked_by_array_column_dependent() {
 fn array_field_type_modifier_is_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(err(&mut db, "CREATE TYPE t AS (xs i32(5)[])"), "0A000");
     assert_eq!(err(&mut db, "CREATE TYPE t AS (xs uuid(1)[])"), "0A000");
 }
@@ -397,6 +417,7 @@ fn array_field_type_modifier_is_0a000() {
 fn array_field_unknown_element_is_42704() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(err(&mut db, "CREATE TYPE t AS (xs nope[])"), "42704");
 }

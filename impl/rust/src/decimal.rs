@@ -336,15 +336,18 @@ impl Decimal {
         }
     }
 
+    /// Whether the value is zero at any scale.
     pub fn is_zero(&self) -> bool {
         // A limb magnitude is at least 2^128.
         matches!(self.mag, Mag::Small(0, 0))
     }
 
+    /// Whether the value is less than zero.
     pub fn is_negative(&self) -> bool {
         self.neg
     }
 
+    /// Number of digits after the decimal point.
     pub fn scale(&self) -> u32 {
         self.scale
     }
@@ -871,7 +874,7 @@ impl Decimal {
 
     /// `(neg, scale, base-10^4 coefficient groups MS-first)` for the value codec. Zero → no
     /// groups.
-    pub fn to_codec(&self) -> (bool, u32, Vec<u16>) {
+    pub(crate) fn to_codec(&self) -> (bool, u32, Vec<u16>) {
         let groups = match &self.mag {
             Mag::Small(lo, hi) => small_to_nbase4((*hi as u128) << 64 | *lo as u128),
             Mag::Big(limbs) => mag_to_nbase4(limbs),
@@ -882,12 +885,12 @@ impl Decimal {
     /// The number of base-10^4 groups `to_codec` would emit — `ceil(digits / 4)` of the unscaled
     /// magnitude, `0` for zero — without allocating them (the query-memory size schedule,
     /// spec/design/memory.md §3).
-    pub fn codec_group_count(&self) -> usize {
+    pub(crate) fn codec_group_count(&self) -> usize {
         (self.precision() as usize).div_ceil(4)
     }
 
     /// Inverse of `to_codec` (used on load). `neg` is forced false for zero by normalize.
-    pub fn from_codec(neg: bool, scale: u32, groups: &[u16]) -> Decimal {
+    pub(crate) fn from_codec(neg: bool, scale: u32, groups: &[u16]) -> Decimal {
         if groups.len() <= SMALL_CODEC_GROUPS {
             let m = groups.iter().fold(0u128, |m, &g| m * 10_000 + g as u128);
             return Decimal::from_small(neg, scale, m);
@@ -1006,7 +1009,7 @@ impl Decimal {
     /// ∈ `[0x01, 0x64]` (`0x00` reserved for the terminator); and a `0x00` terminator (a shorter
     /// mantissa sorts before one that extends it). For NEGATIVE values the exponent, mantissa,
     /// and terminator are **bitwise-complemented** so "more negative" sorts first.
-    pub fn encode_key(&self) -> Vec<u8> {
+    pub(crate) fn encode_key(&self) -> Vec<u8> {
         // Zero is the single class byte 0x04 (neg 0x03 < zero 0x04 < pos 0x05).
         if self.is_zero() {
             return vec![0x04];
@@ -1260,7 +1263,7 @@ impl Decimal {
 
     /// `sqrt(numeric)` (PG `numeric_sqrt`): choose rscale for ≥ MIN_SIG_DIGITS significant digits
     /// (never below the input dscale), then call `sqrt_var`.
-    pub fn dec_sqrt_metered(&self, mut m: Option<&mut Meter>) -> Result<Decimal> {
+    pub(crate) fn dec_sqrt_metered(&self, mut m: Option<&mut Meter>) -> Result<Decimal> {
         decimal_math_step(m.as_deref_mut(), 0, false, &[self])?;
         // sweight = floor(weight·DEC_DIGITS / 2) + 1 (DEC_DIGITS = 4 even ⇒ the division is exact).
         let sweight = self.nbase_weight() * DEC_DIGITS / 2 + 1;
@@ -1326,7 +1329,7 @@ impl Decimal {
     }
 
     /// `exp(numeric)` (PG `numeric_exp`): choose rscale, then call `exp_var`.
-    pub fn dec_exp_metered(&self, mut m: Option<&mut Meter>) -> Result<Decimal> {
+    pub(crate) fn dec_exp_metered(&self, mut m: Option<&mut Meter>) -> Result<Decimal> {
         decimal_math_step(m.as_deref_mut(), 0, false, &[self])?;
         let mut val = self.to_f64_estimate() * PG_LOG10_E;
         val = val.clamp(-(MAX_RESULT_SCALE as f64), MAX_RESULT_SCALE as f64);
@@ -1416,7 +1419,7 @@ impl Decimal {
     }
 
     /// `ln(numeric)` (PG `numeric_ln`): choose rscale from the dweight estimate, then `ln_var`.
-    pub fn dec_ln_metered(&self, mut m: Option<&mut Meter>) -> Result<Decimal> {
+    pub(crate) fn dec_ln_metered(&self, mut m: Option<&mut Meter>) -> Result<Decimal> {
         decimal_math_step(m.as_deref_mut(), 0, false, &[self])?;
         if self.is_zero() {
             return Err(log_zero());
@@ -1432,7 +1435,7 @@ impl Decimal {
 
     /// `log(base, num)` (PG `numeric_log` / `log_var`): logarithm of `num` in base `base`,
     /// `= ln(num) / ln(base)`. Both operands must be > 0 (else 2201E). Chooses its own rscale.
-    pub fn dec_log_metered(
+    pub(crate) fn dec_log_metered(
         base: &Decimal,
         num: &Decimal,
         mut m: Option<&mut Meter>,
@@ -1464,7 +1467,7 @@ impl Decimal {
 
     /// `log(numeric)` / `log10(numeric)` — base-10 logarithm (PG defines one-arg `log` as
     /// `log(10, x)`).
-    pub fn dec_log10_metered(&self, mut m: Option<&mut Meter>) -> Result<Decimal> {
+    pub(crate) fn dec_log10_metered(&self, mut m: Option<&mut Meter>) -> Result<Decimal> {
         decimal_math_step(m.as_deref_mut(), 0, false, &[self])?;
         Decimal::dec_log_metered(&Decimal::from_i64(10), self, m)
     }
@@ -1624,7 +1627,7 @@ impl Decimal {
 
     /// `power(base, exp)` over numeric (PG `numeric_power`, finite path): the domain checks plus
     /// `power_var`. `0 ^ negative` traps 2201F.
-    pub fn dec_power_metered(
+    pub(crate) fn dec_power_metered(
         base: &Decimal,
         exp: &Decimal,
         mut m: Option<&mut Meter>,
@@ -1709,6 +1712,41 @@ impl PartialEq for Decimal {
     }
 }
 impl Eq for Decimal {}
+impl Ord for Decimal {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_value(other)
+    }
+}
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl std::str::FromStr for Decimal {
+    type Err = EngineError;
+    fn from_str(s: &str) -> Result<Self> {
+        crate::executor::parse_decimal_literal(s)
+    }
+}
+impl std::fmt::Display for Decimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+macro_rules! decimal_from_integer {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Decimal {
+            fn from(n: $t) -> Self { Self::from_i64(n.into()) }
+        }
+    )*};
+}
+decimal_from_integer!(i8, i16, i32, i64, u8, u16, u32);
+impl From<u64> for Decimal {
+    fn from(n: u64) -> Self {
+        Self::from_digits_scale(false, &n.to_string(), 0)
+    }
+}
+
 impl std::hash::Hash for Decimal {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         // Equal values reduce to the same sign, scale, and magnitude representation.
@@ -3110,21 +3148,27 @@ fn decimal_math_step(
 }
 
 impl Decimal {
+    /// Square root.
     pub fn dec_sqrt(&self) -> Result<Decimal> {
         self.dec_sqrt_metered(None)
     }
+    /// Natural exponential.
     pub fn dec_exp(&self) -> Result<Decimal> {
         self.dec_exp_metered(None)
     }
+    /// Natural logarithm.
     pub fn dec_ln(&self) -> Result<Decimal> {
         self.dec_ln_metered(None)
     }
+    /// Base-ten logarithm.
     pub fn dec_log10(&self) -> Result<Decimal> {
         self.dec_log10_metered(None)
     }
+    /// Logarithm of num in the given base.
     pub fn dec_log(base: &Decimal, num: &Decimal) -> Result<Decimal> {
         Self::dec_log_metered(base, num, None)
     }
+    /// Raise base to the given exponent.
     pub fn dec_power(base: &Decimal, exp: &Decimal) -> Result<Decimal> {
         Self::dec_power_metered(base, exp, None)
     }

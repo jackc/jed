@@ -15,6 +15,9 @@ rule, a scoring formula, a company-specific transform. You register those as **h
 functions** — your own code, callable from SQL by name, resolved and evaluated **beside** the
 built-in catalog.
 
+Rust's `HostFunction::new` accepts an iterable of argument types and a closure that implements
+`Fn + Send + Sync + 'static`. The closure returns `jed::Result<Value>`.
+
 A host registers functions on an **environment builder**, builds the **`Environment`**, and passes it
 in the options of any constructor: `create` and `open` take it among the open settings, and
 `create_memory` / `CreateMemory` / `createMemoryDatabase` in `MemoryOptions`. An environment is

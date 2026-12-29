@@ -19,11 +19,15 @@ use std::cmp::Ordering;
 /// concrete `Null` node, wholly distinct from a SQL NULL `jsonb` value.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum JsonNode {
+    /// JSON null.
     Null,
+    /// Boolean literal.
     Bool(bool),
     /// A JSON number, held EXACTLY as a `Decimal` (PG `numeric`); no binary float ever appears.
     Number(Decimal),
+    /// Decoded string.
     String(String),
+    /// Ordered array elements.
     Array(Vec<JsonNode>),
     /// An object's members. For a `jsonb` node these are in canonical key order with unique keys
     /// (the canonicalizer's invariant); a `json`-on-demand parse (§4) keeps input order + dupes.

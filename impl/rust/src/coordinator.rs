@@ -460,6 +460,7 @@ pub(crate) fn resolve_open_path(path: &Path) -> Result<PathBuf> {
                 SqlState::UndefinedFile,
                 format!("database file does not exist: {}", path.display()),
             )
+            .with_io(e)
         } else {
             io_error("resolve database path", e)
         }
@@ -666,18 +667,18 @@ fn classify_lock_error(error: std::io::Error) -> EngineError {
             "OS file locks are unavailable",
         )
     } else {
-        EngineError::new(SqlState::IoError, format!("file lock failed: {error}"))
+        EngineError::new(SqlState::IoError, format!("file lock failed: {error}")).with_io(error)
     }
 }
 
 pub(crate) fn lock_error(error: std::io::Error, path: &Path) -> EngineError {
     let mut classified = classify_lock_error(error);
-    classified.message = format!("{}: {}", classified.message, path.display());
+    classified.0.message = format!("{}: {}", classified.message(), path.display());
     classified
 }
 
 fn io_error(operation: &str, error: std::io::Error) -> EngineError {
-    EngineError::new(SqlState::IoError, format!("{operation}: {error}"))
+    EngineError::new(SqlState::IoError, format!("{operation}: {error}")).with_io(error)
 }
 
 #[cfg(test)]
@@ -698,7 +699,7 @@ mod tests {
             Ok(_) => panic!("duplicate coordinated open unexpectedly succeeded"),
             Err(error) => error,
         };
-        assert_eq!(err.state, SqlState::ObjectInUse);
+        assert_eq!(err.state(), SqlState::ObjectInUse);
         drop(first);
         assert!(root.join("db.jed.lock/protocol-v2").is_file());
         assert!(!root.join("db.jed.lock/transition").exists());
@@ -725,7 +726,7 @@ mod tests {
             Ok(_) => panic!("an unknown protocol marker unexpectedly opened"),
             Err(error) => error,
         };
-        assert_eq!(err.state, SqlState::FeatureNotSupported);
+        assert_eq!(err.state(), SqlState::FeatureNotSupported);
         fs::remove_dir_all(root).unwrap();
     }
 }

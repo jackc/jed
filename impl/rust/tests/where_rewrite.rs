@@ -37,7 +37,8 @@ fn query(s: &mut Session, sql: &str, params: &[Value]) -> (Vec<(i64, i64)>, i64)
 fn where_pushdown_bound_parameters() {
     let mut s = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "CREATE TABLE a (id i32 PRIMARY KEY, k i32, v i32)",
         "CREATE TABLE b (id i32 PRIMARY KEY, k i32, w i32)",
@@ -63,10 +64,10 @@ fn where_pushdown_bound_parameters() {
             "v={v} w={w}: a pushed $N must charge like a literal"
         );
 
-        let mut cursor = s.query_prepared(&stmt, &params).unwrap();
+        let mut cursor = s.query(&stmt, &params).unwrap();
         let mut prepared = Vec::new();
         for r in &mut cursor {
-            prepared.push(r.unwrap());
+            prepared.push(r.unwrap().into_values());
         }
         assert_eq!(pairs(&prepared), want, "prepared v={v} w={w}");
         assert_eq!(cursor.cost(), literal_cost, "prepared v={v} w={w}");
@@ -91,7 +92,8 @@ fn ids(rows: &[Vec<Value>]) -> Vec<i64> {
 fn derived_and_on_pushdown_bound_parameters() {
     let mut s = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "CREATE TABLE a (id i32 PRIMARY KEY, k i32, v i32)",
         "CREATE TABLE b (id i32 PRIMARY KEY, k i32, w i32)",
@@ -156,10 +158,10 @@ fn derived_and_on_pushdown_bound_parameters() {
             Outcome::Statement { .. } => panic!("expected a query result"),
         }
         for _ in 0..2 {
-            let mut cursor = s.query_prepared(&stmt, &params).unwrap();
+            let mut cursor = s.query(&stmt, &params).unwrap();
             let mut prepared = Vec::new();
             for r in &mut cursor {
-                prepared.push(r.unwrap());
+                prepared.push(r.unwrap().into_values());
             }
             assert_eq!(ids(&prepared), want, "prepared {param}");
             assert_eq!(cursor.cost(), literal_cost, "prepared {param}");

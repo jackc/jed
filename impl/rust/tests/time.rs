@@ -28,7 +28,7 @@ fn parse_vectors_match() {
         let input = case["input"].as_str().unwrap();
         let want = case["micros"].as_integer().unwrap();
         let got =
-            parse_time(input).unwrap_or_else(|e| panic!("parse {input:?} failed: {}", e.message));
+            parse_time(input).unwrap_or_else(|e| panic!("parse {input:?} failed: {}", e.message()));
         assert_eq!(got, want, "parse {input:?}");
     }
 }

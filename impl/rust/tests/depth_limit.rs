@@ -12,7 +12,8 @@ use jed::{Database, MemoryOptions, Session, SessionOptions};
 fn db() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (1, 1)", &[])
@@ -62,7 +63,7 @@ fn the_exact_boundary_is_max_expr_depth() {
     let err = Parser::parse_sql(&chain(MAX_EXPR_DEPTH)).unwrap_err();
     assert_eq!(err.code(), "54001");
     // A program limit is not a mistake at a place: no Position (spec/design/error-fields.md §10.2).
-    assert_eq!(err.position, None);
+    assert_eq!(err.position(), None);
 }
 
 #[test]
@@ -71,9 +72,9 @@ fn the_abort_is_independent_of_max_cost() {
     // unlimited (or tiny) ceiling cannot let a stack-busting statement through. The depth gate
     // fires regardless (CLAUDE.md §13).
     let mut db = db();
-    db.set_max_cost(0); // unlimited
+    db.set_max_cost(crate::Limit::Unlimited).unwrap(); // unlimited
     assert_eq!(code(&mut db, &chain(MAX_EXPR_DEPTH * 8)), "54001");
-    db.set_max_cost(1); // the tightest possible ceiling
+    db.set_max_cost(crate::Limit::At(1)).unwrap(); // the tightest possible ceiling
     assert_eq!(code(&mut db, &chain(MAX_EXPR_DEPTH * 8)), "54001");
 }
 
@@ -472,7 +473,7 @@ fn a_long_in_list_fits_the_stack_budget() {
         .stack_size(TEST_STACK)
         .spawn(|| {
             let mut db = db();
-            db.set_max_sql_length(0);
+            db.set_max_sql_length(crate::Limit::Unlimited).unwrap();
             db.query_outcome("INSERT INTO t VALUES (199999, 2)", &[])
                 .unwrap();
             let list = (1..=200_000)

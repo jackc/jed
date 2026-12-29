@@ -431,7 +431,7 @@ impl IntegerExpr<'_> {
                     return Ok(None);
                 };
                 match (host, integer_arith(*op, x, y, *result)) {
-                    (Some(h), Err(err)) if err.state == SqlState::NumericValueOutOfRange => {
+                    (Some(h), Err(err)) if err.state() == SqlState::NumericValueOutOfRange => {
                         Err(h.out_of_range())
                     }
                     (_, answer) => answer.map(Some),

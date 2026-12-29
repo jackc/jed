@@ -32,9 +32,9 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn exec(db: &Database, sql: &str) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 /// A file database with dead pages, a persisted free list, overflow chains, a secondary index, and
@@ -73,11 +73,15 @@ fn backup_fixture(path: &Path) -> Database {
 
 /// The rendered rows and the cost of `sql`.
 fn rows_and_cost(db: &Database, sql: &str) -> (Vec<Vec<Value>>, i64) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let mut rows = s
         .query(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
-    let collected: Vec<Vec<Value>> = rows.by_ref().collect::<Result<_, _>>().unwrap();
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
+    let collected: Vec<Vec<Value>> = rows
+        .by_ref()
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     (collected, rows.cost())
 }
 
@@ -226,8 +230,8 @@ fn page_identical_backup_copies_reachable_pages_at_their_indices() {
 fn backup_does_not_wait_for_the_writer_or_readers() {
     let dir = tmp_dir("backup-concurrent");
     let db = backup_fixture(&dir.join("db.jed"));
-    let mut writer = db.session(SessionOptions::default());
-    writer.begin(true).unwrap();
+    let mut writer = db.session(SessionOptions::default()).unwrap();
+    writer.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     writer
         .execute("INSERT INTO t VALUES (5000, 'pending', 1)", &[])
         .unwrap();

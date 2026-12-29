@@ -45,7 +45,7 @@ fn unicode_env() -> Environment {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -74,7 +74,8 @@ fn loaded_collations_is_the_real_set() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let v = db.loaded_collations();
     let names: Vec<&str> = v.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["es", "unicode"]);
@@ -98,7 +99,8 @@ fn loaded_collation_used_in_an_expression() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(db.collations().len(), 0);
     assert_eq!(
         query(&mut db, "SELECT 'ä' < 'z' COLLATE \"unicode\""),
@@ -115,7 +117,8 @@ fn es_orders_enye_as_a_distinct_letter() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         query(&mut db, "SELECT 'nz' < 'ña' COLLATE \"es\""),
         vec![vec![Value::Bool(true)]]
@@ -134,7 +137,8 @@ fn unknown_collation_is_42704() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         db.query_outcome("SELECT 'x' COLLATE \"no-such-collation\"", &[])
             .unwrap_err()
@@ -153,7 +157,8 @@ fn per_column_collation_orders_implicitly_and_is_referenced() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome(
         "CREATE TABLE t (id i32 PRIMARY KEY, name text COLLATE \"unicode\")",
         &[],
@@ -188,7 +193,8 @@ fn implicit_conflict_is_42p22() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome(
         "CREATE TABLE t (a text COLLATE \"unicode\", b text COLLATE \"es\", c text COLLATE \"C\")",
         &[],
@@ -225,7 +231,8 @@ fn non_text_collate_is_42804_unknown_name_42704() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         db.query_outcome("CREATE TABLE t (a i32 COLLATE \"unicode\")", &[])
             .unwrap_err()
@@ -251,7 +258,8 @@ fn default_collation_inherited_by_unannotated_column() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(db.default_collation(), "C");
     db.query_outcome("CREATE TABLE before (id i32 PRIMARY KEY, name text)", &[])
         .unwrap();
@@ -286,7 +294,8 @@ fn set_default_unknown_is_42704() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         db.set_default_collation("nope").unwrap_err().code(),
         "42704"
@@ -303,15 +312,16 @@ fn collation_host_ops_rejected_in_read_only_or_failed_block() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
-    db.begin(false).unwrap();
+    .session(SessionOptions::default())
+    .unwrap();
+    db.execute("BEGIN READ ONLY", &[]).map(|_| ()).unwrap();
     assert_eq!(
         db.set_default_collation("unicode").unwrap_err().code(),
         "25006"
     );
     assert_eq!(db.upgrade_collations().unwrap_err().code(), "25006");
     db.commit().unwrap();
-    db.begin(true).unwrap();
+    db.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     assert!(db.query_outcome("SELECT * FROM absent", &[]).is_err());
     assert_eq!(
         db.set_default_collation("unicode").unwrap_err().code(),
@@ -334,7 +344,8 @@ fn collated_primary_key_is_stored_in_collation_order() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome(
         "CREATE TABLE t (name text COLLATE \"unicode\" PRIMARY KEY)",
         &[],
@@ -365,7 +376,8 @@ fn collated_unique_dedups_by_byte_identity() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome(
         "CREATE TABLE t (id i32 PRIMARY KEY, name text COLLATE \"unicode\" UNIQUE)",
         &[],
@@ -407,7 +419,8 @@ fn reference_only_file_round_trip() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.set_default_collation("unicode").unwrap(); // loaded — no import
     db.query_outcome(
         "CREATE TABLE t (id i32 PRIMARY KEY, name text COLLATE \"unicode\", plain text)",
@@ -431,7 +444,8 @@ fn reference_only_file_round_trip() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(re.default_collation(), "unicode");
     // The database still references unicode (per-file view) — resolved from the vendored set.
     let refs = re.collations();
@@ -483,7 +497,8 @@ fn text_array_collation_inherits_default_and_round_trips() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.set_default_collation("unicode").unwrap();
     db.query_outcome(
         "CREATE TABLE t (k text[] PRIMARY KEY, c text[] COLLATE \"C\")",
@@ -507,7 +522,8 @@ fn text_array_collation_inherits_default_and_round_trips() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     re.query_outcome("INSERT INTO t VALUES ('{B}','{B}')", &[])
         .unwrap();
     // No ORDER BY: a single-table scan returns the stored (unicode-keyed) PK order.
@@ -533,7 +549,8 @@ fn text_array_collation_conflict_is_raised_at_plan_time() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome(
         "CREATE TABLE t (a text[] COLLATE \"unicode\", c text[] COLLATE \"C\")",
         &[],

@@ -45,9 +45,9 @@ fn blocking_spill_cursor_cleanup_and_failure_paths() {
     )
     .unwrap();
     db.set_spill_dir_for_test(dir.clone());
-    let mut session = db.session(SessionOptions::default());
+    let mut session = db.session(SessionOptions::default()).unwrap();
     seed(&mut session, 96);
-    session.set_work_mem(64);
+    session.set_work_mem(crate::Limit::At(64)).unwrap();
     let sql = "SELECT k, sum(id), count(DISTINCT s) FROM t GROUP BY k ORDER BY k";
     let mut cursor = session.query(sql, &[]).unwrap();
     assert!(cursor.next().is_some());
@@ -63,16 +63,20 @@ fn blocking_spill_cursor_cleanup_and_failure_paths() {
         .unwrap_err();
     assert_eq!(fail.code(), "22012");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    session.set_max_cost(80);
+    session.set_max_cost(crate::Limit::At(80)).unwrap();
     assert!(session.query_outcome(sql, &[]).is_err());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    session.set_max_cost(0);
+    session.set_max_cost(crate::Limit::Unlimited).unwrap();
     // Host ceilings pin the exact failure point, including bucket-comparison charges before ON.
     for ceiling in [1, 2, 10, 30, 90, 150, 300] {
         let mut outcomes = Vec::new();
         for work_mem in [0, 64] {
-            session.set_work_mem(work_mem);
-            session.set_max_cost(ceiling);
+            session
+                .set_work_mem(crate::Limit::effective((work_mem) as u64))
+                .unwrap();
+            session
+                .set_max_cost(crate::Limit::effective((ceiling) as u64))
+                .unwrap();
             let mut cursor = session.query(sql, &[]).unwrap();
             let mut rows = Vec::new();
             let mut error = None;
@@ -138,7 +142,8 @@ fn spilling_sort_matches_in_memory_rows_and_cost() {
     // spills (spill.md §2).
     let mut mem = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     seed(&mut mem, 200);
 
     // A file-backed database with a tiny work_mem so every shape spills many runs and k-way-merges.
@@ -153,9 +158,10 @@ fn spilling_sort_matches_in_memory_rows_and_cost() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     seed(&mut db, 200);
-    db.set_work_mem(128); // ~2-3 rows per run → dozens of runs, deep merge
+    db.set_work_mem(crate::Limit::At(128)).unwrap(); // ~2-3 rows per run → dozens of runs, deep merge
 
     for sql in SHAPES {
         let (want_rows, want_cost) = run(&mut mem, sql);
@@ -166,7 +172,7 @@ fn spilling_sort_matches_in_memory_rows_and_cost() {
 
     // The same file-backed database with spill DISABLED (work_mem 0 = unlimited) must also match —
     // the in-memory fast path and the spilling path are the same sort.
-    db.set_work_mem(0);
+    db.set_work_mem(crate::Limit::Unlimited).unwrap();
     for sql in SHAPES {
         let (want_rows, want_cost) = run(&mut mem, sql);
         let (got_rows, got_cost) = run(&mut db, sql);
@@ -213,9 +219,9 @@ fn spill_leaves_no_temp_files() {
     // Isolate this cleanup assertion from other parallel spill tests. Production file hosts use the
     // OS temp directory; this crate-private override is test-only.
     db.set_spill_dir_for_test(dir.clone());
-    let mut db = db.session(SessionOptions::default());
+    let mut db = db.session(SessionOptions::default()).unwrap();
     seed(&mut db, 150);
-    db.set_work_mem(64); // force heavy spilling
+    db.set_work_mem(crate::Limit::At(64)).unwrap(); // force heavy spilling
 
     // A full-consume sort and an early-stopped (LIMIT) sort both clean up their runs.
     let _ = run(&mut db, "SELECT id FROM t ORDER BY k, id");
@@ -260,7 +266,7 @@ fn read_only_database_directory_spills_to_host_temp() {
     )
     .unwrap();
     {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         seed(&mut s, 150);
     }
     drop(db);
@@ -275,14 +281,14 @@ fn read_only_database_directory_spills_to_host_temp() {
         &path,
         OpenOptions {
             read_only: true,
-            work_mem: 64,
+            work_mem: crate::Limit::At(64),
             skip_fsync: true,
             ..OpenOptions::default()
         },
     )
     .unwrap();
     let mut s = db.read_session();
-    s.set_work_mem(64); // force dozens of runs through the shared read-session plumbing
+    s.set_work_mem(crate::Limit::At(64)).unwrap(); // force dozens of runs through the shared read-session plumbing
     let (rows, _) = run(&mut s, "SELECT id FROM t ORDER BY k, id");
     assert_eq!(rows.len(), 150);
     assert!(
@@ -319,9 +325,9 @@ fn unavailable_spill_scratch_aborts_with_58030() {
     let missing = tmp("missing_spill_dir");
     let _ = std::fs::remove_dir_all(&missing);
     db.set_spill_dir_for_test(missing);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     seed(&mut s, 50);
-    s.set_work_mem(64);
+    s.set_work_mem(crate::Limit::At(64)).unwrap();
     let err = s
         .query_outcome("SELECT id FROM t ORDER BY k, id", &[])
         .unwrap_err();
@@ -350,14 +356,15 @@ fn spilling_sort_is_stable_on_ties() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, k i32)", &[])
         .unwrap();
     for id in 0..100 {
         db.query_outcome(&format!("INSERT INTO t VALUES ({id}, 5)"), &[])
             .unwrap();
     }
-    db.set_work_mem(96); // force spilling so the merge tie-break is exercised
+    db.set_work_mem(crate::Limit::At(96)).unwrap(); // force spilling so the merge tie-break is exercised
 
     let (rows, _) = run(&mut db, "SELECT id FROM t ORDER BY k");
     let ids: Vec<i64> = rows

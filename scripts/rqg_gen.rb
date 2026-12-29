@@ -114,7 +114,7 @@ module RQG
     # Build + run the Rust conformance harness once over the whole suites tree; return {rel => [status,
     # detail]} for our _rqg_tmp candidates only. Release build per the depth_limit stack-size note.
     def run_harness
-      ok = system(*%w[cargo build --release --quiet --bin conformance], chdir: File.join(REPO, "impl/rust"))
+      ok = system(*%w[cargo build --release --quiet --features tooling --bin conformance], chdir: File.join(REPO, "impl/rust"))
       abort "rqg: rust harness build failed" unless ok
       bin = File.join(REPO, "impl/rust/target/release/conformance")
       out, = Open3.capture2e(bin, chdir: REPO)

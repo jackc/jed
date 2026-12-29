@@ -55,9 +55,7 @@ fn tagz_fn(name: &str, f: fn(&[Vec<u8>], &[Vec<u8>]) -> bool) -> HostFunction {
         name,
         vec!["tagz", "tagz"],
         "boolean",
-        Box::new(move |_ctx, args: &[Value]| {
-            Ok(Value::Bool(f(&words(&args[0]), &words(&args[1]))))
-        }),
+        move |_ctx, args: &[Value]| Ok(Value::Bool(f(&words(&args[0]), &words(&args[1])))),
     )
     .volatility(Volatility::Immutable)
     .component_id(TAGZ_COMPONENT)
@@ -128,7 +126,7 @@ fn ints(db: &mut Database, sql: &str) -> Vec<i64> {
 fn outcome_rows(db: &mut Database, sql: &str, params: &[Value]) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, params)
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("{sql:?} returned no rows"),
@@ -148,12 +146,12 @@ fn full_check(db: &Database) -> jed::IntegrityReport {
         "main",
         &IntegrityCheckOptions {
             level: IntegrityLevel::Full,
-            max_findings: 0,
+            max_findings: crate::Limit::Unlimited,
             constraints: false,
             cancel: None,
         },
     )
-    .unwrap_or_else(|e| panic!("integrity: {}", e.message))
+    .unwrap_or_else(|e| panic!("integrity: {}", e.message()))
 }
 
 #[test]
@@ -198,7 +196,7 @@ fn host_gin_opclass_registration() {
             .register_gin_opclass(ty, o)
             .err()
             .unwrap_or_else(|| panic!("{case}: registered, want {code}"));
-        assert_eq!(err.code(), code, "{case}: {}", err.message);
+        assert_eq!(err.code(), code, "{case}: {}", err.message());
     }
     let b = base()
         .register_gin_opclass("tg", op("x", true, Vec::new()))
@@ -207,7 +205,7 @@ fn host_gin_opclass_registration() {
         .register_gin_opclass("tg", op("y", true, Vec::new()))
         .err()
         .expect("a second GIN opclass registered");
-    assert_eq!(err.code(), "42710", "duplicate: {}", err.message);
+    assert_eq!(err.code(), "42710", "duplicate: {}", err.message());
 }
 
 /// A parameter query reads the index; the everything mode reads every row; a term past 128 bytes

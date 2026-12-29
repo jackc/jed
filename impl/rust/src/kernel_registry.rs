@@ -47,7 +47,9 @@ pub struct KernelSlot {
 /// host function names a type.
 #[derive(Clone, Debug)]
 pub struct KernelField {
+    /// Field name.
     pub name: String,
+    /// SQL type name.
     pub type_name: String,
 }
 
@@ -591,5 +593,13 @@ impl ContractSlot {
             KernelSlotKind::Domain => format!("a domain over {}", self.slot.name()),
             KernelSlotKind::Type => self.slot.name(),
         }
+    }
+}
+
+impl std::fmt::Debug for Kernel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kernel")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }

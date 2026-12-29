@@ -37,7 +37,7 @@ pub(crate) fn gen_hash(component: &str, version: u32) -> HostFunction {
         "gen_hash",
         vec!["family:integer"],
         "same_as_input",
-        Box::new(|_ctx, args: &[Value]| Ok(Value::Int(int_arg(&args[0]) * 10))),
+        |_ctx, args: &[Value]| Ok(Value::Int(int_arg(&args[0]) * 10)),
     )
     .volatility(Volatility::Immutable)
     .component_id(component)
@@ -47,12 +47,9 @@ pub(crate) fn gen_hash(component: &str, version: u32) -> HostFunction {
 /// `gen_hash(i64) → i64` under the same identity as [`gen_hash`]: the same name with a concrete
 /// signature, which a call over an i64 column resolves to instead.
 fn gen_hash_exact(component: &str, version: u32) -> HostFunction {
-    HostFunction::new(
-        "gen_hash",
-        vec!["i64"],
-        "i64",
-        Box::new(|_ctx, args: &[Value]| Ok(Value::Int(int_arg(&args[0]) * 10))),
-    )
+    HostFunction::new("gen_hash", vec!["i64"], "i64", |_ctx, args: &[Value]| {
+        Ok(Value::Int(int_arg(&args[0]) * 10))
+    })
     .volatility(Volatility::Immutable)
     .component_id(component)
     .semantic_version(version)
@@ -80,7 +77,7 @@ pub(crate) fn gen_mix(version: u32) -> HostFunction {
         "gen_mix",
         vec!["family:integer", "i64"],
         "i64",
-        Box::new(|_ctx, args: &[Value]| Ok(Value::Int(int_arg(&args[0]) + int_arg(&args[1])))),
+        |_ctx, args: &[Value]| Ok(Value::Int(int_arg(&args[0]) + int_arg(&args[1]))),
     )
     .volatility(Volatility::Immutable)
     .component_id(GEN_COMPONENT)
@@ -124,12 +121,12 @@ fn full_check(db: &jed::Database) -> jed::IntegrityReport {
         "main",
         &IntegrityCheckOptions {
             level: IntegrityLevel::Full,
-            max_findings: 0,
+            max_findings: crate::Limit::Unlimited,
             constraints: true,
             cancel: None,
         },
     )
-    .unwrap_or_else(|e| panic!("integrity: {}", e.message))
+    .unwrap_or_else(|e| panic!("integrity: {}", e.message()))
 }
 
 #[test]
@@ -185,12 +182,9 @@ fn host_generic_deps_reopen_matching() {
 fn host_generic_deps_reopen_new_overload() {
     let path = tmp("hostfunc_generic_overload.jed");
     create_generic_file(&path);
-    let exact = HostFunction::new(
-        "gen_hash",
-        vec!["i64"],
-        "i64",
-        Box::new(|_ctx, _args: &[Value]| Ok(Value::Int(-1))),
-    )
+    let exact = HostFunction::new("gen_hash", vec!["i64"], "i64", |_ctx, _args: &[Value]| {
+        Ok(Value::Int(-1))
+    })
     .volatility(Volatility::Immutable)
     .component_id(GEN_COMPONENT)
     .semantic_version(1);

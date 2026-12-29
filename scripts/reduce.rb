@@ -57,7 +57,7 @@ def prepare_core(name)
   case name
   when "rust"
     # The `checked` profile (release + debug assertions + overflow checks), as the NoREC sweep uses.
-    ok = system(*%w[cargo build --profile checked --quiet --bin conformance],
+    ok = system(*%w[cargo build --profile checked --quiet --features tooling --bin conformance],
                 chdir: File.join(REPO, "impl/rust"))
     abort "reduce: rust harness build failed" unless ok
     { cmd: [File.join(REPO, "impl/rust/target/checked/conformance")], dir: REPO }

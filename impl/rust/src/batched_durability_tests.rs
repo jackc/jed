@@ -101,7 +101,8 @@ fn relaxed_db_timed(
             page_size,
             open: OpenOptions {
                 synchronous: Synchronous::Off,
-                flush_interval_ms: interval_ms,
+                flush_interval: (interval_ms > 0)
+                    .then(|| std::time::Duration::from_millis(interval_ms)),
                 environment: env,
                 ..Default::default()
             },
@@ -115,7 +116,7 @@ fn relaxed_db_timed(
 
 fn exec(db: &mut Database, sql: &str) {
     if let Err(e) = db.execute_script(sql) {
-        panic!("{sql}: {}", e.message);
+        panic!("{sql}: {}", e.message());
     }
 }
 
@@ -289,7 +290,7 @@ fn relaxed_newest_meta_vouches_for_the_whole_batch() {
         &path,
         OpenOptions {
             synchronous: Synchronous::Off,
-            flush_interval_ms: 0,
+            flush_interval: None,
             ..OpenOptions::default()
         },
     )
@@ -376,11 +377,11 @@ fn relaxed_background_flush_with_concurrent_readers() {
                     let mut s = db.read_session();
                     let mut rows = s
                         .query("SELECT count(*), min(v), max(v) FROM t", &[])
-                        .map_err(|e| e.message.clone())?;
+                        .map_err(|e| e.message().to_owned())?;
                     let row = rows
                         .next()
                         .ok_or("no row")?
-                        .map_err(|e| e.message.clone())?;
+                        .map_err(|e| e.message().to_owned())?;
                     let ints: Vec<i64> = row
                         .iter()
                         .map(|v| match v {
@@ -505,7 +506,7 @@ fn relaxed_trailing_truncation_waits_for_the_flush() {
         OpenOptions {
             synchronous: Synchronous::Off,
             // No time-based flush: wall time must not end a batch here.
-            flush_interval_ms: 0,
+            flush_interval: None,
             skip_fsync: true,
             ..OpenOptions::default()
         },
@@ -565,7 +566,7 @@ fn relaxed_trailing_truncation_waits_for_the_flush() {
     );
     let re = Database::open(&path).unwrap();
     assert_eq!(state(&re).0, pc, "reopened page count");
-    let mut s = re.session(SessionOptions::default());
+    let mut s = re.session(SessionOptions::default()).unwrap();
     let mut rows = s.query("SELECT count(*) FROM t", &[]).unwrap();
     let row = rows.next().expect("a count row").unwrap();
     assert!(matches!(row[0], Value::Int(100)), "reopened count");
@@ -785,7 +786,8 @@ fn relaxed_storage_precheck_ignores_the_deadline() {
         db.attach("m", AttachSource::memory(), false).unwrap();
         exec(&mut db, "CREATE TABLE t (id i64 PRIMARY KEY, v text)");
         exec(&mut db, "CREATE TABLE m.log (id i64 PRIMARY KEY)");
-        db.set_max_storage_bytes("main", 40 * 512).unwrap();
+        db.set_max_storage_bytes("main", crate::Limit::At(40 * 512))
+            .unwrap();
         let mut outcomes = Vec::new();
         for i in 0..120i64 {
             let sql = match i % 4 {
@@ -800,9 +802,9 @@ fn relaxed_storage_precheck_ignores_the_deadline() {
                     1 + i % 20
                 ),
             };
-            let mut sess = db.session(SessionOptions::default());
+            let mut sess = db.session(SessionOptions::default()).unwrap();
             let run = |sess: &mut Session| -> Result<()> {
-                sess.begin(true)?;
+                sess.execute("BEGIN READ WRITE", &[]).map(|_| ())?;
                 sess.execute(&sql, &[])?;
                 sess.execute(&format!("INSERT INTO m.log VALUES ({i})"), &[])?;
                 sess.commit()
@@ -836,11 +838,12 @@ fn local_session(db: &Database) -> Session {
         commit_durability: crate::CommitDurability::Local,
         ..SessionOptions::default()
     })
+    .unwrap()
 }
 
 fn run(session: &mut Session, sql: &str) {
-    if let Err(e) = session.query_outcome(sql, &[]) {
-        panic!("{sql}: {}", e.message);
+    if let Err(e) = session.execute(sql, &[]) {
+        panic!("{sql}: {}", e.message());
     }
 }
 
@@ -925,7 +928,7 @@ fn a_local_commit_returns_durable() {
     );
     assert_eq!(syncs(&ops), 2);
     s.update(|tx| {
-        tx.query_outcome("INSERT INTO t VALUES (3)", &[])
+        tx.execute("INSERT INTO t VALUES (3)", &[])
             .map(|_| ())
     })
     .unwrap();
@@ -992,7 +995,7 @@ fn the_floor_is_unknown_after_open_until_a_barrier() {
         &path,
         OpenOptions {
             synchronous: Synchronous::Off,
-            flush_interval_ms: 0,
+            flush_interval: None,
             ..Default::default()
         },
     )
@@ -1017,7 +1020,7 @@ fn a_flush_covers_an_opened_image_with_nothing_pending() {
             &path,
             OpenOptions {
                 synchronous: Synchronous::Off,
-                flush_interval_ms: 0,
+                flush_interval: None,
                 ..Default::default()
             },
         )
@@ -1095,15 +1098,15 @@ fn a_failed_waiter_flush_reports_the_commit_as_published() {
     let _ops = record(&db, true);
     let mut s = local_session(&db);
     let err = s
-        .query_outcome("INSERT INTO t VALUES (1)", &[])
+        .execute("INSERT INTO t VALUES (1)", &[])
         .unwrap_err();
     assert_eq!(err.code(), "58030");
-    assert!(err.message.contains("was published"), "{}", err.message);
+    assert!(err.message().contains("was published"), "{}", err.message());
     // The storage is revoked: reads, probes and waits fail until the database is reopened.
     assert_eq!(db.durable_version("main").unwrap_err().code(), "58030");
     assert_eq!(db.flush("main").unwrap_err().code(), "58030");
     assert_eq!(
-        s.query_outcome("INSERT INTO t VALUES (2)", &[])
+        s.execute("INSERT INTO t VALUES (2)", &[])
             .unwrap_err()
             .code(),
         "58030"
@@ -1165,7 +1168,7 @@ fn queued_local_commits_share_one_barrier() {
     db.0.set_waiter_delay(std::time::Duration::from_secs(120));
     let barriers = slow_sync(&db);
 
-    let mut holder = db.session(SessionOptions::default());
+    let mut holder = db.session(SessionOptions::default()).unwrap();
     run(&mut holder, "BEGIN");
     run(&mut holder, "INSERT INTO t VALUES (0)");
     std::thread::scope(|scope| {
@@ -1221,11 +1224,8 @@ fn concurrent_local_commits_are_all_durable() {
     );
     let total = THREADS * COMMITS;
     assert!(barriers.load(Ordering::SeqCst) <= total);
-    let mut check = db.session(SessionOptions::default());
-    match check.query_outcome("SELECT count(*) FROM t", &[]).unwrap() {
-        Outcome::Query { rows, .. } => {
-            assert_eq!(rows, vec![vec![Value::Int(total as i64)]]);
-        }
-        _ => panic!("expected a query result"),
-    }
+    let mut check = db.session(SessionOptions::default()).unwrap();
+    let mut rows = check.query("SELECT count(*) FROM t", &[]).unwrap();
+    assert_eq!(rows.next().unwrap().unwrap()[0], Value::Int(total as i64));
+    assert!(rows.next().is_none());
 }

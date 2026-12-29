@@ -39,7 +39,7 @@ fn register(b: EnvironmentBuilder, fs: Vec<HostFunction>) -> EnvironmentBuilder 
     fs.into_iter().fold(b, |b, f| {
         let name = f.name.clone();
         b.register_function(f)
-            .unwrap_or_else(|e| panic!("register {name}: {}", e.message))
+            .unwrap_or_else(|e| panic!("register {name}: {}", e.message()))
     })
 }
 
@@ -56,10 +56,11 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -67,7 +68,7 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
 fn rows_of(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -200,12 +201,12 @@ fn engine_kernel_not_offered() {
         "text",
         "text_substring_regex",
     ));
-    assert_eq!(e.state.code(), "0A000", "{}", e.message);
+    assert_eq!(e.state().code(), "0A000", "{}", e.message());
     assert!(
-        e.message
+        e.message()
             .contains("engine kernel text_substring_regex is not offered to a registration"),
         "message {:?}",
-        e.message
+        e.message()
     );
     let e = match kernel_types_builder().register_cast(HostCast::engine_kernel(
         "money",
@@ -216,18 +217,18 @@ fn engine_kernel_not_offered() {
         Ok(_) => panic!("registered, want an error"),
         Err(e) => e,
     };
-    assert_eq!(e.state.code(), "0A000", "{}", e.message);
+    assert_eq!(e.state().code(), "0A000", "{}", e.message());
     let mut s = db_ext(Environment::default(), &[]);
     let e = err_of(
         &mut s,
         "CREATE FUNCTION pick(text, text) RETURNS text LANGUAGE internal AS 'text_substring_regex'",
     );
-    assert_eq!(e.state.code(), "0A000", "{}", e.message);
+    assert_eq!(e.state().code(), "0A000", "{}", e.message());
     let e = err_of(
         &mut s,
         "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_root'",
     );
-    assert_eq!(e.state.code(), "42883", "{}", e.message);
+    assert_eq!(e.state().code(), "42883", "{}", e.message());
 }
 
 // A registration's argument count, argument types and result type must meet the kernel's contract
@@ -333,11 +334,16 @@ fn engine_kernel_contract() {
             result,
             kernel,
         ));
-        assert_eq!(e.state.code(), code, "{args:?} -> {result}: {}", e.message);
+        assert_eq!(
+            e.state().code(),
+            code,
+            "{args:?} -> {result}: {}",
+            e.message()
+        );
         assert!(
-            e.message.contains(message),
+            e.message().contains(message),
             "{args:?} -> {result}: message {:?}, want it to contain {message:?}",
-            e.message
+            e.message()
         );
     }
     // Each width's class contract: an int16 kernel takes an int16-class host type and i16, not
@@ -360,7 +366,7 @@ fn engine_kernel_contract() {
         ))
         .err()
         .expect("i64 is not an int16 kernel's");
-    assert_eq!(e.state, SqlState::InvalidParameterValue);
+    assert_eq!(e.state(), SqlState::InvalidParameterValue);
 }
 
 // A registration takes the kernel's facts for every fact it does not declare.
@@ -450,11 +456,16 @@ fn engine_kernel_declared_facts() {
         (upper().size_cost(1), "charges its own cost"),
     ] {
         let e = register_err(f);
-        assert_eq!(e.state, SqlState::InvalidParameterValue, "{}", e.message);
+        assert_eq!(
+            e.state(),
+            SqlState::InvalidParameterValue,
+            "{}",
+            e.message()
+        );
         assert!(
-            e.message.contains(message),
+            e.message().contains(message),
             "message {:?}, want it to contain {message:?}",
-            e.message
+            e.message()
         );
     }
     // Restating the kernel's own facts is accepted, and the call is the built-in's: it folds and
@@ -505,7 +516,7 @@ fn engine_kernel_declared_facts() {
         "immutable kernel call not folded: {got}"
     );
     s.query_outcome("CREATE INDEX t_i ON t (i_add(a, a))", &[])
-        .unwrap_or_else(|e| panic!("CREATE INDEX: {}", e.message));
+        .unwrap_or_else(|e| panic!("CREATE INDEX: {}", e.message()));
     assert_eq!(
         one_val(&mut s, "SELECT i_add(a, a) FROM t WHERE id = 2"),
         "$6"
@@ -627,11 +638,11 @@ fn engine_kernel_result_range() {
         ),
     ] {
         let e = err_of(&mut s, sql);
-        assert_eq!(e.state, SqlState::NumericValueOutOfRange, "{sql}");
+        assert_eq!(e.state(), SqlState::NumericValueOutOfRange, "{sql}");
         assert!(
-            e.message.ends_with(message),
+            e.message().ends_with(message),
             "{sql}: {:?}, want {message:?}",
-            e.message
+            e.message()
         );
     }
     for (sql, want) in [
@@ -666,7 +677,7 @@ fn engine_kernel_casts() {
     ] {
         b = b
             .register_cast(c)
-            .unwrap_or_else(|e| panic!("register cast: {}", e.message));
+            .unwrap_or_else(|e| panic!("register cast: {}", e.message()));
     }
     let mut s = db_ext(
         b.build(),
@@ -698,11 +709,11 @@ fn engine_kernel_casts() {
         ),
     ] {
         let e = err_of(&mut s, sql);
-        assert_eq!(e.state, SqlState::NumericValueOutOfRange, "{sql}");
+        assert_eq!(e.state(), SqlState::NumericValueOutOfRange, "{sql}");
         assert!(
-            e.message.ends_with(message),
+            e.message().ends_with(message),
             "{sql}: {:?}, want {message:?}",
-            e.message
+            e.message()
         );
     }
     // The kernel cast's entry is no SQL-callable function.
@@ -723,13 +734,13 @@ fn host_cast_into_time() {
                 "small_time",
                 vec!["small"],
                 "time",
-                Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                     let n = match &a[0] {
                         Value::Host(h) => h.as_int().expect("an integer-class value"),
                         v => panic!("small_time over {v:?}"),
                     };
                     Ok(Value::Time(n * 1_000_000 + 123_456))
-                }),
+                },
             )
             .volatility(Volatility::Immutable),
         ],
@@ -740,7 +751,7 @@ fn host_cast_into_time() {
         "small_time",
         CastContext::Assignment,
     ))
-    .unwrap_or_else(|e| panic!("register cast: {}", e.message));
+    .unwrap_or_else(|e| panic!("register cast: {}", e.message()));
     let mut s = db_ext(
         b.build(),
         &[
@@ -780,9 +791,9 @@ fn register_cast_errors() {
             "i_to_d",
             vec!["i32"],
             "decimal",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
                 Ok(Value::Decimal(jed::Decimal::from_i64(0)))
-            }),
+            },
         )],
     )
     .register_cast(HostCast::engine_kernel(

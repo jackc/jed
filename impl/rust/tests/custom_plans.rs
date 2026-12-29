@@ -11,6 +11,7 @@ fn mem() -> Session {
     Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
+        .unwrap()
 }
 
 fn exec(s: &mut Session, sql: &str) {
@@ -21,7 +22,7 @@ fn rows(s: &mut Session, sql: &str, params: &[Value]) -> Vec<Vec<Value>> {
     let mut r = s.query(sql, params).unwrap();
     let mut out = Vec::new();
     for row in &mut r {
-        out.push(row.unwrap());
+        out.push(row.unwrap().into_values());
     }
     out
 }
@@ -32,10 +33,10 @@ fn drain(
     stmt: &jed::PreparedStatement,
     params: &[Value],
 ) -> (Vec<Vec<Value>>, i64) {
-    let mut r = s.query_prepared(stmt, params).unwrap();
+    let mut r = s.query(stmt, params).unwrap();
     let mut out = Vec::new();
     for row in &mut r {
-        out.push(row.unwrap());
+        out.push(row.unwrap().into_values());
     }
     let cost = r.cost();
     (out, cost)
@@ -46,7 +47,7 @@ fn drain_sql(s: &mut Session, sql: &str, params: &[Value]) -> (Vec<Vec<Value>>, 
     let mut r = s.query(sql, params).unwrap();
     let mut out = Vec::new();
     for row in &mut r {
-        out.push(row.unwrap());
+        out.push(row.unwrap().into_values());
     }
     let cost = r.cost();
     (out, cost)
@@ -91,16 +92,18 @@ fn can_reuse_resolution(stmt: &jed::PreparedStatement) -> bool {
 #[test]
 fn resolved_scan_matches_fresh_planning() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    seed(&mut db.session(SessionOptions::default()));
-    let mut s = db.session(SessionOptions {
-        max_cost: 1_000_000,
-        lifetime_max_cost: 100_000_000,
-        capture_plan: true,
-        capture_paths: true,
-        ..Default::default()
-    });
+    seed(&mut db.session(SessionOptions::default()).unwrap());
+    let mut s = db
+        .session(SessionOptions {
+            max_cost: crate::Limit::At(1_000_000),
+            lifetime_max_cost: crate::Limit::At(100_000_000),
+            capture_plan: true,
+            capture_paths: true,
+            ..Default::default()
+        })
+        .unwrap();
     let check = |s: &mut Session, sql: &str, stmt: &jed::PreparedStatement, params: &[Value]| {
-        let mut actual = s.query_prepared(stmt, params).unwrap();
+        let mut actual = s.query(stmt, params).unwrap();
         let mut fresh = s.query(sql, params).unwrap();
         let rows = actual.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         assert_eq!(
@@ -374,7 +377,7 @@ fn limit_offset_parameter_is_sensitive() {
         "a count parameter makes the statement sensitive"
     );
     let err = s
-        .query_prepared(&stmt, &[Value::Int(-1), Value::Int(0)])
+        .query(&stmt, &[Value::Int(-1), Value::Int(0)])
         .map(|_| ())
         .unwrap_err();
     assert_eq!(err.code(), "2201W");

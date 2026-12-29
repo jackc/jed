@@ -13,7 +13,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -23,7 +23,7 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 fn names(db: &mut Session, sql: &str) -> Vec<String> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { column_names, .. } => column_names,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -33,7 +33,7 @@ fn names(db: &mut Session, sql: &str) -> Vec<String> {
 fn types(db: &mut Session, sql: &str) -> Vec<String> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { column_types, .. } => column_types,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -52,7 +52,7 @@ fn ints(db: &mut Session, sql: &str) -> Vec<i64> {
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
         .cost()
 }
 
@@ -62,7 +62,8 @@ fn cost(db: &mut Session, sql: &str) -> i64 {
 fn single_column_rows_default_name() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // Default column name is column1 (PostgreSQL), one row per VALUES row, in body order.
     assert_eq!(
         ints(
@@ -81,7 +82,8 @@ fn single_column_rows_default_name() {
 fn multi_column_and_rename_list() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // Two columns -> column1, column2; the rename list renames left-to-right.
     assert_eq!(
         names(&mut db, "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v"),
@@ -112,7 +114,8 @@ fn multi_column_and_rename_list() {
 fn column_type_unification() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // int + int -> int (a bare integer literal that fits is i32, types.md §6).
     assert_eq!(
         types(&mut db, "SELECT column1 FROM (VALUES (1), (2)) AS v"),
@@ -152,7 +155,8 @@ fn column_type_unification() {
 fn params_typed_by_sibling_rows() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A $1 in a column with a concrete sibling literal is typed by the unified column type.
     match db
         .query_outcome(
@@ -174,7 +178,8 @@ fn params_typed_by_sibling_rows() {
 fn intrinsic_cost() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The VALUES body charges row_produced per row (3); the outer SELECT charges row_produced per
     // output row (3) — its projection is a bare column (no operator_eval). Total 6. Deterministic,
     // cross-core identical (the jed contract; cost.md §3, the inline derived-table path).
@@ -195,7 +200,8 @@ fn intrinsic_cost() {
 fn errors() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let cases: &[(&str, &str)] = &[
         // Rows of differing arity -> 42601.
         ("SELECT * FROM (VALUES (1), (2, 3)) AS v", "42601"),

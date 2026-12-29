@@ -79,7 +79,7 @@ fn agg_env(aggs: Vec<HostAggregate>) -> Environment {
     for a in aggs {
         b = b
             .register_aggregate(a)
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     b.build()
 }
@@ -316,7 +316,7 @@ fn host_aggregate_registration_errors() {
             "both",
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(args[0].clone())),
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(args[0].clone()),
         )
     };
     let b = Environment::builder().register_function(both()).unwrap();
@@ -372,10 +372,11 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -385,7 +386,7 @@ fn batch_run(db: &mut Session, sql: &str) -> String {
     match db.query_outcome(sql, &[]) {
         Ok(Outcome::Query { rows, cost, .. }) => format!("rows {rows:?} cost {cost}"),
         Ok(other) => panic!("{sql}: expected a query result, got {other:?}"),
-        Err(e) => format!("error {} {}", e.code(), e.message),
+        Err(e) => format!("error {} {}", e.code(), e.message()),
     }
 }
 
@@ -434,6 +435,7 @@ fn host_scalar_aggregate_reopen() {
     let _ = std::fs::remove_file(&path);
     let db = Database::create(&path, CreateOptions::default()).unwrap();
     db.session(SessionOptions::default())
+        .unwrap()
         .query_outcome(
             "CREATE AGGREGATE mix(text, text) (KERNEL = 'text_string_agg')",
             &[],
@@ -477,7 +479,7 @@ fn host_scalar_aggregate_reopen() {
         },
     )
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let text = |v: &str| Value::Text(v.into());
     assert_eq!(
         run(&mut s, "SELECT mix('a'::text, 'b'::text), mix(2), mix(*)").0,
@@ -508,7 +510,7 @@ fn run(db: &mut Session, sql: &str) -> (Vec<Vec<Value>>, i64) {
     match db.query_outcome(sql, &[]) {
         Ok(Outcome::Query { rows, cost, .. }) => (rows, cost),
         Ok(other) => panic!("{sql}: expected a query result, got {other:?}"),
-        Err(e) => panic!("{sql}: {}", e.message),
+        Err(e) => panic!("{sql}: {}", e.message()),
     }
 }
 
@@ -575,7 +577,7 @@ fn host_aggregate_spill_matches_resident() {
     )
     .unwrap();
     db.set_spill_dir_for_test(dir.clone());
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.query_outcome("CREATE TABLE a(id i32 PRIMARY KEY, k i32, v i64)", &[])
         .unwrap();
     for i in 0..120 {
@@ -601,10 +603,11 @@ fn host_aggregate_spill_matches_resident() {
         "SELECT first_sum(v), join_agg(v ORDER BY v DESC) FROM a",
     ];
     for q in queries {
-        s.set_work_mem(0);
+        s.set_work_mem(crate::Limit::Unlimited).unwrap();
         let (want, want_cost) = run(&mut s, q);
         for budget in [1 << 20, 128] {
-            s.set_work_mem(budget);
+            s.set_work_mem(crate::Limit::effective((budget) as u64))
+                .unwrap();
             let (got, got_cost) = run(&mut s, q);
             assert_eq!(got, want, "{q}: budget {budget} rows differ");
             assert_eq!(got_cost, want_cost, "{q}: budget {budget} cost differs");

@@ -19,12 +19,9 @@ pub const LATE: &str = "jed.example/tiers-late";
 /// A function returning `tag` whatever its arguments, NULL ones included (non-strict), so a call
 /// shows which overload it resolved to.
 fn tagged(name: &str, args: &[&str], tag: &'static str) -> HostFunction {
-    HostFunction::new(
-        name,
-        args.to_vec(),
-        "text",
-        Box::new(move |_, _| Ok(Value::Text(tag.to_string()))),
-    )
+    HostFunction::new(name, args.to_vec(), "text", move |_, _| {
+        Ok(Value::Text(tag.to_string()))
+    })
     .volatility(Volatility::Immutable)
     .strict(false)
 }

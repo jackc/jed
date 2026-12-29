@@ -23,39 +23,30 @@ pub enum CommitDurability {
 /// spec/design/environment.md.)
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
+    /// Cancellation token captured by each execution.
+    pub cancel: Option<crate::CancellationToken>,
     /// Include the selected read plan, estimates and inclusive costs in Rows::stats.
     pub capture_plan: bool,
     /// Include native path counters in Rows::stats independently of plan capture.
     pub capture_paths: bool,
     /// Explicit host values available to execution callbacks (spec/design/session.md §6.1).
     pub bindings: crate::SessionBindings,
-    /// Cumulative scalar allocation bytes per statement; zero restores the finite default.
-    pub max_scalar_bytes: i64,
-    /// Live logical query-memory budget per statement (spec/design/memory.md §2); `0` ⇒ unlimited
-    /// (the default). Over-budget fails `54P05`.
-    pub max_query_memory_bytes: i64,
-    /// Execution-cost ceiling (CLAUDE.md §13); `0` ⇒ unlimited (the default).
-    pub max_cost: i64,
-    /// Per-session cumulative cost budget (spec/design/session.md §5.4); `0` ⇒ unlimited (the
-    /// default). Bounds the whole session: when a checkpoint finds the session's running total at the limit, the
-    /// in-flight statement aborts `54P02` (and once spent, every further statement is rejected at
-    /// admission). Sibling to `max_cost`, which bounds one statement.
-    pub lifetime_max_cost: i64,
-    /// Maximum input SQL length in bytes; `0` ⇒ unlimited. Default [`DEFAULT_MAX_SQL_LENGTH`].
-    pub max_sql_length: usize,
-    /// Cross-process writer-gate deadline in milliseconds (`0` = wait without a deadline).
-    pub lock_timeout_ms: u64,
-    /// Whether the session's commits wait until they are durable in their own file
-    /// (spec/design/api.md §2.11). The default is [`CommitDurability::Visible`].
+    /// Cumulative scalar allocation per statement. Must stay finite.
+    pub max_scalar_bytes: crate::Limit,
+    /// Live logical query memory per statement, unlimited by default.
+    pub max_query_memory_bytes: crate::Limit,
+    /// Execution cost ceiling per statement, unlimited by default.
+    pub max_cost: crate::Limit,
+    /// Cumulative session cost ceiling, unlimited by default.
+    pub lifetime_max_cost: crate::Limit,
+    /// Maximum SQL input bytes. Defaults to `DEFAULT_MAX_SQL_LENGTH`.
+    pub max_sql_length: crate::Limit,
+    /// Cross-process writer deadline. None waits indefinitely.
+    pub lock_timeout: Option<std::time::Duration>,
+    /// Whether commits wait for local durability. Defaults to visible.
     pub commit_durability: CommitDurability,
-    /// Work-memory budget in bytes; `0` ⇒ **the default**, same as unset (unlike its
-    /// `max_cost`/`lifetime_max_cost` siblings, whose default genuinely is `0` ⇒ unlimited). For a
-    /// session minted by [`Database::session`](crate::Database::session) the default is the handle's
-    /// [`OpenOptions::work_mem`](crate::OpenOptions::work_mem) (api.md §2.1, session.md §8); with no
-    /// handle setting it is [`DEFAULT_WORK_MEM`] (256 MiB). An
-    /// unbounded/never-spill budget is a runtime-only mode via [`set_work_mem`](SessionState::set_work_mem)`(0)`,
-    /// never a bare-options value. Default `0` (unset ⇒ the handle's budget).
-    pub work_mem: usize,
+    /// Work memory in bytes. Defaults to the database setting. Unlimited prevents spilling.
+    pub work_mem: crate::Limit,
     /// The table-privilege set granted to **every** table — the `GRANT … ON ALL TABLES` default
     /// (spec/design/session.md §5.3). Default: all four (`SELECT`/`INSERT`/`UPDATE`/`DELETE`), so a
     /// fresh session is unrestricted; `{SELECT}` (via [`PrivilegeSet::EMPTY`]`.with(Select)`) is a
@@ -79,45 +70,40 @@ pub struct SessionOptions {
     /// denied; builtin-registration.md D12 item 5, session.md §5.3). `None` ⇒ **inherit
     /// `allow_ddl`'s value**.
     pub allow_host_kernels: Option<bool>,
-    /// The per-session RESIDENT budget for session-local temp tables, in **bytes**
-    /// (spec/design/temp-tables.md §6); `0` ⇒ never spill. Default [`DEFAULT_TEMP_BUFFERS`]. Past it a
-    /// host with a spill directory moves the temp domain to a scratch file with a page cache this size.
-    pub temp_buffers: usize,
-    /// The per-session storage CEILING for session-local temp tables, in **bytes**
-    /// (spec/design/temp-tables.md §7); `0` ⇒ unlimited. Default [`DEFAULT_MAX_TEMP_STORAGE_BYTES`].
-    /// Bounds the RETAINED temp storage neither cost ceiling covers — an over-ceiling temp write aborts
-    /// `54P03`, whether the domain is resident or spilled.
-    pub max_temp_storage_bytes: usize,
+    /// Resident temporary table budget in bytes. Unlimited prevents spilling.
+    pub temp_buffers: crate::Limit,
+    /// Total temporary storage in bytes. Defaults to `DEFAULT_MAX_TEMP_STORAGE_BYTES`.
+    pub max_temp_storage_bytes: crate::Limit,
     /// The session **time zone** (spec/design/session.md §6.2, timezones.md §9.4): the zone a
     /// `timestamptz` is decomposed *in* by `date_trunc` / `EXTRACT` / the cross-family datetime casts.
     /// Default `"UTC"`. Accepts `UTC`, a fixed `±HH:MM` offset, or a **named** IANA zone a loaded
     /// `JTZ` bundle provides; a name no bundle provides is rejected (`22023`) when the session is minted
-    /// — the resolved zone is cached on the [`SessionState`]. (An invalid value here falls back to `UTC`
-    /// rather than failing the mint; use [`SessionState::set_time_zone`] for the validated setter.)
+    /// — the resolved zone is cached on the [`SessionState`].
     pub time_zone: String,
 }
 
 impl Default for SessionOptions {
     fn default() -> Self {
         SessionOptions {
+            cancel: None,
             bindings: crate::SessionBindings::default(),
-            max_scalar_bytes: crate::costs::DEFAULT_SCALAR_BYTES,
-            max_query_memory_bytes: 0,
-            max_cost: 0,
+            max_scalar_bytes: crate::Limit::Default,
+            max_query_memory_bytes: crate::Limit::Default,
+            max_cost: crate::Limit::Default,
             capture_plan: false,
             capture_paths: false,
-            lifetime_max_cost: 0,
-            max_sql_length: DEFAULT_MAX_SQL_LENGTH,
-            lock_timeout_ms: 0,
+            lifetime_max_cost: crate::Limit::Default,
+            max_sql_length: crate::Limit::Default,
+            lock_timeout: None,
             commit_durability: CommitDurability::Visible,
             // `0` = unset: the minting handle's budget (api.md §2.1), else DEFAULT_WORK_MEM.
-            work_mem: 0,
+            work_mem: crate::Limit::Default,
             default_privileges: PrivilegeSet::ALL_TABLE,
             allow_ddl: true,
             allow_temp_ddl: None,
             allow_host_kernels: None,
-            temp_buffers: DEFAULT_TEMP_BUFFERS,
-            max_temp_storage_bytes: DEFAULT_MAX_TEMP_STORAGE_BYTES,
+            temp_buffers: crate::Limit::Default,
+            max_temp_storage_bytes: crate::Limit::Default,
             time_zone: "UTC".to_string(),
         }
     }
@@ -129,8 +115,11 @@ impl Default for SessionOptions {
 /// (only ROLLBACK/COMMIT accepted, everything else `25P02`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxStatus {
+    /// Autocommit, with no open transaction.
     Idle,
+    /// An active transaction.
     Open,
+    /// An aborted transaction requiring rollback or recovery to a savepoint.
     Failed,
 }
 
@@ -215,7 +204,7 @@ pub struct SessionState {
     /// §8, cost.md §7). `0` ⇒ **unlimited**; default [`DEFAULT_MAX_SQL_LENGTH`] (1 MiB). An
     /// over-limit statement is rejected `54000` at [`parse`](Engine::parse), before lexing.
     pub(crate) max_sql_length: usize,
-    /// Cross-process writer-gate deadline in milliseconds (`0` = wait without a deadline).
+    /// Cross-process writer deadline. None waits indefinitely.
     pub(crate) lock_timeout_ms: u64,
     /// Whether the session's commits wait for the local durable floor (validated-cow.md §4.2).
     pub(crate) commit_durability: CommitDurability,
@@ -424,40 +413,47 @@ impl SessionState {
     /// A fresh default session over `env`: no open transaction, default settings, empty sequence
     /// state.
     pub fn new(env: crate::environment::Environment) -> Self {
-        SessionState::with_options(SessionOptions::default(), env)
+        SessionState::with_options(
+            SessionOptions::default(),
+            env,
+            crate::spill::DEFAULT_WORK_MEM,
+        )
+        .expect("valid defaults")
     }
 
     /// A fresh session configured from `opts` (spec/design/session.md §2.1) over the handle's
     /// environment `env`; the rest of the per-connection state (transaction, sequence state) starts
     /// empty/default.
-    pub fn with_options(opts: SessionOptions, env: crate::environment::Environment) -> Self {
+    pub fn with_options(
+        opts: SessionOptions,
+        env: crate::environment::Environment,
+        inherited: usize,
+    ) -> Result<Self> {
         let mut privileges = crate::privileges::Privileges::default();
         privileges.set_default_table(opts.default_privileges);
-        SessionState {
+        Ok(SessionState {
             tx: None,
-            max_scalar_bytes: opts.max_scalar_bytes,
+            max_scalar_bytes: opts.max_scalar_bytes.scalar()?,
             scalar_bytes: std::rc::Rc::new(std::cell::Cell::new(0)),
-            max_query_memory_bytes: opts.max_query_memory_bytes,
+            max_query_memory_bytes: opts
+                .max_query_memory_bytes
+                .budget("max_query_memory_bytes")?,
             query_bytes: std::rc::Rc::new(std::cell::Cell::new(0)),
             query_floor: std::rc::Rc::new(std::cell::Cell::new(0)),
             stmt_rng: std::rc::Rc::new(crate::seam::StmtRng::new()),
             tx_clock: crate::seam::TxClock::new(),
-            max_cost: opts.max_cost,
+            max_cost: opts.max_cost.budget("max_cost")?,
             capture_plan: opts.capture_plan,
             capture_paths: opts.capture_paths,
-            lifetime_max_cost: opts.lifetime_max_cost,
+            lifetime_max_cost: opts.lifetime_max_cost.budget("lifetime_max_cost")?,
             lifetime_total: std::rc::Rc::new(std::cell::Cell::new(0)),
-            cancel: None,
-            max_sql_length: opts.max_sql_length,
-            lock_timeout_ms: opts.lock_timeout_ms,
+            cancel: opts.cancel,
+            max_sql_length: opts
+                .max_sql_length
+                .count("max_sql_length", crate::DEFAULT_MAX_SQL_LENGTH)?,
+            lock_timeout_ms: crate::limit::optional_ms(opts.lock_timeout)?,
+            work_mem: opts.work_mem.count("work_mem", inherited)?,
             commit_durability: opts.commit_durability,
-            // `0` means "the default budget", not "unlimited" — the zero value stays a safe finite
-            // budget (matching Go/TS). Unbounded/never-spill is reached via `set_work_mem(0)`.
-            work_mem: if opts.work_mem == 0 {
-                crate::spill::DEFAULT_WORK_MEM
-            } else {
-                opts.work_mem
-            },
             session_seq: HashMap::new(),
             session_last_name: None,
             pending_seq: std::cell::RefCell::new(HashMap::new()),
@@ -470,21 +466,27 @@ impl SessionState {
             // as it did (one gate governing all DDL).
             allow_temp_ddl: opts.allow_temp_ddl.unwrap_or(opts.allow_ddl),
             allow_host_kernels: opts.allow_host_kernels.unwrap_or(opts.allow_ddl),
-            temp_buffers: opts.temp_buffers,
-            max_temp_storage_bytes: opts.max_temp_storage_bytes,
+            temp_buffers: opts
+                .temp_buffers
+                .count("temp_buffers", crate::DEFAULT_TEMP_BUFFERS)?,
+            max_temp_storage_bytes: opts.max_temp_storage_bytes.count(
+                "max_temp_storage_bytes",
+                crate::DEFAULT_MAX_TEMP_STORAGE_BYTES,
+            )?,
             temp_committed: Snapshot::with_environment(env.clone()),
             bindings: std::rc::Rc::new(std::cell::RefCell::new(opts.bindings)),
-            // Resolve the configured zone once; an invalid value falls back to UTC at mint (the
-            // validated path is `set_time_zone`, which surfaces 22023). timezones.md §9.4.
-            time_zone: env
-                .resolve_zone(&opts.time_zone)
-                .unwrap_or(crate::timezone::ZoneRef::Fixed(0)),
+            time_zone: env.resolve_zone(&opts.time_zone).ok_or_else(|| {
+                EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!("time zone \"{}\" not recognized", opts.time_zone),
+                )
+            })?,
             env,
             read_pin: None,
             fk_action_depth: 0,
             fk_deferred_checks: std::cell::RefCell::new(Vec::new()),
             fk_statement_defer: false,
-        }
+        })
     }
 
     /// Set the session **time zone** (spec/design/session.md §6.2, timezones.md §9.4): the zone a

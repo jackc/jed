@@ -46,7 +46,7 @@ fn memory_db(env: Environment) -> Database {
 
 fn run(s: &mut Session, sql: &str) {
     s.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 fn err_code(s: &mut Session, sql: &str) -> String {
@@ -59,7 +59,7 @@ fn err_code(s: &mut Session, sql: &str) -> String {
 fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match s
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         other => panic!("expected rows from {sql:?}, got {other:?}"),
@@ -141,10 +141,12 @@ fn register_kernel_errors() {
 #[test]
 fn allow_host_kernels() {
     let db = memory_db(kernel_env(vec![neg_kernel(0)]));
-    let mut s = db.session(SessionOptions {
-        allow_host_kernels: Some(false),
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            allow_host_kernels: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
     assert!(!s.allow_host_kernels());
     assert_eq!(
         err_code(
@@ -168,12 +170,18 @@ fn allow_host_kernels() {
         vec![vec![Value::Int(-4), Value::Int(-5)]]
     );
     // Unset, it follows allow_ddl.
-    let s2 = db.session(SessionOptions {
-        allow_ddl: false,
-        ..Default::default()
-    });
+    let s2 = db
+        .session(SessionOptions {
+            allow_ddl: false,
+            ..Default::default()
+        })
+        .unwrap();
     assert!(!s2.allow_host_kernels());
-    assert!(db.session(SessionOptions::default()).allow_host_kernels());
+    assert!(
+        db.session(SessionOptions::default())
+            .unwrap()
+            .allow_host_kernels()
+    );
 }
 
 /// A file opens without a definition's kernel, or with another version of it; a call of that
@@ -182,7 +190,7 @@ fn allow_host_kernels() {
 #[test]
 fn function_kernel_missing_on_reopen() {
     let db = memory_db(kernel_env(vec![neg_kernel(1)]));
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     run(
         &mut s,
         "CREATE FUNCTION neg(i64) RETURNS i64 LANGUAGE internal AS 't.example/k.neg'",
@@ -197,8 +205,8 @@ fn function_kernel_missing_on_reopen() {
         ("another version", kernel_env(vec![neg_kernel(2)])),
     ] {
         let reopened = Database::from_image(&image, env)
-            .unwrap_or_else(|e| panic!("{what}: the file must open: {}", e.message));
-        let mut e = reopened.session(SessionOptions::default());
+            .unwrap_or_else(|e| panic!("{what}: the file must open: {}", e.message()));
+        let mut e = reopened.session(SessionOptions::default()).unwrap();
         assert_eq!(err_code(&mut e, "SELECT neg(1)"), "XX002", "{what}: call");
         assert_eq!(
             rows(&mut e, "SELECT eneg(3)"),
@@ -213,6 +221,6 @@ fn function_kernel_missing_on_reopen() {
         );
     }
     let reopened = Database::from_image(&image, kernel_env(vec![neg_kernel(1)])).unwrap();
-    let mut e = reopened.session(SessionOptions::default());
+    let mut e = reopened.session(SessionOptions::default()).unwrap();
     assert_eq!(rows(&mut e, "SELECT neg(7)"), vec![vec![Value::Int(-7)]]);
 }

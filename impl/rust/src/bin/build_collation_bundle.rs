@@ -70,7 +70,7 @@ fn fixtures_dir() -> PathBuf {
 fn open_fixture(coll: &str) -> Collation {
     let path = fixtures_dir().join(coll);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    open_collation(&bytes).unwrap_or_else(|e| panic!("open {}: {}", path.display(), e.message))
+    open_collation(&bytes).unwrap_or_else(|e| panic!("open {}: {}", path.display(), e.message()))
 }
 
 /// Compile the committed casing source into the property section, plus the `@version` it pins (the
@@ -88,7 +88,7 @@ fn read_casing() -> (PropertyTable, String) {
                 .map(|v| v.trim().to_string())
         })
         .unwrap_or_default();
-    let prop = compile_casing(&text).unwrap_or_else(|e| panic!("compile casing: {}", e.message));
+    let prop = compile_casing(&text).unwrap_or_else(|e| panic!("compile casing: {}", e.message()));
     (prop, version)
 }
 

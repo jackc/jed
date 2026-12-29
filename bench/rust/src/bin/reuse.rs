@@ -28,12 +28,16 @@ fn main() -> BoxResult<()> {
     }
 
     let db = Database::create(path, CreateOptions::default())?;
-    let mut session = db.session(SessionOptions {
-        max_cost: std::env::var("MAX_COST")?.parse()?,
-        lifetime_max_cost: std::env::var("LIFETIME_MAX_COST")?.parse()?,
-        max_query_memory_bytes: std::env::var("MAX_QUERY_MEMORY_BYTES")?.parse()?,
-        ..Default::default()
-    });
+    let mut session = db
+        .session(SessionOptions {
+            max_cost: jed::Limit::At(std::env::var("MAX_COST")?.parse()?),
+            lifetime_max_cost: jed::Limit::At(std::env::var("LIFETIME_MAX_COST")?.parse()?),
+            max_query_memory_bytes: jed::Limit::At(
+                std::env::var("MAX_QUERY_MEMORY_BYTES")?.parse()?,
+            ),
+            ..Default::default()
+        })
+        .unwrap();
     let mut steps = steps.into_iter().peekable();
     while let Some(("setup", _, sql)) = steps.next_if(|s| s.0 == "setup") {
         session.execute(sql, &[])?;
@@ -54,7 +58,7 @@ fn main() -> BoxResult<()> {
         let mut rows = if mode == "direct" {
             session.query(sql, &params)?
         } else if sql.len() > budget {
-            session.query_prepared(&session.prepare(sql)?, &params)?
+            session.query(&session.prepare(sql)?, &params)?
         } else {
             // The least recently used entry is at the front.
             let statement = if let Some(i) = cache.iter().position(|(key, _)| *key == sql) {
@@ -71,10 +75,10 @@ fn main() -> BoxResult<()> {
             cache.push_back((sql, statement));
             peak_entries = peak_entries.max(cache.len());
             peak_bytes = peak_bytes.max(retained);
-            session.query_prepared(&cache.back().unwrap().1, &params)?
+            session.query(cache.back().unwrap().1.as_ref(), &params)?
         };
         let row = rows.next().ok_or("missing query result")??;
-        let [Value::Int(value)] = row.as_slice() else {
+        let [Value::Int(value)] = &row[..] else {
             return Err("expected one integer".into());
         };
         if rows.next().transpose()?.is_some() {

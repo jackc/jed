@@ -12,7 +12,8 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn table(n: i64) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     let mut sql = String::from("INSERT INTO t VALUES ");
@@ -50,7 +51,7 @@ fn assert_aborts(db: &mut Session, sql: &str) {
 fn unlimited_by_default() {
     let mut db = table(100);
     // No ceiling set: a full scan runs to completion however expensive.
-    assert_eq!(db.max_cost(), 0);
+    assert_eq!(db.max_cost(), crate::Limit::Unlimited);
     let _ = cost(&mut db, "SELECT * FROM t");
 }
 
@@ -65,15 +66,17 @@ fn ceiling_above_cost_succeeds_below_aborts() {
     );
 
     // A ceiling comfortably above the real cost lets it through, unchanged.
-    db.set_max_cost(full + 100);
+    db.set_max_cost(crate::Limit::effective((full + 100) as u64))
+        .unwrap();
     assert_eq!(cost(&mut db, "SELECT v FROM t"), full);
 
     // A ceiling below the real cost aborts deterministically.
-    db.set_max_cost(full / 2);
+    db.set_max_cost(crate::Limit::effective((full / 2) as u64))
+        .unwrap();
     assert_aborts(&mut db, "SELECT v FROM t");
 
     // Clearing the ceiling restores unlimited execution.
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     assert_eq!(cost(&mut db, "SELECT v FROM t"), full);
 }
 
@@ -82,10 +85,12 @@ fn ceiling_at_exact_cost_aborts() {
     let mut db = table(20);
     let full = cost(&mut db, "SELECT v FROM t");
     // The final projection checks the budget after the row charge.
-    db.set_max_cost(full);
+    db.set_max_cost(crate::Limit::effective((full) as u64))
+        .unwrap();
     assert_aborts(&mut db, "SELECT v FROM t");
     // ...but one above it succeeds.
-    db.set_max_cost(full + 1);
+    db.set_max_cost(crate::Limit::effective((full + 1) as u64))
+        .unwrap();
     assert_eq!(cost(&mut db, "SELECT v FROM t"), full);
 }
 
@@ -102,7 +107,8 @@ fn point_lookup_survives_a_ceiling_a_full_scan_blows() {
     // A ceiling between the two: the cheap primary-key lookup runs, the full scan aborts. The
     // bound is on real accrued cost, not on the table size.
     let ceiling = (lookup + full) / 2;
-    db.set_max_cost(ceiling);
+    db.set_max_cost(crate::Limit::effective((ceiling) as u64))
+        .unwrap();
     assert_eq!(cost(&mut db, "SELECT v FROM t WHERE id = 100"), lookup);
     assert_aborts(&mut db, "SELECT v FROM t");
 }
@@ -113,13 +119,14 @@ fn abort_threads_through_delete_and_update() {
     // is a normal error, so it rolls back (autocommit): the table is left untouched.
     let mut db = table(50);
     let scan_cost = cost(&mut db, "SELECT v FROM t");
-    db.set_max_cost(scan_cost / 2);
+    db.set_max_cost(crate::Limit::effective((scan_cost / 2) as u64))
+        .unwrap();
 
     assert_aborts(&mut db, "DELETE FROM t WHERE v > 0");
     assert_aborts(&mut db, "UPDATE t SET v = v + 1 WHERE v > 0");
 
     // Nothing was mutated (the aborted statements rolled back).
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     assert_eq!(cost(&mut db, "SELECT v FROM t"), scan_cost);
     let n = match db.query_outcome("SELECT v FROM t", &[]).unwrap() {
         Outcome::Query { rows, .. } => rows.len(),
@@ -137,7 +144,8 @@ fn pathological_expression_aborts_on_one_row() {
     let expr = vec!["1"; 80].join(" + ");
     let sql = format!("SELECT {expr} FROM t");
     let big = cost(&mut db, &sql);
-    db.set_max_cost(big / 2);
+    db.set_max_cost(crate::Limit::effective((big / 2) as u64))
+        .unwrap();
     assert_aborts(&mut db, &sql);
 }
 
@@ -148,7 +156,7 @@ fn empty_bound_under_a_tiny_ceiling_succeeds() {
     // *miss* like `id = 999` differs — it still visits the leaf the key would live in, charging
     // one page_read, so it is NOT zero-cost.)
     let mut db = table(10);
-    db.set_max_cost(1);
+    db.set_max_cost(crate::Limit::At(1)).unwrap();
     match db
         .query_outcome("SELECT v FROM t WHERE id > 5 AND id < 5", &[])
         .unwrap()

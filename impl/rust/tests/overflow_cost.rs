@@ -72,7 +72,8 @@ fn two_tables() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let big = filler_text(600);
     db.query_outcome("CREATE TABLE spill (id i32 PRIMARY KEY, body text)", &[])
         .unwrap();
@@ -128,7 +129,8 @@ fn limit_does_not_lower_the_block() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let big = filler_text(600);
     db.query_outcome("CREATE TABLE spill (id i32 PRIMARY KEY, body text)", &[])
         .unwrap();
@@ -192,7 +194,8 @@ fn multiple_chains_sum() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let big_text = filler_text(600);
     let big_hex = filler_bytes_hex(300);
     db.query_outcome(

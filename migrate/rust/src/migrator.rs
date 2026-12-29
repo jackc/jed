@@ -91,7 +91,7 @@ impl Migrator {
         migrations.sort_by_key(|m| m.sequence);
         validate_sequence(&migrations)?;
         Ok(Migrator {
-            session: db.session(SessionOptions::default()),
+            session: db.session(SessionOptions::default())?,
             migrations,
             version_table: table,
             on_start: opts.on_start,
@@ -256,11 +256,7 @@ impl Migrator {
                 });
             }
         }
-        self.session.begin(true)?;
-        let mut guard = RollbackGuard {
-            session: &mut self.session,
-            armed: true,
-        };
+        let mut tx = self.session.begin(jed::AccessMode::ReadWrite)?;
         for (v, new_version, direction) in steps {
             let mg = &self.migrations[(v - 1) as usize];
             let sql = if direction == "up" {
@@ -272,7 +268,7 @@ impl Migrator {
                 on_start(v, &mg.name, direction, sql);
             }
             run_half(
-                guard.session,
+                &mut tx,
                 &self.version_table,
                 &mg.name,
                 direction,
@@ -280,8 +276,7 @@ impl Migrator {
                 new_version,
             )?;
         }
-        guard.session.commit()?;
-        guard.armed = false;
+        tx.commit()?;
         Ok(())
     }
 
@@ -303,19 +298,16 @@ impl Migrator {
         if let Some(on_start) = self.on_start.as_mut() {
             on_start(sequence, name, direction, sql);
         }
-        self.session.begin(true)?;
-        if let Err(e) = run_half(
-            &mut self.session,
+        let mut tx = self.session.begin(jed::AccessMode::ReadWrite)?;
+        run_half(
+            &mut tx,
             &self.version_table,
             name,
             direction,
             sql,
             new_version,
-        ) {
-            let _ = self.session.rollback();
-            return Err(e);
-        }
-        self.session.commit()?;
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -329,7 +321,7 @@ impl Migrator {
         // A create against an existing table is DuplicateTable (42P07) — tolerated so ensure is
         // idempotent; any other error is real.
         if let Err(e) = self.session.execute_script(&create)
-            && e.state != SqlState::DuplicateTable
+            && e.state() != SqlState::DuplicateTable
         {
             return Err(MigrateError::Engine(e));
         }
@@ -358,7 +350,7 @@ impl Migrator {
 /// session's open transaction. A failing statement is a [`MigrateError::Migration`] naming the
 /// migration and the statement; the caller rolls back.
 fn run_half(
-    session: &mut Session,
+    session: &mut jed::Transaction<'_>,
     version_table: &str,
     name: &str,
     direction: &'static str,
@@ -378,22 +370,6 @@ fn run_half(
     let bump = format!("update {version_table} set version = {new_version}");
     session.execute_script(&bump)?;
     Ok(())
-}
-
-/// Rolls back the single-transaction run's open transaction when dropped while armed — on an
-/// error return and while a panic from `on_start` unwinds (design.md §6.3). Disarmed only after
-/// a successful commit. A rollback with no open transaction is a no-op.
-struct RollbackGuard<'a> {
-    session: &'a mut Session,
-    armed: bool,
-}
-
-impl Drop for RollbackGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.session.rollback();
-        }
-    }
 }
 
 /// Whether `name` is a safe (optionally attached-db-qualified) identifier — the version table

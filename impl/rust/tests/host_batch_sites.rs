@@ -76,18 +76,16 @@ fn twice_row(calls: Calls, fail_at: Option<i64>) -> HostFunction {
         "host_twice",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(
-            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
-                calls.lock().unwrap().push(1);
-                let Value::Int(x) = &args[0] else {
-                    unreachable!("strict + resolved i64 arg")
-                };
-                if Some(*x) == fail_at {
-                    return Err(refuses(*x));
-                }
-                Ok(Value::Int(x * 2))
-            },
-        ),
+        move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+            calls.lock().unwrap().push(1);
+            let Value::Int(x) = &args[0] else {
+                unreachable!("strict + resolved i64 arg")
+            };
+            if Some(*x) == fail_at {
+                return Err(refuses(*x));
+            }
+            Ok(Value::Int(x * 2))
+        },
     )
     .volatility(Volatility::Immutable)
     .cost(5)
@@ -98,7 +96,7 @@ fn env_with(funcs: Vec<HostFunction>) -> Environment {
     for f in funcs {
         b = b
             .register_function(f)
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     b.build()
 }
@@ -109,10 +107,11 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -139,7 +138,7 @@ fn batch_run(db: &mut Session, sql: &str) -> String {
             cost,
             rows_affected,
         }) => format!("affected {rows_affected:?} cost {cost}"),
-        Err(e) => format!("error {} {}", e.code(), e.message),
+        Err(e) => format!("error {} {}", e.code(), e.message()),
     }
 }
 
@@ -157,19 +156,19 @@ fn site_run(db: &mut Session, sql: &str, after: &str) -> String {
 fn cost_of(db: &mut Session, sql: &str) -> i64 {
     match db.query_outcome(sql, &[]) {
         Ok(Outcome::Query { cost, .. }) | Ok(Outcome::Statement { cost, .. }) => cost,
-        Err(e) => panic!("{sql:?}: {}", e.message),
+        Err(e) => panic!("{sql:?}: {}", e.message()),
     }
 }
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 fn rows_of(db: &mut Session, sql: &str, params: &[Value]) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, params)
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -179,7 +178,7 @@ fn rows_of(db: &mut Session, sql: &str, params: &[Value]) -> Vec<Vec<Value>> {
 fn want_err(db: &mut Session, sql: &str, code: &str) {
     match db.query_outcome(sql, &[]) {
         Ok(_) => panic!("{sql:?}: expected {code}, got success"),
-        Err(e) => assert_eq!(e.code(), code, "{sql:?}: {}", e.message),
+        Err(e) => assert_eq!(e.code(), code, "{sql:?}: {}", e.message()),
     }
 }
 
@@ -275,7 +274,8 @@ fn direct_fold_batches_keys_and_operands_with_both_cost_limits() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY, a i64)", &[])
         .unwrap();
     db.query_outcome(
@@ -283,8 +283,9 @@ fn direct_fold_batches_keys_and_operands_with_both_cost_limits() {
         &[],
     )
     .unwrap();
-    db.set_max_cost(1_000_000);
-    db.set_lifetime_max_cost(2_000_000);
+    db.set_max_cost(crate::Limit::At(1_000_000)).unwrap();
+    db.set_lifetime_max_cost(crate::Limit::At(2_000_000))
+        .unwrap();
     // Row 500 can fail in a speculative batch. It must never fail the SQL.
     for sql in [
         "SELECT sum(host_twice(a)) FROM t WHERE a <> 500",
@@ -311,8 +312,12 @@ fn host_batch_mutation_and_buffer_sites_match_row_kernel() {
             );
             let mut single = batch_db(twice_row(new_calls(), None), 200);
             if budget > 0 {
-                batched.set_max_cost(budget);
-                single.set_max_cost(budget);
+                batched
+                    .set_max_cost(crate::Limit::effective((budget) as u64))
+                    .unwrap();
+                single
+                    .set_max_cost(crate::Limit::effective((budget) as u64))
+                    .unwrap();
             }
             let b = site_run(&mut batched, sql, after);
             let r = site_run(&mut single, sql, after);
@@ -395,8 +400,12 @@ fn host_batch_mutation_sites_cost_abort_matches_row_kernel() {
             2000,
         );
         let mut single = batch_db(twice_row(new_calls(), None), 2000);
-        batched.set_max_cost(budget);
-        single.set_max_cost(budget);
+        batched
+            .set_max_cost(crate::Limit::effective((budget) as u64))
+            .unwrap();
+        single
+            .set_max_cost(crate::Limit::effective((budget) as u64))
+            .unwrap();
         let b = batch_run(&mut batched, sql);
         let r = batch_run(&mut single, sql);
         assert!(
@@ -405,8 +414,8 @@ fn host_batch_mutation_sites_cost_abort_matches_row_kernel() {
             head(&b),
             head(&r)
         );
-        batched.set_max_cost(0);
-        single.set_max_cost(0);
+        batched.set_max_cost(crate::Limit::Unlimited).unwrap();
+        single.set_max_cost(crate::Limit::Unlimited).unwrap();
         assert_eq!(
             batch_run(&mut batched, "SELECT * FROM t ORDER BY id"),
             batch_run(&mut single, "SELECT * FROM t ORDER BY id"),
@@ -473,7 +482,7 @@ fn cast_env(calls: Calls, batched: bool, fail_at: &'static str) -> Environment {
     for ht in [HostType::new("up", "test/up", ident, out), lo] {
         b = b
             .register_type(ht)
-            .unwrap_or_else(|e| panic!("register type: {}", e.message));
+            .unwrap_or_else(|e| panic!("register type: {}", e.message()));
     }
     let conv = move |v: &Value| -> jed::Result<Value> {
         let body = String::from_utf8_lossy(v.host_body().expect("an up value")).into_owned();
@@ -508,20 +517,18 @@ fn cast_env(calls: Calls, batched: bool, fail_at: &'static str) -> Environment {
             "to_lo",
             vec!["up"],
             "lo",
-            Box::new(
-                move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
-                    calls.lock().unwrap().push(1);
-                    conv(&args[0])
-                },
-            ),
+            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+                calls.lock().unwrap().push(1);
+                conv(&args[0])
+            },
         )
     };
     b = b
         .register_function(f.volatility(Volatility::Immutable).cost(5))
-        .unwrap_or_else(|e| panic!("register function: {}", e.message));
+        .unwrap_or_else(|e| panic!("register function: {}", e.message()));
     b = b
         .register_cast(HostCast::new("up", "lo", "to_lo", CastContext::Implicit))
-        .unwrap_or_else(|e| panic!("register cast: {}", e.message));
+        .unwrap_or_else(|e| panic!("register cast: {}", e.message()));
     b.build()
 }
 
@@ -575,8 +582,12 @@ fn host_batch_cast_loops_match_row_kernel() {
             let mut batched = cast_db(cast_env(calls.clone(), true, ""), 1500);
             let mut single = cast_db(cast_env(new_calls(), false, ""), 1500);
             if budget > 0 {
-                batched.set_max_cost(budget);
-                single.set_max_cost(budget);
+                batched
+                    .set_max_cost(crate::Limit::effective((budget) as u64))
+                    .unwrap();
+                single
+                    .set_max_cost(crate::Limit::effective((budget) as u64))
+                    .unwrap();
             }
             let b = site_run(&mut batched, sql, after);
             let r = site_run(&mut single, sql, after);
@@ -633,8 +644,12 @@ fn host_batch_cast_loops_cost_abort_matches_row_kernel() {
         let calls = new_calls();
         let mut batched = cast_db(cast_env(calls.clone(), true, ""), 1500);
         let mut single = cast_db(cast_env(new_calls(), false, ""), 1500);
-        batched.set_max_cost(budget);
-        single.set_max_cost(budget);
+        batched
+            .set_max_cost(crate::Limit::effective((budget) as u64))
+            .unwrap();
+        single
+            .set_max_cost(crate::Limit::effective((budget) as u64))
+            .unwrap();
         let b = batch_run(&mut batched, sql);
         let r = batch_run(&mut single, sql);
         assert!(
@@ -676,7 +691,7 @@ fn host_call_path_reuses_its_storage() {
         Environment::builder()
             .register_type(ty.clone())
             .and_then(|b| b.register_function(f))
-            .unwrap_or_else(|e| panic!("register: {}", e.message))
+            .unwrap_or_else(|e| panic!("register: {}", e.message()))
             .build()
     };
     let (hr, hb) = (h.clone(), h.clone());
@@ -687,11 +702,9 @@ fn host_call_path_reuses_its_storage() {
                 "f",
                 vec![ScalarType::Int64, ScalarType::Int64],
                 "word",
-                Box::new(
-                    move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
-                        Ok(hr.value(b"w".to_vec()))
-                    },
-                ),
+                move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                    Ok(hr.value(b"w".to_vec()))
+                },
             )),
             false,
         ),
@@ -729,7 +742,7 @@ fn host_call_path_reuses_its_storage() {
             let out = f
                 .call_one(&mut ctx, &mut args, &f.arg_types)
                 .and_then(|out| functions.checked_result(0, out))
-                .unwrap_or_else(|e| panic!("{name}: {}", e.message));
+                .unwrap_or_else(|e| panic!("{name}: {}", e.message()));
             assert_eq!(out.host_type_name(), Some("word"), "{name}");
             assert_eq!(out.render(), "w", "{name}: bound to the registered type");
         };
@@ -757,11 +770,9 @@ fn host_call_nested_in_arguments_shares_storage_safely() {
         "hadd",
         vec![ScalarType::Int64, ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(
-            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
-                Ok(Value::Int(int(&a[0]) + int(&a[1])))
-            },
-        ),
+        move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+            Ok(Value::Int(int(&a[0]) + int(&a[1])))
+        },
     )
     .volatility(Volatility::Stable);
     let wide = HostFunction::batched(
@@ -826,19 +837,17 @@ fn host_type_handle_builds_the_bound_value() {
                     "mk",
                     vec![ScalarType::Text],
                     "tag",
-                    Box::new(
-                        move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
-                            let Value::Text(s) = &a[0] else {
-                                unreachable!("strict text arg")
-                            };
-                            Ok(mk.value(s.as_bytes().to_vec()))
-                        },
-                    ),
+                    move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                        let Value::Text(s) = &a[0] else {
+                            unreachable!("strict text arg")
+                        };
+                        Ok(mk.value(s.as_bytes().to_vec()))
+                    },
                 )
                 .volatility(Volatility::Immutable),
             )
         })
-        .unwrap_or_else(|e| panic!("register: {}", e.message))
+        .unwrap_or_else(|e| panic!("register: {}", e.message()))
         .build();
     let mut db = db_ext(
         env,
@@ -889,35 +898,31 @@ fn money2_env() -> Environment {
     let out = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let mut b = Environment::builder()
         .register_type(HostType::new("money2", "test/money2", ident, out))
-        .unwrap_or_else(|e| panic!("register type: {}", e.message));
+        .unwrap_or_else(|e| panic!("register type: {}", e.message()));
     for f in [
         HostFunction::new(
             "m2_num",
             vec!["money2"],
             ScalarType::Decimal,
-            Box::new(
-                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
-                    let body = String::from_utf8_lossy(a[0].host_body().expect("a money2 value"));
-                    parse_decimal(&body).map(Value::Decimal)
-                },
-            ),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                let body = String::from_utf8_lossy(a[0].host_body().expect("a money2 value"));
+                parse_decimal(&body).map(Value::Decimal)
+            },
         )
         .volatility(Volatility::Immutable),
         HostFunction::new(
             "m2_ts",
             vec!["money2"],
             "timestamp",
-            Box::new(
-                |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
-                    Ok(Value::Timestamp(1_500_000))
-                },
-            ),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Timestamp(1_500_000))
+            },
         )
         .volatility(Volatility::Immutable),
     ] {
         b = b
             .register_function(f)
-            .unwrap_or_else(|e| panic!("register function: {}", e.message));
+            .unwrap_or_else(|e| panic!("register function: {}", e.message()));
     }
     for (src, dst, func, ctx) in [
         ("money2", "numeric", "m2_num", CastContext::Assignment),
@@ -925,7 +930,7 @@ fn money2_env() -> Environment {
     ] {
         b = b
             .register_cast(HostCast::new(src, dst, func, ctx))
-            .unwrap_or_else(|e| panic!("register cast: {}", e.message));
+            .unwrap_or_else(|e| panic!("register cast: {}", e.message()));
     }
     b.build()
 }

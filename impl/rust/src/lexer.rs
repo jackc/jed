@@ -311,7 +311,7 @@ pub fn lex(sql: &str) -> Result<Vec<Token>> {
     lex_with_positions(sql)
         .map(|(tokens, _)| tokens)
         .map_err(|mut e| {
-            e.position = None;
+            e.0.position = None;
             e
         })
 }
@@ -944,6 +944,7 @@ mod text_encoding_tests {
         Database::create_memory(MemoryOptions::default())
             .unwrap()
             .session(SessionOptions::default())
+            .unwrap()
     }
 
     #[test]
@@ -952,10 +953,10 @@ mod text_encoding_tests {
             let err = lex_with_positions(sql).unwrap_err();
             assert_eq!(err.code(), "22021", "{sql:?}");
             assert_eq!(
-                err.message,
+                err.message(),
                 "invalid byte sequence for encoding \"UTF8\": 0x00"
             );
-            assert_eq!(err.position, None);
+            assert_eq!(err.position(), None);
         }
         // The stored-text entry point rejects it the same way.
         assert_eq!(lex("SELECT 'a\0b'").unwrap_err().code(), "22021");
@@ -974,7 +975,7 @@ mod text_encoding_tests {
             .unwrap_err();
         assert_eq!(err.code(), "22021");
         assert_eq!(
-            err.message,
+            err.message(),
             "invalid byte sequence for encoding \"UTF8\": 0x00"
         );
         // Nothing was stored; ordinary non-ASCII text still binds.
@@ -991,7 +992,7 @@ mod text_encoding_tests {
         let err = lex("SELECT $65536").unwrap_err();
         assert_eq!(err.code(), "42601");
         assert_eq!(
-            err.message,
+            err.message(),
             "parameter number out of range: $65536 (the maximum is $65535)"
         );
         assert_eq!(lex("SELECT $4294967295").unwrap_err().code(), "42601");

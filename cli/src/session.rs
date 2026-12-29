@@ -3,7 +3,7 @@
 //! handle; the transaction state it displays (autocommit / open / failed — a failed block answers
 //! 25P02 to everything but COMMIT/ROLLBACK/ROLLBACK TO) is the engine session's own status.
 
-use jed::{EngineError, Value};
+use jed::{Error as EngineError, Value};
 
 /// One statement's result, shaped for display.
 #[derive(Debug)]
@@ -70,13 +70,16 @@ impl Session {
     fn exec_output(&mut self, sql: &str) -> Result<ExecOutput, EngineError> {
         let mut rows = self.db.query(sql, &[])?;
         let columns = rows.column_names().to_vec();
-        let drained: Vec<Vec<Value>> = rows.by_ref().collect::<Result<_, _>>()?;
+        let drained: Vec<Vec<Value>> = rows
+            .by_ref()
+            .map(|r| r.map(jed::Row::into_values))
+            .collect::<Result<_, _>>()?;
         let cost = rows.cost();
         if columns.is_empty() {
             Ok(ExecOutput::Statement {
                 tag: statement_tag(sql),
                 cost,
-                rows: rows.rows_affected(),
+                rows: rows.rows_affected().map(|n| n as i64),
             })
         } else {
             Ok(ExecOutput::Query {
@@ -161,7 +164,8 @@ mod tests {
         Session::new(
             jed::Database::create_memory(jed::MemoryOptions::default())
                 .expect("in-memory create is infallible")
-                .session(jed::SessionOptions::default()),
+                .session(jed::SessionOptions::default())
+                .unwrap(),
             "memory".to_string(),
         )
     }

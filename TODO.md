@@ -472,6 +472,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 ## Embedding / host API
 
+- [x] **Rust host API** — transaction guards, typed streaming rows, settings and diagnostics. See [api.md §11.9](spec/design/api.md).
+
 - [x] **Create and open constructors.** → [api.md §2.1.1](spec/design/api.md)
   - [ ] _follow-on:_ options for a spill `temp_dir` and a thread count; optionally fold the async
     OPFS host into `create(path, opts)`.

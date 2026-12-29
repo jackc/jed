@@ -12509,8 +12509,8 @@ pub(crate) fn integrity_read_tree_page(
 ) -> Result<TreeRead> {
     let leaf = |r: Result<Arc<Node>>| match r {
         Ok(node) => Ok(TreeRead::Leaf(node)),
-        Err(e) if e.state == SqlState::DataCorrupted => {
-            Ok(TreeRead::LeafCorrupt(e.message.clone()))
+        Err(e) if e.state() == SqlState::DataCorrupted => {
+            Ok(TreeRead::LeafCorrupt(e.message().to_owned()))
         }
         Err(e) => Err(e),
     };
@@ -12655,7 +12655,7 @@ pub(crate) fn integrity_generation(
             let verified = match commit_manifest::chain_pages(b, |id| paging.pager().read_block(id))
             {
                 Ok(chain) => codec.verify_meta(slot as u32, b, &chain).is_ok(),
-                Err(e) if e.state == SqlState::DataCorrupted => false,
+                Err(e) if e.state() == SqlState::DataCorrupted => false,
                 Err(e) => return Err(e),
             };
             if !verified {
@@ -12886,8 +12886,8 @@ mod tests {
         let err = decode_collation_entry(&bytes, &mut pos, &crate::Environment::default())
             .expect_err("absent reference must refuse");
         assert_eq!(err.code(), "XX002");
-        assert!(err.message.contains("zz-absent-collation"));
-        assert!(err.message.contains("17.0.0/48"));
+        assert!(err.message().contains("zz-absent-collation"));
+        assert!(err.message().contains("17.0.0/48"));
     }
 
     /// The 16-byte slot (format.md v61) is the 128-bit integer body — big-endian, sign bit flipped
@@ -13355,18 +13355,18 @@ mod tests {
         let mut root_with_zero_count = valid.clone();
         root_with_zero_count[4..].copy_from_slice(&0i64.to_be_bytes());
         let err = catalog_tree::decode_cat_state(&root_with_zero_count, cap).unwrap_err();
-        assert_eq!(err.state, SqlState::DataCorrupted);
+        assert_eq!(err.state(), SqlState::DataCorrupted);
 
         let mut negative_count = valid.clone();
         negative_count[4..].copy_from_slice(&(-1i64).to_be_bytes());
         let err = catalog_tree::decode_cat_state(&negative_count, cap).unwrap_err();
-        assert_eq!(err.state, SqlState::DataCorrupted);
+        assert_eq!(err.state(), SqlState::DataCorrupted);
 
         // A body that ends inside an index root has the wrong length.
         let mut long = valid;
         long.extend_from_slice(&[0, 0]);
         let err = catalog_tree::decode_cat_state(&long, cap).unwrap_err();
-        assert_eq!(err.state, SqlState::DataCorrupted);
+        assert_eq!(err.state(), SqlState::DataCorrupted);
     }
 
     #[test]
@@ -14118,7 +14118,7 @@ mod tests {
 
         // A reserved leaf flag, and region kinds 3 and 5 (reserved) or a kind on the wrong column.
         let corrupt = |payload: Vec<u8>| match decode(&payload) {
-            Err(e) => assert_eq!(e.state, SqlState::DataCorrupted),
+            Err(e) => assert_eq!(e.state(), SqlState::DataCorrupted),
             Ok(_) => panic!("a malformed leaf must fail at fault"),
         };
         let mut bad = payload.clone();
@@ -14215,8 +14215,8 @@ mod tests {
             .copy_from_slice(&(half + MICROS_PER_DAY as u64 + 1).to_be_bytes());
         let node = decode(&bad);
         let err = node.col_at_resolved(0, 1).unwrap_err();
-        assert_eq!(err.state, SqlState::DataCorrupted);
-        assert_eq!(err.message, "time value out of range");
+        assert_eq!(err.state(), SqlState::DataCorrupted);
+        assert_eq!(err.message(), "time value out of range");
     }
 
     /// P1 keeps PAX end-offset directories as page-backed byte ranges, but validation remains an
@@ -14267,7 +14267,7 @@ mod tests {
                 Err(err) => err,
                 Ok(_) => panic!("descending PAX directory must fail at leaf fault"),
             };
-            assert_eq!(err.state, SqlState::DataCorrupted);
+            assert_eq!(err.state(), SqlState::DataCorrupted);
         };
 
         // The leaf flags byte and the keys' shared 3-byte prefix (behind its u16 length) lead the
@@ -14398,7 +14398,7 @@ mod tests {
                 let err = decode_jsonb_body(&body(depth), &mut 0, mode).unwrap_err();
                 assert_eq!(err.code(), "XX001", "depth {depth}");
                 assert_eq!(
-                    err.message,
+                    err.message(),
                     "jsonb nesting depth exceeds the maximum of 256"
                 );
             }
@@ -14481,7 +14481,7 @@ mod tests {
         let corrupt =
             |payload: &[u8], shape: &LeafShape, what: &str| match parse_pax_leaf(payload, n, shape)
             {
-                Err(e) => assert_eq!(e.state, SqlState::DataCorrupted, "{what}"),
+                Err(e) => assert_eq!(e.state(), SqlState::DataCorrupted, "{what}"),
                 Ok(_) => panic!("{what}: parsed"),
             };
         corrupt(&payload, &i16_shape, "kind 7 on an i16 column");

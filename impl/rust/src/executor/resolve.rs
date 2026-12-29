@@ -1724,7 +1724,7 @@ pub(crate) fn comparison_operator_error(
     lt: &ResolvedType,
     rt: &ResolvedType,
 ) -> EngineError {
-    if err.state == SqlState::DatatypeMismatch && !err.hint_decided {
+    if err.state() == SqlState::DatatypeMismatch && !err.0.hint_decided {
         no_operator(sym, lt, rt)
     } else {
         err

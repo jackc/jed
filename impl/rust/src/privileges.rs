@@ -26,10 +26,15 @@ use std::collections::HashMap;
 /// only about it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Privilege {
+    /// Read table data.
     Select,
+    /// Insert rows.
     Insert,
+    /// Modify existing rows.
     Update,
+    /// Delete rows.
     Delete,
+    /// Execute a function.
     Execute,
 }
 
@@ -171,5 +176,17 @@ impl Privileges {
     pub fn allows_function(&self, name: &str) -> bool {
         self.effective(name, PrivilegeSet::EXECUTE)
             .contains(Privilege::Execute)
+    }
+}
+
+impl std::ops::BitOr for PrivilegeSet {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+impl FromIterator<Privilege> for PrivilegeSet {
+    fn from_iter<I: IntoIterator<Item = Privilege>>(items: I) -> Self {
+        items.into_iter().fold(Self::EMPTY, Self::with)
     }
 }

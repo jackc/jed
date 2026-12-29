@@ -16,7 +16,8 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn seeded(rows: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])
         .unwrap();
     for (i, s) in rows.iter().enumerate() {
@@ -73,7 +74,8 @@ fn unbuilt_postgresql_cast_is_0a000() {
     // runtime text → a range, and an element pair with a cast the element-wise cast does not run.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, s text, jb jsonb, by bytea)",
         r"INSERT INTO t VALUES (1, '[1,2)', '1', '\x01')",
@@ -155,7 +157,7 @@ fn bytea_hex_error_messages_are_postgresqls() {
             match db.query_outcome(&sql, &[]) {
                 Err(e) => {
                     assert_eq!(e.code(), code, "{sql}");
-                    assert_eq!(e.message, want, "{sql}");
+                    assert_eq!(e.message(), want, "{sql}");
                 }
                 Ok(_) => panic!("expected error for {sql}"),
             }

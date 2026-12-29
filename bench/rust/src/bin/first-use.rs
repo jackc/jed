@@ -14,7 +14,7 @@ fn run(
         None => s.prepare(sql)?,
     };
     let prepared = Instant::now();
-    let mut rows = s.query_prepared(&stmt, &[])?;
+    let mut rows = s.query(&stmt, &[])?;
     let cursor = Instant::now();
     let mut sum = Checksum::new();
     let mut n = 0;
@@ -53,12 +53,14 @@ fn main() -> BoxResult<()> {
         let start = Instant::now();
         let db = Database::open(&args[1])?;
         let opened = Instant::now();
-        let mut s = db.session(SessionOptions {
-            max_cost,
-            lifetime_max_cost,
-            max_query_memory_bytes,
-            ..Default::default()
-        });
+        let mut s = db
+            .session(SessionOptions {
+                max_cost: jed::Limit::At(max_cost),
+                lifetime_max_cost: jed::Limit::At(lifetime_max_cost),
+                max_query_memory_bytes: jed::Limit::At(max_query_memory_bytes),
+                ..Default::default()
+            })
+            .unwrap();
         print!(
             "{}\t{}",
             (opened - start).as_nanos(),

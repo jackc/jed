@@ -379,7 +379,7 @@ impl Meter {
     /// error's way out, because accrued cost only grows and nothing is charged in between.
     pub(crate) fn cost_first<T>(&mut self, r: Result<T>) -> Result<T> {
         match r {
-            Err(e) if e.state == SqlState::QueryMemoryLimitExceeded => {
+            Err(e) if e.state() == SqlState::QueryMemoryLimitExceeded => {
                 self.guard()?;
                 Err(e)
             }

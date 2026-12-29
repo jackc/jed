@@ -18,14 +18,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "type_of",
                 vec!["anyelement"],
                 "text",
-                Box::new(|ctx, _args: &[Value]| -> jed::Result<Value> {
+                |ctx, _args: &[Value]| -> jed::Result<Value> {
                     let t = ctx.arg_type(0);
                     if t.kind() == TypeKind::Enum {
                         let labels: Vec<&str> = (0..t.num_labels()).map(|i| t.label(i)).collect();
                         return Ok(Value::Text(format!("{}{{{}}}", t.name(), labels.join(","))));
                     }
                     Ok(Value::Text(t.name().to_string()))
-                }),
+                },
             )
             .strict(false)
             .volatility(Volatility::Immutable),
@@ -36,14 +36,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "tagged",
                 vec!["any"],
                 "text",
-                Box::new(|ctx, args: &[Value]| -> jed::Result<Value> {
+                |ctx, args: &[Value]| -> jed::Result<Value> {
                     let parts: Vec<String> = args
                         .iter()
                         .enumerate()
                         .map(|(i, a)| format!("{}::{}", a.render(), ctx.arg_type(i).name()))
                         .collect();
                     Ok(Value::Text(parts.join(" ")))
-                }),
+                },
             )
             .variadic()
             .strict(false)
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "has_word",
                 vec!["text", "text"],
                 "boolean",
-                Box::new(|ctx, args: &[Value]| -> jed::Result<Value> {
+                |ctx, args: &[Value]| -> jed::Result<Value> {
                     let text = |v: &Value| match v {
                         Value::Text(s) => s.clone(),
                         _ => String::new(),
@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(Value::Bool(
                         words.iter().any(|w| subject.contains(w.as_str())),
                     ))
-                }),
+                },
             )
             .prepare(Box::new(|ctx| {
                 // Not a constant: the kernel splits per call.

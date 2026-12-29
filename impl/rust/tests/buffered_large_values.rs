@@ -132,6 +132,7 @@ fn create_file(path: &std::path::Path) -> Session {
     )
     .unwrap()
     .session(SessionOptions::default())
+    .unwrap()
 }
 
 fn open_file(path: &std::path::Path) -> Session {
@@ -144,6 +145,7 @@ fn open_file(path: &std::path::Path) -> Session {
     )
     .unwrap()
     .session(SessionOptions::default())
+    .unwrap()
 }
 
 #[test]
@@ -156,10 +158,12 @@ fn buffered_large_values_resolve_when_read() {
     corrupt_overflow_payloads(&path);
     let mut db = open_file(&path);
     // An unlimited work_mem keeps aggregation and hash joins in the eager lane (memory.md §5.4).
-    db.set_work_mem(0);
+    db.set_work_mem(crate::Limit::Unlimited).unwrap();
     for limit in [0, 1_000_000] {
-        db.set_max_cost(limit);
-        db.set_lifetime_max_cost(limit);
+        db.set_max_cost(crate::Limit::effective((limit) as u64))
+            .unwrap();
+        db.set_lifetime_max_cost(crate::Limit::effective((limit) as u64))
+            .unwrap();
         for &(sql, ok) in CASES {
             let got = outcome(&mut db, sql);
             match ok {
@@ -188,10 +192,10 @@ fn buffered_large_values_match_resident() {
         buffered_seed(&mut db);
     }
     let mut disk = open_file(&path);
-    disk.set_work_mem(0);
+    disk.set_work_mem(crate::Limit::Unlimited).unwrap();
     let resident_path = tmp("jed_buffered_resident.jed");
     let mut resident = create_file(&resident_path);
-    resident.set_work_mem(0);
+    resident.set_work_mem(crate::Limit::Unlimited).unwrap();
     resident.query_outcome("BEGIN", &[]).unwrap();
     buffered_seed(&mut resident);
     for &(sql, _) in CASES {

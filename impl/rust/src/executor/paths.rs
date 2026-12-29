@@ -77,13 +77,7 @@ impl PathLog {
         materialized_rows: i64,
         decoded_bytes: i64,
     ) {
-        let add = |total: i64, n: i64| {
-            if total < 0 || n < 0 {
-                -1
-            } else {
-                total.saturating_add(n)
-            }
-        };
+        let add = |total: Option<u64>, n: i64| Some(total?.saturating_add(u64::try_from(n).ok()?));
         let mut entries = self.active.borrow_mut();
         if let Some(e) = entries.iter_mut().find(|e| e.path == path) {
             e.calls = e.calls.saturating_add(1);
@@ -94,9 +88,9 @@ impl PathLog {
             entries.push(ExecutionPath {
                 path,
                 calls: 1,
-                rows,
-                materialized_rows,
-                decoded_bytes,
+                rows: u64::try_from(rows).ok(),
+                materialized_rows: u64::try_from(materialized_rows).ok(),
+                decoded_bytes: u64::try_from(decoded_bytes).ok(),
             });
         }
     }

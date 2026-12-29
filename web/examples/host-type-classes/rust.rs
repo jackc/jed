@@ -1,4 +1,4 @@
-use jed::{Database, EngineError, Environment, HostIntClass, HostType, MemoryOptions, SqlState};
+use jed::{Database, Environment, Error, HostIntClass, HostType, MemoryOptions, SqlState};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // cents is a non-negative amount of money written "$12.34". It claims the int64 layout class, so jed stores,
@@ -8,7 +8,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "example.com/money",
         HostIntClass::Int64,
         |text: &str| {
-            let invalid = || EngineError::new(SqlState::InvalidTextRepresentation, format!("invalid cents: {text}"));
+            let invalid = || {
+                Error::new(
+                    SqlState::InvalidTextRepresentation,
+                    format!("invalid cents: {text}"),
+                )
+            };
             let (whole, frac) = text
                 .strip_prefix('$')
                 .and_then(|s| s.split_once('.'))
@@ -19,7 +24,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let w: i64 = whole.parse().map_err(|_| invalid())?;
             let f: i64 = frac.parse().map_err(|_| invalid())?;
-            w.checked_mul(100).and_then(|c| c.checked_add(f)).ok_or_else(invalid)
+            w.checked_mul(100)
+                .and_then(|c| c.checked_add(f))
+                .ok_or_else(invalid)
         },
         |v: i64| format!("${}.{:02}", v / 100, v % 100),
     );
@@ -32,14 +39,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |text: &str| match text {
             "yes" => Ok(true),
             "no" => Ok(false),
-            _ => Err(EngineError::new(SqlState::InvalidTextRepresentation, format!("invalid yesno: {text}"))),
+            _ => Err(Error::new(
+                SqlState::InvalidTextRepresentation,
+                format!("invalid yesno: {text}"),
+            )),
         },
         |v: bool| if v { "yes" } else { "no" }.to_string(),
     );
     // The handles build values of the types once they are registered.
     let handle = cents.handle();
     let yesno_handle = yesno.handle();
-    let env = Environment::builder().register_type(cents)?.register_type(yesno)?.build();
+    let env = Environment::builder()
+        .register_type(cents)?
+        .register_type(yesno)?
+        .build();
 
     let db = Database::create_memory(MemoryOptions {
         environment: env,
@@ -65,7 +78,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let n = row[1].as_host_int().unwrap_or_default();
         let b = row[2].as_host_bool().unwrap_or_default();
         // test $3.75 (375) no (false), triage $4.50 (450) yes (true)
-        println!("{} {} ({n}) {} ({b})", row[0].render(), row[1].render(), row[2].render());
+        println!(
+            "{} {} ({n}) {} ({b})",
+            row[0].render(),
+            row[1].render(),
+            row[2].render()
+        );
     }
 
     // WHERE taxed alone is 42804 (a yesno is not a boolean); compare it instead.

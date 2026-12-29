@@ -1,5 +1,5 @@
 use jed::{
-    Database, EngineError, Environment, HostFunction, Lane, LaneError, LaneOut, MemoryOptions,
+    Database, Environment, Error, HostFunction, Lane, LaneError, LaneOut, MemoryOptions,
     ScalarType, SqlState, Volatility,
 };
 
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // here, as a one-row call would.
                             return Err(LaneError::new(
                                 i,
-                                EngineError::new(
+                                Error::new(
                                     SqlState::NumericValueOutOfRange,
                                     "line_total out of range",
                                 ),
@@ -55,7 +55,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?
         .build();
 
-    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    let db = Database::create_memory(MemoryOptions {
+        environment: env,
+        ..Default::default()
+    })?;
     db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
     db.execute("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price_cents i64, qty i32)", &[])?;

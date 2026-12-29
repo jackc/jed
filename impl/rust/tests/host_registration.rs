@@ -18,7 +18,7 @@ fn echo(name: &str, arg: &str) -> HostFunction {
         name,
         vec![arg],
         arg,
-        Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(args[0].clone())),
+        |_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(args[0].clone()),
     )
 }
 
@@ -87,8 +87,7 @@ fn host_function_name_kind() {
 /// registration order and component precedence.
 #[test]
 fn host_scalar_aggregate_arities() {
-    let scalar =
-        |args: Vec<&str>| HostFunction::new("acc", args, "i64", Box::new(|_, _| Ok(Value::Int(0))));
+    let scalar = |args: Vec<&str>| HostFunction::new("acc", args, "i64", |_, _| Ok(Value::Int(0)));
     let pair = || {
         HostAggregate::new(
             "acc",

@@ -83,7 +83,7 @@ fn integrity_checked(
         .ok_or_else(|| Fail::msg("the selected meta slot does not hold its version".into()))?;
     let opts = IntegrityCheckOptions {
         level: IntegrityLevel::Full,
-        max_findings: 0,
+        max_findings: crate::Limit::Unlimited,
         constraints: false,
         cancel: None,
     };

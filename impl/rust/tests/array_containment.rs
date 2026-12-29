@@ -19,7 +19,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn val(db: &mut Session, sql: &str) -> String {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => {
             assert_eq!(rows.len(), 1, "{sql}: expected one row");
@@ -34,7 +34,8 @@ fn val(db: &mut Session, sql: &str) -> String {
 fn contains_basic() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(val(&mut db, "SELECT ARRAY[1,2,3] @> ARRAY[2]"), "true");
     assert_eq!(val(&mut db, "SELECT ARRAY[1,2,3] @> ARRAY[2,4]"), "false");
     // Order and duplicates are irrelevant (set semantics).
@@ -58,7 +59,8 @@ fn contains_basic() {
 fn contained_by_is_swapped_contains() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(val(&mut db, "SELECT ARRAY[2] <@ ARRAY[1,2,3]"), "true");
     assert_eq!(val(&mut db, "SELECT ARRAY[2,4] <@ ARRAY[1,2,3]"), "false");
     assert_eq!(val(&mut db, "SELECT '{}'::i32[] <@ ARRAY[1]"), "true");
@@ -68,7 +70,8 @@ fn contained_by_is_swapped_contains() {
 fn overlaps_basic() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(val(&mut db, "SELECT ARRAY[1,2] && ARRAY[2,3]"), "true");
     assert_eq!(val(&mut db, "SELECT ARRAY[1,2] && ARRAY[3,4]"), "false");
     // The empty array overlaps nothing.
@@ -79,7 +82,8 @@ fn overlaps_basic() {
 fn strict_null_element_matching() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A non-NULL element is found past a NULL element in the container.
     assert_eq!(val(&mut db, "SELECT ARRAY[1,2,NULL] @> ARRAY[2]"), "true");
     // STRICT equality — a NULL element matches NOTHING, including another NULL (the inverse of the
@@ -108,7 +112,8 @@ fn strict_null_element_matching() {
 fn null_whole_array_propagates() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A NULL whole-array operand → NULL (strict / propagates), unlike the non-strict builders.
     assert_eq!(val(&mut db, "SELECT NULL::i32[] @> ARRAY[1]"), "NULL");
     assert_eq!(val(&mut db, "SELECT ARRAY[1] @> NULL::i32[]"), "NULL");
@@ -120,7 +125,8 @@ fn null_whole_array_propagates() {
 fn literal_adaptation_to_element_type() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The bare `ARRAY[…]` is i32[], matching a typed i32[] array on either side.
     assert_eq!(val(&mut db, "SELECT '{1,2,3}'::i32[] @> ARRAY[2]"), "true");
     assert_eq!(val(&mut db, "SELECT ARRAY[2] <@ '{1,2,3}'::i32[]"), "true");
@@ -130,7 +136,8 @@ fn literal_adaptation_to_element_type() {
 fn precedence_and_associativity() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // @> shares ||'s precedence rung (left-assoc, tighter than `=`): `a || b @> c` is `(a||b) @> c`.
     assert_eq!(
         val(&mut db, "SELECT ARRAY[1,2] || ARRAY[3] @> ARRAY[3]"),
@@ -146,7 +153,8 @@ fn precedence_and_associativity() {
 fn type_errors() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A non-array operand or an element-type mismatch is 42883.
     assert_eq!(err(&mut db, "SELECT 5 @> ARRAY[1]"), "42883");
     assert_eq!(err(&mut db, "SELECT ARRAY[1] @> 5"), "42883");
@@ -158,7 +166,8 @@ fn type_errors() {
 fn lexing_lone_punctuation() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A lone `@` / `&` is an operator token (grammar.md §4), not the start of `@>` / `&&`. jed has no
     // `@` operator: 42883, as PostgreSQL reports a symbol it has no operator for. `&` is bitwise-and.
     assert_eq!(err(&mut db, "SELECT 1 @ 2"), "42883");

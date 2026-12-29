@@ -39,7 +39,8 @@ fn build_sample_db(path: &PathBuf, skip_fsync: bool) {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32, s text)", &[])
         .unwrap();
     for i in 1..=50 {
@@ -71,7 +72,8 @@ fn skip_fsync_round_trips() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let rows = match db
         .query_outcome("SELECT id, v FROM t ORDER BY id", &[])
         .unwrap()

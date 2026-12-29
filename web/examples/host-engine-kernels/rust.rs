@@ -1,5 +1,5 @@
 use jed::{
-    Database, EngineError, Environment, HostFunction, HostIntClass, HostOperator, HostType,
+    Database, Environment, Error, HostFunction, HostIntClass, HostOperator, HostType,
     MemoryOptions, SqlState,
 };
 
@@ -11,7 +11,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "example.com/money",
         HostIntClass::Int64,
         |text: &str| {
-            let invalid = || EngineError::new(SqlState::InvalidTextRepresentation, format!("invalid money: {text}"));
+            let invalid = || {
+                Error::new(
+                    SqlState::InvalidTextRepresentation,
+                    format!("invalid money: {text}"),
+                )
+            };
             let (whole, frac) = text
                 .strip_prefix('$')
                 .and_then(|s| s.split_once('.'))
@@ -38,24 +43,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?
         .register_operator(HostOperator::new("+", "money_add", "money", "money").commutator("+"))?
         // A text kernel, reused under a name of your own.
-        .register_function(HostFunction::engine_kernel("shout", vec!["text"], "text", "text_upper"))?
+        .register_function(HostFunction::engine_kernel(
+            "shout",
+            vec!["text"],
+            "text",
+            "text_upper",
+        ))?
         .build();
 
     // The kernels a function may name, with their contracts.
     for k in jed::engine_kernels() {
         if k.name == "int64_add" {
             // int64_add ["int16", "int32", "int64"] ["i16", "i32", "i64"] cost 1
-            println!("{} {:?} {:?} cost {}", k.name, k.args[0].classes, k.args[0].types, k.cost);
+            println!(
+                "{} {:?} {:?} cost {}",
+                k.name, k.args[0].classes, k.args[0].types, k.cost
+            );
         }
     }
 
-    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    let db = Database::create_memory(MemoryOptions {
+        environment: env,
+        ..Default::default()
+    })?;
     db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
     db.execute("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price money, tax money)", &[])?;
     db.execute("INSERT INTO issue_expense VALUES (1, 'review', '$12.50', '$1.00'), (2, 'scan', '$1.50', NULL)", &[])?;
 
-    for row in db.query("SELECT shout(item), price + tax FROM issue_expense ORDER BY id", &[])? {
+    for row in db.query(
+        "SELECT shout(item), price + tax FROM issue_expense ORDER BY id",
+        &[],
+    )? {
         let row = row?;
         // REVIEW $13.50, SCAN NULL
         println!("{} {}", row[0].render(), row[1].render());

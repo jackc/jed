@@ -22,7 +22,8 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn jsonpath_unsupported_constructs_are_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for path in [
         "$.a.datetime()", // a datetime item method
         "$.a.datetime(\"HH24\")",
@@ -46,7 +47,8 @@ fn jsonpath_unsupported_constructs_are_0a000() {
 fn jsonpath_any_level_literal() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for path in ["$.**{1_000}", "$.**{0x10}", "$.**{2 to 0b11}"] {
         assert_eq!(
             err(&mut db, &format!("SELECT '{path}'::jsonpath")),
@@ -62,7 +64,8 @@ fn jsonpath_any_level_literal() {
 fn jsonpath_like_regex_subset() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for pattern in [r"\\y", r"\\u0041", "(?i)a", r"a\\b"] {
         assert_eq!(
             err(
@@ -81,7 +84,8 @@ fn jsonpath_like_regex_subset() {
 fn jsonpath_is_not_comparable() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         err(&mut db, "SELECT '$.a'::jsonpath = '$.a'::jsonpath"),
         "42883"
@@ -98,7 +102,8 @@ fn jsonpath_is_not_comparable() {
 fn jsonpath_deferred_constructs_are_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         err(
             &mut db,
@@ -115,7 +120,8 @@ fn jsonpath_deferred_constructs_are_0a000() {
 fn malformed_jsonpath_is_42601() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(err(&mut db, "SELECT '$.'::jsonpath"), "42601");
     assert_eq!(err(&mut db, "SELECT '$['::jsonpath"), "42601");
     assert_eq!(err(&mut db, "SELECT '$[1 to'::jsonpath"), "42601");
@@ -128,7 +134,8 @@ fn malformed_jsonpath_is_42601() {
 fn jsonpath_method_number_grammar_divergence() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for (doc, path) in [("\"0x10\"", "$.double()")] {
         assert_eq!(
             err(

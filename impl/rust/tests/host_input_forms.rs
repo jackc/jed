@@ -141,10 +141,10 @@ fn host_input_form_registration() {
         match Environment::builder().register_type(ty) {
             Ok(_) => panic!("registered; want 22023 {want:?}"),
             Err(e) => assert!(
-                e.code() == "22023" && e.message.contains(want),
+                e.code() == "22023" && e.message().contains(want),
                 "got {} {}, want 22023 {want:?}",
                 e.code(),
-                e.message
+                e.message()
             ),
         }
     }
@@ -168,7 +168,7 @@ fn host_input_form_registration() {
         HostType::new_codec("m", "test/m", "timestamptz_io"),
     ] {
         if let Err(e) = Environment::builder().register_type(ty) {
-            panic!("register: {} {}", e.code(), e.message);
+            panic!("register: {} {}", e.code(), e.message());
         }
     }
     // The codecs a host may name include the precision codecs, and from 6d time_io (with its stored
@@ -231,7 +231,7 @@ fn text(s: &mut Session, sql: &str) -> String {
             v => panic!("{sql}: got {v:?}"),
         },
         Ok(_) => panic!("{sql}: expected rows"),
-        Err(e) => panic!("{sql}: {} {}", e.code(), e.message),
+        Err(e) => panic!("{sql}: {} {}", e.code(), e.message()),
     }
 }
 
@@ -253,7 +253,7 @@ fn host_session_typmod_input() {
         ..Default::default()
     })
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.set_time_zone("+05:00").unwrap();
     assert_eq!(
         text(&mut s, "SELECT CAST('abcdef'::probe(3) AS text)"),
@@ -268,7 +268,7 @@ fn host_session_typmod_input() {
     let stmt = s.prepare("SELECT CAST('zone'::probe(9) AS text)").unwrap();
     for (zone, want) in [("+05:00", "z-18000"), ("-02:00", "z7200"), ("UTC", "z0")] {
         s.set_time_zone(zone).unwrap();
-        let mut rows = s.query_prepared(&stmt, &[]).unwrap();
+        let mut rows = s.query(&stmt, &[]).unwrap();
         let row = rows.next().unwrap().unwrap();
         assert_eq!(
             row[0],
@@ -282,10 +282,10 @@ fn host_session_typmod_input() {
         match s.query_outcome(sql, &[]) {
             Ok(_) => panic!("{sql}: expected 38004"),
             Err(e) => assert!(
-                e.code() == "38004" && e.message.contains("the input of host type probe"),
+                e.code() == "38004" && e.message().contains("the input of host type probe"),
                 "{sql}: got {} {}",
                 e.code(),
-                e.message
+                e.message()
             ),
         }
     }
@@ -321,7 +321,7 @@ fn host_zone_output_prepared() {
         ..Default::default()
     })
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for ty in ["isotstz", "timestamptz"] {
         let c = format!("{ty} '2024-07-01 12:00:00+00'");
         let sql = format!(
@@ -343,7 +343,7 @@ fn host_zone_output_prepared() {
             ),
         ] {
             s.set_time_zone(zone).unwrap();
-            let mut rows = s.query_prepared(&stmt, &[]).unwrap();
+            let mut rows = s.query(&stmt, &[]).unwrap();
             let row = rows.next().unwrap().unwrap();
             assert_eq!(
                 row[0],

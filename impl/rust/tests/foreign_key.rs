@@ -12,10 +12,11 @@ use jed::{Database, MemoryOptions, Session, SessionOptions, Value};
 fn db_with(sql: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in sql {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -130,7 +131,7 @@ fn parent_update_end_state_swap_allowed() {
 #[test]
 fn action_preserves_main_scope_across_temp_overlap() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut shadowed = db.session(SessionOptions::default());
+    let mut shadowed = db.session(SessionOptions::default()).unwrap();
     shadowed
         .query_outcome(
             "CREATE TEMP TABLE c (temp_id i32 PRIMARY KEY, scratch text)",
@@ -149,7 +150,7 @@ fn action_preserves_main_scope_across_temp_overlap() {
         .query_outcome("INSERT INTO ci VALUES (98)", &[])
         .unwrap();
 
-    let mut persistent = db.session(SessionOptions::default());
+    let mut persistent = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "CREATE TABLE p (id i32 PRIMARY KEY)",
         "CREATE TABLE c (id i32 PRIMARY KEY, pid i32 REFERENCES p ON DELETE CASCADE)",

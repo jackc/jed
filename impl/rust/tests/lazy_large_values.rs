@@ -31,7 +31,8 @@ fn reverse_foreign_key_leaves_unrelated_payloads_deferred() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         db.query_outcome("CREATE TABLE p (id text PRIMARY KEY)", &[])
             .unwrap();
         db.query_outcome("INSERT INTO p VALUES ('keep'),('delete'),('update')", &[])
@@ -52,7 +53,8 @@ fn reverse_foreign_key_leaves_unrelated_payloads_deferred() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("DELETE FROM p WHERE id='delete'", &[])
         .unwrap();
     db.query_outcome("UPDATE p SET id='updated' WHERE id='update'", &[])
@@ -161,7 +163,8 @@ pub(crate) fn corrupt_overflow_payloads(path: &std::path::Path) {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let mut bytes = db.to_image(PAGE_SIZE, db.txid()).unwrap();
     drop(db);
     let ps = PAGE_SIZE as usize;
@@ -201,7 +204,8 @@ fn chains_are_read_only_when_touched() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         seed(&mut db);
         drop(db);
     }
@@ -216,7 +220,8 @@ fn chains_are_read_only_when_touched() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
 
     // Untouching queries never read a chain or decompress a block.
     let ids = query_rows(&mut db, "SELECT id FROM t");
@@ -261,7 +266,8 @@ fn lazy_values_round_trip_exactly() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         seed(&mut db);
         drop(db);
     }
@@ -273,7 +279,8 @@ fn lazy_values_round_trip_exactly() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let rows = query_rows(&mut db, "SELECT body FROM t");
     let got: Vec<String> = rows.iter().map(|r| r[0].render()).collect();
     assert_eq!(
@@ -310,7 +317,8 @@ fn update_of_other_columns_preserves_spilled_values() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, body text, n i32)", &[])
             .unwrap();
         db.query_outcome(
@@ -329,7 +337,8 @@ fn update_of_other_columns_preserves_spilled_values() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         // Dirties the leaf carrying row 1's unfetched body without touching it: row 1 keeps its
         // stored form and chain at commit.
         db.query_outcome("UPDATE t SET n = 99 WHERE id = 2", &[])
@@ -347,7 +356,8 @@ fn update_of_other_columns_preserves_spilled_values() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let rows = query_rows(&mut db, "SELECT body, n FROM t");
     assert_eq!(rows[0][0].render(), big);
     assert_eq!(rows[0][1].render(), "11");
@@ -369,7 +379,8 @@ fn paged_and_resident_costs_match() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     seed(&mut mem);
     {
         let mut db = Database::create(
@@ -384,7 +395,8 @@ fn paged_and_resident_costs_match() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         seed(&mut db);
         drop(db);
     }
@@ -396,7 +408,8 @@ fn paged_and_resident_costs_match() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in [
         "SELECT * FROM t",
         "SELECT id FROM t",

@@ -49,16 +49,21 @@ fn create(path: &Path) -> Database {
 
 fn run(db: &Database, sql: &str) {
     db.session(SessionOptions::default())
+        .unwrap()
         .execute(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 fn query(db: &Database, sql: &str) -> Vec<Vec<Value>> {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let mut rows = s
         .query(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
-    let out: Vec<Vec<Value>> = rows.by_ref().collect::<Result<_, _>>().unwrap();
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
+    let out: Vec<Vec<Value>> = rows
+        .by_ref()
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     out
 }
 
@@ -119,7 +124,7 @@ fn check(name: &str, sql: &[String], probe: &str) {
             ..OpenOptions::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open {name}: {}", e.message));
+    .unwrap_or_else(|e| panic!("open {name}: {}", e.message()));
     assert_eq!(query(&db, probe), want, "{name}: rows read back");
 }
 

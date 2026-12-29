@@ -4,8 +4,9 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use jed::{
-    Argon2Params, AttachSource, BackupForm, CreateOptions, Credential, Database, EngineError,
-    Environment, Locking, OpenOptions, Ownership, Session, SessionOptions, Synchronous, Value,
+    Argon2Params, AttachSource, BackupForm, CreateOptions, Credential, Database, Environment,
+    Error as EngineError, Locking, OpenOptions, Ownership, Session, SessionOptions, Synchronous,
+    Value,
 };
 
 fn main() {
@@ -47,7 +48,7 @@ fn run() -> Result<(), EngineError> {
             input,
             Box::new(io::stdout()),
         ) {
-            eprintln!("ERROR {}: {}", error.code(), error.message);
+            eprintln!("ERROR {}: {}", error.code(), error.message());
             std::process::exit(1);
         }
         #[cfg(unix)]
@@ -77,7 +78,7 @@ fn run() -> Result<(), EngineError> {
     let idle = positional
         .get(1)
         .and_then(|s| s.parse().ok())
-        .unwrap_or(jed::DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS);
+        .unwrap_or(jed::DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT.as_millis() as u64);
     let millis = |key: &str| options.get(key).map(|v| v.parse().unwrap_or(0));
     let ownership = match options.get("ownership").map(String::as_str) {
         Some("yield") => Ownership::Yield,
@@ -125,7 +126,7 @@ fn run() -> Result<(), EngineError> {
                 transport,
                 &format!("remote:{}", path.display()),
                 OpenOptions {
-                    file_lock_timeout_ms: timeout,
+                    file_lock_timeout: std::time::Duration::from_millis(timeout),
                     credential,
                     ..OpenOptions::default()
                 },
@@ -139,12 +140,23 @@ fn run() -> Result<(), EngineError> {
             CreateOptions {
                 open: OpenOptions {
                     locking,
-                    file_lock_timeout_ms: timeout,
-                    idle_in_transaction_timeout_ms: idle,
-                    idle_session_timeout_ms: millis("idle_session"),
-                    yield_grace_ms: millis("yield_grace"),
-                    shutdown_grace_ms: millis("shutdown_grace"),
-                    max_connections,
+                    file_lock_timeout: std::time::Duration::from_millis(timeout),
+                    idle_in_transaction_timeout: (idle > 0)
+                        .then(|| std::time::Duration::from_millis(idle)),
+                    idle_session_timeout: millis("idle_session")
+                        .filter(|n| *n > 0)
+                        .map(std::time::Duration::from_millis),
+                    yield_grace: millis("yield_grace")
+                        .map(std::time::Duration::from_millis)
+                        .unwrap_or(jed::DEFAULT_YIELD_GRACE),
+                    shutdown_grace: millis("shutdown_grace")
+                        .map(std::time::Duration::from_millis)
+                        .unwrap_or(jed::DEFAULT_SHUTDOWN_GRACE),
+                    max_connections: if max_connections == 0 {
+                        jed::Limit::Unlimited
+                    } else {
+                        jed::Limit::At(max_connections as u64)
+                    },
                     ownership,
                     credential,
                     synchronous,
@@ -158,13 +170,24 @@ fn run() -> Result<(), EngineError> {
             path,
             OpenOptions {
                 locking,
-                file_lock_timeout_ms: timeout,
-                idle_in_transaction_timeout_ms: idle,
+                file_lock_timeout: std::time::Duration::from_millis(timeout),
+                idle_in_transaction_timeout: (idle > 0)
+                    .then(|| std::time::Duration::from_millis(idle)),
                 read_only: action == "open-read-only",
-                idle_session_timeout_ms: millis("idle_session"),
-                yield_grace_ms: millis("yield_grace"),
-                shutdown_grace_ms: millis("shutdown_grace"),
-                max_connections,
+                idle_session_timeout: millis("idle_session")
+                    .filter(|n| *n > 0)
+                    .map(std::time::Duration::from_millis),
+                yield_grace: millis("yield_grace")
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(jed::DEFAULT_YIELD_GRACE),
+                shutdown_grace: millis("shutdown_grace")
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(jed::DEFAULT_SHUTDOWN_GRACE),
+                max_connections: if max_connections == 0 {
+                    jed::Limit::Unlimited
+                } else {
+                    jed::Limit::At(max_connections as u64)
+                },
                 ownership,
                 credential,
                 synchronous,
@@ -213,9 +236,15 @@ fn run() -> Result<(), EngineError> {
                 Ok(String::new())
             }
             "WRITE_OPEN" => {
-                let mut session = database.session(SessionOptions::default());
-                session.set_lock_timeout_ms(argument.parse().unwrap_or(0));
-                match session.begin(true) {
+                let mut session = database.session(SessionOptions::default()).unwrap();
+                session.set_lock_timeout(
+                    argument
+                        .parse()
+                        .ok()
+                        .filter(|ms| *ms > 0)
+                        .map(std::time::Duration::from_millis),
+                )?;
+                match session.execute("BEGIN READ WRITE", &[]).map(|_| ()) {
                     Ok(()) => {
                         writer = Some(session);
                         Ok(String::new())
@@ -270,7 +299,13 @@ fn run() -> Result<(), EngineError> {
                 )
                 .map(|_| String::new()),
             "MAX_STORAGE_BYTES" => database
-                .set_max_storage_bytes("main", argument.parse().expect("MAX_STORAGE_BYTES bytes"))
+                .set_max_storage_bytes(
+                    "main",
+                    match argument.parse().expect("MAX_STORAGE_BYTES bytes") {
+                        0 => jed::Limit::Unlimited,
+                        n => jed::Limit::At(n),
+                    },
+                )
                 .map(|_| String::new()),
             "STORAGE_BYTES" => database
                 .storage_bytes("main")
@@ -329,7 +364,7 @@ fn run() -> Result<(), EngineError> {
                 let mut session = database.session(SessionOptions {
                     commit_durability: jed::CommitDurability::Local,
                     ..SessionOptions::default()
-                });
+                })?;
                 let result = session.execute(&sql, &[]).map(|_| String::new());
                 session.close();
                 result
@@ -392,7 +427,7 @@ fn owner_idle(root: &std::path::Path) -> Result<(), EngineError> {
                     OpenOptions {
                         locking: Locking::Auto,
                         skip_fsync: true,
-                        file_lock_timeout_ms: 5000,
+                        file_lock_timeout: std::time::Duration::from_millis(5000),
                         environment: environment.clone(),
                         ..OpenOptions::default()
                     },
@@ -464,8 +499,7 @@ fn timed(database: &mut Database, command: &str, argument: &str) -> Result<Strin
         "TIME_LOOKUPS" => {
             let stmt = database.prepare("SELECT v FROM bench_ps WHERE id = $1")?;
             for k in 0..n {
-                let mut rows_out =
-                    database.query_prepared(&stmt, &[Value::Int(k * 7919 % rows + 1)])?;
+                let mut rows_out = database.query(&stmt, &[Value::Int(k * 7919 % rows + 1)])?;
                 for row in rows_out.by_ref() {
                     let row = row?;
                     checksum += int(&row[0]);
@@ -484,7 +518,7 @@ fn timed(database: &mut Database, command: &str, argument: &str) -> Result<Strin
         _ => {
             let stmt = database.prepare("UPDATE bench_ps SET v = v + 1 WHERE id = $1")?;
             for k in 0..n {
-                database.execute_prepared(&stmt, &[Value::Int(k * 7919 % rows + 1)])?;
+                database.execute(&stmt, &[Value::Int(k * 7919 % rows + 1)])?;
             }
         }
     }
@@ -553,7 +587,7 @@ fn reply_ok(value: &str) {
 }
 
 fn reply_error(error: &EngineError) {
-    println!("ERR\t{}\t{}", error.code(), hex(error.message.as_bytes()));
+    println!("ERR\t{}\t{}", error.code(), hex(error.message().as_bytes()));
     io::stdout().flush().expect("flush actor error");
 }
 

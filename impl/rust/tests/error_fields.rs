@@ -14,10 +14,11 @@ fn db_with(sql: &[&str]) -> Session {
 fn db_in(opts: MemoryOptions, sql: &[&str]) -> Session {
     let mut db = Database::create_memory(opts)
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in sql {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -37,11 +38,11 @@ fn unique_violation_primary_key() {
     ]);
     let e = err(&mut db, "INSERT INTO t VALUES (1)");
     assert_eq!(e.code(), "23505");
-    assert_eq!(e.constraint_name.as_deref(), Some("t_pkey"));
-    assert_eq!(e.table_name.as_deref(), Some("t"));
-    assert_eq!(e.column_name, None);
+    assert_eq!(e.constraint_name(), Some("t_pkey"));
+    assert_eq!(e.table_name(), Some("t"));
+    assert_eq!(e.column_name(), None);
     assert_eq!(
-        e.message,
+        e.message(),
         "duplicate key value violates unique constraint: t_pkey"
     );
 }
@@ -56,8 +57,8 @@ fn unique_violation_secondary_index() {
     ]);
     let e = err(&mut db, "INSERT INTO t VALUES (2, 'a')");
     assert_eq!(e.code(), "23505");
-    assert_eq!(e.constraint_name.as_deref(), Some("t_email_key"));
-    assert_eq!(e.table_name.as_deref(), Some("t"));
+    assert_eq!(e.constraint_name(), Some("t_email_key"));
+    assert_eq!(e.table_name(), Some("t"));
 }
 
 /// 23514 reports the CHECK constraint + the relation.
@@ -67,8 +68,8 @@ fn check_violation() {
         db_with(&["CREATE TABLE t (id i32 PRIMARY KEY, n i32 CONSTRAINT n_pos CHECK (n > 0))"]);
     let e = err(&mut db, "INSERT INTO t VALUES (1, -1)");
     assert_eq!(e.code(), "23514");
-    assert_eq!(e.constraint_name.as_deref(), Some("n_pos"));
-    assert_eq!(e.table_name.as_deref(), Some("t"));
+    assert_eq!(e.constraint_name(), Some("n_pos"));
+    assert_eq!(e.table_name(), Some("t"));
 }
 
 /// 23503 (child side) reports the FK constraint + the written table.
@@ -80,8 +81,8 @@ fn foreign_key_violation_insert() {
     ]);
     let e = err(&mut db, "INSERT INTO c VALUES (1, 99)");
     assert_eq!(e.code(), "23503");
-    assert_eq!(e.constraint_name.as_deref(), Some("c_pid_fk"));
-    assert_eq!(e.table_name.as_deref(), Some("c"));
+    assert_eq!(e.constraint_name(), Some("c_pid_fk"));
+    assert_eq!(e.table_name(), Some("c"));
 }
 
 /// 23503 (parent side) reports the FK constraint + the modified (parent) table.
@@ -95,8 +96,8 @@ fn foreign_key_violation_delete() {
     ]);
     let e = err(&mut db, "DELETE FROM p WHERE id = 1");
     assert_eq!(e.code(), "23503");
-    assert_eq!(e.constraint_name.as_deref(), Some("c_pid_fk"));
-    assert_eq!(e.table_name.as_deref(), Some("p"));
+    assert_eq!(e.constraint_name(), Some("c_pid_fk"));
+    assert_eq!(e.table_name(), Some("p"));
 }
 
 /// 23P01 reports the EXCLUDE constraint (its backing GiST index name) + the table.
@@ -109,8 +110,8 @@ fn exclusion_violation() {
     ]);
     let e = err(&mut db, "INSERT INTO t VALUES (2, '[3,8)')");
     assert_eq!(e.code(), "23P01");
-    assert_eq!(e.constraint_name.as_deref(), Some("t_r_excl"));
-    assert_eq!(e.table_name.as_deref(), Some("t"));
+    assert_eq!(e.constraint_name(), Some("t_r_excl"));
+    assert_eq!(e.table_name(), Some("t"));
 }
 
 /// 23502 reports the column (unnamed constraint, as in PostgreSQL); the table is stamped at
@@ -120,9 +121,9 @@ fn not_null_violation() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY, n i32 NOT NULL)"]);
     let e = err(&mut db, "INSERT INTO t VALUES (1, NULL)");
     assert_eq!(e.code(), "23502");
-    assert_eq!(e.column_name.as_deref(), Some("n"));
-    assert_eq!(e.table_name.as_deref(), Some("t"));
-    assert_eq!(e.constraint_name, None);
+    assert_eq!(e.column_name(), Some("n"));
+    assert_eq!(e.table_name(), Some("t"));
+    assert_eq!(e.constraint_name(), None);
 }
 
 /// 22003 (integer overflow on column store) reports the data type + the table.
@@ -131,8 +132,8 @@ fn numeric_value_out_of_range() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY, n i16)"]);
     let e = err(&mut db, "INSERT INTO t VALUES (1, 99999)");
     assert_eq!(e.code(), "22003");
-    assert_eq!(e.data_type_name.as_deref(), Some("i16"));
-    assert_eq!(e.table_name.as_deref(), Some("t"));
+    assert_eq!(e.data_type_name(), Some("i16"));
+    assert_eq!(e.table_name(), Some("t"));
 }
 
 /// 22001 (varchar length) reports the type + the column.
@@ -141,9 +142,9 @@ fn string_data_right_truncation() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY, s varchar(3))"]);
     let e = err(&mut db, "INSERT INTO t VALUES (1, 'abcd')");
     assert_eq!(e.code(), "22001");
-    assert_eq!(e.data_type_name.as_deref(), Some("varchar(3)"));
-    assert_eq!(e.column_name.as_deref(), Some("s"));
-    assert_eq!(e.table_name.as_deref(), Some("t"));
+    assert_eq!(e.data_type_name(), Some("varchar(3)"));
+    assert_eq!(e.column_name(), Some("s"));
+    assert_eq!(e.table_name(), Some("t"));
 }
 
 /// A non-constraint error leaves every structured field unset.
@@ -151,12 +152,12 @@ fn string_data_right_truncation() {
 fn unrelated_error_has_no_fields() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY)"]);
     let e = err(&mut db, "SELECT nonesuch FROM t");
-    assert_eq!(e.constraint_name, None);
-    assert_eq!(e.table_name, None);
-    assert_eq!(e.column_name, None);
-    assert_eq!(e.data_type_name, None);
-    assert_eq!(e.detail, None);
-    assert_eq!(e.hint, None);
+    assert_eq!(e.constraint_name(), None);
+    assert_eq!(e.table_name(), None);
+    assert_eq!(e.column_name(), None);
+    assert_eq!(e.data_type_name(), None);
+    assert_eq!(e.detail(), None);
+    assert_eq!(e.hint(), None);
 }
 
 /// A prepared statement resolves at execute; its name errors still point into the prepared text
@@ -165,11 +166,11 @@ fn unrelated_error_has_no_fields() {
 fn prepared_statement_error_has_position() {
     let mut db = db_with(&["CREATE TABLE t (name i32)"]);
     let stmt = db.prepare("SELECT 1, nme FROM t").unwrap();
-    let e = db.execute_prepared(&stmt, &[]).unwrap_err();
+    let e = db.execute(&stmt, &[]).unwrap_err();
     assert_eq!(e.code(), "42703");
-    assert_eq!(e.position, Some(11));
+    assert_eq!(e.position(), Some(11));
     assert_eq!(
-        e.hint.as_deref(),
+        e.hint(),
         Some("Perhaps you meant to reference the column \"t.name\".")
     );
 }
@@ -181,13 +182,13 @@ fn position_absent_off_the_named_paths() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY)"]);
     let e = err(&mut db, "SELECT 1 / 0");
     assert_eq!(
-        (e.code(), e.position, e.hint.clone()),
+        (e.code(), e.position(), e.hint().clone()),
         ("22012", None, None)
     );
     let e = jed::parser::parse_expression("'abc").unwrap_err();
-    assert_eq!((e.code(), e.position), ("42601", None));
+    assert_eq!((e.code(), e.position()), ("42601", None));
     let e = jed::parser::parse_expression("a +").unwrap_err();
-    assert_eq!((e.code(), e.position), ("42601", None));
+    assert_eq!((e.code(), e.position()), ("42601", None));
 }
 
 /// One case of the shared Detail fixture (spec/errors/detail_cases.txt).
@@ -294,17 +295,22 @@ fn detail_shared_cases() {
             Ok(_) => failures.push(format!("{}: expected {} but succeeded", c.name, c.code)),
             Err(e) => {
                 if let Some(m) = &c.message
-                    && &e.message != m
+                    && &e.message() != m
                 {
-                    failures.push(format!("{}: message {:?}, want {:?}", c.name, e.message, m));
+                    failures.push(format!(
+                        "{}: message {:?}, want {:?}",
+                        c.name,
+                        e.message(),
+                        m
+                    ));
                 }
-                if e.code() != c.code || e.detail != c.detail {
+                if e.code() != c.code || e.detail() != c.detail.as_deref() {
                     failures.push(format!(
                         "{}: got {} {:?} ({}), want {} {:?}",
                         c.name,
                         e.code(),
-                        e.detail,
-                        e.message,
+                        e.detail(),
+                        e.message(),
                         c.code,
                         c.detail
                     ));
@@ -413,10 +419,10 @@ fn position_hint_shared_cases() {
                 .attach(name, jed::AttachSource::memory(), false)
                 .expect("attach");
         }
-        let mut db = handle.session(SessionOptions::default());
+        let mut db = handle.session(SessionOptions::default()).unwrap();
         for s in &c.setup {
             db.query_outcome(s, &[])
-                .unwrap_or_else(|e| panic!("{}: setup {s:?}: {}", c.name, e.message));
+                .unwrap_or_else(|e| panic!("{}: setup {s:?}: {}", c.name, e.message()));
         }
         let result = if c.script {
             db.execute_script(&c.run).map(|_| ())
@@ -427,20 +433,20 @@ fn position_hint_shared_cases() {
             Ok(()) => failures.push(format!("{}: expected {} but succeeded", c.name, c.code)),
             Err(e) => {
                 if e.code() != c.code
-                    || e.position != c.position
-                    || e.hint != c.hint
-                    || e.detail != c.detail
-                    || e.database_name != c.database
+                    || e.position() != c.position
+                    || e.hint() != c.hint.as_deref()
+                    || e.detail() != c.detail.as_deref()
+                    || e.database_name() != c.database.as_deref()
                 {
                     failures.push(format!(
                         "{}: got {} {:?} {:?} {:?} {:?} ({}), want {} {:?} {:?} {:?} {:?}",
                         c.name,
                         e.code(),
-                        e.position,
-                        e.hint,
-                        e.detail,
-                        e.database_name,
-                        e.message,
+                        e.position(),
+                        e.hint(),
+                        e.detail(),
+                        e.database_name(),
+                        e.message(),
                         c.code,
                         c.position,
                         c.hint,
@@ -538,14 +544,9 @@ fn float_overflow_data_types() {
     ];
     for &(name, sql, data_type) in cases {
         let handle = Database::create_memory(MemoryOptions::default()).unwrap();
-        let mut db = handle.session(SessionOptions::default());
+        let mut db = handle.session(SessionOptions::default()).unwrap();
         let e = db.execute(sql, &[]).expect_err(name);
-        assert_eq!(e.code(), "22003", "{name}: {}", e.message);
-        assert_eq!(
-            e.data_type_name.as_deref(),
-            data_type,
-            "{name}: {}",
-            e.message
-        );
+        assert_eq!(e.code(), "22003", "{name}: {}", e.message());
+        assert_eq!(e.data_type_name(), data_type, "{name}: {}", e.message());
     }
 }

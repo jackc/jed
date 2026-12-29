@@ -93,12 +93,13 @@ fn session(env: Environment, opts: SessionOptions) -> Session {
     })
     .unwrap()
     .session(opts)
+    .unwrap()
 }
 
 fn joined(s: &mut Session, sql: &str) -> String {
     match s
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -172,12 +173,9 @@ fn host_set_cancel_between_rows() {
     *counts.token.lock().unwrap() = Some(token.clone());
     counts.cancel_at.store(5, Ordering::SeqCst);
     let mut s = session(counting_env(&counts), SessionOptions::default());
+    s.set_cancellation(Some(token.clone()));
     let err = s
-        .execute_cancelable(
-            "CREATE TABLE sink AS SELECT * FROM count_up(1000000)",
-            &[],
-            &token,
-        )
+        .execute("CREATE TABLE sink AS SELECT * FROM count_up(1000000)", &[])
         .expect_err("a cancelled statement fails");
     assert_eq!(err.code(), "57014");
     assert_eq!(counts.take(), (5, 1), "next and close calls");
@@ -191,7 +189,7 @@ fn host_set_buffered_rows_charge_memory() {
     let mut s = session(
         counting_env(&counts),
         SessionOptions {
-            max_query_memory_bytes: 4096,
+            max_query_memory_bytes: crate::Limit::At(4096),
             ..Default::default()
         },
     );
@@ -206,7 +204,7 @@ fn host_set_buffered_rows_charge_memory() {
     assert_eq!(counts.take().1, 1, "buffered: close calls");
     let mut n = 0;
     for row in s.query("SELECT * FROM count_up(100000)", &[]).unwrap() {
-        row.unwrap_or_else(|e| panic!("streamed: {}", e.message));
+        row.unwrap_or_else(|e| panic!("streamed: {}", e.message()));
         n += 1;
     }
     assert_eq!(n, 100000, "streamed rows");

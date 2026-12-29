@@ -11,7 +11,7 @@ fn main() -> jed::Result<()> {
         default_privileges: PrivilegeSet::EMPTY.with(Privilege::Select),
         allow_ddl: false,
         ..SessionOptions::default()
-    });
+    })?;
     untrusted.execute("SELECT title FROM issues", &[])?; // ok
     let denied = untrusted.execute("DELETE FROM issues", &[]);
     assert_eq!(denied.unwrap_err().code(), "42501"); // permission denied for table issues
@@ -19,9 +19,12 @@ fn main() -> jed::Result<()> {
 
     // grant/revoke adjust one object at a time on a session's envelope, and revoke always wins. Revoke
     // EXECUTE on a volatile function to pin a session's determinism — calls to it then fail 42501.
-    let mut locked = db.session(SessionOptions::default());
+    let mut locked = db.session(SessionOptions::default())?;
     locked.revoke(PrivilegeSet::EMPTY.with(Privilege::Execute), "uuidv4");
-    assert_eq!(locked.execute("SELECT uuidv4()", &[]).unwrap_err().code(), "42501");
+    assert_eq!(
+        locked.execute("SELECT uuidv4()", &[]).unwrap_err().code(),
+        "42501"
+    );
     locked.close();
 
     Ok(())

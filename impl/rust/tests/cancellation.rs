@@ -45,12 +45,24 @@ fn cancel_before_run_aborts_at_boundary() {
     token.cancel();
 
     let err = db
-        .execute_cancelable("INSERT INTO t VALUES (1)", &[], &token)
+        .session(jed::SessionOptions {
+            cancel: Some(token.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .execute("INSERT INTO t VALUES (1)", &[])
         .expect_err("a cancelled token must abort the insert");
     assert_eq!(err.code(), "57014");
 
     // `Rows` is not `Debug`, so match rather than `expect_err` to pull out the error.
-    let err = match db.query_cancelable("SELECT id FROM t", &[], &token) {
+    let err = match db
+        .session(jed::SessionOptions {
+            cancel: Some(token.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .query("SELECT id FROM t", &[])
+    {
         Err(e) => e,
         Ok(_) => panic!("a cancelled token must abort the query"),
     };
@@ -79,7 +91,12 @@ fn armed_but_not_cancelled_completes() {
 
     let token = CancellationToken::new(); // never cancelled
     let rows = db
-        .query_cancelable("SELECT id FROM t", &[], &token)
+        .session(jed::SessionOptions {
+            cancel: Some(token.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .query("SELECT id FROM t", &[])
         .unwrap();
     assert_eq!(
         rows.map(|r| r.unwrap()).count(),
@@ -100,12 +117,12 @@ fn cancel_in_transaction_rolls_back() {
         .unwrap();
 
     let token = CancellationToken::new();
-    token.cancel();
-
-    let mut session = db.session(SessionOptions::default());
+    let mut session = db.session(SessionOptions::default()).unwrap();
+    session.set_cancellation(Some(token.clone()));
     let res = session.update(|tx| {
+        token.cancel();
         let err = tx
-            .execute_cancelable("INSERT INTO t VALUES (1)", &[], &token)
+            .execute("INSERT INTO t VALUES (1)", &[])
             .expect_err("a cancelled token aborts the statement");
         assert_eq!(err.code(), "57014");
         Err::<(), _>(err) // surface it so update() rolls the block back
@@ -136,8 +153,9 @@ fn cancellation_batches_and_cost_limits() {
         "SELECT v, count(*) FROM t GROUP BY v",
     ] {
         let token = CancellationToken::new();
-        let mut session = db.session(SessionOptions::default());
-        let mut rows = session.query_cancelable(sql, &[], &token).unwrap();
+        let mut session = db.session(SessionOptions::default()).unwrap();
+        session.set_cancellation(Some(token.clone()));
+        let mut rows = session.query(sql, &[]).unwrap();
         token.cancel(); // Query returned; cancellation must reach the batch scan before it does work.
         let err = rows.next().expect("the cancellation").unwrap_err();
         assert_eq!(err.code(), "57014");
@@ -150,16 +168,17 @@ fn cancellation_batches_and_cost_limits() {
         for limit in [0, 1, 2] {
             let mut expected = None;
             for enabled in [false, true] {
-                let mut s = db.session(SessionOptions::default());
+                let mut s = db.session(SessionOptions::default()).unwrap();
                 if limit == 1 {
-                    s.set_max_cost(50);
+                    s.set_max_cost(crate::Limit::At(50)).unwrap();
                 }
                 if limit == 2 {
-                    s.set_lifetime_max_cost(50);
+                    s.set_lifetime_max_cost(crate::Limit::At(50)).unwrap();
                 }
                 let token = CancellationToken::new();
                 let mut rows = if enabled {
-                    s.query_cancelable(sql, &[], &token)
+                    s.set_cancellation(Some(token.clone()));
+                    s.query(sql, &[])
                 } else {
                     s.query(sql, &[])
                 }
@@ -196,13 +215,13 @@ fn cancel_during_next_with_executor_barrier() {
             "cancel_gate",
             vec![ScalarType::Int32],
             ScalarType::Int32,
-            Box::new(move |_ctx, args| {
+            move |_ctx, args| {
                 if first.swap(false, Ordering::Relaxed) {
                     g.wait();
                     g.wait();
                 }
                 Ok(args[0].clone())
-            }),
+            },
         ))
         .unwrap()
         .build();
@@ -216,11 +235,12 @@ fn cancel_during_next_with_executor_barrier() {
     db.execute("INSERT INTO t VALUES (1),(2),(3)", &[]).unwrap();
     let token = CancellationToken::new();
     let mut rows = db
-        .query_cancelable(
-            "SELECT sum(id) FROM t WHERE cancel_gate(id) > 0",
-            &[],
-            &token,
-        )
+        .session(jed::SessionOptions {
+            cancel: Some(token.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .query("SELECT sum(id) FROM t WHERE cancel_gate(id) > 0", &[])
         .unwrap();
     let worker = std::thread::spawn(move || {
         gate.wait();

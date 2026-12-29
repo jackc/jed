@@ -63,7 +63,7 @@ fn open_copy_in(
 fn opts(level: IntegrityLevel, max_findings: u32) -> IntegrityCheckOptions {
     IntegrityCheckOptions {
         level,
-        max_findings,
+        max_findings: crate::Limit::effective((max_findings) as u64),
         constraints: false,
         cancel: None,
     }
@@ -515,8 +515,9 @@ fn create_file(path: &Path) -> Database {
 
 fn run(db: &Database, sql: &str) {
     db.session(SessionOptions::default())
+        .unwrap()
         .execute(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 fn populate(db: &Database) {
@@ -615,8 +616,8 @@ fn runs_beside_an_open_writer() {
     let path = tmp("integrity_writer.jed");
     let db = create_file(&path);
     populate(&db);
-    let mut writer = db.session(SessionOptions::default());
-    writer.begin(true).unwrap();
+    let mut writer = db.session(SessionOptions::default()).unwrap();
+    writer.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     writer
         .execute(
             "INSERT INTO t SELECT g, g, 'w' FROM generate_series(1000, 1100) g",
@@ -940,11 +941,13 @@ fn deferred_interior_ruby_histories() {
     };
     let cell = |db: &Database, sql: &str| -> Vec<jed::Value> {
         db.session(SessionOptions::default())
+            .unwrap()
             .query(sql, &[])
             .unwrap_or_else(|e| panic!("{sql}: {e}"))
             .map(|r| r.unwrap())
             .next()
             .unwrap_or_else(|| panic!("{sql}: no row"))
+            .into_values()
     };
     for (name, want, rows) in cases {
         let file = format!("cow_deferred_{name}.jed");
@@ -1009,7 +1012,7 @@ fn live_stamp_window() {
             page_size: 256,
             open: OpenOptions {
                 synchronous: jed::Synchronous::Off,
-                flush_interval_ms: 0,
+                flush_interval: None,
                 ..Default::default()
             },
             ..Default::default()

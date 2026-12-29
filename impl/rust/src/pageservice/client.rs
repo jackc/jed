@@ -278,7 +278,7 @@ pub(crate) fn connect(
             conn.close();
             Connect::Refused(violation("unexpected reply to hello"))
         }
-        Err(e) if e.state == SqlState::ConnectionFailure => {
+        Err(e) if e.state() == SqlState::ConnectionFailure => {
             conn.close();
             Connect::Retry
         }
@@ -804,7 +804,7 @@ impl PsConnection {
                 }))
             });
             let reply = match reply {
-                Err(e) if e.state == SqlState::IdleInTransactionSessionTimeout => {
+                Err(e) if e.state() == SqlState::IdleInTransactionSessionTimeout => {
                     self.write_revoked(named.get());
                     return Err(e);
                 }
@@ -948,7 +948,7 @@ impl PsConnection {
         match self.await_reply(receiver) {
             Ok(Message::Committed(done)) if done.txid == m.txid => Ok(()),
             Ok(_) => Err(violation("unexpected reply to commit_end")),
-            Err(e) if e.state == SqlState::ConnectionFailure => {
+            Err(e) if e.state() == SqlState::ConnectionFailure => {
                 *self.lost_commit.lock().expect("lost-commit lock poisoned") =
                     Some((m.txid, digest));
                 Err(e)

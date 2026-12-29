@@ -11,10 +11,11 @@ use jed::{Database, MemoryOptions, Session, SessionOptions};
 fn db_with(sql: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in sql {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -88,7 +89,8 @@ fn uniqueness_is_the_whole_tuple() {
 fn ddl_errors_match_postgres_and_narrowings() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         err_code(&mut db, "CREATE TABLE t (a i32, PRIMARY KEY (a, nosuch))"),
         "42703"
@@ -235,7 +237,8 @@ fn round_trips_through_the_on_disk_image() {
     let image = db.to_image(256, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
 
     let t = loaded.table("t").unwrap();
     assert_eq!(t.pk_indices(), vec![0, 1]);

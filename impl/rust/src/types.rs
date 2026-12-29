@@ -19,10 +19,15 @@
 /// comparators), never these, so the panic is an internal-invariant guard.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ScalarType {
+    /// Signed 16-bit integer.
     Int16,
+    /// Signed 32-bit integer.
     Int32,
+    /// Signed 64-bit integer.
     Int64,
+    /// Variable-length text.
     Text,
+    /// Boolean.
     Bool,
     /// Exact base-10 `decimal` / `numeric` (spec/design/decimal.md). Variable-width and
     /// non-integer; the per-column typmod (precision/scale) lives on the `Column`, not here.

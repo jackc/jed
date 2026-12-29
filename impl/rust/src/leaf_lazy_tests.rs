@@ -39,7 +39,7 @@ fn lazy_workload(lazy: bool) -> (String, Vec<u8>) {
         },
     )
     .unwrap();
-    let mut sess = db.session(SessionOptions::default());
+    let mut sess = db.session(SessionOptions::default()).unwrap();
     let mut out = String::new();
 
     macro_rules! exec {
@@ -72,7 +72,7 @@ fn lazy_workload(lazy: bool) -> (String, Vec<u8>) {
             drop(sess);
             db.close().unwrap();
             db = Database::open_with_options(&path, open_options()).unwrap();
-            sess = db.session(SessionOptions::default());
+            sess = db.session(SessionOptions::default()).unwrap();
         }};
     }
 
@@ -367,7 +367,7 @@ fn root_workload(lazy: bool) -> (String, Vec<u8>) {
         },
     )
     .unwrap();
-    let mut sess = db.session(SessionOptions::default());
+    let mut sess = db.session(SessionOptions::default()).unwrap();
     let mut out = String::new();
 
     macro_rules! exec {
@@ -400,7 +400,7 @@ fn root_workload(lazy: bool) -> (String, Vec<u8>) {
             drop(sess);
             db.close().unwrap();
             db = Database::open_with_options(&path, open_options()).unwrap();
-            sess = db.session(SessionOptions::default());
+            sess = db.session(SessionOptions::default()).unwrap();
         }};
     }
 
@@ -483,7 +483,7 @@ fn lazy_root_leaves_match_eager_root_leaves() {
 fn shrink_workload(lazy: bool) -> String {
     leaf_lazy::set(lazy);
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut sess = db.session(SessionOptions::default());
+    let mut sess = db.session(SessionOptions::default()).unwrap();
     let mut out = String::new();
 
     macro_rules! exec {
@@ -583,7 +583,7 @@ fn exceptions_workload(lazy: bool, exceptions: bool) -> (String, Vec<u8>) {
         },
     )
     .unwrap();
-    let mut sess = db.session(SessionOptions::default());
+    let mut sess = db.session(SessionOptions::default()).unwrap();
     let mut out = String::new();
 
     macro_rules! exec {
@@ -616,7 +616,7 @@ fn exceptions_workload(lazy: bool, exceptions: bool) -> (String, Vec<u8>) {
             drop(sess);
             db.close().unwrap();
             db = Database::open_with_options(&path, open_options()).unwrap();
-            sess = db.session(SessionOptions::default());
+            sess = db.session(SessionOptions::default()).unwrap();
         }};
     }
 

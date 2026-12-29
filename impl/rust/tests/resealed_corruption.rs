@@ -168,7 +168,7 @@ fn run_case(image: &[u8], stmts: &[String], env: &jed::Environment) {
     let Ok(db) = Database::from_image(image, env.clone()) else {
         return;
     };
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in stmts {
         if let Ok(mut rows) = s.query(sql, &[]) {
             for row in rows.by_ref() {

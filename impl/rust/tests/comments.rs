@@ -8,7 +8,8 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn setup() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32, s text)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (1, 10, '--x /*y*/')", &[])

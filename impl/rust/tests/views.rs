@@ -15,17 +15,18 @@ fn mem() -> Session {
     Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
+        .unwrap()
 }
 
 fn exec(s: &mut Session, sql: &str) {
     s.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match s
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         other => panic!("expected rows from {sql:?}, got {other:?}"),
@@ -41,9 +42,9 @@ fn code(s: &mut Session, sql: &str) -> String {
 
 fn drain(s: &mut Session, stmt: &jed::PreparedStatement) -> Vec<Vec<Value>> {
     let mut out = Vec::new();
-    let mut r = s.query_prepared(stmt, &[]).unwrap();
+    let mut r = s.query(stmt, &[]).unwrap();
     for row in &mut r {
-        out.push(row.unwrap());
+        out.push(row.unwrap().into_values());
     }
     out
 }
@@ -73,9 +74,7 @@ fn prepared_view_query_never_serves_a_stale_plan() {
 
     exec(&mut s, "DROP VIEW v");
     assert_eq!(
-        s.query_prepared(&stmt, &[])
-            .err()
-            .map(|e| e.code().to_string()),
+        s.query(&stmt, &[]).err().map(|e| e.code().to_string()),
         Some("42P01".to_string())
     );
 }
@@ -104,9 +103,7 @@ fn prepared_view_query_follows_replace_and_rename() {
 
     exec(&mut s, "ALTER VIEW v RENAME TO v2");
     assert_eq!(
-        s.query_prepared(&direct, &[])
-            .err()
-            .map(|e| e.code().to_string()),
+        s.query(&direct, &[]).err().map(|e| e.code().to_string()),
         Some("42P01".to_string())
     );
     assert_eq!(drain(&mut s, &through), vec![vec![Value::Int(20)]]);
@@ -124,8 +121,8 @@ fn prepared_view_query_follows_replace_and_rename() {
 #[test]
 fn prepared_view_write_routing_follows_snapshot() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions::default());
-    let mut other = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    let mut other = db.session(SessionOptions::default()).unwrap();
     exec(&mut s, "CREATE SEQUENCE seq");
     exec(&mut s, "CREATE VIEW v AS SELECT 41::i64 AS n");
     exec(&mut s, "CREATE VIEW w AS SELECT n FROM v");
@@ -140,9 +137,7 @@ fn prepared_view_write_routing_follows_snapshot() {
     exec(&mut s, "ROLLBACK");
     exec(&mut s, "BEGIN READ ONLY");
     assert_eq!(
-        s.query_prepared(&stmt, &[])
-            .err()
-            .map(|e| e.code().to_string()),
+        s.query(&stmt, &[]).err().map(|e| e.code().to_string()),
         Some("25006".to_string())
     );
     exec(&mut s, "ROLLBACK");
@@ -167,6 +162,7 @@ fn query_lane_sees_a_nextval_view_as_a_write() {
     let first: Vec<Vec<Value>> = s
         .query("SELECT n FROM vs", &[])
         .unwrap()
+        .map(|r| r.map(jed::Row::into_values))
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(first, vec![vec![Value::Int(1)]]);
@@ -174,6 +170,7 @@ fn query_lane_sees_a_nextval_view_as_a_write() {
     let second: Vec<Vec<Value>> = s
         .query("SELECT n FROM vvs", &[])
         .unwrap()
+        .map(|r| r.map(jed::Row::into_values))
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(second, vec![vec![Value::Int(2)]]);
@@ -217,7 +214,7 @@ fn views_survive_commit_and_reopen() {
     let path = dir.join("views.jed");
     {
         let db = Database::create(path.clone(), CreateOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         exec(&mut s, "CREATE TABLE t (a i32 PRIMARY KEY, b text)");
         exec(&mut s, "INSERT INTO t VALUES (1, 'x'), (2, 'y')");
         exec(&mut s, "CREATE VIEW v AS SELECT * FROM t WHERE a > 1");
@@ -225,7 +222,7 @@ fn views_survive_commit_and_reopen() {
         exec(&mut s, "ALTER TABLE t RENAME TO t2");
     }
     let db = Database::open(&path).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     assert_eq!(
         rows(
             &mut s,
@@ -251,7 +248,7 @@ fn views_survive_commit_and_reopen() {
     db.compact("main").unwrap();
     db.close().unwrap();
     let db = Database::open(&path).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     assert_eq!(rows(&mut s, "SELECT k FROM w"), vec![vec![Value::Int(2)]]);
     drop(s);
     db.close().unwrap();

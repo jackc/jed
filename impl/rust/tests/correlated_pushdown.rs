@@ -14,7 +14,8 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn tables(n: i64) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE o (id i32 PRIMARY KEY, k i32)", &[])
         .unwrap();
     db.query_outcome("CREATE TABLE inr (id i32 PRIMARY KEY, v i32)", &[])

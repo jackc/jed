@@ -38,7 +38,8 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn array_to_text_is_explicit_only() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, label text)", &[])
         .unwrap();
     // Assignment context: an array value into a text column is a datatype mismatch, NOT a silent
@@ -64,7 +65,8 @@ fn array_to_text_is_explicit_only() {
 fn uuid_array_to_bytea_array_and_back() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // uuid[] → bytea[]: each element is its 16 raw bytes; bytea[] → uuid[] reverses it. PG has no
     // bytea⇄uuid cast at all (42846), so this whole round-trip is jed-only.
     let round = scalar(
@@ -88,7 +90,8 @@ fn uuid_array_to_bytea_array_and_back() {
 fn forbidden_element_pairs() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // (A scalar element pair with no cast is 42846, as PostgreSQL: suites/cast/missing_cast.test.)
     // A composite-element array cast is the deferred composite cast surface → 0A000.
     db.query_outcome("CREATE TYPE addr AS (street text, zip i32)", &[])
@@ -108,7 +111,8 @@ fn forbidden_element_pairs() {
 fn runtime_text_to_float_arrays() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (1, '{0.5,0.25,-1.5}')", &[])

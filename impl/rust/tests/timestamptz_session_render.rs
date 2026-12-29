@@ -15,6 +15,7 @@ fn mem() -> Session {
     Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
+        .unwrap()
 }
 
 fn one(db: &mut Session, sql: &str) -> Value {

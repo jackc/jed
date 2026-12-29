@@ -23,7 +23,7 @@ fn mem_db() -> Database {
 
 /// Mint a throwaway session to read a scalar count, so tests need no `&mut Database`.
 fn count(db: &Database, sql: &str) -> i64 {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.query_row(sql, (), |r| r.get::<i64>(0))
         .expect("query")
         .expect("one row")
@@ -33,12 +33,14 @@ fn count(db: &Database, sql: &str) -> i64 {
 /// (introspection.md §6); a host reads the schema through them, there is no host-API convenience.
 /// `ORDER BY name` (byte order == the old lowercased order for these lowercase names).
 fn table_names(db: &Database) -> Vec<String> {
-    let mut s = db.session(SessionOptions::default());
-    s.query_rows("SELECT name FROM jed_tables ORDER BY name", ())
-        .expect("query jed_tables")
-        .iter()
-        .map(|row| row.get::<String>(0).expect("read jed_tables.name"))
-        .collect()
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    s.query_map("SELECT name FROM jed_tables ORDER BY name", (), |row| {
+        Ok(row.clone())
+    })
+    .expect("query jed_tables")
+    .iter()
+    .map(|row| row.get::<String>(0).expect("read jed_tables.name"))
+    .collect()
 }
 
 // ───────────────────────────── loading ─────────────────────────────
@@ -237,6 +239,7 @@ fn status_reports_progress() {
 /// Run SQL on a throwaway session (outside the migrator).
 fn exec(db: &Database, sql: &str) {
     db.session(SessionOptions::default())
+        .unwrap()
         .execute_script(sql)
         .expect("execute_script");
 }

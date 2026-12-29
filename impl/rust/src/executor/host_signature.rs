@@ -542,7 +542,7 @@ pub(crate) fn resolve_host_signature(
         slots.push(sl);
     }
     let rule = parse_host_result(hosts, func, declared_result, &slots).map_err(|e| {
-        if e.state == SqlState::UndefinedObject {
+        if e.state() == SqlState::UndefinedObject {
             EngineError::new(
                 SqlState::UndefinedObject,
                 format!(

@@ -1001,13 +1001,13 @@ impl crate::extension::ExtensionRegistry {
         let rule = |d: &DeclaredType, what: &str| -> Result<GenResultRule> {
             let r = match crate::executor::parse_host_result(&self.hosts, name, d, &slots) {
                 Ok(r) => r,
-                Err(e) if e.state == SqlState::InvalidFunctionDefinition => {
+                Err(e) if e.state() == SqlState::InvalidFunctionDefinition => {
                     return Err(EngineError::new(
                         SqlState::InvalidFunctionDefinition,
                         format!("host aggregate {name}: cannot determine {what} data type"),
                     ));
                 }
-                Err(e) if e.state == SqlState::UndefinedObject => {
+                Err(e) if e.state() == SqlState::UndefinedObject => {
                     return Err(EngineError::new(
                         SqlState::UndefinedObject,
                         format!(
@@ -1936,5 +1936,13 @@ pub(crate) fn engine_aggregate_result_name(k: &crate::kernels_gen::EngineKernelR
         k.result.builtins[0].to_string()
     } else {
         k.result.polymorphic.to_string()
+    }
+}
+
+impl std::fmt::Debug for HostAggregate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostAggregate")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }

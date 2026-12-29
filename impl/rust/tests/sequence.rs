@@ -27,7 +27,7 @@ fn one_int(db: &mut Session, sql: &str) -> Option<i64> {
 fn err_code(db: &mut Session, sql: &str) -> String {
     db.query_outcome(sql, &[])
         .unwrap_err()
-        .state
+        .state()
         .code()
         .to_string()
 }
@@ -38,7 +38,8 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 fn nextval_rolls_back() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
     assert_eq!(one_int(&mut db, "SELECT nextval('s')"), Some(1)); // committed: last_value 1
 
@@ -63,7 +64,8 @@ fn nextval_rolls_back() {
 fn failed_statement_does_not_advance() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A two-value [1, 2] sequence (MINVALUE == MAXVALUE is rejected, matching PG — §15.2).
     db.query_outcome("CREATE SEQUENCE s MAXVALUE 2", &[])
         .unwrap();
@@ -81,7 +83,8 @@ fn failed_statement_does_not_advance() {
 fn nextval_in_read_only_is_25006() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
     one_int(&mut db, "SELECT nextval('s')"); // 1, defines the session value
 
@@ -101,7 +104,8 @@ fn nextval_in_read_only_is_25006() {
 fn currval_session_state() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
     assert_eq!(err_code(&mut db, "SELECT currval('s')"), "55000");
     one_int(&mut db, "SELECT nextval('s')");
@@ -118,7 +122,8 @@ fn currval_session_state() {
 fn setval_rolls_back() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s START 1", &[]).unwrap();
     assert_eq!(one_int(&mut db, "SELECT nextval('s')"), Some(1)); // committed last_value 1
 
@@ -135,7 +140,8 @@ fn setval_rolls_back() {
 fn alter_restart_rolls_back() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s START 10", &[]).unwrap();
     assert_eq!(one_int(&mut db, "SELECT nextval('s')"), Some(10));
 
@@ -157,7 +163,8 @@ fn alter_restart_rolls_back() {
 fn lastval_rolls_back() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE a START 100", &[])
         .unwrap();
     db.query_outcome("CREATE SEQUENCE b START 200", &[])
@@ -182,7 +189,8 @@ fn lastval_rolls_back() {
 fn alter_unsupported_actions_are_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
     assert_eq!(err_code(&mut db, "ALTER SEQUENCE s AS bigint"), "0A000");
     assert_eq!(err_code(&mut db, "ALTER SEQUENCE s OWNED BY t.c"), "0A000");
@@ -200,7 +208,8 @@ fn alter_unsupported_actions_are_0a000() {
 fn alter_options_roll_back() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s INCREMENT 1", &[])
         .unwrap();
     db.query_outcome("BEGIN", &[]).unwrap();
@@ -218,7 +227,8 @@ fn alter_options_roll_back() {
 fn setval_alter_in_read_only_is_25006() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
     one_int(&mut db, "SELECT nextval('s')"); // 1, defines session state
 
@@ -249,7 +259,8 @@ fn setval_alter_in_read_only_is_25006() {
 fn serial_desugars_to_owned_sequence() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome(
         "CREATE TABLE t (id serial PRIMARY KEY, b bigserial, s smallserial, v text)",
         &[],
@@ -282,7 +293,8 @@ fn serial_desugars_to_owned_sequence() {
 fn serial_not_null_and_explicit_override() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id serial PRIMARY KEY, v text)", &[])
         .unwrap();
     assert_eq!(
@@ -306,7 +318,8 @@ fn serial_not_null_and_explicit_override() {
 fn serial_with_explicit_default_is_42601() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         err_code(&mut db, "CREATE TABLE t (id serial DEFAULT 5)"),
         "42601"
@@ -318,7 +331,8 @@ fn serial_with_explicit_default_is_42601() {
 fn serial_seq_name_collision_resolves() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE t_id_seq", &[]).unwrap();
     db.query_outcome("CREATE TABLE t (id serial)", &[]).unwrap();
     // The pre-existing t_id_seq forced the owned sequence to t_id_seq1.
@@ -334,7 +348,8 @@ fn serial_seq_name_collision_resolves() {
 fn owned_sequence_drop_rules() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id serial PRIMARY KEY)", &[])
         .unwrap();
     // Cannot drop the owned sequence directly.
@@ -364,7 +379,8 @@ fn owned_link_survives_reopen() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         db.query_outcome("CREATE TABLE t (id serial PRIMARY KEY, v text)", &[])
             .unwrap();
         db.query_outcome("INSERT INTO t (v) VALUES ('a')", &[])
@@ -380,7 +396,8 @@ fn owned_link_survives_reopen() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         // The owner link round-tripped: still 2BP01 to drop the sequence directly.
         assert_eq!(err_code(&mut db, "DROP SEQUENCE t_id_seq"), "2BP01");
         // And DROP TABLE still auto-drops it.
@@ -396,7 +413,8 @@ fn owned_link_survives_reopen() {
 fn serial_is_not_a_castable_type() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // 42704 undefined_object (serial is not a real type outside CREATE TABLE).
     assert_eq!(err_code(&mut db, "SELECT 1::serial"), "42704");
 }
@@ -408,7 +426,8 @@ fn serial_is_not_a_castable_type() {
 fn dotted_sequence_name_text_is_invalid_name() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE b", &[]).unwrap();
     for sql in [
         "SELECT nextval('a.b')",
@@ -427,7 +446,8 @@ fn dotted_sequence_name_text_is_invalid_name() {
 fn serial_default_text_quotes_the_sequence_name() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let default_text = |db: &Session, table: &str| -> String {
         db.table(table).unwrap().columns[0]
             .default_expr
@@ -459,7 +479,8 @@ fn serial_default_text_quotes_the_sequence_name() {
 fn read_only_message_names_main_statement() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
@@ -499,9 +520,9 @@ fn read_only_message_names_main_statement() {
     ] {
         db.query_outcome("BEGIN READ ONLY", &[]).unwrap();
         let err = db.query_outcome(sql, &[]).unwrap_err();
-        assert_eq!(err.state.code(), "25006", "{sql}");
+        assert_eq!(err.state().code(), "25006", "{sql}");
         assert_eq!(
-            err.message,
+            err.message(),
             format!("cannot execute {kind} in a read-only transaction"),
             "{sql}"
         );

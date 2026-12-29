@@ -1,4 +1,4 @@
-use jed::{Database, EngineError, Environment, HostType, MemoryOptions, SqlState};
+use jed::{Database, Environment, Error, HostType, MemoryOptions, SqlState};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // email keeps an address as written but compares it case-insensitively: its key is the address
@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "example.com/email",
         |text: &str| {
             if !text.contains('@') {
-                return Err(EngineError::new(
+                return Err(Error::new(
                     SqlState::InvalidTextRepresentation,
                     format!("invalid email: {text}"),
                 ));
@@ -34,7 +34,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &[],
     )?;
     // The unique index compares keys, so a second spelling of the same address is a duplicate.
-    if let Err(e) = db.execute("INSERT INTO person_email VALUES (3, 'ada@example.COM')", &[]) {
+    if let Err(e) = db.execute(
+        "INSERT INTO person_email VALUES (3, 'ada@example.COM')",
+        &[],
+    ) {
         println!("{e}"); // 23505: duplicate key value violates unique constraint …
     }
 

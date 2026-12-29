@@ -2284,7 +2284,7 @@ fn project_field_star(
     let base_ty = match resolve(scope, base, None, agg, params) {
         Ok((_, ty)) => ty,
         // The base is no grouping key, but each field selection may be (`GROUP BY 1` at it).
-        Err(e) if e.state == SqlState::GroupingError && def.is_some() => {
+        Err(e) if e.state() == SqlState::GroupingError && def.is_some() => {
             for f in &def.expect("checked above").fields {
                 let sel = Expr::FieldAccess {
                     base: Box::new(base.clone()),
@@ -3186,12 +3186,12 @@ impl ExplainRender {
                 estimated_rows: est_rows,
                 estimated_cost: est_cost,
                 actual_cost: 0,
-                actual_rows: -1,
-                input_rows: -1,
-                rows_removed: -1,
-                loops: -1,
-                hash_build_rows: -1,
-                hash_probe_rows: -1,
+                actual_rows: None,
+                input_rows: None,
+                rows_removed: None,
+                loops: None,
+                hash_build_rows: None,
+                hash_probe_rows: None,
                 frame: self.frame_depth,
             });
             return;
@@ -7010,14 +7010,14 @@ fn prefix_node(sym: &str, (rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, Re
 #[inline(never)]
 fn locate_node_error(err: EngineError, e: &Expr) -> EngineError {
     let operator_error = matches!(
-        err.state,
+        err.state(),
         SqlState::UndefinedFunction | SqlState::DatatypeMismatch | SqlState::AmbiguousFunction
     );
     let mut operator_hint = None;
     let pos = match e {
         Expr::FuncCall { pos, .. }
             if matches!(
-                err.state,
+                err.state(),
                 SqlState::UndefinedFunction
                     | SqlState::AmbiguousFunction
                     | SqlState::WrongObjectType
@@ -7085,27 +7085,27 @@ fn locate_node_error(err: EngineError, e: &Expr) -> EngineError {
         // A cast's unknown target type points at the type name; a cast with no conversion for its
         // operand type at the `::` / `CAST` token (42846, as PostgreSQL; a 42804 of the operand's).
         Expr::Cast { type_pos, .. } | Expr::TypedLiteral { type_pos, .. }
-            if err.state == SqlState::UndefinedObject =>
+            if err.state() == SqlState::UndefinedObject =>
         {
             *type_pos
         }
         Expr::Cast { cast_pos, .. }
             if matches!(
-                err.state,
+                err.state(),
                 SqlState::DatatypeMismatch | SqlState::CannotCoerce
             ) =>
         {
             *cast_pos
         }
         // EXTRACT is PostgreSQL's `extract(…)` function: a source type with none is its lookup failure.
-        Expr::Extract { pos, .. } if err.state == SqlState::UndefinedFunction => *pos,
+        Expr::Extract { pos, .. } if err.state() == SqlState::UndefinedFunction => *pos,
         _ => SrcPos::NONE,
     };
     // The operator's own type error — not one an operand decided, nor one positioned inside a
     // subquery — is PostgreSQL's "operator does not exist" (§11.7), or its "operator is not unique".
     let err = match operator_hint {
-        Some(hint) if !err.located && err.position.is_none() => {
-            let ambiguous = err.state == SqlState::AmbiguousFunction;
+        Some(hint) if !err.0.located && err.position().is_none() => {
+            let ambiguous = err.state() == SqlState::AmbiguousFunction;
             err.default_hint(if ambiguous {
                 error_hint::OPERATOR_AMBIGUOUS
             } else {
@@ -7409,7 +7409,7 @@ fn resolve_node(
             // matching PostgreSQL); a Local match then obeys the grouping rule, an Outer
             // (correlated) match is a per-outer-row constant exempt from it (see helper).
             let r = match scope.resolve_bare_at(name, *pos) {
-                Err(missing) if missing.state == SqlState::UndefinedColumn => {
+                Err(missing) if missing.state() == SqlState::UndefinedColumn => {
                     return match scope.resolve_whole_row(name) {
                         Some(Ok(WholeRow::Record { fields, presence })) => {
                             resolve_whole_row_record(scope, agg, e, fields, presence)

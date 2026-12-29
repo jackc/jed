@@ -17,23 +17,17 @@ use std::fmt;
 /// the hand-written `EngineError` scaffolding below consumes it.
 pub use crate::sqlstate::SqlState;
 
-/// An engine error: a SQLSTATE plus an informational (never-matched) message, and
-/// optional structured diagnostic fields (spec/design/error-fields.md §3), read through `Deref`
-/// (`err.state`, `err.message`, …).
-///
-/// The fields live behind one `Box` so an `EngineError` is a single pointer: every `Result<T>` in
-/// the engine is then only as large as `T`, not ~190 bytes. That keeps the recursive
-/// parse/resolve/eval frames small enough for the `MAX_EXPR_DEPTH` native-stack budget
-/// (spec/design/cost.md §7.1); an error is the cold path, so the allocation costs nothing that
-/// matters.
-#[derive(Clone, PartialEq, Eq)]
-pub struct EngineError(Box<ErrorFields>);
+/// A SQLSTATE, message and optional diagnostic fields. Match on the
+/// state or code. Messages are intended for display and may change.
+#[derive(Clone)]
+pub struct Error(pub(crate) Box<ErrorFields>);
 
-/// The fields of an [`EngineError`]. They mirror pgx's `pgconn.PgError` names: `None` means the
-/// field does not apply to this error (the idiomatic Rust spelling of PostgreSQL's empty-string
-/// "absent").
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ErrorFields {
+// Keep internal call sites independent of the embedding name.
+pub(crate) use Error as EngineError;
+
+#[derive(Clone)]
+pub(crate) struct ErrorFields {
+    source: Option<std::sync::Arc<std::io::Error>>,
     pub state: SqlState,
     pub message: String,
     /// The violated constraint's name — set for 23505/23514/23503/23P01.
@@ -72,30 +66,89 @@ pub struct ErrorFields {
     pub(crate) slot: Option<(usize, usize)>,
 }
 
-impl std::ops::Deref for EngineError {
-    type Target = ErrorFields;
-    fn deref(&self) -> &ErrorFields {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for EngineError {
-    fn deref_mut(&mut self) -> &mut ErrorFields {
-        &mut self.0
-    }
-}
-
-impl fmt::Debug for EngineError {
+impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, f)
+        f.debug_struct("Error")
+            .field("state", &self.0.state)
+            .field("message", &self.0.message)
+            .field("constraint_name", &self.0.constraint_name)
+            .field("table_name", &self.0.table_name)
+            .field("database_name", &self.0.database_name)
+            .field("column_name", &self.0.column_name)
+            .field("data_type_name", &self.0.data_type_name)
+            .field("detail", &self.0.detail)
+            .field("position", &self.0.position)
+            .field("hint", &self.0.hint)
+            .finish()
     }
 }
 
-impl EngineError {
+impl Eq for Error {}
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.state == other.0.state
+            && self.0.message == other.0.message
+            && self.0.constraint_name == other.0.constraint_name
+            && self.0.table_name == other.0.table_name
+            && self.0.database_name == other.0.database_name
+            && self.0.column_name == other.0.column_name
+            && self.0.data_type_name == other.0.data_type_name
+            && self.0.detail == other.0.detail
+            && self.0.position == other.0.position
+            && self.0.hint == other.0.hint
+    }
+}
+
+impl Error {
+    pub(crate) fn with_io(mut self, source: std::io::Error) -> Self {
+        self.0.source = Some(std::sync::Arc::new(source));
+        self
+    }
+
+    /// The SQLSTATE classification.
+    pub fn state(&self) -> SqlState {
+        self.0.state
+    }
+    /// Human-readable error message.
+    pub fn message(&self) -> &str {
+        &self.0.message
+    }
+    /// Violated constraint, when known.
+    pub fn constraint_name(&self) -> Option<&str> {
+        self.0.constraint_name.as_deref()
+    }
+    /// Relation targeted by the failing operation.
+    pub fn table_name(&self) -> Option<&str> {
+        self.0.table_name.as_deref()
+    }
+    /// Database containing the relation.
+    pub fn database_name(&self) -> Option<&str> {
+        self.0.database_name.as_deref()
+    }
+    /// Column at fault.
+    pub fn column_name(&self) -> Option<&str> {
+        self.0.column_name.as_deref()
+    }
+    /// Data type at fault.
+    pub fn data_type_name(&self) -> Option<&str> {
+        self.0.data_type_name.as_deref()
+    }
+    /// Additional information, subject to privileges.
+    pub fn detail(&self) -> Option<&str> {
+        self.0.detail.as_deref()
+    }
+    /// One-based character position in the statement or script.
+    pub fn position(&self) -> Option<u32> {
+        self.0.position
+    }
+    /// Suggestion for correcting the error.
+    pub fn hint(&self) -> Option<&str> {
+        self.0.hint.as_deref()
+    }
     /// These failures must also stop a speculative executor.
     pub(crate) fn execution_stopped(&self) -> bool {
         matches!(
-            self.state,
+            self.0.state,
             SqlState::QueryCanceled
                 | SqlState::CostLimitExceeded
                 | SqlState::SessionCostLimitExceeded
@@ -106,8 +159,10 @@ impl EngineError {
     // recursive resolve/eval frames stay within the MAX_EXPR_DEPTH stack budget (cost.md §7.1).
     #[cold]
     #[inline(never)]
+    /// Construct an error, for example from a host callback.
     pub fn new(state: SqlState, message: impl Into<String>) -> Self {
         EngineError(Box::new(ErrorFields {
+            source: None,
             state,
             message: message.into(),
             constraint_name: None,
@@ -124,8 +179,9 @@ impl EngineError {
         }))
     }
 
+    /// The five-character SQLSTATE.
     pub fn code(&self) -> &'static str {
-        self.state.code()
+        self.0.state.code()
     }
 
     /// `XX001` data_corrupted: persisted state that disagrees with itself (storage.md §7) — e.g. an
@@ -140,13 +196,13 @@ impl EngineError {
 
     #[must_use]
     pub(crate) fn with_constraint(mut self, name: impl Into<String>) -> Self {
-        self.constraint_name = Some(name.into());
+        self.0.constraint_name = Some(name.into());
         self
     }
 
     #[must_use]
     pub(crate) fn with_table(mut self, name: impl Into<String>) -> Self {
-        self.table_name = Some(name.into());
+        self.0.table_name = Some(name.into());
         self
     }
 
@@ -154,15 +210,15 @@ impl EngineError {
     /// §12): set only when `TableName` is set and no inner site already named the database.
     #[must_use]
     pub(crate) fn with_database(mut self, database: &str) -> Self {
-        if self.table_name.is_some() && self.database_name.is_none() {
-            self.database_name = Some(database.to_string());
+        if self.0.table_name.is_some() && self.0.database_name.is_none() {
+            self.0.database_name = Some(database.to_string());
         }
         self
     }
 
     #[must_use]
     pub(crate) fn with_column(mut self, name: impl Into<String>) -> Self {
-        self.column_name = Some(name.into());
+        self.0.column_name = Some(name.into());
         self
     }
 
@@ -170,7 +226,7 @@ impl EngineError {
     /// leaves the field unset, so a raise site can pass a helper's result straight through.
     #[must_use]
     pub(crate) fn with_detail(mut self, detail: Option<String>) -> Self {
-        self.detail = detail;
+        self.0.detail = detail;
         self
     }
 
@@ -178,8 +234,8 @@ impl EngineError {
     /// (spec/design/error-fields.md §10.2). A `0` position means "unknown" and is ignored.
     #[must_use]
     pub(crate) fn with_position(mut self, pos: u32) -> Self {
-        if self.position.is_none() && pos > 0 {
-            self.position = Some(pos);
+        if self.0.position.is_none() && pos > 0 {
+            self.0.position = Some(pos);
         }
         self
     }
@@ -188,9 +244,9 @@ impl EngineError {
     /// decided its position, then mark it decided (spec/design/error-fields.md §10.2).
     #[must_use]
     pub(crate) fn locate(mut self, pos: u32) -> Self {
-        if !self.located {
+        if !self.0.located {
             self = self.with_position(pos);
-            self.located = true;
+            self.0.located = true;
         }
         self
     }
@@ -199,7 +255,7 @@ impl EngineError {
     /// other error passes through.
     #[must_use]
     pub(crate) fn at_target(self, pos: u32) -> Self {
-        if self.state == SqlState::UndefinedTable {
+        if self.0.state == SqlState::UndefinedTable {
             self.with_position(pos)
         } else {
             self
@@ -210,8 +266,8 @@ impl EngineError {
     /// the script that contains it (spec/design/error-fields.md §10.1).
     #[must_use]
     pub(crate) fn shift_position(mut self, chars: u32) -> Self {
-        if let Some(p) = self.position {
-            self.position = Some(p + chars);
+        if let Some(p) = self.0.position {
+            self.0.position = Some(p + chars);
         }
         self
     }
@@ -219,8 +275,8 @@ impl EngineError {
     /// Record the VALUES slot `value` (of row 0) a row-building error came from (§10.2).
     #[must_use]
     pub(crate) fn at_slot(mut self, value: usize) -> Self {
-        if self.slot.is_none() {
-            self.slot = Some((0, value));
+        if self.0.slot.is_none() {
+            self.0.slot = Some((0, value));
         }
         self
     }
@@ -228,8 +284,8 @@ impl EngineError {
     /// Move a recorded slot to VALUES row `row` (§10.2).
     #[must_use]
     pub(crate) fn at_row(mut self, row: usize) -> Self {
-        if let Some((_, v)) = self.slot {
-            self.slot = Some((row, v));
+        if let Some((_, v)) = self.0.slot {
+            self.0.slot = Some((row, v));
         }
         self
     }
@@ -237,8 +293,8 @@ impl EngineError {
     /// Set `Hint` unless one is already set (spec/design/error-fields.md §11).
     #[must_use]
     pub(crate) fn with_hint(mut self, hint: Option<String>) -> Self {
-        if self.hint.is_none() {
-            self.hint = hint;
+        if self.0.hint.is_none() {
+            self.0.hint = hint;
         }
         self
     }
@@ -247,14 +303,14 @@ impl EngineError {
     #[must_use]
     pub(crate) fn hinted(mut self, text: &str) -> Self {
         self = self.with_hint(Some(text.to_string()));
-        self.hint_decided = true;
+        self.0.hint_decided = true;
         self
     }
 
     /// Decide that this error carries no `Hint`, so no enclosing context adds one (§11.7).
     #[must_use]
     pub(crate) fn no_hint(mut self) -> Self {
-        self.hint_decided = true;
+        self.0.hint_decided = true;
         self
     }
 
@@ -262,7 +318,7 @@ impl EngineError {
     /// decided the hint.
     #[must_use]
     pub(crate) fn default_hint(self, text: &str) -> Self {
-        if self.hint_decided || self.hint.is_some() {
+        if self.0.hint_decided || self.0.hint.is_some() {
             self
         } else {
             self.hinted(text)
@@ -271,7 +327,7 @@ impl EngineError {
 
     #[must_use]
     pub(crate) fn with_data_type(mut self, name: impl Into<String>) -> Self {
-        self.data_type_name = Some(name.into());
+        self.0.data_type_name = Some(name.into());
         self
     }
 
@@ -392,10 +448,29 @@ impl fmt::Display for EngineError {
         // <code>` also matches as a plain regex under the stock sqllogictest runner
         // (spec/design/conformance.md §2). The structured fields are metadata, not part
         // of the rendered line (spec/design/error-fields.md §3).
-        write!(f, "{}: {}", self.state.code(), self.message)
+        write!(f, "{}: {}", self.0.state.code(), self.0.message)
     }
 }
 
-impl std::error::Error for EngineError {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source.as_deref().map(|e| e as _)
+    }
+}
 
+impl fmt::Display for SqlState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::str::FromStr for SqlState {
+    type Err = Error;
+    fn from_str(code: &str) -> Result<Self> {
+        Self::from_code(code)
+            .ok_or_else(|| Error::new(SqlState::InvalidParameterValue, "unknown SQLSTATE"))
+    }
+}
+
+/// Result of a jed operation.
 pub type Result<T> = std::result::Result<T, EngineError>;

@@ -3945,7 +3945,7 @@ impl Engine {
             };
             let (rows, pages, result) = store.fold_ranges(&b, &mut visit);
             if let Err(e) = result {
-                if e.state == SqlState::QueryCanceled {
+                if e.state() == SqlState::QueryCanceled {
                     // Preserve consumed work even though successful scans charge in bulk.
                     meter.charge(
                         COSTS.page_read * (pages + units.pages) as i64
@@ -5004,7 +5004,7 @@ impl Engine {
             let (rows, pages, result) = store.fold_ranges(&b, &mut visit);
             window.finish(meter);
             if let Err(e) = result {
-                if e.state == SqlState::QueryCanceled {
+                if e.state() == SqlState::QueryCanceled {
                     // Preserve consumed work even though successful scans charge in bulk.
                     meter.charge(
                         COSTS.page_read * (pages + units.pages) as i64

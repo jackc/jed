@@ -252,7 +252,8 @@ mod tests {
     fn demo_table() -> jed::Session {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         db.execute("CREATE TABLE t (id i32 PRIMARY KEY, name text, score numeric(5,2), ok boolean DEFAULT true)", &[])
         .unwrap();
         db
@@ -360,6 +361,7 @@ mod tests {
         let counted: Vec<Vec<jed::Value>> = db
             .query("SELECT count(*) FROM t", &[])
             .unwrap()
+            .map(|r| r.map(jed::Row::into_values))
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(counted[0][0], jed::Value::Int(2));

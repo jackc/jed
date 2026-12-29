@@ -443,7 +443,7 @@ mod tests {
             let mut pages = body.clone();
             mutate(&mut b, &mut c, &mut pages);
             match apply_delta(&b, c, &pages) {
-                Err(e) if e.state == SqlState::ProtocolViolation => {}
+                Err(e) if e.state() == SqlState::ProtocolViolation => {}
                 other => panic!("{name}: got {:?}, want 08P01", other.err()),
             }
         }
@@ -454,8 +454,9 @@ mod tests {
         for stamp in [stamp_of(5), stamp_of(7), 0] {
             let (scb, sbody) = test_delta_stamped(10, &indices, stamp);
             match apply_delta(&base, scb, &sbody) {
-                Err(e) if e.state == SqlState::ProtocolViolation && e.message.contains("stamp") => {
-                }
+                Err(e)
+                    if e.state() == SqlState::ProtocolViolation
+                        && e.message().contains("stamp") => {}
                 other => panic!("a page stamped {stamp}: got {:?}, want 08P01", other.err()),
             }
         }
@@ -581,7 +582,7 @@ mod tests {
             let mut pages = body.clone();
             mutate(&mut b, &mut pages, &all, digest);
             match apply_delta(&b, cb.clone(), &pages) {
-                Err(e) if e.state == SqlState::ProtocolViolation => {}
+                Err(e) if e.state() == SqlState::ProtocolViolation => {}
                 other => panic!("{name}: got {:?}, want 08P01", other.err()),
             }
         }

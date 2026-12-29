@@ -30,7 +30,7 @@ fn storage_limit_options_and_gauge() {
         fresh > 0 && fresh % PAGE == 0,
         "a fresh image holds its meta and catalog pages"
     );
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     // Unlimited by default: a large insert commits.
@@ -38,7 +38,8 @@ fn storage_limit_options_and_gauge() {
     let full = db.storage_bytes("main").unwrap();
     assert!(full > fresh);
     // Lowering the limit below the current size blocks growth, not the database.
-    db.set_max_storage_bytes("main", fresh).unwrap();
+    db.set_max_storage_bytes("main", crate::Limit::effective((fresh) as u64))
+        .unwrap();
     let err = s.execute(&batch(200, 200), &[]).unwrap_err();
     assert_eq!(err.code(), "54P06");
     assert_eq!(
@@ -46,30 +47,36 @@ fn storage_limit_options_and_gauge() {
         full,
         "a rejected commit writes nothing"
     );
-    db.set_max_storage_bytes("main", -1).unwrap();
+    db.set_max_storage_bytes("main", crate::Limit::Unlimited)
+        .unwrap();
     s.execute(&batch(200, 200), &[]).unwrap();
 
     // The create option limits from the first commit.
     let db = Database::create_memory(MemoryOptions {
-        max_storage_bytes: 8 * PAGE,
+        max_storage_bytes: crate::Limit::effective((8 * PAGE) as u64),
         ..Default::default()
     })
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     assert_eq!(s.execute(&batch(0, 200), &[]).unwrap_err().code(), "54P06");
 
     // An in-memory attachment's limit, set on attach or later.
-    db.attach("aux", AttachSource::memory().max_storage_bytes(PAGE), false)
-        .unwrap();
+    db.attach(
+        "aux",
+        AttachSource::memory().max_storage_bytes(crate::Limit::effective((PAGE) as u64)),
+        false,
+    )
+    .unwrap();
     assert_eq!(
         s.execute("CREATE TABLE aux.a (id i32 PRIMARY KEY, v text)", &[])
             .unwrap_err()
             .code(),
         "54P06"
     );
-    db.set_max_storage_bytes("aux", 0).unwrap();
+    db.set_max_storage_bytes("aux", crate::Limit::Unlimited)
+        .unwrap();
     s.execute("CREATE TABLE aux.a (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     assert!(db.storage_bytes("aux").unwrap() > PAGE);
@@ -77,7 +84,9 @@ fn storage_limit_options_and_gauge() {
     // Unknown databases and the session-local temp domain are not attachments.
     assert_eq!(db.storage_bytes("nope").unwrap_err().code(), "42704");
     assert_eq!(
-        db.set_max_storage_bytes("temp", PAGE).unwrap_err().code(),
+        db.set_max_storage_bytes("temp", crate::Limit::effective((PAGE) as u64))
+            .unwrap_err()
+            .code(),
         "42704"
     );
 }
@@ -94,7 +103,7 @@ fn file_db(tag: &str, max_storage_bytes: i64) -> (Database, std::path::PathBuf) 
         CreateOptions {
             open: OpenOptions {
                 skip_fsync: true,
-                max_storage_bytes,
+                max_storage_bytes: crate::Limit::effective(max_storage_bytes as u64),
                 ..Default::default()
             },
             ..Default::default()
@@ -114,7 +123,7 @@ fn file_storage_limit_measures_live_pages() {
     let (db, path) = file_db("live", 0);
     // A fresh file holds one live page: its catalog.
     assert_eq!(db.storage_bytes("main").unwrap(), PAGE);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     s.execute(&batch(0, 200), &[]).unwrap();
@@ -128,7 +137,8 @@ fn file_storage_limit_measures_live_pages() {
     assert!(db.page_count() >= high_water);
 
     // The setter limits the file from the next commit; a rejected commit writes nothing.
-    db.set_max_storage_bytes("main", half).unwrap();
+    db.set_max_storage_bytes("main", crate::Limit::effective((half) as u64))
+        .unwrap();
     assert_eq!(
         s.execute(&batch(100, 100), &[]).unwrap_err().code(),
         "54P06"
@@ -137,7 +147,9 @@ fn file_storage_limit_measures_live_pages() {
     // A commit that does not grow the live count is admitted at the limit.
     s.execute("UPDATE t SET v = 'short' WHERE id < 10", &[])
         .unwrap();
-    let rows = s.query_rows("SELECT count(*) FROM t", ()).unwrap();
+    let rows = s
+        .query_map("SELECT count(*) FROM t", (), |row| Ok(row.clone()))
+        .unwrap();
     assert_eq!(rows[0].get::<i64>(0).unwrap(), 100);
     let measured = db.storage_bytes("main").unwrap();
     drop(s);
@@ -149,18 +161,19 @@ fn file_storage_limit_measures_live_pages() {
         &path,
         jed::OpenOptions {
             skip_fsync: true,
-            max_storage_bytes: measured,
+            max_storage_bytes: crate::Limit::effective((measured) as u64),
             ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(db.storage_bytes("main").unwrap(), measured);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     assert_eq!(
         s.execute(&batch(100, 100), &[]).unwrap_err().code(),
         "54P06"
     );
-    db.set_max_storage_bytes("main", 0).unwrap();
+    db.set_max_storage_bytes("main", crate::Limit::Unlimited)
+        .unwrap();
     s.execute(&batch(100, 100), &[]).unwrap();
     drop(s);
     drop(db);
@@ -172,7 +185,7 @@ fn file_storage_limit_counts_every_live_structure() {
     // Indexes (B-tree, GIN, GiST), overflow chains, a drop, and a host compaction, each checked by
     // the reachability recount.
     let (db, path) = file_db("structures", 0);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute(
         "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v text, a i32[], r i32range)",
         &[],
@@ -240,11 +253,11 @@ fn file_attachment_storage_limit() {
     let host = Database::create_memory(MemoryOptions::default()).unwrap();
     host.attach(
         "f",
-        AttachSource::file(&path).max_storage_bytes(4 * PAGE),
+        AttachSource::file(&path).max_storage_bytes(crate::Limit::effective((4 * PAGE) as u64)),
         false,
     )
     .unwrap();
-    let mut s = host.session(SessionOptions::default());
+    let mut s = host.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     let main = host.storage_bytes("main").unwrap();
@@ -261,9 +274,10 @@ fn file_attachment_storage_limit() {
     assert_eq!(host.storage_bytes("main").unwrap(), main);
     assert_eq!(host.storage_bytes("f").unwrap(), aux);
     let rows = s
-        .query_rows(
+        .query_map(
             "SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM f.a)",
             (),
+            |row| Ok(row.clone()),
         )
         .unwrap();
     assert_eq!(rows[0].get::<i64>(0).unwrap(), 0);
@@ -281,14 +295,15 @@ fn file_attachment_storage_limit() {
 fn multi_root_rejection_packs_no_attachment() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     db.attach("aux", AttachSource::memory(), false).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     s.execute("CREATE TABLE aux.a (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     let main = db.storage_bytes("main").unwrap();
     let aux = db.storage_bytes("aux").unwrap();
-    db.set_max_storage_bytes("main", main).unwrap();
+    db.set_max_storage_bytes("main", crate::Limit::effective((main) as u64))
+        .unwrap();
     s.execute("BEGIN", &[]).unwrap();
     s.execute(
         "INSERT INTO aux.a SELECT g, lpad(g::text, 1000, 'y') FROM generate_series(1, 50) g",
@@ -300,19 +315,24 @@ fn multi_root_rejection_packs_no_attachment() {
     // Main is rejected after the attachment's precheck, before any domain packs a page.
     assert_eq!(db.storage_bytes("aux").unwrap(), aux);
     assert_eq!(db.storage_bytes("main").unwrap(), main);
-    let rows = s.query_rows("SELECT count(*) FROM aux.a", ()).unwrap();
+    let rows = s
+        .query_map("SELECT count(*) FROM aux.a", (), |row| Ok(row.clone()))
+        .unwrap();
     assert_eq!(rows[0].get::<i64>(0).unwrap(), 0);
 }
 
 #[test]
 fn pinned_reader_blocks_forced_compaction() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut w = db.session(SessionOptions::default());
+    let mut w = db.session(SessionOptions::default()).unwrap();
     w.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     w.execute(&batch(0, 100), &[]).unwrap();
-    db.set_max_storage_bytes("main", db.storage_bytes("main").unwrap())
-        .unwrap();
+    db.set_max_storage_bytes(
+        "main",
+        crate::Limit::effective((db.storage_bytes("main").unwrap()) as u64),
+    )
+    .unwrap();
     // A reader pinned at the current version keeps every page a compaction would keep: the delete
     // (admitted over the limit) orphans pages, and the next commit's forced compaction is allowed
     // only once no reader pins a version older than the committed one.

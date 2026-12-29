@@ -29,19 +29,17 @@ fn step_env(funcs: Vec<HostFunction>) -> Environment {
     ] {
         b = b
             .register_type(ht)
-            .unwrap_or_else(|e| panic!("register type: {}", e.message));
+            .unwrap_or_else(|e| panic!("register type: {}", e.message()));
     }
     let mut all = vec![
         HostFunction::new(
             "m2_num",
             vec!["money2"],
             ScalarType::Decimal,
-            Box::new(
-                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
-                    let body = String::from_utf8_lossy(a[0].host_body().expect("a money2 value"));
-                    parse_decimal(&body).map(Value::Decimal)
-                },
-            ),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                let body = String::from_utf8_lossy(a[0].host_body().expect("a money2 value"));
+                parse_decimal(&body).map(Value::Decimal)
+            },
         )
         .volatility(Volatility::Immutable),
         // 1.5 seconds after the timestamp epoch, whatever the body.
@@ -49,23 +47,19 @@ fn step_env(funcs: Vec<HostFunction>) -> Environment {
             "m2_ts",
             vec!["money2"],
             "timestamp",
-            Box::new(
-                |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
-                    Ok(Value::Timestamp(1_500_000))
-                },
-            ),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Timestamp(1_500_000))
+            },
         )
         .volatility(Volatility::Immutable),
         HostFunction::new(
             "to_lo",
             vec!["up"],
             "lo",
-            Box::new(
-                |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
-                    let body = String::from_utf8_lossy(a[0].host_body().expect("an up value"));
-                    Ok(Value::host("lo", body.to_lowercase().into_bytes()))
-                },
-            ),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                let body = String::from_utf8_lossy(a[0].host_body().expect("an up value"));
+                Ok(Value::host("lo", body.to_lowercase().into_bytes()))
+            },
         )
         .volatility(Volatility::Immutable),
     ];
@@ -73,7 +67,7 @@ fn step_env(funcs: Vec<HostFunction>) -> Environment {
     for f in all {
         b = b
             .register_function(f)
-            .unwrap_or_else(|e| panic!("register function: {}", e.message));
+            .unwrap_or_else(|e| panic!("register function: {}", e.message()));
     }
     for (src, dst, func, ctx) in [
         ("money2", "numeric", "m2_num", CastContext::Assignment),
@@ -82,7 +76,7 @@ fn step_env(funcs: Vec<HostFunction>) -> Environment {
     ] {
         b = b
             .register_cast(HostCast::new(src, dst, func, ctx))
-            .unwrap_or_else(|e| panic!("register cast: {}", e.message));
+            .unwrap_or_else(|e| panic!("register cast: {}", e.message()));
     }
     b.build()
 }
@@ -113,10 +107,11 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -125,7 +120,7 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
 fn query(db: &mut Session, sql: &str) -> (Vec<Vec<Value>>, i64) {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, cost, .. } => (rows, cost),
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -195,7 +190,7 @@ fn host_cast_typmod() {
     );
     // The explicit cast stores into a column declared with a modifier, which it already fits.
     s.query_outcome("INSERT INTO n SELECT id, v::numeric(6,2) FROM m", &[])
-        .unwrap_or_else(|e| panic!("insert: {}", e.message));
+        .unwrap_or_else(|e| panic!("insert: {}", e.message()));
     assert_eq!(step_text(&mut s, "SELECT d::text FROM n"), "123.46");
 }
 
@@ -205,15 +200,13 @@ fn counting_fn(name: &str, v: Volatility, calls: Arc<AtomicUsize>) -> HostFuncti
         name,
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(
-            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
-                calls.fetch_add(1, Ordering::Relaxed);
-                let Value::Int(x) = &a[0] else {
-                    unreachable!("strict + resolved i64 arg")
-                };
-                Ok(Value::Int(x + 1))
-            },
-        ),
+        move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let Value::Int(x) = &a[0] else {
+                unreachable!("strict + resolved i64 arg")
+            };
+            Ok(Value::Int(x + 1))
+        },
     )
     .volatility(v)
 }
@@ -286,14 +279,12 @@ fn imm_geo(version: u32, factor: i64) -> HostFunction {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(
-            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
-                let Value::Int(a) = &args[0] else {
-                    unreachable!("strict + resolved i64 arg")
-                };
-                Ok(Value::Int(a * factor))
-            },
-        ),
+        move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+            let Value::Int(a) = &args[0] else {
+                unreachable!("strict + resolved i64 arg")
+            };
+            Ok(Value::Int(a * factor))
+        },
     )
     .component_id("com.example/geo_hash".to_string())
     .semantic_version(version)
@@ -303,7 +294,7 @@ fn imm_geo(version: u32, factor: i64) -> HostFunction {
 fn env_with(f: HostFunction) -> Environment {
     Environment::builder()
         .register_function(f)
-        .unwrap_or_else(|e| panic!("register: {}", e.message))
+        .unwrap_or_else(|e| panic!("register: {}", e.message()))
         .build()
 }
 
@@ -360,19 +351,19 @@ fn host_folded_call_stays_dependency() {
             .unwrap();
             for s in stmts.iter().chain(&["INSERT INTO t VALUES (1, 9)"]) {
                 db.query_outcome(s, &[])
-                    .unwrap_or_else(|e| panic!("{name}: setup {s:?}: {}", e.message));
+                    .unwrap_or_else(|e| panic!("{name}: setup {s:?}: {}", e.message()));
             }
         }
         {
             let mut db = open_file(&path, env_with(imm_geo(1, 10)));
             db.query_outcome("INSERT INTO t VALUES (2, 5)", &[])
-                .unwrap_or_else(|e| panic!("{name}: matching reopen: {}", e.message));
+                .unwrap_or_else(|e| panic!("{name}: matching reopen: {}", e.message()));
         }
         {
             let mut db = open_file(&path, env_with(imm_geo(2, 10)));
             match db.query_outcome("INSERT INTO t VALUES (3, 1)", &[]) {
                 Ok(_) => panic!("{name}: a bumped version accepted the write"),
-                Err(e) => assert_eq!(e.code(), "XX002", "{name}: {}", e.message),
+                Err(e) => assert_eq!(e.code(), "XX002", "{name}: {}", e.message()),
             }
         }
         remove_db(&path);

@@ -117,7 +117,7 @@ fn program_vectors_match() {
             c.pattern.clone()
         };
         let prog = compile_case(&pat, &c.flags)
-            .unwrap_or_else(|e| panic!("compile {:?}: {}", c.pattern, e.message));
+            .unwrap_or_else(|e| panic!("compile {:?}: {}", c.pattern, e.message()));
         assert_eq!(
             prog.listing(),
             c.prog,
@@ -231,7 +231,7 @@ fn match_vectors_match() {
             (c.pattern.clone(), c.input.clone())
         };
         let prog = compile_case(&pat, &c.flags)
-            .unwrap_or_else(|e| panic!("compile {:?}: {}", c.pattern, e.message));
+            .unwrap_or_else(|e| panic!("compile {:?}: {}", c.pattern, e.message()));
         let chars: Vec<char> = subj.chars().collect();
         let mut m = Meter::new();
         let caps = prog.run(&chars, &mut m).unwrap();
@@ -323,13 +323,13 @@ fn similar_vectors_match() {
         let translated = similar_to_escape(&c.pattern, escape);
         if let Some(code) = &c.error {
             assert_eq!(
-                translated.unwrap_err().state.code(),
+                translated.unwrap_err().state().code(),
                 code,
                 "error for {what}"
             );
             continue;
         }
-        let translated = translated.unwrap_or_else(|e| panic!("translate {what}: {}", e.message));
+        let translated = translated.unwrap_or_else(|e| panic!("translate {what}: {}", e.message()));
         assert_eq!(translated, c.translation, "translation for {what}");
         let chars: Vec<char> = c.input.chars().collect();
         let prog = compile_similar(&translated).unwrap();
@@ -348,7 +348,7 @@ fn similar_vectors_match() {
         let matcher = SimilarMatcher::compile(&c.pattern, escape.unwrap_or("\\"));
         if let Some(code) = &c.substring_error {
             assert_eq!(
-                matcher.unwrap_err().state.code(),
+                matcher.unwrap_err().state().code(),
                 code,
                 "substring_error for {what}"
             );

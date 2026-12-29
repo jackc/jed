@@ -14,7 +14,7 @@ fn memory_size_vectors_match_spec() {
     for v in doc["vector"].as_array().expect("[[vector]]") {
         let sql = v["sql"].as_str().unwrap();
         let db = Database::create_memory(MemoryOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         if let Some(setup) = v.get("setup") {
             for stmt in setup.as_array().unwrap() {
                 s.execute(stmt.as_str().unwrap(), &[])
@@ -24,6 +24,7 @@ fn memory_size_vectors_match_spec() {
         let rows: Vec<Vec<jed::Value>> = s
             .query(sql, &[])
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+            .map(|r| r.map(jed::Row::into_values))
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows.len(), 1, "{sql}: one row");

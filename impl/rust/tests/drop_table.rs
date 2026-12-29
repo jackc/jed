@@ -15,7 +15,8 @@ fn run(db: &mut Session, sql: &str) -> jed::Result<Outcome> {
 fn drop_removes_table_and_rows() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i16)").unwrap();
     run(&mut db, "INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
     assert!(db.table("t").is_some());
@@ -36,7 +37,8 @@ fn drop_removes_table_and_rows() {
 fn name_is_free_to_recreate_after_drop() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i16)").unwrap();
     run(&mut db, "INSERT INTO t VALUES (1, 10)").unwrap();
     run(&mut db, "DROP TABLE t").unwrap();
@@ -50,7 +52,8 @@ fn name_is_free_to_recreate_after_drop() {
 fn drop_is_case_insensitive() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "create table T (id i32 primary key)").unwrap();
     run(&mut db, "DROP TABLE t").unwrap();
     assert!(db.table("t").is_none());
@@ -60,7 +63,8 @@ fn drop_is_case_insensitive() {
 fn drop_leaves_other_tables_intact() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE a (id i32 PRIMARY KEY)").unwrap();
     run(&mut db, "CREATE TABLE b (id i32 PRIMARY KEY)").unwrap();
     run(&mut db, "INSERT INTO b VALUES (2)").unwrap();
@@ -74,7 +78,8 @@ fn drop_leaves_other_tables_intact() {
 fn syntax_errors_are_reported() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A bare DROP TABLE with no name.
     assert_eq!(run(&mut db, "DROP TABLE").unwrap_err().code(), "42601");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)").unwrap();
@@ -102,7 +107,8 @@ fn syntax_errors_are_reported() {
 fn drop_index_list_keeps_a_foreign_key_covered() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE p (id i32 PRIMARY KEY, k i32)").unwrap();
     run(&mut db, "CREATE UNIQUE INDEX u1 ON p (k)").unwrap();
     run(&mut db, "CREATE UNIQUE INDEX u2 ON p (k)").unwrap();
@@ -123,7 +129,8 @@ fn drop_index_list_keeps_a_foreign_key_covered() {
 fn drop_index_list_needs_both_ddl_gates_when_mixed() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, a i32)").unwrap();
     run(&mut db, "CREATE INDEX ti ON t (a)").unwrap();
     run(&mut db, "CREATE TEMP TABLE s (id i32 PRIMARY KEY, a i32)").unwrap();

@@ -27,8 +27,9 @@ fn default_session_has_no_budget_but_tracks_the_cumulative() {
     // always readable (§5.4), it just never aborts.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
-    assert_eq!(db.lifetime_max_cost(), 0);
+        .session(SessionOptions::default())
+        .unwrap();
+    assert_eq!(db.lifetime_max_cost(), crate::Limit::Unlimited);
     assert_eq!(db.lifetime_cost(), 0);
     db.query_outcome("SELECT 1", &[]).unwrap(); // cost 1
     assert_eq!(db.lifetime_cost(), 1);
@@ -42,9 +43,10 @@ fn budget_aborts_in_flight_then_rejects_at_admission() {
     // aborts 54P02 mid-flight, and every further statement is then rejected 54P02 at admission.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
-    db.set_lifetime_max_cost(3);
-    assert_eq!(db.lifetime_max_cost(), 3);
+        .session(SessionOptions::default())
+        .unwrap();
+    db.set_lifetime_max_cost(crate::Limit::At(3)).unwrap();
+    assert_eq!(db.lifetime_max_cost(), crate::Limit::At(3));
 
     db.query_outcome("SELECT 1", &[]).unwrap(); // cumulative 1
     db.query_outcome("SELECT 1", &[]).unwrap(); // cumulative 2
@@ -67,8 +69,9 @@ fn partial_cost_of_an_aborted_statement_counts() {
     // 1, so the guard fires precisely as it reaches it).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
-    db.set_lifetime_max_cost(3);
+        .session(SessionOptions::default())
+        .unwrap();
+    db.set_lifetime_max_cost(crate::Limit::At(3)).unwrap();
     assert_eq!(code(&mut db, COST5), "54P02"); // would cost 5; aborts at 3
     assert_eq!(db.lifetime_cost(), 3);
 }
@@ -80,7 +83,8 @@ fn the_cumulative_is_session_state_and_does_not_roll_back() {
     // the cumulative still reflects every statement's cost.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("BEGIN", &[]).unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
@@ -108,18 +112,20 @@ fn a_statement_aborts_at_whichever_ceiling_it_reaches_first() {
     // ceiling wins (54P01) — and its partial cost still counts toward the session budget.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
-    db.set_lifetime_max_cost(1000);
-    db.set_max_cost(3);
+        .session(SessionOptions::default())
+        .unwrap();
+    db.set_lifetime_max_cost(crate::Limit::At(1000)).unwrap();
+    db.set_max_cost(crate::Limit::At(3)).unwrap();
     assert_eq!(code(&mut db, COST5), "54P01"); // max_cost 3 reached before the far budget
     assert_eq!(db.lifetime_cost(), 3); // the 54P01 partial counted toward the session
 
     // Now the session budget is the nearer ceiling: a tight budget, the per-statement ceiling far.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
-    db.set_lifetime_max_cost(3);
-    db.set_max_cost(1000);
+        .session(SessionOptions::default())
+        .unwrap();
+    db.set_lifetime_max_cost(crate::Limit::At(3)).unwrap();
+    db.set_max_cost(crate::Limit::At(1000)).unwrap();
     assert_eq!(code(&mut db, COST5), "54P02"); // the budget is reached first
 }
 
@@ -129,9 +135,10 @@ fn an_exact_tie_breaks_to_the_per_statement_ceiling() {
     // wins the tie (54P01) — the documented, deterministic, cross-core tie rule (§5.4, cost.rs guard).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
-    db.set_lifetime_max_cost(3);
-    db.set_max_cost(3);
+        .session(SessionOptions::default())
+        .unwrap();
+    db.set_lifetime_max_cost(crate::Limit::At(3)).unwrap();
+    db.set_max_cost(crate::Limit::At(3)).unwrap();
     assert_eq!(code(&mut db, COST5), "54P01");
 }
 
@@ -141,13 +148,15 @@ fn an_additional_session_carries_its_own_budget() {
     // a budgeted additional session aborts at its budget while a permissive one keeps running, and
     // the two cumulatives are independent (each session owns its envelope).
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut a = db.session(SessionOptions::default());
+    let mut a = db.session(SessionOptions::default()).unwrap();
     a.query_outcome("SELECT 1", &[]).unwrap(); // a's cumulative 1
 
-    let mut budgeted = db.session(SessionOptions {
-        lifetime_max_cost: 2,
-        ..SessionOptions::default()
-    });
+    let mut budgeted = db
+        .session(SessionOptions {
+            lifetime_max_cost: crate::Limit::At(2),
+            ..SessionOptions::default()
+        })
+        .unwrap();
     budgeted.query_outcome("SELECT 1", &[]).unwrap(); // its cumulative 1
     // Its second statement drives its own budget to 2 and aborts 54P02 — independent of `a`.
     let err = budgeted.query_outcome("SELECT 1", &[]).err().unwrap();
@@ -167,8 +176,9 @@ fn admission_is_checked_before_existence_and_privileges() {
     // exhausted, even a query naming a missing table is 54P02, not 42P01 — nothing runs.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
-    db.set_lifetime_max_cost(1);
+        .session(SessionOptions::default())
+        .unwrap();
+    db.set_lifetime_max_cost(crate::Limit::At(1)).unwrap();
     // SELECT 1 costs 1, reaching the budget — it aborts 54P02 (and spends the budget).
     assert_eq!(code(&mut db, "SELECT 1"), "54P02");
     // Now exhausted: a missing table is rejected at admission (54P02) before the 42P01 existence

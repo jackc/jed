@@ -1,4 +1,4 @@
-use jed::{Database, EngineError, Environment, HostType, MemoryOptions, SqlState};
+use jed::{Database, Environment, Error, HostType, MemoryOptions, SqlState};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tag is text with an optional length, as varchar(n) is: tag(12) holds at most 12 characters.
@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_typmod(
         |mods: &[i64]| match mods {
             [n] if (1..=255).contains(n) => Ok(*n as i32),
-            _ => Err(EngineError::new(
+            _ => Err(Error::new(
                 SqlState::InvalidParameterValue,
                 "length for type tag must be between 1 and 255",
             )),
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(body.to_vec());
             }
             if !explicit {
-                return Err(EngineError::new(
+                return Err(Error::new(
                     SqlState::StringDataRightTruncation,
                     format!("value too long for type tag({n})"),
                 ));
@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => m.parse::<i32>().unwrap_or(0),
                 };
                 if n < 1 || n > 255 - total {
-                    return Err(EngineError::new(
+                    return Err(Error::new(
                         SqlState::InvalidParameterValue,
                         "expected positive byte widths totaling at most 255",
                     ));
@@ -58,16 +58,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |n| format!("({n})"),
         |body, n, _| Ok(body[..body.len().min(n as usize)].to_vec()),
     );
-    let env = Environment::builder().register_type(tag)?.register_type(octets)?.build();
+    let env = Environment::builder()
+        .register_type(tag)?
+        .register_type(octets)?
+        .build();
 
-    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    let db = Database::create_memory(MemoryOptions {
+        environment: env,
+        ..Default::default()
+    })?;
     db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])", &[])?;
+    db.execute(
+        "CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])",
+        &[],
+    )?;
     db.execute("INSERT INTO issue_tags VALUES (1, '{sql,embedded}')", &[])?;
     // A store checks every element against tag(12).
     let err = db
-        .execute("INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')", &[])
+        .execute(
+            "INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')",
+            &[],
+        )
         .expect_err("expected 22001");
     assert_eq!(err.state, SqlState::StringDataRightTruncation);
     // An explicit cast cuts instead, and jed_columns names the type with its modifier.
@@ -78,7 +90,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )? {
         let row = row?;
         // a-much \x61626364656667 tag(12)[]
-        println!("{} {} {}", row[0].render(), row[1].render(), row[2].render());
+        println!(
+            "{} {} {}",
+            row[0].render(),
+            row[1].render(),
+            row[2].render()
+        );
     }
 
     Ok(())

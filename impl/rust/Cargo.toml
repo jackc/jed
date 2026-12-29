@@ -17,6 +17,28 @@ path = "src/lib.rs"
 [[bin]]
 name = "conformance"
 path = "src/bin/conformance.rs"
+required-features = ["tooling"]
+
+[[bin]]
+name = "process_actor"
+required-features = ["tooling"]
+
+[[bin]]
+name = "build_collation_bundle"
+required-features = ["tooling"]
+
+[[bin]]
+name = "build_timezone_bundle"
+required-features = ["tooling"]
+
+[[bin]]
+name = "gen_collation_vectors"
+required-features = ["tooling"]
+
+[[bin]]
+name = "gen_timezone_vectors"
+required-features = ["tooling"]
+
 
 # The deterministic-simulation runner (spec/design/simulation-testing.md §11): test-only, so behind a
 # non-default feature that adds no dependency. Built and run by scripts/sim.rb.
@@ -26,7 +48,8 @@ path = "src/bin/sim.rs"
 required-features = ["sim"]
 
 [features]
-sim = []
+tooling = []
+sim = ["tooling"]
 
 [dependencies]
 # OS entropy for the uuid generators' production path (spec/design/entropy.md §6). Rust `std`
@@ -60,3 +83,7 @@ toml = "0.9"
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+
+[[test]]
+name = "public_api"
+path = "tests/public_api.rs"

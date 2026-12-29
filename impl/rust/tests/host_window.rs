@@ -21,17 +21,18 @@ fn session(env: Environment, opts: SessionOptions) -> Session {
     })
     .unwrap()
     .session(opts)
+    .unwrap()
 }
 
 fn run(s: &mut Session, sql: &str) {
     s.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 fn joined(s: &mut Session, sql: &str) -> String {
     match s
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -271,7 +272,7 @@ fn host_window_arguments_charge_memory() {
     let mut s = session(
         probe_window_env(Arc::new(|_| {})),
         SessionOptions {
-            max_query_memory_bytes: 256 << 10,
+            max_query_memory_bytes: crate::Limit::At(256 << 10),
             ..Default::default()
         },
     );
@@ -317,12 +318,9 @@ fn host_window_cancel_between_rows() {
         &mut s,
         "INSERT INTO t SELECT g FROM generate_series(1, 1000) AS g",
     );
+    s.set_cancellation(Some(token.clone()));
     let err = s
-        .execute_cancelable(
-            "CREATE TABLE sink AS SELECT stopper() OVER () FROM t",
-            &[],
-            &token,
-        )
+        .execute("CREATE TABLE sink AS SELECT stopper() OVER () FROM t", &[])
         .expect_err("a cancelled statement fails");
     assert_eq!(err.code(), "57014");
     assert_eq!(

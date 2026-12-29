@@ -10,7 +10,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
 }
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
@@ -43,8 +43,8 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 fn err_msg(db: &mut Session, sql: &str) -> String {
     db.query_outcome(sql, &[])
         .expect_err(&format!("expected an error from {sql:?}"))
-        .message
-        .clone()
+        .message()
+        .to_owned()
 }
 
 fn index_names(db: &Session, table: &str) -> Vec<(String, bool)> {
@@ -64,7 +64,8 @@ fn index_names(db: &Session, table: &str) -> Vec<(String, bool)> {
 fn constraint_naming_matches_postgres() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE other (x i32)");
     run(&mut db, "CREATE INDEX walk_a_key ON other (x)"); // occupies the derived base
     run(
@@ -102,7 +103,8 @@ fn constraint_naming_matches_postgres() {
 fn dedup_and_pk_fold_match_postgres() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // Repeated bare UNIQUE + the table-level twin all fold into one auto-named index.
     run(&mut db, "CREATE TABLE e3 (a i32 UNIQUE UNIQUE, UNIQUE (a))");
     assert_eq!(index_names(&db, "e3"), vec![("e3_a_key".to_string(), true)]);
@@ -147,7 +149,8 @@ fn dedup_and_pk_fold_match_postgres() {
 fn ddl_errors_match_postgres() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE other (x i32)");
     // Member resolution, PG's wording-bearing codes.
     assert_eq!(
@@ -222,7 +225,8 @@ fn ddl_errors_match_postgres() {
 fn insert_enforcement() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32 UNIQUE, w i32, CONSTRAINT wv UNIQUE (w, v), CHECK (id < 100))",
@@ -288,7 +292,8 @@ fn insert_enforcement() {
 fn update_enforcement_end_state() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE m (id i32 PRIMARY KEY, v i32 UNIQUE)");
     run(&mut db, "INSERT INTO m VALUES (1, 1), (2, 2), (3, 30)");
     // PG fails both of these on the transient per-row collision; jed's end state is unique.
@@ -325,7 +330,8 @@ fn update_enforcement_end_state() {
 fn create_unique_index_build() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE d (id i32 PRIMARY KEY, a i32, n i32)");
     run(
         &mut db,
@@ -353,7 +359,8 @@ fn create_unique_index_build() {
 fn costs_are_unchanged_by_unique() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)");
     for i in 1..=20 {
         run(
@@ -381,7 +388,8 @@ fn costs_are_unchanged_by_unique() {
 fn round_trip_preserves_unique() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32 UNIQUE, w i32)",
@@ -391,7 +399,8 @@ fn round_trip_preserves_unique() {
     let image = db.to_image(8192, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         index_names(&loaded, "t"),
         vec![("plain".to_string(), false), ("t_v_key".to_string(), true)]
@@ -410,7 +419,8 @@ fn round_trip_preserves_unique() {
 fn transactional_ddl_rolls_back() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     run(&mut db, "INSERT INTO t VALUES (1, 10)");
     run(&mut db, "BEGIN");

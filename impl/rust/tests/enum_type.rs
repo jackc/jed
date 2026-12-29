@@ -8,7 +8,7 @@ use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session,
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 fn err(db: &mut Session, sql: &str) -> String {
@@ -22,7 +22,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -51,6 +51,7 @@ fn open(path: &std::path::Path) -> Session {
     )
     .unwrap()
     .session(SessionOptions::default())
+    .unwrap()
 }
 
 /// A multi-leaf table of enum keys and values, faulted from disk under the original label table,
@@ -73,7 +74,8 @@ fn add_value_over_a_demand_paged_file() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
         run(&mut db, "CREATE TYPE note AS (m mood, n i32)");
         run(
@@ -152,7 +154,8 @@ fn add_value_over_a_demand_paged_file() {
 fn add_value_rolls_back() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'happy')");
     run(&mut db, "CREATE TABLE t (m mood PRIMARY KEY)");
     run(&mut db, "BEGIN");
@@ -177,25 +180,27 @@ fn add_value_rolls_back() {
 fn prepared_plan_sees_an_added_label() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'happy')");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, m mood)");
     let ins = db.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
     let sel = db
         .prepare("SELECT id FROM t WHERE m = $1 ORDER BY id")
         .unwrap();
-    db.execute_prepared(&ins, &[Value::Int(1), Value::Text("sad".into())])
+    db.execute(&ins, &[Value::Int(1), Value::Text("sad".into())])
         .unwrap();
     let e = db
-        .execute_prepared(&ins, &[Value::Int(2), Value::Text("ok".into())])
+        .execute(&ins, &[Value::Int(2), Value::Text("ok".into())])
         .unwrap_err();
     assert_eq!(e.code(), "22P02");
     run(&mut db, "ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy'");
-    db.execute_prepared(&ins, &[Value::Int(2), Value::Text("ok".into())])
+    db.execute(&ins, &[Value::Int(2), Value::Text("ok".into())])
         .unwrap();
     let rows: Vec<Vec<Value>> = db
-        .query_prepared(&sel, &[Value::Text("ok".into())])
+        .query(&sel, &[Value::Text("ok".into())])
         .unwrap()
+        .map(|r| r.map(jed::Row::into_values))
         .collect::<jed::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(rows, vec![vec![Value::Int(2)]]);
@@ -219,7 +224,8 @@ fn query_values(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 fn sort_key_exhaustion_is_54000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE e AS ENUM ('a', 'b')");
     let mut added = 0;
     loop {
@@ -252,7 +258,8 @@ fn sort_key_exhaustion_is_54000() {
 fn view_dependency_and_retype() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
     run(&mut db, "CREATE VIEW v AS SELECT 'ok'::mood AS m");
     assert_eq!(err(&mut db, "DROP TYPE mood"), "2BP01");

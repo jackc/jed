@@ -87,7 +87,7 @@ fn gist_counting_db() -> (Database, Arc<Mutex<Counts>>, usize) {
         ..Default::default()
     })
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32)",
         "INSERT INTO t SELECT i,i FROM generate_series(1,240) i",
@@ -106,7 +106,7 @@ fn gist_counting_db() -> (Database, Arc<Mutex<Counts>>, usize) {
 fn gist_page_reads_follow_the_probe() {
     let (disk, count, pages) = gist_counting_db();
     assert_eq!(count.lock().unwrap().gist_reads, 0);
-    let mut s = disk.session(SessionOptions::default());
+    let mut s = disk.session(SessionOptions::default()).unwrap();
     let Outcome::Query { rows, .. } = s
         .query_outcome("SELECT id FROM t WHERE v = 187", &[])
         .unwrap()
@@ -240,7 +240,7 @@ fn gist_commits_reuse_root_and_untouched_subtrees() {
         assert_eq!(live, storage.live);
         assert_eq!(count.lock().unwrap().gist_reads, 0);
     }
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE other (id i32 PRIMARY KEY)", &[])
         .unwrap();
     assert_eq!(count.lock().unwrap().gist_writes, 0);
@@ -254,7 +254,7 @@ fn gist_commits_reuse_root_and_untouched_subtrees() {
         "rewrote {written} of {pages} GiST pages"
     );
     let (reopened, _) = counting_db(image(&count));
-    let mut reader = reopened.session(SessionOptions::default());
+    let mut reader = reopened.session(SessionOptions::default()).unwrap();
     for (v, id) in [(187, 187), (241, 240)] {
         let Outcome::Query { rows, .. } = reader
             .query_outcome(&format!("SELECT id FROM t WHERE v={v}"), &[])
@@ -283,7 +283,7 @@ fn gist_commits_reuse_root_and_untouched_subtrees() {
 fn unchanged_commits_preserve_bytes_and_skip_barriers() {
     let bytes = Engine::new().to_image(4096, 1).unwrap();
     let (db, count) = counting_db(bytes);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32)",
         "INSERT INTO t VALUES (1, 1)",
@@ -306,7 +306,7 @@ fn unchanged_commits_preserve_bytes_and_skip_barriers() {
             c.grows = 0;
         }
         if mode != "auto" && mode != "script" {
-            s.begin(true).unwrap();
+            s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         }
         let result = if mode == "script" {
             s.execute_script(sql).map(|_| ())
@@ -349,12 +349,12 @@ fn attachment_commit_leaves_main_unchanged() {
     let db = Database::create(path.clone(), CreateOptions::default()).unwrap();
     db.attach("a", AttachSource::file(&attached), false)
         .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     let before = std::fs::read(&path).unwrap();
     let version = db.version();
-    s.begin(true).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     for sql in [
         "DELETE FROM t WHERE id = 999",
         "CREATE TABLE a.t (id i32 PRIMARY KEY)",
@@ -373,7 +373,7 @@ fn attachment_commit_leaves_main_unchanged() {
     db.detach("a").unwrap();
     drop(db);
     let reopened = Database::open(&attached).unwrap();
-    let mut s = reopened.session(SessionOptions::default());
+    let mut s = reopened.session(SessionOptions::default()).unwrap();
     let out = s.query_outcome("SELECT id FROM t", &[]).unwrap();
     match out {
         Outcome::Query { rows, .. } => assert_eq!(rows.len(), 1),

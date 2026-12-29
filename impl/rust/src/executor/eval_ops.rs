@@ -1744,7 +1744,7 @@ pub(crate) fn assignment_error(msg: impl Into<String>) -> EngineError {
 /// Give a store-time `42804` (a value of the wrong type for its column or default) PostgreSQL's
 /// assignment hint, unless its raise site decided otherwise (spec/design/error-fields.md §11.7).
 pub(crate) fn assignment_hint(e: EngineError) -> EngineError {
-    if e.state == SqlState::DatatypeMismatch {
+    if e.state() == SqlState::DatatypeMismatch {
         e.default_hint(error_hint::ASSIGNMENT_MISMATCH)
     } else {
         e
@@ -2039,8 +2039,8 @@ pub(crate) fn resolve_row_to_composite(
                 // coercion: PostgreSQL's 42846 cannot_coerce, not the column-level 42804.
                 _ => resolve_container_assign_ty(scope, &f.ty, &f.name, item, agg, params)
                     .map_err(|mut e| {
-                        if e.state == SqlState::DatatypeMismatch {
-                            e.state = SqlState::CannotCoerce;
+                        if e.state() == SqlState::DatatypeMismatch {
+                            e.0.state = SqlState::CannotCoerce;
                         }
                         e
                     })?,

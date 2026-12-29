@@ -9,12 +9,12 @@ fn main() -> jed::Result<()> {
                 "last_item",
                 vec!["anyarray"],
                 "anyelement",
-                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                |_ctx, args: &[Value]| -> jed::Result<Value> {
                     Ok(match &args[0] {
                         Value::Array(a) => a.elements.last().cloned().unwrap_or(Value::Null),
                         _ => Value::Null,
                     })
-                }),
+                },
             )
             .volatility(Volatility::Immutable),
         )?
@@ -24,7 +24,7 @@ fn main() -> jed::Result<()> {
                 "zero_based",
                 vec!["anyarray"],
                 "anyarray",
-                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                |_ctx, args: &[Value]| -> jed::Result<Value> {
                     let Value::Array(a) = &args[0] else {
                         unreachable!("strict, and an array slot")
                     };
@@ -33,7 +33,7 @@ fn main() -> jed::Result<()> {
                         vec![0; a.ndim()],
                         a.elements.clone(),
                     )?))
-                }),
+                },
             )
             .volatility(Volatility::Immutable),
         )?
@@ -44,12 +44,12 @@ fn main() -> jed::Result<()> {
                 "halve",
                 vec!["family:integer"],
                 "same_as_input",
-                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                |_ctx, args: &[Value]| -> jed::Result<Value> {
                     let Value::Int(n) = args[0] else {
                         unreachable!("strict, and an integer slot")
                     };
                     Ok(Value::Int(n / 2))
-                }),
+                },
             )
             .volatility(Volatility::Immutable),
         )?
@@ -61,19 +61,25 @@ fn main() -> jed::Result<()> {
                 "either",
                 vec!["anycompatible", "anycompatible"],
                 "anycompatible",
-                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                |_ctx, args: &[Value]| -> jed::Result<Value> {
                     Ok(match &args[0] {
                         Value::Null => args[1].clone(),
                         v => v.clone(),
                     })
-                }),
+                },
             )
             .volatility(Volatility::Immutable)
             .strict(false),
         )?
         .build();
 
-    let db = Database::open_with_options("tracker.jed", OpenOptions { environment: env, ..Default::default() })?;
+    let db = Database::open_with_options(
+        "tracker.jed",
+        OpenOptions {
+            environment: env,
+            ..Default::default()
+        },
+    )?;
 
     for row in db.query(
         "SELECT last_item(ARRAY(

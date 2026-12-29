@@ -9,7 +9,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 fn err(db: &mut Session, sql: &str) -> String {
@@ -23,7 +23,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -40,7 +40,8 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 fn jsonb_primary_key_is_unsupported() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         err(&mut db, "CREATE TABLE t (k jsonb PRIMARY KEY)"),
         "0A000"
@@ -53,7 +54,8 @@ fn jsonb_primary_key_is_unsupported() {
 fn json_primary_key_is_unsupported() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(err(&mut db, "CREATE TABLE t (k json PRIMARY KEY)"), "0A000");
 }
 
@@ -62,12 +64,14 @@ fn json_primary_key_is_unsupported() {
 fn jsonb_index_and_unique_are_unsupported() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j jsonb)");
     assert_eq!(err(&mut db, "CREATE INDEX i ON t (j)"), "0A000");
     let mut db2 = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         err(
             &mut db2,
@@ -84,7 +88,8 @@ fn jsonb_index_and_unique_are_unsupported() {
 fn jsonb_pretty_matches_pg() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let q = |db: &mut Session, sql: &str| -> String {
         match db.query_outcome(sql, &[]).unwrap() {
             Outcome::Query { rows, .. } => rows[0][0].render(),
@@ -117,7 +122,8 @@ fn large_jsonb_spills_and_round_trips() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j jsonb)");
     // A ~6000-byte string node — far above RECORD_MAX (~2034 at page 4096) — forces a spill.
     let big = "a".repeat(6000);
@@ -128,7 +134,8 @@ fn large_jsonb_spills_and_round_trips() {
     let image = db.to_image(4096, 1).expect("serialize image");
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("load image")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
 
     let rows = query(&mut loaded, "SELECT id, j FROM t ORDER BY id");
     assert_eq!(rows[0][0], "1");
@@ -145,7 +152,8 @@ fn large_json_spills_verbatim() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j json)");
     // Verbatim text with irregular internal spacing, padded past RECORD_MAX.
     let pad = " ".repeat(6000);
@@ -161,7 +169,8 @@ fn large_json_spills_verbatim() {
     let image = db.to_image(4096, 1).expect("serialize image");
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("load image")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let rows = query(&mut loaded, "SELECT j FROM t WHERE id = 1");
     assert_eq!(rows[0][0], verbatim); // verbatim bytes, whitespace preserved
 }
@@ -173,7 +182,8 @@ fn large_json_spills_verbatim() {
 fn json_serialize_jsonb_diverges_from_pg() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query(&mut db, "SELECT JSON_SERIALIZE('{\"b\":2,\"a\":1}'::jsonb)")[0][0],
         "{\"a\": 1, \"b\": 2}" // jed: the jsonb canonical text; PG 18: NULL
@@ -188,7 +198,8 @@ fn json_serialize_jsonb_diverges_from_pg() {
 fn json_populate_non_composite_and_complex_field_divergences() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE TYPE poly AS (name text, pts i32[])");
     assert_eq!(
@@ -214,7 +225,8 @@ fn json_populate_non_composite_and_complex_field_divergences() {
 fn json_record_composite_array_column_is_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     assert_eq!(
         err(
@@ -242,7 +254,8 @@ fn json_record_composite_array_column_is_0a000() {
 fn json_query_fn_deferred_clauses_are_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "SELECT JSON_QUERY('{\"a\":1}', '$.a' OMIT QUOTES)",
         "SELECT JSON_QUERY('{\"a\":1}', '$.a' RETURNING int)",
@@ -259,7 +272,8 @@ fn json_query_fn_deferred_clauses_are_0a000() {
 fn json_table_deferred_features_are_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (x i32 PATH '$.x') PLAN DEFAULT (x))",
         "SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (x i32[] PATH '$.x'))",
@@ -284,7 +298,8 @@ fn jsonb_all_node_kinds_round_trip() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j jsonb)");
     run(
         &mut db,
@@ -293,7 +308,8 @@ fn jsonb_all_node_kinds_round_trip() {
     let image = db.to_image(4096, 1).expect("serialize image");
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("load image")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let rows = query(&mut loaded, "SELECT j FROM t WHERE id = 1");
     assert_eq!(
         rows[0][0],

@@ -54,13 +54,13 @@ pub enum IntegrityLevel {
 
 /// The options of [`Database::integrity_check`](crate::Database::integrity_check)
 /// (spec/design/integrity-check.md §2).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct IntegrityCheckOptions {
     /// `Full` by default.
     pub level: IntegrityLevel,
     /// Stop after this many findings and set [`IntegrityReport::truncated`]; `0` means no limit.
     /// `100` by default.
-    pub max_findings: u32,
+    pub max_findings: crate::Limit,
     /// Also re-check declared constraints against the stored rows — `NOT NULL` (composite fields'
     /// included), column typmods, domains, `CHECK`, uniqueness, foreign keys, and `EXCLUDE` (§3.4) —
     /// as a stage after every table's trees.
@@ -74,7 +74,7 @@ impl Default for IntegrityCheckOptions {
     fn default() -> Self {
         IntegrityCheckOptions {
             level: IntegrityLevel::Full,
-            max_findings: 100,
+            max_findings: crate::Limit::Default,
             constraints: false,
             cancel: None,
         }
@@ -152,8 +152,8 @@ type Step<T> = std::result::Result<T, Halt>;
 /// A read failure's message when it is a statement about the bytes (`XX001`, a finding); any other
 /// error (I/O, cancellation, a lost owner) fails the call.
 fn corrupt_message(e: EngineError) -> Step<String> {
-    if e.state == SqlState::DataCorrupted {
-        Ok(e.message.clone())
+    if e.state() == SqlState::DataCorrupted {
+        Ok(e.message().to_owned())
     } else {
         Err(Halt::Error(e))
     }
@@ -262,7 +262,7 @@ pub(crate) fn run(
         page_count: generation.page_count,
         full: opts.level == IntegrityLevel::Full,
         constraints: opts.constraints,
-        max: opts.max_findings as usize,
+        max: opts.max_findings.count("max_findings", 100)?,
         cancel: opts.cancel.as_ref(),
         report: IntegrityReport::default(),
         reached: RefCell::new(PageSet::new(generation.page_count)),
@@ -634,12 +634,12 @@ impl Checker<'_> {
                 }
                 Err(e) => e,
             };
-            if !mark || e.state != SqlState::DataCorrupted {
+            if !mark || e.state() != SqlState::DataCorrupted {
                 return Err(Halt::Error(e));
             }
             let key = node.key_at(i);
             let key: &[u8] = &key;
-            let detail = format!("column {}: {}", column(c), e.message);
+            let detail = format!("column {}: {}", column(c), e.message());
             let object = Some(object);
             match violation.get() {
                 Some((kind, at)) => self.add(kind, object, Some(at), Some(key), detail)?,
@@ -1002,7 +1002,7 @@ impl Checker<'_> {
                                         object,
                                         Some(page),
                                         None,
-                                        e.message.clone(),
+                                        e.message().to_owned(),
                                     );
                                 }
                             }
@@ -1090,9 +1090,11 @@ impl Checker<'_> {
                     );
                     let derived = match derived {
                         Ok(derived) => derived,
-                        Err(e) if e.state == SqlState::QueryCanceled => return Err(Halt::Error(e)),
+                        Err(e) if e.state() == SqlState::QueryCanceled => {
+                            return Err(Halt::Error(e));
+                        }
                         Err(e) => {
-                            let detail = format!("{}: {}", e.code(), e.message);
+                            let detail = format!("{}: {}", e.code(), e.message());
                             c.add(
                                 kinds::INDEX_ENTRY_ERROR,
                                 Some(&idx.name),
@@ -1324,21 +1326,21 @@ impl Checker<'_> {
                     c.engine.session.mint_statement_rng();
                     match c.engine.apply_domain_plan_for_check(plan, v) {
                         Ok(()) => continue,
-                        Err(e) if e.state == SqlState::QueryCanceled => {
+                        Err(e) if e.state() == SqlState::QueryCanceled => {
                             return Err(Halt::Error(e));
                         }
                         Err(e)
                             if matches!(
-                                e.state,
+                                e.state(),
                                 SqlState::NotNullViolation | SqlState::CheckViolation
                             ) =>
                         {
-                            let detail = format!("column {}: {}", col.name, e.message);
+                            let detail = format!("column {}: {}", col.name, e.message());
                             (kinds::DOMAIN_VIOLATION, detail)
                         }
                         Err(e) => {
                             let detail =
-                                format!("column {}: {}: {}", col.name, e.code(), e.message);
+                                format!("column {}: {}: {}", col.name, e.code(), e.message());
                             (kinds::DOMAIN_CHECK_ERROR, detail)
                         }
                     }
@@ -1379,9 +1381,9 @@ impl Checker<'_> {
                     c.add(kinds::CHECK_VIOLATION, object, None, Some(key), detail)
                 }
                 Ok(_) => Ok(()),
-                Err(e) if e.state == SqlState::QueryCanceled => Err(Halt::Error(e)),
+                Err(e) if e.state() == SqlState::QueryCanceled => Err(Halt::Error(e)),
                 Err(e) => {
-                    let detail = format!("{}: {}", e.code(), e.message);
+                    let detail = format!("{}: {}", e.code(), e.message());
                     c.add(kinds::CHECK_ERROR, object, None, Some(key), detail)
                 }
             }
@@ -1519,8 +1521,8 @@ impl Checker<'_> {
                             Err("no referenced row".to_string())
                         }
                     }
-                    Err(e) if e.state == SqlState::QueryCanceled => return Err(Halt::Error(e)),
-                    Err(e) => Err(format!("{}: {}", e.code(), e.message)),
+                    Err(e) if e.state() == SqlState::QueryCanceled => return Err(Halt::Error(e)),
+                    Err(e) => Err(format!("{}: {}", e.code(), e.message())),
                 }
             };
             match found {
@@ -1555,7 +1557,7 @@ impl Checker<'_> {
         }
         let chk = match self.engine.new_exclusion_check(ctx.table, exc, def, rindex) {
             Ok(chk) => chk,
-            Err(e) if e.state == SqlState::QueryCanceled => return Err(Halt::Error(e)),
+            Err(e) if e.state() == SqlState::QueryCanceled => return Err(Halt::Error(e)),
             // A host operator now missing or stale: the constraint cannot be checked.
             Err(_) => {
                 self.skip(&exc.name, kinds::SKIP_MISSING_HOST_FUNCTION);
@@ -1572,7 +1574,7 @@ impl Checker<'_> {
                 Ok(Some(probe)) => probe,
                 // A row that cannot conflict, or whose predicate raises, takes no part.
                 Ok(None) => return Ok(()),
-                Err(e) if e.state == SqlState::QueryCanceled => return Err(Halt::Error(e)),
+                Err(e) if e.state() == SqlState::QueryCanceled => return Err(Halt::Error(e)),
                 Err(_) => return Ok(()),
             };
             let own: HashSet<&[u8]> = HashSet::from([key]);

@@ -262,7 +262,7 @@ impl Engine {
                                 node.hash_build_rows,
                                 node.hash_probe_rows,
                             ]
-                            .map(Value::Int),
+                            .map(|n| Value::Int(n.map_or(-1, |n| n as i64))),
                         );
                     }
                 }
@@ -313,7 +313,7 @@ impl Engine {
                             op.hash_build_rows,
                             op.hash_probe_rows,
                         ]
-                        .map(Value::Int),
+                        .map(|n| Value::Int(n.map_or(-1, |n| n as i64))),
                     );
                 }
                 body.rows.push(row);

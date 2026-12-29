@@ -305,15 +305,15 @@ impl App {
                         _ => "",
                     };
                     // The one-line message log carries the structured Detail and Hint inline (cli.md §5).
-                    let detail = match &e.detail {
+                    let detail = match &e.detail() {
                         Some(d) => format!("  DETAIL: {d}"),
                         None => String::new(),
                     };
-                    let engine_hint = match &e.hint {
+                    let engine_hint = match &e.hint() {
                         Some(h) => format!("  HINT: {h}"),
                         None => String::new(),
                     };
-                    let database = match e.database_name.as_deref() {
+                    let database = match e.database_name() {
                         Some(db) if db != "main" => format!("  DATABASE: {db}"),
                         _ => String::new(),
                     };
@@ -321,7 +321,7 @@ impl App {
                         format!(
                             "ERROR {}: {}{detail}{engine_hint}{database}{hint}",
                             e.code(),
-                            e.message
+                            e.message()
                         ),
                         true,
                     );
@@ -344,7 +344,8 @@ mod tests {
     fn app() -> App {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         db.execute(
             "CREATE TABLE \"Users\" (id i32 PRIMARY KEY, score i32)",
             &[],

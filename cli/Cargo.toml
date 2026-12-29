@@ -16,7 +16,7 @@ name = "jed"
 path = "src/main.rs"
 
 [dependencies]
-jed = { path = "../impl/rust" }
+jed = { path = "../impl/rust", features = ["tooling"] }
 # The `jed migrate` subcommand bundles the migrate crate (design.md §9): a sibling consumer of
 # the same Rust core, so migrations ship in the CLI with no separate binary to install. Not a
 # third-party dependency — it is part of this repo and depends only on the jed core + std.

@@ -26,11 +26,9 @@ fn answer(n: i64) -> HostFunction {
         "answer",
         Vec::<ScalarType>::new(),
         ScalarType::Int64,
-        Box::new(
-            move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
-                Ok(Value::Int(n))
-            },
-        ),
+        move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+            Ok(Value::Int(n))
+        },
     )
 }
 
@@ -44,7 +42,7 @@ fn db_in(env: &Environment) -> Database {
 
 /// The single value `sql` returns, rendered.
 fn scalar(db: &Database, sql: &str) -> jed::Result<String> {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let mut rows = s.query(sql, &[])?;
     let first = rows.next().transpose()?;
     Ok(first.expect("one row")[0].render())
@@ -178,11 +176,9 @@ fn to_builder_shares_contents_and_changes_only_what_it_is_told() {
             "answer2",
             Vec::<ScalarType>::new(),
             ScalarType::Int64,
-            Box::new(
-                |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
-                    Ok(Value::Int(2))
-                },
-            ),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
+                Ok(Value::Int(2))
+            },
         ))
         .unwrap()
         .build();
@@ -243,6 +239,6 @@ fn a_database_outlives_the_callers_environment() {
     db.execute("INSERT INTO side.t VALUES (answer())", &[])
         .unwrap();
     assert_eq!(scalar(&db, "SELECT a FROM side.t").unwrap(), "7");
-    let s = db.session(SessionOptions::default());
+    let s = db.session(SessionOptions::default()).unwrap();
     assert!(Environment::ptr_eq(s.environment(), db.environment()));
 }

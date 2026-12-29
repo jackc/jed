@@ -11,7 +11,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let verify = args.get(2).is_some_and(|arg| arg == "--verify-only");
     let db = Database::create(CreateOptions::default()).unwrap();
-    let mut session = db.session(SessionOptions::default());
+    let mut session = db.session(SessionOptions::default()).unwrap();
     let mut repetitions = 0;
     let mut validation = 0;
     for line in fs::read_to_string(&args[1]).unwrap().lines() {
@@ -43,7 +43,7 @@ fn main() {
                     .collect();
                 let mut hash = 0xcbf29ce484222325_u64;
                 let mut run = |i: usize, checksum: bool| -> usize {
-                    let rows = session.query_prepared(&stmt, &parameters[i]).unwrap();
+                    let rows = session.query(&stmt, &parameters[i]).unwrap();
                     let mut count = 0;
                     for row in rows {
                         let row = row.unwrap();

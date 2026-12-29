@@ -1616,10 +1616,10 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             "wordset_contains",
             vec!["wordset", "wordset"],
             "boolean",
-            Box::new(move |_ctx, args| {
+            move |_ctx, args| {
                 let a = words(&args[0]);
                 Ok(Value::Bool(words(&args[1]).iter().all(|w| a.contains(w))))
-            }),
+            },
         )
         .volatility(Volatility::Immutable)
         .component_id(component_of("wordset_contains", &["wordset", "wordset"])),
@@ -1642,13 +1642,13 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 name,
                 vec!["wordset", "wordset"],
                 "boolean",
-                Box::new(move |_ctx, args| {
+                move |_ctx, args| {
                     if matches!(args[0], Value::Null) || matches!(args[1], Value::Null) {
                         return Ok(Value::Bool(true));
                     }
                     let a = words(&args[0]);
                     Ok(Value::Bool(words(&args[1]).iter().any(|w| a.contains(w))))
-                }),
+                },
             )
             .strict(strict)
             .volatility(volatility)
@@ -1664,17 +1664,12 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         ("wordset_any_rev", ["text[]", "wordset"], 1),
     ] {
         b = b.register_function(
-            HostFunction::new(
-                name,
-                signature.to_vec(),
-                "boolean",
-                Box::new(move |_ctx, args| {
-                    let keys = words(&args[index]);
-                    Ok(Value::Bool(
-                        probe_words(&args[1 - index]).any(|p| keys.iter().any(|k| k == p)),
-                    ))
-                }),
-            )
+            HostFunction::new(name, signature.to_vec(), "boolean", move |_ctx, args| {
+                let keys = words(&args[index]);
+                Ok(Value::Bool(
+                    probe_words(&args[1 - index]).any(|p| keys.iter().any(|k| k == p)),
+                ))
+            })
             .volatility(Volatility::Immutable)
             .component_id(component_of(name, &signature)),
         )?;
@@ -1693,11 +1688,11 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             "wordset_words",
             vec!["wordset"],
             "text[]",
-            Box::new(move |_ctx, args| {
+            move |_ctx, args| {
                 Ok(Value::Array(crate::ArrayVal::one_dim(
                     tokens(&args[0]).collect(),
                 )))
-            }),
+            },
         )
         .volatility(Volatility::Immutable)
         .component_id(component_of("wordset_words", &["wordset"])),
@@ -1708,7 +1703,7 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             "wordset_matrix",
             vec!["wordset"],
             "text[]",
-            Box::new(move |_ctx, args| {
+            move |_ctx, args| {
                 let mut words = tokens(&args[0]).peekable();
                 let n = words.len();
                 let mut elements = Vec::with_capacity(2 * n);
@@ -1722,7 +1717,7 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                     (vec![n, 2], vec![0, -1])
                 };
                 Ok(Value::Array(crate::ArrayVal::try_new(dims, lbs, elements)?))
-            }),
+            },
         )
         .volatility(Volatility::Immutable)
         .component_id(component_of("wordset_matrix", &["wordset"])),
@@ -1813,26 +1808,18 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_type(band64)?;
     for rhs in ["i64", "i64[]"] {
         b = b.register_function(
-            HostFunction::new(
-                "band_has",
-                vec!["band64", rhs],
-                "boolean",
-                Box::new(|_ctx, args| {
-                    let v = args[0].as_host_int().unwrap_or_default();
-                    Ok(Value::Bool(band_in(v, v, &args[1])))
-                }),
-            )
+            HostFunction::new("band_has", vec!["band64", rhs], "boolean", |_ctx, args| {
+                let v = args[0].as_host_int().unwrap_or_default();
+                Ok(Value::Bool(band_in(v, v, &args[1])))
+            })
             .volatility(Volatility::Immutable)
             .component_id(component_of("band_has", &["band64", rhs])),
         )?;
     }
     b = b.register_function(
-        HostFunction::new(
-            "band64",
-            vec!["i64"],
-            "band64",
-            Box::new(move |_ctx, args| Ok(h.int_value(int_arg(&args[0])))),
-        )
+        HostFunction::new("band64", vec!["i64"], "band64", move |_ctx, args| {
+            Ok(h.int_value(int_arg(&args[0])))
+        })
         .volatility(Volatility::Immutable)
         .component_id(component_of("band64", &["i64"])),
     )?;
@@ -1852,13 +1839,13 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             "band_or_null",
             vec!["band64", "i64"],
             "boolean",
-            Box::new(|_ctx, args| {
+            |_ctx, args| {
                 if matches!(args[0], Value::Null) || matches!(args[1], Value::Null) {
                     return Ok(Value::Bool(true));
                 }
                 let v = args[0].as_host_int().unwrap_or_default();
                 Ok(Value::Bool(band_of(v) == int_arg(&args[1])))
-            }),
+            },
         )
         .strict(false)
         .volatility(Volatility::Immutable)
@@ -1870,10 +1857,10 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             "band_volatile",
             vec!["i64", "band64"],
             "boolean",
-            Box::new(|_ctx, args| {
+            |_ctx, args| {
                 let v = args[1].as_host_int().unwrap_or_default();
                 Ok(Value::Bool(band_of(v) == int_arg(&args[0])))
-            }),
+            },
         )
         .volatility(Volatility::Volatile)
         .component_id(component_of("band_volatile", &["i64", "band64"])),
@@ -1888,19 +1875,14 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     )?;
     let near_args = ["band64", "band64", "f64"];
     b = b.register_function(
-        HostFunction::new(
-            "band_near",
-            near_args.to_vec(),
-            "boolean",
-            Box::new(|_, args| {
-                let a = args[0].as_host_int().unwrap() as f64;
-                let b = args[1].as_host_int().unwrap() as f64;
-                let Value::Float64(r) = args[2] else {
-                    unreachable!("band_near scalar requires f64")
-                };
-                Ok(Value::Bool((a - b).abs() <= r))
-            }),
-        )
+        HostFunction::new("band_near", near_args.to_vec(), "boolean", |_, args| {
+            let a = args[0].as_host_int().unwrap() as f64;
+            let b = args[1].as_host_int().unwrap() as f64;
+            let Value::Float64(r) = args[2] else {
+                unreachable!("band_near scalar requires f64")
+            };
+            Ok(Value::Bool((a - b).abs() <= r))
+        })
         .volatility(Volatility::Immutable)
         .traps(false)
         .component_id(component_of("band_near", &near_args)),
@@ -1911,19 +1893,14 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         ("<#>", "band_nullable_distance", true),
     ] {
         b = b.register_function(
-            HostFunction::new(
-                function,
-                lt_args.to_vec(),
-                "f64",
-                Box::new(move |_, args| {
-                    let a = args[0].as_host_int().unwrap();
-                    let b = args[1].as_host_int().unwrap();
-                    if nullable && (a == 0 || b == 0) {
-                        return Ok(Value::Null);
-                    }
-                    Ok(Value::Float64((a as f64 - b as f64).abs()))
-                }),
-            )
+            HostFunction::new(function, lt_args.to_vec(), "f64", move |_, args| {
+                let a = args[0].as_host_int().unwrap();
+                let b = args[1].as_host_int().unwrap();
+                if nullable && (a == 0 || b == 0) {
+                    return Ok(Value::Null);
+                }
+                Ok(Value::Float64((a as f64 - b as f64).abs()))
+            })
             .volatility(Volatility::Immutable)
             .traps(false)
             .component_id(component_of(function, &lt_args)),

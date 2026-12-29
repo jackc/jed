@@ -14,7 +14,7 @@ const ROWS: i64 = 5000;
 /// the row number `g`.
 fn table_bytes(ty: &str, expr: &str) -> i64 {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute(&format!("CREATE TABLE t (id i64 PRIMARY KEY, v {ty})"), &[])
         .unwrap();
     s.execute(

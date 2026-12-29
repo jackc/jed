@@ -33,7 +33,7 @@ pub(crate) fn operator_slot_env() -> Environment {
         );
         b = b
             .register_type(ty)
-            .unwrap_or_else(|e| panic!("register type: {}", e.message));
+            .unwrap_or_else(|e| panic!("register type: {}", e.message()));
     }
     let casts = [
         ("amt_i64", "amt", "i64"),
@@ -48,27 +48,25 @@ pub(crate) fn operator_slot_env() -> Environment {
             func,
             vec![src],
             dst,
-            Box::new(
-                move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
-                    let n = a[0].as_host_int().expect("an integer-class host value");
-                    Ok(if to_text {
-                        Value::Text(n.to_string())
-                    } else {
-                        Value::Int(n)
-                    })
-                },
-            ),
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+                let n = a[0].as_host_int().expect("an integer-class host value");
+                Ok(if to_text {
+                    Value::Text(n.to_string())
+                } else {
+                    Value::Int(n)
+                })
+            },
         )
         .volatility(Volatility::Immutable)
         .component_id(format!("test/{func}"));
         b = b
             .register_function(f)
-            .unwrap_or_else(|e| panic!("register function: {}", e.message));
+            .unwrap_or_else(|e| panic!("register function: {}", e.message()));
     }
     for (func, src, dst) in casts {
         b = b
             .register_cast(HostCast::new(src, dst, func, CastContext::Implicit))
-            .unwrap_or_else(|e| panic!("register cast: {}", e.message));
+            .unwrap_or_else(|e| panic!("register cast: {}", e.message()));
     }
     b.build()
 }
@@ -80,13 +78,14 @@ fn host_operand_conversion() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in [
         "CREATE TABLE m (id i32 PRIMARY KEY, a amt, d dual, w twin)",
         "INSERT INTO m VALUES (1, '$5', '$7', '$9'), (2, NULL, NULL, NULL), (3, '$-2', '$3', '$1')",
     ] {
         db.query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
     }
     // (sql, want rows joined by ";" with cells joined by "|", or want SQLSTATE).
     let cases: &[(&str, Result<&str, &str>)] = &[
@@ -166,8 +165,8 @@ fn host_operand_conversion() {
                 assert_eq!(got.join(";"), *want, "{sql}");
             }
             (Ok(_), Ok(_)) => panic!("{sql}: not a query"),
-            (Ok(_), Err(e)) => panic!("{sql}: {} {}", e.code(), e.message),
-            (Err(code), Err(e)) => assert_eq!(e.code(), *code, "{sql}: {}", e.message),
+            (Ok(_), Err(e)) => panic!("{sql}: {} {}", e.code(), e.message()),
+            (Err(code), Err(e)) => assert_eq!(e.code(), *code, "{sql}: {}", e.message()),
             (Err(code), Ok(_)) => panic!("{sql}: succeeded, want {code}"),
         }
     }
@@ -210,9 +209,9 @@ fn host_operator_ranked_with_reserved() {
                         "dual_i64",
                         vec!["dual"],
                         "i64",
-                        Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+                        |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                             Ok(Value::Int(a[0].as_host_int().expect("a dual")))
-                        }),
+                        },
                     )
                     .volatility(Volatility::Immutable),
                 )
@@ -228,9 +227,9 @@ fn host_operator_ranked_with_reserved() {
                         "dual_plus_f64",
                         vec!["dual", "f64"],
                         "text",
-                        Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                        |_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
                             Ok(Value::Text("host".to_string()))
-                        }),
+                        },
                     )
                     .volatility(Volatility::Immutable),
                 )
@@ -238,20 +237,21 @@ fn host_operator_ranked_with_reserved() {
             .and_then(|b| {
                 b.register_operator(jed::HostOperator::new("+", "dual_plus_f64", "dual", "f64"))
             })
-            .unwrap_or_else(|e| panic!("register: {}", e.message))
+            .unwrap_or_else(|e| panic!("register: {}", e.message()))
             .build();
         let mut db = Database::create_memory(MemoryOptions {
             environment: env,
             ..Default::default()
         })
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         for s in [
             "CREATE TABLE m (id i32 PRIMARY KEY, d dual)",
             "INSERT INTO m VALUES (1, '$7')",
         ] {
             db.query_outcome(s, &[])
-                .unwrap_or_else(|e| panic!("{s}: {}", e.message));
+                .unwrap_or_else(|e| panic!("{s}: {}", e.message()));
         }
         let got = match db.query_outcome(sql, &[]) {
             Ok(Outcome::Query { rows, .. }) => rows
@@ -260,7 +260,7 @@ fn host_operator_ranked_with_reserved() {
                 .collect::<Vec<_>>()
                 .join(","),
             Ok(_) => panic!("{sql}: not a query"),
-            Err(e) => panic!("cast cost {cast_cost}: {sql}: {}", e.message),
+            Err(e) => panic!("cast cost {cast_cost}: {sql}: {}", e.message()),
         };
         assert_eq!(got, want, "cast cost {cast_cost}: {sql}");
     }
@@ -279,9 +279,7 @@ fn jsonb_delete_ranks_at_no_cost() {
                 "jb_minus_dec",
                 vec!["jsonb", "decimal"],
                 "text",
-                Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
-                    Ok(Value::Text("host".to_string()))
-                }),
+                |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Text("host".to_string())),
             )
             .volatility(Volatility::Immutable),
         )
@@ -293,14 +291,15 @@ fn jsonb_delete_ranks_at_no_cost() {
                 "decimal",
             ))
         })
-        .unwrap_or_else(|e| panic!("register: {}", e.message))
+        .unwrap_or_else(|e| panic!("register: {}", e.message()))
         .build();
     let mut db = Database::create_memory(MemoryOptions {
         environment: env,
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for (sql, want) in [
         (
             "SELECT '[1, 2, 3, 4]'::jsonb - CAST(1.5::decimal + 1.0::f64 AS i32)",
@@ -316,7 +315,7 @@ fn jsonb_delete_ranks_at_no_cost() {
                 .collect::<Vec<_>>()
                 .join(","),
             Ok(_) => panic!("{sql}: not a query"),
-            Err(e) => panic!("{sql}: {}", e.message),
+            Err(e) => panic!("{sql}: {}", e.message()),
         };
         assert_eq!(got, want, "{sql}");
     }

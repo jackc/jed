@@ -137,7 +137,7 @@ test("remote: a page client has no floor, and a relaxed one refuses a local comm
     try {
       assert.equal(pageServiceRoleForTesting(remote), "client");
       const refused = (fn: () => void): void => {
-        assert.throws(fn, (error: EngineError) => error.code() === "0A000");
+        assert.throws(fn, (error: EngineError) => error.code === "0A000");
       };
       refused(() => remote.durableVersion("main"));
       refused(() => remote.flush("main"));

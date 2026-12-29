@@ -4,21 +4,23 @@ use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 #[test]
 fn add_column_rewrite_matches_fresh_table_bytes() {
     let mut altered = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut altered, "CREATE TABLE t (id i32 PRIMARY KEY)");
     run(&mut altered, "INSERT INTO t VALUES (1), (2)");
     run(&mut altered, "ALTER TABLE t ADD v i32 DEFAULT 7");
 
     let mut fresh = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut fresh,
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32 DEFAULT 7)",
@@ -35,7 +37,8 @@ fn add_column_rewrite_matches_fresh_table_bytes() {
 fn drop_column_rewrite_matches_fresh_table_bytes() {
     let mut altered = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut altered,
         "CREATE TABLE t (obsolete text, id i32 PRIMARY KEY, v i32 DEFAULT 7)",
@@ -48,7 +51,8 @@ fn drop_column_rewrite_matches_fresh_table_bytes() {
 
     let mut fresh = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut fresh,
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32 DEFAULT 7)",
@@ -66,7 +70,8 @@ fn type_and_primary_key_rewrites_match_fresh_table_bytes() {
     let image = |setup: &[&str]| {
         let mut db = Database::create_memory(MemoryOptions::default())
             .unwrap()
-            .session(SessionOptions::default());
+            .session(SessionOptions::default())
+            .unwrap();
         for sql in setup {
             run(&mut db, sql);
         }
@@ -105,7 +110,8 @@ fn type_and_primary_key_rewrites_match_fresh_table_bytes() {
 fn rename_rewrite_quotes_the_substituted_name() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE r (a i32 CHECK (a > 0), b i32 CHECK (B IS NULL OR b > a))",
@@ -124,7 +130,8 @@ fn rename_rewrite_quotes_the_substituted_name() {
     let image = db.to_image(8192, 1).unwrap();
     let loaded = Database::from_image(&image, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(texts(&loaded), want);
 }
 
@@ -134,7 +141,8 @@ fn rename_rewrite_quotes_the_substituted_name() {
 fn rename_column_leaves_expression_keywords() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, \"unknown\" boolean, \"leading\" text, \"from\" text, \

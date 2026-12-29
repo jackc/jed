@@ -967,7 +967,7 @@ impl Engine {
                 &mut pt,
             )
             .map_err(|e| {
-                if e.state == SqlState::DatatypeMismatch {
+                if e.state() == SqlState::DatatypeMismatch {
                     err()
                 } else {
                     e

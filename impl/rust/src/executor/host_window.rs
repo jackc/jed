@@ -567,3 +567,9 @@ impl<'c, 'p> HostWindow<'c, 'p> {
         got.map_err(|e| self.ctx.fail(e))
     }
 }
+
+impl std::fmt::Debug for HostWindow<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostWindow").finish_non_exhaustive()
+    }
+}

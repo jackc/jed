@@ -51,7 +51,8 @@ fn scan(path: &std::path::Path) -> Result<Vec<Vec<String>>> {
             ..OpenOptions::default()
         },
     )?
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let out = match db.query_outcome("SELECT id, body FROM t ORDER BY id", &[])? {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -78,7 +79,8 @@ fn seed(path: &std::path::Path) {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, body text)", &[])
         .unwrap();
     let big = filler_text(600);

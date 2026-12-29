@@ -146,14 +146,14 @@ fn ok_result(mut rows: Rows) -> *mut u8 {
     }
     for row in &mut rows {
         if let Err(e) = row {
-            return err_buf(e.code(), &e.message);
+            return err_buf(e.code(), e.message());
         }
     }
     let mut b = Buf::new(TAG_STATEMENT);
     match rows.rows_affected() {
         Some(n) => {
             b.u8(1);
-            b.i64(n);
+            b.i64(n as i64);
         }
         None => {
             b.u8(0);
@@ -179,7 +179,7 @@ fn ok_rows(mut rows: Rows) -> *mut u8 {
         // A mid-drain error ends the result; report it (discarding the partial buffer `b`).
         let row = match row {
             Ok(row) => row,
-            Err(e) => return err_buf(e.code(), &e.message),
+            Err(e) => return err_buf(e.code(), e.message()),
         };
         nrows += 1;
         for v in row {
@@ -322,7 +322,7 @@ pub struct Conn {
 
 /// Wrap a freshly-opened core as a connection (minting its long-lived autocommit session).
 fn new_conn(db: Database) -> Conn {
-    let sess = db.session(SessionOptions::default());
+    let sess = db.session(SessionOptions::default()).unwrap();
     Conn { db, sess }
 }
 
@@ -376,7 +376,7 @@ pub extern "C" fn jed_create(path: *const c_char, locking: u8) -> *mut u8 {
             },
         ) {
             Ok(db) => ok_handle(Box::into_raw(Box::new(new_conn(db))) as usize as u64),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -401,7 +401,7 @@ pub extern "C" fn jed_open(path: *const c_char, read_only: u8, locking: u8) -> *
         };
         match Database::open_with_options(path, opts) {
             Ok(db) => ok_handle(Box::into_raw(Box::new(new_conn(db))) as usize as u64),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -461,7 +461,7 @@ pub extern "C" fn jed_execute(db: *mut Conn, sql: *const c_char) -> *mut u8 {
         };
         match conn.sess.query(sql, &[]) {
             Ok(rows) => ok_result(rows),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -484,7 +484,7 @@ pub extern "C" fn jed_prepare(db: *mut Conn, sql: *const c_char) -> *mut u8 {
         };
         match conn.sess.prepare(sql) {
             Ok(stmt) => ok_handle(Box::into_raw(Box::new(stmt)) as usize as u64),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -509,11 +509,11 @@ pub extern "C" fn jed_stmt_query(
             Ok(v) => v,
             Err(b) => return b,
         };
-        match conn.sess.query_prepared(stmt, &params) {
+        match conn.sess.query(stmt, &params) {
             // query_prepared now streams (spec/design/streaming.md §7), so drain via ok_rows, which
             // surfaces a mid-drain error instead of truncating.
             Ok(rows) => ok_rows(rows),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -537,9 +537,9 @@ pub extern "C" fn jed_stmt_execute(
             Ok(v) => v,
             Err(b) => return b,
         };
-        match conn.sess.query_prepared(stmt, &params) {
+        match conn.sess.query(stmt, &params) {
             Ok(rows) => ok_result(rows),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }

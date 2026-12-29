@@ -313,11 +313,11 @@ fn register_extension(
 ) -> std::result::Result<jed::EnvironmentBuilder, String> {
     match name {
         "inet" => jed::hostext::inet::register(builder)
-            .map_err(|e| format!("load-extension: {name}: {}", e.message)),
+            .map_err(|e| format!("load-extension: {name}: {}", e.message())),
         "layouts" => jed::hostext::layouts::register(builder)
-            .map_err(|e| format!("load-extension: {name}: {}", e.message)),
+            .map_err(|e| format!("load-extension: {name}: {}", e.message())),
         "tiers" => jed::hostext::tiers::register(builder)
-            .map_err(|e| format!("load-extension: {name}: {}", e.message)),
+            .map_err(|e| format!("load-extension: {name}: {}", e.message())),
         _ => Err(format!("load-extension: unknown extension {name:?}")),
     }
 }
@@ -430,7 +430,7 @@ fn parse_upgrade_collations_directive(rest: &str) -> bool {
 /// write against a skewed table exercises the real XX002 guard (collation.md §12), not a
 /// read-only-handle error.
 fn open_fixture(rel: &str, env: &Environment) -> std::result::Result<Database, String> {
-    open_fixture_image(rel, env)?.map_err(|e| format!("fixture: open {rel}: {}", e.message))
+    open_fixture_image(rel, env)?.map_err(|e| format!("fixture: open {rel}: {}", e.message()))
 }
 
 /// [`open_fixture`]'s open, keeping the engine error: the outer `Err` is a harness failure (the image
@@ -440,7 +440,7 @@ fn open_fixture(rel: &str, env: &Environment) -> std::result::Result<Database, S
 fn open_fixture_image(
     rel: &str,
     env: &Environment,
-) -> std::result::Result<std::result::Result<Database, jed::EngineError>, String> {
+) -> std::result::Result<std::result::Result<Database, jed::Error>, String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec")
         .join(rel);
@@ -578,7 +578,7 @@ impl HarnessSources {
                 .map_err(|e| format!("load-collation: read {}: {e}", path.display()))?;
             builder = builder
                 .load_unicode_data(&bytes)
-                .map_err(|e| format!("load-collation: load unicode.jucd: {}", e.message))?;
+                .map_err(|e| format!("load-collation: load unicode.jucd: {}", e.message()))?;
         }
         if tz {
             let path =
@@ -587,7 +587,7 @@ impl HarnessSources {
                 .map_err(|e| format!("load-timezone: read {}: {e}", path.display()))?;
             builder = builder
                 .load_time_zone_data(&bytes)
-                .map_err(|e| format!("load-timezone: load tzdata.jtz: {}", e.message))?;
+                .map_err(|e| format!("load-timezone: load tzdata.jtz: {}", e.message()))?;
         }
         for name in &extensions {
             builder = register_extension(builder, name)?;
@@ -1107,7 +1107,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                 ..Default::default()
             },
         )
-        .map_err(|e| format!("disk mode: create {}: {}", p.display(), e.message))?,
+        .map_err(|e| format!("disk mode: create {}: {}", p.display(), e.message()))?,
         None => {
             let db = Database::create_memory(MemoryOptions {
                 environment: env.clone(),
@@ -1131,7 +1131,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
     // (sticky `lifetime_max_cost`, session-local temp tables, the per-record privilege
     // resets). Re-minted whenever a `# fixture:` swaps the underlying database, or (disk mode) whenever
     // the file is reopened before a record.
-    let mut sess = db.session(jed::SessionOptions::default());
+    let mut sess = db.session(jed::SessionOptions::default()).unwrap();
     // Main's `# max_storage_bytes:` limit, re-applied to each disk-mode reopen (a handle setting).
     let mut main_storage_limit = 0i64;
     let mut lines = text.lines().peekable();
@@ -1206,12 +1206,12 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
             // In-memory attachments cannot survive the disk reopen, so # attach: files are # skip: disk.
             if let Some(name) = parse_attach_directive(rest) {
                 db.attach(&name, jed::AttachSource::memory(), false)
-                    .map_err(|e| format!("attach {name:?}: {}", e.message))?;
+                    .map_err(|e| format!("attach {name:?}: {}", e.message()))?;
                 continue;
             }
             if let Some((bytes, name)) = parse_max_storage_bytes_directive(rest) {
-                db.set_max_storage_bytes(&name, bytes)
-                    .map_err(|e| format!("max_storage_bytes {name:?}: {}", e.message))?;
+                db.set_max_storage_bytes(&name, corpus_limit((bytes) as u64))
+                    .map_err(|e| format!("max_storage_bytes {name:?}: {}", e.message()))?;
                 if name == "main" {
                     main_storage_limit = bytes;
                 }
@@ -1229,12 +1229,12 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                         Err(e) => Err(format!(
                             "fixture {rel}: expected open error {want}, got {}: {}",
                             e.code(),
-                            e.message
+                            e.message()
                         )),
                     };
                 }
                 db = open_fixture(&rel, &env)?;
-                sess = db.session(jed::SessionOptions::default());
+                sess = db.session(jed::SessionOptions::default()).unwrap();
                 on_temp = false; // the handle is now the fixture image, not the reopenable temp file
                 continue;
             }
@@ -1243,7 +1243,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
             // (collation.md §12); the records after it assert the table is read-write again.
             if parse_upgrade_collations_directive(rest) {
                 sess.upgrade_collations()
-                    .map_err(|e| format!("upgrade-collations: {}", e.message))?;
+                    .map_err(|e| format!("upgrade-collations: {}", e.message()))?;
                 continue;
             }
             // `# cost:` / `# names:` / `# types:` bind to the next record; every other comment
@@ -1254,7 +1254,8 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                 // Sticky (spec/design/session.md §5.4): apply immediately and persistently — the
                 // session cumulative builds across records, so a later record can assert the 54P02
                 // abort. Not a pending per-record directive (it must NOT reset between records).
-                sess.set_lifetime_max_cost(n);
+                sess.set_lifetime_max_cost(corpus_limit((n) as u64))
+                    .unwrap();
             } else if let Some(n) = parse_max_cost_directive(rest) {
                 pending_max_cost = Some(n);
             } else if let Some(n) = parse_max_sql_length_directive(rest) {
@@ -1331,38 +1332,46 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                     ..Default::default()
                 },
             )
-            .map_err(|e| format!("disk reopen: open {}: {}", p.display(), e.message))?;
+            .map_err(|e| format!("disk reopen: open {}: {}", p.display(), e.message()))?;
             service::check_role(&db)?;
-            db.set_max_storage_bytes("main", main_storage_limit)
-                .map_err(|e| format!("disk reopen: max_storage_bytes: {}", e.message))?;
-            sess = db.session(jed::SessionOptions::default());
+            db.set_max_storage_bytes("main", corpus_limit((main_storage_limit) as u64))
+                .map_err(|e| format!("disk reopen: max_storage_bytes: {}", e.message()))?;
+            sess = db.session(jed::SessionOptions::default()).unwrap();
         }
         // This record consumes any pending assertions (so they never leak forward).
         // `# work_mem:` pins this record's budget; otherwise the forced-spill override
         // (`JED_CONFORMANCE_WORK_MEM`), otherwise the default — set every record so none leaks forward.
-        sess.set_work_mem(pending_work_mem.take().unwrap_or_else(|| {
-            std::env::var("JED_CONFORMANCE_WORK_MEM").map_or(jed::DEFAULT_WORK_MEM, |bytes| {
-                bytes
-                    .parse()
-                    .expect("JED_CONFORMANCE_WORK_MEM must be nonnegative bytes")
-            })
-        }));
+        sess.set_work_mem(corpus_limit(
+            (pending_work_mem.take().unwrap_or_else(|| {
+                std::env::var("JED_CONFORMANCE_WORK_MEM").map_or(jed::DEFAULT_WORK_MEM, |bytes| {
+                    bytes
+                        .parse()
+                        .expect("JED_CONFORMANCE_WORK_MEM must be nonnegative bytes")
+                })
+            })) as u64,
+        ))
+        .unwrap();
         // The temp-table resident budget: the forced-spill override (`JED_CONFORMANCE_TEMP_BUFFERS`),
         // otherwise the default. Residency only — results, cost, and 54P03 never depend on it.
-        sess.set_temp_buffers(forced_temp_buffers().unwrap_or(jed::DEFAULT_TEMP_BUFFERS));
+        sess.set_temp_buffers(corpus_limit(
+            (forced_temp_buffers().unwrap_or(jed::DEFAULT_TEMP_BUFFERS)) as u64,
+        ))
+        .unwrap();
         let expected_cost = pending_cost.take();
         let expected_names = pending_names.take();
         let expected_types = pending_types.take();
         let params = pending_params.take().unwrap_or_default();
         // Apply the per-record cost ceiling (0 = unlimited); set each record so it auto-resets.
-        sess.set_max_cost(pending_max_cost.take().unwrap_or(0));
+        sess.set_max_cost(corpus_limit((pending_max_cost.take().unwrap_or(0)) as u64))
+            .unwrap();
         // Apply the per-record input-size cap; absent ⇒ the engine default (1 MiB), so a
         // `# max_sql_length:` directive never leaks past its record (cost.md §7, api.md §8).
-        sess.set_max_sql_length(
-            pending_max_sql_length
+        sess.set_max_sql_length(corpus_limit(
+            (pending_max_sql_length
                 .take()
-                .unwrap_or(jed::DEFAULT_MAX_SQL_LENGTH),
-        );
+                .unwrap_or(jed::DEFAULT_MAX_SQL_LENGTH)) as u64,
+        ))
+        .unwrap();
         // Switch the environment's sources for this record's entropy seed + statement clock
         // (entropy.md §6); absent ⇒ OS entropy / wall clock, so a directive never leaks forward.
         sources.apply(
@@ -1397,7 +1406,12 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         if let Some(a) = pending_allow_host_kernels.take() {
             sess.set_allow_host_kernels(a);
         }
-        sess.set_max_scalar_bytes(pending_scalar_bytes.take().unwrap_or(0));
+        sess.set_max_scalar_bytes(
+            pending_scalar_bytes
+                .take()
+                .map_or(jed::Limit::Default, |v| jed::Limit::At(v as u64)),
+        )
+        .unwrap();
         // `# max_query_memory_bytes:` (memory.md §2) decorates only its record; absent ⇒ unlimited,
         // or the whole-corpus accounting budget of `JED_CONFORMANCE_QUERY_MEMORY`.
         // The probe mode (`JED_CONFORMANCE_QUERY_MEMORY_PROBE`, the threshold re-baseliner) runs every
@@ -1405,11 +1419,14 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         // peak; a record expected to fail keeps its pin, so state evolves exactly as in a normal walk.
         let pinned = pending_query_memory.take();
         let expects_error = trimmed.starts_with("statement error");
-        sess.set_max_query_memory_bytes(if probe_query_memory && !expects_error {
-            query_memory_default
-        } else {
-            pinned.unwrap_or(query_memory_default)
-        });
+        sess.set_max_query_memory_bytes(corpus_limit(
+            (if probe_query_memory && !expects_error {
+                query_memory_default
+            } else {
+                pinned.unwrap_or(query_memory_default)
+            }) as u64,
+        ))
+        .unwrap();
         let underflows_before =
             jed::tooling::QUERY_MEMORY_UNDERFLOWS.load(std::sync::atomic::Ordering::Relaxed);
         jed::tooling::reset_query_memory_peak();
@@ -1417,12 +1434,15 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         record_ordinal += 1;
         // Apply the per-record temp-storage ceiling (temp-tables.md §7); absent ⇒ unlimited (`0`), so a
         // `# max_temp_storage_bytes:` directive never leaks past its record. Mirrors `# max_cost:`.
-        sess.set_max_temp_storage_bytes(pending_max_temp_storage.take().unwrap_or(0));
+        sess.set_max_temp_storage_bytes(corpus_limit(
+            (pending_max_temp_storage.take().unwrap_or(0)) as u64,
+        ))
+        .unwrap();
         // Apply the per-record session time zone (spec/design/session.md §6.2, timezones.md §9.4):
         // reset to UTC, then set the pending `# timezone:` zone, so a directive decorates only its
         // record and never leaks forward. A named zone must already be loaded (`# load-timezone:`).
         sess.set_time_zone(pending_timezone.take().as_deref().unwrap_or("UTC"))
-            .unwrap_or_else(|e| panic!("# timezone: {}", e.message));
+            .unwrap_or_else(|e| panic!("# timezone: {}", e.message()));
         let mut parts = trimmed.split_whitespace();
         let kind = parts.next().unwrap();
         match kind {
@@ -1445,7 +1465,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                             return Err(format!(
                                 "statement expected ok, got error {}: {}\n  SQL: {sql}",
                                 e.code(),
-                                e.message
+                                e.message()
                             ));
                         }
                     },
@@ -1489,7 +1509,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                     format!(
                         "query failed with {}: {}\n  SQL: {sql}",
                         e.code(),
-                        e.message
+                        e.message()
                     )
                 })?;
                 let cols = coltypes.len().max(1);
@@ -1543,7 +1563,7 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
     .unwrap();
     // One explicit session per file (see `run_file`): `Database` no longer keeps a persistent
     // default session, so the cost walk drives the same per-file session it would in `run_file`.
-    let mut sess = db.session(jed::SessionOptions::default());
+    let mut sess = db.session(jed::SessionOptions::default()).unwrap();
     let mut pending_cost_line: Option<usize> = None;
     let mut pending_max_cost: Option<i64> = None;
     let mut pending_max_sql_length: Option<usize> = None;
@@ -1572,7 +1592,7 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
                 // fresh DB, so the cost walk sees the same starting state. (An open-error fixture
                 // fails here and the file has no records to walk.)
                 db = open_fixture(&rel, &env).ok()?;
-                sess = db.session(jed::SessionOptions::default());
+                sess = db.session(jed::SessionOptions::default()).unwrap();
             } else if let Some(name) = parse_load_timezone_directive(rest) {
                 // Mirror `run_file`: the environment carries the bundle so a named-zone record runs
                 // (and accrues cost) during the cost walk (timezones.md §11).
@@ -1590,7 +1610,8 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
             } else if let Some(n) = parse_lifetime_max_cost_directive(rest) {
                 // Sticky session budget (spec/design/session.md §5.4): apply immediately so the DB
                 // state evolves identically to `run_file` (an aborting record writes nothing).
-                sess.set_lifetime_max_cost(n);
+                sess.set_lifetime_max_cost(corpus_limit((n) as u64))
+                    .unwrap();
             } else if let Some(n) = parse_max_cost_directive(rest) {
                 pending_max_cost = Some(n);
             } else if let Some(n) = parse_max_sql_length_directive(rest) {
@@ -1622,12 +1643,14 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
         // A record: collect its SQL (advancing `i` past the whole record) and run it to
         // accrue cost + advance DB state. Apply any per-record cost ceiling so an aborting
         // record evolves the DB state identically to `run_file` (it writes nothing).
-        sess.set_max_cost(pending_max_cost.take().unwrap_or(0));
-        sess.set_max_sql_length(
-            pending_max_sql_length
+        sess.set_max_cost(corpus_limit((pending_max_cost.take().unwrap_or(0)) as u64))
+            .unwrap();
+        sess.set_max_sql_length(corpus_limit(
+            (pending_max_sql_length
                 .take()
-                .unwrap_or(jed::DEFAULT_MAX_SQL_LENGTH),
-        );
+                .unwrap_or(jed::DEFAULT_MAX_SQL_LENGTH)) as u64,
+        ))
+        .unwrap();
         sources.apply(
             pending_seed.take(),
             pending_clock.take(),
@@ -2031,7 +2054,7 @@ fn run_record(sess: &mut JedSession, sid: &str, record: &Record) -> Result<(), S
                         return Err(format!(
                             "[{sid}] statement expected ok, got error {}: {}\n  SQL: {sql}",
                             e.code(),
-                            e.message
+                            e.message()
                         ));
                     }
                 }
@@ -2062,7 +2085,7 @@ fn run_record(sess: &mut JedSession, sid: &str, record: &Record) -> Result<(), S
                 format!(
                     "[{sid}] query failed with {}: {}\n  SQL: {sql}",
                     e.code(),
-                    e.message
+                    e.message()
                 )
             })?;
             let cols = coltypes.len().max(1);
@@ -2227,7 +2250,7 @@ fn parse_record(rec: &[&str], lines: &[&str], i: &mut usize) -> Result<Record, S
 
 /// End a session: commit/rollback a write session, close (drop) a read session.
 fn end_session(kind: &str, sess: Session) -> Result<(), String> {
-    let wrap = |e: jed::EngineError| format!("{}: {}", e.code(), e.message);
+    let wrap = |e: jed::Error| format!("{}: {}", e.code(), e.message());
     match (kind, sess) {
         ("close", Session::Read(h) | Session::Autocommit(h)) => {
             drop(h); // Session::drop deregisters the read pin, advancing the watermark
@@ -2262,11 +2285,12 @@ fn schedule_db(header: &[String]) -> Database {
     for rest in header {
         if let Some(name) = parse_attach_directive(rest) {
             db.attach(&name, jed::AttachSource::memory(), false)
-                .unwrap_or_else(|e| panic!("concurrency # attach: {name}: {}", e.message));
+                .unwrap_or_else(|e| panic!("concurrency # attach: {name}: {}", e.message()));
         } else if let Some((bytes, name)) = parse_max_storage_bytes_directive(rest) {
-            db.set_max_storage_bytes(&name, bytes).unwrap_or_else(|e| {
-                panic!("concurrency # max_storage_bytes: {name}: {}", e.message)
-            });
+            db.set_max_storage_bytes(&name, corpus_limit((bytes) as u64))
+                .unwrap_or_else(|e| {
+                    panic!("concurrency # max_storage_bytes: {name}: {}", e.message())
+                });
         }
     }
     db
@@ -2331,7 +2355,7 @@ fn run_steps_sequential(steps: &[Step], attaches: &[String]) -> Result<(), Strin
                         let session = if mode == "read" {
                             Session::Read(db.read_session())
                         } else {
-                            Session::Autocommit(db.session(jed::SessionOptions::default()))
+                            Session::Autocommit(db.session(jed::SessionOptions::default()).unwrap())
                         };
                         sessions.insert(sid.clone(), session);
                     }
@@ -2458,7 +2482,7 @@ fn session_worker(
     tx: Sender<Result<(), String>>,
 ) {
     let mut h = if autocommit {
-        db.session(jed::SessionOptions::default())
+        db.session(jed::SessionOptions::default()).unwrap()
     } else {
         db.read_session()
     };
@@ -2492,7 +2516,7 @@ fn write_worker(db: Database, sid: String, rx: Receiver<Cmd>, tx: Sender<Result<
                 let _ = tx.send(run_record(&mut h, &sid, &rec));
             }
             Cmd::End(kind) => {
-                let wrap = |e: jed::EngineError| format!("{}: {}", e.code(), e.message);
+                let wrap = |e: jed::Error| format!("{}: {}", e.code(), e.message());
                 let r = match kind.as_str() {
                     "commit" => h.commit().map_err(wrap),
                     "rollback" => h.rollback().map_err(wrap),
@@ -2888,5 +2912,14 @@ mod fixture_directive_tests {
         assert!(err.contains("expected open error 22000"), "{err}");
         let err = run("fileformat/fixtures/pk_table.jed", "XX001").expect_err("a clean open fails");
         assert!(err.contains("opened, expected error XX001"), "{err}");
+    }
+}
+
+// In the cross-core directives zero disables a ceiling.
+fn corpus_limit(value: u64) -> jed::Limit {
+    if value == 0 {
+        jed::Limit::Unlimited
+    } else {
+        jed::Limit::At(value)
     }
 }

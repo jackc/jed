@@ -46,9 +46,9 @@ The callback passes its [call context](../host-functions/#call-context) to the k
 | TypeScript worker | `new SessionKey<T>()` | `{ id, data }` on the client | `key.get(ctx)` | `undefined` |
 
 In Rust, the key accepts `T: Send + Sync + 'static` and reads return `Option<Arc<T>>` after
-error handling. Cloning the key preserves its identity. Use the same `SessionOptions` with
-`db.session`, `db.read_session_with` for a pinned snapshot, or `db.write_session_with` to begin
-a write transaction immediately.
+error handling. Cloning the key preserves its identity. Pass the bindings in `db.session(opts)?`, then call
+`session.begin(AccessMode::ReadOnly)?` for a pinned snapshot or
+`session.begin(AccessMode::ReadWrite)?` to take the writer gate immediately.
 
 Use `stable` for a function that reads fixed session inputs. If the function changes state in a
 way that affects its answers, use `volatile`. A read by an `immutable` function fails with `38004`,

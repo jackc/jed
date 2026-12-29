@@ -1116,7 +1116,7 @@ impl<'a> Scope<'a> {
     /// [`resolve_scalar_func_row`]: Scope::resolve_scalar_func_row
     pub(crate) fn resolve_bare(&self, name: &str) -> Result<Resolved> {
         match self.resolve_bare_column(name) {
-            Err(e) if e.state == SqlState::UndefinedColumn => {
+            Err(e) if e.state() == SqlState::UndefinedColumn => {
                 self.resolve_scalar_func_row(name).unwrap_or(Err(e))
             }
             r => r,
@@ -1215,7 +1215,7 @@ impl<'a> Scope<'a> {
             Ok(WholeRow::Scalar(r)) => Some(Ok(r)),
             Ok(WholeRow::Record { .. }) => None,
             // A record reference's own refusal (no NOT NULL column) is the record path's to raise.
-            Err(e) if e.state == SqlState::FeatureNotSupported => None,
+            Err(e) if e.state() == SqlState::FeatureNotSupported => None,
             Err(e) => Some(Err(e)),
         }
     }
@@ -1224,7 +1224,7 @@ impl<'a> Scope<'a> {
     /// the name is in scope, and it labels a FROM relation (spec/design/grammar.md §15 "Whole-row
     /// references"). A scalar function relation's whole-row reference is its column, so not this.
     pub(crate) fn is_record_whole_row(&self, name: &str) -> bool {
-        matches!(self.resolve_bare_column(name), Err(e) if e.state == SqlState::UndefinedColumn)
+        matches!(self.resolve_bare_column(name), Err(e) if e.state() == SqlState::UndefinedColumn)
             && matches!(
                 self.resolve_whole_row(name),
                 Some(Ok(WholeRow::Record { .. }))
@@ -1332,7 +1332,7 @@ impl<'a> Scope<'a> {
         &self,
         base: &'e Expr,
     ) -> Option<(&'e str, Result<Vec<Resolved>>)> {
-        let is_column = |name: &str| !matches!(self.resolve_bare_column(name), Err(e) if e.state == SqlState::UndefinedColumn);
+        let is_column = |name: &str| !matches!(self.resolve_bare_column(name), Err(e) if e.state() == SqlState::UndefinedColumn);
         let label = base.whole_row_label(is_column)?;
         Some((label, self.label_columns(label)?))
     }
@@ -1603,9 +1603,9 @@ impl<'a> Scope<'a> {
         name: &str,
         pos: SrcPos,
     ) -> EngineError {
-        if e.position.is_some()
+        if e.position().is_some()
             || !matches!(
-                e.state,
+                e.state(),
                 SqlState::UndefinedColumn
                     | SqlState::AmbiguousColumn
                     | SqlState::UndefinedTable
@@ -1615,13 +1615,13 @@ impl<'a> Scope<'a> {
         {
             return e;
         }
-        let (hint, detail) = match (e.state, qualifier) {
+        let (hint, detail) = match (e.state(), qualifier) {
             (SqlState::UndefinedColumn, _) => self.column_hint(qualifier, name),
             (SqlState::UndefinedTable, Some(q)) => self.table_hint(q),
             _ => (None, None),
         };
         let e = e.with_position(pos.0).with_hint(hint);
-        if e.detail.is_none() {
+        if e.detail().is_none() {
             e.with_detail(detail)
         } else {
             e

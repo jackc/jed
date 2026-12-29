@@ -42,7 +42,7 @@ fn parse_vectors_match() {
             let input = case["input"].as_str().unwrap();
             let want = case["micros"].as_integer().unwrap();
             let got = parse(ty, input)
-                .unwrap_or_else(|e| panic!("{ty} parse {input:?} failed: {}", e.message));
+                .unwrap_or_else(|e| panic!("{ty} parse {input:?} failed: {}", e.message()));
             assert_eq!(got, want, "{ty} parse {input:?}");
         }
     }
@@ -88,8 +88,8 @@ fn parse_render_round_trip_is_stable() {
         for case in group["cases"].as_array().unwrap() {
             let micros = case["micros"].as_integer().unwrap();
             let text = render(ty, micros);
-            let reparsed =
-                parse(ty, &text).unwrap_or_else(|e| panic!("{ty} reparse {text:?}: {}", e.message));
+            let reparsed = parse(ty, &text)
+                .unwrap_or_else(|e| panic!("{ty} reparse {text:?}: {}", e.message()));
             assert_eq!(reparsed, micros, "{ty} render→parse stable for {micros}");
         }
     }

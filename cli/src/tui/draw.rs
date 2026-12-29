@@ -301,7 +301,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     };
     let mut spans = vec![Span::raw(format!(" {} · ", app.session.source)), tx];
     let ceiling = app.session.db.max_cost();
-    if ceiling > 0 {
+    if let jed::Limit::At(ceiling) = ceiling {
         spans.push(Span::raw(format!(" · max_cost {ceiling}")));
     }
     spans.push(Span::styled(

@@ -4943,7 +4943,7 @@ mod leaf_sizes_tests {
     fn leaf_size_facts_follow_deletes_and_updates() {
         leaf_sizes_check::set(true);
         let db = Database::create_memory(MemoryOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         let steps = [
             "CREATE TABLE t (id bigint PRIMARY KEY, v bigint, w integer, s text, a bigint[])",
             "CREATE INDEX t_s ON t (s)",
@@ -4981,7 +4981,7 @@ mod leaf_sizes_tests {
         for lazy in [true, false] {
             super::leaf_lazy::set(lazy);
             let db = Database::create_memory(MemoryOptions::default()).unwrap();
-            let mut s = db.session(SessionOptions::default());
+            let mut s = db.session(SessionOptions::default()).unwrap();
             let steps = [
                 "CREATE TABLE u (id bigint PRIMARY KEY, name text, tag text, n bigint, \
                  a bigint[])",

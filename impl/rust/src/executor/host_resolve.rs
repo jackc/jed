@@ -1045,7 +1045,7 @@ fn operands_decline(err: &EngineError, operands: &[&Expr]) -> bool {
     if is_operator_mismatch(err) {
         return true;
     }
-    err.state == SqlState::InvalidTextRepresentation
+    err.state() == SqlState::InvalidTextRepresentation
         && operands
             .iter()
             .any(|a| matches!(a, Expr::Literal(Literal::Text(_), _)))
@@ -1316,7 +1316,7 @@ pub(crate) fn host_families_cast<'r>(
 /// operator may still match), not that an operand itself is wrong.
 pub(crate) fn is_operator_mismatch(err: &EngineError) -> bool {
     matches!(
-        err.state,
+        err.state(),
         SqlState::UndefinedFunction | SqlState::DatatypeMismatch | SqlState::AmbiguousFunction
     )
 }
@@ -2951,7 +2951,7 @@ mod registration_tests {
                 "hf",
                 vec![ScalarType::Int64],
                 ScalarType::Int64,
-                Box::new(|_ctx, args: &[Value]| Ok(args[0].clone())),
+                |_ctx, args: &[Value]| Ok(args[0].clone()),
             )
             .volatility(v);
             let env = crate::Environment::builder()

@@ -493,7 +493,7 @@ impl Ord for HeapItem {
 // ---- per-core self-describing run codec (spill.md §4) -------------------------------------------
 
 fn io_error(e: io::Error) -> EngineError {
-    EngineError::new(SqlState::IoError, format!("spill I/O error: {e}"))
+    EngineError::new(SqlState::IoError, format!("spill I/O error: {e}")).with_io(e)
 }
 
 fn write_u32<W: Write>(w: &mut W, n: u32) -> io::Result<()> {

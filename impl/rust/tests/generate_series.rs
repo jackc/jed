@@ -13,10 +13,11 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn db_with(stmts: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -24,7 +25,7 @@ fn db_with(stmts: &[&str]) -> Session {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -33,7 +34,7 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
         .cost()
 }
 
@@ -57,12 +58,13 @@ fn ints(ns: &[i64]) -> Vec<Vec<Value>> {
 fn zero_step_is_invalid_parameter_value() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let e = db
         .query_outcome("SELECT * FROM generate_series(1, 5, 0)", &[])
         .expect_err("expected an error");
     assert_eq!(e.code(), "22023");
-    assert_eq!(e.message, "step size cannot be equal to zero");
+    assert_eq!(e.message(), "step size cannot be equal to zero");
 }
 
 // ---- aliases + qualified resolution ---------------------------------------------------------
@@ -71,7 +73,8 @@ fn zero_step_is_invalid_parameter_value() {
 fn alias_forms_and_qualified_column() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // PG's single-column function-alias rule: `AS g` (or the implicit `g`) renames the output
     // column to `g`, so the column is `g.g`, and `g.generate_series` is 42703 (no such column).
     assert_eq!(
@@ -111,7 +114,8 @@ fn alias_forms_and_qualified_column() {
 fn param_argument() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let out = db
         .query_outcome("SELECT * FROM generate_series(1, $1)", &[Value::Int(3)])
         .unwrap();
@@ -145,12 +149,13 @@ fn sibling_reference_works_implicitly_lateral() {
 fn generated_row_cost_and_ceiling() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // 4 generated_row + 4 row_produced.
     assert_eq!(cost(&mut db, "SELECT * FROM generate_series(1, 4)"), 8);
     // A runaway series aborts deterministically once accrued cost reaches the ceiling (54P01),
     // before the whole series materializes.
-    db.set_max_cost(50);
+    db.set_max_cost(crate::Limit::At(50)).unwrap();
     assert_eq!(
         err_code(&mut db, "SELECT * FROM generate_series(1, 1000000000)"),
         "54P01"
@@ -163,7 +168,8 @@ fn generated_row_cost_and_ceiling() {
 fn mixed_width_promotes_to_the_wider_type() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let out = db
         .query_outcome(
             "SELECT * FROM generate_series(CAST(1 AS i16), CAST(5 AS i32))",
@@ -183,7 +189,8 @@ fn mixed_width_promotes_to_the_wider_type() {
 fn i64_overflow_while_stepping_stops_cleanly() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // Stepping past i64::MAX must STOP, not trap: the last representable element is emitted then
     // the series ends (matching PostgreSQL). start = MAX-1, step 2 → just {MAX-1}.
     assert_eq!(
@@ -201,7 +208,8 @@ fn i64_overflow_while_stepping_stops_cleanly() {
 fn deferred_and_bad_call_errors() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // SELECT-list SRF is deferred — `generate_series` is not a scalar function.
     assert_eq!(err_code(&mut db, "SELECT generate_series(1, 5)"), "42883");
     // Wrong arity / non-integer args: no matching function.

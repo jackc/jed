@@ -27,13 +27,13 @@ fn tmp(name: &str) -> std::path::PathBuf {
 fn want_err(db: &mut jed::Session, sql: &str, code: &str) {
     match db.query_outcome(sql, &[]) {
         Ok(_) => panic!("{sql:?} = Ok, want {code}"),
-        Err(e) => assert_eq!(e.code(), code, "{sql:?}: {}", e.message),
+        Err(e) => assert_eq!(e.code(), code, "{sql:?}: {}", e.message()),
     }
 }
 
 fn run(db: &mut jed::Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 fn ints(db: &mut Database, sql: &str) -> Vec<i64> {
@@ -71,37 +71,32 @@ fn label_env(version: u32) -> Environment {
             b.to_vec()
         }
     });
-    let make = HostFunction::new(
-        "make_label",
-        vec!["text"],
-        "label",
-        Box::new(|_, args: &[Value]| {
-            let Value::Text(s) = &args[0] else {
-                unreachable!()
-            };
-            Ok(Value::host("label", s.as_bytes()))
-        }),
-    );
+    let make = HostFunction::new("make_label", vec!["text"], "label", |_, args: &[Value]| {
+        let Value::Text(s) = &args[0] else {
+            unreachable!()
+        };
+        Ok(Value::host("label", s.as_bytes()))
+    });
     let accepts = HostFunction::new(
         "label_accepts",
         vec!["label", "text"],
         "bool",
-        Box::new(|_, args: &[Value]| {
+        |_, args: &[Value]| {
             let Value::Text(s) = &args[1] else {
                 unreachable!()
             };
             Ok(Value::Bool(args[0].host_body() == Some(s.as_bytes())))
-        }),
+        },
     );
     let matches = HostFunction::new(
         "matches_label",
         vec!["anyelement", "label"],
         "bool",
-        Box::new(|_, args: &[Value]| {
+        |_, args: &[Value]| {
             Ok(Value::Bool(
                 args[1].host_body() == Some(args[0].render().as_bytes()),
             ))
-        }),
+        },
     );
     let mut b = Environment::builder().register_type(ty).unwrap();
     for f in [make, accepts, matches] {
@@ -122,7 +117,7 @@ fn skipped(db: &Database) -> Vec<(String, &'static str)> {
             "main",
             &IntegrityCheckOptions {
                 level: IntegrityLevel::Full,
-                max_findings: 0,
+                max_findings: crate::Limit::Unlimited,
                 constraints: true,
                 cancel: None,
             },
@@ -195,7 +190,7 @@ fn concrete_argument_type_version() {
         .unwrap_err();
     assert_eq!(err.code(), "XX002");
     assert_eq!(
-        err.message,
+        err.message(),
         "stored function type no longer matches the file: label_accepts"
     );
     drop(db);
@@ -500,12 +495,12 @@ fn hostfunc_domain_integrity_skip() {
                 "main",
                 &IntegrityCheckOptions {
                     level: IntegrityLevel::Full,
-                    max_findings: 0,
+                    max_findings: crate::Limit::Unlimited,
                     constraints: true,
                     cancel: None,
                 },
             )
-            .unwrap_or_else(|e| panic!("{name}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{name}: {}", e.message()));
         let skipped: Vec<(String, &str)> = report
             .skipped
             .iter()

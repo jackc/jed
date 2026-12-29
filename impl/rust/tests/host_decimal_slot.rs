@@ -70,7 +70,7 @@ fn dec_slot_env(money2_version: u32, money2_own: bool) -> Environment {
 fn joined(db: &mut Database, sql: &str) -> String {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -178,12 +178,12 @@ fn full_check(db: &Database) -> jed::IntegrityReport {
         "main",
         &IntegrityCheckOptions {
             level: IntegrityLevel::Full,
-            max_findings: 0,
+            max_findings: crate::Limit::Unlimited,
             constraints: true,
             cancel: None,
         },
     )
-    .unwrap_or_else(|e| panic!("integrity: {}", e.message))
+    .unwrap_or_else(|e| panic!("integrity: {}", e.message()))
 }
 
 /// A file written with money2(p,s) slots decodes them on reopen; without the registration, or
@@ -222,9 +222,9 @@ fn host_decimal_slot_reopen() {
         } else {
             match db.query_outcome(rows, &[]) {
                 Err(e) => assert!(
-                    e.code() == "XX002" && e.message.contains(reason),
+                    e.code() == "XX002" && e.message().contains(reason),
                     "{}: want XX002 {reason:?}",
-                    e.message
+                    e.message()
                 ),
                 Ok(_) => panic!("{rows}: Ok, want XX002 {reason:?}"),
             }

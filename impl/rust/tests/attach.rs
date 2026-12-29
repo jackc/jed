@@ -38,7 +38,7 @@ fn make_file_db(path: PathBuf, page_size: u32, stmts: &[&str]) -> PathBuf {
         },
     )
     .expect("create file db");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in stmts {
         exec(&mut s, sql);
     }
@@ -50,7 +50,8 @@ fn make_file_db(path: PathBuf, page_size: u32, stmts: &[&str]) -> PathBuf {
 /// Query a single-column text result on a session (draining + dropping the cursor).
 fn query_strs(s: &mut Session, sql: &str) -> Vec<String> {
     s.query(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
+        .map(|r| r.map(jed::Row::into_values))
         .collect::<Result<Vec<Vec<Value>>, _>>()
         .unwrap()
         .iter()
@@ -64,7 +65,7 @@ fn query_strs(s: &mut Session, sql: &str) -> Vec<String> {
 /// Run a statement on a session and fail the test on error.
 fn exec(s: &mut Session, sql: &str) {
     s.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 /// Run a statement expected to fail and return its SQLSTATE.
@@ -80,7 +81,8 @@ fn err_code(s: &mut Session, sql: &str) -> String {
 fn query_ints(s: &mut Session, sql: &str) -> Vec<i64> {
     let rows: Vec<Vec<Value>> = s
         .query(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
+        .map(|r| r.map(jed::Row::into_values))
         .collect::<Result<_, _>>()
         .unwrap();
     rows.iter()
@@ -102,7 +104,7 @@ fn attach_lifecycle() {
     let db = mem_db();
     db.attach("mydb", AttachSource::memory(), false)
         .expect("attach");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(&mut s, "CREATE TABLE mydb.t (id i32 PRIMARY KEY, v i32)");
     exec(&mut s, "INSERT INTO mydb.t VALUES (1, 10), (2, 20)");
 
@@ -113,7 +115,7 @@ fn attach_lifecycle() {
 
     // The committed attachment change is visible to a freshly-minted session over the same handle
     // (the roots.attached publish, §5) — proves the commit published a new attached root.
-    let mut s2 = db.session(SessionOptions::default());
+    let mut s2 = db.session(SessionOptions::default()).unwrap();
     assert_eq!(
         query_ints(&mut s2, "SELECT v FROM mydb.t WHERE id = 1"),
         vec![10]
@@ -121,7 +123,7 @@ fn attach_lifecycle() {
 
     db.detach("mydb").expect("detach");
     // After detach the qualifier is unknown again (42P01).
-    let mut s3 = db.session(SessionOptions::default());
+    let mut s3 = db.session(SessionOptions::default()).unwrap();
     assert_eq!(err_code(&mut s3, "SELECT v FROM mydb.t"), "42P01");
 }
 
@@ -133,7 +135,7 @@ fn attachment_working_roots_and_cursors_do_not_alias() {
     let db = mem_db();
     db.attach("work", AttachSource::memory(), false)
         .expect("attach");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     exec(&mut s, "CREATE TABLE work.t (id i32 PRIMARY KEY, v i32)");
     exec(&mut s, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
@@ -142,17 +144,27 @@ fn attachment_working_roots_and_cursors_do_not_alias() {
         "INSERT INTO work.t VALUES (1, 100), (2, 200), (3, 300)",
     );
 
-    s.begin(true).expect("begin");
+    s.execute("BEGIN READ WRITE", &[])
+        .map(|_| ())
+        .expect("begin");
     let mut main_pin = s.query("SELECT id, v FROM t ORDER BY id", &[]).unwrap();
     let mut work_pin = s
         .query("SELECT id, v FROM work.t ORDER BY id", &[])
         .unwrap();
     assert_eq!(
-        main_pin.next().transpose().unwrap(),
+        main_pin
+            .next()
+            .transpose()
+            .unwrap()
+            .map(jed::Row::into_values),
         Some(vec![Value::Int(1), Value::Int(10)])
     );
     assert_eq!(
-        work_pin.next().transpose().unwrap(),
+        work_pin
+            .next()
+            .transpose()
+            .unwrap()
+            .map(jed::Row::into_values),
         Some(vec![Value::Int(1), Value::Int(100)])
     );
 
@@ -186,7 +198,7 @@ fn attachment_working_roots_and_cursors_do_not_alias() {
     drop(work_pin);
 
     s.rollback().expect("rollback");
-    let mut fresh = db.session(SessionOptions::default());
+    let mut fresh = db.session(SessionOptions::default()).unwrap();
     assert_eq!(query_ints(&mut fresh, "SELECT count(*) FROM t"), vec![3]);
     assert_eq!(
         query_ints(&mut fresh, "SELECT count(*) FROM work.t"),
@@ -209,7 +221,7 @@ fn attach_read_only_rejects_writes() {
     let db = mem_db();
     db.attach("ro", AttachSource::memory(), true)
         .expect("attach read-only");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "CREATE TABLE ro.t (id i32 PRIMARY KEY)",
         "CREATE INDEX ix ON ro.t (id)",
@@ -258,7 +270,7 @@ fn attach_name_errors() {
     // collides with neither a reserved scope nor an existing attachment.
     for name in ["MAIN", "Temp", "MyDB"] {
         db.attach(name, AttachSource::memory(), false)
-            .unwrap_or_else(|e| panic!("attach {name:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("attach {name:?}: {}", e.message()));
     }
     for name in ["nope", "main", "temp"] {
         let err = db
@@ -284,7 +296,7 @@ fn attach_file_read_only_cross_read() {
     let db = mem_db();
     db.attach("ref", AttachSource::file(&refdb), true)
         .expect("attach file read-only");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(
         &mut s,
         "CREATE TABLE visit (city_id i32 PRIMARY KEY, n i32)",
@@ -322,7 +334,7 @@ fn attach_file_read_write_persists_across_reopen() {
     let db = mem_db();
     db.attach("work", AttachSource::file(&work), false)
         .expect("attach file read-write");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(
         &mut s,
         "CREATE TABLE work.acct (id i32 PRIMARY KEY, bal i32)",
@@ -342,7 +354,7 @@ fn attach_file_read_write_persists_across_reopen() {
         },
     )
     .expect("reopen attached file standalone");
-    let mut rs = reopened.session(SessionOptions::default());
+    let mut rs = reopened.session(SessionOptions::default()).unwrap();
     assert_eq!(
         query_ints(&mut rs, "SELECT bal FROM acct ORDER BY id"),
         vec![100, 200]
@@ -376,7 +388,7 @@ fn attach_file_composite_column_dml() {
     let db = mem_db(); // the main database has no `addr` type
     db.attach("work", AttachSource::file(&work), false)
         .expect("attach file read-write");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     // Each maintains the composite `loc_home` index, encoding the composite `home` column (§2.15).
     exec(&mut s, "DELETE FROM work.loc WHERE id = 2");
     exec(&mut s, "UPDATE work.loc SET note = 999 WHERE id = 3"); // recomputes loc_home (home unchanged)
@@ -418,8 +430,10 @@ fn attach_file_one_durable_writer() {
     .expect("open file main");
     db.attach("extra", AttachSource::file(&extra), false)
         .expect("attach extra file");
-    let mut s = db.session(SessionOptions::default());
-    s.begin(true).expect("begin");
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    s.execute("BEGIN READ WRITE", &[])
+        .map(|_| ())
+        .expect("begin");
     exec(&mut s, "INSERT INTO m VALUES (1)"); // main (file) dirtied
     exec(&mut s, "INSERT INTO extra.e VALUES (1)"); // a SECOND durable (file) database dirtied
     assert_eq!(
@@ -453,9 +467,11 @@ fn attach_file_with_memory_main_multi_write() {
     let db = mem_db(); // in-memory main — not durable
     db.attach("work", AttachSource::file(&work), false)
         .expect("attach");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(&mut s, "CREATE TABLE local (id i32 PRIMARY KEY)");
-    s.begin(true).expect("begin");
+    s.execute("BEGIN READ WRITE", &[])
+        .map(|_| ())
+        .expect("begin");
     exec(&mut s, "INSERT INTO local VALUES (1)"); // in-memory main (free)
     exec(&mut s, "INSERT INTO work.w VALUES (1)"); // the one durable writer
     s.commit()
@@ -474,7 +490,7 @@ fn attach_file_page_size_independent() {
     let db = mem_db();
     db.attach("small", AttachSource::file(&small), false)
         .expect("attach");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(
         &mut s,
         "CREATE TABLE small.grid (id i32 PRIMARY KEY, v i32)",
@@ -499,7 +515,7 @@ fn attach_file_page_size_independent() {
     )
     .expect("reopen small-page file");
     assert_eq!(reopened.page_size(), 256);
-    let mut rs = reopened.session(SessionOptions::default());
+    let mut rs = reopened.session(SessionOptions::default()).unwrap();
     // sum of i*i for i in 1..=40 = 22140.
     assert_eq!(query_ints(&mut rs, "SELECT count(*) FROM grid"), vec![40]);
     assert_eq!(query_ints(&mut rs, "SELECT sum(v) FROM grid"), vec![22140]);
@@ -520,7 +536,7 @@ fn attach_file_reattach() {
     for _ in 0..3 {
         db.attach("ref", AttachSource::file(&refdb), true)
             .expect("attach");
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         assert_eq!(query_ints(&mut s, "SELECT id FROM ref.t"), vec![1]);
         s.close();
         db.detach("ref").expect("detach");
@@ -552,7 +568,7 @@ fn attach_names_are_exact() {
     let db = mem_db();
     db.attach("Reports", AttachSource::memory(), false)
         .expect("attach");
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(
         &mut s,
         "CREATE TABLE \"Reports\".sales (id i32 PRIMARY KEY)",

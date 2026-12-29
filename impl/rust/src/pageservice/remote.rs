@@ -275,7 +275,7 @@ pub(crate) fn remote_options(mut opts: OpenOptions) -> OpenOptions {
 /// Word a failed remote open: an election that timed out without a connection reports the
 /// transport's own complaint (`08006`).
 pub(crate) fn remote_open_error(host: &RemoteLockHost, e: EngineError) -> EngineError {
-    if e.state != SqlState::ObjectInUse && e.state != SqlState::ConnectionFailure {
+    if e.state() != SqlState::ObjectInUse && e.state() != SqlState::ConnectionFailure {
         return e;
     }
     let detail = host.last_failure();
@@ -294,7 +294,7 @@ pub(crate) fn remote_open_error(host: &RemoteLockHost, e: EngineError) -> Engine
 fn send_fatal(output: &mut dyn Write, request_id: u32, error: &EngineError) {
     let message = Message::Error(ErrorReply {
         sqlstate: error.code().to_string(),
-        message: error.message.clone(),
+        message: error.message().to_owned(),
         detail: String::new(),
         flags: ERROR_FLAG_FATAL,
     });
@@ -353,7 +353,7 @@ pub(crate) fn serve_pages(
         credential,
         ..opts
     };
-    let deadline = Instant::now() + Duration::from_millis(opts.file_lock_timeout_ms);
+    let deadline = Instant::now() + opts.file_lock_timeout;
     loop {
         if let Some(socket) = live_owner(&real) {
             relay(&prefix, input, output, socket);

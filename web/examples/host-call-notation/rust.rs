@@ -9,7 +9,7 @@ fn main() -> jed::Result<()> {
                 "label",
                 vec!["text", "text", "text"],
                 "text",
-                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                |_ctx, args: &[Value]| -> jed::Result<Value> {
                     let text = |v: &Value| match v {
                         Value::Text(s) => s.clone(),
                         _ => String::new(),
@@ -20,7 +20,7 @@ fn main() -> jed::Result<()> {
                         text(&args[2]),
                         text(&args[0])
                     )))
-                }),
+                },
             )
             .param_names(&["name", "prefix", "sep"])
             .defaults(vec![
@@ -37,20 +37,26 @@ fn main() -> jed::Result<()> {
                 "csv",
                 vec!["anyarray"],
                 "text",
-                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                |_ctx, args: &[Value]| -> jed::Result<Value> {
                     let Value::Array(a) = &args[0] else {
                         unreachable!("strict, and an array slot")
                     };
                     let parts: Vec<String> = a.elements.iter().map(Value::render).collect();
                     Ok(Value::Text(parts.join(",")))
-                }),
+                },
             )
             .variadic()
             .volatility(Volatility::Immutable),
         )?
         .build();
 
-    let db = Database::open_with_options("tracker.jed", OpenOptions { environment: env, ..Default::default() })?;
+    let db = Database::open_with_options(
+        "tracker.jed",
+        OpenOptions {
+            environment: env,
+            ..Default::default()
+        },
+    )?;
 
     for row in db.query(
         "SELECT label(label_name), label(label_name, sep => '/'),

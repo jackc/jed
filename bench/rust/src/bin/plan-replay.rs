@@ -4,7 +4,7 @@ use jed_bench::{BoxResult, Checksum};
 use std::time::{Duration, Instant};
 
 fn run(s: &mut Session, stmt: &PreparedStatement, capture: bool) -> BoxResult<(i64, i64)> {
-    let mut rows = s.query_prepared(stmt, &[])?;
+    let mut rows = s.query(stmt, &[])?;
     let mut sum = Checksum::new();
     let mut n = 0;
     for row in rows.by_ref() {
@@ -38,12 +38,12 @@ fn run(s: &mut Session, stmt: &PreparedStatement, capture: bool) -> BoxResult<(i
                 p.actual_cost,
                 p.node,
                 p.detail,
-                p.actual_rows,
-                p.input_rows,
-                p.rows_removed,
-                p.loops,
-                p.hash_build_rows,
-                p.hash_probe_rows
+                p.actual_rows.map_or(-1, |n| n as i64),
+                p.input_rows.map_or(-1, |n| n as i64),
+                p.rows_removed.map_or(-1, |n| n as i64),
+                p.loops.map_or(-1, |n| n as i64),
+                p.hash_build_rows.map_or(-1, |n| n as i64),
+                p.hash_probe_rows.map_or(-1, |n| n as i64)
             );
         }
     }
@@ -66,11 +66,12 @@ fn main() -> BoxResult<()> {
     let session = |capture_plan| {
         db.session(SessionOptions {
             capture_plan,
-            max_cost,
-            lifetime_max_cost,
-            max_query_memory_bytes,
+            max_cost: jed::Limit::At(max_cost),
+            lifetime_max_cost: jed::Limit::At(lifetime_max_cost),
+            max_query_memory_bytes: jed::Limit::At(max_query_memory_bytes),
             ..Default::default()
         })
+        .unwrap()
     };
     let prepare = |s: &Session| {
         if request.is_empty() {
@@ -98,7 +99,9 @@ fn main() -> BoxResult<()> {
         let mut parse = Duration::ZERO;
         let mut count = 0;
         let start = Instant::now();
-        while count == 0 || start.elapsed() < target && (count + 2) * answer.1 < lifetime_max_cost {
+        while count == 0
+            || start.elapsed() < target && (count + 2) * answer.1 < lifetime_max_cost as i64
+        {
             let next;
             let stmt = if fresh {
                 let t = Instant::now();

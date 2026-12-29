@@ -86,7 +86,8 @@ fn datetime_boundary_regressions() {
 
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "SELECT make_date('-9223372036854775808'::bigint, 1, 1)",
         "SELECT make_timestamp('-9223372036854775808'::bigint, 1, 1, 0, 0, 0.0::f64)",
@@ -108,7 +109,8 @@ fn datetime_boundary_regressions() {
 fn extract_monotonic_field_from_infinity_traps() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for field in [
         "year",
         "decade",
@@ -133,7 +135,8 @@ fn extract_monotonic_field_from_infinity_traps() {
 fn extract_timezone_from_infinite_timestamp_is_unsupported() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for field in ["timezone", "timezone_hour", "timezone_minute"] {
         let sql = format!("SELECT EXTRACT({field} FROM timestamp 'infinity')");
         assert_eq!(err_code(&mut db, &sql), "0A000", "{sql}");
@@ -146,7 +149,8 @@ fn extract_timezone_from_infinite_timestamp_is_unsupported() {
 fn timestamp_month_shift_preserves_earliest_finite_second() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for ty in ["timestamp", "timestamptz"] {
         for shift in ["- interval '1 month'", "+ interval '-1 month'"] {
             let sql = format!(
@@ -170,7 +174,8 @@ fn timestamp_month_shift_preserves_earliest_finite_second() {
 fn timestamp_calendar_steps_reject_nonfinite_intermediates() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for ty in ["timestamp", "timestamptz"] {
         for (input, forward, reverse) in [
             (

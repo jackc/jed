@@ -8,19 +8,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open_with_options(
         &args[1],
         OpenOptions {
-            cache_bytes: 64 << 20,
+            cache_bytes: jed::Limit::At(64 << 20),
             locking: Locking::None,
             ..Default::default()
         },
     )?;
-    let mut session = db.session(SessionOptions::default());
-    session.set_max_cost(args[3].parse()?);
-    session.set_max_query_memory_bytes(args[4].parse()?);
-    assert!(session.max_cost() > 0 && session.max_query_memory_bytes() > 0);
+    let mut session = db.session(SessionOptions::default())?;
+    session.set_max_cost(jed::Limit::At(args[3].parse()?))?;
+    session.set_max_query_memory_bytes(jed::Limit::At(args[4].parse()?))?;
     for line in std::fs::read_to_string(&args[2])?.lines() {
         let fields: Vec<_> = line.split('\t').collect();
         let name = fields[0];
-        session.set_work_mem(fields[1].parse()?);
+        session.set_work_mem(jed::Limit::At(fields[1].parse()?))?;
         let warm: usize = fields[2].parse()?;
         let iterations: usize = fields[3].parse()?;
         let stmt = session.prepare(fields[4])?;
@@ -32,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tooling::reset_query_memory_peak();
             let mut count = 0;
             let start = Instant::now();
-            let mut rows = session.query_prepared(&stmt, &[])?;
+            let mut rows = session.query(&stmt, &[])?;
             for row in rows.by_ref() {
                 let row = row?;
                 count += 1;

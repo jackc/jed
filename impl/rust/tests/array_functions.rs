@@ -17,7 +17,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn val(db: &mut Session, sql: &str) -> String {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => {
             assert_eq!(rows.len(), 1, "{sql}: expected one row");
@@ -32,7 +32,8 @@ fn val(db: &mut Session, sql: &str) -> String {
 fn introspection_custom_lower_bound_and_multidim() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         val(&mut db, "SELECT array_lower('[2:4]={7,8,9}'::i32[], 1)"),
         "2"
@@ -66,7 +67,8 @@ fn introspection_custom_lower_bound_and_multidim() {
 fn error_cases() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // array_append/prepend reject a multidimensional array (22000).
     assert_eq!(
         err(
@@ -108,7 +110,8 @@ fn error_cases() {
 fn result_types_polymorphic() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // text[] flows through the builders; introspection returns i32/text regardless of element.
     assert_eq!(
         val(&mut db, "SELECT array_append(ARRAY['a','b'], 'c')"),

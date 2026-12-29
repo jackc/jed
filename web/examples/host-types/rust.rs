@@ -1,13 +1,17 @@
 use jed::{
-    ArrayVal, Database, Environment, HostFunction, HostGistOpclass, HostGistOperator, HostGistOrder,
-    HostGistPredicate, HostOperator, MemoryOptions, Value, Volatility,
+    ArrayVal, Database, Environment, HostFunction, HostGistOpclass, HostGistOperator,
+    HostGistOrder, HostGistPredicate, HostOperator, MemoryOptions, Value, Volatility,
 };
 use std::sync::Arc;
 
 // This illustrative distance counts mismatched bytes in the encoded addresses.
 // Only the known prefix can contribute to a subtree's lower bound.
 fn prefix_differences(prefix: &[u8], query: &[u8]) -> usize {
-    prefix.iter().enumerate().filter(|&(i, b)| query.get(i) != Some(b)).count()
+    prefix
+        .iter()
+        .enumerate()
+        .filter(|&(i, b)| query.get(i) != Some(b))
+        .count()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -19,75 +23,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let builder = jed::hostext::inet::register(Environment::builder())?;
     // Register distance, equality and inet_same_family in the type owner's component.
     // Each leaf holds the address body. A subtree keeps the common prefix of its addresses.
-    let env = builder.component(jed::hostext::inet::COMPONENT_ID, |b| {
-        let family = HostOperator::new("~", "inet_same_family", "inet", "inet").commutator("~");
-        let b = b.register_operator(family)?;
-        // Keep addresses in the gateway's family. The first byte identifies IPv4 or IPv6.
-        let peers = HostFunction::new(
-            "gateway_peers",
-            vec!["inet", "inet[]"],
-            "inet[]",
-            Box::new(|_, args| {
-                let family = args[0].host_body().unwrap()[0];
-                let Value::Array(candidates) = &args[1] else { unreachable!() };
-                let matches = candidates.elements.iter()
-                    .filter(|addr| addr.host_body().is_some_and(|body| body[0] == family))
-                    .cloned()
-                    .collect();
-                Ok(Value::Array(ArrayVal::one_dim(matches)))
-            }),
-        ).volatility(Volatility::Immutable);
-        let b = b.register_function(peers)?
-            .register_operator(HostOperator::new("->", "gateway_peers", "inet", "inet[]"))?;
-        let distance = HostFunction::new(
-            "gateway_distance",
-            vec!["inet", "inet"],
-            "f64",
-            Box::new(|_, args| {
-                let a = args[0].host_body().unwrap();
-                let q = args[1].host_body().unwrap();
-                let n = prefix_differences(a, q) + q.len().saturating_sub(a.len());
-                Ok(Value::Float64(n as f64))
-            }),
-        ).strict(true).volatility(Volatility::Immutable).traps(false);
-        let op = HostOperator::new("<->", "gateway_distance", "inet", "inet").commutator("<->");
-        let b = b.register_function(distance)?.register_operator(op)?;
-        b.register_named_gist_opclass("inet", HostGistOpclass {
-            name: "gateway_eq_ops".into(),
-            operators: vec![HostGistOperator { symbol: "=".into(), right: "inet".into() }],
-            ordering: vec![HostGistOrder {
-                symbol: "<->".into(),
-                right: "inet".into(),
-                prepare: Arc::new(|query| {
-                    let q = query.host_body()?.to_vec();
-                    Some(Box::new(move |bound| prefix_differences(bound, &q) as f64))
-                }),
-            }],
-            predicate_bounds: vec![HostGistPredicate {
-                name: "inet_same_family".into(),
-                args: vec!["inet".into(), "inet".into()],
-                indexed_args: vec![0, 1],
-                prepare: Arc::new(|_, args| {
-                    let family = args[0].host_body()?[0];
-                    Some(Box::new(move |bound| bound.is_empty() || bound[0] == family))
-                }),
-            }],
-            leaf_key: None,
-            // Merging a prefix with any address below it keeps that prefix.
-            canonical_union: true,
-            union: Some(Arc::new(|a, b| {
-                let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-                a[..n].to_vec()
-            })),
-            consistent: Some(Arc::new(|bound, _, query| {
-                query.host_body().is_some_and(|body| body.starts_with(bound))
-            })),
-            component_id: String::new(),
-            version: 0,
-        })
-    })?.build();
+    let env = builder
+        .component(jed::hostext::inet::COMPONENT_ID, |b| {
+            let family = HostOperator::new("~", "inet_same_family", "inet", "inet").commutator("~");
+            let b = b.register_operator(family)?;
+            // Keep addresses in the gateway's family. The first byte identifies IPv4 or IPv6.
+            let peers = HostFunction::new(
+                "gateway_peers",
+                vec!["inet", "inet[]"],
+                "inet[]",
+                |_, args| {
+                    let family = args[0].host_body().unwrap()[0];
+                    let Value::Array(candidates) = &args[1] else {
+                        unreachable!()
+                    };
+                    let matches = candidates
+                        .elements
+                        .iter()
+                        .filter(|addr| addr.host_body().is_some_and(|body| body[0] == family))
+                        .cloned()
+                        .collect();
+                    Ok(Value::Array(ArrayVal::one_dim(matches)))
+                },
+            )
+            .volatility(Volatility::Immutable);
+            let b = b
+                .register_function(peers)?
+                .register_operator(HostOperator::new("->", "gateway_peers", "inet", "inet[]"))?;
+            let distance = HostFunction::new(
+                "gateway_distance",
+                vec!["inet", "inet"],
+                "f64",
+                |_, args| {
+                    let a = args[0].host_body().unwrap();
+                    let q = args[1].host_body().unwrap();
+                    let n = prefix_differences(a, q) + q.len().saturating_sub(a.len());
+                    Ok(Value::Float64(n as f64))
+                },
+            )
+            .strict(true)
+            .volatility(Volatility::Immutable)
+            .traps(false);
+            let op = HostOperator::new("<->", "gateway_distance", "inet", "inet").commutator("<->");
+            let b = b.register_function(distance)?.register_operator(op)?;
+            b.register_named_gist_opclass(
+                "inet",
+                HostGistOpclass {
+                    name: "gateway_eq_ops".into(),
+                    operators: vec![HostGistOperator {
+                        symbol: "=".into(),
+                        right: "inet".into(),
+                    }],
+                    ordering: vec![HostGistOrder {
+                        symbol: "<->".into(),
+                        right: "inet".into(),
+                        prepare: Arc::new(|query| {
+                            let q = query.host_body()?.to_vec();
+                            Some(Box::new(move |bound| prefix_differences(bound, &q) as f64))
+                        }),
+                    }],
+                    predicate_bounds: vec![HostGistPredicate {
+                        name: "inet_same_family".into(),
+                        args: vec!["inet".into(), "inet".into()],
+                        indexed_args: vec![0, 1],
+                        prepare: Arc::new(|_, args| {
+                            let family = args[0].host_body()?[0];
+                            Some(Box::new(move |bound| {
+                                bound.is_empty() || bound[0] == family
+                            }))
+                        }),
+                    }],
+                    leaf_key: None,
+                    // Merging a prefix with any address below it keeps that prefix.
+                    canonical_union: true,
+                    union: Some(Arc::new(|a, b| {
+                        let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                        a[..n].to_vec()
+                    })),
+                    consistent: Some(Arc::new(|bound, _, query| {
+                        query
+                            .host_body()
+                            .is_some_and(|body| body.starts_with(bound))
+                    })),
+                    component_id: String::new(),
+                    version: 0,
+                },
+            )
+        })?
+        .build();
 
-    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    let db = Database::create_memory(MemoryOptions {
+        environment: env,
+        ..Default::default()
+    })?;
     db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
     db.execute("CREATE TABLE team_route (id i64 PRIMARY KEY REFERENCES teams(id), net cidr NOT NULL, gateway inet)", &[])?;
@@ -101,9 +129,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     // inet_ops is the default. Select the equality class explicitly for gateway.
-    db.execute("CREATE INDEX route_net ON team_route USING gist (net inet_ops)", &[])?;
-    db.execute("CREATE INDEX route_gateway ON team_route USING gist (gateway gateway_eq_ops)", &[])?;
-    db.execute("CREATE INDEX route_prefix ON team_route USING gist (masklen(net))", &[])?;
+    db.execute(
+        "CREATE INDEX route_net ON team_route USING gist (net inet_ops)",
+        &[],
+    )?;
+    db.execute(
+        "CREATE INDEX route_gateway ON team_route USING gist (gateway gateway_eq_ops)",
+        &[],
+    )?;
+    db.execute(
+        "CREATE INDEX route_prefix ON team_route USING gist (masklen(net))",
+        &[],
+    )?;
 
     // A clean report can still list indexes that the host could not check.
     let report = db.integrity_check("main", &Default::default())?;

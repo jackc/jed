@@ -7,10 +7,11 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn db_with(sql: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in sql {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -84,7 +85,8 @@ fn int32_and_int64_overflow_boundaries() {
 fn insert_into_missing_table_traps() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let err = db
         .query_outcome("INSERT INTO nope VALUES (1)", &[])
         .unwrap_err();

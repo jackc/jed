@@ -121,15 +121,15 @@ pub fn run(argv: &[String]) -> u8 {
                 writeln!(
                     out,
                     "{{\"open_failed\":{{\"code\":\"XX001\",\"message\":{}}}}}",
-                    json_string(&e.message)
+                    json_string(&e.message())
                 )
             } else {
-                writeln!(out, "open_failed: XX001 {}", e.message)
+                writeln!(out, "open_failed: XX001 {}", e.message())
             };
             return 2;
         }
         Err(e) => {
-            eprintln!("jed check: ERROR {}: {}", e.code(), e.message);
+            eprintln!("jed check: ERROR {}: {}", e.code(), e.message());
             if e.code() == "28P02" {
                 eprintln!("hint: pass --key-file, --passphrase-file or --passphrase");
             }
@@ -138,14 +138,18 @@ pub fn run(argv: &[String]) -> u8 {
     };
     let opts = IntegrityCheckOptions {
         level: a.level,
-        max_findings: a.max_findings,
+        max_findings: if a.max_findings == 0 {
+            jed::Limit::Unlimited
+        } else {
+            jed::Limit::At(a.max_findings.into())
+        },
         constraints: a.constraints,
         ..IntegrityCheckOptions::default()
     };
     let report = match db.integrity_check("main", &opts) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("jed check: ERROR {}: {}", e.code(), e.message);
+            eprintln!("jed check: ERROR {}: {}", e.code(), e.message());
             return 1;
         }
     };

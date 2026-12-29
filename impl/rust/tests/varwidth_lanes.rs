@@ -48,13 +48,14 @@ fn run(db: &mut Session, sql: &str, params: &[Value]) -> (Vec<Vec<String>>, i64)
 /// The lane (unmetered) and the row path (a ceiling it never reaches, the lane's attempt under a
 /// ceiling switched off) agree on rows and cost.
 fn check(db: &mut Session, sql: &str, params: &[Value]) {
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     let lane = run(db, sql, params);
-    db.set_max_cost(i64::MAX / 4);
+    db.set_max_cost(crate::Limit::effective((i64::MAX / 4) as u64))
+        .unwrap();
     jed::tooling::LANE_CEILING_OFF.set(true);
     let row = run(db, sql, params);
     jed::tooling::LANE_CEILING_OFF.set(false);
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     assert_eq!(lane, row, "lane vs row path: {sql}");
 }
 
@@ -186,13 +187,15 @@ fn outcome(db: &mut Session, sql: &str) -> std::result::Result<(Vec<Vec<String>>
 /// lane), under a ceiling it never reaches (the lane as an attempt, cost.md §6.1), and with the
 /// attempt off (the row path).
 fn check_under_budgets(db: &mut Session, sql: &str) {
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     let want = outcome(db, sql);
     assert!(want.is_ok(), "unbudgeted: {sql}: {want:?}");
     for budget in [64, 4096, 64 * 1024, 1024 * 1024, 64 * 1024 * 1024] {
-        db.set_max_query_memory_bytes(budget);
+        db.set_max_query_memory_bytes(crate::Limit::effective((budget) as u64))
+            .unwrap();
         for (max_cost, off) in [(0, false), (i64::MAX / 4, false), (i64::MAX / 4, true)] {
-            db.set_max_cost(max_cost);
+            db.set_max_cost(crate::Limit::effective((max_cost) as u64))
+                .unwrap();
             jed::tooling::LANE_CEILING_OFF.set(off);
             let got = outcome(db, sql);
             jed::tooling::LANE_CEILING_OFF.set(false);
@@ -201,8 +204,9 @@ fn check_under_budgets(db: &mut Session, sql: &str) {
                 "budget {budget}, max_cost {max_cost}, attempt off {off}: {sql}: {got:?}"
             );
         }
-        db.set_max_cost(0);
-        db.set_max_query_memory_bytes(0);
+        db.set_max_cost(crate::Limit::Unlimited).unwrap();
+        db.set_max_query_memory_bytes(crate::Limit::Unlimited)
+            .unwrap();
     }
 }
 
@@ -261,7 +265,8 @@ fn decimal_folds_match_row_path() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         for s in seed {
             exec(&mut db, s);
         }
@@ -274,7 +279,8 @@ fn decimal_folds_match_row_path() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     // Clean (Packed) leaves faulted from the file, then a writer's uncommitted (Decoded) leaves.
     for q in DECIMAL_FOLD_QUERIES {
         check(&mut db, q, &[]);
@@ -299,7 +305,8 @@ fn decimal_folds_match_row_path() {
     // The same over an in-memory database.
     let mut mem = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in seed {
         exec(&mut mem, s);
     }
@@ -372,7 +379,9 @@ fn gt_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
     if let Some(p) = &path {
         remove_db(p);
     }
-    let mut db = create_at(path.as_deref()).session(SessionOptions::default());
+    let mut db = create_at(path.as_deref())
+        .session(SessionOptions::default())
+        .unwrap();
     exec(
         &mut db,
         "CREATE TABLE gt (id i32 PRIMARY KEY, n i32, k i64, big i64, d numeric(12,2), \
@@ -411,7 +420,8 @@ fn gt_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     (path, db)
 }
 
@@ -424,7 +434,8 @@ fn grouped_lane_hands_over_to_spill() {
     // `work_mem` of 1 hands over after the first survivor; the middle budgets after a handful of
     // groups and part-way through the many-group scans; the default never.
     for work_mem in [1usize, 400, 3_000, 40_000, 300_000, jed::DEFAULT_WORK_MEM] {
-        db.set_work_mem(work_mem);
+        db.set_work_mem(crate::Limit::effective((work_mem) as u64))
+            .unwrap();
         for q in GROUPED_HANDOVER_QUERIES {
             let before = handovers();
             check(&mut db, q, &[]);
@@ -440,7 +451,8 @@ fn grouped_lane_hands_over_to_spill() {
     // An ORDER BY over the groups: sorted by the bounded-spill lane's own stage, whether or not the
     // fold handed over.
     for work_mem in [1usize, 400, 3_000, 40_000, jed::DEFAULT_WORK_MEM] {
-        db.set_work_mem(work_mem);
+        db.set_work_mem(crate::Limit::effective((work_mem) as u64))
+            .unwrap();
         for q in ORDERED_GROUP_QUERIES {
             let before = handovers();
             check(&mut db, q, &[]);
@@ -453,7 +465,7 @@ fn grouped_lane_hands_over_to_spill() {
         }
     }
     // LIMIT/OFFSET over a handed-over result: the same window of the same emission order.
-    db.set_work_mem(3_000);
+    db.set_work_mem(crate::Limit::At(3_000)).unwrap();
     for q in [
         "SELECT big, sum(d) FROM gt GROUP BY big LIMIT 7",
         "SELECT big, count(*) FROM gt GROUP BY big LIMIT 5 OFFSET 2990",
@@ -470,14 +482,15 @@ fn grouped_lane_hands_over_to_spill() {
     );
     exec(&mut db, "UPDATE gt SET d = d + 1, s = s || '!' WHERE n = 3");
     for work_mem in [1usize, 3_000, jed::DEFAULT_WORK_MEM] {
-        db.set_work_mem(work_mem);
+        db.set_work_mem(crate::Limit::effective((work_mem) as u64))
+            .unwrap();
         for q in GROUPED_HANDOVER_QUERIES {
             check(&mut db, q, &[]);
         }
     }
     exec(&mut db, "ROLLBACK");
     // Under a query-memory budget: the same rows and cost, or `54P05`.
-    db.set_work_mem(3_000);
+    db.set_work_mem(crate::Limit::At(3_000)).unwrap();
     for q in GROUPED_HANDOVER_QUERIES.iter().chain(ORDERED_GROUP_QUERIES) {
         check_under_budgets(&mut db, q);
     }
@@ -541,9 +554,11 @@ fn check_top_n(db: &mut Session, budgets: bool) {
                     &[]
                 };
                 for &budget in budgets {
-                    db.set_max_query_memory_bytes(budget);
+                    db.set_max_query_memory_bytes(crate::Limit::effective((budget) as u64))
+                        .unwrap();
                     let got = ordered(db, &sql);
-                    db.set_max_query_memory_bytes(0);
+                    db.set_max_query_memory_bytes(crate::Limit::Unlimited)
+                        .unwrap();
                     match got {
                         Ok(rows) => assert_eq!(rows, want, "budget {budget}: {sql}"),
                         Err(code) => assert_eq!(code, "54P05", "budget {budget}: {sql}"),
@@ -557,7 +572,8 @@ fn check_top_n(db: &mut Session, budgets: bool) {
 fn top_n_matches_full_sort(file: Option<&str>) {
     let (path, mut db) = gt_session(file);
     for work_mem in [3_000usize, jed::DEFAULT_WORK_MEM] {
-        db.set_work_mem(work_mem);
+        db.set_work_mem(crate::Limit::effective((work_mem) as u64))
+            .unwrap();
         check_top_n(&mut db, true);
     }
     exec(&mut db, "BEGIN");
@@ -602,7 +618,8 @@ fn varwidth_lanes_match_row_path() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         for s in SEED {
             exec(&mut db, s);
         }
@@ -636,7 +653,8 @@ fn varwidth_lanes_match_row_path() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     // Clean (Packed) leaves faulted from the file.
     check_all(&mut db);
     // A writer's uncommitted changes live in Decoded leaves: the atoms fall back to the evaluator.
@@ -700,9 +718,10 @@ fn lane_matches_row_path(db: &mut Session, sql: &str, what: &str, limit: i64) {
 /// raises one): the top of the range of ceilings worth sweeping.
 fn row_path_spend(db: &mut Session, sql: &str) -> i64 {
     jed::tooling::LANE_CEILING_OFF.set(true);
-    db.set_max_cost(i64::MAX / 4);
+    db.set_max_cost(crate::Limit::effective((i64::MAX / 4) as u64))
+        .unwrap();
     let (_, spent) = metered_outcome(db, sql);
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     jed::tooling::LANE_CEILING_OFF.set(false);
     spent
 }
@@ -715,10 +734,11 @@ fn sweep_max_cost(db: &mut Session, sql: &str, step: usize) {
         .chain(top - 1..=top + 2)
         .filter(|l| *l > 0);
     for limit in limits {
-        db.set_max_cost(limit);
+        db.set_max_cost(crate::Limit::effective((limit) as u64))
+            .unwrap();
         lane_matches_row_path(db, sql, &format!("max_cost {limit}"), limit);
     }
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
 }
 
 /// `sql` under a lifetime budget with `left` units remaining, alone and beside a `max_cost` one
@@ -733,8 +753,10 @@ fn sweep_lifetime(db: &mut Session, sql: &str, step: usize) {
             // Each run draws on the budget, so it is re-armed `left` above the running total.
             let mut run = |db: &mut Session, off: bool| {
                 jed::tooling::LANE_CEILING_OFF.set(off);
-                db.set_lifetime_max_cost(db.lifetime_cost() + left);
-                db.set_max_cost(max_cost);
+                db.set_lifetime_max_cost(crate::Limit::At((db.lifetime_cost() + left) as u64))
+                    .unwrap();
+                db.set_max_cost(crate::Limit::effective((max_cost) as u64))
+                    .unwrap();
                 let (mut out, spent) = metered_outcome(db, sql);
                 // The lifetime error's text carries the session's absolute totals, which differ
                 // between the two runs; its code and the cost it left accrued are what must match.
@@ -742,8 +764,8 @@ fn sweep_lifetime(db: &mut Session, sql: &str, step: usize) {
                     out.truncate(5);
                 }
                 let out = (out, spent);
-                db.set_lifetime_max_cost(0);
-                db.set_max_cost(0);
+                db.set_lifetime_max_cost(crate::Limit::Unlimited).unwrap();
+                db.set_max_cost(crate::Limit::Unlimited).unwrap();
                 jed::tooling::LANE_CEILING_OFF.set(false);
                 out
             };
@@ -762,7 +784,9 @@ fn ct_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
     if let Some(p) = &path {
         remove_db(p);
     }
-    let mut db = create_at(path.as_deref()).session(SessionOptions::default());
+    let mut db = create_at(path.as_deref())
+        .session(SessionOptions::default())
+        .unwrap();
     exec(
         &mut db,
         "CREATE TABLE ct (id i32 PRIMARY KEY, n i32, big i64, d numeric(12,2), s text)",
@@ -788,7 +812,8 @@ fn ct_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     (path, db)
 }
 
@@ -852,13 +877,14 @@ const PLAIN_LANE_FAILURES: &[&str] = &[
 /// the same statement under a ceiling it never reaches with the attempt off, which accrues exactly
 /// what the unmetered row path does. Rows and cost, or the error and what it left accrued.
 fn unmetered_matches_row_path(db: &mut Session, sql: &str) {
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     let lane = metered_outcome(db, sql);
-    db.set_max_cost(i64::MAX / 4);
+    db.set_max_cost(crate::Limit::effective((i64::MAX / 4) as u64))
+        .unwrap();
     jed::tooling::LANE_CEILING_OFF.set(true);
     let row = metered_outcome(db, sql);
     jed::tooling::LANE_CEILING_OFF.set(false);
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     assert_eq!(lane, row, "unmetered lane vs row path: {sql}");
 }
 
@@ -870,7 +896,8 @@ fn unmetered_lane_matches_row_path(file: Option<&str>) {
         &[jed::DEFAULT_WORK_MEM]
     };
     for &work_mem in work_mems {
-        db.set_work_mem(work_mem);
+        db.set_work_mem(crate::Limit::effective((work_mem) as u64))
+            .unwrap();
         for q in CEILING_QUERIES
             .iter()
             .chain(PROJECTION_QUERIES)
@@ -935,12 +962,14 @@ fn lane_under_a_ceiling_matches_row_path(file: Option<&str>) {
     // The grouped fold handing over to the spill structures part-way (file only).
     if path.is_some() {
         for work_mem in [1usize, 400, 3_000] {
-            db.set_work_mem(work_mem);
+            db.set_work_mem(crate::Limit::effective((work_mem) as u64))
+                .unwrap();
             for q in CEILING_QUERIES.iter().filter(|q| q.contains("GROUP BY")) {
                 sweep_max_cost(&mut db, q, 7);
             }
         }
-        db.set_work_mem(jed::DEFAULT_WORK_MEM);
+        db.set_work_mem(crate::Limit::effective((jed::DEFAULT_WORK_MEM) as u64))
+            .unwrap();
     }
     // Not safe to discard — entropy, the per-call clock, a correlated subquery, a regex — so never
     // attempted.
@@ -961,13 +990,15 @@ fn lane_under_a_ceiling_matches_row_path(file: Option<&str>) {
         );
     }
     // With a query-memory budget too (one nothing here reaches), the attempt is still made.
-    db.set_max_query_memory_bytes(64 * 1024 * 1024);
+    db.set_max_query_memory_bytes(crate::Limit::At(64 * 1024 * 1024))
+        .unwrap();
     let before = attempts();
     for q in CEILING_QUERIES {
         sweep_max_cost(&mut db, q, 97);
     }
     assert!(attempts().0 > before.0);
-    db.set_max_query_memory_bytes(0);
+    db.set_max_query_memory_bytes(crate::Limit::Unlimited)
+        .unwrap();
     // A writer's uncommitted leaves, at a ceiling the statement fits under (an abort would end the
     // transaction).
     exec(&mut db, "BEGIN");
@@ -975,9 +1006,10 @@ fn lane_under_a_ceiling_matches_row_path(file: Option<&str>) {
     exec(&mut db, "UPDATE ct SET d = d + 1, s = s || '!' WHERE n = 3");
     for q in CEILING_QUERIES.iter().filter(|q| !q.contains("1000 /")) {
         let top = row_path_spend(&mut db, q);
-        db.set_max_cost(top + 1);
+        db.set_max_cost(crate::Limit::effective((top + 1) as u64))
+            .unwrap();
         lane_matches_row_path(&mut db, q, "uncommitted writer", 0);
-        db.set_max_cost(0);
+        db.set_max_cost(crate::Limit::Unlimited).unwrap();
     }
     exec(&mut db, "ROLLBACK");
     drop(db);
@@ -1001,7 +1033,8 @@ fn lane_under_a_ceiling_matches_row_path_in_memory() {
 fn lane_under_a_ceiling_matches_row_path_on_a_larger_table() {
     let (path, mut db) = gt_session(Some("jed_ceiling_lanes_large.jed"));
     for work_mem in [3_000usize, jed::DEFAULT_WORK_MEM] {
-        db.set_work_mem(work_mem);
+        db.set_work_mem(crate::Limit::effective((work_mem) as u64))
+            .unwrap();
         for q in [
             "SELECT count(*), sum(wide), avg(big), max(s) FROM gt WHERE d <> 0",
             "SELECT big, sum(d), max(s), count(*) FROM gt GROUP BY big",

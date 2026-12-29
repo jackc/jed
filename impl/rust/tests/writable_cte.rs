@@ -11,7 +11,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
 }
 
 fn exec(db: &mut Session, sql: &str) {
@@ -56,7 +56,8 @@ fn setup(db: &mut Session) {
 fn with_on_insert_primary_no_returning_reports_affected_count() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     setup(&mut db);
     exec(&mut db, "CREATE TABLE dst (x i32)");
     // A WITH feeding an INSERT primary with no RETURNING is a STATEMENT whose count is the
@@ -73,7 +74,8 @@ fn with_on_insert_primary_no_returning_reports_affected_count() {
 fn with_on_delete_primary_no_returning_reports_affected_count() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     setup(&mut db);
     let n = affected(
         &mut db,
@@ -87,7 +89,8 @@ fn with_on_delete_primary_no_returning_reports_affected_count() {
 fn with_on_update_primary_no_returning_reports_affected_count() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     setup(&mut db);
     let n = affected(
         &mut db,
@@ -100,7 +103,8 @@ fn with_on_update_primary_no_returning_reports_affected_count() {
 fn data_modifying_cte_count_not_surfaced_under_select_primary() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     setup(&mut db);
     // The data-modifying CTE inserts 1 row, but the SELECT primary's result is what is returned —
     // and it reads the PRE-statement table (the pin, §2), so count is 3, not 4.
@@ -122,7 +126,8 @@ fn data_modifying_cte_count_not_surfaced_under_select_primary() {
 fn same_row_two_updates_last_write_wins() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     setup(&mut db);
     // Two CTEs update id=1. Each reads the PIN (pre-statement v=10) and returns its own new value,
     // so BOTH return a row; the writes apply in lexical order, last-write-wins, so the table ends
@@ -150,7 +155,8 @@ fn same_row_two_updates_last_write_wins() {
 fn same_row_update_then_delete_delete_wins() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     setup(&mut db);
     // CTE a updates id=1 to 100; CTE b deletes id=1. Both read the pin (the pre-statement row), so
     // a returns 100 and b returns the pre-statement old value 10; b's delete applies after a's
@@ -163,7 +169,8 @@ fn same_row_update_then_delete_delete_wins() {
     // Reset and run the combined conflict.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     setup(&mut db);
     let r = i32s(rows(
         &mut db,

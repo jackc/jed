@@ -32,7 +32,8 @@ const UUID16: [u8; 16] = [
 fn uuid_to_bytea_is_the_16_bytes() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         one(
             &mut db,
@@ -48,7 +49,8 @@ fn uuid_to_bytea_is_the_16_bytes() {
 fn bytea_to_uuid_is_the_16_bytes() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         one(
             &mut db,
@@ -64,7 +66,8 @@ fn bytea_to_uuid_is_the_16_bytes() {
 fn bytea_to_uuid_wrong_length_traps_22p02() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(err_code(&mut db, "SELECT '\\xabcd'::bytea::uuid"), "22P02"); // 2 bytes
     assert_eq!(err_code(&mut db, "SELECT '\\x'::bytea::uuid"), "22P02"); // empty (0 bytes)
     // 17 bytes (one too many)
@@ -83,7 +86,8 @@ fn bytea_to_uuid_wrong_length_traps_22p02() {
 fn uuid_bytea_round_trip_through_columns() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, u uuid, b bytea)", &[])
         .unwrap();
     db.query_outcome(
@@ -117,7 +121,8 @@ fn uuid_bytea_round_trip_through_columns() {
 fn text_uuid_smoke() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, s text, u uuid)", &[])
         .unwrap();
     // an UPPERCASE text value casts to the same 16 bytes and renders lowercase

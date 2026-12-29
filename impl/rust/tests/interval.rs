@@ -26,7 +26,7 @@ fn parse_vectors_match() {
             let days = case["days"].as_integer().unwrap() as i32;
             let micros = case["micros"].as_integer().unwrap();
             let got = parse_interval(input)
-                .unwrap_or_else(|e| panic!("parse {input:?} failed: {}", e.message));
+                .unwrap_or_else(|e| panic!("parse {input:?} failed: {}", e.message()));
             assert_eq!(got.months, months, "parse {input:?} months");
             assert_eq!(got.days, days, "parse {input:?} days");
             assert_eq!(got.micros, micros, "parse {input:?} micros");

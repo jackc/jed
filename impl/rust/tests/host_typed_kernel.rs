@@ -64,10 +64,10 @@ fn database(environment: Environment) -> jed::Database {
 }
 
 fn session_of(db: &jed::Database, opts: SessionOptions, setup: &[&str]) -> Session {
-    let mut s = db.session(opts);
+    let mut s = db.session(opts).unwrap();
     for sql in setup {
         s.query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
     }
     s
 }
@@ -76,7 +76,7 @@ fn env_with(fs: Vec<HostFunction>) -> Environment {
     fs.into_iter()
         .fold(Environment::builder(), |b, f| {
             b.register_function(f)
-                .unwrap_or_else(|e| panic!("register: {}", e.message))
+                .unwrap_or_else(|e| panic!("register: {}", e.message()))
         })
         .build()
 }
@@ -95,7 +95,7 @@ fn query(s: &mut Session, sql: &str, params: &[Value]) -> jed::Result<(Vec<Vec<S
 }
 
 fn one_val(s: &mut Session, sql: &str) -> String {
-    let (rows, _) = query(s, sql, &[]).unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+    let (rows, _) = query(s, sql, &[]).unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
     assert_eq!(rows.len(), 1, "{sql}");
     rows[0][0].clone()
 }
@@ -104,11 +104,11 @@ fn want_code(r: jed::Result<EnvironmentBuilder>, code: &str, message: &str) {
     match r {
         Ok(_) => panic!("registered, want {code}"),
         Err(e) => {
-            assert_eq!(e.state.code(), code, "{}", e.message);
+            assert_eq!(e.state().code(), code, "{}", e.message());
             assert!(
-                e.message.contains(message),
+                e.message().contains(message),
                 "message {:?}, want it to contain {message:?}",
-                e.message
+                e.message()
             );
         }
     }
@@ -117,7 +117,7 @@ fn want_code(r: jed::Result<EnvironmentBuilder>, code: &str, message: &str) {
 fn want_err<T>(r: jed::Result<T>, code: &str) {
     match r {
         Ok(_) => panic!("succeeded, want {code}"),
-        Err(e) => assert_eq!(e.state.code(), code, "{}", e.message),
+        Err(e) => assert_eq!(e.state().code(), code, "{}", e.message()),
     }
 }
 
@@ -351,7 +351,7 @@ fn variadic_any_kernel_arguments() {
             "echo",
             vec!["any"],
             "same_as_input",
-            Box::new(|_ctx, a| Ok(a[0].clone())),
+            |_ctx, a| Ok(a[0].clone()),
         )]),
         &[],
     );
@@ -410,7 +410,7 @@ fn prepare_hook_runs_once_per_execution() {
     let p = s.prepare("SELECT pf('b', id) FROM t WHERE id = 1").unwrap();
     let before = *runs.lock().unwrap();
     for _ in 0..2 {
-        for row in s.query_prepared(&p, &[]).unwrap() {
+        for row in s.query(&p, &[]).unwrap() {
             row.unwrap();
         }
     }
@@ -464,7 +464,7 @@ fn prepare_hook_charge_and_error() {
     let mut limited = session_of(
         &db,
         SessionOptions {
-            max_cost: 20,
+            max_cost: crate::Limit::At(20),
             ..Default::default()
         },
         &[],
@@ -493,12 +493,9 @@ fn prepare_hook_refused_context_methods() {
         });
         let mut s = db_ext(
             env_with(vec![
-                HostFunction::new(
-                    "rf",
-                    vec!["i64"],
-                    "boolean",
-                    Box::new(|_ctx, _a| Ok(Value::Bool(true))),
-                )
+                HostFunction::new("rf", vec!["i64"], "boolean", |_ctx, _a| {
+                    Ok(Value::Bool(true))
+                })
                 .volatility(Volatility::Volatile)
                 .prepare(prep),
             ]),
@@ -507,8 +504,12 @@ fn prepare_hook_refused_context_methods() {
         match query(&mut s, "SELECT rf(1)", &[]) {
             Ok(_) => panic!("{name}: succeeded, want 0A000"),
             Err(e) => {
-                assert_eq!(e.state.code(), "0A000", "{name}: {}", e.message);
-                assert!(e.message.contains("prepare hook"), "{name}: {}", e.message);
+                assert_eq!(e.state().code(), "0A000", "{name}: {}", e.message());
+                assert!(
+                    e.message().contains("prepare hook"),
+                    "{name}: {}",
+                    e.message()
+                );
             }
         }
     }
@@ -524,23 +525,18 @@ fn typed_kernel_call_allocates_nothing() {
     use jed::executor::{HostCallInfo, HostCallView, HostPrepared};
     use std::sync::atomic::AtomicBool;
     let env = env_with(vec![
-        HostFunction::new(
-            "ak",
-            vec!["i64"],
-            "i64",
-            Box::new(|ctx, a| {
-                assert!(
-                    ctx.arg_type(0).name() == "i64"
-                        && ctx.result_type().kind() == TypeKind::Scalar
-                        && ctx
-                            .prepared()
-                            .and_then(|p| p.downcast_ref::<&str>())
-                            .is_some_and(|s| *s == "s"),
-                    "unexpected call description"
-                );
-                Ok(a[0].clone())
-            }),
-        )
+        HostFunction::new("ak", vec!["i64"], "i64", |ctx, a| {
+            assert!(
+                ctx.arg_type(0).name() == "i64"
+                    && ctx.result_type().kind() == TypeKind::Scalar
+                    && ctx
+                        .prepared()
+                        .and_then(|p| p.downcast_ref::<&str>())
+                        .is_some_and(|s| *s == "s"),
+                "unexpected call description"
+            );
+            Ok(a[0].clone())
+        })
         .volatility(Volatility::Immutable),
     ]);
     let hf = env.functions().function(0);

@@ -6566,7 +6566,7 @@ impl Engine {
         let mut host = false;
         let mut loaded = false;
         let mut other: Option<EngineError> = None;
-        let mut note = |e: EngineError| match e.state {
+        let mut note = |e: EngineError| match e.state() {
             SqlState::UndefinedFunction => host = true,
             SqlState::CollationVersionMismatch => loaded = true,
             _ => {
@@ -6703,10 +6703,10 @@ impl Engine {
         let params = &mut ParamTypes::default();
         let mut node = match resolve(&scope, &check.expr, None, &mut AggCtx::Forbidden, params) {
             Ok((node, _)) => node,
-            Err(e) if e.state == SqlState::UndefinedFunction => {
+            Err(e) if e.state() == SqlState::UndefinedFunction => {
                 return Ok(Err(IndexDeriveSkip::HostFunction));
             }
-            Err(e) if e.state == SqlState::CollationVersionMismatch => {
+            Err(e) if e.state() == SqlState::CollationVersionMismatch => {
                 return Ok(Err(IndexDeriveSkip::LoadedData));
             }
             Err(e) => return Err(e),
@@ -6735,15 +6735,15 @@ impl Engine {
     ) -> Result<std::result::Result<Option<std::sync::Arc<DomainPlan>>, IndexDeriveSkip>> {
         match self.column_domain_plan(col) {
             Ok(plan) => Ok(Ok(plan)),
-            Err(e) if e.state == SqlState::UnparsableStoredDefinition => {
+            Err(e) if e.state() == SqlState::UnparsableStoredDefinition => {
                 Ok(Err(IndexDeriveSkip::Unparsable))
             }
-            Err(e) if e.state == SqlState::UndefinedFunction => {
+            Err(e) if e.state() == SqlState::UndefinedFunction => {
                 Ok(Err(IndexDeriveSkip::HostFunction))
             }
             // XX002 is a stale collation, or a host function a domain check of the column's type
             // recorded at another component or version (builtin-registration.md §7 step 7a).
-            Err(e) if e.state == SqlState::CollationVersionMismatch => {
+            Err(e) if e.state() == SqlState::CollationVersionMismatch => {
                 if self.reaches_stale_domain_check(col) {
                     Ok(Err(IndexDeriveSkip::HostFunction))
                 } else {

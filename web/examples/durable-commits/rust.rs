@@ -16,7 +16,7 @@ fn main() -> jed::Result<()> {
     let mut session = db.session(SessionOptions {
         commit_durability: CommitDurability::Local,
         ..SessionOptions::default()
-    });
+    })?;
     session.execute("UPDATE issues SET priority = 1 WHERE id = 3", &[])?;
     let durable = db.durable_version("main")? == db.data_version("main")?;
     println!("after a local commit, durable: {durable}");

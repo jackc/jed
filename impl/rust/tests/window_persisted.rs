@@ -42,7 +42,8 @@ fn seed_persisted_window(path: &std::path::Path) -> Session {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         db.query_outcome(
             "CREATE TABLE t (id i32 PRIMARY KEY, grp i32, amount i32)",
             &[],
@@ -66,6 +67,7 @@ fn seed_persisted_window(path: &std::path::Path) -> Session {
     )
     .unwrap()
     .session(SessionOptions::default())
+    .unwrap()
 }
 
 #[test]

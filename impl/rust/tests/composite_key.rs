@@ -12,10 +12,11 @@ use jed::{Database, MemoryOptions, Session, SessionOptions};
 fn db_with(sql: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in sql {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -127,7 +128,8 @@ fn composite_secondary_index_and_image_roundtrip() {
     let image = db.to_image(256, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The index still exists and enforces nothing extra; a delete + reinsert exercises maintenance.
     loaded
         .query_outcome("DELETE FROM t WHERE id = 2", &[])

@@ -23,10 +23,11 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -36,7 +37,7 @@ fn env_with(funcs: Vec<HostFunction>) -> Environment {
     for f in funcs {
         b = b
             .register_function(f)
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     b.build()
 }
@@ -65,7 +66,7 @@ fn err_of(db: &mut Session, sql: &str) -> EngineError {
 fn rows_of(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -92,7 +93,7 @@ fn batch_run(db: &mut Session, sql: &str) -> String {
             cost,
             rows_affected,
         }) => format!("affected {rows_affected:?} cost {cost}"),
-        Err(e) => format!("error {} {}", e.code(), e.message),
+        Err(e) => format!("error {} {}", e.code(), e.message()),
     }
 }
 
@@ -119,7 +120,7 @@ fn host_context_registration_defaults() {
         "f",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|_ctx, a: &[Value]| Ok(a[0].clone())),
+        |_ctx, a: &[Value]| Ok(a[0].clone()),
     );
     let batch = HostFunction::batched(
         "f",
@@ -151,7 +152,7 @@ fn host_context_registration_defaults() {
             "g",
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|_ctx, a: &[Value]| Ok(a[0].clone())),
+            |_ctx, a: &[Value]| Ok(a[0].clone()),
         )
         .strict(false)
         .size_cost(3),
@@ -169,7 +170,7 @@ fn host_context_registration_defaults() {
                 "h",
                 vec![ScalarType::Int64],
                 ScalarType::Int64,
-                Box::new(|_ctx, a: &[Value]| Ok(a[0].clone())),
+                |_ctx, a: &[Value]| Ok(a[0].clone()),
             )
             .size_cost(-1),
         )
@@ -187,12 +188,12 @@ fn host_context_charges_through_a_batch_of_one_call() {
             "f",
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|ctx: &mut HostContext<'_>, a: &[Value]| {
+            |ctx: &mut HostContext<'_>, a: &[Value]| {
                 ctx.charge(2)?;
                 ctx.reserve_scalar(8)?;
                 ctx.check_cancel()?;
                 Ok(a[0].clone())
-            }),
+            },
         )
         .volatility(Volatility::Immutable),
     ]);
@@ -229,7 +230,7 @@ fn context_reader(name: &str, v: Volatility, input: &'static str) -> HostFunctio
         name,
         args,
         result,
-        Box::new(move |ctx: &mut HostContext<'_>, a: &[Value]| match input {
+        move |ctx: &mut HostContext<'_>, a: &[Value]| match input {
             "zone" => Ok(Value::Int(i64::from(ctx.time_zone_offset(int(&a[0]))?))),
             "collation" => Ok(Value::Text(ctx.collation()?)),
             "clock" => Ok(Value::Timestamptz(ctx.transaction_time()?)),
@@ -238,7 +239,7 @@ fn context_reader(name: &str, v: Volatility, input: &'static str) -> HostFunctio
                 ctx.random_fill(&mut b)?;
                 Ok(Value::Int(i64::from(b[0]) << 8 | i64::from(b[1])))
             }
-        }),
+        },
     )
     .volatility(v)
 }
@@ -292,11 +293,11 @@ fn host_context_gates_session_inputs_by_volatility() {
         ("SELECT imm_zone(1)", "38004"),
     ] {
         let e = err_of(&mut s, sql);
-        assert_eq!(e.code(), code, "{sql}: {}", e.message);
+        assert_eq!(e.code(), code, "{sql}: {}", e.message());
         assert!(
-            e.message.contains("may read"),
+            e.message().contains("may read"),
             "{sql}: message {:?}",
-            e.message
+            e.message()
         );
     }
     for (sql, want) in [
@@ -321,30 +322,30 @@ fn host_context_failure_the_kernel_ignores_still_fails() {
         "ignore",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|ctx: &mut HostContext<'_>, a: &[Value]| {
+        |ctx: &mut HostContext<'_>, a: &[Value]| {
             let _ = ctx.charge(int(&a[0])); // the error is dropped
             Ok(a[0].clone())
-        }),
+        },
     )
     .volatility(Volatility::Immutable);
     let negative = HostFunction::new(
         "negative",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|ctx: &mut HostContext<'_>, a: &[Value]| {
+        |ctx: &mut HostContext<'_>, a: &[Value]| {
             ctx.charge(-1)?;
             Ok(a[0].clone())
-        }),
+        },
     )
     .volatility(Volatility::Immutable);
     let ignore_zone = HostFunction::new(
         "ignore_zone",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|ctx: &mut HostContext<'_>, a: &[Value]| {
+        |ctx: &mut HostContext<'_>, a: &[Value]| {
             let _ = ctx.time_zone_offset(0);
             Ok(a[0].clone())
-        }),
+        },
     )
     .volatility(Volatility::Immutable);
     let mut s = db_ext(
@@ -354,7 +355,7 @@ fn host_context_failure_the_kernel_ignores_still_fails() {
             "INSERT INTO t VALUES (1000)",
         ],
     );
-    s.set_max_cost(100);
+    s.set_max_cost(crate::Limit::At(100)).unwrap();
     assert_eq!(err_of(&mut s, "SELECT ignore(id) FROM t").code(), "54P01");
     assert_eq!(err_of(&mut s, "SELECT negative(id) FROM t").code(), "22023");
     assert_eq!(
@@ -373,12 +374,12 @@ fn host_non_strict_null_reaches_every_kernel_form() {
         "nz",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|_ctx, a: &[Value]| {
+        |_ctx, a: &[Value]| {
             Ok(match a[0] {
                 Value::Null => Value::Int(-1),
                 ref v => v.clone(),
             })
-        }),
+        },
     );
     let batch = HostFunction::batched(
         "nz",
@@ -473,13 +474,13 @@ fn host_registered_cast_stays_strict() {
                     "nz_bool",
                     vec!["small"],
                     "bool",
-                    Box::new(move |_ctx, a: &[Value]| {
+                    move |_ctx, a: &[Value]| {
                         *c.lock().unwrap() += 1;
                         Ok(Value::Bool(match &a[0] {
                             Value::Null => true,
                             v => v.as_host_int() != Some(0),
                         }))
-                    }),
+                    },
                 )
                 .volatility(Volatility::Immutable)
                 .strict(false),
@@ -493,7 +494,7 @@ fn host_registered_cast_stays_strict() {
                 CastContext::Explicit,
             ))
         })
-        .unwrap_or_else(|e| panic!("register: {}", e.message))
+        .unwrap_or_else(|e| panic!("register: {}", e.message()))
         .build();
     let mut s = db_ext(
         env,
@@ -543,10 +544,10 @@ fn host_speculative_context_use_replays_row_by_row() {
             "host_twice",
             vec![ScalarType::Int64],
             ScalarType::Int64,
-            Box::new(|ctx: &mut HostContext<'_>, a: &[Value]| {
+            |ctx: &mut HostContext<'_>, a: &[Value]| {
                 ctx.charge(3)?;
                 Ok(Value::Int(int(&a[0]) * 2))
-            }),
+            },
         )
         .volatility(Volatility::Immutable)
     };
@@ -555,8 +556,12 @@ fn host_speculative_context_use_replays_row_by_row() {
             let calls: Calls = Arc::new(Mutex::new(Vec::new()));
             let mut batched = batch_db(charging(calls.clone()), 200);
             let mut single = batch_db(charging_row(), 200);
-            batched.set_max_cost(budget);
-            single.set_max_cost(budget);
+            batched
+                .set_max_cost(crate::Limit::effective((budget) as u64))
+                .unwrap();
+            single
+                .set_max_cost(crate::Limit::effective((budget) as u64))
+                .unwrap();
             let (l, r) = (
                 site_run(&mut batched, sql, after),
                 site_run(&mut single, sql, after),

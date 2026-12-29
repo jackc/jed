@@ -24,7 +24,7 @@ fn parse_vectors_match() {
             let input = case["input"].as_str().unwrap();
             let want = case["days"].as_integer().unwrap();
             let got = parse_date(input)
-                .unwrap_or_else(|e| panic!("parse {input:?} failed: {}", e.message));
+                .unwrap_or_else(|e| panic!("parse {input:?} failed: {}", e.message()));
             assert_eq!(got as i64, want, "parse {input:?}");
         }
     }
@@ -67,7 +67,7 @@ fn parse_render_round_trip_is_stable() {
             let days = case["days"].as_integer().unwrap() as i32;
             let text = render_date(days);
             let reparsed =
-                parse_date(&text).unwrap_or_else(|e| panic!("reparse {text:?}: {}", e.message));
+                parse_date(&text).unwrap_or_else(|e| panic!("reparse {text:?}: {}", e.message()));
             assert_eq!(reparsed, days, "render→parse stable for {days}");
         }
     }

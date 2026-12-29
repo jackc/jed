@@ -481,6 +481,7 @@ impl Database {
     /// the page service, between roles, or not attached). Test-only (spec/pageservice/README.md
     /// §6.5).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn page_service_attachment_role_for_testing(&self, name: &str) -> &'static str {
         let inner = self
             .0

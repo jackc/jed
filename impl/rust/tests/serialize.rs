@@ -38,7 +38,7 @@ fn memory() -> Database {
 
 /// Grow table `t` to 2000 wide rows, then delete all but 100: most pages end up dead.
 fn grow_and_shrink(db: &Database) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i64 PRIMARY KEY, pad text, n i64)", &[])
         .unwrap();
     s.execute("CREATE INDEX t_n ON t (n)", &[]).unwrap();
@@ -51,9 +51,13 @@ fn grow_and_shrink(db: &Database) {
 }
 
 fn rows_and_cost(db: &Database, sql: &str) -> (Vec<Vec<Value>>, i64) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let mut rows = s.query(sql, &[]).unwrap();
-    let collected: Vec<Vec<Value>> = rows.by_ref().collect::<Result<_, _>>().unwrap();
+    let collected: Vec<Vec<Value>> = rows
+        .by_ref()
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     (collected, rows.cost())
 }
 
@@ -86,14 +90,14 @@ fn round_trip_keeps_rows_costs_and_version() {
     assert_eq!(copy.serialize("main").unwrap(), bytes);
 
     // The copy is independent of its source in both directions.
-    let mut s = copy.session(SessionOptions::default());
+    let mut s = copy.session(SessionOptions::default()).unwrap();
     s.execute("DELETE FROM t", &[]).unwrap();
     assert_eq!(
         rows_and_cost(&db, "SELECT count(*) FROM t").0[0][0],
         Value::Int(100)
     );
     assert_eq!(copy.version(), db.version() + 1);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("DELETE FROM t WHERE id > 50", &[]).unwrap();
     assert_eq!(
         rows_and_cost(&copy, "SELECT count(*) FROM t").0[0][0],
@@ -104,11 +108,11 @@ fn round_trip_keeps_rows_costs_and_version() {
 #[test]
 fn export_excludes_uncommitted_changes() {
     let db = memory();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     s.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
-    s.begin(true).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     s.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
     // The writer holds the gate; the export never waits for it.
     let bytes = db.serialize("main").unwrap();
@@ -165,7 +169,7 @@ fn raw_file_bytes_load_and_export_matches() {
 fn attachments_by_name() {
     let db = memory();
     db.attach("scratch", AttachSource::memory(), false).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE scratch.u (id i32 PRIMARY KEY)", &[])
         .unwrap();
     s.execute("INSERT INTO scratch.u VALUES (7)", &[]).unwrap();
@@ -229,12 +233,12 @@ fn storage_limit_applies_to_the_copy() {
     let copy = Database::deserialize(
         &bytes,
         DeserializeOptions {
-            max_storage_bytes: bytes.len() as i64,
+            max_storage_bytes: crate::Limit::At(bytes.len() as u64),
             ..Default::default()
         },
     )
     .unwrap();
-    let mut s = copy.session(SessionOptions::default());
+    let mut s = copy.session(SessionOptions::default()).unwrap();
     let err = s
         .execute(
             "INSERT INTO t SELECT g, repeat('y', 300), 0 FROM generate_series(10000, 12000) g",

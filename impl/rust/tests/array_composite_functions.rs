@@ -10,7 +10,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 fn err(db: &mut Session, sql: &str) -> String {
@@ -25,7 +25,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn val(db: &mut Session, sql: &str) -> String {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => {
             assert_eq!(rows.len(), 1, "{sql}: expected one row");
@@ -40,7 +40,7 @@ fn val(db: &mut Session, sql: &str) -> String {
 fn col(db: &mut Session, sql: &str) -> Vec<String> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows.iter().map(|r| r[0].render()).collect(),
         other => panic!("{sql}: expected a query result, got {other:?}"),
@@ -50,7 +50,8 @@ fn col(db: &mut Session, sql: &str) -> Vec<String> {
 fn addr_db() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     db
 }

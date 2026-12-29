@@ -21,7 +21,7 @@ def build(root, tmp)
   go = File.join(tmp, "go")
   rust = File.join(tmp, "rust")
   target = File.join(root, "impl/rust/target")
-  Tasks.sh("cargo", "build", "--release", "--locked", "--lib", "--target-dir", target,
+  Tasks.sh("cargo", "build", "--release", "--locked", "--features", "tooling", "--lib", "--target-dir", target,
            "--manifest-path", "#{root}/impl/rust/Cargo.toml")
   Tasks.sh("rustc", "--edition=2024", "-O", "--extern", "jed=#{target}/release/libjed.rlib",
            "-L", "dependency=#{target}/release/deps", "#{root}/bench/typed-execution/worker.rs", "-o", rust)

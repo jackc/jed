@@ -7,12 +7,14 @@ use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions};
 #[test]
 fn query_memory_setting_defaults_to_unlimited() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions::default());
-    assert_eq!(s.max_query_memory_bytes(), 0);
-    s.set_max_query_memory_bytes(4096);
-    assert_eq!(s.max_query_memory_bytes(), 4096);
-    s.set_max_query_memory_bytes(-1);
-    assert_eq!(s.max_query_memory_bytes(), 0);
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    assert_eq!(s.max_query_memory_bytes(), crate::Limit::Unlimited);
+    s.set_max_query_memory_bytes(crate::Limit::At(4096))
+        .unwrap();
+    assert_eq!(s.max_query_memory_bytes(), crate::Limit::At(4096));
+    s.set_max_query_memory_bytes(crate::Limit::Unlimited)
+        .unwrap();
+    assert_eq!(s.max_query_memory_bytes(), crate::Limit::Unlimited);
     // Unlimited never aborts, even for a large materialized result.
     let n = s
         .query(
@@ -27,14 +29,15 @@ fn query_memory_setting_defaults_to_unlimited() {
 #[test]
 fn query_rows_collector_is_admitted() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     s.execute("INSERT INTO t SELECT g FROM generate_series(1, 100) g", &[])
         .unwrap();
     // The columnar projection lane gathers the id column (100 values × 32 = 3200 bytes of lane state,
     // memory.md §6.5), held until its emission completes.
-    s.set_max_query_memory_bytes(3200);
+    s.set_max_query_memory_bytes(crate::Limit::At(3200))
+        .unwrap();
     // Draining by hand: the lane is the engine's, the rows are the host's own memory.
     assert_eq!(
         s.query("SELECT id FROM t", &[])
@@ -44,28 +47,42 @@ fn query_rows_collector_is_admitted() {
         100
     );
     // The engine-owned collector also charges each collected row (32 + 32 bytes): 3200 + 6400.
-    s.set_max_query_memory_bytes(3200 + 64 * 100);
-    assert_eq!(s.query_rows("SELECT id FROM t", ()).unwrap().len(), 100);
-    s.set_max_query_memory_bytes(3200 + 64 * 100 - 1);
-    let err = s.query_rows("SELECT id FROM t", ()).err().expect("54P05");
+    s.set_max_query_memory_bytes(crate::Limit::effective((3200 + 64 * 100) as u64))
+        .unwrap();
+    assert_eq!(
+        s.query_map("SELECT id FROM t", (), |row| Ok(row.clone()))
+            .unwrap()
+            .len(),
+        100
+    );
+    s.set_max_query_memory_bytes(crate::Limit::effective((3200 + 64 * 100 - 1) as u64))
+        .unwrap();
+    let err = s
+        .query_map("SELECT id FROM t", (), |row| Ok(row.clone()))
+        .err()
+        .expect("54P05");
     assert_eq!(err.code(), "54P05");
 }
 
 #[test]
 fn query_memory_budget_stays_with_cursor() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions {
-        max_query_memory_bytes: 1 << 20,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            max_query_memory_bytes: crate::Limit::At(1 << 20),
+            ..Default::default()
+        })
+        .unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     s.execute("INSERT INTO t VALUES (1), (2)", &[]).unwrap();
     // A buffered (sorted) result opened under 1 MiB keeps that budget after the setting changes.
     let mut old = s.query("SELECT id FROM t ORDER BY id DESC", &[]).unwrap();
-    s.set_max_query_memory_bytes(1);
+    s.set_max_query_memory_bytes(crate::Limit::At(1)).unwrap();
     let err = s
-        .query_rows("SELECT id FROM t ORDER BY id DESC", ())
+        .query_map("SELECT id FROM t ORDER BY id DESC", (), |row| {
+            Ok(row.clone())
+        })
         .err()
         .expect("54P05");
     assert_eq!(err.code(), "54P05");
@@ -77,7 +94,7 @@ fn query_memory_budget_stays_with_cursor() {
 #[test]
 fn rejected_collector_admission_reports_a_reached_cost_ceiling() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     s.execute("INSERT INTO t SELECT g FROM generate_series(1, 100) g", &[])
@@ -90,17 +107,45 @@ fn rejected_collector_admission_reports_a_reached_cost_ceiling() {
     drop(drained);
     // At the exact ceiling the scan's next guard aborts once every row is out — with or without an
     // ample budget, which adds no guard point of its own.
-    s.set_max_cost(cost);
-    assert_eq!(s.query_rows(sql, ()).err().expect("54P01").code(), "54P01");
-    s.set_max_query_memory_bytes(64 * 100);
-    assert_eq!(s.query_rows(sql, ()).err().expect("54P01").code(), "54P01");
+    s.set_max_cost(crate::Limit::effective((cost) as u64))
+        .unwrap();
+    assert_eq!(
+        s.query_map(sql, (), |row| Ok(row.clone()))
+            .err()
+            .expect("54P01")
+            .code(),
+        "54P01"
+    );
+    s.set_max_query_memory_bytes(crate::Limit::At(64 * 100))
+        .unwrap();
+    assert_eq!(
+        s.query_map(sql, (), |row| Ok(row.clone()))
+            .err()
+            .expect("54P01")
+            .code(),
+        "54P01"
+    );
     // When the last row's admission is rejected — right after its charge reached the ceiling and
     // before the scan's next guard — the reached ceiling wins.
-    s.set_max_query_memory_bytes(64 * 100 - 1);
-    assert_eq!(s.query_rows(sql, ()).err().expect("54P01").code(), "54P01");
+    s.set_max_query_memory_bytes(crate::Limit::effective((64 * 100 - 1) as u64))
+        .unwrap();
+    assert_eq!(
+        s.query_map(sql, (), |row| Ok(row.clone()))
+            .err()
+            .expect("54P01")
+            .code(),
+        "54P01"
+    );
     // Below the ceiling the memory error stands.
-    s.set_max_cost(cost + 1);
-    assert_eq!(s.query_rows(sql, ()).err().expect("54P05").code(), "54P05");
+    s.set_max_cost(crate::Limit::effective((cost + 1) as u64))
+        .unwrap();
+    assert_eq!(
+        s.query_map(sql, (), |row| Ok(row.clone()))
+            .err()
+            .expect("54P05")
+            .code(),
+        "54P05"
+    );
 }
 
 /// Spill-capable operator state charges only its resident portion (memory.md §6.6): on a file-backed
@@ -123,7 +168,7 @@ fn spilling_operator_state_releases_its_charge() {
         },
     )
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])
         .unwrap();
     s.execute(
@@ -133,8 +178,10 @@ fn spilling_operator_state_releases_its_charge() {
     .unwrap();
     let sql = "SELECT DISTINCT s FROM t";
     let peak = |s: &mut jed::Session, work_mem: usize| -> i64 {
-        s.set_work_mem(work_mem);
-        s.set_max_query_memory_bytes(1 << 40);
+        s.set_work_mem(crate::Limit::effective((work_mem) as u64))
+            .unwrap();
+        s.set_max_query_memory_bytes(crate::Limit::At(1 << 40))
+            .unwrap();
         jed::tooling::reset_query_memory_peak();
         s.query_outcome(sql, &[]).unwrap();
         jed::tooling::query_memory_peak()
@@ -146,19 +193,20 @@ fn spilling_operator_state_releases_its_charge() {
         "spilling peak {spilling} vs resident {resident}"
     );
     // The spilling run fits a budget the resident run exceeds.
-    s.set_max_query_memory_bytes(spilling);
-    s.set_work_mem(4096);
+    s.set_max_query_memory_bytes(crate::Limit::effective((spilling) as u64))
+        .unwrap();
+    s.set_work_mem(crate::Limit::At(4096)).unwrap();
     match s.query_outcome(sql, &[]).unwrap() {
         jed::Outcome::Query { rows, .. } => assert_eq!(rows.len(), 300),
         other => panic!("expected rows, got {other:?}"),
     }
     // With a work_mem the resident DISTINCT fits, the rejected reservation spills it instead.
-    s.set_work_mem(1 << 30);
+    s.set_work_mem(crate::Limit::At(1 << 30)).unwrap();
     match s.query_outcome(sql, &[]).unwrap() {
         jed::Outcome::Query { rows, .. } => assert_eq!(rows.len(), 300),
         other => panic!("expected rows, got {other:?}"),
     }
-    s.set_work_mem(0);
+    s.set_work_mem(crate::Limit::Unlimited).unwrap();
     let err = s.query_outcome(sql, &[]).expect_err("54P05");
     assert_eq!(err.code(), "54P05");
     drop(s);

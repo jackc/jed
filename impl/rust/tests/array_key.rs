@@ -34,7 +34,8 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn multidim_and_lower_bound_key_order() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE m (k i32[] PRIMARY KEY)", &[])
         .unwrap();
     // Same flattened elements / count but different shape, plus a custom lower bound. jed's array key
@@ -66,7 +67,8 @@ fn float_element_array_key_is_keyable() {
     // the float total order (-0=+0, NaN largest), shorter-prefix first.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE m (k f64[] PRIMARY KEY)", &[])
         .unwrap();
     // The '{…}' array literal coerces each element through f64 input, so the specials (NaN/Infinity)
@@ -94,7 +96,8 @@ fn float_element_array_multidim_key_order() {
     // → smaller ndim → smaller lower bound, identical to the i32 case (a) but over float elements.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE m (k f64[] PRIMARY KEY)", &[])
         .unwrap();
     for v in [
@@ -121,7 +124,8 @@ fn float_element_array_multidim_key_order() {
 fn composite_element_array_keys_are_rejected() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A composite-element array key is 0A000 (composite is not yet keyable — composite.md §6).
     db.query_outcome("CREATE TYPE addr AS (street text, zip i32)", &[])
         .unwrap();

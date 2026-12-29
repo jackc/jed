@@ -11,7 +11,8 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn big_table(n: i64) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     let mut sql = String::from("INSERT INTO t VALUES ");
@@ -110,7 +111,8 @@ fn limit_short_circuit_is_sublinear() {
     // reached under a LIMIT that excludes it (matches the eager window-before-project).
     let mut dz = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     dz.query_outcome("CREATE TABLE z (id i32 PRIMARY KEY, c i32)", &[])
         .unwrap();
     dz.query_outcome("INSERT INTO z VALUES (1, 5), (2, 0), (3, 5)", &[])

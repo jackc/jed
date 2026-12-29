@@ -12,8 +12,8 @@
 # hand only on a Unicode version bump, pointing it at a downloaded UCD directory:
 #
 #   ruby scripts/extract_casing.rb /path/to/ucd        # default: /tmp/ucd
-#   # then: cargo run --release --bin build_collation_bundle   (re-packs unicode.jucd)
-#   #       cargo run --release --bin gen_collation_vectors    (re-pins the casing vectors)
+#   # then: cargo run --release --features tooling --bin build_collation_bundle   (re-packs unicode.jucd)
+#   #       cargo run --release --features tooling --bin gen_collation_vectors    (re-pins the casing vectors)
 #
 # Output format (casing.txt, spec/collation/README.md §5 — parsed by `compile_casing`, collation.rs):
 #   @version <unicode_version>

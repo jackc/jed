@@ -24,7 +24,8 @@ fn clock_db(micros: i64, stmts: &[&str]) -> (Session, Arc<ManualClock>) {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         db.query_outcome(s, &[]).unwrap();
     }

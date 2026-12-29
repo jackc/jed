@@ -11,10 +11,11 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn db_with(sql: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in sql {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -23,7 +24,7 @@ fn err(db: &mut Session, sql: &str) -> (String, String) {
     let e = db
         .query_outcome(sql, &[])
         .expect_err(&format!("expected an error from {sql:?}"));
-    (e.code().to_string(), e.message.clone())
+    (e.code().to_string(), e.message().to_owned())
 }
 
 fn check_names(db: &Session, table: &str) -> Vec<String> {
@@ -310,12 +311,12 @@ fn check_evaluation_is_metered() {
         other => panic!("expected a statement outcome, got {other:?}"),
     }
     // The ceiling aborts mid-validation deterministically.
-    db.set_max_cost(2);
+    db.set_max_cost(crate::Limit::At(2)).unwrap();
     let e = db
         .query_outcome("INSERT INTO c VALUES (4), (5), (6)", &[])
         .unwrap_err();
     assert_eq!(e.code(), "54P01");
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     match db.query_outcome("SELECT count(*) FROM c", &[]).unwrap() {
         Outcome::Query { rows, .. } => assert_eq!(rows[0][0], Value::Int(3)),
         other => panic!("expected a query outcome, got {other:?}"),
@@ -337,7 +338,8 @@ fn round_trips_through_the_on_disk_image() {
     let image = db.to_image(256, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
 
     let t = loaded.table("t").unwrap();
     let stored: Vec<(&str, &str)> = t
@@ -376,7 +378,8 @@ fn round_trips_through_the_on_disk_image() {
     let image2 = loaded.to_image(256, 1).unwrap();
     let reloaded = Database::from_image(&image2, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         check_names(&reloaded, "t"),
         vec!["price_range", "t_b_check", "t_note_check"]
@@ -394,8 +397,9 @@ fn round_trips_through_the_on_disk_image() {
     unparsable[at + 4] = b'(';
     reseal_page(&mut unparsable, at / 256 * 256);
     let mut future = Database::from_image(&unparsable, jed::Environment::default())
-        .unwrap_or_else(|e| panic!("unparsable check text must load: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("unparsable check text must load: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     let e = future
         .query_outcome("INSERT INTO t VALUES (9, 1, 1.00, 'ok')", &[])
         .unwrap_err();

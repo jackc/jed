@@ -32,8 +32,11 @@ const MONTHS_PER_YEAR: i64 = 12;
 /// still prints each value's own fields.
 #[derive(Clone, Copy, Debug)]
 pub struct Interval {
+    /// Calendar months.
     pub months: i32,
+    /// Calendar days.
     pub days: i32,
+    /// Time component in microseconds.
     pub micros: i64,
 }
 
@@ -1943,4 +1946,16 @@ fn add_int_part(
     }
     *is_before = value < 0;
     *is_zero = false;
+}
+
+impl std::str::FromStr for Interval {
+    type Err = EngineError;
+    fn from_str(s: &str) -> Result<Self> {
+        parse_interval(s)
+    }
+}
+impl std::fmt::Display for Interval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&render_interval(self))
+    }
 }

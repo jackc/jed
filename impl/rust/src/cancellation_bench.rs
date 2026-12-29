@@ -15,7 +15,7 @@ fn cancellation_benchmark() {
         db.execute(sql, &[]).unwrap();
     }
     let token = CancellationToken::new();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for (name, sql) in [
         ("cheap", "SELECT v FROM t WHERE id = 42"),
         ("stream", "SELECT v FROM t ORDER BY id LIMIT 10000"),
@@ -29,17 +29,18 @@ fn cancellation_benchmark() {
             ("scalar-disabled", false, true),
             ("scalar-enabled", true, true),
         ] {
-            s.set_max_cost(if limited { i64::MAX } else { 0 });
+            s.set_cancellation(enabled.then(|| token.clone()));
+            s.set_max_cost(if limited {
+                crate::Limit::At(i64::MAX as u64)
+            } else {
+                crate::Limit::Unlimited
+            })
+            .unwrap();
             for _ in 0..3 {
                 let start = Instant::now();
                 let mut n = 0;
                 while start.elapsed() < Duration::from_millis(500) {
-                    let mut rows = if enabled {
-                        s.armed(&token, |s| s.query_prepared(&stmt, &[]))
-                    } else {
-                        s.query_prepared(&stmt, &[])
-                    }
-                    .unwrap();
+                    let mut rows = s.query(&stmt, &[]).unwrap();
                     for row in rows.by_ref() {
                         black_box(row.unwrap());
                     }
@@ -82,7 +83,14 @@ fn cancellation_latency_measurement() {
         let mut samples = Vec::new();
         for _ in 0..20 {
             let token = CancellationToken::new();
-            let mut rows = db.query_cancelable(sql, &[], &token).unwrap();
+            let mut rows = db
+                .session(jed::SessionOptions {
+                    cancel: Some(token.clone()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .query(sql, &[])
+                .unwrap();
             let worker = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1));
                 let start = Instant::now();

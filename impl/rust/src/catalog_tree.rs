@@ -1258,7 +1258,7 @@ pub(crate) fn integrity_catalog(
             let body = e.body.as_deref().unwrap_or_default();
             match decode_cat_state(body, cap) {
                 Ok(st) => stored_state.insert(&e.key, st),
-                Err(e) => return Ok(CatalogCheck::StateCorrupt(e.message.clone())),
+                Err(e) => return Ok(CatalogCheck::StateCorrupt(e.message().to_owned())),
             };
         }
     }
@@ -1293,10 +1293,10 @@ pub(crate) fn integrity_catalog(
     }
     let want = match snap.cat_all_entries(&keys, &facts, cap) {
         Ok(want) => want,
-        Err(e) if e.state == SqlState::DataCorrupted => {
+        Err(e) if e.state() == SqlState::DataCorrupted => {
             return Ok(CatalogCheck::Decoded {
                 gist,
-                mismatch: Some(e.message.clone()),
+                mismatch: Some(e.message().to_owned()),
             });
         }
         Err(e) => return Err(e),

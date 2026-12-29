@@ -77,9 +77,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use jed::{
-    AdvancingClock, ClockSource, CreateOptions, Database, DeclaredType, EngineError, Environment,
-    EnvironmentBuilder, HostContext, HostFunction, ManualClock, MemoryOptions, OpenOptions,
-    RandomSource, Rows, SeededRandom, Session, SessionOptions, SqlState, Value, Volatility,
+    AdvancingClock, ClockSource, CreateOptions, Database, DeclaredType, Environment,
+    EnvironmentBuilder, Error as EngineError, HostContext, HostFunction, ManualClock,
+    MemoryOptions, OpenOptions, RandomSource, Rows, SeededRandom, Session, SessionOptions,
+    SqlState, Value, Volatility,
 };
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -169,7 +170,7 @@ pub struct Conn {
 
 /// Wrap a freshly-opened core as a gem connection (minting its long-lived autocommit session).
 fn new_conn(db: Database) -> Conn {
-    let sess = db.session(SessionOptions::default());
+    let sess = db.session(SessionOptions::default()).unwrap();
     Conn { db, sess }
 }
 
@@ -189,9 +190,13 @@ fn ok_handle(db: Database) -> *mut u8 {
 fn ok_result(mut rows: Rows) -> *mut u8 {
     let column_names: Vec<String> = rows.column_names().to_vec();
     let column_types: Vec<String> = rows.column_types().to_vec();
-    let drained: Vec<Vec<Value>> = match rows.by_ref().collect() {
+    let drained: Vec<Vec<Value>> = match rows
+        .by_ref()
+        .map(|r| r.map(jed::Row::into_values))
+        .collect()
+    {
         Ok(drained) => drained,
-        Err(e) => return err_buf(e.code(), &e.message),
+        Err(e) => return err_buf(e.code(), e.message()),
     };
     let cost = rows.cost();
     if column_names.is_empty() {
@@ -199,7 +204,7 @@ fn ok_result(mut rows: Rows) -> *mut u8 {
         match rows.rows_affected() {
             Some(n) => {
                 b.u8(1);
-                b.i64(n);
+                b.i64(n as i64);
             }
             None => {
                 b.u8(0);
@@ -418,7 +423,7 @@ pub extern "C" fn jed_create(path: *const c_char, env: *const Env) -> *mut u8 {
             },
         ) {
             Ok(db) => ok_handle(db),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -440,7 +445,7 @@ pub extern "C" fn jed_open(path: *const c_char, read_only: u8, env: *const Env) 
         };
         match Database::open_with_options(path, opts) {
             Ok(db) => ok_handle(db),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -472,7 +477,7 @@ pub extern "C" fn jed_execute(
         };
         match conn.sess.query(sql, &params) {
             Ok(rows) => ok_result(rows),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -489,7 +494,7 @@ pub extern "C" fn jed_commit(db: *mut Conn) -> *mut u8 {
         let conn = unsafe { &mut *db };
         match conn.sess.commit() {
             Ok(()) => Buf::new(TAG_UNIT).finish(),
-            Err(e) => err_buf(e.code(), &e.message),
+            Err(e) => err_buf(e.code(), e.message()),
         }
     })
 }
@@ -723,7 +728,7 @@ impl HostSpec {
                 self.name.clone(),
                 arg_types,
                 self.result.declared(),
-                Box::new(move |_ctx: &mut HostContext, args: &[Value]| {
+                move |_ctx: &mut HostContext, args: &[Value]| {
                     let mut out = Vec::with_capacity(1);
                     up.call(1, |j, _| &args[j], &mut out)?;
                     match (out.pop(), out.is_empty()) {
@@ -732,7 +737,7 @@ impl HostSpec {
                             Err(up.malformed("a single-row kernel must return exactly one result"))
                         }
                     }
-                }),
+                },
             )
         };
         f.volatility(self.volatility).cost(self.cost)
@@ -998,7 +1003,7 @@ fn builder<'a>(b: *mut EnvBuilder) -> Result<&'a mut EnvBuilder, *mut u8> {
 fn unit_or_err(r: jed::Result<()>) -> *mut u8 {
     match r {
         Ok(()) => Buf::new(TAG_UNIT).finish(),
-        Err(e) => err_buf(e.code(), &e.message),
+        Err(e) => err_buf(e.code(), e.message()),
     }
 }
 
@@ -1269,7 +1274,7 @@ pub extern "C" fn jed_env_builder_register(
             user_data,
         };
         if let Err(e) = b.update(|inner| inner.register_function(spec.host_function())) {
-            return err_buf(e.code(), &e.message);
+            return err_buf(e.code(), e.message());
         }
         let mut out = Buf::new(TAG_TYPES);
         out.u32(types.len() as u32 + 1);
@@ -1309,7 +1314,7 @@ fn host_type(
         HostFunction::new(func, vec![name], "i64", probe_kernel)
     };
     match env.clone().register_function(probe) {
-        Err(e) if e.code() == "42704" => Err(err_buf(e.code(), &e.message)),
+        Err(e) if e.code() == "42704" => Err(err_buf(e.code(), e.message())),
         _ => Err(err_buf(
             "0A000",
             &format!(

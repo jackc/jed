@@ -1,10 +1,10 @@
 //! The structured error surface (design.md §8). Every variant preserves the engine's
-//! [`jed::EngineError`] underneath where relevant, so a caller can still branch on the
+//! [`jed::Error`] underneath where relevant, so a caller can still branch on the
 //! SQLSTATE while getting migration context.
 
 use std::fmt;
 
-use jed::EngineError;
+use jed::Error;
 
 /// An error raised by the migration library.
 #[derive(Debug)]
@@ -21,7 +21,7 @@ pub enum MigrateError {
         name: String,
         direction: &'static str,
         statement: String,
-        source: EngineError,
+        source: Error,
     },
 
     /// A down-migration was requested through a migration that has no down half.
@@ -37,7 +37,7 @@ pub enum MigrateError {
 
     /// An engine error that is not tied to a specific migration statement (e.g. the version
     /// table read/write, or ensuring the table exists).
-    Engine(EngineError),
+    Engine(Error),
 
     /// A filesystem error while loading a directory or scaffolding a new migration.
     Io(String),
@@ -93,8 +93,8 @@ impl std::error::Error for MigrateError {
     }
 }
 
-impl From<EngineError> for MigrateError {
-    fn from(e: EngineError) -> Self {
+impl From<Error> for MigrateError {
+    fn from(e: Error) -> Self {
         MigrateError::Engine(e)
     }
 }

@@ -860,7 +860,7 @@ fn sim_query(s: &mut Session, sql: &str) -> Result<(usize, i64, u64, i64), Engin
         rendered.push(cells.join("\x1f"));
     }
     rendered.sort();
-    let affected = rows.rows_affected().unwrap_or(-1);
+    let affected = rows.rows_affected().map(|n| n as i64).unwrap_or(-1);
     Ok((
         rendered.len(),
         affected,
@@ -933,12 +933,13 @@ fn empty_digest(name: &str) -> String {
 fn digest(s: &mut Session, name: &str) -> Digest {
     // The oracle's own reads must not trip a trace session's memory limit.
     let limit = s.max_query_memory_bytes();
-    if limit > 0 {
-        s.set_max_query_memory_bytes(0);
+    if limit != crate::Limit::Unlimited {
+        s.set_max_query_memory_bytes(crate::Limit::Unlimited)
+            .unwrap();
     }
     let result = digest_unlimited(s, &qualifier(name));
-    if limit > 0 {
-        s.set_max_query_memory_bytes(limit);
+    if limit != crate::Limit::Unlimited {
+        s.set_max_query_memory_bytes(limit).unwrap();
     }
     result
 }
@@ -1330,7 +1331,10 @@ impl<'a> Runner<'a> {
             // Every flush lands in the step that caused it.
             db.sim_set_relaxed(self.relaxed, true, self.flush_interval_ms);
             if self.max_storage_bytes > 0 {
-                db.set_max_storage_bytes("main", self.max_storage_bytes)?;
+                db.set_max_storage_bytes(
+                    "main",
+                    crate::Limit::effective((self.max_storage_bytes) as u64),
+                )?;
             }
             db
         };
@@ -1366,8 +1370,8 @@ impl<'a> Runner<'a> {
                 if let Err(e) = self.attach(&name) {
                     let _ = self.close_proc(pid);
                     return Err(EngineError::new(
-                        e.state,
-                        format!("re-attach {name}: {}", e.message),
+                        e.state(),
+                        format!("re-attach {name}: {}", e.message()),
                     ));
                 }
             }
@@ -1396,13 +1400,13 @@ impl<'a> Runner<'a> {
             self.cache_bytes as usize
         };
         let opts = OpenOptions {
-            cache_bytes: cache,
-            file_lock_timeout_ms: crate::file::DEFAULT_FILE_LOCK_TIMEOUT_MS,
-            idle_in_transaction_timeout_ms: 0,
-            idle_session_timeout_ms: Some(0),
-            shutdown_grace_ms: Some(SERVICE_GRACE_MS),
+            cache_bytes: crate::Limit::effective((cache) as u64),
+            file_lock_timeout: crate::file::DEFAULT_FILE_LOCK_TIMEOUT,
+            idle_in_transaction_timeout: None,
+            idle_session_timeout: None,
+            shutdown_grace: std::time::Duration::from_millis(SERVICE_GRACE_MS),
             environment: env,
-            max_storage_bytes: self.max_storage_bytes,
+            max_storage_bytes: crate::Limit::effective((self.max_storage_bytes) as u64),
             credential: self.credential("main").cloned(),
             // Every process seals its scratch files in an encrypted trace, so encrypting a plaintext
             // database is allowed (S13).
@@ -1416,7 +1420,8 @@ impl<'a> Runner<'a> {
             } else {
                 crate::file::Synchronous::On
             },
-            flush_interval_ms: self.flush_interval_ms,
+            flush_interval: (self.flush_interval_ms > 0)
+                .then(|| std::time::Duration::from_millis(self.flush_interval_ms)),
             ..OpenOptions::default()
         };
         let opened = Database::sim_open_service(
@@ -2442,13 +2447,16 @@ impl<'a> Runner<'a> {
         };
         let random = seeded_random_source(decide(self.seed, LANE_SESSION, i as u64, 0, 0));
         if self.work_mem > 0 {
-            s.set_work_mem(self.work_mem as usize);
+            s.set_work_mem(crate::Limit::effective((self.work_mem as usize) as u64))
+                .unwrap();
         }
         if self.temp_buffers > 0 {
-            s.set_temp_buffers(self.temp_buffers as usize);
+            s.set_temp_buffers(crate::Limit::effective((self.temp_buffers as usize) as u64))
+                .unwrap();
         }
         if self.max_query_memory > 0 {
-            s.set_max_query_memory_bytes(self.max_query_memory);
+            s.set_max_query_memory_bytes(crate::Limit::effective((self.max_query_memory) as u64))
+                .unwrap();
         }
         if self.service {
             // A session that finds its process's data key stale fails to open, and the host reopens

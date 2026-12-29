@@ -31,11 +31,12 @@ pub(crate) fn write_owner_record(db_path: &Path, record: &OwnerRecord) -> Result
     let bytes = encode_owner_record(record)?;
     let target = owner_record_path(db_path);
     let tmp = bundle_dir(db_path).join(format!("owner.tmp-{}", hex(&record.incarnation)));
-    std::fs::write(&tmp, &bytes)
-        .map_err(|e| EngineError::new(SqlState::IoError, format!("write owner record: {e}")))?;
+    std::fs::write(&tmp, &bytes).map_err(|e| {
+        EngineError::new(SqlState::IoError, format!("write owner record: {e}")).with_io(e)
+    })?;
     std::fs::rename(&tmp, &target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        EngineError::new(SqlState::IoError, format!("publish owner record: {e}"))
+        EngineError::new(SqlState::IoError, format!("publish owner record: {e}")).with_io(e)
     })
 }
 
@@ -70,11 +71,14 @@ mod unix {
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&probe)
-            .map_err(|e| EngineError::new(SqlState::IoError, format!("probe user id: {e}")))?;
+            .map_err(|e| {
+                EngineError::new(SqlState::IoError, format!("probe user id: {e}")).with_io(e)
+            })?;
         let uid = std::fs::symlink_metadata(&probe).map(|m| m.uid());
         let _ = std::fs::remove_dir(&probe);
-        let uid =
-            uid.map_err(|e| EngineError::new(SqlState::IoError, format!("probe user id: {e}")))?;
+        let uid = uid.map_err(|e| {
+            EngineError::new(SqlState::IoError, format!("probe user id: {e}")).with_io(e)
+        })?;
         Ok(*UID.get_or_init(|| uid))
     }
 

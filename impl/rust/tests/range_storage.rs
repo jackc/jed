@@ -13,7 +13,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 fn err(db: &mut Session, sql: &str) -> String {
@@ -27,7 +27,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -45,7 +45,8 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 fn range_image_roundtrip() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, br i64range)",
@@ -58,7 +59,8 @@ fn range_image_roundtrip() {
     let image = db.to_image(4096, 1).expect("serialize image");
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("load image")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query(&mut loaded, "SELECT id, r, br FROM t ORDER BY id"),
         vec![
@@ -79,7 +81,8 @@ fn range_image_roundtrip() {
 fn canonical_name_and_aliases() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The PG alias is accepted on the column; the value renders the same as the canonical spelling.
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r int4range)");
     run(&mut db, "INSERT INTO t VALUES (1, '[1,5)')");
@@ -89,7 +92,8 @@ fn canonical_name_and_aliases() {
     // keyable since R4 (encoding.md §2.11).
     let mut db2 = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db2, "CREATE TABLE k (r int4range PRIMARY KEY, n i32)");
     run(&mut db2, "INSERT INTO k VALUES ('[1,5)', 1)");
     assert_eq!(err(&mut db2, "INSERT INTO k VALUES ('[1,4]', 2)"), "23505");
@@ -98,13 +102,14 @@ fn canonical_name_and_aliases() {
     // (PG agrees a range has no gin opclass but reports int4range — the naming divergence, per-core).
     let mut db3 = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db3, "CREATE TABLE u (id i32 PRIMARY KEY, r int4range)");
     let msg = db3
         .query_outcome("CREATE INDEX ON u USING gin (r)", &[])
         .expect_err("a gin index over a plain range column is rejected")
-        .message
-        .clone();
+        .message()
+        .to_owned();
     assert!(msg.contains("i32range"), "message names i32range: {msg}");
 }
 
@@ -115,7 +120,8 @@ fn canonical_name_and_aliases() {
 fn composite_range_field_typmod_is_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         err(&mut db, "CREATE TYPE rec AS (lo i32, span numrange(10,2))"),
         "0A000",
@@ -135,7 +141,8 @@ fn composite_range_field_typmod_is_0a000() {
 fn range_constructor_divergences() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // (1) jed ACCEPTS the i/f-prefix spellings i32range/i64range as constructor names (PG ships only
     // int4range/int8range). The result is identical to the PG-spelled alias.
     assert_eq!(query(&mut db, "SELECT i32range(1, 5)"), vec![vec!["[1,5)"]]);
@@ -174,7 +181,8 @@ fn range_constructor_divergences() {
 fn range_operator_errors() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A range operator pairs only with a range over the SAME element type (this AGREES with PG's
     // "operator does not exist" 42883, but an error row is awkward in the value-oriented corpus).
     assert_eq!(

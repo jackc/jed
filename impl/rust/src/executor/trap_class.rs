@@ -397,7 +397,7 @@ mod host_planner_facts_tests {
                     "f",
                     i64(),
                     ScalarType::Int64,
-                    Box::new(|_ctx, a: &[Value]| -> crate::Result<Value> { Ok(a[0].clone()) }),
+                    |_ctx, a: &[Value]| -> crate::Result<Value> { Ok(a[0].clone()) },
                 ),
             ),
             (
@@ -456,7 +456,7 @@ mod host_planner_facts_tests {
             );
             let env = crate::Environment::builder()
                 .register_function(f.traps(false).preserves_equality(true))
-                .unwrap_or_else(|e| panic!("{name}: register: {}", e.message))
+                .unwrap_or_else(|e| panic!("{name}: register: {}", e.message()))
                 .build();
             let e = env.functions().function(0);
             assert!(

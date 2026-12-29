@@ -77,7 +77,12 @@ fn run() -> u8 {
         Err(code) => return code,
     };
     if let Some(limit) = parsed.max_cost {
-        db.set_max_cost(limit);
+        db.set_max_cost(if limit > 0 {
+            jed::Limit::At(limit as u64)
+        } else {
+            jed::Limit::Unlimited
+        })
+        .expect("validated cost limit");
     }
     let mut session = Session::new(db, source);
 
@@ -159,7 +164,8 @@ fn open_database(a: &args::Args) -> Result<(jed::Session, String), u8> {
         return Ok((
             Database::create_memory(MemoryOptions::default())
                 .expect("in-memory create is infallible")
-                .session(SessionOptions::default()),
+                .session(SessionOptions::default())
+                .unwrap(),
             "memory".to_string(),
         ));
     };
@@ -205,10 +211,10 @@ fn open_database(a: &args::Args) -> Result<(jed::Session, String), u8> {
             } else {
                 path.display().to_string()
             };
-            Ok((db.session(SessionOptions::default()), source))
+            Ok((db.session(SessionOptions::default()).unwrap(), source))
         }
         Err(e) => {
-            eprintln!("ERROR {}: {}", e.code(), e.message);
+            eprintln!("ERROR {}: {}", e.code(), e.message());
             if e.code() == "58P01" {
                 eprintln!("hint: pass --create to make a new database");
             }
@@ -251,10 +257,10 @@ fn open_remote(a: &args::Args, url: &str) -> Result<(jed::Session, String), u8> 
             } else {
                 url.to_string()
             };
-            Ok((db.session(SessionOptions::default()), source))
+            Ok((db.session(SessionOptions::default()).unwrap(), source))
         }
         Err(e) => {
-            eprintln!("ERROR {}: {}", e.code(), e.message);
+            eprintln!("ERROR {}: {}", e.code(), e.message());
             Err(1)
         }
     }

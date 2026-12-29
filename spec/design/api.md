@@ -250,7 +250,7 @@ with `SynchronousOn` (the zero value) and `SynchronousOff` / TS `{ synchronous: 
 **`on`**) chooses when a commit's durable barrier runs (transactions.md §9). Under `off` a commit is
 visible and acknowledged once its pages and meta are written, and one later **flush** makes a run of
 commits durable together: when the batch reaches its cap, once it has been pending for the handle's
-**`flush_interval_ms`** (Rust `flush_interval_ms` on both options structs / Go `FlushInterval` /
+**`flush_interval_ms`** (Rust `flush_interval` on both options structs / Go `FlushInterval` /
 TS `flushIntervalMs`; default **1000**, `0` turns the time-based flush off; measured on the
 environment's clock source, [validated-cow.md](validated-cow.md) §4.1), at `close` (whose return
 value then reports a failed flush), and at the other flush points of [validated-cow.md](validated-cow.md) §4. A power loss
@@ -338,7 +338,7 @@ transactions.md §1). The commit boundary and durability are **decoupled** (tran
   it commits on success / rolls back on error. The engine infers the access mode from the
   statement kind (read → a snapshot, no write lock; write → the write lock). `db.execute(sql,
   params)` / `db.query(sql, params)` are the autocommit one-shots.
-- **Explicit transactions.** **`db.begin(writable) -> Transaction`** opens a read
+- **Explicit transactions.** **`db.begin(mode) -> Transaction`** opens a read
   (`writable=false`) or read-write (`writable=true`) transaction; statements run on it
   (`tx.execute`/`tx.query`); **`tx.commit()`** / **`tx.rollback()`** end it. A write on a read
   transaction is `25006`. The **closure wrappers** **`db.view(fn)`** (read) and
@@ -583,8 +583,8 @@ bindings in `SessionOptions`, and callbacks read them from their execution conte
 lazy initializer can be used without configuring the session. A prepared statement always reads
 the bindings of the session executing it. A cursor retains those bindings through its last row.
 
-Use `db.Session(opts)` in Go and `db.session(opts)` in Rust. Rust also accepts options for a
-pinned reader or eager writer using `read_session_with(opts)` and `write_session_with(opts)`.
+Use `db.Session(opts)` in Go and `db.session(opts)` in Rust. In Rust, begin a read-only or read-write
+transaction on that session for a pinned reader or eager writer (§11.9).
 In TypeScript use `await db.session(opts)` or `await db.readSession(opts)`. The [worker
 adapter](ts-runtime.md#10-implemented-async-host-contract) decodes extension data during open.
 
@@ -974,7 +974,7 @@ in, with the spilling hash aggregate / `DISTINCT` / hash JOIN as deferred follow
 A statement result carries `cost` and the **affected-row count**: an INSERT, UPDATE, or
 DELETE without RETURNING reports how many rows it touched — PostgreSQL's command-tag count
 (`UPDATE 3`). A DML statement that matched nothing reports **0**; DDL and transaction
-control report **no count** (Rust `Option<i64>` `None` / Go `HasRowsAffected == false` /
+control report **no count** (Rust `Option<u64>` `None` / Go `HasRowsAffected == false` /
 TS `null`) — mirroring PG, whose DDL tags carry no row count. `CREATE TABLE … AS` reports the
 rows it filled the table with (PostgreSQL's `SELECT n` tag), and no count under `WITH NO DATA` or
 when `IF NOT EXISTS` skips it ([create-table-as.md](create-table-as.md) §3). DML *with* RETURNING is a
@@ -1212,25 +1212,25 @@ specifies lifetimes, limits and delivery.
 | open file | `Database::open(path) -> Result<Database>` | `Open(path, OpenOptions{}) (*Database, error)` | `openDatabase(path): Database` |
 | open file with options | `Database::open_with_options(path, OpenOptions) -> Result<Database>` | `Open(path, OpenOptions) (*Database, error)` | `openDatabase(path, OpenOptions): Database` |
 | infallible in-memory (test/host helper) | `fn mem_db()` wrapping `create_memory` | `memDB()` wrapping `CreateMemory` | `memDb()` wrapping `createMemoryDatabase` |
-| commit (current tx) | `db.commit() -> Result<()>` | — (end the `Transaction`, §11.8) | `commit(db): void` |
-| rollback (current tx) | `db.rollback() -> Result<()>` | — (end the `Transaction`, §11.8) | `rollback(db): void` |
-| begin | `db.begin(writable) -> Result<Transaction>` | `db.Begin(ctx, TxOptions) (*Transaction, error)` (also on `Session`) | `begin(db, writable): Transaction` |
+| commit (current tx) | `session.commit() -> Result<()>` | — (end the `Transaction`, §11.8) | `commit(db): void` |
+| rollback (current tx) | `session.rollback() -> Result<()>` | — (end the `Transaction`, §11.8) | `rollback(db): void` |
+| begin | `db.begin(mode) -> Result<Transaction>` | `db.Begin(ctx, TxOptions) (*Transaction, error)` (also on `Session`) | `begin(db, writable): Transaction` |
 | view / update (closures) | `db.view(\|tx\| …)` / `db.update(\|tx\| …)` | `db.BeginFunc(ctx, TxOptions{AccessMode: ReadOnly}, fn)` / `db.BeginFunc(ctx, TxOptions{}, fn)` | `view(db, fn)` / `update(db, fn)` |
 | tx commit / rollback | `tx.commit()` / `tx.rollback()` | `tx.Commit(ctx) error` / `tx.Rollback(ctx) error` | `tx.commit()` / `tx.rollback()` |
 | close | `db.close()` + `Drop` | `db.Close() error` | `close(db): void` |
 | prepare | `db.prepare(sql) -> Result<PreparedStatement>` | `db.Prepare(sql) (*PreparedStatement, error)` | `db.prepareStatement(sql): PreparedStatement` |
-| stmt execute (tag) | `db.execute_prepared(&stmt, &params) -> Result<u64>` | `db.ExecPrepared(ctx, stmt, args…) (Result, error)` | `db.executePrepared(stmt, params): RunResult` |
-| stmt query (cursor) | `db.query_prepared(&stmt, &params) -> Result<Rows>` | `db.QueryPrepared(ctx, stmt, args…) (*Rows, error)` | `db.queryPrepared(stmt, params): Rows` |
+| stmt execute (tag) | `db.execute(&stmt, &params) -> Result<u64>` | `db.ExecPrepared(ctx, stmt, args…) (Result, error)` | `db.executePrepared(stmt, params): RunResult` |
+| stmt query (cursor) | `db.query(&stmt, &params) -> Result<Rows>` | `db.QueryPrepared(ctx, stmt, args…) (*Rows, error)` | `db.queryPrepared(stmt, params): Rows` |
 | one-shot execute (tag) | `db.execute(sql, &params) -> Result<u64>` | `db.Exec(ctx, sql, args…) (Result, error)` | `db.execute(sql, params): RunResult` |
 | one-shot query (cursor) | `db.query(sql, &params) -> Result<Rows>` | `db.QueryValues(sql, params) (*Rows, error)` | `db.query(sql, params): Rows` |
-| rows iterate | `impl Iterator<Item = Vec<Value>>` | `for rows.Next() { rows.Row() }` | `for (const row of rows)` |
+| rows iterate | `impl Iterator<Item = Result<Row>>` | `for rows.Next() { rows.Row() }` | `for (const row of rows)` |
 | rows columns | `rows.column_names()` | `rows.ColumnNames()` | `rows.columnNames` |
 | rows column types | `rows.column_types()` | `rows.ColumnTypes()` | `rows.columnTypes` |
 | rows cost | `rows.cost()` | `rows.Cost()` | `rows.cost` |
 | rows close ([streaming.md §5](streaming.md)) | `rows.close()` + `Drop` | `rows.Close()` | `rows.close()` |
-| rows affected (§4) | `rows.rows_affected() -> Option<i64>` | `rows.RowsAffected() (int64, bool)` | `rows.rowsAffected: number \| null` |
-| set cost ceiling (§8) | `db.set_max_cost(limit)` | `session.SetMaxCost(limit) error` (§11.8 limit rule) | `db.setMaxCost(limit)` |
-| set input-size limit (§8) | `db.set_max_sql_length(bytes)` | `session.SetMaxSQLLength(bytes) error` | `db.setMaxSqlLength(bytes)` |
+| rows affected (§4) | `rows.rows_affected() -> Option<u64>` | `rows.RowsAffected() (int64, bool)` | `rows.rowsAffected: number \| null` |
+| set cost ceiling (§8) | `session.set_max_cost(limit)?` | `session.SetMaxCost(limit) error` (§11.8 limit rule) | `db.setMaxCost(limit)` |
+| set input-size limit (§8) | `session.set_max_sql_length(bytes)?` | `session.SetMaxSQLLength(bytes) error` | `db.setMaxSqlLength(bytes)` |
 | build an environment (§10, environment.md) | `Environment::builder()…build()` | `NewEnvironmentBuilder()` … `b.Build()` | `Environment.builder()…build()` |
 | install an environment | `MemoryOptions { environment, .. }` / `OpenOptions { environment, .. }` | `MemoryOptions{Environment: env}` / `OpenOptions{Environment: env}` | `createMemoryDatabase({ environment })` / `openDatabase(path, { environment })` |
 | read the handle's environment | `db.environment()` | `db.Environment()` | `db.environment()` |
@@ -1282,7 +1282,7 @@ or collation). It reads the **currently-visible snapshot** (an open transaction'
 working set, else the committed state) and returns the exact catalog names,
 sorted ascending by **name byte order** so no hash-map iteration order leaks (CLAUDE.md §8);
 secondary indexes are relations but not tables and are excluded. Per core the tooling seam differs
-by necessity: Rust keeps `table`/`table_names` as `#[doc(hidden)]` handle accessors (the CLI is a
+by necessity: Rust keeps `table`/`table_names` behind the `tooling` Cargo feature (the CLI is a
 separate crate); Go drops the `TableNames` wrappers outright; TS's tools reach `Engine.tableNames()`
 directly.
 
@@ -1297,8 +1297,7 @@ reach the core do so through each language's in-package/in-crate/internal-barrel
 ## 7. Errors
 
 `EngineError` carries a `SqlState` (the 5-char SQLSTATE, [../errors/registry.toml](../errors/registry.toml))
-and a message. TypeScript reads the SQLSTATE from `error.code`. Idiomatic surfacing: Rust `Result<T,
-EngineError>`, Go `(T, error)` with a `*EngineError`, TS `throw EngineError`. SQL errors keep
+and a message. TypeScript reads the SQLSTATE from `error.code`. Idiomatic surfacing: Rust `Result<T, Error>`, Go `(T, error)` with a `*EngineError`, TS `throw EngineError`. SQL errors keep
 their existing codes; the API adds the host-filesystem class-58 codes (`58P01`/`58P02`/
 `58030`, §2.1), the parameter code `42P18` (§5), the transaction-state class-25 codes
 (`25001`/`25006`/`25P02`, transactions.md §6), and the **cancellation** code `57014`
@@ -1308,7 +1307,7 @@ transaction state, `42` syntax/access, `57` operator intervention, `58` system, 
 
 `EngineError` also carries four **optional structured diagnostic fields** modeled on pgx's
 `pgconn.PgError` ([error-fields.md](error-fields.md)) — `constraint_name` / `table_name` /
-`column_name` / `data_type_name` (Rust `Option<String>`; Go `string`; TS optional) — so a host can
+`column_name` / `data_type_name` (Rust `Option<&str>`; Go `string`; TS optional) — so a host can
 identify *which* constraint fired without parsing the (non-contractual) message text. They are set
 on the integrity violations (23505/23514/23503/23P01 → constraint + table; 23502 → table + column)
 and the type errors (22003/22001 → data type). Absent fields are `None`/`""`/`undefined`. Additive:
@@ -1317,7 +1316,7 @@ The rendered message format is unchanged. **`database_name`** (Go `DatabaseName`
 database holding the table — `main`, `temp`, or a host attachment's name ([error-fields.md](error-fields.md)
 §12).
 
-A fifth field, **`detail`** (Rust `detail: Option<String>`, Go `Detail`, TS `detail?`), carries
+A fifth field, **`detail`** (Rust `detail() -> Option<&str>`, Go `Detail`, TS `detail?`), carries
 PostgreSQL's DETAIL sentence naming the offending values: `Key (id)=(1) already exists.`,
 `Key (p)=(99) is not present in table "t".`, `Failing row contains (1, null).`. It is set on the
 class-23 violations, renders each value through the result-cell text path (64-byte cap per value), and
@@ -1339,7 +1338,7 @@ sentences. Both are additive metadata
 ## 8. Cost ceiling (`max_cost`)
 
 A first-class use case is **safely evaluating untrusted, user-supplied queries** (CLAUDE.md
-§13). The handle carries a **`max_cost`** setting — `db.set_max_cost(limit)` /
+§13). The handle carries a **`max_cost`** setting — `session.set_max_cost(limit)?` /
 `db.SetMaxCost(limit)` / `db.setMaxCost(limit)` — that bounds the deterministic execution cost
 ([cost.md](cost.md)) of every statement run on it:
 
@@ -1365,7 +1364,7 @@ options object on `execute`/`prepare`) stays open for later without changing thi
 
 A second untrusted-query safety setting bounds the work done **before** a statement runs — the
 parse — which the cost ceiling cannot reach (parsing precedes metering). The handle carries a
-**`max_sql_length`** setting — `db.set_max_sql_length(bytes)` / `db.SetMaxSQLLength(bytes)` /
+**`max_sql_length`** setting — `session.set_max_sql_length(bytes)?` / `db.SetMaxSQLLength(bytes)` /
 `db.setMaxSqlLength(bytes)` — that caps the input SQL text length, in **bytes**, of every statement
 parsed on it ([cost.md](cost.md) §7a):
 
@@ -1692,46 +1691,7 @@ Reproducible overhead and response-latency measurements are in `bench/cancellati
 session, or inside a transaction (pgx's `Querier`). The raw `[]Value` query method on
 each type was renamed **`QueryValues`** so the ergonomic `Query` owns the name (the raw-path
 `*Values` convention; `Execute([]Value)` keeps its name since `Exec` doesn't collide).
-**Landed (Rust, cancellation — `impl/rust/src/cancel.rs`):** the cancellation half of the mirror.
-A public **`CancellationToken`** (a clonable `Arc<AtomicBool>` with `cancel()` / `is_cancelled()`)
-is the Rust spelling of Go's `context.Context` cancellation — and *simpler*, because Rust has real
-threads (CLAUDE.md §2): thread B flips the same token thread A is running under, with no watcher.
-Go checks a cached context channel. `Meter` carries a `cancel: Option<CancellationToken>` polled
-by execution checkpoints, separately from deterministic `guard()` checks. `SessionState` has a
-`cancel` field that `new_meter` copies into every statement's meter, and the cancelable methods —
-`execute_cancelable` / `query_cancelable` on **`Session`, `Database`, *and* `Transaction`** — arm a
-clone for the statement's duration (a cheap boundary `check()` first, then restore the prior token),
-so a flipped token aborts a long-running statement with `57014` at the next cancellation checkpoint, not only
-at the boundary. `None` (the default) skips atomic polling; the §8 cost determinism is untouched. Verified by
-`impl/rust/tests/cancellation.rs` (the `Meter::checkpoint` and cost-separation unit tests, the boundary abort on `Session`/
-`Database`, the un-cancelled-completes regression, and the transaction roll-back) plus the white-box
-mid-scan-via-meter test inline in `src/shared.rs` (it reaches the private session state to bypass the
-boundary poll and prove the *meter* aborts the running scan). The Rust **arg/scan ergonomic layer**
-has since landed (next paragraph). **Follow-ups, ledgered:** (a) richer native mapping for container
-types (today they degrade to the raw `Value` in Go / the canonical text in TS); (b) the same surface
-on the shared `ReadHandle`/`WriteHandle` (§2.5); (c) thread the poll deeper so even a non-`Guard`-
-metered tight loop (if any) is interruptible — today every unbounded-work point is already a `Guard`
-site, so this is belt-and-suspenders. Update the `/web` API pages in the same change as the
-ergonomic surface stabilizes across cores (CLAUDE.md §10).
-
-**Landed (Rust, arg/scan — `impl/rust/src/ergonomic.rs`, `rusqlite`-style):** the rusqlite idiom,
-**additive** — the raw `&[Value]` `execute`/`query` are unchanged (the FFI wraps and the conformance
-harness depend on them), so the ergonomic methods are a *new, non-colliding* set rather than a
-generic-ized signature. Three pieces mirror rusqlite's `ToSql`/`FromSql`/`Row`: **`ToValue`** (native
-→ `Value`: the int/float primitives, `bool`, `&str`/`String`, byte slices, `Decimal`, `Option<T>` as
-the nullable binder, `Array<T>` as an array parameter, and `Value`/`&Value` as the identity) and **`Params`** (a *set* — `()`, tuples
-to 12-arity, `[T; N]`/`&[T]`/`Vec<T>`, so a raw `&[Value]` is still a `Params` via `Value: ToValue`);
-**`FromValue`** (column `Value` → native, with `Option<T>` the only NULL-accepting target — a bare
-scalar rejects NULL with `22004`, a narrowing overflow is `22003`, a family mismatch `42804`) and
-**`Row`** (`get::<T>(idx)` / `get_by_name::<T>(name)` / `value(idx)` for the raw `Value`; a bad
-index/name is `42703`). The methods on **`Database`, `Session`, *and* `Transaction`** are `run`
-(native params → affected-row count), `query_rows` (→ `Vec<Row>`), `query_map` (map each row → `T`),
-and `query_row` (→ `Option<T>`, the idiomatic-Rust "maybe a row" rather than rusqlite's no-rows
-error). `run` is the write verb because the raw `execute` name is kept for the `&[Value]` path. A
-small macro keeps the three handles' method bodies identical (inherent methods can't share a trait
-without shadowing the raw pair). Verified by `impl/rust/tests/ergonomic.rs` (the param shapes, typed
-`get`, the `Option`/error-code conversions, `query_map`/`query_row`, and the on-Session/Transaction
-surface).
+**Rust.** See §11.9 for binding, typed rows, transaction guards and cancellation.
 
 **Landed (TS, cancellation — `impl/ts/src/cancel.ts`, `src/async`):** the async runtime's
 `query`/`execute` and prepared methods accept `{signal}` and carry cancellation through cursor
@@ -1780,7 +1740,7 @@ index, a prepared plan, or a later result row.
 **Landed (`/web`, the "Queries & parameters" doc page):** with all three cores carrying the ergonomic
 surface, the website's per-language `CodeTabs` page is cut (CLAUDE.md §10): `web/src/routes/docs/api/
 queries/+page.md` documents binding parameters and reading typed rows, with one idiomatic example per
-language under `web/examples/queries/{rust.rs,go.go,ts.ts}` (rusqlite `run`/`query_row`/`query_map`;
+language under `web/examples/queries/{rust.rs,go.go,ts.ts}` (rusqlite `execute`/`query_row`/`query_map`;
 `database/sql` `Exec`/`QueryRow`/`Scan` + `RowToStructByName`; better-sqlite3 `prepare`/`run`/`get`/
 `iterate`). The page is in the Embedding-API nav and guarded by a `web/e2e/docs.spec.ts` test that the
 three language variants each render their idiom. The remaining ledgered work is the container-type
@@ -1901,6 +1861,49 @@ behavior, SQL results, errors and costs are unchanged; only the Go host surface 
   `IntegritySkipReason` string types.
 
 ---
+
+### 11.9 Rust embedding
+
+The Rust API uses the following spellings in place of the shared pseudocode above.
+Only the host interface changes. A given SQL execution has the same metering, results and file bytes.
+
+- **Statements.** `Database`, `Session` and `Transaction` accept SQL text or a borrowed
+  `PreparedStatement` through a sealed `Statement` trait. Each accepts `Params` for
+  `execute`, `query`, `query_row` and `query_map`. Raw value slices, borrowed vectors and
+  borrowed arrays bind without copying, including `&[]`. This preserves the wrappers' fast
+  path and removes the reason for separate typed methods. Native sets include `()`, tuples
+  through arity twelve, arrays, vectors and `params_from_iter`. `ToValue` handles references,
+  `Cow`, intervals and UUID bytes. `Array<T>` represents a one-dimensional, one-based SQL
+  array (or the empty array). Use raw values to preserve other shapes.
+- **Rows.** A cursor yields `Result<Row>`. Each row owns its values and shares the column names.
+  Index with `row[0]`, take the vector with `into_values()`, or use `get::<T>` with an index
+  or exact name (first match, missing is `42703`). `Option<T>` accepts NULL. `query_row`
+  pulls once, returning `None` at EOF. This avoids the cost and errors of later pulls.
+  Writes finish before delivery. `query_map` admits each row against query memory before
+  mapping it, stopping at the first error. Host collection via the iterator is outside that account.
+  Unavailable native counters use `None`, and affected counts use `Option<u64>`.
+- **Sessions and transactions.** `Database::session` returns a result, including `22023` for an
+  unknown time zone. `begin(AccessMode::ReadOnly)` pins a snapshot, and `ReadWrite` takes the
+  writer gate immediately, reporting acquisition or read-only errors at begin. A guard owns a
+  fresh session on a database, or borrows an existing session exclusively. Commit and rollback
+  consume the guard. Drop rolls back, including on unwind. The closure forms lend a guard.
+  SQL COMMIT and ROLLBACK through a guard fail with `2D000`. Guards support prepare and scripts
+  with the usual script restrictions. Session commit and rollback also end SQL-opened blocks.
+  Host commit rolls a failed block back and reports `25P02` so callers know their writes were
+  discarded. SQL COMMIT keeps its PostgreSQL behavior.
+- **Cancellation.** `SessionOptions::cancel` or `set_cancellation` installs an optional token.
+  Each execution captures its token, including later cursor pulls. A canceled statement returns
+  `57014` and aborts the open block. Host rollback remains available for cleanup.
+- **Options.** Size and count limits use `Limit::Default` (documented default, or inherited
+  work memory), `At(u64)` or `Unlimited`. Zero and out-of-range explicit limits are `22023`.
+  Scalar allocation must stay bounded. Page size remains a number. Setters validate before
+  changing state. Timeouts use `Duration`, with an optional duration for disabled deadlines.
+- **Diagnostics and tooling.** `jed::Error` exposes SQLSTATE and diagnostic fields through
+  accessors. Retained I/O causes are available through the standard error source and do not
+  affect equality. SQL states and values are non-exhaustive. The non-default Cargo feature
+  `tooling` enables repository introspection, image and fault injection hooks.
+  The default interface is tested from a separate crate. Scalar function registration accepts
+  iterable argument types and a thread-safe closure.
 
 ## 12. Host extensions — scalar functions (on the environment)
 
@@ -2175,7 +2178,7 @@ left out) and `typmod.sessionInput: (ctx, text, typmod) => …` (`HostSessionTyp
 
 ### Scalar allocation setting
 
-Session options accept `max_scalar_bytes` (Rust i64), `MaxScalarBytes` (Go int64),
+Session options accept `max_scalar_bytes` (Rust `Limit`), `MaxScalarBytes` (Go int64),
 or `maxScalarBytes` (TypeScript bigint). The matching setters/getters are
 `set_max_scalar_bytes` / `max_scalar_bytes`, `SetMaxScalarBytes` / `MaxScalarBytes`,
 and `setMaxScalarBytes` / `maxScalarBytes`. Default: 64 MiB; non-positive restores
@@ -2186,7 +2189,7 @@ covered scalar kernels, and frozen cursor behavior.
 
 ### Query memory setting
 
-Session options accept `max_query_memory_bytes` (Rust i64), `MaxQueryMemoryBytes`
+Session options accept `max_query_memory_bytes` (Rust `Limit`), `MaxQueryMemoryBytes`
 (Go int64), or `maxQueryMemoryBytes` (TypeScript bigint). The matching
 setters/getters are `set_max_query_memory_bytes` / `max_query_memory_bytes`,
 `SetMaxQueryMemoryBytes` / `MaxQueryMemoryBytes`, and `setMaxQueryMemoryBytes` /
@@ -2203,7 +2206,7 @@ file-backed database with a positive `work_mem`, a spill-capable operator whose
 reservation the budget rejects spills instead of failing (memory.md §6.6), and a
 spilling operator releases its charge as it spills. A cursor keeps the budget of the
 statement that opened it; the engine-owned materializing helpers (Rust
-`query_rows`, TypeScript `Statement.all()`) admit every row they collect against
+`query_map`, TypeScript `Statement.all()`) admit every row they collect against
 it, while rows a host pulls one at a time from a cursor — including through Go's
 iterators — are the host's memory.
 
@@ -2214,7 +2217,7 @@ iterators — are the host's memory.
 size (§8.2); a **file-backed** database by its live pages — those reachable from
 its catalog root — times its page size (§8.7), so neither free pages nor the
 file's length count. It belongs to the database, not a session: set it with
-`MemoryOptions { max_storage_bytes }` (Rust i64) / `MemoryOptions.MaxStorageBytes`
+`MemoryOptions { max_storage_bytes }` (Rust `Limit`) / `MemoryOptions.MaxStorageBytes`
 (Go int64) / `maxStorageBytes` (TS) on `create_memory`, with the same field of the open
 options on a file `create` or `open`, with the attach source's option (Rust
 `AttachSource::memory().max_storage_bytes(n)` or `AttachSource::file(p).max_storage_bytes(n)`

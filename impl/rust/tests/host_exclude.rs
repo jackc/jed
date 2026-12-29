@@ -59,9 +59,7 @@ fn zone_fn(name: &str, f: fn(i64, i64) -> bool) -> HostFunction {
         name,
         vec!["zone", "zone"],
         "boolean",
-        Box::new(move |_ctx, args: &[Value]| {
-            Ok(Value::Bool(f(int_of(&args[0]), int_of(&args[1]))))
-        }),
+        move |_ctx, args: &[Value]| Ok(Value::Bool(f(int_of(&args[0]), int_of(&args[1])))),
     )
     .volatility(Volatility::Immutable)
 }
@@ -130,12 +128,12 @@ fn full_check(db: &Database) -> jed::IntegrityReport {
         "main",
         &IntegrityCheckOptions {
             level: IntegrityLevel::Full,
-            max_findings: 0,
+            max_findings: crate::Limit::Unlimited,
             constraints: false,
             cancel: None,
         },
     )
-    .unwrap_or_else(|e| panic!("integrity: {}", e.message))
+    .unwrap_or_else(|e| panic!("integrity: {}", e.message()))
 }
 
 /// The probe rechecks every candidate a lossy consistent admits; the registration rules hold.
@@ -241,7 +239,7 @@ fn host_gist_opclass_equal_registration() {
         )
         .err()
         .expect("= over (q, i64) registered");
-    assert_eq!(err.code(), "42883", "{}", err.message);
+    assert_eq!(err.code(), "42883", "{}", err.message());
 }
 
 fn create_zone_file(path: &std::path::Path) {

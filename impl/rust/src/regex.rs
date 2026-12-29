@@ -2402,7 +2402,7 @@ mod tests {
         for pat in ["(a", "a)", "[a", r"a\", "*a", "a{2,1}", "a**", "(?=a)"] {
             let err = compile(pat).unwrap_err();
             assert_eq!(
-                err.state,
+                err.state(),
                 SqlState::InvalidRegularExpression,
                 "pattern {pat:?}"
             );
@@ -2412,7 +2412,7 @@ mod tests {
     #[test]
     fn oversized_program_is_54001() {
         let err = compile("(a{1000}){1000}").unwrap_err();
-        assert_eq!(err.state, SqlState::StatementTooComplex);
+        assert_eq!(err.state(), SqlState::StatementTooComplex);
     }
 
     #[test]

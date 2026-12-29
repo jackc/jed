@@ -27,9 +27,13 @@ use std::sync::Arc;
 /// compares by the `C` collation (UTF-8 byte / code-point order — types.md §11). `Bytea`
 /// is a raw byte string; it compares by unsigned byte order (types.md §13).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Value {
+    /// SQL NULL.
     Null,
+    /// A signed SQL integer of any width.
     Int(i64),
+    /// Boolean.
     Bool(bool),
     /// IEEE 754 binary32 (`f32`/`real` — spec/design/float.md). Held as the native `f32`;
     /// the stored bits round-trip verbatim (a stored `-0.0` keeps its sign), but equality,
@@ -39,6 +43,7 @@ pub enum Value {
     /// IEEE 754 binary64 (`f64`/`double precision` — spec/design/float.md). Same total-order
     /// semantics as `Float32`, at binary64 width.
     Float64(f64),
+    /// UTF-8 text.
     Text(String),
     /// A **bpchar** value — `char(n)` / `bpchar` (spec/design/bpchar.md §2): the string WITH its
     /// padding (a `char(n)` value is exactly `n` code points). Equality, hashing and ordering use
@@ -125,6 +130,7 @@ pub enum Value {
     /// touches before the evaluator sees the row, so this variant must never reach a
     /// comparison, render, or encode. It is **poisoned**: those paths panic loudly (an engine
     /// bug), never read it as NULL.
+    #[doc(hidden)]
     Unfetched(Unfetched),
 }
 

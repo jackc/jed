@@ -26,7 +26,8 @@ fn rows(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 fn boolean_primary_key_crud() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (k boolean PRIMARY KEY, v i32)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (FALSE, 10), (TRUE, 20)", &[])
@@ -54,7 +55,8 @@ fn boolean_primary_key_crud() {
 fn boolean_composite_primary_key() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome(
         "CREATE TABLE t (a i32, b boolean, v i32, PRIMARY KEY (a, b))",
         &[],
@@ -86,7 +88,8 @@ fn boolean_composite_primary_key() {
 fn boolean_secondary_index() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, flag boolean)", &[])
         .unwrap();
     db.query_outcome(

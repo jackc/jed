@@ -11,17 +11,18 @@ use jed::{Database, MemoryOptions, Session, SessionOptions};
 fn db_with(stmts: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
         .cost()
 }
 
@@ -64,15 +65,16 @@ fn materialized_hint_forces_buffering() {
 fn recursive_unbounded_aborts_at_cost_ceiling() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
-    db.set_max_cost(1000);
+        .session(SessionOptions::default())
+        .unwrap();
+    db.set_max_cost(crate::Limit::At(1000)).unwrap();
     let err = db
         .query_outcome(
             "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c",
             &[],
         )
         .expect_err("an unbounded recursion must abort, not loop forever");
-    assert_eq!(err.code(), "54P01", "got {}", err.message);
+    assert_eq!(err.code(), "54P01", "got {}", err.message());
 }
 
 /// A recursion whose total cost fits under the ceiling runs to completion (the ceiling bounds the
@@ -81,9 +83,10 @@ fn recursive_unbounded_aborts_at_cost_ceiling() {
 fn recursive_under_ceiling_succeeds() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The 5-row counter accrues 49 (the corpus cost contract); a ceiling above it lets it through.
-    db.set_max_cost(1000);
+    db.set_max_cost(crate::Limit::At(1000)).unwrap();
     let r = db.query_outcome("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT n FROM c", &[])
     .expect("a terminating recursion under the ceiling must succeed");
     assert_eq!(r.cost(), 49);
@@ -95,14 +98,15 @@ fn recursive_under_ceiling_succeeds() {
 fn recursive_hint_is_inert() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for hint in ["", "MATERIALIZED ", "NOT MATERIALIZED "] {
         let sql = format!(
             "WITH RECURSIVE c(n) AS {hint}(SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c ORDER BY n"
         );
         let r = db
             .query_outcome(&sql, &[])
-            .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
         // Three rows regardless of the hint; the recursive cost is identical (the hint is ignored).
         match r {
             jed::Outcome::Query { rows, cost, .. } => {

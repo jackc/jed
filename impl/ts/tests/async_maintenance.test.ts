@@ -92,13 +92,13 @@ test("backup writes both forms while the database stays open", async () => {
   const db = await createDatabase(path, { pageSize: PAGE, skipFsync: true });
   try {
     await populate(db);
-    await db.execute("DELETE FROM t WHERE id > 100");
+    await db.run("DELETE FROM t WHERE id > 100");
 
     // An open write transaction and an open cursor do not block a backup, and the pending row is
     // not in the copy.
     const session = await db.session();
     const tx = await session.begin();
-    await tx.execute("INSERT INTO t VALUES (5000, 'pending')");
+    await tx.run("INSERT INTO t VALUES (5000, 'pending')");
     const rows = await db.query("SELECT id FROM t");
     const sizes: number[] = [];
     for (const form of ["page_identical", "compacted"] as const) {
@@ -149,8 +149,8 @@ test("the durable floor crosses the worker boundary", async () => {
   try {
     assert.equal(await db.dataVersion("main"), 1n);
     assert.equal(await db.durableVersion("main"), 1n);
-    await db.execute("CREATE TABLE t (id i64 PRIMARY KEY, note text)");
-    await db.execute("INSERT INTO t VALUES (1, 'a')");
+    await db.run("CREATE TABLE t (id i64 PRIMARY KEY, note text)");
+    await db.run("INSERT INTO t VALUES (1, 'a')");
     const committed = await db.dataVersion("main");
     assert.equal(committed, 3n);
     assert.equal(await db.durableVersion("main"), 1n);
@@ -158,7 +158,7 @@ test("the durable floor crosses the worker boundary", async () => {
     assert.equal(await db.durableVersion("main"), committed);
     await assert.rejects(db.waitDurable("main", committed + 1n), sqlstate("22023"));
 
-    await db.execute("INSERT INTO t VALUES (2, 'b')");
+    await db.run("INSERT INTO t VALUES (2, 'b')");
     assert.equal(await db.durableVersion("main"), 3n);
     await db.flush("main");
     assert.equal(await db.durableVersion("main"), 4n);
@@ -166,18 +166,18 @@ test("the durable floor crosses the worker boundary", async () => {
     // A local session's commits return durable; the setting can change between commits.
     const session = await db.session({ commitDurability: "local" });
     try {
-      await session.execute("INSERT INTO t VALUES (3, 'c')");
+      await session.run("INSERT INTO t VALUES (3, 'c')");
       assert.equal(await db.durableVersion("main"), 5n);
       const tx = await session.begin();
-      await tx.execute("INSERT INTO t VALUES (4, 'd')");
+      await tx.run("INSERT INTO t VALUES (4, 'd')");
       assert.equal(await db.durableVersion("main"), 5n);
       await tx.commit();
       assert.equal(await db.durableVersion("main"), 6n);
       await session.configure({ commitDurability: "visible" });
-      await session.execute("INSERT INTO t VALUES (5, 'e')");
+      await session.run("INSERT INTO t VALUES (5, 'e')");
       assert.equal(await db.durableVersion("main"), 6n);
       await session.configure({ commitDurability: "local" });
-      await session.execute("INSERT INTO t VALUES (6, 'f')");
+      await session.run("INSERT INTO t VALUES (6, 'f')");
       assert.equal(await db.durableVersion("main"), 8n);
       assert.equal(await db.dataVersion("main"), 8n);
       await assert.rejects(
@@ -232,8 +232,8 @@ test("an in-memory database is durable at its committed txid", async () => {
   try {
     const session = await db.session({ commitDurability: "local" });
     try {
-      await session.execute("CREATE TABLE t (id i64 PRIMARY KEY, note text)");
-      await session.execute("INSERT INTO t VALUES (1, 'a')");
+      await session.run("CREATE TABLE t (id i64 PRIMARY KEY, note text)");
+      await session.run("INSERT INTO t VALUES (1, 'a')");
     } finally {
       await session.close();
     }

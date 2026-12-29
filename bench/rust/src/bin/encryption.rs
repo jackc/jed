@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     )?;
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])?;
     let start = Instant::now();
     let mut lo = 1;
@@ -57,12 +57,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             OpenOptions {
                 skip_fsync: true,
                 locking: Locking::None,
-                cache_bytes: cache,
+                cache_bytes: if cache == 0 {
+                    jed::Limit::Default
+                } else {
+                    jed::Limit::At(cache as u64)
+                },
                 credential: credential.clone(),
                 ..Default::default()
             },
         )?;
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         if phase == "cold" {
             let start = Instant::now();
             let mut q = s.query("SELECT count(*), sum(length(v)) FROM t", &[])?;
@@ -88,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             x ^= x >> 7;
             x ^= x << 17;
             let id = (x % rows as u64) as i64 + 1;
-            for row in s.query_prepared(&stmt, &[Value::Int(id)])? {
+            for row in s.query(&stmt, &[Value::Int(id)])? {
                 if let Value::Int(n) = row?[0] {
                     checksum += n + id;
                 }

@@ -12,6 +12,7 @@ fn db() -> Session {
     Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
+        .unwrap()
 }
 
 fn exec(db: &mut Session, sql: &str) {

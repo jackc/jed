@@ -10,7 +10,7 @@ use jed::{
 
 fn ok(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("expected ok from {sql}, got {}: {}", e.code(), e.message))
+        .unwrap_or_else(|e| panic!("expected ok from {sql}, got {}: {}", e.code(), e.message()))
 }
 
 fn code(db: &mut Session, sql: &str) -> String {
@@ -38,7 +38,8 @@ fn scalar_int(db: &mut Session, sql: &str) -> i64 {
 fn explain_delegates_inner_privileges() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     ok(&mut db, "INSERT INTO t VALUES (1, 10)");
     db.set_default_privileges(PrivilegeSet::EMPTY.with(Privilege::Select));
@@ -58,7 +59,8 @@ fn explain_delegates_inner_privileges() {
 fn explain_write_classification() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     ok(&mut db, "INSERT INTO t VALUES (1, 10)");
     ok(&mut db, "BEGIN READ ONLY");
@@ -76,7 +78,8 @@ fn explain_write_classification() {
 fn explain_analyze_executes_writes() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     ok(&mut db, "INSERT INTO t VALUES (1, 10)");
     ok(&mut db, "INSERT INTO t VALUES (2, 20)");
@@ -100,7 +103,8 @@ fn explain_analyze_executes_writes() {
 fn explain_owns_render_cost() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     ok(&mut db, "INSERT INTO t VALUES (1, 10)");
     ok(&mut db, "INSERT INTO t VALUES (2, 20)");

@@ -2,8 +2,8 @@
 //! query it (with optional `$N` bind parameters), and iterate result rows. Thin wrappers over
 //! the parser + executor — the conformance contract still binds (the executor is unchanged).
 
+use crate::Session;
 use crate::ast::Statement;
-use crate::cancel::CancellationToken;
 use crate::cursor::Cursor;
 use crate::error::{EngineError, Result, SqlState};
 use crate::executor::{CachedInsert, Engine, Outcome, PreparedCache};
@@ -14,7 +14,7 @@ use std::cell::RefCell;
 /// A parsed, reusable statement (spec/design/api.md §2.4): a standalone value holding only the
 /// parsed AST and its plan cache — never a handle borrow (which also sidesteps the `&Engine` /
 /// `&mut Engine` aliasing problem; api.md §6). It is run by handing it to a handle's
-/// `execute_prepared` / `query_prepared` ([`Database`](crate::Database), [`Session`](crate::Session),
+/// `execute` / `query` ([`Database`](crate::Database), [`Session`](crate::Session),
 /// or [`Transaction`]): the handle chosen at each call supplies the session the execute observes
 /// (privilege envelope, pinned snapshot, temp domain), so one statement outlives any session and may
 /// be reused across sessions — the cached plan is keyed to the database + committed catalog
@@ -48,14 +48,14 @@ impl PreparedStatement {
 
     /// The parsed statement. The public prepared-execution path is on
     /// [`Database`](crate::Database) / [`Session`](crate::Session) / [`Transaction`]
-    /// (`prepare` + `execute_prepared` / `query_prepared`), which dispatch this AST through the
+    /// (`prepare` + `execute` / `query`), which dispatch this AST through the
     /// session's lazy-gate lifecycle (spec/design/session.md §2.4); this accessor lets that layer
     /// reach the AST.
     pub(crate) fn ast(&self) -> &Statement {
         &self.ast
     }
 
-    /// The plan cache — reached by the handle `query_prepared` paths so a prepared query reuses its
+    /// The plan cache — reached by the handle `query` paths so a prepared query reuses its
     /// plan across executes (and across sessions of one database).
     pub(crate) fn cache(&self) -> &PreparedCache {
         &self.cache
@@ -79,7 +79,7 @@ pub struct Rows {
     closed: bool,
     pub(crate) plan: Option<std::rc::Rc<[PlanNode]>>,
     pub(crate) plan_choices: Vec<String>,
-    column_names: std::rc::Rc<[String]>,
+    column_names: std::sync::Arc<[String]>,
     /// The canonical type name of each output column (parallel to `column_names`), carried on the
     /// total `query` seam so a streaming read exposes its types like the materialized [`Outcome`] did
     /// — `i16`/`text`/`decimal`/…, or `unknown` for an untyped NULL column (spec/design/conformance.md
@@ -109,20 +109,30 @@ pub struct Rows {
 /// A selected operator in preorder. Cost is cumulative.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanNode {
+    /// Tree depth, starting at zero.
     pub depth: i64,
+    /// Operator name.
     pub node: String,
+    /// Plan-specific description.
     pub detail: String,
+    /// Estimated output rows.
     pub estimated_rows: i64,
+    /// Estimated cumulative cost.
     pub estimated_cost: i64,
     /// Inclusive cost, valid when the cursor reached clean EOF.
     pub actual_cost: i64,
-    /// Logical counts over all invocations. -1 means unavailable, including before EOF.
-    pub actual_rows: i64,
-    pub input_rows: i64,
-    pub rows_removed: i64,
-    pub loops: i64,
-    pub hash_build_rows: i64,
-    pub hash_probe_rows: i64,
+    /// Logical rows across all invocations. None until clean EOF or when unavailable.
+    pub actual_rows: Option<u64>,
+    /// Input rows across invocations.
+    pub input_rows: Option<u64>,
+    /// Rows rejected by the predicate.
+    pub rows_removed: Option<u64>,
+    /// Number of operator invocations.
+    pub loops: Option<u64>,
+    /// Rows used to build the hash table.
+    pub hash_build_rows: Option<u64>,
+    /// Rows probing the hash table.
+    pub hash_probe_rows: Option<u64>,
     pub(crate) frame: usize,
 }
 
@@ -130,14 +140,14 @@ impl PlanNode {
     /// Complete only the relationships determined by the measured tree.
     pub(crate) fn finish_rows(nodes: &mut [Self], delivered: i64) {
         if let Some(root) = nodes.first_mut() {
-            root.actual_rows = delivered;
+            root.actual_rows = Some(delivered as u64);
         }
         // In reverse preorder, the stack contains each completed subtree
         // once, with the physical left child at the top.
-        let mut stack = Vec::<(i64, i64)>::new();
+        let mut stack = Vec::<(i64, Option<u64>)>::new();
         for n in nodes.iter_mut().rev() {
-            let mut inputs = [-1i64; 2];
-            let mut last = -1;
+            let mut inputs = [None; 2];
+            let mut last = None;
             let mut arity = 0;
             while stack.last().is_some_and(|(depth, _)| *depth > n.depth) {
                 let (_, rows) = stack.pop().unwrap();
@@ -154,49 +164,54 @@ impl PlanNode {
             // Standalone scans read every candidate they emit. Scans with
             // a pushed predicate already captured both counts at admission.
             // CTAS WITH NO DATA reports a command row count but has no scan checkpoint.
-            if scan && n.loops >= 0 && n.actual_rows >= 0 && n.input_rows < 0 {
+            if scan && n.loops.is_some() && n.actual_rows.is_some() && n.input_rows.is_none() {
                 n.input_rows = n.actual_rows;
             }
             match n.node.as_str() {
                 "Hash Join" | "Nested Loop" | "Union" | "Intersect" | "Except" if arity == 2 => {
-                    if left >= 0 && right >= 0 {
-                        n.input_rows = left + right;
+                    if let (Some(l), Some(r)) = (left, right) {
+                        n.input_rows = Some(l + r);
                     }
                     if n.node == "Hash Join" {
-                        if n.hash_build_rows < 0 {
+                        if n.hash_build_rows.is_none() {
                             n.hash_build_rows = right;
                         }
-                        if n.hash_probe_rows < 0 {
+                        if n.hash_probe_rows.is_none() {
                             n.hash_probe_rows = left;
                         }
                     }
                 }
-                "WITH" if arity > 0 && n.input_rows < 0 => {
+                "WITH" if arity > 0 && n.input_rows.is_none() => {
                     n.input_rows = last;
                 }
                 "Filter" | "Aggregate" | "Distinct" | "Sort" | "Window" | "Limit" if arity == 1 => {
-                    if left >= 0 {
+                    if left.is_some() {
                         n.input_rows = left;
                     }
                     // DISTINCT may be physically fused with ordering. Its
                     // output still bounds the logical Sort above it.
-                    if left >= 0 {
+                    if left.is_some() {
                         match n.node.as_str() {
-                            "Sort" if n.actual_rows < 0 || n.actual_rows > left => {
+                            "Sort" if n.actual_rows.is_none() || n.actual_rows > left => {
                                 n.actual_rows = left
                             }
-                            "Window" if n.actual_rows < 0 => n.actual_rows = left,
+                            "Window" if n.actual_rows.is_none() => n.actual_rows = left,
                             _ => {}
                         }
                     }
                 }
                 _ => {}
             }
-            if (scan || n.node == "Filter") && n.input_rows >= 0 && n.actual_rows >= 0 {
-                n.rows_removed = n.input_rows - n.actual_rows;
+            if (scan || n.node == "Filter") && n.input_rows.is_some() && n.actual_rows.is_some() {
+                n.rows_removed = n
+                    .input_rows
+                    .zip(n.actual_rows)
+                    .and_then(|(input, actual)| input.checked_sub(actual));
             }
-            if n.loops < 0 && (n.actual_rows >= 0 || n.input_rows >= 0 || n.actual_cost > 0) {
-                n.loops = 1;
+            if n.loops.is_none()
+                && (n.actual_rows.is_some() || n.input_rows.is_some() || n.actual_cost > 0)
+            {
+                n.loops = Some(1);
             }
             stack.push((n.depth, n.actual_rows));
         }
@@ -204,25 +219,29 @@ impl PlanNode {
 }
 
 /// One observed physical executor path. Stages can overlap. Counts other
-/// than calls are -1 when this kernel cannot report complete measurements.
+/// than calls are None when this kernel cannot report complete measurements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionPath {
     /// Physical kernel or dispatch boundary, independent of the logical plan.
     pub path: &'static str,
+    /// Number of calls to this path.
     pub calls: i64,
     /// Inputs processed, including inputs later filtered out.
-    pub rows: i64,
+    pub rows: Option<u64>,
     /// Input or intermediate tuples constructed, excluding host delivery.
-    pub materialized_rows: i64,
+    pub materialized_rows: Option<u64>,
     /// Encoded payload consumed by this decoder, excluding headers.
-    pub decoded_bytes: i64,
+    pub decoded_bytes: Option<u64>,
 }
 
 /// A snapshot of ordinary cursor execution. Complete means clean exhaustion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionStats<'a> {
+    /// Rows delivered so far.
     pub actual_rows: i64,
+    /// Cost charged so far.
     pub actual_cost: i64,
+    /// Whether iteration reached clean EOF.
     pub complete: bool,
     /// Empty unless capture_plan is enabled and a plan is available.
     /// The first node holds the statement estimates.
@@ -270,7 +289,7 @@ impl Rows {
                 rows,
                 cost,
             } => Rows {
-                column_names: std::rc::Rc::from(column_names),
+                column_names: std::sync::Arc::from(column_names),
                 column_types: std::rc::Rc::from(column_types),
                 cursor: Cursor::buffered(rows, cost, account, cost_ceiling),
                 rows_affected: None,
@@ -287,7 +306,7 @@ impl Rows {
                 cost,
                 rows_affected,
             } => Rows {
-                column_names: std::rc::Rc::from(Vec::new()),
+                column_names: std::sync::Arc::from(Vec::new()),
                 column_types: std::rc::Rc::from(Vec::new()),
                 cursor: Cursor::buffered(Vec::new(), cost, account, cost_ceiling),
                 rows_affected,
@@ -306,7 +325,7 @@ impl Rows {
     /// Wrap a lazy streaming pull source as a `Rows` cursor (S3, spec/design/streaming.md §4),
     /// carrying the resolved output column names and types.
     pub(crate) fn from_streaming(
-        column_names: impl Into<std::rc::Rc<[String]>>,
+        column_names: impl Into<std::sync::Arc<[String]>>,
         column_types: impl Into<std::rc::Rc<[String]>>,
         source: Box<dyn crate::cursor::RowStream>,
     ) -> Rows {
@@ -344,12 +363,6 @@ impl Rows {
         &self.column_names
     }
 
-    /// The shared column-name list itself, for a consumer that keeps it per row (the typed
-    /// [`Row`](crate::Row)) without copying every name.
-    pub(crate) fn column_names_rc(&self) -> std::rc::Rc<[String]> {
-        std::rc::Rc::clone(&self.column_names)
-    }
-
     /// The canonical type name of each output column (parallel to [`column_names`](Rows::column_names);
     /// empty for a non-query statement) — `i16`/`text`/`decimal`/…, or `unknown` for an untyped NULL
     /// column (spec/design/conformance.md §7).
@@ -361,8 +374,8 @@ impl Rows {
     /// `Some(n)` rows touched by a DML statement (INSERT/UPDATE/DELETE without RETURNING); `None` for
     /// a SELECT / DDL / transaction control, which carry no count. The exec-side `run` reads this off a
     /// drained `Rows`.
-    pub fn rows_affected(&self) -> Option<i64> {
-        self.rows_affected
+    pub fn rows_affected(&self) -> Option<u64> {
+        self.rows_affected.map(|n| n as u64)
     }
 
     /// The deterministic execution cost accrued by the query (CLAUDE.md §13). Final once the
@@ -411,7 +424,7 @@ pub(crate) fn drain_affected(mut rows: Rows) -> Result<u64> {
     for row in rows.by_ref() {
         row?;
     }
-    Ok(rows.rows_affected().map(|n| n.max(0) as u64).unwrap_or(0))
+    Ok(rows.rows_affected().unwrap_or(0))
 }
 
 /// Iterating a cursor yields each row as a `Result`: a streaming read can fail part-way through
@@ -419,16 +432,19 @@ pub(crate) fn drain_affected(mut rows: Rows) -> Result<u64> {
 /// and that failure is an `Err` item rather than a silently shortened result. After an `Err` the
 /// cursor yields nothing more. Collect with `rows.collect::<Result<Vec<_>>>()`.
 impl Iterator for Rows {
-    type Item = Result<Vec<Value>>;
+    type Item = Result<crate::Row>;
 
-    fn next(&mut self) -> Option<Result<Vec<Value>>> {
+    fn next(&mut self) -> Option<Self::Item> {
         if self.failed || self.closed || self.exhausted {
             return None;
         }
         match self.cursor.next_row() {
             Ok(Some(row)) => {
                 self.delivered += 1;
-                Some(Ok(row))
+                Some(Ok(crate::Row {
+                    names: self.column_names.clone(),
+                    values: row,
+                }))
             }
             Ok(None) => {
                 self.cursor.finish_plan(&mut self.plan);
@@ -451,35 +467,27 @@ impl Iterator for Rows {
     }
 }
 
-/// An open explicit transaction (spec/design/api.md §2.2, transactions.md §4.4). Borrows the
-/// `Engine` for the transaction's life; statements run through `execute`/`query`, and
-/// `commit`/`rollback` end it. Dropping it without an explicit end **rolls back** — an unfinished
-/// transaction never silently commits its work (the bbolt safety net).
+/// Access requested when starting a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessMode {
+    /// Pin the current snapshot without blocking a writer.
+    ReadOnly,
+    /// Acquire the writer gate before returning.
+    ReadWrite,
+}
+
+enum Owner<'a> {
+    Borrowed(&'a mut Session),
+    Owned(Box<Session>),
+}
+
+/// An explicit transaction. Dropping the guard rolls back unfinished work.
+#[must_use = "dropping a transaction rolls it back"]
 pub struct Transaction<'a> {
-    db: &'a mut Engine,
+    owner: Owner<'a>,
     done: bool,
-    /// A handle lent to a `view`/`update` closure ([`Session`](crate::Session)-driven): the closure
-    /// IS the block's lifetime, so ending it from inside — SQL `COMMIT`/`ROLLBACK` or this handle's
-    /// `commit`/`rollback` — is `2D000` invalid_transaction_termination (spec/design/api.md §2.2),
-    /// never a silent discard of the closure's writes.
-    scoped: bool,
 }
 
-impl<'a> Transaction<'a> {
-    /// Construct a transaction handle that BORROWS `db` for a [`Session`](crate::Session)-driven
-    /// block (spec/design/session.md §2.4). `done` is preset **true** so its `Drop` does **not**
-    /// roll back — the owning `Session` ends the block (committing through the shared core / releasing
-    /// the writer gate / publishing). The closure runs only `execute`/`query` against it.
-    pub(crate) fn borrow(db: &'a mut Engine) -> Transaction<'a> {
-        Transaction {
-            db,
-            done: true,
-            scoped: true,
-        }
-    }
-}
-
-/// `2D000`: a `view`/`update` closure may not end its own block (spec/design/api.md §2.2).
 pub(crate) fn invalid_transaction_termination() -> EngineError {
     EngineError::new(
         SqlState::InvalidTransactionTermination,
@@ -487,178 +495,81 @@ pub(crate) fn invalid_transaction_termination() -> EngineError {
     )
 }
 
-impl Transaction<'_> {
-    /// Run a (possibly mutating) statement within this transaction, binding `params`. A write in
-    /// a READ ONLY transaction is `25006`; a statement error aborts the block (every later
-    /// statement but commit/rollback is then `25P02`).
-    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
-        drain_affected(self.query(sql, params)?)
-    }
-
-    /// Run a query within this transaction, returning a row cursor. A parse error (`42601` / the
-    /// `54000` input-size limit) is a statement error too, so it aborts the block (transactions.md
-    /// §6 — PostgreSQL aborts on ANY error, the parse stage included).
-    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows> {
-        let ast = match self.db.parse(sql) {
-            Ok(ast) => ast,
-            Err(e) => return Err(self.db.poison_on_lane_err(e)),
-        };
-        self.query_ast(&ast, params, None, None)
-    }
-
-    /// Route a parsed statement through the engine's lazy lanes after the closure-scope gate: inside
-    /// a `view`/`update` closure SQL `COMMIT`/`ROLLBACK` is `2D000` and aborts the block (api.md
-    /// §2.2 — PostgreSQL's rule for `COMMIT` inside a procedure called within a transaction block;
-    /// the handle's later statements would otherwise run outside the block the wrapper is about to
-    /// end, and their writes be discarded). A nested `BEGIN` stays the engine's `25001`/`25P02`
-    /// (transactions.md §4.2), and the `SAVEPOINT` family runs on the open block (api.md §2.2).
-    fn query_ast(
-        &mut self,
-        ast: &Statement,
-        params: &[Value],
-        cache: Option<&PreparedCache>,
-        insert_cache: Option<&RefCell<Option<CachedInsert>>>,
-    ) -> Result<Rows> {
-        if self.scoped && matches!(ast, Statement::Commit | Statement::Rollback) {
-            self.db.fail_open_block();
-            return Err(invalid_transaction_termination());
+impl<'a> Transaction<'a> {
+    pub(crate) fn borrow(session: &'a mut Session) -> Self {
+        Self {
+            owner: Owner::Borrowed(session),
+            done: false,
         }
-        self.db.query_ast_cached(ast, params, cache, insert_cache)
     }
 
-    /// Render `v` in the owning session's current time zone — [`Session::render`](crate::Session::render)
-    /// (spec/design/timezones.md §9.5).
+    pub(crate) fn own(session: Session) -> Self {
+        Self {
+            owner: Owner::Owned(Box::new(session)),
+            done: false,
+        }
+    }
+
+    fn session(&self) -> &Session {
+        match &self.owner {
+            Owner::Owned(s) => s,
+            Owner::Borrowed(s) => s,
+        }
+    }
+    fn session_mut(&mut self) -> &mut Session {
+        match &mut self.owner {
+            Owner::Owned(s) => s,
+            Owner::Borrowed(s) => s,
+        }
+    }
+
+    /// Run a statement against this transaction. SQL COMMIT and ROLLBACK are rejected.
+    pub fn query(
+        &mut self,
+        sql: impl crate::Statement,
+        params: impl crate::Params,
+    ) -> Result<Rows> {
+        self.session_mut().statement(sql, params, true)
+    }
+
+    /// Prepare reusable SQL in the current session.
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
+        self.session().prepare(sql)
+    }
+
+    /// Run a script inside this transaction.
+    pub fn execute_script(&mut self, sql: &str) -> Result<crate::ScriptSummary> {
+        self.session_mut().execute_script(sql)
+    }
+
+    /// Render a value using the current time zone.
     pub fn render(&self, v: &Value) -> Result<String> {
-        v.render_in(&self.db.session.time_zone)
+        self.session().render(v)
     }
 
-    /// Run a [`PreparedStatement`] within this transaction, binding `params` — the prepared analogue
-    /// of [`execute`](Transaction::execute) (spec/design/api.md §2.4). The statement is a standalone
-    /// value: this transaction supplies the session the execute observes.
-    pub fn execute_prepared(&mut self, stmt: &PreparedStatement, params: &[Value]) -> Result<u64> {
-        drain_affected(self.query_prepared(stmt, params)?)
-    }
-
-    /// Run a prepared **query** within this transaction (against its working set), returning a row
-    /// cursor — the prepared analogue of [`query`](Transaction::query). Reuses the statement's cached
-    /// plan when this database + committed catalog still match it (spec/design/api.md §2.4).
-    pub fn query_prepared(&mut self, stmt: &PreparedStatement, params: &[Value]) -> Result<Rows> {
-        self.query_ast(
-            stmt.ast(),
-            params,
-            Some(stmt.cache()),
-            Some(stmt.insert_cache()),
-        )
-    }
-
-    /// Run a statement within this transaction under a [`CancellationToken`] (spec/design/api.md
-    /// §11.4): arm `cancel` for the statement's duration so a flipped token (from any thread) aborts it
-    /// `57014` at the next execution checkpoint — which, like any error, poisons the block (`25P02`).
-    /// The prior token is restored on return.
-    pub fn execute_cancelable(
-        &mut self,
-        sql: &str,
-        params: &[Value],
-        cancel: &CancellationToken,
-    ) -> Result<u64> {
-        cancel.check()?;
-        let prev = self.db.session.cancel.replace(cancel.clone());
-        let r = self.execute(sql, params);
-        self.db.session.cancel = prev;
-        r
-    }
-
-    /// Run a query within this transaction under a [`CancellationToken`] (spec/design/api.md §11.4) —
-    /// the query sibling of [`execute_cancelable`](Transaction::execute_cancelable).
-    pub fn query_cancelable(
-        &mut self,
-        sql: &str,
-        params: &[Value],
-        cancel: &CancellationToken,
-    ) -> Result<Rows> {
-        cancel.check()?;
-        let prev = self.db.session.cancel.replace(cancel.clone());
-        let r = self.query(sql, params);
-        self.db.session.cancel = prev;
-        r
-    }
-
-    /// Commit the transaction — publish + make durable (per `synchronous`). Consumes the handle.
-    /// Inside a `view`/`update` closure it is `2D000`: the closure ends the block (api.md §2.2).
+    /// Publish the work. An aborted block rolls back and returns `25P02`.
     pub fn commit(mut self) -> Result<()> {
-        if self.scoped {
-            return Err(invalid_transaction_termination());
-        }
+        let result = self.session_mut().commit();
         self.done = true;
-        self.db.commit()
+        result
     }
-
-    /// Roll back the transaction — discard its working set. Consumes the handle. Inside a
-    /// `view`/`update` closure it is `2D000`: the closure ends the block (api.md §2.2).
+    /// Discard the work and release the snapshot or writer gate.
     pub fn rollback(mut self) -> Result<()> {
-        if self.scoped {
-            return Err(invalid_transaction_termination());
-        }
+        let result = self.session_mut().rollback();
         self.done = true;
-        self.db.rollback()
+        result
     }
 }
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if !self.done {
-            // An un-ended transaction rolls back — durability is never implicit (bbolt's rule).
-            let _ = self.db.rollback();
+            let _ = self.session_mut().rollback();
         }
     }
 }
 
 impl Engine {
-    /// Open an explicit transaction (spec/design/api.md §2.2). `writable` false is READ ONLY (a
-    /// write inside → `25006`); true is READ WRITE — `25006` on a read-only handle (§2.1). A
-    /// nested `begin` (a transaction is already open) is `25001`. Prefer `view`/`update`, which
-    /// cannot forget to end the transaction.
-    pub fn begin(&mut self, writable: bool) -> Result<Transaction<'_>> {
-        self.begin_tx(Some(writable))?;
-        Ok(Transaction {
-            db: self,
-            done: false,
-            scoped: false,
-        })
-    }
-
-    /// Run `f` in a READ ONLY transaction (bbolt-style): open it, run `f(tx)`, then auto-commit on
-    /// success / auto-rollback on error or panic. A write inside is `25006`.
-    pub fn view<R>(&mut self, f: impl FnOnce(&mut Transaction) -> Result<R>) -> Result<R> {
-        self.with_tx(false, f)
-    }
-
-    /// Run `f` in a READ WRITE transaction (bbolt-style): open it, run `f(tx)`, then auto-commit on
-    /// success / auto-rollback on error or panic — the safe default over a raw `begin`.
-    pub fn update<R>(&mut self, f: impl FnOnce(&mut Transaction) -> Result<R>) -> Result<R> {
-        self.with_tx(true, f)
-    }
-
-    fn with_tx<R>(
-        &mut self,
-        writable: bool,
-        f: impl FnOnce(&mut Transaction) -> Result<R>,
-    ) -> Result<R> {
-        let mut tx = self.begin(writable)?;
-        match f(&mut tx) {
-            Ok(r) => {
-                tx.commit()?;
-                Ok(r)
-            }
-            Err(e) => {
-                // Roll back the failed transaction (a panic is handled by `Drop`); surface the
-                // original error, not the rollback's result.
-                let _ = tx.rollback();
-                Err(e)
-            }
-        }
-    }
-
     /// Parse one statement from `sql`, first enforcing this handle's `max_sql_length` input-size
     /// limit (CLAUDE.md §13; spec/design/api.md §8, cost.md §7). The §13 input-size gate: an
     /// over-limit statement is rejected with `54000` **before** lexing, so unbounded untrusted
@@ -872,13 +783,13 @@ pub(crate) fn drain_to_outcome(mut rows: Rows) -> Result<Outcome> {
     let mut out_rows = Vec::new();
     for row in rows.by_ref() {
         let row = row?;
-        out_rows.push(row);
+        out_rows.push(row.into_values());
     }
     let cost = rows.cost();
     if column_names.is_empty() {
         Ok(Outcome::Statement {
             cost,
-            rows_affected: rows.rows_affected(),
+            rows_affected: rows.rows_affected,
         })
     } else {
         Ok(Outcome::Query {
@@ -910,5 +821,27 @@ impl crate::Database {
 impl crate::Session {
     pub(crate) fn query_outcome(&mut self, sql: &str, params: &[Value]) -> Result<Outcome> {
         drain_to_outcome(self.query(sql, params)?)
+    }
+}
+
+impl std::fmt::Debug for PreparedStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedStatement").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rows")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Transaction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transaction")
+            .field("status", &self.session().status())
+            .finish_non_exhaustive()
     }
 }

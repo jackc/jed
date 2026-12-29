@@ -496,9 +496,9 @@ impl Observation {
                     "[{},{},{},{},{}]",
                     json_string(p.path),
                     p.calls,
-                    p.rows,
-                    p.materialized_rows,
-                    p.decoded_bytes
+                    p.rows.map_or(-1, |n| n as i64),
+                    p.materialized_rows.map_or(-1, |n| n as i64),
+                    p.decoded_bytes.map_or(-1, |n| n as i64)
                 )
             })
             .collect::<Vec<_>>();

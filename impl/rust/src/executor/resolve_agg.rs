@@ -75,7 +75,7 @@ pub(crate) fn resolve_group_named(
             }
             // No input column of this name: try an output alias (`SELECT a+b AS s … GROUP BY s`).
             // If none matches either, propagate the original 42703.
-            Err(e) if e.state == SqlState::UndefinedColumn => {
+            Err(e) if e.state() == SqlState::UndefinedColumn => {
                 match cols.named(name, scope)? {
                     Some(i) => resolve_group_output(scope, cols, i, params),
                     // A whole-row reference groups by the record value (grammar.md §15).
@@ -118,7 +118,9 @@ pub(crate) fn resolve_group_expr(
             Ok(Resolved::Local(idx)) if is_virtual_at(scope, idx) => {}
             Ok(Resolved::Local(idx)) => return Ok(GroupKeyResolved::Column(idx)),
             // A whole-row reference resolves as a general expression below.
-            Err(e) if e.state != SqlState::UndefinedColumn || !scope.is_record_whole_row(name) => {
+            Err(e)
+                if e.state() != SqlState::UndefinedColumn || !scope.is_record_whole_row(name) =>
+            {
                 return Err(e);
             }
             _ => {}
@@ -1280,7 +1282,7 @@ pub(crate) fn resolve_range_ctor(
 
 /// Whether `err` is a 42883: no overload of a name matches the arguments.
 pub(crate) fn is_undefined_function(err: &EngineError) -> bool {
-    err.state == SqlState::UndefinedFunction
+    err.state() == SqlState::UndefinedFunction
 }
 
 /// Resolve an aggregate call into a synthetic-row reference, collecting its `AggSpec`. Only
@@ -2074,7 +2076,7 @@ fn resolve_osa_call_list(
             ));
         }
         let (r, t) = match resolve_arg(scope, a, None, direct_ctx, params) {
-            Err(e) if e.state == SqlState::GroupingError && list.grouped.is_none() => {
+            Err(e) if e.state() == SqlState::GroupingError && list.grouped.is_none() => {
                 // An ungrouped column: PostgreSQL resolves the call first and reports this after
                 // (42883, 42809 and 0A000 take precedence), so type it per row for now.
                 list.grouped = Some(e);
@@ -3016,7 +3018,7 @@ pub(crate) fn resolve_window_call(
     let mark = agg.mark();
     let err = match resolve_window_call_with(scope, name, args, star, wd, filter, agg, params, None)
     {
-        Err(e) if is_undefined_function(&e) || e.state == SqlState::DatatypeMismatch => e,
+        Err(e) if is_undefined_function(&e) || e.state() == SqlState::DatatypeMismatch => e,
         r => return r,
     };
     agg.rewind(mark);

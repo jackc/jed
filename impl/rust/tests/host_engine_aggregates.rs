@@ -42,10 +42,11 @@ fn session(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -54,7 +55,7 @@ fn session(environment: Environment, stmts: &[&str]) -> Session {
 fn rows_of(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -68,7 +69,7 @@ fn rows_of(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 fn code_of(db: &mut Session, sql: &str) -> String {
     match db.query_outcome(sql, &[]) {
         Ok(_) => String::new(),
-        Err(e) => e.state.code().to_string(),
+        Err(e) => e.state().code().to_string(),
     }
 }
 
@@ -93,7 +94,7 @@ fn engine_kernel_aggregate() {
     ] {
         b = b
             .register_aggregate(a)
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     let mut db = session(
         b.build(),
@@ -269,11 +270,11 @@ fn engine_kernel_aggregate_registration() {
             Ok(_) => panic!("registered, want {code} ({msg})"),
             Err(e) => e,
         };
-        assert_eq!(e.state.code(), code, "{}", e.message);
+        assert_eq!(e.state().code(), code, "{}", e.message());
         assert!(
-            e.message.contains(msg),
+            e.message().contains(msg),
             "message {:?} lacks {msg:?}",
-            e.message
+            e.message()
         );
     }
     // A restated fact is accepted.
@@ -283,7 +284,7 @@ fn engine_kernel_aggregate_registration() {
                 .strict(false)
                 .volatility(Volatility::Immutable),
         )
-        .unwrap_or_else(|e| panic!("restated facts: {}", e.message));
+        .unwrap_or_else(|e| panic!("restated facts: {}", e.message()));
     // A function, a cast or a function definition naming an aggregate kernel.
     let e = match kernel_types_builder().register_function(HostFunction::engine_kernel(
         "f",
@@ -294,7 +295,7 @@ fn engine_kernel_aggregate_registration() {
         Ok(_) => panic!("registered a function naming an aggregate kernel"),
         Err(e) => e,
     };
-    assert_eq!(e.state.code(), "22023", "{}", e.message);
+    assert_eq!(e.state().code(), "22023", "{}", e.message());
     let e = match kernel_types_builder().register_cast(HostCast::engine_kernel(
         "money",
         "decimal",
@@ -304,7 +305,7 @@ fn engine_kernel_aggregate_registration() {
         Ok(_) => panic!("registered a cast naming an aggregate kernel"),
         Err(e) => e,
     };
-    assert_eq!(e.state.code(), "22023", "{}", e.message);
+    assert_eq!(e.state().code(), "22023", "{}", e.message());
     let mut s = session(Environment::default(), &[]);
     assert_eq!(
         code_of(
@@ -385,11 +386,11 @@ fn create_kernel_aggregate_matches_registration() {
             Ok(_) => panic!("{sql}: created, want {code}"),
             Err(e) => e,
         };
-        assert_eq!(api.state.code(), code, "{}", api.message);
-        assert_eq!(def.state.code(), code, "{}", def.message);
+        assert_eq!(api.state().code(), code, "{}", api.message());
+        assert_eq!(def.state().code(), code, "{}", def.message());
         assert_eq!(
-            def.message,
-            api.message.replacen("host aggregate a", "aggregate a", 1),
+            def.message(),
+            api.message().replacen("host aggregate a", "aggregate a", 1),
             "{sql}"
         );
     }
@@ -444,7 +445,7 @@ fn host_aggregate_family_slot() {
     ] {
         b = b
             .register_aggregate(a)
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     let bad = kernel_types_builder().register_aggregate(HostAggregate::engine_kernel(
         "bad",
@@ -454,7 +455,7 @@ fn host_aggregate_family_slot() {
     ));
     match bad {
         Ok(_) => panic!("mean over family:float registered, want 22023"),
-        Err(e) => assert_eq!(e.state.code(), "22023", "{}", e.message),
+        Err(e) => assert_eq!(e.state().code(), "22023", "{}", e.message()),
     }
     let mut db = session(
         b.build(),

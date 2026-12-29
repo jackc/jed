@@ -4307,7 +4307,7 @@ impl Parser {
         let (pos, depth) = (self.pos, self.depth);
         match self.parse_insert_value() {
             Ok(v) if matches!(self.peek(), Token::Comma | Token::RParen) => return Ok(v),
-            Err(e) if e.state != SqlState::SyntaxError => return Err(e),
+            Err(e) if e.state() != SqlState::SyntaxError => return Err(e),
             _ => {}
         }
         self.pos = pos;

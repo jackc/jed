@@ -43,6 +43,7 @@ pub struct EngineKernelInfo {
     pub strict: bool,
     /// Whether the kernel may raise an error; `errors` lists the SQLSTATEs it may raise.
     pub traps: bool,
+    /// SQLSTATE codes declared by the kernel.
     pub errors: Vec<String>,
     /// Whether equal arguments give equal results.
     pub preserves_equality: bool,

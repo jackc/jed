@@ -13,8 +13,9 @@ Running a query means two things: **binding parameters** into the SQL, and **rea
 out. jed gives each language an ergonomic layer for both — and deliberately **not** the same shape in
 every language. Rust and Go use familiar embedded-SQL interfaces; TypeScript keeps database work off the application thread:
 
-- **Rust** — [rusqlite](https://docs.rs/rusqlite)'s traits: `run`, `query_row`, `query_map`, with
-  `ToValue` / `FromValue` doing the conversions and `row.get::<T>(…)` reading a typed column.
+- **Rust** accepts SQL or a prepared statement in `execute`, `query`, `query_row` and `query_map`.
+  Use `()` for no arguments, a tuple for mixed types, or a vector or array for one type.
+  Use `jed::params_from_iter(&ids)` for a borrowed slice of native values.
 - **Go** — [`database/sql`](https://pkg.go.dev/database/sql) / [pgx](https://github.com/jackc/pgx):
   `Exec`, `Query`, `QueryRow` taking `...any` args, with `Scan(&dest)` and struct mapping.
 - **TypeScript** — `await db.prepare(sql)` returns a worker-owned statement. Its `run`, `get`,
@@ -114,9 +115,11 @@ Any container also binds from its text form, read like a string literal of that 
 
 How a row arrives depends on the idiom:
 
-- **Rust** hands each row to a closure as a `Row`; call `row.get::<T>(index)` or
-  `row.get_by_name::<T>(name)` to pull a typed column. `query_row` returns `Option<T>` (`None` when
-  nothing matched); `query_map` maps every row.
+- **Rust** streams `Result<Row>` from `query`. Read a column by index or exact name with
+  `row.get::<T>(0)` or `row.get::<T>("title")`. The first matching name wins.
+  `query_row` pulls only the first row and returns `None` for an empty result. It skips
+  errors that would arise on later pulls. Writes finish before the first row is delivered.
+  `query_map` collects mapped results and charges the input rows to query memory.
 - **Go** scans columns into pointers with `Scan(&a, &b)`, or maps a whole row into a struct by column
   name with `RowToStructByName`. `QueryRow(...).Scan(...)` returns `jed.ErrNoRows` on an empty result.
   Integer scan destinations reject out-of-range values; `*int` uses the host's native integer width.
@@ -144,10 +147,9 @@ or `actualCost` (TypeScript). The root equals the final cursor cost. Each parent
 already includes the work below it, so adding the entries would double count.
 Compare `EstimatedRows` with `ActualRows` in Go, `estimated_rows` with
 `actual_rows` in Rust, or `estimatedRows` with `actualRows` in TypeScript.
-Node counts are signed 64-bit integers (`bigint` in TypeScript). A zero means the
-operator produced no rows. A count of −1 means the measurement is unavailable.
-Before completion use only the cursor totals. Node costs are then zero and
-node counts are −1. [EXPLAIN (ANALYZE, VERBOSE)](../../sql/explain/) shows
+A measured zero means no rows. Unavailable counts, including those before completion,
+are `None` in Rust and −1 in Go and TypeScript. Until the cursor finishes, use only
+the cursor totals. [EXPLAIN (ANALYZE, VERBOSE)](../../sql/explain/) shows
 the same input and output rows, rejections, loops and hash join counts.
 
 Plan capture defaults to off. Repeated prepared reads can reuse a captured plan.
@@ -170,7 +172,7 @@ Each entry identifies a path and counts how often it ran. For example,
 `aggregate/packed` identifies a reduction on packed values. A query may use
 several paths, even within one scan. The other counters describe input rows,
 row tuples constructed and encoded payload bytes decoded at that stage.
-Zero is a measured zero. A value of −1 means the counter was unavailable.
+Zero is a measured zero. Unavailable counters are `None` in Rust and −1 in Go and TypeScript.
 One row can pass through several stages, so use the cursor totals for the
 number of results. Decoded bytes do not measure disk I/O.
 
@@ -229,7 +231,7 @@ be read into one of these.
 
 ## Handling constraint errors
 
-A failed statement raises an **`EngineError`** carrying a stable 5-char SQLSTATE (`.code` in TypeScript) — never
+A failed statement returns an error (`jed::Error` in Rust, `EngineError` in Go and TypeScript) carrying a stable 5-char SQLSTATE (`.code()` in Rust, `.code` in TypeScript) — never
 match on the message text, which is informational. When the failure is a constraint or type
 violation, the error also carries **structured diagnostic fields** (modeled on pgx's `PgError`) so you
 can tell _which_ constraint fired without parsing the message: `constraint_name`, `table_name`,
@@ -244,12 +246,12 @@ host attached a database under.
 Try inserting issue 1 again in the sample database. Its primary key already exists.
 
 ```rust
-// Rust — fields are `Option<String>` on the returned EngineError
-if let Err(e) = session.run("INSERT INTO issues (id) VALUES ($1)", (1_i64,)) {
+// Rust diagnostic strings are borrowed from the error.
+if let Err(e) = session.execute("INSERT INTO issues (id) VALUES ($1)", (1_i64,)) {
     if e.code() == "23505" {
         // e.g. route the failure back to the offending form field
-        eprintln!("duplicate on {:?}", e.constraint_name.as_deref()); // Some("issues_pkey")
-        eprintln!("{:?}", e.detail.as_deref()); // Some("Key (id)=(1) already exists.")
+        eprintln!("duplicate on {:?}", e.constraint_name()); // Some("issues_pkey")
+        eprintln!("{:?}", e.detail()); // Some("Key (id)=(1) already exists.")
     }
 }
 ```
@@ -356,8 +358,9 @@ The rendered error message is unchanged — these fields are additive metadata a
 
 ## The raw `Value` path is still there
 
-These ergonomic methods are **additive** — a thin, idiomatic layer over the lower-level path that
-speaks jed `Value`s directly. Rust takes `&[Value]` in `execute` and `query`. TypeScript accepts
+In Rust, pass `&[Value]` to the same methods to borrow raw parameters without cloning them.
+Read a raw value with `row[0]` or take the entire vector with `row.into_values()`.
+TypeScript accepts
 tagged values alongside native parameters and streams `Value[]` through `queryValues`. Go needs no separate method — a raw
 `jed.Value` passes straight through the same variadic `Query` / `Exec` / `QueryRow` args (mixed freely
 with native Go values), `Rows.Value(i)` reads a column back as its engine `Value`, and `Value.Scan`
@@ -380,8 +383,8 @@ high-frequency queries). Rust and Go prepared statements can be passed to the ha
 TypeScript prepared statements stay in their execution worker and retain the database, session,
 or transaction that prepared them; explicitly close them when finished.
 
-- **Rust** — `db.prepare(sql)` → `session.query_prepared(&stmt, &params)` /
-  `session.execute_prepared(&stmt, &params)` (also on `Database` and `Transaction`).
+- **Rust** — `db.prepare(sql)` → `session.query(&stmt, &params)` /
+  `session.execute(&stmt, &params)` (also on `Database` and `Transaction`).
 - **Go** — `db.Prepare(sql)` → `session.QueryPrepared(ctx, stmt, args...)` /
   `ExecPrepared` / `QueryRowPrepared` (also on `Database` and `Transaction`; the statement is safe
   to share across goroutines, each running it on its own session).
@@ -428,9 +431,10 @@ individual storage operation. Once commit work starts, cancellation cannot undo 
 turn its success into a cancellation error. Already-materialized results, including `RETURNING`
 rows from a completed write, remain readable after cancellation.
 
-Rust's `query_cancelable` and `execute_cancelable` accept a clonable `CancellationToken`; another
-thread can call `cancel()` while the query runs. A Rust `Rows` cursor yields each row as a `Result`,
-so an execution error (including `57014`) arrives as an `Err` item while you iterate.
+In Rust, create a `CancellationToken` and pass a clone in `SessionOptions::cancel` or call
+`session.set_cancellation(Some(token.clone()))`. Another thread can call `token.cancel()`.
+A cursor keeps its token even after `session.set_cancellation(None)`. Cancellation during
+iteration arrives as an `Err` item with SQLSTATE `57014`.
 
 TypeScript's `run`, `get`, `all`, `query` and `queryValues` accept `{ signal }` after the parameter array, including
 on prepared statements. Keep the signal alive while consuming rows: it also applies to later

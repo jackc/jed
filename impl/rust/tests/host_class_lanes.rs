@@ -117,10 +117,10 @@ fn host_class_lane_registration() {
         .err()
         .expect("wrong-lane typmod registers");
     assert!(
-        err.message
+        err.message()
             .contains("a decimal class takes its typmod with with_decimal_typmod"),
         "{}",
-        err.message
+        err.message()
     );
     // An integer-class type takes a stored range.
     let b = b
@@ -189,18 +189,18 @@ fn host_class_lane_values() {
             "warm",
             vec!["deg"],
             "deg",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 Ok(warm_h.float_value(a[0].as_host_float().unwrap_or_default() + 10.0))
-            }),
+            },
         ))
         .unwrap()
         .register_function(HostFunction::new(
             "bad_deg",
             vec!["deg"],
             "deg",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _a: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, _a: &[Value]| {
                 Ok(Value::host_decimal("deg", Decimal::from_i64(0)))
-            }),
+            },
         ))
         .unwrap();
     let db = Database::create_memory(MemoryOptions {
@@ -209,7 +209,7 @@ fn host_class_lane_values() {
         ..Default::default()
     })
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute(
         "CREATE TABLE t (id i32 PRIMARY KEY, f deg, g deg32, a amt, d dur, j blobj, r rdeg(1))",
         &[],

@@ -19,17 +19,19 @@ fn instrumentation() -> &'static str {
 }
 
 fn session_options() -> SessionOptions {
-    static LIMITS: std::sync::OnceLock<[i64; 3]> = std::sync::OnceLock::new();
+    static LIMITS: std::sync::OnceLock<[jed::Limit; 3]> = std::sync::OnceLock::new();
     let &[max_cost, lifetime_max_cost, max_query_memory_bytes] = LIMITS.get_or_init(|| {
         ["MAX_COST", "LIFETIME_MAX_COST", "MAX_QUERY_MEMORY_BYTES"].map(|key| {
             std::env::var(format!("JED_BENCH_{key}"))
                 .ok()
                 .filter(|v| !v.is_empty())
-                .map_or(0, |v| {
-                    v.parse()
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .expect("invalid benchmark limit")
+                .map_or(jed::Limit::Unlimited, |v| {
+                    jed::Limit::At(
+                        v.parse()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .expect("invalid benchmark limit"),
+                    )
                 })
         })
     });
@@ -79,7 +81,7 @@ fn open_scratch(data_dir: &str, synchronous: Synchronous) -> BoxResult<Box<dyn E
         },
     )
     .map_err(|e| e.to_string())?;
-    let sess = db.session(session_options());
+    let sess = db.session(session_options()).unwrap();
     Ok(Box::new(JedEngine {
         db,
         sess,
@@ -119,12 +121,16 @@ fn open_with(data_dir: &str, dataset: &str, cache_bytes: usize) -> BoxResult<Box
         OpenOptions {
             locking,
             environment: bench_environment()?,
-            cache_bytes,
+            cache_bytes: if cache_bytes == 0 {
+                jed::Limit::Default
+            } else {
+                jed::Limit::At(cache_bytes as u64)
+            },
             ..Default::default()
         },
     )
     .map_err(|e| e.to_string())?;
-    let sess = db.session(session_options());
+    let sess = db.session(session_options()).unwrap();
     Ok(Box::new(JedEngine {
         db,
         sess,
@@ -155,7 +161,7 @@ fn bench_environment() -> BoxResult<Environment> {
         "jed.bench/bench_value",
         |text: &str| -> jed::Result<Vec<u8>> {
             let n: i64 = text.parse().map_err(|_| {
-                jed::EngineError::new(
+                jed::Error::new(
                     jed::SqlState::InvalidTextRepresentation,
                     format!("invalid input syntax for type bench_value: \"{text}\""),
                 )
@@ -187,7 +193,7 @@ fn bench_environment() -> BoxResult<Environment> {
                 "bench_mix_row",
                 vec![ScalarType::Int32],
                 ScalarType::Int64,
-                Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(mix(&args[0]))),
+                |_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(mix(&args[0])),
             )
             .volatility(Volatility::Immutable),
         )
@@ -197,13 +203,13 @@ fn bench_environment() -> BoxResult<Environment> {
                 "bench_mix_session",
                 vec![ScalarType::Int32],
                 ScalarType::Int64,
-                Box::new(move |ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+                move |ctx: &mut jed::HostContext<'_>, args: &[Value]| {
                     let Value::Int(x) = args[0] else {
                         unreachable!("strict + resolved i32 arg")
                     };
                     let m = multiplier.get(ctx)?.expect("lazy multiplier");
                     Ok(Value::Int(x * *m % 1000003))
-                }),
+                },
             )
             .volatility(Volatility::Stable),
         )
@@ -245,9 +251,9 @@ fn bench_environment() -> BoxResult<Environment> {
                 "bench_value_row",
                 vec![ScalarType::Int32],
                 "bench_value",
-                Box::new(move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+                move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
                     Ok(bench_value(&value_row, &args[0]))
-                }),
+                },
             )
             .volatility(Volatility::Immutable),
         )
@@ -340,10 +346,7 @@ impl Engine for JedEngine {
     ) -> BoxResult<usize> {
         let params = bind_args(args);
         let stmt = &self.stmts[slot];
-        let mut rows = self
-            .sess
-            .query_prepared(stmt, &params)
-            .map_err(|e| e.to_string())?;
+        let mut rows = self.sess.query(stmt, &params).map_err(|e| e.to_string())?;
         let mut n = 0;
         match sum {
             None => {
@@ -380,7 +383,7 @@ impl Engine for JedEngine {
                 || stats.actual_cost != rows.cost()
                 || (matches!(instrumentation(), "plan" | "plan_paths")
                     && stats.plan.first().map(|p| (p.actual_cost, p.actual_rows))
-                        != Some((stats.actual_cost, stats.actual_rows)))
+                        != Some((stats.actual_cost, Some(stats.actual_rows as u64))))
             {
                 return Err(format!("invalid execution stats: {stats:?}").into());
             }
@@ -392,13 +395,13 @@ impl Engine for JedEngine {
         let params = bind_args(args);
         let stmt = &self.stmts[slot];
         self.sess
-            .execute_prepared(stmt, &params)
+            .execute(stmt, &params)
             .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     fn observe_int(&self, sql: &str) -> BoxResult<i64> {
-        let mut reader = self.db.session(session_options());
+        let mut reader = self.db.session(session_options()).unwrap();
         let mut rows = reader.query(sql, &[]).map_err(|e| e.to_string())?;
         match rows
             .next()
@@ -420,7 +423,7 @@ impl Engine for JedEngine {
     ) -> BoxResult<Vec<CostNode>> {
         let mut rows = self
             .sess
-            .query_prepared(&self.stmts[slot], &bind_args(args))
+            .query(&self.stmts[slot], &bind_args(args))
             .map_err(|e| e.to_string())?;
         let mut nodes = Vec::new();
         let dml = sql.starts_with("EXPLAIN (ANALYZE, VERBOSE) ");
@@ -429,7 +432,7 @@ impl Engine for JedEngine {
             if !dml {
                 continue;
             }
-            match row.as_slice() {
+            match &row[..] {
                 [
                     Value::Int(depth),
                     Value::Text(node),
@@ -477,7 +480,7 @@ impl Engine for JedEngine {
         if !stats.complete
             || session_options().capture_plan
                 && stats.plan.first().map(|p| (p.actual_cost, p.actual_rows))
-                    != Some((stats.actual_cost, stats.actual_rows))
+                    != Some((stats.actual_cost, Some(stats.actual_rows as u64)))
         {
             return Err(format!("missing or inconsistent native profile for {sql}").into());
         }
@@ -506,7 +509,8 @@ impl Engine for JedEngine {
                         p.loops,
                         p.hash_build_rows,
                         p.hash_probe_rows,
-                    ],
+                    ]
+                    .map(|n| n.map_or(-1, |n| n as i64)),
                 )
             })
             .collect())
@@ -600,11 +604,14 @@ impl Engine for JedEngine {
                 let core = core.clone();
                 let sql = sql.clone();
                 std::thread::spawn(move || -> Result<(), String> {
-                    let mut sess = core.read_session_with(session_options());
+                    let mut session = core.session(session_options()).map_err(|e| e.to_string())?;
+                    let mut sess = session
+                        .begin(jed::AccessMode::ReadOnly)
+                        .map_err(|e| e.to_string())?;
                     for args in &block {
                         reader_query(&mut sess, &sql, args, None)?;
                     }
-                    sess.close();
+                    drop(sess);
                     Ok(())
                 })
             })
@@ -622,7 +629,10 @@ impl Engine for JedEngine {
                 let core = core.clone();
                 let sql = sql.clone();
                 std::thread::spawn(move || -> Result<(String, Vec<i64>, i64), String> {
-                    let mut sess = core.read_session_with(session_options());
+                    let mut session = core.session(session_options()).map_err(|e| e.to_string())?;
+                    let mut sess = session
+                        .begin(jed::AccessMode::ReadOnly)
+                        .map_err(|e| e.to_string())?;
                     let mut sum = Checksum::new();
                     let mut elapsed = Vec::with_capacity(block.len());
                     let mut rows = 0i64;
@@ -637,7 +647,7 @@ impl Engine for JedEngine {
                             return Err(format!("expected {exp} rows per iteration, got {n}"));
                         }
                     }
-                    sess.close();
+                    drop(sess);
                     Ok((sum.hex(), elapsed, rows))
                 })
             })
@@ -667,7 +677,7 @@ impl Engine for JedEngine {
 // host session API has no prepared-statement form; benchmarks.md §8.1), folding rows into
 // sum when measuring.
 fn reader_query(
-    sess: &mut Session,
+    sess: &mut jed::Transaction,
     sql: &str,
     args: &[Arg],
     sum: Option<&mut Checksum>,

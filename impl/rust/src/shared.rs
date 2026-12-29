@@ -94,6 +94,7 @@ thread_local! {
 use crate::api::{PreparedStatement, Rows, Transaction};
 use crate::ast::Statement;
 use crate::cancel::CancellationToken;
+#[cfg(any(test, feature = "tooling"))]
 use crate::catalog::{CompositeType, Table};
 use crate::coordinator::FileCoordinator;
 use crate::error::{EngineError, Result, SqlState};
@@ -239,9 +240,9 @@ pub struct AttachSource {
     /// The file path, when `file` is true.
     path: Option<std::path::PathBuf>,
     locking: Locking,
-    file_lock_timeout_ms: u64,
+    file_lock_timeout: std::time::Duration,
     /// The in-memory attachment's committed-storage limit (memory.md §8.1); `<= 0` is unlimited.
-    max_storage_bytes: i64,
+    max_storage_bytes: crate::Limit,
     /// The credential of an encrypted file attachment (spec/design/encryption.md §5).
     credential: Option<crate::crypto::Credential>,
 }
@@ -253,8 +254,8 @@ impl AttachSource {
             file: false,
             path: None,
             locking: Locking::Auto,
-            file_lock_timeout_ms: crate::file::DEFAULT_FILE_LOCK_TIMEOUT_MS,
-            max_storage_bytes: 0,
+            file_lock_timeout: crate::file::DEFAULT_FILE_LOCK_TIMEOUT,
+            max_storage_bytes: crate::Limit::Default,
             credential: None,
         }
     }
@@ -269,8 +270,8 @@ impl AttachSource {
             file: true,
             path: Some(path.as_ref().to_path_buf()),
             locking: Locking::Auto,
-            file_lock_timeout_ms: crate::file::DEFAULT_FILE_LOCK_TIMEOUT_MS,
-            max_storage_bytes: 0,
+            file_lock_timeout: crate::file::DEFAULT_FILE_LOCK_TIMEOUT,
+            max_storage_bytes: crate::Limit::Default,
             credential: None,
         }
     }
@@ -282,15 +283,15 @@ impl AttachSource {
     }
 
     /// Override the attach/join deadline in milliseconds (`0` = one immediate attempt).
-    pub fn file_lock_timeout_ms(mut self, timeout_ms: u64) -> AttachSource {
-        self.file_lock_timeout_ms = timeout_ms;
+    pub fn file_lock_timeout(mut self, timeout: std::time::Duration) -> AttachSource {
+        self.file_lock_timeout = timeout;
         self
     }
 
     /// Limit the attachment's committed storage to `bytes` (spec/design/memory.md §8.1): an in-memory
     /// attachment's page high-water (§8.2), a file attachment's live pages (§8.7). Zero or negative is
     /// unlimited.
-    pub fn max_storage_bytes(mut self, bytes: i64) -> AttachSource {
+    pub fn max_storage_bytes(mut self, bytes: crate::Limit) -> AttachSource {
         self.max_storage_bytes = bytes;
         self
     }
@@ -500,7 +501,7 @@ pub(crate) fn cap_flush(paging: &crate::paging::SharedPaging) -> Result<()> {
             SqlState::IoError,
             format!(
                 "a deferred durability flush failed; reopen the database: {}",
-                e.message
+                e.message()
             ),
         ));
     }
@@ -2668,7 +2669,7 @@ impl Shared {
                 SqlState::IoError,
                 format!(
                     "a deferred durability flush failed; reopen the database: {}",
-                    e.message
+                    e.message()
                 ),
             ));
         }
@@ -3612,12 +3613,7 @@ impl Shared {
     /// path remains the persistence identity; the independent spill directory is scratch backing.
     /// The published snapshot's stores already own the shared paging context; installing it as this
     /// session's write pager would bypass the core's page-accounting owner.
-    fn session_engine(&self, snap: &Snapshot, opts: SessionOptions) -> Engine {
-        let explicit_work_mem = opts.work_mem != 0;
-        let mut session = SessionState::with_options(opts, self.env.clone());
-        if !explicit_work_mem {
-            session.work_mem = self.work_mem;
-        }
+    fn session_engine(&self, snap: &Snapshot, session: SessionState) -> Engine {
         let mut engine = Engine::from_snapshot_with_session(snap.clone(), session);
         let facts = self.facts.read().expect("facts lock not poisoned");
         engine.page_size = facts.page_size;
@@ -4025,6 +4021,7 @@ impl Database {
     /// `MemoryBlockStore`, demand-paged like a file (one read path).
     ///
     /// The image's collation references resolve against `environment`, which becomes the handle's.
+    #[cfg(any(test, feature = "tooling"))]
     pub fn from_image(
         image: &[u8],
         environment: crate::environment::Environment,
@@ -4040,6 +4037,7 @@ impl Database {
     /// meta slots. Pins the committed snapshot (lock-free, never blocking a writer) and serializes it
     /// at `page_size` — the shared-core analogue of `Engine::to_image`, used by the byte-level golden
     /// round-trip tests (CLAUDE.md §8) and by hosts that snapshot an in-memory database to bytes.
+    #[cfg(any(test, feature = "tooling"))]
     pub fn to_image(&self, page_size: u32, txid: u64) -> Result<Vec<u8>> {
         let snap = self.0.pin();
         snap.to_image(page_size, txid)
@@ -4055,7 +4053,7 @@ impl Database {
     pub fn deserialize(bytes: &[u8], opts: crate::file::DeserializeOptions) -> Result<Database> {
         let engine = match Engine::from_image_in(bytes, &opts.environment) {
             Ok(engine) => engine,
-            Err(e) if e.state == SqlState::CredentialRequired => {
+            Err(e) if e.state() == SqlState::CredentialRequired => {
                 return Err(credential_without_file());
             }
             Err(e) => return Err(e),
@@ -4065,7 +4063,7 @@ impl Database {
             .lock()
             .expect("storage lock not poisoned")
             .budget
-            .limit = opts.max_storage_bytes;
+            .limit = opts.max_storage_bytes.budget("max_storage_bytes")?;
         Ok(db)
     }
 
@@ -4136,6 +4134,7 @@ impl Database {
     /// introspection.md). This is the `#[doc(hidden)]` `tooling` accessor the in-repo CLI / white-box
     /// tests reach for, the same seam as [`table`](Database::table).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn table_names(&self) -> Vec<String> {
         let snap = self.0.pin();
         snap.table_names()
@@ -4146,6 +4145,7 @@ impl Database {
     /// The [`Table`] type is part of the doc-hidden `tooling` introspection seam, not the embedding
     /// API — SQL is the introspection surface (`jed_columns`, introspection.md); white-box tests / the
     /// CLI reach the catalog detail through `tooling::Table`.
+    #[cfg(any(test, feature = "tooling"))]
     pub fn table(&self, name: &str) -> Option<Table> {
         let snap = self.0.pin();
         snap.table(name).cloned()
@@ -4154,6 +4154,7 @@ impl Database {
     /// The definition of composite type `name` (exact name) in the latest committed snapshot,
     /// or `None`. Like [`table`](Database::table), the [`CompositeType`] return is the doc-hidden
     /// `tooling` introspection seam, not the embedding API.
+    #[cfg(any(test, feature = "tooling"))]
     pub fn composite_type(&self, name: &str) -> Option<CompositeType> {
         let snap = self.0.pin();
         snap.composite_type(name).cloned()
@@ -4162,6 +4163,7 @@ impl Database {
     /// The on-disk transaction id (commit counter) of the latest committed snapshot — the value
     /// written into the meta slot (spec/fileformat/format.md). Equal to [`version`](Database::version);
     /// the on-disk-format name for the same monotonic counter.
+    #[cfg(any(test, feature = "tooling"))]
     pub fn txid(&self) -> u64 {
         self.version()
     }
@@ -4285,7 +4287,8 @@ impl Database {
     /// (spec/design/memory.md §8.1); zero or negative is unlimited. Shared by every session on the
     /// handle and checked at each later commit: an in-memory database's page high-water (§8.2), a
     /// file-backed database's live pages (§8.7). A name that is not attached is `42704`.
-    pub fn set_max_storage_bytes(&self, name: &str, bytes: i64) -> Result<()> {
+    pub fn set_max_storage_bytes(&self, name: &str, limit: crate::Limit) -> Result<()> {
+        let bytes = limit.budget("max_storage_bytes")?;
         self.0.with_storage(name, |st| {
             st.budget.limit = bytes;
             Ok(())
@@ -4659,11 +4662,12 @@ impl Database {
     /// (re-election, README.md §6.5) — it never becomes the owner, whatever `opts.ownership` says.
     /// `opts.credential` unlocks an encrypted database here and is also sent in every connection's
     /// `hello`, for a serving end that must own the database (README.md §3.1).
-    /// An open that cannot reach the database in `opts.file_lock_timeout_ms` fails `08006` with the
+    /// An open that cannot reach the database in `crate::limit::millis(opts.file_lock_timeout)?` fails `08006` with the
     /// command's standard error; an error the remote side reports (`58P01`, `0A000`, …) is returned
     /// as is. Unix only.
     #[cfg(unix)]
     pub fn open_remote(command: Vec<String>, name: &str, opts: OpenOptions) -> Result<Database> {
+        opts.validate()?;
         handoff::open_remote(
             crate::pageservice::remote::RemoteLockHost::new(command),
             name,
@@ -4681,6 +4685,7 @@ impl Database {
         name: &str,
         opts: OpenOptions,
     ) -> Result<Database> {
+        opts.validate()?;
         handoff::open_remote(
             crate::pageservice::remote::RemoteLockHost::with_dialer(
                 crate::pageservice::remote::in_process_dialer(path.to_path_buf(), read_only),
@@ -4713,6 +4718,7 @@ impl Database {
     /// the page-service benchmark's no-read-ahead baseline.
     #[cfg(unix)]
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn set_page_client_read_ahead_for_testing(enabled: bool) {
         crate::pageservice::client::READ_AHEAD_DISABLED
             .store(!enabled, std::sync::atomic::Ordering::Relaxed);
@@ -4731,6 +4737,7 @@ impl Database {
     /// (spec/pageservice/README.md §6.4). Test-only; no effect on a handle that is not a
     /// page-service owner.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn hang_up_next_page_service_ack_for_testing(&self) {
         #[cfg(unix)]
         if let Some(owner) = self.0.service_owner() {
@@ -4743,6 +4750,7 @@ impl Database {
     /// next owner — itself, when it is the only other process (spec/pageservice/README.md §6.5).
     /// Test-only; no effect on a handle that is not a page-service owner.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn crash_before_next_page_service_ack_for_testing(&self) {
         #[cfg(unix)]
         if let Some(owner) = self.0.service_owner() {
@@ -4753,6 +4761,7 @@ impl Database {
     /// This handle's page-service role: `"owner"`, `"client"`, or `"none"` (not under the page
     /// service, or between roles). Test-only (spec/pageservice/README.md §6.5).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn page_service_role_for_testing(&self) -> &'static str {
         #[cfg(unix)]
         if let Some(role) = self.0.current_role() {
@@ -4828,7 +4837,7 @@ impl Database {
             .lock()
             .expect("storage lock not poisoned")
             .budget
-            .limit = opts.max_storage_bytes;
+            .limit = opts.max_storage_bytes.budget("max_storage_bytes")?;
         Ok(db)
     }
 
@@ -4852,6 +4861,7 @@ impl Database {
             kdf,
             open,
         } = opts;
+        open.validate()?;
         if open.read_only {
             return Err(EngineError::new(
                 SqlState::InvalidParameterValue,
@@ -4863,7 +4873,8 @@ impl Database {
         let locking = crate::coordinator::resolve_mode(open.locking)?;
         // The handle's environment (environment.md), shared into every minted session.
         let env = open.environment.clone();
-        let mut coordinator = FileCoordinator::create(path, locking, open.file_lock_timeout_ms)?;
+        let mut coordinator =
+            FileCoordinator::create(path, locking, crate::limit::millis(open.file_lock_timeout)?)?;
         let canonical = coordinator
             .as_ref()
             .map_or(path, FileCoordinator::path)
@@ -4882,7 +4893,7 @@ impl Database {
                     kdf,
                     environment: &env,
                 }),
-            open.cache_bytes,
+            open.cache_capacity()?,
         )?;
         engine.set_environment(env.clone());
         if open.scratch_encryption == crate::file::ScratchEncryption::On {
@@ -4892,9 +4903,7 @@ impl Database {
                 .map(|host| crate::file::seal_scratch(host, true, &env));
         }
         // `0` means the default budget, as for open (api.md §2.1).
-        if open.work_mem != 0 {
-            engine.session.work_mem = open.work_mem;
-        }
+        engine.session.work_mem = open.work_budget()?;
         if coordinator.as_ref().is_some_and(FileCoordinator::serving) {
             // The creator took presence EX: it is the owner and serves, whatever its ownership
             // preference (README.md §6.1). The handle keeps the path claim through its roles.
@@ -4904,7 +4913,7 @@ impl Database {
                 .lock()
                 .expect("storage lock not poisoned")
                 .budget
-                .limit = open.max_storage_bytes;
+                .limit = open.max_storage_bytes.budget("max_storage_bytes")?;
             // A creator that later yields reconnects as a page client with these settings (its
             // credential included).
             let open_opts = OpenOptions {
@@ -4917,10 +4926,10 @@ impl Database {
         let db = Database::from_engine_coordinated(engine, coordinator);
         {
             let mut storage = db.0.storage.lock().expect("storage lock not poisoned");
-            storage.budget.limit = open.max_storage_bytes;
+            storage.budget.limit = open.max_storage_bytes.budget("max_storage_bytes")?;
             storage.set_synchronous(
                 open.synchronous == crate::file::Synchronous::Off,
-                open.flush_interval_ms,
+                crate::limit::optional_ms(open.flush_interval)?,
                 &db.0.env,
             );
         }
@@ -4936,14 +4945,19 @@ impl Database {
     /// (the buffer-pool budget, read-only mode, work-mem). (The shared-core analogue of
     /// [`Engine::open_with_options`].)
     pub fn open_with_options<P: AsRef<Path>>(path: P, opts: OpenOptions) -> Result<Database> {
+        opts.validate()?;
         let locking = crate::coordinator::resolve_mode(opts.locking)?;
         if locking == Locking::Auto {
             return open_service(path.as_ref(), opts);
         }
-        let max_storage_bytes = opts.max_storage_bytes;
+        let max_storage_bytes = opts.max_storage_bytes.budget("max_storage_bytes")?;
         let relaxed = opts.synchronous == crate::file::Synchronous::Off;
-        let flush_interval_ms = opts.flush_interval_ms;
-        let coordinator = FileCoordinator::open(path.as_ref(), locking, opts.file_lock_timeout_ms)?;
+        let flush_interval_ms = crate::limit::optional_ms(opts.flush_interval)?;
+        let coordinator = FileCoordinator::open(
+            path.as_ref(),
+            locking,
+            crate::limit::millis(opts.file_lock_timeout)?,
+        )?;
         let canonical = coordinator
             .as_ref()
             .map_or(path.as_ref(), FileCoordinator::path);
@@ -4973,6 +4987,7 @@ impl Database {
 
     /// The committed version currently published (the monotonic commit counter, transactions.md
     /// §8). Advances by 1 on every `WriteHandle::commit`.
+    #[cfg(any(test, feature = "tooling"))]
     pub fn version(&self) -> u64 {
         self.0.committed_version()
     }
@@ -4980,6 +4995,7 @@ impl Database {
     /// The oldest still-live snapshot version (transactions.md §8) — the Phase-6 reclamation
     /// watermark. With live readers it is the minimum version any of them pinned; with none it is
     /// the committed version (nothing older is reachable).
+    #[cfg(any(test, feature = "tooling"))]
     pub fn oldest_live_txid(&self) -> u64 {
         let committed = self.version();
         let live = self.0.live.lock().expect("live lock not poisoned");
@@ -4998,6 +5014,8 @@ impl Database {
     /// codes as opening `main` (`58P01`/`58P02`/`XX001`/…). Publishing the new root is atomic under the
     /// writer gate.
     pub fn attach(&self, name: &str, source: AttachSource, read_only: bool) -> Result<()> {
+        source.max_storage_bytes.budget("max_storage_bytes")?;
+        crate::limit::millis(source.file_lock_timeout)?;
         let lname = name.to_string();
         if lname.is_empty() {
             return Err(EngineError::new(
@@ -5048,8 +5066,12 @@ impl Database {
             && service.is_none()
         {
             let path = source.path.as_ref().expect("a file source carries a path");
-            let coordinator =
-                FileCoordinator::open(path, locking, source.file_lock_timeout_ms)?.map(Arc::new);
+            let coordinator = FileCoordinator::open(
+                path,
+                locking,
+                crate::limit::millis(source.file_lock_timeout)?,
+            )?
+            .map(Arc::new);
             let canonical = coordinator
                 .as_ref()
                 .map_or(path.as_path(), |coordinator| coordinator.path());
@@ -5108,7 +5130,7 @@ impl Database {
                 free_chain: engine.free_chain.clone(),
                 incr: engine.incr.clone(),
                 budget: StorageBudget {
-                    limit: source.max_storage_bytes,
+                    limit: source.max_storage_bytes.budget("max_storage_bytes")?,
                     ..StorageBudget::default()
                 },
                 adopted_txid: None,
@@ -5179,7 +5201,7 @@ impl Database {
                 ),
                 (None, None) => {
                     let mut storage = Storage::new_temp(self.0.page_size());
-                    storage.budget.limit = source.max_storage_bytes;
+                    storage.budget.limit = source.max_storage_bytes.budget("max_storage_bytes")?;
                     let mut empty = Snapshot::with_environment(self.0.env.clone());
                     empty.set_store_paging(storage.paging().clone());
                     (Some(storage), empty, None, None, std::path::PathBuf::new())
@@ -5308,74 +5330,29 @@ impl Database {
         result
     }
 
-    /// Open a **READ ONLY** session over a consistent snapshot (spec/design/session.md §2.4,
-    /// transactions.md §10). Pins the committed root now and registers the version in the live set;
-    /// the session serves reads from that snapshot for its life — lock-free, never blocked by and
-    /// never blocking a writer — and `close`/`Drop` deregisters. A write through it is `25006`.
-    /// (The old `SharedDb::read()` → `ReadHandle`.)
+    /// Pin a reader for the concurrency harness.
+    #[cfg(any(test, feature = "tooling"))]
+    #[doc(hidden)]
     pub fn read_session(&self) -> Session {
-        self.read_session_with(SessionOptions::default())
+        self.session_with_access(SessionOptions::default(), true)
+            .unwrap()
     }
 
-    /// Open a pinned [read session](Self::read_session) with the supplied options.
-    pub fn read_session_with(&self, opts: SessionOptions) -> Session {
-        self.session_with_access(opts, true)
-    }
-
-    /// Open a **READ WRITE** session with an eager open write block (spec/design/session.md §2.4 —
-    /// the BEGIN READ WRITE eager-gate form, transactions.md §10). **Blocks** until no other writer
-    /// is active (CLAUDE.md §3 — single writer), then captures the committed snapshot as a private
-    /// working set. Statements run against the working set with full transaction semantics
-    /// (read-your-writes, failed-block poisoning); `commit` publishes it, `rollback`/`close`/`Drop`
-    /// discards it and releases the gate. (The old `SharedDb::write()` → `WriteHandle`.)
+    /// Open a writer for the concurrency harness.
+    #[cfg(any(test, feature = "tooling"))]
+    #[doc(hidden)]
     pub fn write_session(&self) -> Session {
-        self.write_session_with(SessionOptions::default())
+        let mut s = self.session(SessionOptions::default()).unwrap();
+        s.begin_block(Some(true)).expect("harness writer");
+        s
     }
 
-    /// Open an eager [write session](Self::write_session) with the supplied options.
-    pub fn write_session_with(&self, opts: SessionOptions) -> Session {
-        if self.0.read_only() {
-            // A read-only file has no writer (api.md §2.1); a "write" session degrades to a pinned
-            // read-only one — a write through it is `25006`, mirroring PostgreSQL hot standby.
-            return self.read_session_with(opts);
-        }
-        let acquired = self.0.acquire_writer(opts.lock_timeout_ms).and_then(|()| {
-            if opts.commit_durability != crate::CommitDurability::Local {
-                return Ok(());
-            }
-            // A `local` commit a relaxed page client could not confirm is refused up front.
-            self.0
-                .check_local_commit()
-                .inspect_err(|_| self.0.release_writer())
-        });
-        if let Err(error) = acquired {
-            let mut session = self.read_session_with(opts);
-            session.pending_error = Some(error);
-            return session;
-        }
-        let (base, attached) = self.0.pin_roots();
-        let base_version = base.txid;
-        let mut engine = self.0.session_engine(&base, opts);
-        engine.core = Some(self.0.clone()); // route to the attachment registry (§5)
-        engine.attached_committed = self.0.writer_view(attached); // the attached roots together (§5)
-        engine
-            .begin_tx(Some(true))
-            .expect("a fresh handle has no open transaction");
-        Session {
-            shared: self.0.clone(),
-            engine,
-            access: Access::ReadWrite,
-            gate_held: true,
-            commit_waits: Vec::new(),
-            pinned: None,
-            pin_gen: 0,
-            pin_atts: attach::AttachPins::default(),
-            role_gen: self.0.writer_gen(),
-            base_version,
-            pending_error: None,
-            refresh_on_next_read: false,
-            plan_epoch: self.0.plan_epoch_now(),
-        }
+    /// Begin a transaction that owns a fresh session. A write transaction
+    /// acquires the writer gate here. Dropping the guard rolls back.
+    pub fn begin(&self, mode: crate::AccessMode) -> Result<Transaction<'static>> {
+        let mut session = self.session(SessionOptions::default())?;
+        session.begin_block(Some(mode == crate::AccessMode::ReadWrite))?;
+        Ok(Transaction::own(session))
     }
 
     /// Mint an **additional configured** session over this database (spec/design/session.md
@@ -5385,11 +5362,12 @@ impl Database {
     /// gate per statement, publishes, and releases it; `BEGIN`/`COMMIT`/`ROLLBACK` open and end an
     /// explicit block. (The old `Engine::session(opts)` swap → an independent owns-its-`Engine`
     /// session.)
-    pub fn session(&self, opts: SessionOptions) -> Session {
+    pub fn session(&self, opts: SessionOptions) -> Result<Session> {
         self.session_with_access(opts, self.0.read_only())
     }
 
-    fn session_with_access(&self, opts: SessionOptions, read_only: bool) -> Session {
+    fn session_with_access(&self, opts: SessionOptions, read_only: bool) -> Result<Session> {
+        let state = SessionState::with_options(opts, self.0.env.clone(), self.0.work_mem)?;
         // A read-only file-backed core mints read-only sessions (a write is `25006`); it pins the
         // committed version in the watermark ATOMICALLY like a read session (§8). A writable core mints
         // the autocommit lazy-gate session — no persistent pin (each autocommit read pins per statement).
@@ -5417,7 +5395,7 @@ impl Database {
                 attach::AttachPins::default(),
             )
         };
-        let mut engine = self.0.session_engine(&snap, opts);
+        let mut engine = self.0.session_engine(&snap, state);
         engine.core = Some(self.0.clone()); // route to the attachment registry (§5)
         engine.attached_committed = attached; // pin the attached roots together (§5)
         if pinned.is_some() {
@@ -5426,7 +5404,7 @@ impl Database {
             // catches direct writes).
             engine.read_only = true;
         }
-        Session {
+        Ok(Session {
             shared: self.0.clone(),
             engine,
             access,
@@ -5437,10 +5415,9 @@ impl Database {
             pin_atts,
             role_gen: generation,
             base_version: version,
-            pending_error: None,
             refresh_on_next_read: access == Access::ReadOnly && self.0.has_shared_coordinator(),
             plan_epoch: self.0.plan_epoch_now(),
-        }
+        })
     }
 }
 
@@ -5507,8 +5484,6 @@ pub struct Session {
     /// The committed version the current working set / pin is based on; the published version is
     /// `base_version + 1` (the monotonic commit counter, transactions.md §8).
     base_version: u64,
-    /// Deferred host error for infallible eager-session constructors (notably `write_session`).
-    pending_error: Option<EngineError>,
     /// A stable read session refreshes once, immediately before its first observable statement.
     refresh_on_next_read: bool,
     /// Last foreign-refresh epoch observed by this session's prepared-plan cache.
@@ -5528,46 +5503,58 @@ impl Session {
         &self.engine
     }
 
-    /// Run a (possibly mutating) statement on this session, binding `$N` params (spec/design/api.md
-    /// §5). Routes by the session's state (read-only / open block / autocommit) with the lazy-gate
-    /// lifecycle (§2.4).
-    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
-        crate::api::drain_affected(self.query(sql, params)?)
+    /// Run SQL or a prepared statement. The returned cursor captures the
+    /// snapshot and cancellation token and can outlive the session.
+    pub fn query(
+        &mut self,
+        sql: impl crate::Statement,
+        params: impl crate::Params,
+    ) -> Result<Rows> {
+        self.statement(sql, params, false)
     }
 
-    /// Run a **query** on this session, returning a row cursor. A single-table no-blocking-operator
-    /// read is served by a **lazy streaming** cursor (spec/design/streaming.md §4, S3); a blocking
-    /// read (`ORDER BY`/`DISTINCT`/aggregate/window/join) by a **lazy buffered** cursor (S4) that
-    /// buffers its input but yields the output one row at a time. The read is routed first (an
-    /// autocommit read re-pins the latest committed, PG-faithful), then the lazy cursor runs over the
-    /// pinned snapshot — bounded peak output memory, early-exit — and its snapshot version is
-    /// registered in the reader-liveness watermark (streaming.md §5), released when the cursor is
-    /// closed or dropped. A top-level set operation / pure-query `WITH` is served by a **lazy deferred**
-    /// cursor (streaming.md §7) that defers the whole run to the first pull and yields the result one
-    /// row at a time; a data-modifying `WITH` (a write) still falls back to the materialized `dispatch`
-    /// path.
-    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Rows> {
-        if let Some(error) = &self.pending_error {
-            return Err(error.clone());
+    fn check_cancel(&self) -> Result<()> {
+        if let Some(token) = &self.engine.session.cancel {
+            token
+                .check()
+                .map_err(|e| self.engine.poison_on_lane_err(e))?;
         }
-        // A parse error (42601 / the 54000 input-size limit) is a statement error: inside an open
-        // block it aborts the block like an execution error (transactions.md §6 — PostgreSQL aborts
-        // on ANY error).
-        let ast = self
-            .engine
-            .parse(sql)
-            .map_err(|e| self.engine.poison_on_lane_err(e))?;
-        self.query_ast(ast, params)
+        Ok(())
     }
 
-    /// Route an already-parsed query AST through the session's lazy lanes — the autocommit re-pin,
-    /// the streaming / buffered / deferred cursors, and the reader-liveness watermark pin — falling
-    /// back to the materialized `dispatch` for a shape no lazy lane covers (a write, a data-modifying
-    /// `WITH`). Shared by [`query`](Session::query) (parse-then-route) and
-    /// [`query_prepared`](Session::query_prepared) (route the prepared AST), so a prepared query
-    /// streams and pins its snapshot exactly like an ad-hoc one.
-    fn query_ast(&mut self, ast: Statement, params: &[Value]) -> Result<Rows> {
-        self.query_ast_cached(&ast, params, None, None)
+    pub(crate) fn statement(
+        &mut self,
+        sql: impl crate::Statement,
+        params: impl crate::Params,
+        guarded: bool,
+    ) -> Result<Rows> {
+        use crate::ergonomic::StatementRef;
+        self.check_cancel()?;
+        params.with_values(|values| {
+            let parsed;
+            let (ast, cache, insert) = match sql.statement() {
+                StatementRef::Sql(text) => {
+                    parsed = self
+                        .engine
+                        .parse(text)
+                        .map_err(|e| self.engine.poison_on_lane_err(e))?;
+                    (&parsed, None, None)
+                }
+                StatementRef::Prepared(stmt) => {
+                    (stmt.ast(), Some(stmt.cache()), Some(stmt.insert_cache()))
+                }
+            };
+            if guarded && matches!(ast, Statement::Commit | Statement::Rollback) {
+                self.engine.fail_open_block();
+                return Err(crate::api::invalid_transaction_termination());
+            }
+            self.query_ast_cached(ast, values, cache, insert)
+        })
+    }
+
+    /// Set the token captured by subsequent executions. Pass `None` to disarm.
+    pub fn set_cancellation(&mut self, token: Option<CancellationToken>) {
+        self.engine.session.cancel = token;
     }
 
     /// [`query_ast`](Session::query_ast) with an optional prepared-statement plan cache: a scan-shaped
@@ -5594,9 +5581,6 @@ impl Session {
         cache: Option<&PreparedCache>,
         insert_cache: Option<&RefCell<Option<CachedInsert>>>,
     ) -> Result<Rows> {
-        if let Some(error) = &self.pending_error {
-            return Err(error.clone());
-        }
         if !matches!(ast, Statement::Rollback) {
             self.stale_role()?;
         }
@@ -5734,46 +5718,6 @@ impl Session {
         Ok(())
     }
 
-    /// Run a (possibly mutating) statement under a [`CancellationToken`] (spec/design/api.md §11.4):
-    /// arm `cancel` on this session for the statement's duration so a flipped token (from any thread)
-    /// aborts it with `57014 query_canceled` at the next execution checkpoint — not only at the
-    /// boundary. The cheap boundary poll fires before any work; the in-statement meter checkpoint does the
-    /// rest. The previous token (if a caller nested arming) is restored on return.
-    pub fn execute_cancelable(
-        &mut self,
-        sql: &str,
-        params: &[Value],
-        cancel: &CancellationToken,
-    ) -> Result<u64> {
-        self.armed(cancel, |s| s.execute(sql, params))
-    }
-
-    /// Run a **query** under a [`CancellationToken`] (spec/design/api.md §11.4) — the query sibling of
-    /// [`execute_cancelable`](Session::execute_cancelable).
-    pub fn query_cancelable(
-        &mut self,
-        sql: &str,
-        params: &[Value],
-        cancel: &CancellationToken,
-    ) -> Result<Rows> {
-        self.armed(cancel, |s| s.query(sql, params))
-    }
-
-    /// Arm `cancel` on the session, run `f`, then restore the prior token. The `replace` ends the
-    /// borrow of `session.cancel` before `f(self)` runs, so `f` reborrows the session freely; the
-    /// restore runs on both the `Ok` and `Err` paths (a panic poisons the session regardless).
-    fn armed<R>(
-        &mut self,
-        cancel: &CancellationToken,
-        f: impl FnOnce(&mut Session) -> Result<R>,
-    ) -> Result<R> {
-        cancel.check()?;
-        let prev = self.engine.session.cancel.replace(cancel.clone());
-        let r = f(self);
-        self.engine.session.cancel = prev;
-        r
-    }
-
     /// The lazy-gate dispatch (spec/design/session.md §2.4). A read-only session rejects writes
     /// (`25006`) and reads its pin; `BEGIN`/`COMMIT`/`ROLLBACK` open/end an explicit block (eager
     /// gate for a writable block); a statement inside an open block runs against the working set; an
@@ -5850,6 +5794,11 @@ impl Session {
         if self.engine.in_transaction() {
             return self.engine.begin_tx(writable);
         }
+        self.check_cancel()?;
+        if self.access == Access::ReadOnly {
+            self.refresh_initial_read()?;
+            return self.engine.begin_tx(writable);
+        }
         let rw = writable.unwrap_or(true);
         if rw {
             self.shared
@@ -5919,7 +5868,9 @@ impl Session {
         } else {
             self.engine.rollback_tx()
         };
-        self.finish_block();
+        if self.access != Access::ReadOnly {
+            self.finish_block();
+        }
         self.deliver_commit_events();
         self.commit_wait(result)
     }
@@ -6180,6 +6131,13 @@ impl Session {
     /// block this is a lenient no-op (PostgreSQL). The session stays usable (autocommit) afterward.
     pub fn commit(&mut self) -> Result<()> {
         if self.engine.in_transaction() {
+            if self.engine.tx_failed() {
+                self.rollback()?;
+                return Err(EngineError::new(
+                    SqlState::InFailedSqlTransaction,
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                ));
+            }
             self.end_block(true)?;
         }
         Ok(())
@@ -6200,66 +6158,32 @@ impl Session {
     pub fn close(&mut self) {
         if self.engine.in_transaction() {
             let _ = self.end_block(false);
-        } else {
-            self.finish_block();
         }
+        self.finish_block();
         // Drop the session's reference. A streaming cursor can still own the original store.
         self.engine.session.bindings = Default::default();
     }
 
-    /// Open an explicit transaction block on this session (spec/design/session.md §2.2 — the host-API
-    /// spelling of SQL `BEGIN`). `writable` true is READ WRITE (eager gate, the BEGIN READ WRITE
-    /// form); false is READ ONLY (pins + registers in the watermark, no gate). Statements then run on
-    /// the session until `commit`/`rollback`. A nested `begin` (a block is already open) is `25001`.
-    pub fn begin(&mut self, writable: bool) -> Result<()> {
-        self.begin_block(Some(writable)).map(|_| ())
+    /// Start a transaction borrowing this session. Drop rolls it back.
+    pub fn begin(&mut self, mode: crate::AccessMode) -> Result<Transaction<'_>> {
+        self.begin_block(Some(mode == crate::AccessMode::ReadWrite))?;
+        Ok(Transaction::borrow(self))
     }
 
-    /// Run `f` in a READ ONLY transaction on this session (bbolt-style auto-commit/rollback, §2.2).
+    /// Run a closure with a stable read-only snapshot.
     pub fn view<R>(&mut self, f: impl FnOnce(&mut Transaction) -> Result<R>) -> Result<R> {
-        self.with_block(Some(false), f)
+        let mut tx = self.begin(crate::AccessMode::ReadOnly)?;
+        let value = f(&mut tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
-    /// Run `f` in a READ WRITE transaction on this session (bbolt-style auto-commit/rollback, §2.2):
-    /// the block is opened (eager gate), `f` runs, and the session commits on success / rolls back on
-    /// error — publishing through the shared core.
+    /// Commit on success and roll back on error or panic.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Transaction) -> Result<R>) -> Result<R> {
-        self.with_block(Some(true), f)
-    }
-
-    fn with_block<R>(
-        &mut self,
-        writable: Option<bool>,
-        f: impl FnOnce(&mut Transaction) -> Result<R>,
-    ) -> Result<R> {
-        self.begin_block(writable)?;
-        // A scoped handle: this session ends the block (publishing through the shared core / releasing
-        // the gate), so the handle's own commit/rollback — and SQL COMMIT/ROLLBACK through it — are
-        // 2D000 (api.md §2.2): the closure's writes are never discarded by ending the block early.
-        let r = {
-            let mut tx = Transaction::borrow(&mut self.engine);
-            f(&mut tx)
-        };
-        match r {
-            Ok(_) if self.engine.tx_failed() => {
-                // The closure swallowed a statement error: the block is failed, so "commit" would be
-                // a silent ROLLBACK (transactions.md §6). A closure API reports that — its writes
-                // are never discarded behind an Ok return.
-                let _ = self.end_block(false);
-                Err(EngineError::new(
-                    SqlState::InFailedSqlTransaction,
-                    "current transaction is aborted, commands ignored until end of transaction block",
-                ))
-            }
-            Ok(v) => {
-                self.end_block(true)?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = self.end_block(false);
-                Err(e)
-            }
-        }
+        let mut tx = self.begin(crate::AccessMode::ReadWrite)?;
+        let value = f(&mut tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Run a multi-statement `sql` **script** on this session (spec/design/session.md §4.2): split
@@ -6268,6 +6192,7 @@ impl Session {
     /// published through the shared core); when it is `Open` the run joins that transaction. In-script
     /// transaction control is `0A000`.
     pub fn execute_script(&mut self, sql: &str) -> Result<ScriptSummary> {
+        self.check_cancel()?;
         let owns_wrapper = !self.engine.in_transaction();
         if !owns_wrapper {
             self.stale_role()?;
@@ -6306,6 +6231,7 @@ impl Session {
     /// introspection.md). This is the `#[doc(hidden)]` `tooling` accessor the in-repo CLI / white-box
     /// tests reach for, the same seam as [`table`](Session::table).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn table_names(&self) -> Vec<String> {
         self.engine.table_names()
     }
@@ -6314,6 +6240,7 @@ impl Session {
     /// temp → the session's main snapshot (temp-tables.md §3) — or `None`. The [`Table`]
     /// type is the doc-hidden `tooling` introspection seam, not the embedding API (see
     /// [`Database::table`]).
+    #[cfg(any(test, feature = "tooling"))]
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.engine.table(name)
     }
@@ -6321,6 +6248,7 @@ impl Session {
     /// The definition of composite type `name` (exact name) as this session sees it, or `None`.
     /// The [`CompositeType`] return is the doc-hidden `tooling` introspection seam (see
     /// [`Database::composite_type`]).
+    #[cfg(any(test, feature = "tooling"))]
     pub fn composite_type(&self, name: &str) -> Option<&CompositeType> {
         self.engine.composite_type(name)
     }
@@ -6330,12 +6258,14 @@ impl Session {
     /// identity column's sequence state (cli.md §3); SQL's `jed_sequences` is the introspection
     /// surface.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn sequence(&self, name: &str) -> Option<&crate::catalog::SequenceDef> {
         self.engine.sequence(name)
     }
 
     /// The main database's user-defined types, for the CLI dump (cli.md §3).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn user_types(&self) -> crate::tooling::UserTypes<'_> {
         let snap = self.engine.read_snap();
         crate::tooling::UserTypes {
@@ -6354,6 +6284,7 @@ impl Session {
     /// [`ViewDef`](crate::tooling::ViewDef) return is the doc-hidden `tooling` introspection seam;
     /// SQL's `jed_views` is the introspection surface.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn views_in_dependency_order(&self) -> Vec<crate::catalog::ViewDef> {
         self.engine.views_in_dependency_order()
     }
@@ -6364,6 +6295,7 @@ impl Session {
     /// whose row types its signature uses. The CLI dump (cli.md §3) quotes type identifiers in a
     /// copy of each definition, leaving the catalog's introspection text untouched.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "tooling"))]
     pub fn function_definitions(&self) -> Vec<(String, Vec<String>)> {
         let snap = self.engine.read_snap();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
@@ -6530,41 +6462,108 @@ impl Session {
     // --- The relocated envelope (spec/design/session.md §3): each setter/getter delegates to the
     // private engine's `SessionState`. ---
 
-    /// Set the execution-cost ceiling (§5.2); `<= 0` ⇒ unlimited.
-    pub fn set_max_cost(&mut self, limit: i64) {
-        self.engine.session.set_max_cost(limit);
+    /// Execution cost ceiling per statement, unlimited by default.
+    pub fn set_max_cost(&mut self, limit: crate::Limit) -> Result<()> {
+        self.engine.session.set_max_cost(limit.budget("max_cost")?);
+        Ok(())
     }
-    /// The current execution-cost ceiling.
-    pub fn max_cost(&self) -> i64 {
-        self.engine.session.max_cost()
+    /// The effective `max_cost` setting, with defaults resolved.
+    pub fn max_cost(&self) -> crate::Limit {
+        crate::Limit::effective(self.engine.session.max_cost as u64)
     }
-    /// Set the per-session cumulative cost budget (§5.4); `<= 0` ⇒ unlimited.
-    pub fn set_lifetime_max_cost(&mut self, limit: i64) {
-        self.engine.session.set_lifetime_max_cost(limit);
+    /// Cumulative session cost ceiling, unlimited by default.
+    pub fn set_lifetime_max_cost(&mut self, limit: crate::Limit) -> Result<()> {
+        self.engine
+            .session
+            .set_lifetime_max_cost(limit.budget("lifetime_max_cost")?);
+        Ok(())
     }
-    /// The current per-session cumulative cost budget (`0` ⇒ unlimited).
-    pub fn lifetime_max_cost(&self) -> i64 {
-        self.engine.session.lifetime_max_cost()
+    /// The effective `lifetime_max_cost` setting, with defaults resolved.
+    pub fn lifetime_max_cost(&self) -> crate::Limit {
+        crate::Limit::effective(self.engine.session.lifetime_max_cost as u64)
     }
-    /// The session's running cumulative execution cost so far (§5.4).
+    /// Live logical query memory per statement, unlimited by default.
+    pub fn set_max_query_memory_bytes(&mut self, limit: crate::Limit) -> Result<()> {
+        self.engine
+            .session
+            .set_max_query_memory_bytes(limit.budget("max_query_memory_bytes")?);
+        Ok(())
+    }
+    /// The effective `max_query_memory_bytes` setting, with defaults resolved.
+    pub fn max_query_memory_bytes(&self) -> crate::Limit {
+        crate::Limit::effective(self.engine.session.max_query_memory_bytes as u64)
+    }
+    /// Cumulative scalar allocation per statement. Must stay finite.
+    pub fn set_max_scalar_bytes(&mut self, limit: crate::Limit) -> Result<()> {
+        self.engine.session.set_max_scalar_bytes(limit.scalar()?);
+        Ok(())
+    }
+    /// The effective `max_scalar_bytes` setting, with defaults resolved.
+    pub fn max_scalar_bytes(&self) -> crate::Limit {
+        crate::Limit::effective(self.engine.session.max_scalar_bytes as u64)
+    }
+    /// Maximum SQL input bytes. Defaults to `DEFAULT_MAX_SQL_LENGTH`.
+    pub fn set_max_sql_length(&mut self, limit: crate::Limit) -> Result<()> {
+        self.engine
+            .session
+            .set_max_sql_length(limit.count("max_sql_length", crate::DEFAULT_MAX_SQL_LENGTH)?);
+        Ok(())
+    }
+    /// The effective `max_sql_length` setting, with defaults resolved.
+    pub fn max_sql_length(&self) -> crate::Limit {
+        crate::Limit::effective(self.engine.session.max_sql_length as u64)
+    }
+    /// Work memory in bytes. Defaults to the database setting. Unlimited prevents spilling.
+    pub fn set_work_mem(&mut self, limit: crate::Limit) -> Result<()> {
+        self.engine
+            .session
+            .set_work_mem(limit.count("work_mem", self.shared.work_mem)?);
+        Ok(())
+    }
+    /// The effective `work_mem` setting, with defaults resolved.
+    pub fn work_mem(&self) -> crate::Limit {
+        crate::Limit::effective(self.engine.session.work_mem as u64)
+    }
+    /// Resident temporary table budget in bytes. Unlimited prevents spilling.
+    pub fn set_temp_buffers(&mut self, limit: crate::Limit) -> Result<()> {
+        self.engine
+            .session
+            .set_temp_buffers(limit.count("temp_buffers", crate::DEFAULT_TEMP_BUFFERS)?);
+        Ok(())
+    }
+    /// The effective `temp_buffers` setting, with defaults resolved.
+    pub fn temp_buffers(&self) -> crate::Limit {
+        crate::Limit::effective(self.engine.session.temp_buffers as u64)
+    }
+    /// Total temporary storage in bytes. Defaults to `DEFAULT_MAX_TEMP_STORAGE_BYTES`.
+    pub fn set_max_temp_storage_bytes(&mut self, limit: crate::Limit) -> Result<()> {
+        self.engine.session.set_max_temp_storage_bytes(limit.count(
+            "max_temp_storage_bytes",
+            crate::DEFAULT_MAX_TEMP_STORAGE_BYTES,
+        )?);
+        Ok(())
+    }
+    /// The effective `max_temp_storage_bytes` setting, with defaults resolved.
+    pub fn max_temp_storage_bytes(&self) -> crate::Limit {
+        crate::Limit::effective(self.engine.session.max_temp_storage_bytes as u64)
+    }
+
+    /// Cost accrued by this session, including rolled-back statements.
     pub fn lifetime_cost(&self) -> i64 {
         self.engine.session.lifetime_cost()
     }
-    /// Set the maximum input SQL length in bytes; `0` ⇒ unlimited.
-    pub fn set_max_sql_length(&mut self, bytes: usize) {
-        self.engine.session.set_max_sql_length(bytes);
-    }
-    /// The current input-SQL byte limit.
-    pub fn max_sql_length(&self) -> usize {
-        self.engine.session.max_sql_length()
-    }
 
-    pub fn set_lock_timeout_ms(&mut self, milliseconds: u64) {
-        self.engine.session.set_lock_timeout_ms(milliseconds);
+    /// Set the cross-process writer deadline. None waits indefinitely.
+    pub fn set_lock_timeout(&mut self, timeout: Option<std::time::Duration>) -> Result<()> {
+        self.engine
+            .session
+            .set_lock_timeout_ms(crate::limit::optional_ms(timeout)?);
+        Ok(())
     }
-
-    pub fn lock_timeout_ms(&self) -> u64 {
-        self.engine.session.lock_timeout_ms()
+    /// Effective cross-process writer timeout, rounded up to milliseconds.
+    pub fn lock_timeout(&self) -> Option<std::time::Duration> {
+        let ms = self.engine.session.lock_timeout_ms();
+        (ms != 0).then(|| std::time::Duration::from_millis(ms))
     }
 
     /// Set whether this session's commits wait until they are durable in their own file
@@ -6580,29 +6579,6 @@ impl Session {
     /// Whether this session's commits wait until they are durable.
     pub fn commit_durability(&self) -> crate::CommitDurability {
         self.engine.session.commit_durability()
-    }
-    /// Set the work-memory budget in bytes; `0` ⇒ unlimited.
-    /// Cumulative scalar allocation budget per statement; non-positive restores the default.
-    pub fn set_max_scalar_bytes(&mut self, bytes: i64) {
-        self.engine.session.set_max_scalar_bytes(bytes);
-    }
-    pub fn max_scalar_bytes(&self) -> i64 {
-        self.engine.session.max_scalar_bytes()
-    }
-    /// Live query-memory budget per statement (spec/design/memory.md §2); non-positive restores the
-    /// default, unlimited. Over-budget fails `54P05`.
-    pub fn set_max_query_memory_bytes(&mut self, bytes: i64) {
-        self.engine.session.set_max_query_memory_bytes(bytes);
-    }
-    pub fn max_query_memory_bytes(&self) -> i64 {
-        self.engine.session.max_query_memory_bytes()
-    }
-    pub fn set_work_mem(&mut self, bytes: usize) {
-        self.engine.session.set_work_mem(bytes);
-    }
-    /// The current work-memory budget.
-    pub fn work_mem(&self) -> usize {
-        self.engine.session.work_mem()
     }
     /// Replace the default table-privilege set — the `GRANT … ON ALL TABLES` default (§5.3).
     pub fn set_default_privileges(&mut self, privs: PrivilegeSet) {
@@ -6666,16 +6642,6 @@ impl Session {
     pub fn allow_host_kernels(&self) -> bool {
         self.engine.session.allow_host_kernels()
     }
-    /// Set the per-session temporary-table resident budget in bytes; `0` ⇒ never spill
-    /// (temp-tables.md §6).
-    pub fn set_temp_buffers(&mut self, bytes: usize) {
-        self.engine.session.set_temp_buffers(bytes);
-    }
-    /// Set the per-session temporary-table storage ceiling in bytes; `0` ⇒ unlimited
-    /// (temp-tables.md §7). An over-ceiling temp write aborts `54P03`.
-    pub fn set_max_temp_storage_bytes(&mut self, bytes: usize) {
-        self.engine.session.set_max_temp_storage_bytes(bytes);
-    }
     /// Run the COLLATION UPGRADE migration on the live database (collation.md §12) — re-pin every
     /// catalog collation to the loaded version + rebuild its collated index keys, clearing a version
     /// skew. Returns the number of re-pinned collations. The privileged host op behind the version-skew
@@ -6712,9 +6678,10 @@ impl Session {
         self.commit_wait(result)
     }
     /// Parse `sql` once into a reusable [`PreparedStatement`] (spec/design/api.md §2.4); run it with
-    /// [`execute_prepared`](Session::execute_prepared) / [`query_prepared`](Session::query_prepared).
+    /// [`execute`](Session::execute) / [`query`](Session::query).
     /// Parse errors (`42601`, …) and the `54000` input-size limit surface here.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
+        self.check_cancel()?;
         self.engine.prepare(sql)
     }
 
@@ -6730,25 +6697,6 @@ impl Session {
         self.prepare(sql)?
             .with_plan(request)
             .map_err(|e| self.engine.poison_on_lane_err(e))
-    }
-
-    /// Run a [`PreparedStatement`] on this session, binding `$N` params — the prepared analogue of
-    /// [`execute`](Session::execute), dispatched through the session's lazy-gate lifecycle (§2.4).
-    pub fn execute_prepared(&mut self, stmt: &PreparedStatement, params: &[Value]) -> Result<u64> {
-        crate::api::drain_affected(self.query_prepared(stmt, params)?)
-    }
-    /// Run a prepared **query** on this session, returning a row cursor. The prepared AST routes
-    /// through the same lazy lanes as the ad-hoc [`query`](Session::query) (spec/design/streaming.md
-    /// §3/§4/§7) — the plan-once scan lane / deferred, with the snapshot pinned in the reader-liveness
-    /// watermark — so a prepared query streams identically to a one-shot one, but reuses its cached
-    /// plan across executes (spec/design/api.md §2.4).
-    pub fn query_prepared(&mut self, stmt: &PreparedStatement, params: &[Value]) -> Result<Rows> {
-        self.query_ast_cached(
-            stmt.ast(),
-            params,
-            Some(stmt.cache()),
-            Some(stmt.insert_cache()),
-        )
     }
 }
 
@@ -7043,89 +6991,40 @@ impl Database {
 }
 
 impl Database {
-    // --- Bare convenience methods (CLAUDE.md §2 / spec/design/session.md §2.4): each mints a FRESH
-    // autocommit session, runs the statement, and drops it. Committed data persists through the
-    // shared core; session-local state (an open block, session bindings, `currval`, session-local
-    // temp tables) does NOT carry to the next call — for durable connection state mint an explicit
-    // [`session`](Database::session) / [`read_session`](Database::read_session) /
-    // [`write_session`](Database::write_session). ---
-
-    /// Run a (possibly mutating) statement, binding `$N` params, on a fresh autocommit session,
-    /// returning the affected-row count (exec-side sugar over the total `query` seam).
-    pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
-        self.session(SessionOptions::default()).execute(sql, params)
-    }
-
-    /// Run a query on a fresh autocommit session, returning a row cursor.
-    pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows> {
-        self.session(SessionOptions::default()).query(sql, params)
-    }
-
-    /// Run a statement on a fresh autocommit session under a [`CancellationToken`] (spec/design/api.md
-    /// §11.4): a flipped token (from any thread) aborts it `57014` at the next execution checkpoint.
-    pub fn execute_cancelable(
-        &self,
-        sql: &str,
-        params: &[Value],
-        cancel: &CancellationToken,
-    ) -> Result<u64> {
-        self.session(SessionOptions::default())
-            .execute_cancelable(sql, params, cancel)
-    }
-
-    /// Run a query on a fresh autocommit session under a [`CancellationToken`] (spec/design/api.md
-    /// §11.4) — the query sibling of [`execute_cancelable`](Database::execute_cancelable).
-    pub fn query_cancelable(
-        &self,
-        sql: &str,
-        params: &[Value],
-        cancel: &CancellationToken,
-    ) -> Result<Rows> {
-        self.session(SessionOptions::default())
-            .query_cancelable(sql, params, cancel)
+    /// Run a query on a fresh autocommit session.
+    pub fn query(&self, sql: impl crate::Statement, params: impl crate::Params) -> Result<Rows> {
+        self.session(SessionOptions::default())?.query(sql, params)
     }
 
     /// Run a multi-statement script on a fresh autocommit session (spec/design/session.md §4.2): the
     /// whole run is one implicit transaction (all-or-nothing).
     pub fn execute_script(&self, sql: &str) -> Result<ScriptSummary> {
-        self.session(SessionOptions::default()).execute_script(sql)
+        self.session(SessionOptions::default())?.execute_script(sql)
     }
 
     /// Run `f` in a READ ONLY transaction on a fresh session (scoped, panic-safe sugar, §2.2).
     pub fn view<R>(&self, f: impl FnOnce(&mut Transaction) -> Result<R>) -> Result<R> {
-        self.session(SessionOptions::default()).view(f)
+        self.session(SessionOptions::default())?.view(f)
     }
 
     /// Run `f` in a READ WRITE transaction on a fresh session (scoped, panic-safe sugar, §2.2): the
     /// closure's statements commit together, or roll back together on error/panic.
     pub fn update<R>(&self, f: impl FnOnce(&mut Transaction) -> Result<R>) -> Result<R> {
-        self.session(SessionOptions::default()).update(f)
+        self.session(SessionOptions::default())?.update(f)
     }
 
     /// Run the COLLATION UPGRADE migration on the live database (collation.md §12), returning the
     /// number of re-pinned collations. Mints a fresh write session for the migration.
     pub fn upgrade_collations(&self) -> Result<usize> {
-        self.session(SessionOptions::default()).upgrade_collations()
+        self.session(SessionOptions::default())?
+            .upgrade_collations()
     }
 
     /// Parse `sql` once into a reusable [`PreparedStatement`] (spec/design/api.md §2.4); run it with
-    /// [`execute_prepared`](Database::execute_prepared) / [`query_prepared`](Database::query_prepared).
+    /// [`execute`](Database::execute) / [`query`](Database::query).
     /// The statement owns only the parsed AST, so it outlives the session used to parse it.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
-        self.session(SessionOptions::default()).prepare(sql)
-    }
-
-    /// Run a [`PreparedStatement`] on a fresh autocommit session, binding `$N` params (the prepared
-    /// analogue of [`execute`](Database::execute)).
-    pub fn execute_prepared(&self, stmt: &PreparedStatement, params: &[Value]) -> Result<u64> {
-        self.session(SessionOptions::default())
-            .execute_prepared(stmt, params)
-    }
-
-    /// Run a prepared **query** on a fresh autocommit session, returning a row cursor.
-    pub fn query_prepared(&self, stmt: &PreparedStatement, params: &[Value]) -> Result<Rows> {
-        self.session(SessionOptions::default())
-            .query_prepared(stmt, params)
+        self.session(SessionOptions::default())?.prepare(sql)
     }
 
     /// Release this handle (spec/design/api.md §2.3). The bare convenience methods autocommit, so
@@ -7185,7 +7084,7 @@ mod create_options_tests {
     fn cache_bytes_zero_selects_the_default() {
         let path = tmp("cache_zero.jed");
         let open = OpenOptions {
-            cache_bytes: 0,
+            cache_bytes: crate::Limit::Default,
             skip_fsync: true,
             locking: Locking::None,
             ..OpenOptions::default()
@@ -7213,8 +7112,8 @@ mod create_options_tests {
         for locking in [Locking::None, Locking::Auto] {
             let path = tmp(&format!("create_cache_{locking:?}.jed"));
             let open = OpenOptions {
-                cache_bytes: 4 * 1024,
-                work_mem: 1 << 20,
+                cache_bytes: crate::Limit::At(4 * 1024),
+                work_mem: crate::Limit::At(1 << 20),
                 skip_fsync: true,
                 locking,
                 ..OpenOptions::default()
@@ -7229,14 +7128,17 @@ mod create_options_tests {
             )
             .unwrap();
             assert_eq!(capacity(&db), 4 * 1024, "{locking:?}");
-            let created_work_mem = db.session(SessionOptions::default()).work_mem();
-            assert_eq!(created_work_mem, 1 << 20, "{locking:?}");
+            let created_work_mem = db.session(SessionOptions::default()).unwrap().work_mem();
+            assert_eq!(created_work_mem, crate::Limit::At(1 << 20), "{locking:?}");
             db.close().unwrap();
 
             // The same settings on an open give the same handle.
             let reopened = Database::open_with_options(&path, open).unwrap();
             assert_eq!(capacity(&reopened), 4 * 1024, "{locking:?}");
-            let opened_work_mem = reopened.session(SessionOptions::default()).work_mem();
+            let opened_work_mem = reopened
+                .session(SessionOptions::default())
+                .unwrap()
+                .work_mem();
             assert_eq!(created_work_mem, opened_work_mem, "{locking:?}");
             reopened.close().unwrap();
 
@@ -7272,7 +7174,7 @@ mod compress_memo_tests {
         let large = "INSERT INTO t SELECT g, repeat(CAST(g AS text) || 'ab', 50000) \
                      FROM generate_series(1, 3) g";
         let db = Database::create_memory(MemoryOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.execute("CREATE TABLE t (id bigint PRIMARY KEY, body text)", &[])
             .unwrap();
         s.execute("BEGIN", &[]).unwrap();
@@ -7328,7 +7230,7 @@ mod cancel_internal_tests {
                 .unwrap();
         }
 
-        let mut session = db.session(SessionOptions::default());
+        let mut session = db.session(SessionOptions::default()).unwrap();
         // An always-cancel poll set straight on the session: the boundary `check` in the cancelable
         // wrappers is bypassed, so the only 57014 path left is the meter's `guard` during the scan.
         let token = CancellationToken::new();
@@ -7436,7 +7338,7 @@ mod temp_reclaim_internal_tests {
             ..Default::default()
         })
         .unwrap();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         sess.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
             .unwrap();
         sess.query_outcome(
@@ -7457,7 +7359,7 @@ mod temp_reclaim_internal_tests {
     fn in_memory_churn_stays_at_live_pages_plus_one_commit() {
         const ROUNDS: usize = 400;
         let db = churn_table();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         let walks = crate::format::RECLAIM_WALKS.with(|w| w.get());
         // The widest path a commit replaced: each rewrites one root→leaf path of `t` and of the
         // catalog tree, and orphans the same number of pages.
@@ -7515,7 +7417,7 @@ mod temp_reclaim_internal_tests {
     fn in_memory_reader_holds_back_only_newer_generations() {
         const ROUNDS: usize = 200;
         let db = churn_table();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         let update = |sess: &mut Session, k: usize| {
             sess.query_outcome(&format!("UPDATE t SET pad = 'p{k}' WHERE id = 500"), &[])
                 .unwrap();
@@ -7608,8 +7510,9 @@ mod temp_reclaim_internal_tests {
         .unwrap();
         let exec = |db: &Database, sql: &str| {
             db.session(SessionOptions::default())
+                .unwrap()
                 .query_outcome(sql, &[])
-                .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+                .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
         };
         exec(&file, "CREATE TABLE t (id i32 PRIMARY KEY, pad text)");
         exec(
@@ -7690,7 +7593,7 @@ mod temp_reclaim_internal_tests {
             1,
             "no commit after the rebuild should walk the database"
         );
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         assert_eq!(rows(&mut sess, "SELECT id FROM t").len(), 600);
     }
 
@@ -7708,7 +7611,7 @@ mod temp_reclaim_internal_tests {
         })
         .unwrap();
         db.attach("aux", AttachSource::memory(), false).unwrap();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         sess.query_outcome("CREATE TABLE aux.t (id i32 PRIMARY KEY, pad text)", &[])
             .unwrap();
         sess.query_outcome(
@@ -7795,7 +7698,7 @@ mod temp_reclaim_internal_tests {
     #[test]
     fn in_memory_commit_fails_closed_on_a_twice_orphaned_page() {
         let db = churn_table();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         let update = |sess: &mut Session, k: usize| {
             sess.query_outcome(&format!("UPDATE t SET pad = 'c{k}' WHERE id = 500"), &[])
         };
@@ -7813,7 +7716,7 @@ mod temp_reclaim_internal_tests {
         };
         assert_ne!(cat_root, 0);
         let err = update(&mut sess, 100).unwrap_err();
-        assert_eq!(err.code(), "XX001", "{}", err.message);
+        assert_eq!(err.code(), "XX001", "{}", err.message());
         // (The failed commit did merge the last generation into the base, which the watermark allowed.)
         let after = pages(&db);
         assert_eq!(
@@ -7825,7 +7728,7 @@ mod temp_reclaim_internal_tests {
         // A page the free list holds.
         db.0.storage.lock().unwrap().initial = vec![free_page];
         let err = update(&mut sess, 101).unwrap_err();
-        assert_eq!(err.code(), "XX001", "{}", err.message);
+        assert_eq!(err.code(), "XX001", "{}", err.message());
 
         db.0.storage.lock().unwrap().initial.clear();
         update(&mut sess, 102).unwrap();
@@ -7854,7 +7757,7 @@ mod temp_reclaim_internal_tests {
             },
         )
         .unwrap();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         sess.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
             .unwrap();
         sess.query_outcome(
@@ -7900,7 +7803,7 @@ mod temp_reclaim_internal_tests {
             ..Default::default()
         })
         .unwrap();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         sess.query_outcome("CREATE TEMP TABLE lt (id i32 PRIMARY KEY, pad text)", &[])
             .unwrap();
         let base = "x".repeat(40);
@@ -7955,8 +7858,8 @@ mod temp_reclaim_internal_tests {
         })
         .unwrap();
         let mut opts = SessionOptions::default();
-        opts.max_temp_storage_bytes = 20 * 256;
-        let mut sess = db.session(opts);
+        opts.max_temp_storage_bytes = crate::Limit::At(20 * 256);
+        let mut sess = db.session(opts).unwrap();
         sess.query_outcome("CREATE TEMP TABLE lt (id i32 PRIMARY KEY, pad text)", &[])
             .unwrap();
         let pad = "z".repeat(40);
@@ -8049,7 +7952,7 @@ mod temp_reclaim_internal_tests {
     #[test]
     fn create_table_as_binds_parameters() {
         let db = Database::create_memory(MemoryOptions::default()).unwrap();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         sess.query_outcome("CREATE TABLE src (id i32 PRIMARY KEY, name text)", &[])
             .unwrap();
         sess.query_outcome("INSERT INTO src VALUES (1, 'a'), (2, 'b'), (3, 'c')", &[])
@@ -8131,7 +8034,7 @@ mod temp_reclaim_internal_tests {
     #[test]
     fn temp_on_commit_host_transaction() {
         let db = Database::create_memory(MemoryOptions::default()).unwrap();
-        let mut sess = db.session(SessionOptions::default());
+        let mut sess = db.session(SessionOptions::default()).unwrap();
         sess.query_outcome(
             "CREATE TEMP TABLE d (id i32 PRIMARY KEY) ON COMMIT DELETE ROWS",
             &[],
@@ -8157,14 +8060,11 @@ mod temp_reclaim_internal_tests {
         sess.query_outcome("INSERT INTO y VALUES (7)", &[]).unwrap();
         let sel = sess.prepare("SELECT a FROM y").unwrap();
         assert_eq!(
-            sess.query_prepared(&sel, &[])
-                .unwrap()
-                .map(|r| r.unwrap())
-                .count(),
+            sess.query(&sel, &[]).unwrap().map(|r| r.unwrap()).count(),
             1
         );
         sess.query_outcome("COMMIT", &[]).unwrap();
-        match sess.query_prepared(&sel, &[]) {
+        match sess.query(&sel, &[]) {
             Err(e) => assert_eq!(e.code(), "42P01"),
             Ok(_) => panic!("prepared SELECT after the drop should be 42P01"),
         }
@@ -8243,8 +8143,8 @@ mod temp_reclaim_internal_tests {
         })
         .unwrap();
         let mut opts = SessionOptions::default();
-        opts.max_temp_storage_bytes = 20 * 256;
-        let mut sess = db.session(opts);
+        opts.max_temp_storage_bytes = crate::Limit::At(20 * 256);
+        let mut sess = db.session(opts).unwrap();
         sess.query_outcome(
             "CREATE TEMP TABLE d (id i32 PRIMARY KEY, pad text) ON COMMIT DELETE ROWS",
             &[],
@@ -8297,8 +8197,8 @@ mod rejected_client_commit_tests {
         let remap = || client.0.storage.lock().unwrap().paging.remap();
         let before = remap();
 
-        let mut s = client.session(SessionOptions::default());
-        s.begin(true).unwrap();
+        let mut s = client.session(SessionOptions::default()).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         s.execute("UPDATE t SET v = 'changed' WHERE id = 1000", &[])
             .unwrap();
         // The owner revokes the write transaction while the client's commit is past its plan, after
@@ -8388,8 +8288,8 @@ mod rejected_client_commit_tests {
         assert_eq!(client.page_service_role_for_testing(), "client");
         crate::format::VERIFY_LIVE_PAGES.store(true, std::sync::atomic::Ordering::Relaxed);
 
-        let mut s = client.session(SessionOptions::default());
-        s.begin(true).unwrap();
+        let mut s = client.session(SessionOptions::default()).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         s.execute("UPDATE t SET v = 'changed' WHERE id = 1000", &[])
             .unwrap();
         // Revoke after the plan and empty the client's pool, so the verification walk's next page
@@ -8677,8 +8577,9 @@ mod reclaim_watermark_tests {
         .unwrap();
         let exec = |sql: &str| {
             db.session(SessionOptions::default())
+                .unwrap()
                 .query_outcome(sql, &[])
-                .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+                .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
         };
         exec("CREATE TABLE t (id i64 PRIMARY KEY, v text)");
         exec("INSERT INTO t SELECT g, repeat('a', 30) FROM generate_series(1, 200) g");
@@ -8778,7 +8679,7 @@ mod reclaim_watermark_tests {
         let mut db = Database::open_with_options(
             &path,
             OpenOptions {
-                cache_bytes: 4 * 256,
+                cache_bytes: crate::Limit::At(4 * 256),
                 skip_fsync: true,
                 ..OpenOptions::default()
             },
@@ -8884,7 +8785,7 @@ mod multi_root_failure_tests {
 
     /// Every `(id, v)` of `a.t` in key order, read through a fresh session.
     fn attachment_rows(db: &Database) -> Result<Vec<(i64, i64)>> {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         let rows = s.query("SELECT id, v FROM a.t ORDER BY id", &[])?;
         rows.map(|row| {
             let row = row?;
@@ -8945,13 +8846,13 @@ mod multi_root_failure_tests {
         )
         .unwrap();
         db.attach("a", AttachSource::memory(), false).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.execute("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
             .unwrap();
         seed_attachment(&mut s);
 
         // Main's durable commit fails at its barrier after the attachment was dirtied in the same tx.
-        s.begin(true).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         dirty_attachment(&mut s);
         s.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
         db.0.storage
@@ -8970,7 +8871,7 @@ mod multi_root_failure_tests {
         // published root uses. (An attachment-only commit would not persist main at all,
         // transactions.md §2.1.)
         for k in 0..4 {
-            s.begin(true).unwrap();
+            s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
             s.execute(
                 &format!("UPDATE a.t SET v = {} WHERE id % 7 = {k}", 10 + k),
                 &[],
@@ -8997,7 +8898,7 @@ mod multi_root_failure_tests {
         .unwrap();
         db.attach("a", AttachSource::memory(), false).unwrap();
         db.attach("b", AttachSource::memory(), false).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.execute("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
             .unwrap();
         s.execute("CREATE TABLE b.t (id i64 PRIMARY KEY)", &[])
@@ -9005,7 +8906,7 @@ mod multi_root_failure_tests {
         seed_attachment(&mut s);
 
         // `a` stages before `b` (in-memory attachments commit in name order); `b`'s pack fails.
-        s.begin(true).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         dirty_attachment(&mut s);
         s.execute("INSERT INTO b.t VALUES (1)", &[]).unwrap();
         s.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
@@ -9040,7 +8941,7 @@ mod multi_root_failure_tests {
             attachment_rows(&db).unwrap(),
             expected(|id| if updated(id) { 7 } else { 0 })
         );
-        let mut fresh = db.session(SessionOptions::default());
+        let mut fresh = db.session(SessionOptions::default()).unwrap();
         let n: Vec<_> = fresh
             .query("SELECT count(*) FROM t", &[])
             .unwrap()
@@ -9105,9 +9006,9 @@ mod temp_spill_internal_tests {
     /// statement's cost, plus whether the domain spilled.
     fn run(db: &Database, temp_buffers: usize) -> (Vec<(Vec<Vec<Value>>, i64)>, bool, Session) {
         let mut opts = SessionOptions::default();
-        opts.temp_buffers = temp_buffers;
-        opts.max_temp_storage_bytes = 0;
-        let mut sess = db.session(opts);
+        opts.temp_buffers = crate::Limit::effective((temp_buffers) as u64);
+        opts.max_temp_storage_bytes = crate::Limit::Unlimited;
+        let mut sess = db.session(opts).unwrap();
         let mut out = Vec::new();
         for sql in WORKLOAD {
             let o = sess.query_outcome(sql, &[]).unwrap();
@@ -9178,9 +9079,9 @@ mod temp_spill_internal_tests {
         let abort_at = |temp_buffers: usize| -> (usize, bool) {
             let db = spill_db(&dir);
             let mut opts = SessionOptions::default();
-            opts.temp_buffers = temp_buffers;
-            opts.max_temp_storage_bytes = 40 * 256;
-            let mut sess = db.session(opts);
+            opts.temp_buffers = crate::Limit::effective((temp_buffers) as u64);
+            opts.max_temp_storage_bytes = crate::Limit::At(40 * 256);
+            let mut sess = db.session(opts).unwrap();
             sess.query_outcome("CREATE TEMP TABLE lt (id i32 PRIMARY KEY, pad text)", &[])
                 .unwrap();
             let pad = "z".repeat(40);
@@ -9209,7 +9110,7 @@ mod temp_spill_internal_tests {
         let db = spill_db(&dir);
         let (_, did_spill, mut sess) = run(&db, 4 * 256);
         assert!(did_spill);
-        sess.set_temp_buffers(16 * 256);
+        sess.set_temp_buffers(crate::Limit::At(16 * 256)).unwrap();
         sess.query_outcome("INSERT INTO s VALUES (100000, 1, 'x')", &[])
             .unwrap();
         let ts = sess.engine.temp_storage.as_ref().unwrap();
@@ -9261,8 +9162,9 @@ mod integrity_generation_tests {
 
     fn run(db: &Database, sql: &str) {
         db.session(SessionOptions::default())
+            .unwrap()
             .execute(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
     }
 
     fn generation_of(db: &Database, name: &str, txid: u64) -> Option<u32> {
@@ -9302,5 +9204,19 @@ mod integrity_generation_tests {
             assert!(report.ok(), "{name}: {:#?}", report.findings);
             assert_eq!(report.rows, 1);
         }
+    }
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("status", &self.status())
+            .finish_non_exhaustive()
     }
 }

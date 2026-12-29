@@ -27,12 +27,10 @@ fn probe(name: &str, arg_types: &[&str], tag: &'static str) -> HostFunction {
         name,
         arg_types.to_vec(),
         ScalarType::Text,
-        Box::new(
-            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
-                let kinds: Vec<&str> = args.iter().map(kind).collect();
-                Ok(Value::Text(format!("{tag}:{}", kinds.join(","))))
-            },
-        ),
+        move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+            let kinds: Vec<&str> = args.iter().map(kind).collect();
+            Ok(Value::Text(format!("{tag}:{}", kinds.join(","))))
+        },
     )
 }
 
@@ -42,7 +40,7 @@ fn pick(name: &str, ty: &str, tag: &'static str) -> HostFunction {
         name,
         vec![ty],
         ScalarType::Text,
-        Box::new(move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Text(tag.into()))),
+        move |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Text(tag.into())),
     )
 }
 
@@ -69,7 +67,7 @@ fn fns(comp: &'static str, fs: Vec<HostFunction>) -> Step {
 fn build(steps: Vec<Step>) -> Environment {
     let mut b = Environment::builder();
     for step in steps {
-        b = step(b).unwrap_or_else(|e| panic!("register: {}", e.message));
+        b = step(b).unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     b.build()
 }
@@ -80,13 +78,14 @@ fn db(environment: Environment) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in [
         "CREATE TABLE c (id i32 PRIMARY KEY, s i16, i i32, b i64, r f32)",
         "INSERT INTO c VALUES (1, 2, 3, 4, 0.5)",
     ] {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -94,7 +93,7 @@ fn db(environment: Environment) -> Session {
 fn one_p(db: &mut Session, sql: &str, params: &[Value]) -> Value {
     match db
         .query_outcome(sql, params)
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => {
             assert_eq!(rows.len(), 1, "{sql:?} expected exactly one row");
@@ -275,7 +274,8 @@ fn component_aggregate_tie_goes_to_the_earlier_component() {
             ..Default::default()
         })
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         for q in [
             "CREATE TABLE c (id i32 PRIMARY KEY, s i16)",
             "INSERT INTO c VALUES (1, 2)",
@@ -398,12 +398,12 @@ fn component_owns_its_types_casts() {
                 "money",
                 vec!["i64"],
                 "money",
-                Box::new(move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+                move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
                     let Value::Int(n) = args[0] else {
                         unreachable!("strict i64")
                     };
                     Ok(h.int_value(n))
-                }),
+                },
             ))
         })
         .unwrap();

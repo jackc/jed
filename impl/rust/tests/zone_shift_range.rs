@@ -23,7 +23,8 @@ const TZ_LO: &str = "290309-12-22 00:00:00+00 BC"; // − 5h overflows
 fn seeded() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, ts timestamp, tz timestamptz, d date)".to_string(),
         format!("INSERT INTO t VALUES (1, '{TS_HI}', '{TZ_HI}', '294247-01-10')"),

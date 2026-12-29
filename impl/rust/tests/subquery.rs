@@ -13,17 +13,18 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn db_with(stmts: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
         .cost()
 }
 
@@ -39,7 +40,7 @@ fn ab() -> Session {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -208,16 +209,18 @@ fn param_inside_subquery_uninferable_is_42p18() {
 fn prepared_existence_sets_are_local_to_the_cursor() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let opts = || SessionOptions {
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
-        max_query_memory_bytes: 1_048_576,
+        max_cost: crate::Limit::At(100_000),
+        lifetime_max_cost: crate::Limit::At(1_000_000),
+        max_query_memory_bytes: crate::Limit::At(1_048_576),
         ..Default::default()
     };
-    let mut s = db.session(SessionOptions {
-        capture_plan: true,
-        ..opts()
-    });
-    let mut plain = db.session(opts());
+    let mut s = db
+        .session(SessionOptions {
+            capture_plan: true,
+            ..opts()
+        })
+        .unwrap();
+    let mut plain = db.session(opts()).unwrap();
     for sql in [
         "CREATE TABLE p (id bigint PRIMARY KEY)",
         "CREATE TABLE c (id bigint PRIMARY KEY, pid bigint, k bigint)",
@@ -229,12 +232,12 @@ fn prepared_existence_sets_are_local_to_the_cursor() {
     let stmt = s
         .prepare("SELECT id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.pid=p.id AND c.k=$1) ORDER BY id")
         .unwrap();
-    let mut partial = s.query_prepared(&stmt, &[Value::Int(0)]).unwrap();
+    let mut partial = s.query(&stmt, &[Value::Int(0)]).unwrap();
     assert_eq!(partial.next().unwrap().unwrap(), vec![Value::Int(1)]);
     partial.close();
     for (arg, ids) in [(1, vec![2, 4]), (0, vec![1, 3]), (1, vec![1, 2, 4])] {
         let args = [Value::Int(arg)];
-        let mut rows = s.query_prepared(&stmt, &args).unwrap();
+        let mut rows = s.query(&stmt, &args).unwrap();
         let got = rows.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         assert_eq!(
             got,
@@ -246,8 +249,8 @@ fn prepared_existence_sets_are_local_to_the_cursor() {
         assert!(stats.complete);
         let filter = stats.plan.iter().find(|n| n.node == "Filter").unwrap();
         assert!(filter.detail.ends_with("; Hash Semi Join"));
-        assert_eq!(filter.input_rows, 32);
-        let mut other = plain.query_prepared(&stmt, &args).unwrap();
+        assert_eq!(filter.input_rows, Some(32));
+        let mut other = plain.query(&stmt, &args).unwrap();
         assert_eq!(
             other.by_ref().collect::<jed::Result<Vec<_>>>().unwrap(),
             got

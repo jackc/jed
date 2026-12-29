@@ -91,9 +91,9 @@ struct OsPageReader(File);
 impl PageReader for OsPageReader {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         use std::os::unix::fs::FileExt;
-        self.0
-            .read_exact_at(buf, offset)
-            .map_err(|e| EngineError::new(SqlState::IoError, format!("page service read: {e}")))
+        self.0.read_exact_at(buf, offset).map_err(|e| {
+            EngineError::new(SqlState::IoError, format!("page service read: {e}")).with_io(e)
+        })
     }
 }
 
@@ -101,7 +101,7 @@ impl PageReader for OsPageReader {
 pub(crate) struct OsFileHost;
 
 fn io_error(e: std::io::Error) -> EngineError {
-    EngineError::new(SqlState::IoError, format!("I/O error: {e}"))
+    EngineError::new(SqlState::IoError, format!("I/O error: {e}")).with_io(e)
 }
 
 impl FileHost for OsFileHost {
@@ -213,7 +213,8 @@ impl FileHost for OsFileHost {
                 return Err(EngineError::new(
                     SqlState::UndefinedFile,
                     format!("database file does not exist: {}", path.display()),
-                ));
+                )
+                .with_io(e));
             }
             Err(e) => return Err(io_error(e)),
         };

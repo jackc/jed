@@ -42,9 +42,11 @@ where
 
 /// One output column of a TABLE function ([`HostFunction::table_returning`]): its name and its type,
 /// spelled as a host function's argument types are.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct HostColumn {
+    /// Output column name.
     pub name: String,
+    /// Declared SQL type.
     pub type_name: DeclaredType,
 }
 

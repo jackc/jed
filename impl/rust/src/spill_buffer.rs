@@ -16,7 +16,7 @@ use crate::storage::Row;
 use crate::value::Value;
 
 fn io_error(e: std::io::Error) -> EngineError {
-    EngineError::new(SqlState::IoError, format!("blocking operator scratch: {e}"))
+    EngineError::new(SqlState::IoError, format!("blocking operator scratch: {e}")).with_io(e)
 }
 
 /// A scratch file from the spill host, shared by its writer and readers; it is deleted when the last

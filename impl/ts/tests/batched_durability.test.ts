@@ -917,7 +917,7 @@ test("a failed waiter flush reports the commit as published", () => {
       () => s.execute("INSERT INTO t VALUES (1)"),
       (e: unknown) =>
         e instanceof EngineError &&
-        e.code() === "58030" &&
+        e.code === "58030" &&
         e.message.startsWith("58030: the commit was published, but it may not be durable: "),
     );
     // The storage is revoked: reads, probes and waits fail until the database is reopened.

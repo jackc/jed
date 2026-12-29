@@ -315,8 +315,8 @@ run = [{ task = "conformance:rust" }, { task = "conformance:go" }, { task = "con
 [tasks."conformance:rust"]
 description = "Walk the conformance corpus on the Rust core, both storage modes (release)"
 run = [
-  "cargo run --release --quiet --bin conformance --manifest-path impl/rust/Cargo.toml",
-  "cargo run --release --quiet --bin conformance --manifest-path impl/rust/Cargo.toml -- disk",
+  "cargo run --release --quiet --features tooling --bin conformance --manifest-path impl/rust/Cargo.toml",
+  "cargo run --release --quiet --features tooling --bin conformance --manifest-path impl/rust/Cargo.toml -- disk",
 ]
 
 # The corpus's debug-assertion / integer-overflow-check pass, in CI (not `test`, to keep the inner
@@ -325,8 +325,8 @@ run = [
 [tasks."conformance:rust:checked"]
 description = "Walk the conformance corpus on the Rust core, both storage modes, with debug assertions + overflow checks"
 run = [
-  "cargo run --profile checked --quiet --bin conformance --manifest-path impl/rust/Cargo.toml",
-  "cargo run --profile checked --quiet --bin conformance --manifest-path impl/rust/Cargo.toml -- disk",
+  "cargo run --profile checked --quiet --features tooling --bin conformance --manifest-path impl/rust/Cargo.toml",
+  "cargo run --profile checked --quiet --features tooling --bin conformance --manifest-path impl/rust/Cargo.toml -- disk",
 ]
 
 [tasks."conformance:go"]
@@ -361,14 +361,14 @@ arg "[filter]" help="Run only corpus files whose path contains this substring"
 '''
 run = '''
 if [ -n "${usage_filter:-}" ]; then export JED_CONFORMANCE_FILTER="$usage_filter"; fi
-JED_CONFORMANCE_WORK_MEM="$usage_bytes" cargo run --release --quiet --bin conformance --manifest-path impl/rust/Cargo.toml -- disk
+JED_CONFORMANCE_WORK_MEM="$usage_bytes" cargo run --release --quiet --features tooling --bin conformance --manifest-path impl/rust/Cargo.toml -- disk
 (cd impl/go && JED_CONFORMANCE_WORK_MEM="$usage_bytes" go run -tags jedtooling ./cmd/conformance disk)
 (cd impl/ts && JED_CONFORMANCE_WORK_MEM="$usage_bytes" node src/bin/conformance.ts disk)
 # Temp-table spill (spec/design/temp-tables.md §6): the temp-table files in memory mode, each memory
 # database given a spill directory and every session a 1-byte temp_buffers, so each temp domain
 # spills to a scratch file at its first commit and runs on a one-leaf page cache.
 export JED_CONFORMANCE_TEMP_BUFFERS=1
-cargo run --release --quiet --bin conformance --manifest-path impl/rust/Cargo.toml
+cargo run --release --quiet --features tooling --bin conformance --manifest-path impl/rust/Cargo.toml
 (cd impl/go && go run -tags jedtooling ./cmd/conformance)
 (cd impl/ts && node src/bin/conformance.ts)
 '''
@@ -380,7 +380,7 @@ cargo run --release --quiet --bin conformance --manifest-path impl/rust/Cargo.to
 description = "Run the corpus with each core as a page client of another core's owner (Rust->Go, Go->TS, TS->Rust)"
 depends = ["ts:lock_build"]
 run = [
-  "cargo build --release --bin process_actor --bin conformance --manifest-path impl/rust/Cargo.toml",
+  "cargo build --release --features tooling --bin process_actor --bin conformance --manifest-path impl/rust/Cargo.toml",
   "cd impl/go && go build -tags jedtooling -o process_actor ./cmd/process_actor",
   "JED_SERVICE_OWNER=go impl/rust/target/release/conformance service",
   "cd impl/go && JED_SERVICE_OWNER=node go run -tags jedtooling ./cmd/conformance service",
@@ -393,7 +393,7 @@ run = [
 description = "Run the real-process corpus (the page service, exclusive owners, attachments) across every Rust/Go/Node pairing"
 depends = ["ts:lock_build"]
 run = [
-  "cargo build --release --bin process_actor --manifest-path impl/rust/Cargo.toml",
+  "cargo build --release --features tooling --bin process_actor --manifest-path impl/rust/Cargo.toml",
   "cd impl/go && go build -tags jedtooling -o process_actor ./cmd/process_actor",
   "ruby scripts/process_conformance.rb",
 ]
@@ -409,7 +409,7 @@ run = [
   "cd impl/go && go test -tags jedtooling -race -run TestConcurrencySchedulesThreaded ./cmd/conformance",
   # Run from impl/rust (not --manifest-path from the root) so cargo finds impl/rust/.cargo/config.toml
   # and gives this DEBUG build's test threads the 8 MiB RUST_MIN_STACK; cargo reads config from the cwd.
-  "cd impl/rust && cargo test --bin conformance",
+  "cd impl/rust && cargo test --features tooling --bin conformance",
 ]
 
 # Deterministic simulation testing (spec/design/simulation-testing.md): seeded multi-session
@@ -973,7 +973,7 @@ run = "ruby impl/ruby-native/test/storage_operations_test.rb"
 
 [tasks."ruby-native:process:rust-build"]
 description = "Build the existing Rust actor for opt-in Ruby page-service interoperability"
-run = "cargo build --offline --release --bin process_actor --manifest-path impl/rust/Cargo.toml"
+run = "cargo build --offline --release --features tooling --bin process_actor --manifest-path impl/rust/Cargo.toml"
 
 [tasks."ruby-native:go-byte-parity"]
 description = "Explicit opt-in: SQL histories through the Go and Ruby actors leave byte-identical files (needs ruby-native:process:build)"

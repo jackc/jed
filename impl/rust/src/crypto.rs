@@ -46,7 +46,9 @@ pub(crate) const NO_TAG: Tag = [0; TAG_LEN];
 /// (spec/design/encryption.md §5).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Credential {
+    /// A passphrase from which the key is derived.
     Passphrase(String),
+    /// A raw 256-bit key.
     Key([u8; 32]),
 }
 
@@ -64,8 +66,11 @@ impl std::fmt::Debug for Credential {
 /// checks before running the KDF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Argon2Params {
+    /// Memory cost in KiB.
     pub memory_kib: u32,
+    /// Number of passes.
     pub iterations: u32,
+    /// Number of parallel lanes.
     pub parallelism: u32,
 }
 
@@ -677,7 +682,7 @@ struct SealedState {
 }
 
 fn io_err(e: EngineError) -> std::io::Error {
-    std::io::Error::other(e.message.clone())
+    std::io::Error::other(e.message().to_owned())
 }
 
 impl SealedSpillFile {
@@ -969,7 +974,7 @@ mod tests {
         let err = unlock(&page, &page, &Credential::Key([8; 32]), rng.clone())
             .err()
             .unwrap();
-        assert_eq!(err.state, SqlState::InvalidPassword);
+        assert_eq!(err.state(), SqlState::InvalidPassword);
         let err = unlock(
             &page,
             &page,
@@ -978,12 +983,12 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert_eq!(err.state, SqlState::InvalidPassword);
+        assert_eq!(err.state(), SqlState::InvalidPassword);
         let mut torn = page.clone();
         torn[40] ^= 1;
         assert!(unlock(&page, &torn, &cred, rng.clone()).is_ok());
         let err = unlock(&torn, &torn, &cred, rng).err().unwrap();
-        assert_eq!(err.state, SqlState::DataCorrupted);
+        assert_eq!(err.state(), SqlState::DataCorrupted);
     }
 
     #[test]
@@ -1013,7 +1018,7 @@ mod tests {
         // The newer copy is selected: the new credential unlocks, the old one no longer does.
         assert!(unlock(&old, &new, &Credential::Key([5; 32]), rng.clone()).is_ok());
         let err = unlock(&old, &new, &cred, rng).err().unwrap();
-        assert_eq!(err.state, SqlState::InvalidPassword);
+        assert_eq!(err.state(), SqlState::InvalidPassword);
     }
 
     /// An in-memory spill host whose files the test can read and overwrite underneath the seal.

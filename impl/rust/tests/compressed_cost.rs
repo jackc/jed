@@ -54,7 +54,8 @@ fn two_tables() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let run600 = "x".repeat(600);
     db.query_outcome("CREATE TABLE comp (id i32 PRIMARY KEY, body text)", &[])
         .unwrap();
@@ -94,7 +95,8 @@ fn external_compressed_charges_chain_pages_plus_decompress_slabs() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let mix = format!("{}{}", filler_text(200), "y".repeat(200));
     db.query_outcome("CREATE TABLE comp (id i32 PRIMARY KEY, body text)", &[])
         .unwrap();
@@ -142,7 +144,8 @@ fn insert_meters_compress_attempts_adopted_or_rejected() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, body text)", &[])
         .unwrap();
     // A fully-inline row attempts nothing: INSERT stays zero-cost.
@@ -217,7 +220,8 @@ fn decimal_payloads_compress_too() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let digits = format!("{}.5", "12".repeat(400));
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, d numeric)", &[])
         .unwrap();

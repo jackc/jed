@@ -123,7 +123,7 @@ fn run(
                             Ok(engine) => return Ok(Some((conn, engine))),
                             Err(e) => {
                                 conn.close();
-                                if e.state != SqlState::ConnectionFailure {
+                                if e.state() != SqlState::ConnectionFailure {
                                     return Err(e);
                                 }
                                 ""
@@ -134,7 +134,7 @@ fn run(
                     // A re-electing client keeps trying past an owner's connection limit
                     // (README.md §6.5); an opener fails at once.
                     Connect::Refused(e)
-                        if e.state == SqlState::TooManyConnections && eo.reelect =>
+                        if e.state() == SqlState::TooManyConnections && eo.reelect =>
                     {
                         ""
                     }
@@ -183,7 +183,7 @@ fn open_client_engine(
         let mut pager =
             crate::pager::Pager::from_store(Box::new(ServiceBlockStore::new(Arc::clone(conn))))?;
         pager.set_trust_meta();
-        let capacity = crate::paging::cache_budget(opts.cache_bytes);
+        let capacity = opts.cache_capacity()?;
         // A client of an encrypted file unlocks with its own credential, from the key-block pages
         // it reads through the service; a reconnecting one keeps the data key it holds, as
         // promotion does, so a credential changed since does not stop it, and a rekey is 28P04
@@ -198,7 +198,7 @@ fn open_client_engine(
                 );
                 match Engine::open_shared_paging(Arc::clone(&paging), &opts.environment) {
                     Err(e)
-                        if e.state == SqlState::DataCorrupted
+                        if e.state() == SqlState::DataCorrupted
                             && !crate::format::meta_authenticates(&paging).unwrap_or(true) =>
                     {
                         Err(EngineError::new(
@@ -224,8 +224,6 @@ fn open_client_engine(
         &opts.environment,
     ));
     engine.read_only = conn.read_only();
-    if opts.work_mem != 0 {
-        engine.session.work_mem = opts.work_mem;
-    }
+    engine.session.work_mem = opts.work_budget()?;
     Ok(engine)
 }

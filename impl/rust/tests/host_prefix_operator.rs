@@ -98,7 +98,8 @@ fn host_prefix_operator_resolves() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for (sql, want) in [
         ("SELECT - 'a'::text", "<a>"),
         ("SELECT - 5::i64", "-5"),

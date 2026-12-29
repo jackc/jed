@@ -10,10 +10,11 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn db_with(sql: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in sql {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -32,7 +33,7 @@ fn count(db: &mut Session, table: &str) -> usize {
 #[test]
 fn begin_execute_commit_is_visible() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY)"]);
-    db.begin(true).unwrap();
+    db.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     db.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
     db.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
     // read-your-writes within the transaction
@@ -55,7 +56,7 @@ fn begin_execute_rollback_discards() {
         "CREATE TABLE t (id i32 PRIMARY KEY)",
         "INSERT INTO t VALUES (1)",
     ]);
-    db.begin(true).unwrap();
+    db.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     db.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
     db.rollback().unwrap();
     assert_eq!(count(&mut db, "t"), 1);
@@ -68,18 +69,18 @@ fn dropping_a_session_with_an_open_block_rolls_back() {
     // back, so a fresh session over the same shared core sees only the pre-block committed state.
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
             .unwrap();
         s.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
     }
     {
-        let mut s = db.session(SessionOptions::default());
-        s.begin(true).unwrap();
+        let mut s = db.session(SessionOptions::default()).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         s.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
         // s dropped here without commit/rollback — the safety net rolls the block back
     }
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     assert!(!s.in_transaction(), "no block is open on a fresh session");
     assert_eq!(count(&mut s, "t"), 1);
 }
@@ -140,7 +141,7 @@ fn view_is_read_only() {
 #[test]
 fn nested_begin_is_25001() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY)"]);
-    db.begin(true).unwrap();
+    db.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     db.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
     // a SQL BEGIN inside an already-open transaction is 25001
     assert_eq!(

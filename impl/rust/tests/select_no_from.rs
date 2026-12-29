@@ -13,10 +13,11 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn db_with(stmts: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -24,7 +25,7 @@ fn db_with(stmts: &[&str]) -> Session {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -33,7 +34,7 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
         .cost()
 }
 
@@ -51,7 +52,8 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 fn literal_select_returns_one_row_costing_one_row_produced() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let out = db.query_outcome("SELECT 1", &[]).unwrap();
     match &out {
         Outcome::Query {
@@ -70,7 +72,8 @@ fn literal_select_returns_one_row_costing_one_row_produced() {
 fn constant_expression_select_folds_at_plan_time() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(query(&mut db, "SELECT 1 + 2"), vec![vec![Value::Int(3)]]);
     // Only the 1 row_produced: the `+` of two constants folds at plan time (planner.md §3.7).
     assert_eq!(cost(&mut db, "SELECT 1 + 2"), 1);
@@ -80,7 +83,8 @@ fn constant_expression_select_folds_at_plan_time() {
 fn where_filters_the_virtual_row() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query(&mut db, "SELECT 1 WHERE false"),
         Vec::<Vec<Value>>::new()
@@ -98,7 +102,8 @@ fn where_filters_the_virtual_row() {
 fn aggregates_fold_the_single_group() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The virtual row is the one input row of the whole-table group (aggregates.md §4).
     assert_eq!(query(&mut db, "SELECT count(*)"), vec![vec![Value::Int(1)]]);
     assert_eq!(cost(&mut db, "SELECT count(*)"), 2); // 1 aggregate_accumulate + 1 row_produced
@@ -120,7 +125,8 @@ fn aggregates_fold_the_single_group() {
 fn distinct_and_limit_apply_to_the_single_row() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query(&mut db, "SELECT DISTINCT 1"),
         vec![vec![Value::Int(1)]]
@@ -138,7 +144,8 @@ fn distinct_and_limit_apply_to_the_single_row() {
 fn set_operation_operands() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let mut got: Vec<i64> = query(&mut db, "SELECT 1 UNION SELECT 2")
         .into_iter()
         .map(|r| match r[0] {
@@ -194,11 +201,12 @@ fn insert_select_source() {
 fn star_with_no_tables_is_42601_with_pg_message() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let err = db.query_outcome("SELECT *", &[]).unwrap_err();
     assert_eq!(err.code(), "42601");
     assert_eq!(
-        err.message,
+        err.message(),
         "SELECT * with no tables specified is not valid"
     );
 }
@@ -207,7 +215,8 @@ fn star_with_no_tables_is_42601_with_pg_message() {
 fn bare_columns_resolve_nothing() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(err_code(&mut db, "SELECT nope"), "42703");
     // The DISTINCT two-token lookahead is unchanged: at end of input the word is a column
     // reference, not the modifier (grammar.md §34 — previously died at the FROM expect).
@@ -222,7 +231,8 @@ fn bare_columns_resolve_nothing() {
 fn untyped_param_is_42p18_and_a_sibling_operand_types_it() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let err = db.query_outcome("SELECT $1", &[Value::Int(7)]).unwrap_err();
     assert_eq!(err.code(), "42P18");
     // The sibling-operand rule (grammar.md §5) works without a FROM.

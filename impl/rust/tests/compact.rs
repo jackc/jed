@@ -45,7 +45,7 @@ fn create_file(path: &Path) -> Database {
 
 /// Grow table `t` to 2000 wide rows, then delete all but 100: most pages end up dead.
 fn grow_and_shrink(db: &Database) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i64 PRIMARY KEY, pad text, n i64)", &[])
         .unwrap();
     s.execute("CREATE INDEX t_n ON t (n)", &[]).unwrap();
@@ -59,11 +59,15 @@ fn grow_and_shrink(db: &Database) {
 
 /// The rendered rows and the cost of `sql`.
 fn rows_and_cost(db: &Database, sql: &str) -> (Vec<Vec<Value>>, i64) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let mut rows = s
         .query(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
-    let collected: Vec<Vec<Value>> = rows.by_ref().collect::<Result<_, _>>().unwrap();
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
+    let collected: Vec<Vec<Value>> = rows
+        .by_ref()
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     (collected, rows.cost())
 }
 
@@ -109,7 +113,7 @@ fn file_compaction_returns_dead_pages_and_keeps_rows_and_costs() {
     assert_eq!(std::fs::read(&path).unwrap(), image);
 
     // Later commits build on it, and a reopen sees both.
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("INSERT INTO t VALUES (5000, 'tail', 3)", &[])
         .unwrap();
     drop(s);
@@ -164,7 +168,7 @@ fn in_memory_compaction_lowers_storage_bytes() {
     assert!(db.storage_bytes("main").unwrap() * 4 < before);
     assert_eq!(db.version(), version + 1);
     assert_eq!(rows_and_cost(&db, PROBE), (rows, cost));
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("INSERT INTO t VALUES (5000, 'tail', 3)", &[])
         .unwrap();
     assert_eq!(
@@ -177,11 +181,12 @@ fn in_memory_compaction_lowers_storage_bytes() {
 fn prepared_statements_survive_compaction() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     grow_and_shrink(&db);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let stmt = s.prepare("SELECT count(*) FROM t WHERE n = $1").unwrap();
     let count = |s: &mut jed::Session| -> Vec<Vec<Value>> {
-        s.query_prepared(&stmt, &[Value::Int(3)])
+        s.query(&stmt, &[Value::Int(3)])
             .unwrap()
+            .map(|r| r.map(jed::Row::into_values))
             .collect::<Result<_, _>>()
             .unwrap()
     };
@@ -204,15 +209,15 @@ fn compaction_preconditions_fail_without_writing() {
     let reader = db.read_session();
     assert_eq!(code(db.compact("main")), "55006");
     drop(reader);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let mut rows = s.query("SELECT id FROM t", &[]).unwrap();
     assert!(rows.next().is_some());
     assert_eq!(code(db.compact("main")), "55006");
     drop(rows);
 
     // An open write transaction blocks it; compaction never waits for the writer gate.
-    let mut writer = db.session(SessionOptions::default());
-    writer.begin(true).unwrap();
+    let mut writer = db.session(SessionOptions::default()).unwrap();
+    writer.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     assert_eq!(code(db.compact("main")), "55006");
     writer.rollback().unwrap();
     drop((s, writer));
@@ -258,7 +263,7 @@ fn attachments_compact_independently() {
         rows_and_cost(&db, "SELECT count(*) FROM work.t").0,
         vec![vec![Value::Int(100)]]
     );
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("INSERT INTO work.t VALUES (5000, 'tail', 3)", &[])
         .unwrap();
     db.detach("work").unwrap();

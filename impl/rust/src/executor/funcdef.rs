@@ -383,7 +383,7 @@ impl Snapshot {
         match func_entry_of(reg, d, &args, &result, &k, reason.clone()) {
             Ok(e) => Some(e),
             Err(err) if reason.is_none() => {
-                func_entry_of(reg, d, &args, &result, &k, Some(err.message.clone())).ok()
+                func_entry_of(reg, d, &args, &result, &k, Some(err.message().to_owned())).ok()
             }
             Err(_) => None,
         }

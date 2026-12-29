@@ -110,7 +110,8 @@ fn persisted_free_list_heads_a_page_type_7_chain() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(ids(&mut db), (1..=40).collect::<Vec<_>>());
     assert!(
         db.page_count() < 200,
@@ -166,7 +167,8 @@ fn setup(path: &PathBuf, rows: i64) -> Session {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
         .unwrap();
     let base = "x".repeat(40);
@@ -216,7 +218,8 @@ fn within_session_churn_stays_bounded_and_reopens_from_the_persisted_free_list()
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         db.page_count(),
         pc_after_churn1,
@@ -262,7 +265,8 @@ fn within_session_churn_stays_bounded_and_reopens_from_the_persisted_free_list()
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         pad_of(&mut db, 15).as_deref(),
         Some(&format!("b39-{pad}")[..])
@@ -295,7 +299,8 @@ fn heavy_insert_delete_churn_reopens_correctly_with_reuse() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for k in 0..40 {
         db.query_outcome(&format!("INSERT INTO t VALUES (2000, 'm{k}-{pad}')"), &[])
             .unwrap();
@@ -317,7 +322,8 @@ fn heavy_insert_delete_churn_reopens_correctly_with_reuse() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(ids(&mut db), (1..=27).collect::<Vec<_>>());
 }
 
@@ -344,7 +350,8 @@ fn torn_commit_after_reuse_falls_back_to_the_intact_prior_snapshot() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome(&format!("UPDATE t SET pad = 'A-{pad}' WHERE id = 10"), &[])
         .unwrap(); // prior snapshot
     let orig11 = pad_of(&mut db, 11).expect("row 11 exists");
@@ -375,7 +382,8 @@ fn torn_commit_after_reuse_falls_back_to_the_intact_prior_snapshot() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         db.txid(),
         prior_txid,

@@ -8,7 +8,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
 }
 
 fn err(db: &mut Session, sql: &str) -> String {
@@ -22,7 +22,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -39,7 +39,8 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 fn array_image_roundtrip() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, xs i32[], tags text[])",
@@ -53,7 +54,8 @@ fn array_image_roundtrip() {
     let image = db.to_image(4096, 1).expect("serialize image");
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("load image")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query(&mut loaded, "SELECT id, xs, tags FROM t ORDER BY id"),
         vec![
@@ -79,7 +81,8 @@ fn array_image_roundtrip() {
 fn array_of_composite_roundtrip_and_access() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, items addr[])");
     // The text-literal construction path.
@@ -123,7 +126,8 @@ fn array_of_composite_roundtrip_and_access() {
 fn array_of_composite_image_roundtrip() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, items addr[])");
     run(
@@ -135,7 +139,8 @@ fn array_of_composite_image_roundtrip() {
     let image = db.to_image(4096, 1).expect("serialize image");
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .expect("load image")
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query(&mut loaded, "SELECT id, items FROM t ORDER BY id"),
         vec![
@@ -155,7 +160,8 @@ fn array_of_composite_image_roundtrip() {
 fn array_of_composite_null_field_ordering_operators() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     // Equal arrays with a NULL composite field: definite, never UNKNOWN.
     assert_eq!(
@@ -184,7 +190,8 @@ fn array_of_composite_null_field_ordering_operators() {
 fn array_of_composite_primary_key_is_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     assert_eq!(
         err(&mut db, "CREATE TABLE t (items addr[] PRIMARY KEY)"),

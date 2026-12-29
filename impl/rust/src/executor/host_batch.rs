@@ -1425,7 +1425,8 @@ fn packed_lane_inputs_reach_the_kernel() {
     {
         let mut db = Database::create(&path, Default::default())
             .unwrap()
-            .session(Default::default());
+            .session(Default::default())
+            .unwrap();
         db.execute(
             "CREATE TABLE t (id i64 PRIMARY KEY, a i16, b f32, c bool, d text, e uuid)",
             &[],
@@ -1479,9 +1480,10 @@ fn packed_lane_inputs_reach_the_kernel() {
             },
         )
         .unwrap()
-        .session(Default::default());
-        db.set_max_cost(100_000);
-        db.set_lifetime_max_cost(200_000);
+        .session(Default::default())
+        .unwrap();
+        db.set_max_cost(crate::Limit::At(100_000)).unwrap();
+        db.set_lifetime_max_cost(crate::Limit::At(200_000)).unwrap();
         arithmetic::FOLD_DEBITS.set(0);
         PACKED_ROWS.set(0);
         FOLDED_ROWS.set(0);
@@ -1762,7 +1764,8 @@ fn selected_rows_reach_fold_callbacks() {
     {
         let mut db = Database::create(&path, Default::default())
             .unwrap()
-            .session(Default::default());
+            .session(Default::default())
+            .unwrap();
         db.execute(
             "CREATE TABLE t(id i32 PRIMARY KEY, k i32, keep bool, v i32, z i32)",
             &[],
@@ -1872,10 +1875,11 @@ fn selected_rows_reach_fold_callbacks() {
     .session(crate::SessionOptions {
         capture_paths: true,
         capture_plan: true,
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
+        max_cost: crate::Limit::At(100_000),
+        lifetime_max_cost: crate::Limit::At(1_000_000),
         ..Default::default()
-    });
+    })
+    .unwrap();
     for predicate in ["k<2", "keep", "z IS NOT NULL"] {
         // The non-strict lane has 240 answers, the strict one only
         // 160. The physical path must account for all 600 inputs once.
@@ -1906,10 +1910,9 @@ fn selected_rows_reach_fold_callbacks() {
         let stats = q.stats();
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
         assert!(
-            stats
-                .paths
-                .iter()
-                .any(|p| p.path == "aggregate/typed" && p.rows == 600 && p.materialized_rows == 0),
+            stats.paths.iter().any(|p| p.path == "aggregate/typed"
+                && p.rows == Some(600)
+                && p.materialized_rows == Some(0)),
             "{:?}",
             stats.paths
         );
@@ -1946,10 +1949,9 @@ fn selected_rows_reach_fold_callbacks() {
             let stats = q.stats();
             assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
             assert!(
-                stats
-                    .paths
-                    .iter()
-                    .any(|p| p.path == path && p.rows == 600 && p.materialized_rows == 0),
+                stats.paths.iter().any(|p| p.path == path
+                    && p.rows == Some(600)
+                    && p.materialized_rows == Some(0)),
                 "{:?}",
                 stats.paths
             );
@@ -2075,7 +2077,7 @@ fn selected_rows_reach_fold_callbacks() {
     let Err(e) = db.query_outcome("SELECT sum(lane_probe(id,v,true)) FROM t WHERE k<2", &[]) else {
         panic!("expected prefix failure")
     };
-    assert_eq!(e.message, "selected failure");
+    assert_eq!(e.message(), "selected failure");
     assert_eq!(FOLDED_ROWS.get(), 4); // rows 1, 5, 6, 10
     drop(db);
     let _ = std::fs::remove_file(&path);

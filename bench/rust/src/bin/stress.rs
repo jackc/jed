@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use jed::{Database, MemoryOptions, Session, Value};
+use jed::{Database, MemoryOptions, Transaction, Value};
 
 use jed_bench::{Checksum, Prng};
 
@@ -188,7 +188,7 @@ fn parse_op(op: &str) -> Vec<String> {
 /// query_scalar runs a single-column, single-row query on a read handle and renders the scalar to
 /// its canonical string (Value::render — so the decimal `sum(bigint)` result `1000` renders
 /// identically across cores). The invariant is a string compare, not folded into the checksum.
-fn query_scalar(rh: &mut Session, sql: &str) -> Result<String, String> {
+fn query_scalar(rh: &mut Transaction, sql: &str) -> Result<String, String> {
     let mut rows = rh.query(sql, &[]).map_err(|e| e.to_string())?;
     match rows.next().transpose().map_err(|e| e.to_string())? {
         Some(row) => row
@@ -204,7 +204,9 @@ fn query_scalar(rh: &mut Session, sql: &str) -> Result<String, String> {
 
 /// setup runs the file's setup SQL as one durable write transaction (committed version 1).
 fn setup(db: &Database, f: &StressFile) -> Result<(), String> {
-    let mut wh = db.write_session();
+    let mut wh = db
+        .begin(jed::AccessMode::ReadWrite)
+        .map_err(|e| e.to_string())?;
     for s in &f.setup {
         if let Err(e) = wh.execute(s, &[]) {
             let _ = wh.rollback();
@@ -220,7 +222,9 @@ fn check_final(db: &Database, f: &StressFile) -> Result<(String, bool), String> 
     let Some(query) = &f.final_query else {
         return Ok((String::new(), true));
     };
-    let mut rh = db.read_session();
+    let mut rh = db
+        .begin(jed::AccessMode::ReadOnly)
+        .map_err(|e| e.to_string())?;
     let rows = rh.query(query, &[]).map_err(|e| e.to_string())?;
     let mut sum = Checksum::new();
     let mut got: Vec<Vec<i64>> = Vec::new();
@@ -260,7 +264,9 @@ fn final_equal(got: &[Vec<i64>], want: &[Vec<i64>]) -> bool {
 
 fn run_writer(db: &Database, stmts: &[String], iterations: i64) -> Result<(), String> {
     for _ in 0..iterations {
-        let mut wh = db.write_session(); // blocks while another writer holds the gate (real contention)
+        let mut wh = db
+            .begin(jed::AccessMode::ReadWrite)
+            .map_err(|e| e.to_string())?; // blocks while another writer holds the gate (real contention)
         for s in stmts {
             if let Err(e) = wh.execute(s, &[]) {
                 let _ = wh.rollback();
@@ -280,7 +286,9 @@ fn run_reader(
     checks: &AtomicI64,
 ) -> Result<(), String> {
     for _ in 0..iterations {
-        let mut rh = db.read_session();
+        let mut rh = db
+            .begin(jed::AccessMode::ReadOnly)
+            .map_err(|e| e.to_string())?;
         let got = query_scalar(&mut rh, query)?; // rh drops at end of iteration → deregistered
         checks.fetch_add(1, Ordering::Relaxed);
         if got != expect {
@@ -357,8 +365,8 @@ struct SeqWorker {
     iterations: i64,
     iter: i64,
     op: usize,
-    wh: Option<Session>,
-    rh: Option<Session>,
+    wh: Option<Transaction<'static>>,
+    rh: Option<Transaction<'static>>,
 }
 
 impl SeqWorker {
@@ -426,7 +434,10 @@ fn step_seq(
 ) -> Result<(), String> {
     if w.kind == "writer" {
         if w.op == 0 {
-            w.wh = Some(db.write_session()); // gate is free (guaranteed by runnable)
+            w.wh = Some(
+                db.begin(jed::AccessMode::ReadWrite)
+                    .map_err(|e| e.to_string())?,
+            ); // gate is free (guaranteed by runnable)
             *gate_held = true;
             w.op += 1;
         } else if w.op <= w.stmts.len() {
@@ -448,7 +459,10 @@ fn step_seq(
     } else {
         match w.op {
             0 => {
-                w.rh = Some(db.read_session());
+                w.rh = Some(
+                    db.begin(jed::AccessMode::ReadOnly)
+                        .map_err(|e| e.to_string())?,
+                );
                 w.op += 1;
             }
             1 => {

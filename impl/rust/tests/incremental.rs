@@ -59,7 +59,8 @@ fn a_single_row_commit_appends_only_the_dirty_path() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
         .unwrap();
     // Enough rows for a multi-level tree at 256-byte pages (≈3 records/leaf). Each insert
@@ -113,7 +114,8 @@ fn a_single_row_commit_appends_only_the_dirty_path() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(ids(&mut db), (1..=31).collect::<Vec<_>>());
 }
 
@@ -137,7 +139,8 @@ fn delete_heavy_history_reopens_correctly() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
         .unwrap();
     for i in 1..=30 {
@@ -161,7 +164,8 @@ fn delete_heavy_history_reopens_correctly() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(ids(&mut db), (21..=30).collect::<Vec<_>>());
 }
 
@@ -180,7 +184,8 @@ fn meta_slots_alternate_across_commits() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
 
     // `create` seeds BOTH slots at txid 1, so two valid metas exist from the first moment.
     let img = std::fs::read(&path).unwrap();
@@ -205,7 +210,8 @@ fn meta_slots_alternate_across_commits() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(db.txid(), 3, "open adopts the highest valid txid");
 }
 
@@ -224,7 +230,8 @@ fn torn_latest_commit_falls_back_to_prior_snapshot() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap(); // txid 2 (slot 0)
     db.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap(); // txid 3 (slot 1)
@@ -247,7 +254,8 @@ fn torn_latest_commit_falls_back_to_prior_snapshot() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(db.txid(), 3, "fell back to the prior committed snapshot");
     assert_eq!(
         ids(&mut db),
@@ -276,7 +284,8 @@ fn small_database_file_stays_proportional() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     for i in 0..30 {

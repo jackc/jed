@@ -411,10 +411,10 @@ impl Engine {
     /// `main` otherwise (a bare name reaches only those two, attached-databases.md §3). An error with
     /// no `TableName`, or one whose database an inner site already named, passes through.
     pub(crate) fn stamp_database(&self, qualifier: Option<&str>, e: EngineError) -> EngineError {
-        let Some(table) = e.table_name.as_deref() else {
+        let Some(table) = e.table_name() else {
             return e;
         };
-        if e.database_name.is_some() {
+        if e.database_name().is_some() {
             return e;
         }
         let db = match qualifier {

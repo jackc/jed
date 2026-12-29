@@ -36,6 +36,7 @@ fn mem() -> Session {
     Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
+        .unwrap()
 }
 
 fn exec(s: &mut Session, sql: &str) {
@@ -48,10 +49,10 @@ fn drain(
     stmt: &jed::PreparedStatement,
     params: &[Value],
 ) -> (Vec<Vec<Value>>, i64) {
-    let mut rows = s.query_prepared(stmt, params).unwrap();
+    let mut rows = s.query(stmt, params).unwrap();
     let mut out = Vec::new();
     for r in &mut rows {
-        out.push(r.unwrap());
+        out.push(r.unwrap().into_values());
     }
     let cost = rows.cost();
     (out, cost)
@@ -78,18 +79,20 @@ fn insert_plan_ptr(stmt: &jed::PreparedStatement) -> *const () {
 #[test]
 fn correlated_probe_cache_validates_every_input() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut shadow = db.session(SessionOptions::default());
+    let mut shadow = db.session(SessionOptions::default()).unwrap();
     exec(
         &mut shadow,
         "CREATE TEMP TABLE target (id bigint PRIMARY KEY, flag bigint)",
     );
-    let mut s = db.session(SessionOptions {
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
-        capture_plan: true,
-        capture_paths: true,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            max_cost: crate::Limit::At(100_000),
+            lifetime_max_cost: crate::Limit::At(1_000_000),
+            capture_plan: true,
+            capture_paths: true,
+            ..Default::default()
+        })
+        .unwrap();
     for sql in [
         "CREATE TABLE parents (id bigint PRIMARY KEY)",
         "CREATE TABLE edges (pid bigint, dest bigint)",
@@ -106,7 +109,7 @@ fn correlated_probe_cache_validates_every_input() {
         AND (SELECT COUNT(*) FROM edges e WHERE e.pid=p.id)>0 ORDER BY p.id LIMIT 5";
     let stmt = s.prepare(sql).unwrap();
     let run = |s: &mut Session, stmt: &jed::PreparedStatement| {
-        let mut result = s.query_prepared(stmt, &[]).unwrap();
+        let mut result = s.query(stmt, &[]).unwrap();
         let rows = result.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         let stats = result.stats();
         (
@@ -239,12 +242,10 @@ fn insert_cache_fills_in_row_only_transaction() {
     let mut s = mem();
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let stmt = s.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
-    s.begin(true).unwrap();
-    s.execute_prepared(&stmt, &[Value::Int(1), Value::Int(10)])
-        .unwrap();
+    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
+    s.execute(&stmt, &[Value::Int(1), Value::Int(10)]).unwrap();
     let plan = insert_plan_ptr(&stmt);
-    s.execute_prepared(&stmt, &[Value::Int(2), Value::Int(20)])
-        .unwrap();
+    s.execute(&stmt, &[Value::Int(2), Value::Int(20)]).unwrap();
     assert_eq!(
         insert_plan_ptr(&stmt),
         plan,
@@ -276,7 +277,7 @@ fn insert_cache_excludes_mutable_and_complex_shapes() {
         "INSERT INTO t VALUES (4, 'conflict') ON CONFLICT DO NOTHING",
     ] {
         let stmt = s.prepare(sql).unwrap();
-        s.execute_prepared(&stmt, &[]).unwrap();
+        s.execute(&stmt, &[]).unwrap();
         assert!(stmt.insert_cache().borrow().is_none(), "cached {sql}");
     }
 }
@@ -321,13 +322,11 @@ fn insert_cache_invalidation_identities() {
     let mut s = mem();
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let stmt = s.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
-    s.execute_prepared(&stmt, &[Value::Int(1), Value::Int(10)])
-        .unwrap();
+    s.execute(&stmt, &[Value::Int(1), Value::Int(10)]).unwrap();
     let mut plan = insert_plan_ptr(&stmt);
 
     exec(&mut s, "CREATE TABLE unrelated (id i32 PRIMARY KEY)");
-    s.execute_prepared(&stmt, &[Value::Int(2), Value::Int(20)])
-        .unwrap();
+    s.execute(&stmt, &[Value::Int(2), Value::Int(20)]).unwrap();
     assert_ne!(
         insert_plan_ptr(&stmt),
         plan,
@@ -336,29 +335,25 @@ fn insert_cache_invalidation_identities() {
     plan = insert_plan_ptr(&stmt);
 
     exec(&mut s, "CREATE INDEX t_v_idx ON t (v)");
-    s.execute_prepared(&stmt, &[Value::Int(3), Value::Int(30)])
-        .unwrap();
+    s.execute(&stmt, &[Value::Int(3), Value::Int(30)]).unwrap();
     assert_ne!(insert_plan_ptr(&stmt), plan, "index DDL did not invalidate");
     plan = insert_plan_ptr(&stmt);
 
-    s.begin(true).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     exec(&mut s, "DROP INDEX t_v_idx");
-    s.execute_prepared(&stmt, &[Value::Int(4), Value::Int(40)])
-        .unwrap();
+    s.execute(&stmt, &[Value::Int(4), Value::Int(40)]).unwrap();
     assert_eq!(
         insert_plan_ptr(&stmt),
         plan,
         "working DDL execution replaced committed cache"
     );
     s.rollback().unwrap();
-    s.execute_prepared(&stmt, &[Value::Int(5), Value::Int(50)])
-        .unwrap();
+    s.execute(&stmt, &[Value::Int(5), Value::Int(50)]).unwrap();
     assert_eq!(insert_plan_ptr(&stmt), plan, "rollback lost old hit");
 
     exec(&mut s, "DROP TABLE t");
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
-    s.execute_prepared(&stmt, &[Value::Int(9), Value::Int(90)])
-        .unwrap();
+    s.execute(&stmt, &[Value::Int(9), Value::Int(90)]).unwrap();
     assert_ne!(
         insert_plan_ptr(&stmt),
         plan,
@@ -366,10 +361,10 @@ fn insert_cache_invalidation_identities() {
     );
 
     let db2 = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s2 = db2.session(SessionOptions::default());
+    let mut s2 = db2.session(SessionOptions::default()).unwrap();
     exec(&mut s2, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let before_other = insert_plan_ptr(&stmt);
-    s2.execute_prepared(&stmt, &[Value::Int(1), Value::Int(100)])
+    s2.execute(&stmt, &[Value::Int(1), Value::Int(100)])
         .unwrap();
     assert_ne!(
         insert_plan_ptr(&stmt),
@@ -381,7 +376,7 @@ fn insert_cache_invalidation_identities() {
     attached_db
         .attach("aux", AttachSource::memory(), false)
         .unwrap();
-    let mut attached_session = attached_db.session(SessionOptions::default());
+    let mut attached_session = attached_db.session(SessionOptions::default()).unwrap();
     exec(
         &mut attached_session,
         "CREATE TABLE aux.t (id i32 PRIMARY KEY, v i32)",
@@ -390,7 +385,7 @@ fn insert_cache_invalidation_identities() {
         .prepare("INSERT INTO aux.t VALUES ($1, $2)")
         .unwrap();
     attached_session
-        .execute_prepared(&attached, &[Value::Int(1), Value::Int(10)])
+        .execute(&attached, &[Value::Int(1), Value::Int(10)])
         .unwrap();
     let attached_plan = insert_plan_ptr(&attached);
     attached_db.detach("aux").unwrap();
@@ -402,7 +397,7 @@ fn insert_cache_invalidation_identities() {
         "CREATE TABLE aux.t (id i32 PRIMARY KEY, v i32)",
     );
     attached_session
-        .execute_prepared(&attached, &[Value::Int(2), Value::Int(20)])
+        .execute(&attached, &[Value::Int(2), Value::Int(20)])
         .unwrap();
     assert_ne!(
         insert_plan_ptr(&attached),
@@ -411,22 +406,22 @@ fn insert_cache_invalidation_identities() {
     );
 
     let shadow_db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut b = shadow_db.session(SessionOptions::default());
+    let mut b = shadow_db.session(SessionOptions::default()).unwrap();
     exec(&mut b, "CREATE TEMP TABLE t (id i32 PRIMARY KEY, v i32)");
-    let mut a = shadow_db.session(SessionOptions::default());
+    let mut a = shadow_db.session(SessionOptions::default()).unwrap();
     exec(&mut a, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let shadow_stmt = shadow_db.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
-    a.execute_prepared(&shadow_stmt, &[Value::Int(1), Value::Int(10)])
+    a.execute(&shadow_stmt, &[Value::Int(1), Value::Int(10)])
         .unwrap();
     let persistent_plan = insert_plan_ptr(&shadow_stmt);
-    b.execute_prepared(&shadow_stmt, &[Value::Int(1), Value::Int(111)])
+    b.execute(&shadow_stmt, &[Value::Int(1), Value::Int(111)])
         .unwrap();
     assert_eq!(
         insert_plan_ptr(&shadow_stmt),
         persistent_plan,
         "temp execution replaced cache"
     );
-    a.execute_prepared(&shadow_stmt, &[Value::Int(2), Value::Int(20)])
+    a.execute(&shadow_stmt, &[Value::Int(2), Value::Int(20)])
         .unwrap();
     assert_eq!(insert_plan_ptr(&shadow_stmt), persistent_plan);
 }
@@ -434,27 +429,29 @@ fn insert_cache_invalidation_identities() {
 #[test]
 fn insert_cache_rechecks_privilege_and_read_only() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut writer = db.session(SessionOptions::default());
+    let mut writer = db.session(SessionOptions::default()).unwrap();
     exec(&mut writer, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let stmt = db.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
     writer
-        .execute_prepared(&stmt, &[Value::Int(1), Value::Int(10)])
+        .execute(&stmt, &[Value::Int(1), Value::Int(10)])
         .unwrap();
     let plan = insert_plan_ptr(&stmt);
 
-    let mut restricted = db.session(SessionOptions {
-        default_privileges: PrivilegeSet::EMPTY.with(Privilege::Select),
-        ..SessionOptions::default()
-    });
+    let mut restricted = db
+        .session(SessionOptions {
+            default_privileges: PrivilegeSet::EMPTY.with(Privilege::Select),
+            ..SessionOptions::default()
+        })
+        .unwrap();
     let err = restricted
-        .execute_prepared(&stmt, &[Value::Int(2), Value::Int(20)])
+        .execute(&stmt, &[Value::Int(2), Value::Int(20)])
         .unwrap_err();
     assert_eq!(err.code(), "42501");
     assert_eq!(insert_plan_ptr(&stmt), plan);
 
-    writer.begin(false).unwrap();
+    writer.execute("BEGIN READ ONLY", &[]).map(|_| ()).unwrap();
     let err = writer
-        .execute_prepared(&stmt, &[Value::Int(2), Value::Int(20)])
+        .execute(&stmt, &[Value::Int(2), Value::Int(20)])
         .unwrap_err();
     assert_eq!(err.code(), "25006");
     writer.rollback().unwrap();
@@ -477,18 +474,32 @@ fn insert_cache_collation_upgrade_invalidates() {
     )
     .unwrap();
     let stmt = db.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
-    crate::api::Transaction::borrow(&mut db)
-        .execute_prepared(&stmt, &[Value::Int(1), Value::Text("a".into())])
-        .unwrap();
+    crate::api::drain_affected(
+        db.query_ast_cached(
+            stmt.ast(),
+            &[Value::Int(1), Value::Text("a".into())],
+            Some(stmt.cache()),
+            Some(stmt.insert_cache()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let plan = insert_plan_ptr(&stmt);
     let loaded = env.collation("unicode").unwrap();
     let mut skewed = (*loaded).clone();
     skewed.unicode_version = "0.0.0".to_string();
     db.committed.put_collation(std::sync::Arc::new(skewed));
     assert_eq!(db.upgrade_collations().unwrap(), 1);
-    crate::api::Transaction::borrow(&mut db)
-        .execute_prepared(&stmt, &[Value::Int(2), Value::Text("b".into())])
-        .unwrap();
+    crate::api::drain_affected(
+        db.query_ast_cached(
+            stmt.ast(),
+            &[Value::Int(2), Value::Text("b".into())],
+            Some(stmt.cache()),
+            Some(stmt.insert_cache()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert_ne!(insert_plan_ptr(&stmt), plan);
 }
 
@@ -496,8 +507,8 @@ fn insert_cache_collation_upgrade_invalidates() {
 fn insert_cache_hit_matches_fresh_resolution() {
     let db_cached = Database::create_memory(MemoryOptions::default()).unwrap();
     let db_fresh = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut cached = db_cached.session(SessionOptions::default());
-    let mut fresh = db_fresh.session(SessionOptions::default());
+    let mut cached = db_cached.session(SessionOptions::default()).unwrap();
+    let mut fresh = db_fresh.session(SessionOptions::default()).unwrap();
     for s in [&mut cached, &mut fresh] {
         exec(
             s,
@@ -529,14 +540,14 @@ fn insert_cache_hit_matches_fresh_resolution() {
     );
 
     let hit_err = cached
-        .query_prepared(&stmt, &[Value::Int(2), Value::Int(20)])
+        .query(&stmt, &[Value::Int(2), Value::Int(20)])
         .err()
         .expect("duplicate error");
     let fresh_error_stmt = db_fresh
         .prepare("INSERT INTO t (id, v) VALUES ($1, $2) RETURNING id, note")
         .unwrap();
     let fresh_err = fresh
-        .query_prepared(&fresh_error_stmt, &[Value::Int(2), Value::Int(20)])
+        .query(&fresh_error_stmt, &[Value::Int(2), Value::Int(20)])
         .err()
         .expect("duplicate error");
     assert_eq!(hit_err.code(), fresh_err.code());
@@ -695,7 +706,7 @@ fn estimator_revision_rollback_restores_cache_hit() {
         std::rc::Rc::clone(&cache.as_ref().unwrap().plan)
     };
 
-    s.begin(true).unwrap();
+    s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     exec(&mut s, "INSERT INTO t VALUES (2, 10)");
     let (inside, _) = drain(&mut s, &stmt, &[Value::Int(10)]);
     assert_eq!(inside, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
@@ -721,7 +732,7 @@ fn estimator_revision_rollback_restores_cache_hit() {
 fn attachment_has_independent_estimator_signature() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     db.attach("aux", AttachSource::memory(), false).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(&mut s, "CREATE TABLE aux.t (id i32 PRIMARY KEY, v i32)");
     exec(&mut s, "INSERT INTO aux.t VALUES (1, 10)");
     let stmt = db.prepare("SELECT id FROM aux.t WHERE v = $1").unwrap();
@@ -884,7 +895,7 @@ fn subquery_plan_correct_across_executes() {
 #[test]
 fn statement_shared_across_sessions() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut a = db.session(SessionOptions::default());
+    let mut a = db.session(SessionOptions::default()).unwrap();
     seed_orders(&mut a, 5);
     let stmt = db
         .prepare("SELECT id, amount FROM orders WHERE id = $1")
@@ -893,7 +904,7 @@ fn statement_shared_across_sessions() {
     let (ra, ca) = drain(&mut a, &stmt, &[Value::Int(3)]);
     assert_eq!(ra, vec![vec![Value::Int(3), Value::Int(300)]]);
 
-    let mut b = db.session(SessionOptions::default());
+    let mut b = db.session(SessionOptions::default()).unwrap();
     let (rb, cb) = drain(&mut b, &stmt, &[Value::Int(3)]);
     assert_eq!(rb, vec![vec![Value::Int(3), Value::Int(300)]]);
     assert_eq!(cb, ca, "cross-session reuse must be cost-identical");
@@ -906,8 +917,8 @@ fn statement_shared_across_sessions() {
 fn distinct_databases_no_false_hit() {
     let db1 = Database::create_memory(MemoryOptions::default()).unwrap();
     let db2 = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s1 = db1.session(SessionOptions::default());
-    let mut s2 = db2.session(SessionOptions::default());
+    let mut s1 = db1.session(SessionOptions::default()).unwrap();
+    let mut s2 = db2.session(SessionOptions::default()).unwrap();
     // One CREATE each → both cores sit at the SAME catalog generation with different table shapes.
     exec(&mut s1, "CREATE TABLE t (id i32 PRIMARY KEY, a i32)");
     exec(&mut s2, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32)");
@@ -935,11 +946,11 @@ fn temp_shadow_replans() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     // Session B creates its temp table FIRST (a temp name may not shadow an existing persistent
     // table, but a later persistent CREATE in another session cannot see B's temp domain).
-    let mut b = db.session(SessionOptions::default());
+    let mut b = db.session(SessionOptions::default()).unwrap();
     exec(&mut b, "CREATE TEMP TABLE t (id i32 PRIMARY KEY, v i32)");
     exec(&mut b, "INSERT INTO t VALUES (1, 111)");
 
-    let mut a = db.session(SessionOptions::default());
+    let mut a = db.session(SessionOptions::default()).unwrap();
     exec(&mut a, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32)");
     exec(&mut a, "INSERT INTO t VALUES (1, 10, 20)");
 
@@ -972,19 +983,16 @@ fn temp_shadow_replans() {
 #[test]
 fn transaction_runs_prepared() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let insert = db.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
     let select = db.prepare("SELECT v FROM t WHERE id = $1").unwrap();
 
-    s.execute_prepared(&insert, &[Value::Int(1), Value::Int(100)])
+    s.execute(&insert, &[Value::Int(1), Value::Int(100)])
         .unwrap();
     s.update(|tx| {
-        assert_eq!(
-            tx.execute_prepared(&insert, &[Value::Int(2), Value::Int(200)])?,
-            1
-        );
-        let mut rows = tx.query_prepared(&select, &[Value::Int(2)])?;
+        assert_eq!(tx.execute(&insert, &[Value::Int(2), Value::Int(200)])?, 1);
+        let mut rows = tx.query(&select, &[Value::Int(2)])?;
         let row = rows.next().expect("in-tx prepared read")?;
         assert_eq!(row, vec![Value::Int(200)]);
         Ok(())

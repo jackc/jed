@@ -99,17 +99,17 @@ fn explicit_transaction_on_a_session_persists_then_rolls_back() {
         .unwrap();
         // Explicit transactions live on a Session (the persistent default-session bridge was removed
         // from `Database`): mint one over the file-backed core and drive BEGIN/COMMIT/ROLLBACK on it.
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
             .unwrap();
         // A committed explicit block is durable.
-        s.begin(true).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         s.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
         s.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
         s.commit().unwrap();
         assert_eq!(count_session(&mut s), 2);
         // A rolled-back block leaves nothing.
-        s.begin(true).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         s.query_outcome("INSERT INTO t VALUES (3)", &[]).unwrap();
         s.rollback().unwrap();
         assert_eq!(count_session(&mut s), 2);
@@ -240,7 +240,7 @@ fn file_backed_readers_run_concurrently_with_a_committing_writer() {
     let db = Database::open_with_options(
         &path,
         OpenOptions {
-            cache_bytes: 4 * 256, // only a handful of resident leaves
+            cache_bytes: crate::Limit::At(4 * 256), // only a handful of resident leaves
             skip_fsync: true,
             ..OpenOptions::default()
         },

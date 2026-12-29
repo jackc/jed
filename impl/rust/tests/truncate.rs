@@ -38,7 +38,7 @@ fn create_file(path: &Path) -> Database {
 
 /// Grow table `t` to 2000 wide rows, then delete all but 100: most pages end up dead.
 fn grow_and_shrink(db: &Database) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     s.execute("CREATE TABLE t (id i64 PRIMARY KEY, pad text, n i64)", &[])
         .unwrap();
     s.execute("CREATE INDEX t_n ON t (n)", &[]).unwrap();
@@ -52,23 +52,27 @@ fn grow_and_shrink(db: &Database) {
 
 /// `n` single-row updates of `t`, each its own durable commit, touching the table and its index.
 fn churn(db: &Database, n: usize, tag: &str) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for k in 0..n {
         let sql = format!(
             "UPDATE t SET pad = '{tag}{k}' || repeat('y', 200), n = n + 7 WHERE id = {}",
             1 + k % 100
         );
         s.execute(&sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
     }
 }
 
 fn rows_and_cost(db: &Database, sql: &str) -> (Vec<Vec<Value>>, i64) {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let mut rows = s
         .query(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
-    let collected: Vec<Vec<Value>> = rows.by_ref().collect::<Result<_, _>>().unwrap();
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()));
+    let collected: Vec<Vec<Value>> = rows
+        .by_ref()
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     (collected, rows.cost())
 }
 
@@ -119,7 +123,7 @@ fn trailing_truncation_waits_for_an_older_reader() {
     let reader = db.read_session();
     let mut high = db.page_count();
     {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         for k in 0..400 {
             s.execute(
                 &format!("UPDATE t SET n = {k} WHERE id = {}", 1 + k % 100),

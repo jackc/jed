@@ -12,7 +12,8 @@ use jed::{Database, MemoryOptions, Session, SessionOptions};
 fn mem() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE ev (id i32 PRIMARY KEY, at timestamptz)", &[])
         .unwrap();
     // 12:00 UTC, and 12:00 at UTC+2 (= 10:00 UTC).
@@ -25,7 +26,7 @@ fn mem() -> Session {
 }
 
 fn ids(db: &mut Session, stmt: &jed::PreparedStatement, params: &[Value]) -> Vec<Value> {
-    db.query_prepared(stmt, params)
+    db.query(stmt, params)
         .unwrap()
         .map(|row| row.unwrap()[0].clone())
         .collect()
@@ -58,9 +59,9 @@ fn prepared_insert_rereads_the_session_zone() {
     let ins = db
         .prepare("INSERT INTO ev VALUES ($1, '2024-07-15 12:00:00')")
         .unwrap();
-    db.execute_prepared(&ins, &[Value::Int(3)]).unwrap();
+    db.execute(&ins, &[Value::Int(3)]).unwrap();
     db.set_time_zone("-02:00").unwrap();
-    db.execute_prepared(&ins, &[Value::Int(4)]).unwrap();
+    db.execute(&ins, &[Value::Int(4)]).unwrap();
     db.set_time_zone("UTC").unwrap();
     let q = db
         .prepare("SELECT id FROM ev WHERE at = '2024-07-15 10:00:00' ORDER BY id")

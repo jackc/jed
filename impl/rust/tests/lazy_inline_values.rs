@@ -108,7 +108,8 @@ fn paged_inline_values_match_resident_across_query_shapes() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         seed(&mut db);
         drop(db);
     }
@@ -117,7 +118,8 @@ fn paged_inline_values_match_resident_across_query_shapes() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     seed(&mut mem);
     let mut paged = Database::open_with_options(
         &path,
@@ -127,7 +129,8 @@ fn paged_inline_values_match_resident_across_query_shapes() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
 
     let queries = [
         // Whole-row and per-column projection (every deferred type resolves).
@@ -220,7 +223,8 @@ fn mutations_preserve_untouched_inline_values() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         seed(&mut db);
         drop(db);
     }
@@ -229,7 +233,8 @@ fn mutations_preserve_untouched_inline_values() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     seed(&mut mem);
 
     let mutations = [
@@ -263,7 +268,8 @@ fn mutations_preserve_untouched_inline_values() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         for m in mutations {
             paged.query_outcome(m, &[]).unwrap();
         }
@@ -279,7 +285,8 @@ fn mutations_preserve_untouched_inline_values() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in [
         "SELECT * FROM t",
         "SELECT id, name, amount, doc, tags, home, span, data FROM t ORDER BY id",
@@ -333,7 +340,8 @@ fn untouched_corrupt_inline_body_defers_its_error() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, body text, n i32)", &[])
             .unwrap();
         db.query_outcome(
@@ -358,7 +366,8 @@ fn untouched_corrupt_inline_body_defers_its_error() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         let mut bytes = db.to_image(ps as u32, db.txid()).unwrap();
         drop(db);
         let needle = marker.as_bytes();
@@ -383,7 +392,8 @@ fn untouched_corrupt_inline_body_defers_its_error() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     // Open faulted the leaf (skip-walk only); untouching queries never construct the body.
     assert_eq!(rows_sorted(&mut db, "SELECT id FROM t").len(), 2);
     assert_eq!(
@@ -435,7 +445,8 @@ fn untouched_deferred_column_rides_a_spilling_sort() {
     let _ = std::fs::remove_file(&path);
     let mut mem = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     {
         let mut db = Database::create(
             &path,
@@ -448,7 +459,8 @@ fn untouched_deferred_column_rides_a_spilling_sort() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         for db in [&mut mem as &mut Session, &mut db] {
             db.query_outcome(
                 "CREATE TABLE t (id i32 PRIMARY KEY, k i32, label text, doc jsonb)",
@@ -477,8 +489,9 @@ fn untouched_deferred_column_rides_a_spilling_sort() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
-    paged.set_work_mem(128); // ~2-3 rows per run → dozens of spilled runs + a deep k-way merge
+    .session(SessionOptions::default())
+    .unwrap();
+    paged.set_work_mem(crate::Limit::At(128)).unwrap(); // ~2-3 rows per run → dozens of spilled runs + a deep k-way merge
 
     for sql in [
         // The deferred `label`/`doc` are never referenced — they ride the sorter unresolved.

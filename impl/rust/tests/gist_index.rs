@@ -11,7 +11,7 @@ use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session,
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
 }
 
 fn ids(db: &mut Session, sql: &str) -> Vec<i64> {
@@ -38,7 +38,8 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 fn ranges_db() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
     run(&mut db, "CREATE INDEX t_r_gist ON t USING gist (r)");
     for (id, lit) in [
@@ -119,7 +120,8 @@ fn drop_gist_index() {
 fn gist_on_unsupported_type_is_42704() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j json)");
     // No GiST opclass at all for a type with no equality (json) — 42704 (gist.md §6).
     assert_eq!(
@@ -135,7 +137,8 @@ fn gist_on_unsupported_type_is_42704() {
 fn gist_on_deferred_scalar_is_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, s text, b bytea, d decimal)",
@@ -158,7 +161,8 @@ fn gist_on_deferred_scalar_is_0a000() {
 fn scalar_gist_equal_gather() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, room i32)");
     run(&mut db, "CREATE INDEX t_room_gist ON t USING gist (room)");
     for (id, room) in [(1, 10), (2, 20), (3, 10), (4, 30), (5, 20), (6, 10)] {
@@ -224,7 +228,8 @@ fn scalar_gist_file_backed_round_trip() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, room i32)");
         run(&mut db, "CREATE INDEX t_room_gist ON t USING gist (room)");
         for (id, room) in [(1, 10), (2, 20), (3, 10), (4, 30), (5, 20), (6, 10)] {
@@ -244,7 +249,8 @@ fn scalar_gist_file_backed_round_trip() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         assert_eq!(
             ids(&mut db, "SELECT id FROM t WHERE room = 20 ORDER BY id"),
             vec![2, 5]
@@ -264,7 +270,8 @@ fn scalar_gist_file_backed_round_trip() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         assert_eq!(
             ids(&mut db, "SELECT id FROM t WHERE room = 20 ORDER BY id"),
             vec![2, 5, 7]
@@ -276,7 +283,8 @@ fn scalar_gist_file_backed_round_trip() {
 fn gist_unique_is_0a000() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range)",
@@ -291,7 +299,8 @@ fn gist_unique_is_0a000() {
 fn gist_unknown_access_method_is_42704() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
     assert_eq!(
         err_code(&mut db, "CREATE INDEX ON t USING brin (r)"),
@@ -320,7 +329,8 @@ fn gist_file_backed_round_trip() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
         run(&mut db, "CREATE INDEX t_r_gist ON t USING gist (r)");
         for (id, lit) in [
@@ -352,7 +362,8 @@ fn gist_file_backed_round_trip() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         assert_eq!(
             ids(
                 &mut db,
@@ -387,7 +398,8 @@ fn gist_file_backed_round_trip() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         assert_eq!(
             ids(
                 &mut db,
@@ -406,7 +418,8 @@ fn gist_file_backed_round_trip() {
 fn booking_db() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE booking (id i32 PRIMARY KEY, room i32, during i32range, \
@@ -530,7 +543,8 @@ fn exclude_update_end_state_swap_succeeds() {
 fn single_column_range_exclude() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(
         &mut db,
         "CREATE TABLE rsv (id i32 PRIMARY KEY, during i32range, EXCLUDE USING gist (during WITH &&))",
@@ -548,7 +562,8 @@ fn single_column_range_exclude() {
 fn exclude_type_errors() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // `&&` over a non-range column → 42704 (no range_ops opclass for it).
     assert_eq!(
         err_code(
@@ -620,7 +635,8 @@ fn exclude_file_backed_round_trip() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         run(
             &mut db,
             "CREATE TABLE booking (id i32 PRIMARY KEY, room i32, during i32range, \
@@ -647,7 +663,8 @@ fn exclude_file_backed_round_trip() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         // The persisted constraint still rejects a conflict after reopen.
         assert_eq!(
             err_code(&mut db, "INSERT INTO booking VALUES (4, 101, '[15,25)')"),
@@ -672,7 +689,7 @@ fn an_entry_longer_than_a_node_is_refused() {
         ..MemoryOptions::default()
     })
     .unwrap();
-    let mut db = database.session(SessionOptions::default());
+    let mut db = database.session(SessionOptions::default()).unwrap();
     let insert = |last: u32, length: usize| {
         format!(
             "INSERT INTO t SELECT repeat('k', {}) || g, int4range(g, g + 2) \

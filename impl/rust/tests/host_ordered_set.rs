@@ -27,13 +27,13 @@ fn memory_db(env: Environment) -> Database {
 
 fn run(s: &mut Session, sql: &str) {
     s.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 fn joined(s: &mut Session, sql: &str) -> String {
     match s
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -181,7 +181,7 @@ fn host_ordered_set_registration_errors() {
     ];
     for (name, a) in registers {
         if let Err(e) = Environment::builder().register_aggregate(a) {
-            panic!("{name}: {}", e.message);
+            panic!("{name}: {}", e.message());
         }
     }
 
@@ -277,7 +277,7 @@ fn host_ordered_set_api() {
         .unwrap()
         .build();
     let db = memory_db(env);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     run(
         &mut s,
         "CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i64, s text)",
@@ -341,7 +341,7 @@ fn ordered_set_definition_kernel_missing_on_reopen() {
         .unwrap()
         .build();
     let db = memory_db(env);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'",
         "CREATE FUNCTION plus(i64, i64) RETURNS i64 LANGUAGE internal AS 'jed.test/k.plus'",
@@ -358,8 +358,8 @@ fn ordered_set_definition_kernel_missing_on_reopen() {
     );
     let image = db.to_image(PAGE_SIZE, 1).unwrap();
     let reopened = Database::from_image(&image, Environment::builder().build())
-        .unwrap_or_else(|e| panic!("the file must open: {}", e.message));
-    let mut e = reopened.session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("the file must open: {}", e.message()));
+    let mut e = reopened.session(SessionOptions::default()).unwrap();
     assert_eq!(
         err_code(&mut e, "SELECT o(10) WITHIN GROUP (ORDER BY n) FROM t"),
         "XX002",

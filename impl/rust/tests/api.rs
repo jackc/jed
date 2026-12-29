@@ -27,7 +27,8 @@ fn create_commit_reopen_round_trips() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(db.txid(), 1); // the initial empty image is committed at create
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
@@ -45,7 +46,8 @@ fn create_commit_reopen_round_trips() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(db.txid(), after_commit);
     match db.query_outcome("SELECT id, v FROM t", &[]).unwrap() {
         Outcome::Query { rows, .. } => assert_eq!(
@@ -81,7 +83,8 @@ fn create_over_existing_file_is_58p02() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         Database::create(
             &path,
@@ -117,9 +120,9 @@ fn in_memory_create_rejects_invalid_page_size() {
         .unwrap_or_else(|| panic!("page size {page_size} was accepted"));
         assert_eq!(err.code(), "0A000", "page size {page_size}");
         assert!(
-            err.message.contains(cause),
+            err.message().contains(cause),
             "page size {page_size}: {}",
-            err.message
+            err.message()
         );
     }
 }
@@ -131,7 +134,7 @@ fn create_rejects_an_empty_path() {
         .err()
         .unwrap();
     assert_eq!(err.code(), "22023");
-    assert_eq!(err.message, "database path must not be empty");
+    assert_eq!(err.message(), "database path must not be empty");
 }
 
 /// `open.read_only` contradicts creating a file: 22023, and nothing is created (api.md §2.1).
@@ -152,7 +155,7 @@ fn create_rejects_read_only() {
     .err()
     .unwrap();
     assert_eq!(err.code(), "22023");
-    assert_eq!(err.message, "a database cannot be created read-only");
+    assert_eq!(err.message(), "a database cannot be created read-only");
     assert!(!path.exists(), "a refused create left a file");
     assert!(
         !PathBuf::from(format!("{}.lock", path.display())).exists(),
@@ -183,7 +186,7 @@ fn file_create_rejects_invalid_page_size_before_creating() {
 fn create_memory_round_trips() {
     let db = Database::create_memory(MemoryOptions {
         page_size: 1024,
-        max_storage_bytes: 1 << 30,
+        max_storage_bytes: crate::Limit::At(1 << 30),
         ..Default::default()
     })
     .unwrap();
@@ -224,7 +227,8 @@ fn create_with_custom_page_size_round_trips() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(db.page_size(), 256);
     drop(db);
 
@@ -239,7 +243,8 @@ fn create_with_custom_page_size_round_trips() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(db.page_size(), 256);
 }
 
@@ -261,7 +266,8 @@ fn autocommit_persists_each_write_across_close() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap(); // autocommitted, no explicit commit
@@ -275,7 +281,8 @@ fn autocommit_persists_each_write_across_close() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     match db.query_outcome("SELECT id FROM t", &[]).unwrap() {
         Outcome::Query { rows, .. } => {
             assert_eq!(
@@ -293,7 +300,8 @@ fn commit_and_rollback_are_noops_under_autocommit() {
     // With no explicit transaction open, both are lenient no-op successes (transactions.md §4.2).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
@@ -309,19 +317,24 @@ fn commit_and_rollback_are_noops_under_autocommit() {
 fn prepare_execute_and_query_with_params() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     let insert = db.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
-    db.execute_prepared(&insert, &[Value::Int(1), Value::Int(100)])
+    db.execute(&insert, &[Value::Int(1), Value::Int(100)])
         .unwrap();
-    db.execute_prepared(&insert, &[Value::Int(2), Value::Int(200)])
+    db.execute(&insert, &[Value::Int(2), Value::Int(200)])
         .unwrap();
 
     let select = db.prepare("SELECT id, v FROM t WHERE v = $1").unwrap();
-    let mut rows = db.query_prepared(&select, &[Value::Int(200)]).unwrap();
+    let mut rows = db.query(&select, &[Value::Int(200)]).unwrap();
     assert_eq!(rows.column_names(), &["id".to_string(), "v".to_string()]);
-    let collected: Vec<Vec<Value>> = rows.by_ref().collect::<Result<_, _>>().unwrap();
+    let collected: Vec<Vec<Value>> = rows
+        .by_ref()
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(collected, vec![vec![Value::Int(2), Value::Int(200)]]);
     assert!(rows.cost() >= 0);
 }
@@ -330,7 +343,8 @@ fn prepare_execute_and_query_with_params() {
 fn one_shot_query_iterates_rows() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (1), (2), (3)", &[])
@@ -350,7 +364,8 @@ fn query_on_non_query_statement_is_total() {
     // effect-then-error surprise). A DDL run through `query` succeeds and yields an empty result.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let mut rows = db
         .query("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
@@ -370,7 +385,8 @@ fn execute_returns_affected_row_count() {
     // carries no count and reports 0 (spec/design/api.md §11).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         db.execute("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
             .unwrap(),
@@ -390,14 +406,15 @@ fn execute_returns_affected_row_count() {
     assert_eq!(db.execute("SELECT id FROM t", &[]).unwrap(), 0); // a drained SELECT carries no count
     // The prepared exec sibling returns the same count off the total `query` seam.
     let ins = db.prepare("INSERT INTO t VALUES ($1)").unwrap();
-    assert_eq!(db.execute_prepared(&ins, &[Value::Int(99)]).unwrap(), 1);
+    assert_eq!(db.execute(&ins, &[Value::Int(99)]).unwrap(), 1);
 }
 
 #[test]
 fn errors_surface_with_sqlstate() {
     let db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(db.prepare("SELCT 1").err().unwrap().code(), "42601");
 }
 
@@ -405,7 +422,8 @@ fn errors_surface_with_sqlstate() {
 fn commit_on_in_memory_is_noop_success() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     let before = db.txid();
@@ -434,7 +452,8 @@ fn incremental_commit_round_trips_to_canonical_image() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (5, 50)", &[])
@@ -451,7 +470,8 @@ fn incremental_commit_round_trips_to_canonical_image() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert_eq!(
         reopened
             .to_image(reopened.page_size(), reopened.txid())
@@ -479,7 +499,8 @@ fn open_read_only_blocks_writes_and_never_touches_the_file() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (1)", &[]).unwrap();
@@ -495,7 +516,8 @@ fn open_read_only_blocks_writes_and_never_touches_the_file() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert!(db.read_only());
 
     // Reads work — bare and inside an explicit block (plain BEGIN defaults to READ ONLY here).
@@ -534,7 +556,14 @@ fn open_read_only_blocks_writes_and_never_touches_the_file() {
             .code(),
         "25006"
     );
-    assert_eq!(db.begin(true).err().unwrap().code(), "25006");
+    assert_eq!(
+        db.execute("BEGIN READ WRITE", &[])
+            .map(|_| ())
+            .err()
+            .unwrap()
+            .code(),
+        "25006"
+    );
     db.view(|tx| tx.query("SELECT id FROM t", &[]).map(|_| ()))
         .unwrap();
     assert_eq!(
@@ -558,7 +587,8 @@ fn open_read_only_blocks_writes_and_never_touches_the_file() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     assert!(!db.read_only());
     db.query_outcome("INSERT INTO t VALUES (2)", &[]).unwrap();
 }
@@ -571,7 +601,8 @@ fn rows_affected_reports_dml_counts() {
     // RETURNING is a query outcome (its row count is the result's length).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let affected = |out: Outcome| match out {
         Outcome::Statement { rows_affected, .. } => rows_affected,
         Outcome::Query { .. } => panic!("expected a statement outcome"),
@@ -619,16 +650,20 @@ fn rows_affected_reports_dml_counts() {
 #[test]
 fn execution_stats() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions {
-        capture_plan: true,
-        max_cost: 100000,
-        lifetime_max_cost: 1000000,
-        ..Default::default()
-    });
-    let mut plain = db.session(SessionOptions {
-        max_cost: 100000,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            capture_plan: true,
+            max_cost: crate::Limit::At(100000),
+            lifetime_max_cost: crate::Limit::At(1000000),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut plain = db
+        .session(SessionOptions {
+            max_cost: crate::Limit::At(100000),
+            ..Default::default()
+        })
+        .unwrap();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     s.execute("INSERT INTO t VALUES (1,10),(2,20),(3,30)", &[])
@@ -647,7 +682,7 @@ fn execution_stats() {
         let stmt = s.prepare(sql).unwrap();
         for _ in 0..2 {
             let before = s.lifetime_cost();
-            let mut rows = s.query_prepared(&stmt, &[]).unwrap();
+            let mut rows = s.query(&stmt, &[]).unwrap();
             assert!(!rows.stats().complete);
             assert_eq!(rows.stats().actual_rows, 0);
             for op in rows.stats().plan {
@@ -660,7 +695,7 @@ fn execution_stats() {
                         op.hash_build_rows,
                         op.hash_probe_rows
                     ],
-                    [-1; 6]
+                    [None; 6]
                 );
             }
             let result = rows.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
@@ -671,11 +706,11 @@ fn execution_stats() {
             assert_eq!(stats.actual_cost, s.lifetime_cost() - before);
             assert!(stats.plan[0].estimated_cost > 0);
             assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
-            assert_eq!(stats.plan[0].actual_rows, stats.actual_rows);
+            assert_eq!(stats.plan[0].actual_rows, Some(stats.actual_rows as u64));
             if sql == "SELECT 1 LIMIT 1" {
-                assert_eq!(stats.plan[0].input_rows, 1);
+                assert_eq!(stats.plan[0].input_rows, Some(1));
                 assert_eq!(stats.plan[1].node, "Result");
-                assert_eq!(stats.plan[1].actual_rows, 1);
+                assert_eq!(stats.plan[1].actual_rows, Some(1));
             }
             let profile = plain
                 .query(&format!("EXPLAIN ANALYZE {sql}"), &[])
@@ -700,7 +735,7 @@ fn execution_stats() {
                         op.hash_build_rows,
                         op.hash_probe_rows
                     ]
-                    .map(Value::Int),
+                    .map(|n| Value::Int(n.map_or(-1, |n| n as i64))),
                     "{sql}: {}",
                     op.node
                 );
@@ -709,7 +744,7 @@ fn execution_stats() {
                 assert_eq!(row[1], Value::Text(op.node.clone()));
                 assert_eq!(row[5], Value::Int(op.actual_cost));
             }
-            let mut other = plain.query_prepared(&stmt, &[]).unwrap();
+            let mut other = plain.query(&stmt, &[]).unwrap();
             assert_eq!(
                 other.by_ref().collect::<jed::Result<Vec<_>>>().unwrap(),
                 result
@@ -722,7 +757,7 @@ fn execution_stats() {
     let point = s.prepare(sql).unwrap();
     for value in [Value::Int(1), Value::Null, Value::Int(3), Value::Int(1)] {
         let args = [value];
-        let mut read = s.query_prepared(&point, &args).unwrap();
+        let mut read = s.query(&point, &args).unwrap();
         read.close();
         let stats = read.stats();
         let explain = plain
@@ -750,8 +785,8 @@ fn execution_stats() {
     assert!(early.next().is_none());
     assert!(!early.stats().complete);
     assert_eq!(early.stats().actual_rows, 1);
-    assert!(early.stats().plan.iter().all(|op| op.actual_rows == -1));
-    s.set_max_cost(1);
+    assert!(early.stats().plan.iter().all(|op| op.actual_rows.is_none()));
+    s.set_max_cost(crate::Limit::At(1)).unwrap();
     let mut failed = s.query("SELECT sum(v) FROM t", &[]).unwrap();
     assert_eq!(failed.next().unwrap().unwrap_err().code(), "54P01");
     assert!(!failed.stats().complete);
@@ -762,33 +797,37 @@ fn execution_stats() {
 fn execution_paths() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let limits = SessionOptions {
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
-        max_query_memory_bytes: 1 << 20,
+        max_cost: crate::Limit::At(100_000),
+        lifetime_max_cost: crate::Limit::At(1_000_000),
+        max_query_memory_bytes: crate::Limit::At(1 << 20),
         ..Default::default()
     };
-    let mut plain = db.session(limits.clone());
+    let mut plain = db.session(limits.clone()).unwrap();
     plain
         .execute("CREATE TABLE t(id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
     plain
         .execute("INSERT INTO t VALUES (1,10),(2,20),(3,30)", &[])
         .unwrap();
-    let mut traced = db.session(SessionOptions {
-        capture_paths: true,
-        ..limits.clone()
-    });
-    let mut both = db.session(SessionOptions {
-        capture_paths: true,
-        capture_plan: true,
-        ..limits
-    });
+    let mut traced = db
+        .session(SessionOptions {
+            capture_paths: true,
+            ..limits.clone()
+        })
+        .unwrap();
+    let mut both = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            ..limits
+        })
+        .unwrap();
     let point = traced.prepare("SELECT v FROM t WHERE id=$1").unwrap();
     for key in [1, 5, 3] {
         let args = [Value::Int(key)];
-        let mut a = plain.query_prepared(&point, &args).unwrap();
-        let mut b = traced.query_prepared(&point, &args).unwrap();
-        let mut c = both.query_prepared(&point, &args).unwrap();
+        let mut a = plain.query(&point, &args).unwrap();
+        let mut b = traced.query(&point, &args).unwrap();
+        let mut c = both.query(&point, &args).unwrap();
         assert!(b.stats().paths.is_empty());
         let expected = a.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         assert_eq!(
@@ -813,10 +852,13 @@ fn execution_paths() {
             .find(|p| p.path == "scan/point")
             .unwrap();
         assert_eq!(hit.calls, 1);
-        assert_eq!(hit.rows, expected.len() as i64);
+        assert_eq!(hit.rows, Some(expected.len() as u64));
         let columnar = b.stats().paths.iter().any(|p| p.path == "project/column");
-        assert_eq!(hit.materialized_rows, if columnar { 0 } else { hit.rows });
-        assert_eq!(hit.decoded_bytes, -1);
+        assert_eq!(
+            hit.materialized_rows,
+            if columnar { Some(0) } else { hit.rows }
+        );
+        assert_eq!(hit.decoded_bytes, None);
     }
     let mut first = traced.query("SELECT id FROM t LIMIT 2", &[]).unwrap();
     first.next().unwrap().unwrap();
@@ -824,13 +866,13 @@ fn execution_paths() {
     let mut other = traced.query("SELECT id FROM t LIMIT 1", &[]).unwrap();
     other.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
     first.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
-    assert_eq!(other.stats().paths[0].rows, 1);
-    assert_eq!(first.stats().paths[0].rows, 2);
+    assert_eq!(other.stats().paths[0].rows, Some(1));
+    assert_eq!(first.stats().paths[0].rows, Some(2));
     let mut early = traced.query("SELECT id FROM t ORDER BY v", &[]).unwrap();
     early.next().unwrap().unwrap();
     early.close();
     assert!(early.stats().paths.is_empty());
-    traced.set_max_cost(1);
+    traced.set_max_cost(crate::Limit::At(1)).unwrap();
     let mut failed = traced.query("SELECT sum(v) FROM t", &[]).unwrap();
     assert_eq!(failed.next().unwrap().unwrap_err().code(), "54P01");
     assert!(failed.stats().paths.is_empty());
@@ -842,7 +884,7 @@ fn execution_paths_index_integer_fold() {
     let _ = std::fs::remove_file(&path);
     {
         let db = Database::create(&path, CreateOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         for sql in [
             "CREATE TABLE t(id bigint PRIMARY KEY, k bigint, a bigint, b bigint)",
             "INSERT INTO t SELECT g, g%64, -g, -g FROM generate_series(1,2048) AS g",
@@ -853,13 +895,15 @@ fn execution_paths_index_integer_fold() {
         }
     }
     let db = Database::open(&path).unwrap();
-    let mut s = db.session(SessionOptions {
-        capture_paths: true,
-        capture_plan: true,
-        max_cost: 1_000_000,
-        lifetime_max_cost: 10_000_000,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            max_cost: crate::Limit::At(1_000_000),
+            lifetime_max_cost: crate::Limit::At(10_000_000),
+            ..Default::default()
+        })
+        .unwrap();
     // The writer sees both the page's original keys and a private replacement.
     s.execute("BEGIN", &[]).unwrap();
     s.execute("UPDATE t SET a=NULL, b=NULL WHERE id=1", &[])
@@ -877,7 +921,7 @@ fn execution_paths_index_integer_fold() {
         assert!(rows.next().is_none());
         let stats = rows.stats();
         let path = stats.paths.iter().find(|p| p.path == name).expect(&sql);
-        assert_eq!((path.rows, path.materialized_rows), (32, 0));
+        assert_eq!((path.rows, path.materialized_rows), (Some(32), Some(0)));
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
         costs.push((stats.actual_cost, stats.plan[0].estimated_cost));
     }
@@ -899,7 +943,7 @@ fn execution_paths_index_integer_fold() {
             .expect(sql);
         assert_eq!(
             (path.rows, path.materialized_rows),
-            (visited as i64, visited as i64)
+            (Some(visited as u64), Some(visited as u64))
         );
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
     }
@@ -909,13 +953,15 @@ fn execution_paths_index_integer_fold() {
 #[test]
 fn execution_paths_gin_integer_cover() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut s = db.session(SessionOptions {
-        capture_paths: true,
-        capture_plan: true,
-        max_cost: 1_000_000,
-        lifetime_max_cost: 10_000_000,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            max_cost: crate::Limit::At(1_000_000),
+            lifetime_max_cost: crate::Limit::At(10_000_000),
+            ..Default::default()
+        })
+        .unwrap();
     s.execute(
         "CREATE TABLE docs(id bigint PRIMARY KEY, tags integer[])",
         &[],
@@ -956,7 +1002,10 @@ fn execution_paths_gin_integer_cover() {
             .iter()
             .find(|p| p.path == "scan/covering")
             .expect(sql);
-        assert_eq!((path.rows, path.materialized_rows), (visited, 0));
+        assert_eq!(
+            (path.rows, path.materialized_rows),
+            (Some(visited), Some(0))
+        );
     }
     for sql in [
         "SELECT id FROM docs WHERE tags @> ARRAY[7] AND id <> 7",
@@ -980,7 +1029,7 @@ fn execution_paths_array_reductions() {
     let _ = std::fs::remove_file(&path);
     {
         let db = Database::create(&path, CreateOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.execute("CREATE TABLE t(id i32 PRIMARY KEY, tags bigint[])", &[])
             .unwrap();
         s.execute("INSERT INTO t VALUES (1,NULL),(2,'{}')", &[])
@@ -992,13 +1041,15 @@ fn execution_paths_array_reductions() {
         .unwrap();
     }
     let db = Database::open(&path).unwrap();
-    let mut s = db.session(SessionOptions {
-        capture_paths: true,
-        capture_plan: true,
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            max_cost: crate::Limit::At(100_000),
+            lifetime_max_cost: crate::Limit::At(1_000_000),
+            ..Default::default()
+        })
+        .unwrap();
     for (sql, args, path) in [
         (
             "SELECT count(*), count(cardinality(tags)), sum(cardinality(tags)), \
@@ -1022,7 +1073,7 @@ fn execution_paths_array_reductions() {
         let stats = rows.stats();
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
         let fold = stats.paths.iter().find(|p| p.path == path).unwrap();
-        assert_eq!(fold.rows, 1024);
+        assert_eq!(fold.rows, Some(1024));
         jed::tooling::LANE_CEILING_OFF.set(true);
         let mut ordinary = s.query(sql, &args).unwrap();
         let want = ordinary.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
@@ -1038,7 +1089,7 @@ fn execution_paths_buffered_integer_groups() {
     let _ = std::fs::remove_file(&path);
     {
         let db = Database::create(&path, CreateOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.execute("CREATE TABLE t(id i32 PRIMARY KEY, p i32, q i32)", &[])
             .unwrap();
         s.execute(
@@ -1049,14 +1100,16 @@ fn execution_paths_buffered_integer_groups() {
         .unwrap();
     }
     let db = Database::open(&path).unwrap();
-    let mut s = db.session(SessionOptions {
-        capture_paths: true,
-        capture_plan: true,
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
-        max_query_memory_bytes: 1 << 20,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            max_cost: crate::Limit::At(100_000),
+            lifetime_max_cost: crate::Limit::At(1_000_000),
+            max_query_memory_bytes: crate::Limit::At(1 << 20),
+            ..Default::default()
+        })
+        .unwrap();
     for sql in [
         "WITH c AS MATERIALIZED (SELECT p,q FROM t) \
          SELECT p/7,count(*),count(q),sum(q),min(q),max(q) FROM c GROUP BY p/7 \
@@ -1072,7 +1125,7 @@ fn execution_paths_buffered_integer_groups() {
          SELECT lower('TAG'||(p/3%19)::text||'東京'),q,count(*),sum(id) FROM c WHERE q>1 \
          GROUP BY 1,2 ORDER BY 1,2 LIMIT 10",
     ] {
-        s.set_work_mem(1 << 20);
+        s.set_work_mem(crate::Limit::At(1 << 20)).unwrap();
         let mut typed = s.query(sql, &[]).unwrap();
         let actual = typed.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         let stats = typed.stats();
@@ -1081,13 +1134,13 @@ fn execution_paths_buffered_integer_groups() {
             stats
                 .paths
                 .iter()
-                .any(|p| p.path == "group/typed" && p.materialized_rows == 0),
+                .any(|p| p.path == "group/typed" && p.materialized_rows == Some(0)),
             "{sql}: {:?}",
             stats.paths
         );
         // Force the ordinary blocking-spill implementation of the same
         // logical plan, including its complete per-node profile.
-        s.set_work_mem(1024);
+        s.set_work_mem(crate::Limit::At(1024)).unwrap();
         let mut spilled = s.query(sql, &[]).unwrap();
         let expected = spilled.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         assert!(spilled.stats().paths.iter().any(|p| p.path == "group/row"));
@@ -1102,7 +1155,8 @@ fn execution_paths_buffered_integer_groups() {
     let width = crate::costs::MEMORY_ROW + 2 * crate::costs::MEMORY_VALUE;
     let fixed = 700 * width as usize;
     for (extra, expected) in [(100, "group/row"), (1400, "group/typed")] {
-        s.set_work_mem(fixed + extra);
+        s.set_work_mem(crate::Limit::effective((fixed + extra) as u64))
+            .unwrap();
         let mut q = s.query(sql, &[]).unwrap();
         assert_eq!(
             q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap().len(),
@@ -1123,7 +1177,7 @@ fn execution_paths_byte_groups() {
     let _ = std::fs::remove_file(&path);
     {
         let db = Database::create(&path, CreateOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.execute(
             "CREATE TABLE t(id i32 PRIMARY KEY, a uuid, b bytea, n i32)",
             &[],
@@ -1138,14 +1192,16 @@ fn execution_paths_byte_groups() {
         .unwrap();
     }
     let db = Database::open(&path).unwrap();
-    let mut s = db.session(SessionOptions {
-        capture_paths: true,
-        capture_plan: true,
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
-        max_query_memory_bytes: 1 << 20,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            max_cost: crate::Limit::At(100_000),
+            lifetime_max_cost: crate::Limit::At(1_000_000),
+            max_query_memory_bytes: crate::Limit::At(1 << 20),
+            ..Default::default()
+        })
+        .unwrap();
     {
         let mut q = s
             .query(
@@ -1156,10 +1212,9 @@ fn execution_paths_byte_groups() {
         q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         let stats = q.stats();
         assert!(
-            stats
-                .paths
-                .iter()
-                .any(|p| p.path == "aggregate/column" && p.rows == 700 && p.materialized_rows == 0),
+            stats.paths.iter().any(|p| p.path == "aggregate/column"
+                && p.rows == Some(700)
+                && p.materialized_rows == Some(0)),
             "{:?}",
             stats.paths
         );
@@ -1171,7 +1226,7 @@ fn execution_paths_byte_groups() {
     // Odd, non-NULL rows have 16 bytes. Every even, present row
     // holds one or two digits. Reuse must pick up the current threshold.
     for min in [1, 2, i64::MAX, i64::MIN] {
-        let mut q = s.query_prepared(&by_length, &[Value::Int(min)]).unwrap();
+        let mut q = s.query(&by_length, &[Value::Int(min)]).unwrap();
         let rows = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         let want = (1..=700)
             .filter(|n| n % 13 != 0 && n % 2 == 0 && (n % 37).to_string().len() as i64 >= min)
@@ -1179,15 +1234,17 @@ fn execution_paths_byte_groups() {
         assert_eq!(rows[0][0].render(), want.to_string());
         let stats = q.stats();
         assert!(
-            stats
-                .paths
-                .iter()
-                .any(|p| p.path == "aggregate/packed" && p.rows == 700 && p.materialized_rows == 0),
+            stats.paths.iter().any(|p| p.path == "aggregate/packed"
+                && p.rows == Some(700)
+                && p.materialized_rows == Some(0)),
             "{:?}",
             stats.paths
         );
         let filter = stats.plan.iter().find(|p| p.node == "Filter").unwrap();
-        assert_eq!((filter.input_rows, filter.actual_rows), (700, want as i64));
+        assert_eq!(
+            (filter.input_rows, filter.actual_rows),
+            (Some(700), Some(want as u64))
+        );
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
     }
     for sql in [
@@ -1195,7 +1252,7 @@ fn execution_paths_byte_groups() {
         "SELECT b,count(b),sum(n) FROM t WHERE id>10 GROUP BY b HAVING count(*)>1 ORDER BY b",
         "SELECT b,n,a,count(*) FROM t GROUP BY b,n,a ORDER BY b,n,a",
     ] {
-        s.set_work_mem(1 << 20);
+        s.set_work_mem(crate::Limit::At(1 << 20)).unwrap();
         let mut q = s.query(sql, &[]).unwrap();
         let actual = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         let stats = q.stats();
@@ -1203,13 +1260,13 @@ fn execution_paths_byte_groups() {
             stats
                 .paths
                 .iter()
-                .any(|p| p.path == "group/typed" && p.materialized_rows == 0),
+                .any(|p| p.path == "group/typed" && p.materialized_rows == Some(0)),
             "{sql}: {:?}",
             stats.paths
         );
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
 
-        s.set_work_mem(1024);
+        s.set_work_mem(crate::Limit::At(1024)).unwrap();
         let mut spilled = s.query(sql, &[]).unwrap();
         let expected = spilled.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         assert_eq!(actual, expected, "{sql}");
@@ -1223,7 +1280,7 @@ fn execution_paths_buffered_float_groups() {
     let _ = std::fs::remove_file(&path);
     {
         let db = Database::create(&path, CreateOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.execute(
             "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i32, x real, y double precision)",
             &[],
@@ -1239,14 +1296,16 @@ fn execution_paths_buffered_float_groups() {
         .unwrap();
     }
     let db = Database::open(&path).unwrap();
-    let mut s = db.session(SessionOptions {
-        capture_paths: true,
-        capture_plan: true,
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
-        max_query_memory_bytes: 1 << 20,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            max_cost: crate::Limit::At(100_000),
+            lifetime_max_cost: crate::Limit::At(1_000_000),
+            max_query_memory_bytes: crate::Limit::At(1 << 20),
+            ..Default::default()
+        })
+        .unwrap();
     let direct = [
         "SELECT k,count(x),sum(x),avg(x),min(x),max(x),count(y),sum(y),avg(y),min(y),max(y) \
          FROM t GROUP BY k ORDER BY k",
@@ -1282,7 +1341,7 @@ fn execution_paths_buffered_float_groups() {
         .map(|q| (q, "group/packed"))
         .chain(typed.into_iter().map(|q| (q, "group/typed")))
     {
-        s.set_work_mem(1 << 20);
+        s.set_work_mem(crate::Limit::At(1 << 20)).unwrap();
         let mut q = s.query(sql, &[]).unwrap();
         let actual = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         let stats = q.stats();
@@ -1290,18 +1349,18 @@ fn execution_paths_buffered_float_groups() {
             stats
                 .paths
                 .iter()
-                .any(|p| p.path == path && p.materialized_rows == 0),
+                .any(|p| p.path == path && p.materialized_rows == Some(0)),
             "{sql}: {:?}",
             stats.paths
         );
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
-        s.set_work_mem(1024);
+        s.set_work_mem(crate::Limit::At(1024)).unwrap();
         let mut spilled = s.query(sql, &[]).unwrap();
         let expected = spilled.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
         assert_eq!(actual, expected, "{sql}");
         assert_eq!(stats.plan, spilled.stats().plan, "{sql}");
     }
-    s.set_work_mem(1 << 20);
+    s.set_work_mem(crate::Limit::At(1 << 20)).unwrap();
     for sql in [
         "SELECT count(*),sum(y),avg(y),min(y),max(y) FROM t WHERE y>=0.0",
         "SELECT count(x*x),sum(x*x),avg(x*x),min(x*x),max(x*x) FROM t",
@@ -1312,10 +1371,9 @@ fn execution_paths_buffered_float_groups() {
         let stats = q.stats();
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
         assert!(
-            stats
-                .paths
-                .iter()
-                .any(|p| p.path == "aggregate/typed" && p.rows == 700 && p.materialized_rows == 0),
+            stats.paths.iter().any(|p| p.path == "aggregate/typed"
+                && p.rows == Some(700)
+                && p.materialized_rows == Some(0)),
             "{sql}: {:?}",
             stats.paths
         );
@@ -1346,7 +1404,7 @@ fn execution_paths_buffered_float_groups() {
         stats
             .paths
             .iter()
-            .any(|p| p.path == "aggregate/typed" && p.materialized_rows == 0),
+            .any(|p| p.path == "aggregate/typed" && p.materialized_rows == Some(0)),
         "{:?}",
         stats.paths
     );
@@ -1358,7 +1416,7 @@ fn execution_paths_dense_integer() {
     let _ = std::fs::remove_file(&path);
     {
         let db = Database::create(&path, CreateOptions::default()).unwrap();
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         s.execute("CREATE TABLE t(id i32 PRIMARY KEY, v i32)", &[])
             .unwrap();
         s.execute(
@@ -1368,14 +1426,16 @@ fn execution_paths_dense_integer() {
         .unwrap();
     }
     let db = Database::open(&path).unwrap();
-    let mut s = db.session(SessionOptions {
-        capture_paths: true,
-        capture_plan: true,
-        max_cost: 100_000,
-        lifetime_max_cost: 1_000_000,
-        max_query_memory_bytes: 1 << 20,
-        ..Default::default()
-    });
+    let mut s = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            max_cost: crate::Limit::At(100_000),
+            lifetime_max_cost: crate::Limit::At(1_000_000),
+            max_query_memory_bytes: crate::Limit::At(1 << 20),
+            ..Default::default()
+        })
+        .unwrap();
     let mut rows = s
         .query("SELECT count(*), sum(v) FROM t WHERE v >= 0", &[])
         .unwrap();
@@ -1389,16 +1449,16 @@ fn execution_paths_dense_integer() {
         .iter()
         .find(|p| p.path == "aggregate/packed")
         .unwrap();
-    assert_eq!(reduce.rows, 10_000);
-    assert_eq!(reduce.materialized_rows, 0);
+    assert_eq!(reduce.rows, Some(10_000));
+    assert_eq!(reduce.materialized_rows, Some(0));
     let decode = stats
         .paths
         .iter()
         .find(|p| p.path == "decode/integer")
         .unwrap();
     assert!(decode.calls > 1);
-    assert_eq!(decode.rows, 10_000);
-    assert_eq!(decode.decoded_bytes, 20_000);
+    assert_eq!(decode.rows, Some(10_000));
+    assert_eq!(decode.decoded_bytes, Some(20_000));
 
     // One decode feeds the predicate, up to two keys and the original
     // aggregate operand. The logical plan still charges each expression.
@@ -1420,12 +1480,18 @@ fn execution_paths_dense_integer() {
             .iter()
             .find(|p| p.path == "group/packed")
             .unwrap();
-        assert_eq!((group.rows, group.materialized_rows), (10_000, 0));
+        assert_eq!(
+            (group.rows, group.materialized_rows),
+            (Some(10_000), Some(0))
+        );
         let decode = stats
             .paths
             .iter()
             .find(|p| p.path == "decode/integer")
             .unwrap();
-        assert_eq!((decode.rows, decode.decoded_bytes), (10_000, 20_000));
+        assert_eq!(
+            (decode.rows, decode.decoded_bytes),
+            (Some(10_000), Some(20_000))
+        );
     }
 }

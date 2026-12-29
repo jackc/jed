@@ -686,3 +686,9 @@ impl<'a> HostContext<'a> {
         self.lanes.get(j).and_then(LaneCols::nulls)
     }
 }
+
+impl std::fmt::Debug for HostContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostContext").finish_non_exhaustive()
+    }
+}

@@ -43,7 +43,7 @@ fn streamed(sess: &mut Session, sql: &str) -> (Vec<Vec<Value>>, i64) {
     let mut rows = sess.query(sql, &[]).unwrap();
     let mut out = Vec::new();
     for r in &mut rows {
-        out.push(r.unwrap());
+        out.push(r.unwrap().into_values());
     }
     (out, rows.cost())
 }
@@ -52,7 +52,7 @@ fn streamed(sess: &mut Session, sql: &str) -> (Vec<Vec<Value>>, i64) {
 #[test]
 fn streaming_matches_eager_rows_and_cost() {
     let db = seeded(100);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         // No ORDER BY + LIMIT: the LIMIT short-circuit.
         "SELECT id, v FROM t LIMIT 5",
@@ -83,7 +83,7 @@ fn streaming_matches_eager_rows_and_cost() {
 #[test]
 fn non_streamable_falls_back_and_matches() {
     let db = seeded(20);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "SELECT count(*) FROM t",                 // aggregate → Buffered
         "SELECT v FROM t ORDER BY v",             // ORDER BY not satisfied by PK scan → Buffered
@@ -103,7 +103,7 @@ fn non_streamable_falls_back_and_matches() {
 #[test]
 fn early_exit_reads_and_charges_less() {
     let db = seeded(1000);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
 
     // Drain the whole table: cost includes a storage_row_read per row.
     let (full_rows, full_cost) = streamed(&mut s, "SELECT id FROM t ORDER BY id");
@@ -134,7 +134,7 @@ fn streaming_cursor_pins_its_snapshot_and_watermark() {
     assert_eq!(db.version(), 1);
     assert_eq!(db.oldest_live_txid(), 1);
 
-    let mut reader = db.session(SessionOptions::default());
+    let mut reader = db.session(SessionOptions::default()).unwrap();
     // Open a streaming cursor over the v1 snapshot but pull only ONE row (cursor stays live).
     let mut rows = reader.query("SELECT id FROM t ORDER BY id", &[]).unwrap();
     let first = rows.next().unwrap().unwrap();
@@ -185,15 +185,19 @@ fn streaming_cursor_pins_its_snapshot_and_watermark() {
 #[test]
 fn write_transaction_cursor_is_stable_across_later_inserts() {
     let db = seeded(3);
-    let mut writer = db.session(SessionOptions::default());
-    writer.begin(true).unwrap();
+    let mut writer = db.session(SessionOptions::default()).unwrap();
+    writer.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     writer
         .query_outcome("INSERT INTO t VALUES (4, 40)", &[])
         .unwrap();
 
     let mut pinned = writer.query("SELECT id FROM t ORDER BY id", &[]).unwrap();
     assert_eq!(
-        pinned.next().transpose().unwrap(),
+        pinned
+            .next()
+            .transpose()
+            .unwrap()
+            .map(jed::Row::into_values),
         Some(vec![Value::Int(1)])
     );
     for id in 5..=67 {
@@ -214,7 +218,7 @@ fn write_transaction_cursor_is_stable_across_later_inserts() {
     drop(pinned);
 
     writer.commit().unwrap();
-    let mut fresh = db.session(SessionOptions::default());
+    let mut fresh = db.session(SessionOptions::default()).unwrap();
     assert_eq!(
         eager(&mut fresh, "SELECT count(*) FROM t").0,
         vec![vec![Value::Int(67)]]
@@ -226,9 +230,9 @@ fn write_transaction_cursor_is_stable_across_later_inserts() {
 #[test]
 fn mid_drain_cost_abort_surfaces() {
     let db = seeded(1000);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     // A tiny ceiling: building the cursor is fine, but draining trips the per-row meter guard.
-    s.set_max_cost(50);
+    s.set_max_cost(crate::Limit::At(50)).unwrap();
     let mut rows = s.query("SELECT id FROM t ORDER BY id", &[]).unwrap();
     // Iterate until the cursor stops (the meter guard aborts mid-drain).
     let mut n = 0;
@@ -254,7 +258,10 @@ fn database_query_convenience_streams() {
     let mut rows = db
         .query("SELECT id, v FROM t ORDER BY id LIMIT 4", &[])
         .unwrap();
-    let out: Vec<Vec<Value>> = (&mut rows).collect::<Result<_, _>>().unwrap();
+    let out: Vec<Vec<Value>> = (&mut rows)
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(
         out,
         vec![
@@ -353,7 +360,7 @@ fn bare_handle_query_pins_watermark_under_reclamation() {
 #[test]
 fn buffered_matches_eager_rows_and_cost() {
     let db = seeded(40);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "SELECT count(*) FROM t", // whole-table aggregate (Final, 1 row)
         "SELECT sum(v), avg(v), min(id) FROM t", // multi-aggregate
@@ -379,7 +386,7 @@ fn buffered_matches_eager_rows_and_cost() {
 #[test]
 fn buffered_early_exit_charges_less() {
     let db = seeded(1000);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
 
     // A GROUP BY with one group per row + a projection expression → a 1000-row Project buffer.
     let sql = "SELECT id, v + 1 FROM t GROUP BY id, v ORDER BY id";
@@ -387,7 +394,11 @@ fn buffered_early_exit_charges_less() {
     assert_eq!(full_rows.len(), 1000);
 
     let mut rows = s.query(sql, &[]).unwrap();
-    let prefix: Vec<Vec<Value>> = (&mut rows).take(3).collect::<Result<_, _>>().unwrap();
+    let prefix: Vec<Vec<Value>> = (&mut rows)
+        .take(3)
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     let partial_cost = rows.cost();
     drop(rows);
 
@@ -414,7 +425,7 @@ fn buffered_cursor_pins_its_snapshot_and_watermark() {
     let db = seeded(3); // version 1, ids 1..=3
     assert_eq!(db.oldest_live_txid(), 1);
 
-    let mut reader = db.session(SessionOptions::default());
+    let mut reader = db.session(SessionOptions::default()).unwrap();
     // A blocking query (ORDER BY v — not PK order) → the buffered cursor. Pull one row (this runs the
     // blocking part over the v1 snapshot), keep the cursor live.
     let mut rows = reader.query("SELECT v FROM t ORDER BY v", &[]).unwrap();
@@ -463,8 +474,8 @@ fn buffered_cursor_pins_its_snapshot_and_watermark() {
 #[test]
 fn buffered_mid_drain_cost_abort_surfaces() {
     let db = seeded(1000);
-    let mut s = db.session(SessionOptions::default());
-    s.set_max_cost(50);
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    s.set_max_cost(crate::Limit::At(50)).unwrap();
     // Building the buffered cursor must not throw (the blocking scan runs on first pull).
     let mut rows = s.query("SELECT v FROM t ORDER BY v", &[]).unwrap();
     let mut n = 0;
@@ -490,7 +501,7 @@ fn buffered_mid_drain_cost_abort_surfaces() {
 #[test]
 fn sorted_matches_eager_rows_and_cost() {
     let db = seeded(40);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "SELECT v FROM t ORDER BY v",         // non-PK sort, full output
         "SELECT v FROM t ORDER BY v DESC",    // descending
@@ -517,7 +528,7 @@ fn sorted_matches_eager_rows_and_cost() {
 #[test]
 fn sorted_early_exit_charges_less() {
     let db = seeded(1000);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
 
     // A non-PK ORDER BY with no LIMIT → the streaming external sort → a 1000-row lazy `Sorted` output.
     let sql = "SELECT v FROM t ORDER BY v";
@@ -593,12 +604,14 @@ fn sorted_spill_merge_streams_lazily() {
     }
     // Only the descending heap needs the oversized row.
     for direction in ["ASC", "DESC"] {
-        let mut s = db.session(SessionOptions {
-            max_cost: 100000,
-            max_query_memory_bytes: 1 << 20,
-            ..Default::default()
-        });
-        s.set_work_mem(1024);
+        let mut s = db
+            .session(SessionOptions {
+                max_cost: crate::Limit::At(100000),
+                max_query_memory_bytes: crate::Limit::At(1 << 20),
+                ..Default::default()
+            })
+            .unwrap();
+        s.set_work_mem(crate::Limit::At(1024)).unwrap();
         let mut rows = s
             .query(
                 &format!(
@@ -615,21 +628,21 @@ fn sorted_spill_merge_streams_lazily() {
 
     // Eager oracle: a default-work_mem session never spills 200 small rows (in-memory sort).
     let sql = "SELECT id, k FROM t ORDER BY k, id";
-    let (er, ec) = eager(&mut db.session(SessionOptions::default()), sql);
+    let (er, ec) = eager(&mut db.session(SessionOptions::default()).unwrap(), sql);
 
     // K=5 fits the shared fixed-row estimate under 512 bytes (5 × (8 + 2×40) = 440), so the
     // blocking first pull owns no spill run. At 128 bytes the rule falls back to the existing
     // external sorter, whose undrained merge keeps runs live until drop.
     {
-        let mut s = db.session(SessionOptions::default());
-        s.set_work_mem(512);
+        let mut s = db.session(SessionOptions::default()).unwrap();
+        s.set_work_mem(crate::Limit::At(512)).unwrap();
         let mut rows = s.query(&format!("{sql} LIMIT 5"), &[]).unwrap();
         assert!(rows.next().is_some());
         assert_eq!(count_spill_files(), 0, "fitting top-k creates no run");
     }
     {
-        let mut s = db.session(SessionOptions::default());
-        s.set_work_mem(128);
+        let mut s = db.session(SessionOptions::default()).unwrap();
+        s.set_work_mem(crate::Limit::At(128)).unwrap();
         let mut rows = s.query(&format!("{sql} LIMIT 5"), &[]).unwrap();
         assert!(rows.next().is_some());
         assert!(
@@ -642,8 +655,8 @@ fn sorted_spill_merge_streams_lazily() {
 
     // Full lazy drain under a tiny work_mem (forces spill + merge): rows + cost match the oracle.
     {
-        let mut s = db.session(SessionOptions::default());
-        s.set_work_mem(128); // ~2-3 rows per run → dozens of runs + a deep merge
+        let mut s = db.session(SessionOptions::default()).unwrap();
+        s.set_work_mem(crate::Limit::At(128)).unwrap(); // ~2-3 rows per run → dozens of runs + a deep merge
         let (sr, sc) = streamed(&mut s, sql);
         assert_eq!(sr, er, "spilling lazy drain rows must match eager");
         assert_eq!(sc, ec, "spilling lazy drain cost must match eager");
@@ -653,10 +666,14 @@ fn sorted_spill_merge_streams_lazily() {
     // Early exit over the merge: pull a prefix, then drop the cursor. The undrained `Merger`'s `Drop`
     // deletes its run files, so none leak.
     {
-        let mut s = db.session(SessionOptions::default());
-        s.set_work_mem(128);
+        let mut s = db.session(SessionOptions::default()).unwrap();
+        s.set_work_mem(crate::Limit::At(128)).unwrap();
         let mut rows = s.query(sql, &[]).unwrap();
-        let prefix: Vec<Vec<Value>> = (&mut rows).take(5).collect::<Result<_, _>>().unwrap();
+        let prefix: Vec<Vec<Value>> = (&mut rows)
+            .take(5)
+            .map(|r| r.map(jed::Row::into_values))
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(
             prefix,
             er[..5].to_vec(),
@@ -680,7 +697,7 @@ fn sorted_spill_merge_streams_lazily() {
 #[test]
 fn deferred_matches_eager_rows_and_cost() {
     let db = seeded(20);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         // Set operations (every kind), with and without a trailing ORDER BY.
         "SELECT v FROM t WHERE id <= 3 UNION SELECT v FROM t WHERE id >= 18 ORDER BY v",
@@ -711,7 +728,7 @@ fn deferred_matches_eager_rows_and_cost() {
 #[test]
 fn deferred_runs_fully_on_first_pull() {
     let db = seeded(100);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let sql = "SELECT id FROM t UNION ALL SELECT id FROM t ORDER BY id";
 
     let (full_rows, full_cost) = streamed(&mut s, sql);
@@ -735,7 +752,7 @@ fn deferred_cursor_pins_its_snapshot_and_watermark() {
     let db = seeded(3); // version 1, ids 1..=3
     assert_eq!(db.oldest_live_txid(), 1);
 
-    let mut reader = db.session(SessionOptions::default());
+    let mut reader = db.session(SessionOptions::default()).unwrap();
     // A top-level UNION → the deferred cursor. Pull one row (this runs the set op over the v1
     // snapshot), keep the cursor live.
     let mut rows = reader
@@ -789,8 +806,8 @@ fn deferred_cursor_pins_its_snapshot_and_watermark() {
 #[test]
 fn deferred_mid_drain_cost_abort_surfaces() {
     let db = seeded(1000);
-    let mut s = db.session(SessionOptions::default());
-    s.set_max_cost(50);
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    s.set_max_cost(crate::Limit::At(50)).unwrap();
     // Building the deferred cursor must not throw (the set op runs on first pull).
     let mut rows = s
         .query(
@@ -819,7 +836,7 @@ fn deferred_mid_drain_cost_abort_surfaces() {
 #[test]
 fn deferred_skips_data_modifying_with() {
     let db = seeded(5);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     // A writable CTE: INSERT … RETURNING fed to the primary. This is `stmt_is_write`, so it bypasses
     // try_deferred_query and runs through the write path — but `query()` still surfaces its rows.
     let mut rows = s
@@ -848,7 +865,7 @@ fn deferred_skips_data_modifying_with() {
 #[test]
 fn prepared_query_matches_streamed() {
     let db = seeded(100);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "SELECT id, v FROM t LIMIT 5", // streaming (LIMIT short-circuit)
         "SELECT id, v FROM t ORDER BY id LIMIT 7", // streaming (PK-ordered)
@@ -860,10 +877,10 @@ fn prepared_query_matches_streamed() {
     ] {
         let (er, ec) = streamed(&mut s, sql);
         let stmt = s.prepare(sql).unwrap();
-        let mut rows = s.query_prepared(&stmt, &[]).unwrap();
+        let mut rows = s.query(&stmt, &[]).unwrap();
         let mut pr = Vec::new();
         for r in &mut rows {
-            pr.push(r.unwrap());
+            pr.push(r.unwrap().into_values());
         }
         let pc = rows.cost();
         assert_eq!(pr, er, "prepared rows mismatch: {sql}");
@@ -876,16 +893,22 @@ fn prepared_query_matches_streamed() {
 #[test]
 fn prepared_query_binds_params_and_streams() {
     let db = seeded(100);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let sql = "SELECT id, v FROM t WHERE id >= $1 ORDER BY id LIMIT 4";
 
     let mut ad_hoc = s.query(sql, &[Value::Int(90)]).unwrap();
-    let ar: Vec<Vec<Value>> = (&mut ad_hoc).collect::<Result<_, _>>().unwrap();
+    let ar: Vec<Vec<Value>> = (&mut ad_hoc)
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     let ac = ad_hoc.cost();
 
     let stmt = s.prepare(sql).unwrap();
-    let mut rows = s.query_prepared(&stmt, &[Value::Int(90)]).unwrap();
-    let pr: Vec<Vec<Value>> = (&mut rows).collect::<Result<_, _>>().unwrap();
+    let mut rows = s.query(&stmt, &[Value::Int(90)]).unwrap();
+    let pr: Vec<Vec<Value>> = (&mut rows)
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     let pc = rows.cost();
 
     assert_eq!(
@@ -900,8 +923,12 @@ fn prepared_query_binds_params_and_streams() {
     assert_eq!(pr, ar, "prepared bound rows match ad-hoc");
     assert_eq!(pc, ac, "prepared bound cost matches ad-hoc");
     // A prepared statement is reusable: a second run with a different param re-streams.
-    let mut rows2 = s.query_prepared(&stmt, &[Value::Int(1)]).unwrap();
-    let pr2: Vec<Vec<Value>> = (&mut rows2).take(2).collect::<Result<_, _>>().unwrap();
+    let mut rows2 = s.query(&stmt, &[Value::Int(1)]).unwrap();
+    let pr2: Vec<Vec<Value>> = (&mut rows2)
+        .take(2)
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     drop(rows2);
     assert_eq!(
         pr2,
@@ -917,15 +944,18 @@ fn prepared_query_binds_params_and_streams() {
 #[test]
 fn prepared_query_early_exit_charges_less() {
     let db = seeded(1000);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let stmt = s.prepare("SELECT id FROM t ORDER BY id").unwrap();
 
-    let mut full = s.query_prepared(&stmt, &[]).unwrap();
-    let full_rows: Vec<Vec<Value>> = (&mut full).collect::<Result<_, _>>().unwrap();
+    let mut full = s.query(&stmt, &[]).unwrap();
+    let full_rows: Vec<Vec<Value>> = (&mut full)
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     let full_cost = full.cost();
     assert_eq!(full_rows.len(), 1000);
 
-    let mut rows = s.query_prepared(&stmt, &[]).unwrap();
+    let mut rows = s.query(&stmt, &[]).unwrap();
     let prefix: Vec<Value> = (&mut rows).take(3).map(|r| r.unwrap()[0].clone()).collect();
     let partial_cost = rows.cost();
     drop(rows);
@@ -944,9 +974,9 @@ fn prepared_query_pins_its_snapshot_and_watermark() {
     let db = seeded(3);
     assert_eq!(db.oldest_live_txid(), 1);
 
-    let mut reader = db.session(SessionOptions::default());
+    let mut reader = db.session(SessionOptions::default()).unwrap();
     let stmt = reader.prepare("SELECT id FROM t ORDER BY id").unwrap();
-    let mut rows = reader.query_prepared(&stmt, &[]).unwrap();
+    let mut rows = reader.query(&stmt, &[]).unwrap();
     let first = rows.next().unwrap().unwrap();
     assert_eq!(first, vec![Value::Int(1)]);
     assert_eq!(db.oldest_live_txid(), 1, "open prepared cursor pins v1");
@@ -971,11 +1001,11 @@ fn prepared_query_pins_its_snapshot_and_watermark() {
 #[test]
 fn prepared_query_mid_drain_cost_abort_surfaces() {
     let db = seeded(1000);
-    let mut s = db.session(SessionOptions::default());
-    s.set_max_cost(50);
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    s.set_max_cost(crate::Limit::At(50)).unwrap();
     let stmt = s.prepare("SELECT id FROM t ORDER BY id").unwrap();
     // Building the cursor is fine; the per-row meter guard aborts during the drain.
-    let mut rows = s.query_prepared(&stmt, &[]).unwrap();
+    let mut rows = s.query(&stmt, &[]).unwrap();
     let mut n = 0;
     let mut err = None;
     for r in &mut rows {
@@ -999,8 +1029,11 @@ fn database_query_prepared_convenience_streams() {
     let stmt = db
         .prepare("SELECT id, v FROM t ORDER BY id LIMIT 4")
         .unwrap();
-    let mut rows = db.query_prepared(&stmt, &[]).unwrap();
-    let out: Vec<Vec<Value>> = (&mut rows).collect::<Result<_, _>>().unwrap();
+    let mut rows = db.query(&stmt, &[]).unwrap();
+    let out: Vec<Vec<Value>> = (&mut rows)
+        .map(|r| r.map(jed::Row::into_values))
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(
         out,
         vec![
@@ -1015,7 +1048,7 @@ fn database_query_prepared_convenience_streams() {
 #[test]
 fn inline_limit_only_charges_and_evaluates_the_requested_prefix() {
     let db = seeded(8);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let sql = "SELECT v FROM (SELECT 10/(id-2) AS v FROM t ORDER BY id) d LIMIT 3";
     let mut rows = s.query(sql, &[]).unwrap();
     assert!(rows.next().unwrap().is_ok());
@@ -1026,9 +1059,9 @@ fn inline_limit_only_charges_and_evaluates_the_requested_prefix() {
 #[test]
 fn terminal_window_stops_and_charges_at_each_pull() {
     let db = seeded(8);
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let sql = "SELECT z+1 FROM (SELECT id*1000000000 AS z FROM t ORDER BY id) d WHERE z>0 LIMIT 2 OFFSET 1";
-    s.set_max_cost(100);
+    s.set_max_cost(crate::Limit::At(100)).unwrap();
     {
         let mut rows = s.query(sql, &[]).unwrap();
         assert_eq!(
@@ -1047,9 +1080,11 @@ fn terminal_window_stops_and_charges_at_each_pull() {
 fn terminal_window_resumes_on_the_first_unpaid_position_under_either_ceiling() {
     let db = seeded(8);
     for (statement, lifetime, code) in [(14, 100, "54P01"), (100, 14, "54P02")] {
-        let mut s = db.session(SessionOptions::default());
-        s.set_max_cost(statement);
-        s.set_lifetime_max_cost(lifetime);
+        let mut s = db.session(SessionOptions::default()).unwrap();
+        s.set_max_cost(crate::Limit::effective((statement) as u64))
+            .unwrap();
+        s.set_lifetime_max_cost(crate::Limit::effective((lifetime) as u64))
+            .unwrap();
         let sql =
             "SELECT z+1 FROM (SELECT id*2 AS z FROM t ORDER BY id) d WHERE z>0 LIMIT 2 OFFSET 1";
         let mut rows = s.query(sql, &[]).unwrap();
@@ -1074,9 +1109,9 @@ fn terminal_window_owns_text_across_a_declined_pull() {
     )
     .unwrap();
     w.commit().unwrap();
-    let mut s = db.session(SessionOptions::default());
-    s.set_max_query_memory_bytes(1);
-    s.set_max_cost(9);
+    let mut s = db.session(SessionOptions::default()).unwrap();
+    s.set_max_query_memory_bytes(crate::Limit::At(1)).unwrap();
+    s.set_max_cost(crate::Limit::At(9)).unwrap();
     let mut rows = s.query("SELECT tag,a,b,c,d,tag FROM (SELECT s AS tag,a,b,c,d FROM t ORDER BY id LIMIT 2) q WHERE tag>='東京' LIMIT 2", &[]).unwrap();
     let first = rows.next().unwrap().unwrap();
     assert_eq!(rows.cost(), 6);
@@ -1121,10 +1156,12 @@ fn terminal_window_retries_decimal_work_at_the_current_pull() {
         ),
     ] {
         for (statement, lifetime, code) in [(limit, 100, "54P01"), (100, limit, "54P02")] {
-            let mut s = db.session(SessionOptions::default());
-            s.set_max_cost(statement);
-            s.set_lifetime_max_cost(lifetime);
-            s.set_max_query_memory_bytes(1);
+            let mut s = db.session(SessionOptions::default()).unwrap();
+            s.set_max_cost(crate::Limit::effective((statement) as u64))
+                .unwrap();
+            s.set_lifetime_max_cost(crate::Limit::effective((lifetime) as u64))
+                .unwrap();
+            s.set_max_query_memory_bytes(crate::Limit::At(1)).unwrap();
             let mut rows = s.query(sql, &[]).unwrap();
             let first = rows.next().unwrap().unwrap();
             assert_eq!(rows.cost(), prefix);

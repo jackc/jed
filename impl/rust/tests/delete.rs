@@ -6,10 +6,11 @@ use jed::{Database, MemoryOptions, Session, SessionOptions};
 fn db_with(stmts: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -28,7 +29,8 @@ fn setup() -> Session {
 fn delete_from_missing_table_traps() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         db.query_outcome("DELETE FROM nope", &[])
             .unwrap_err()
@@ -79,7 +81,7 @@ fn delete_after_savepoint_never_mutates_a_frame_node() {
     assert_eq!(all.0, 20000);
     let run = |db: &mut Session, s: &str| {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("{s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{s:?}: {}", e.message()));
     };
     run(&mut db, "BEGIN");
     // Dirty (and uniquely own) paths across the tree before the frame exists.

@@ -10,7 +10,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
 }
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
@@ -44,13 +44,14 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 fn setup() -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in [
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32 DEFAULT 7, w i32)",
         "INSERT INTO t VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)",
     ] {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -309,7 +310,7 @@ fn returning_ceiling_abort_is_all_or_nothing() {
     let mut db = setup();
     // The two-row insert with RETURNING costs 4 (pinned above). A ceiling of 2 aborts
     // during the projection pass — BEFORE phase 2 — so nothing is inserted.
-    db.set_max_cost(2);
+    db.set_max_cost(crate::Limit::At(2)).unwrap();
     assert_eq!(
         err_code(
             &mut db,
@@ -317,7 +318,7 @@ fn returning_ceiling_abort_is_all_or_nothing() {
         ),
         "54P01"
     );
-    db.set_max_cost(0);
+    db.set_max_cost(crate::Limit::Unlimited).unwrap();
     assert_eq!(rows(&mut db, "SELECT count(*) FROM t"), vec![vec![int(3)]]);
 }
 
@@ -354,7 +355,8 @@ fn returning_grows_the_touched_set() {
     let fresh = || {
         let mut db = Database::create_memory(MemoryOptions::default())
             .unwrap()
-            .session(SessionOptions::default());
+            .session(SessionOptions::default())
+            .unwrap();
         run(
             &mut db,
             "CREATE TABLE big (id i32 PRIMARY KEY, w i32, t text)",
@@ -489,7 +491,8 @@ fn old_new_shadowed_by_table_name() {
     // meaning — the row-version pseudo-relation is suppressed (PG-probed).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "CREATE TABLE old (x i32)");
     assert_eq!(
         rows(&mut db, "INSERT INTO old VALUES (1) RETURNING old.x"),
@@ -551,7 +554,8 @@ fn old_new_touched_set() {
     let fresh = || {
         let mut db = Database::create_memory(MemoryOptions::default())
             .unwrap()
-            .session(SessionOptions::default());
+            .session(SessionOptions::default())
+            .unwrap();
         run(
             &mut db,
             "CREATE TABLE big (id i32 PRIMARY KEY, w i32, t text)",

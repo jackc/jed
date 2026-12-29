@@ -34,7 +34,7 @@ impl Shadow {
         Shadow(
             jed::Database::create_memory(opts)
                 .ok()
-                .map(|d| d.session(jed::SessionOptions::default())),
+                .map(|d| d.session(jed::SessionOptions::default()).unwrap()),
         )
     }
 
@@ -826,7 +826,8 @@ mod tests {
     fn rich_db() -> jed::Session {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for sql in [
             "CREATE TABLE users (
                 id i32,
@@ -916,7 +917,8 @@ mod tests {
         let first = dump_to_string(&mut db);
         let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for stmt in crate::splitter::split(&first).unwrap() {
             replayed.execute(&stmt.sql, &[]).unwrap();
         }
@@ -935,7 +937,8 @@ mod tests {
     fn materialized_views_round_trip() {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for sql in [
             "CREATE TABLE t (a i32 PRIMARY KEY, b text)",
             "INSERT INTO t VALUES (1, 'x'), (2, 'y')",
@@ -965,7 +968,8 @@ mod tests {
         );
         let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for stmt in crate::splitter::split(&first).unwrap() {
             replayed.execute(&stmt.sql, &[]).unwrap();
         }
@@ -974,6 +978,7 @@ mod tests {
             .query("SELECT n FROM m2", &[])
             .unwrap()
             .map(|r| r.unwrap())
+            .map(jed::Row::into_values)
             .collect();
         assert_eq!(rows, vec![vec![Value::Int(2)]]);
     }
@@ -982,7 +987,8 @@ mod tests {
     fn empty_database_dumps_an_empty_transaction() {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         assert_eq!(dump_to_string(&mut db), "BEGIN;\nCOMMIT;\n");
     }
 
@@ -1114,7 +1120,8 @@ CREATE TABLE t ("#
     fn generated_columns_round_trip() {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for sql in [
             "CREATE TABLE g (id i32 PRIMARY KEY, a i32, b i32 NOT NULL GENERATED ALWAYS AS (a * 2) STORED, c text, v i32 GENERATED ALWAYS AS (a + 1))",
             "INSERT INTO g (id, a, c) VALUES (1, 5, 'x'), (2, 7, NULL)",
@@ -1139,7 +1146,8 @@ CREATE TABLE t ("#
         );
         let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for stmt in crate::splitter::split(&first).unwrap() {
             replayed.execute(&stmt.sql, &[]).unwrap();
         }
@@ -1147,7 +1155,10 @@ CREATE TABLE t ("#
         let rows = replayed
             .query("SELECT b, v FROM g ORDER BY id", &[])
             .unwrap();
-        let bs: Vec<Vec<jed::Value>> = rows.collect::<Result<_, _>>().unwrap();
+        let bs: Vec<Vec<jed::Value>> = rows
+            .map(|r| r.map(jed::Row::into_values))
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(
             bs,
             vec![
@@ -1163,7 +1174,8 @@ CREATE TABLE t ("#
     fn function_definitions_round_trip() {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for sql in [
             "CREATE FUNCTION add1(a i64, b i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'",
             "CREATE TABLE t (id i64 PRIMARY KEY, n i64 DEFAULT add1(41))",
@@ -1200,7 +1212,8 @@ CREATE TABLE t ("#
         };
         let mut db = jed::Database::create_memory(opts())
             .unwrap()
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for sql in [
             "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'",
             "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'",
@@ -1233,7 +1246,8 @@ CREATE TABLE t ("#
         );
         let mut replayed = jed::Database::create_memory(opts())
             .unwrap()
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for stmt in crate::splitter::split(&first).unwrap() {
             replayed
                 .execute(&stmt.sql, &[])
@@ -1254,7 +1268,8 @@ CREATE TABLE t ("#
         };
         let mut db = jed::Database::create_memory(opts())
             .unwrap()
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for sql in [
             "CREATE TABLE pairs (x i32 PRIMARY KEY, y text)",
             "INSERT INTO pairs VALUES (1, 'a')",
@@ -1273,7 +1288,8 @@ CREATE TABLE t ("#
         );
         let mut replayed = jed::Database::create_memory(opts())
             .unwrap()
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for stmt in crate::splitter::split(&first).unwrap() {
             replayed
                 .execute(&stmt.sql, &[])
@@ -1292,7 +1308,8 @@ CREATE TABLE t ("#
             ..jed::MemoryOptions::default()
         })
         .expect("in-memory create is infallible")
-        .session(jed::SessionOptions::default());
+        .session(jed::SessionOptions::default())
+        .unwrap();
         for stmt in crate::splitter::split(script).unwrap() {
             replayed
                 .execute(&stmt.sql, &[])
@@ -1305,6 +1322,7 @@ CREATE TABLE t ("#
         let rows: Vec<Vec<jed::Value>> = db
             .query(sql, &[])
             .unwrap()
+            .map(|r| r.map(jed::Row::into_values))
             .collect::<Result<_, _>>()
             .unwrap();
         match &rows[..] {
@@ -1325,7 +1343,8 @@ CREATE TABLE t ("#
     fn sequences_and_serial_columns_round_trip() {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for sql in [
             "CREATE SEQUENCE plain",
             "CREATE SEQUENCE \"Odd's\" AS integer INCREMENT BY -2 CACHE 3 CYCLE",
@@ -1438,7 +1457,8 @@ CREATE TABLE t ("#
     fn identity_columns_round_trip_with_their_sequences() {
         let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for sql in [
             "CREATE TABLE ids (id i32 GENERATED ALWAYS AS IDENTITY (START 5 INCREMENT 5) PRIMARY KEY, \
              b i16 NOT NULL, fresh i64 GENERATED BY DEFAULT AS IDENTITY)",
@@ -1473,7 +1493,8 @@ CREATE TABLE t ("#
         );
         let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+            .session(jed::SessionOptions::default())
+            .unwrap();
         for stmt in crate::splitter::split(&first).unwrap() {
             replayed.execute(&stmt.sql, &[]).unwrap();
         }
@@ -1489,7 +1510,10 @@ CREATE TABLE t ("#
         let rows = replayed
             .query("SELECT id FROM ids WHERE b = 3", &[])
             .unwrap();
-        let ids: Vec<Vec<jed::Value>> = rows.collect::<Result<_, _>>().unwrap();
+        let ids: Vec<Vec<jed::Value>> = rows
+            .map(|r| r.map(jed::Row::into_values))
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(ids, vec![vec![jed::Value::Int(15)]]);
     }
 }

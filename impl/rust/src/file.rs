@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::environment::Environment;
 use crate::error::{EngineError, Result, SqlState};
@@ -56,22 +57,23 @@ pub enum ScratchEncryption {
     On,
 }
 
-pub const DEFAULT_FILE_LOCK_TIMEOUT_MS: u64 = 5_000;
+/// Default deadline for acquiring the file lock.
+pub const DEFAULT_FILE_LOCK_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 /// The default `flush_interval_ms`: how long a `synchronous = off` batch may stay pending before it
 /// is flushed (spec/design/validated-cow.md §4.1).
-pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 1_000;
+pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(1_000);
 
 /// A page-service owner's default idle-in-transaction timeout (spec/design/page-service.md §11.1).
-pub const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(60_000);
 
 /// A page-service owner's default yield grace: how long a yielding owner lets running transactions
 /// finish (spec/pageservice/README.md §6.5).
-pub const DEFAULT_YIELD_GRACE_MS: u64 = 5_000;
+pub const DEFAULT_YIELD_GRACE: Duration = Duration::from_millis(5_000);
 
 /// A page-service owner's default shutdown grace: how long a closing owner lets its clients'
 /// transactions finish (spec/pageservice/README.md §6.5).
-pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 30_000;
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(30_000);
 
 /// An opener's ownership preference under the page service (spec/design/page-service.md §8.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,7 +119,7 @@ pub struct DeserializeOptions {
     pub environment: Environment,
     /// The committed-storage limit in bytes (spec/design/memory.md §8), as for
     /// [`MemoryOptions::max_storage_bytes`]. Zero or negative is unlimited (the default).
-    pub max_storage_bytes: i64,
+    pub max_storage_bytes: crate::Limit,
 }
 
 /// Settings for [`Database::create_memory`](crate::Database::create_memory) (spec/design/api.md
@@ -140,7 +142,7 @@ pub struct MemoryOptions {
     /// The committed-storage limit in bytes over the page high-water (`page_count × page_size`,
     /// spec/design/memory.md §8.2): a commit that would grow the database past it fails `54P06`.
     /// Zero or negative is unlimited (the default). [`Database::set_max_storage_bytes`] changes it.
-    pub max_storage_bytes: i64,
+    pub max_storage_bytes: crate::Limit,
 }
 
 /// Settings for [`Database::create`](crate::Database::create) (spec/design/api.md §2.1): a **new**
@@ -178,7 +180,7 @@ pub struct OpenOptions {
     /// leaf fits, keeping at least one. The bound that lets a database far larger than RAM be served
     /// (pager.md §1); it never changes what a query observes (§3/§5). Default
     /// [`DEFAULT_CACHE_BYTES`](crate::paging) (256 MiB); `0` also selects the default.
-    pub cache_bytes: usize,
+    pub cache_bytes: crate::Limit,
     /// Open the file **read-only** (api.md §2.1). The handle then behaves like PostgreSQL hot
     /// standby: every transaction defaults to READ ONLY, an explicit READ WRITE request and any
     /// write statement are `25006`, and the file is opened without write access, so it is never
@@ -195,7 +197,7 @@ pub struct OpenOptions {
     /// `execute`/`query` conveniences, read/write sessions) starts from it (session.md §8). Like
     /// `cache_bytes` it is a handle setting that never changes what a query observes (spill.md §6).
     /// Default [`DEFAULT_WORK_MEM`](crate::spill::DEFAULT_WORK_MEM) (256 MiB).
-    pub work_mem: usize,
+    pub work_mem: crate::Limit,
     /// Turn off the per-commit fsync (the `fsync=off` host setting, api.md §2.1). A commit still writes
     /// the same bytes in the same order, but the `fdatasync` barrier becomes a no-op — much faster.
     /// DEV/TESTING ONLY: the data survives a process crash (the OS page cache still flushes) but NOT an
@@ -208,9 +210,11 @@ pub struct OpenOptions {
     /// How long a [`Synchronous::Off`] batch may stay pending, in milliseconds, before it is flushed
     /// (spec/design/validated-cow.md §4.1), measured on the environment's clock. `0` turns the
     /// time-based flush off. Ignored under [`Synchronous::On`]. Default [`DEFAULT_FLUSH_INTERVAL_MS`].
-    pub flush_interval_ms: u64,
+    pub flush_interval: Option<Duration>,
+    /// Coordination mode for concurrent file access.
     pub locking: Locking,
-    pub file_lock_timeout_ms: u64,
+    /// Time to wait for file coordination. Zero tries once.
+    pub file_lock_timeout: Duration,
     /// The environment this handle runs in (spec/design/environment.md): the loaded Unicode and
     /// time-zone data, the host functions, and the random and clock sources. The file's collation
     /// references resolve against it at open (a collation it does not provide is `XX002`). One per
@@ -221,22 +225,25 @@ pub struct OpenOptions {
     /// a commit that would grow `live_pages × page_size` past it fails `54P06`. Zero or negative is
     /// unlimited (the default). A handle setting, not stored in the file;
     /// [`Database::set_max_storage_bytes`] changes it.
-    pub max_storage_bytes: i64,
+    pub max_storage_bytes: crate::Limit,
     /// A page-service owner's idle-in-transaction timeout for client write transactions
     /// (spec/design/page-service.md §11.1): a client holding the writer gate that sends nothing for
     /// this long is revoked (`25P03` at its next request). `0` disables it. Only
     /// the page service ([`Locking::Auto`]) reads it. Default
     /// [`DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS`] (60 s).
-    pub idle_in_transaction_timeout_ms: u64,
+    pub idle_in_transaction_timeout: Option<Duration>,
     /// The page-service handoff options (spec/pageservice/README.md §6.5): an owner's yield and
     /// shutdown graces (`None`: [`DEFAULT_YIELD_GRACE_MS`], [`DEFAULT_SHUTDOWN_GRACE_MS`]), its
     /// idle-session timeout (`None` or `Some(0)`: never), and its connection limit (`0`: unlimited;
     /// `53300` beyond it). Only the page service ([`Locking::Auto`]) reads them, as an owner's limits; a client keeps
     /// them for the day it becomes owner.
-    pub yield_grace_ms: Option<u64>,
-    pub shutdown_grace_ms: Option<u64>,
-    pub idle_session_timeout_ms: Option<u64>,
-    pub max_connections: usize,
+    pub yield_grace: Duration,
+    /// Time allowed for clients to drain on shutdown.
+    pub shutdown_grace: Duration,
+    /// Disconnect idle sessions after this interval. None disables the timeout.
+    pub idle_session_timeout: Option<Duration>,
+    /// Maximum simultaneous client connections, unlimited by default.
+    pub max_connections: crate::Limit,
     /// The ownership preference under the page service (spec/design/page-service.md §8.2). Only
     /// the page service ([`Locking::Auto`]) reads it.
     pub ownership: Ownership,
@@ -249,24 +256,49 @@ pub struct OpenOptions {
     pub scratch_encryption: ScratchEncryption,
 }
 
+impl OpenOptions {
+    pub(crate) fn cache_capacity(&self) -> Result<usize> {
+        match self.cache_bytes {
+            crate::Limit::Unlimited => Ok(usize::MAX),
+            limit => limit.count("cache_bytes", DEFAULT_CACHE_BYTES),
+        }
+    }
+    pub(crate) fn work_budget(&self) -> Result<usize> {
+        self.work_mem.count("work_mem", crate::DEFAULT_WORK_MEM)
+    }
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.cache_capacity()?;
+        self.work_budget()?;
+        self.max_connections.count("max_connections", 0)?;
+        self.max_storage_bytes.budget("max_storage_bytes")?;
+        crate::limit::millis(self.file_lock_timeout)?;
+        crate::limit::optional_ms(self.flush_interval)?;
+        crate::limit::optional_ms(self.idle_in_transaction_timeout)?;
+        crate::limit::optional_ms(self.idle_session_timeout)?;
+        crate::limit::millis(self.shutdown_grace)?;
+        crate::limit::millis(self.yield_grace)?;
+        Ok(())
+    }
+}
+
 impl Default for OpenOptions {
     fn default() -> Self {
         OpenOptions {
-            cache_bytes: DEFAULT_CACHE_BYTES,
+            cache_bytes: crate::Limit::Default,
             read_only: false,
-            work_mem: crate::spill::DEFAULT_WORK_MEM,
+            work_mem: crate::Limit::Default,
             skip_fsync: false,
             synchronous: Synchronous::On,
-            flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS,
+            flush_interval: Some(DEFAULT_FLUSH_INTERVAL),
             locking: Locking::Auto,
-            file_lock_timeout_ms: DEFAULT_FILE_LOCK_TIMEOUT_MS,
+            file_lock_timeout: DEFAULT_FILE_LOCK_TIMEOUT,
             environment: Environment::default(),
-            max_storage_bytes: 0,
-            idle_in_transaction_timeout_ms: DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS,
-            yield_grace_ms: None,
-            shutdown_grace_ms: None,
-            idle_session_timeout_ms: None,
-            max_connections: 0,
+            max_storage_bytes: crate::Limit::Default,
+            idle_in_transaction_timeout: Some(DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT),
+            yield_grace: DEFAULT_YIELD_GRACE,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            idle_session_timeout: None,
+            max_connections: crate::Limit::Default,
             ownership: Ownership::Prefer,
             credential: None,
             scratch_encryption: ScratchEncryption::Auto,
@@ -448,7 +480,7 @@ impl Engine {
         let store = files.open_store(path, opts.skip_fsync, opts.read_only)?;
         let mut pager = Pager::from_store(store)?;
         // `open_paged` rejects an out-of-range page size as corrupt.
-        let capacity = cache_budget(opts.cache_bytes);
+        let capacity = opts.cache_capacity()?;
         let repair = held.is_none() && !opts.read_only;
         let mut db = match held {
             Some(codec) => {
@@ -459,7 +491,7 @@ impl Engine {
                     // before it left: 28P04, so the host reopens with the credential
                     // (spec/fileformat/encrypted.md §14).
                     Err(e)
-                        if e.state == crate::error::SqlState::DataCorrupted
+                        if e.state() == crate::error::SqlState::DataCorrupted
                             && crate::format::held_key_stale(&paging) =>
                     {
                         return Err(crate::error::EngineError::new(
@@ -489,9 +521,7 @@ impl Engine {
         db.read_only = opts.read_only;
         // `0` means "the default budget", not "unlimited" — the zero value is a safe finite budget
         // (matching Go/TS). Unbounded/never-spill is a runtime-only mode via `set_work_mem(0)`.
-        if opts.work_mem != 0 {
-            db.session.work_mem = opts.work_mem;
-        }
+        db.session.work_mem = opts.work_budget()?;
         Ok(db)
     }
 
@@ -956,7 +986,7 @@ mod tests {
         let db = Engine::open_with_options(
             &path,
             OpenOptions {
-                cache_bytes: CAP * 256,
+                cache_bytes: crate::Limit::effective((CAP * 256) as u64),
                 ..OpenOptions::default()
             },
         )
@@ -985,7 +1015,7 @@ mod tests {
             let mut db = Engine::open_with_options(
                 &path,
                 OpenOptions {
-                    cache_bytes: CAP * 256,
+                    cache_bytes: crate::Limit::effective((CAP * 256) as u64),
                     ..OpenOptions::default()
                 },
             )
@@ -999,7 +1029,7 @@ mod tests {
         let db = Engine::open_with_options(
             &path,
             OpenOptions {
-                cache_bytes: CAP * 256,
+                cache_bytes: crate::Limit::effective((CAP * 256) as u64),
                 ..OpenOptions::default()
             },
         )
@@ -1051,7 +1081,7 @@ mod tests {
         let mut db = Engine::open_with_options(
             &path,
             OpenOptions {
-                cache_bytes: CAP * 256,
+                cache_bytes: crate::Limit::effective((CAP * 256) as u64),
                 ..OpenOptions::default()
             },
         )
@@ -1113,7 +1143,7 @@ mod tests {
         let db = Engine::open_with_options(
             &path,
             OpenOptions {
-                cache_bytes: 1,
+                cache_bytes: crate::Limit::At(1),
                 ..OpenOptions::default()
             },
         )
@@ -1148,11 +1178,11 @@ mod tests {
         )
         .err()
         .expect("oversized page size must be rejected");
-        assert_eq!(err.state, SqlState::FeatureNotSupported);
+        assert_eq!(err.state(), SqlState::FeatureNotSupported);
         assert!(
-            err.message.contains("too large"),
+            err.message().contains("too large"),
             "message names the cause: {}",
-            err.message
+            err.message()
         );
         // create must not leave a partial file behind on a rejected page size.
         assert!(!path.exists(), "no file written on a rejected page size");
@@ -1171,8 +1201,8 @@ mod tests {
         let err = Engine::from_image(&image)
             .err()
             .expect("an out-of-range page size must be rejected");
-        assert_eq!(err.state, SqlState::DataCorrupted);
-        assert!(err.message.contains("page size"), "{}", err.message);
+        assert_eq!(err.state(), SqlState::DataCorrupted);
+        assert!(err.message().contains("page size"), "{}", err.message());
     }
 
     /// Page-size hardening (format.md *Page model*): a page size in range but **not a power of two**
@@ -1192,11 +1222,11 @@ mod tests {
         )
         .err()
         .expect("a non-power-of-two page size must be rejected");
-        assert_eq!(err.state, SqlState::FeatureNotSupported);
+        assert_eq!(err.state(), SqlState::FeatureNotSupported);
         assert!(
-            err.message.contains("power of two"),
+            err.message().contains("power of two"),
             "message names the cause: {}",
-            err.message
+            err.message()
         );
         assert!(!path.exists(), "no file written on a rejected page size");
         let _ = std::fs::remove_file(&path);
@@ -1208,8 +1238,8 @@ mod tests {
         let err = Engine::from_image(&image)
             .err()
             .expect("a non-power-of-two page size must be rejected on open");
-        assert_eq!(err.state, SqlState::DataCorrupted);
-        assert!(err.message.contains("page size"), "{}", err.message);
+        assert_eq!(err.state(), SqlState::DataCorrupted);
+        assert!(err.message().contains("page size"), "{}", err.message());
     }
 
     /// The new floor (format.md *Page model*): 256 is the smallest legal page size; 128 — a power of
@@ -1227,8 +1257,8 @@ mod tests {
         )
         .err()
         .expect("a sub-256 page size must be rejected");
-        assert_eq!(err.state, SqlState::FeatureNotSupported);
-        assert!(err.message.contains("too small"), "{}", err.message);
+        assert_eq!(err.state(), SqlState::FeatureNotSupported);
+        assert!(err.message().contains("too small"), "{}", err.message());
         assert!(!path.exists(), "no file written on a rejected page size");
         let _ = std::fs::remove_file(&path);
     }

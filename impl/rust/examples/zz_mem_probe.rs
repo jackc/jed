@@ -61,12 +61,12 @@ fn main() {
         &path,
         OpenOptions {
             read_only: true,
-            cache_bytes,
+            cache_bytes: jed::Limit::At(cache_bytes as u64),
             ..OpenOptions::default()
         },
     )
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     println!("file {file_mb:.1} MB");
     println!("live heap after open: {:.1} MB", live_mb() - base);
     let tables = [

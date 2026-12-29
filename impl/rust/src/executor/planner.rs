@@ -706,7 +706,7 @@ impl Engine {
                             self.check_table_qualifier(tref.db.as_deref(), &tref.name)
                                 .map_err(|e| {
                                     // An unknown qualified relation is positioned at the name (§10.2).
-                                    if e.state == SqlState::UndefinedTable {
+                                    if e.state() == SqlState::UndefinedTable {
                                         e.with_position(tref.pos.src.0)
                                     } else {
                                         e
@@ -1986,8 +1986,8 @@ impl Engine {
                         // missing operator as the grouping's equality operator (grammar.md §11.1).
                         const ORDERING: &str = "could not identify an ordering operator for type ";
                         if key_index >= written_order_len
-                            && e.state == SqlState::UndefinedFunction
-                            && let Some(name) = e.message.strip_prefix(ORDERING)
+                            && e.state() == SqlState::UndefinedFunction
+                            && let Some(name) = e.message().strip_prefix(ORDERING)
                         {
                             EngineError::new(
                                 SqlState::UndefinedFunction,
@@ -3173,7 +3173,7 @@ fn derived_join_group(plan: Option<&QueryPlan>) -> Option<&JoinGroupLayout> {
 /// A table function's own `42883` (no function for these argument types) points at its name, like a
 /// call in an expression (spec/design/error-fields.md §10.2); an argument's error keeps its own.
 fn locate_srf_error(e: EngineError, tref: &TableRef) -> EngineError {
-    if e.state == SqlState::UndefinedFunction {
+    if e.state() == SqlState::UndefinedFunction {
         e.locate(tref.pos.src.0)
     } else {
         e
@@ -3222,7 +3222,7 @@ fn order_operator_error(type_name: &str) -> EngineError {
 #[cold]
 #[inline(never)]
 fn at_order_key(e: EngineError, key: &OrderKey) -> EngineError {
-    if e.state == SqlState::UndefinedFunction && e.message.starts_with("could not identify") {
+    if e.state() == SqlState::UndefinedFunction && e.message().starts_with("could not identify") {
         e.with_position(key.location().0)
     } else {
         e
@@ -3288,7 +3288,7 @@ fn sort_key_identity<'a>(
         ));
     }
     let alias = cols.named(&key.column, scope).map_err(|e| {
-        if e.state == SqlState::AmbiguousColumn {
+        if e.state() == SqlState::AmbiguousColumn {
             EngineError::new(
                 SqlState::AmbiguousColumn,
                 format!("{clause} \"{}\" is ambiguous", key.column),

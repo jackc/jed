@@ -12,7 +12,7 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -21,7 +21,7 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
         .cost()
 }
 
@@ -43,7 +43,8 @@ fn ints(ns: &[i64]) -> Vec<Vec<Value>> {
 fn names_and_types_its_column_at_the_element_type() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // An untyped ARRAY[…] of integer literals is i32[] (types.md §6), so the column is i32.
     let out = db
         .query_outcome("SELECT * FROM unnest(ARRAY[10, 20, 30])", &[])
@@ -77,7 +78,8 @@ fn names_and_types_its_column_at_the_element_type() {
 fn empty_and_null_arrays_yield_zero_rows() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query(&mut db, "SELECT * FROM unnest('{}'::i32[])"),
         Vec::<Vec<Value>>::new()
@@ -97,7 +99,8 @@ fn empty_and_null_arrays_yield_zero_rows() {
 fn alias_renames_the_single_column() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // PG's single-column function-alias rule: `AS g` makes the column `g`, so `g.unnest` is 42703.
     assert_eq!(
         query(
@@ -116,7 +119,8 @@ fn alias_renames_the_single_column() {
 fn correlated_outer_array_column_and_sibling_are_legal_args() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, xs i32[])", &[])
         .unwrap();
     db.query_outcome(
@@ -159,7 +163,8 @@ fn correlated_outer_array_column_and_sibling_are_legal_args() {
 fn non_array_and_wrong_arity_are_undefined_function() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A non-array argument has no anyarray overload.
     assert_eq!(err_code(&mut db, "SELECT * FROM unnest(5)"), "42883");
     assert_eq!(err_code(&mut db, "SELECT * FROM unnest('hi')"), "42883");
@@ -174,7 +179,8 @@ fn non_array_and_wrong_arity_are_undefined_function() {
 fn bare_untyped_null_is_indeterminate_datatype() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A bare untyped NULL leaves ELEM undeterminable — jed's polymorphic posture (PG would default
     // to text / report "not unique"; out of the oracle corpus). A TYPED null array resolves.
     assert_eq!(err_code(&mut db, "SELECT * FROM unnest(NULL)"), "42P18");
@@ -184,7 +190,8 @@ fn bare_untyped_null_is_indeterminate_datatype() {
 fn select_list_srf_position_is_deferred() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // unnest is a FROM-clause row source only this slice; in the SELECT list it is not a scalar
     // function (the SELECT-list SRF position is deferred, like generate_series) → 42883.
     assert_eq!(err_code(&mut db, "SELECT unnest(ARRAY[1,2,3])"), "42883");
@@ -196,7 +203,8 @@ fn select_list_srf_position_is_deferred() {
 fn generated_row_cost_and_ceiling() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // '{…}'::i32[] is a const (no operator_eval): 3 generated_row + 3 row_produced.
     assert_eq!(cost(&mut db, "SELECT * FROM unnest('{1,2,3}'::i32[])"), 6);
     // A large array aborts deterministically once accrued cost reaches the ceiling (54P01),
@@ -206,6 +214,6 @@ fn generated_row_cost_and_ceiling() {
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!("SELECT * FROM unnest('{{{big}}}'::i32[])");
-    db.set_max_cost(50);
+    db.set_max_cost(crate::Limit::At(50)).unwrap();
     assert_eq!(err_code(&mut db, &sql), "54P01");
 }

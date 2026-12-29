@@ -906,7 +906,9 @@ impl std::fmt::Debug for HostType {
 /// opclass's type on the left, and `right` on the right.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostGistOperator {
+    /// Operator symbol.
     pub symbol: String,
+    /// Right operand type name.
     pub right: String,
 }
 
@@ -922,11 +924,13 @@ pub type HostGistPrepare = Arc<dyn Fn(usize, &[Value]) -> Option<HostGistTest> +
 /// (spec/design/host-types.md §7.2.1). Every candidate is rechecked with the scalar call.
 #[derive(Clone)]
 pub struct HostGistPredicate {
+    /// Registered predicate function name.
     pub name: String,
     /// The complete concrete argument signature.
     pub args: Vec<String>,
     /// Zero-based positions that may match the index key.
     pub indexed_args: Vec<usize>,
+    /// Prepare a search bound for this predicate.
     pub prepare: HostGistPrepare,
 }
 
@@ -941,8 +945,11 @@ pub type HostGistOrderPrepare = Arc<dyn Fn(&Value) -> Option<HostGistDistance> +
 /// is on the left. An overestimated bound can silently omit a nearer row or an error.
 #[derive(Clone)]
 pub struct HostGistOrder {
+    /// Ordering operator symbol.
     pub symbol: String,
+    /// Right operand type name.
     pub right: String,
+    /// Prepare a distance bound for this operator.
     pub prepare: HostGistOrderPrepare,
 }
 
@@ -1020,7 +1027,9 @@ pub enum CastContext {
 /// when the function is registered (spec/design/host-types.md §2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeclaredType {
+    /// Built-in scalar type.
     Scalar(ScalarType),
+    /// SQL type identified by name.
     Named(String),
 }
 
@@ -5479,7 +5488,7 @@ mod tests {
             let err = parse_host(e, "x").unwrap_err();
             assert_eq!(err.code(), "22P02", "{name} input x");
             assert_eq!(
-                err.message,
+                err.message(),
                 format!("invalid input syntax for type {name}: \"x\"")
             );
             assert_eq!(
@@ -5584,7 +5593,7 @@ mod tests {
                 let err = parse_host(e, text).unwrap_err();
                 assert_eq!(err.code(), "22021", "{name} input {text:?}");
                 assert_eq!(
-                    err.message,
+                    err.message(),
                     "invalid byte sequence for encoding \"UTF8\": 0x00"
                 );
             }
@@ -5702,7 +5711,10 @@ mod tests {
         }
         let err = parse_host(decimal_entry(), "x").unwrap_err();
         assert_eq!(err.code(), "22P02");
-        assert_eq!(err.message, "invalid input syntax for type numeric: \"x\"");
+        assert_eq!(
+            err.message(),
+            "invalid input syntax for type numeric: \"x\""
+        );
         for text in ["NaN", "Infinity"] {
             let err = parse_host(decimal_entry(), text).unwrap_err();
             assert_eq!(err.code(), "22P02", "decimal input {text}");
@@ -5730,7 +5742,10 @@ mod tests {
         }
         let err = parse_host(interval_entry(), "x").unwrap_err();
         assert_eq!(err.code(), "22007");
-        assert_eq!(err.message, "invalid input syntax for type interval: \"x\"");
+        assert_eq!(
+            err.message(),
+            "invalid input syntax for type interval: \"x\""
+        );
         let err = parse_host(interval_entry(), "2000000000 days 2000000000 days").unwrap_err();
         assert_eq!(err.code(), "22008");
         // decimal's typmod-to-width rule: 2/4/8/16 bytes by precision, else the variable-width
@@ -5952,11 +5967,11 @@ mod tests {
         );
         let err = stored_host_value(jpe, vec![0xff]).unwrap_err();
         assert_eq!(err.code(), "XX001");
-        assert_eq!(err.message, "non-UTF-8 jsonpath value");
+        assert_eq!(err.message(), "non-UTF-8 jsonpath value");
         for body in ["$[".to_string(), format!("${}", " + 1".repeat(257))] {
             let err = stored_host_value(jpe, body.into_bytes()).unwrap_err();
             assert_eq!(err.code(), "XX001");
-            assert_eq!(err.message, "invalid stored jsonpath value");
+            assert_eq!(err.message(), "invalid stored jsonpath value");
         }
         // A host may claim jsonb's class (§7 step 6c item 6d), and varbytes.
         assert!(crate::layout::class_info(LayoutClass::Jsonb).host);
@@ -5982,8 +5997,8 @@ mod tests {
         }
         let err = parse_host(json_entry(), "{bad").unwrap_err();
         assert_eq!(err.code(), "22P02");
-        assert_eq!(err.message, "invalid input syntax for type json");
-        assert_eq!(err.detail.as_deref(), Some(r#"Token "bad" is invalid."#));
+        assert_eq!(err.message(), "invalid input syntax for type json");
+        assert_eq!(err.detail(), Some(r#"Token "bad" is invalid."#));
         // jsonb's input is jsonb_in (the canonicalized node tree), its output jsonb_out (json.md
         // §2, §6.2).
         let out = jsonb_entry().jsonb_output.as_ref().unwrap();
@@ -6005,7 +6020,7 @@ mod tests {
         }
         let err = parse_host(jsonb_entry(), "{bad").unwrap_err();
         assert_eq!(err.code(), "22P02");
-        assert_eq!(err.message, "invalid input syntax for type json");
+        assert_eq!(err.message(), "invalid input syntax for type json");
         let err = parse_host(jsonb_entry(), r#""\u0000""#).unwrap_err();
         assert_eq!(err.code(), "22P05");
         // Both inputs gate the nesting depth (json.md §6.4): 256 levels pass, 257 are 54001.
@@ -6037,10 +6052,13 @@ mod tests {
         }
         let err = parse_host(jsonpath_entry(), "$.a ? (").unwrap_err();
         assert_eq!(err.code(), "42601");
-        assert_eq!(err.message, "invalid jsonpath: unexpected end of input");
+        assert_eq!(err.message(), "invalid jsonpath: unexpected end of input");
         let err = parse_host(jsonpath_entry(), "").unwrap_err();
         assert_eq!(err.code(), "22P02");
-        assert_eq!(err.message, r#"invalid input syntax for type jsonpath: """#);
+        assert_eq!(
+            err.message(),
+            r#"invalid input syntax for type jsonpath: """#
+        );
         // json is never jsonb, text or bytea, nor jsonpath json, though json, jsonpath, text and
         // bytea share a class; only bytea is held as a body.
         let entry = |n: &str| {
@@ -6227,5 +6245,37 @@ mod tests {
         let body = (e.input.as_ref().unwrap())("\\x0aff").unwrap();
         assert_eq!(body, [0x0a, 0xff]);
         assert_eq!((e.output.as_ref().unwrap())(&body), "\\x0aff");
+    }
+}
+
+impl std::fmt::Debug for HostGistPredicate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostGistPredicate")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HostGistOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostGistOrder")
+            .field("symbol", &self.symbol)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HostGistOpclass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostGistOpclass")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HostGinOpclass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostGinOpclass")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }

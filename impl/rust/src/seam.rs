@@ -26,11 +26,13 @@ use std::sync::{Arc, Mutex};
 /// A host random source: fills `buf` with `buf.len()` random bytes. Shared across every database and
 /// session using its environment, so it takes `&self` and must be `Send + Sync`.
 pub trait RandomSource: Send + Sync {
+    /// Fill the entire buffer with random bytes.
     fn fill(&self, buf: &mut [u8]) -> Result<()>;
 }
 
 /// A host clock source: returns micros since the Unix epoch. Shared like [`RandomSource`].
 pub trait ClockSource: Send + Sync {
+    /// Return microseconds since the Unix epoch.
     fn now_micros(&self) -> i64;
 }
 
@@ -123,6 +125,7 @@ pub fn seeded_random_source(seed: u64) -> Arc<SeededRandom> {
 /// The provided **manual** clock source: returns the instant it was last set to, until the host sets
 /// or advances it. The `# clock:` directive sets one (entropy.md §6); a host wanting a frozen instant
 /// installs one too.
+#[derive(Debug)]
 pub struct ManualClock {
     micros: AtomicI64,
 }
@@ -161,6 +164,7 @@ pub fn manual_clock(micros: i64) -> Arc<ManualClock> {
 /// — one increment per read. The `# clock_advance:` directive drives one (entropy.md §6) to make
 /// `clock_timestamp()`'s per-call reads deterministic and distinguishable from the statement-stable
 /// `now()` cross-core; the draw order follows expression-evaluation order.
+#[derive(Debug)]
 pub struct AdvancingClock {
     /// `(next reading, step)`.
     state: Mutex<(i64, i64)>,
@@ -503,7 +507,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let mut s = db.session(crate::SessionOptions::default());
+        let mut s = db.session(crate::SessionOptions::default()).unwrap();
         for sql in [
             "CREATE TABLE t (id i32 PRIMARY KEY)",
             "INSERT INTO t VALUES (1), (2), (3)",
@@ -579,7 +583,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let mut s = db.session(crate::SessionOptions::default());
+        let mut s = db.session(crate::SessionOptions::default()).unwrap();
         for sql in [
             "CREATE TABLE t (id i32 PRIMARY KEY)",
             "INSERT INTO t VALUES (1), (2), (3)",
@@ -591,13 +595,13 @@ mod tests {
             other => panic!("expected timestamptz, got {other:?}"),
         };
         let one = |rows: Result<crate::Rows>| -> Vec<Value> {
-            rows.unwrap().next().expect("a row").unwrap()
+            rows.unwrap().next().expect("a row").unwrap().into_values()
         };
 
         // Session::begin: the first statement resolves the block's clock (START); later statements
         // reuse it while uuidv7 and clock_timestamp() each take a fresh read.
         clock.reset(START, STEP);
-        s.begin(true).unwrap();
+        s.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
         assert_eq!(
             micros(&one(s.query("SELECT now()", &[]))[0]),
             START,
@@ -657,5 +661,11 @@ mod tests {
             START + 4 * STEP,
             "autocommit now()"
         );
+    }
+}
+
+impl std::fmt::Debug for SeededRandom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeededRandom").finish_non_exhaustive()
     }
 }

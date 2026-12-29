@@ -129,7 +129,8 @@ fn paged_masked_scan_matches_resident_across_query_shapes() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         seed(&mut db);
         drop(db);
     }
@@ -138,7 +139,8 @@ fn paged_masked_scan_matches_resident_across_query_shapes() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     seed(&mut mem);
     let mut paged = Database::open_with_options(
         &path,
@@ -148,7 +150,8 @@ fn paged_masked_scan_matches_resident_across_query_shapes() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
 
     let queries = [
         // Whole-row and single/multi-column projections.
@@ -286,7 +289,8 @@ fn paged_columnar_multilevel_matches_resident() {
             },
         )
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
         seed_multilevel(&mut db);
         drop(db);
     }
@@ -295,7 +299,8 @@ fn paged_columnar_multilevel_matches_resident() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     seed_multilevel(&mut mem);
     let mut paged = Database::open_with_options(
         &path,
@@ -305,7 +310,8 @@ fn paged_columnar_multilevel_matches_resident() {
         },
     )
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
 
     let queries = [
         // Bare-column projections — the columnar projection path (interior + leaf a/k/b values gathered).

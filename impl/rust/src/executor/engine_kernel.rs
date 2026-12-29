@@ -1642,7 +1642,7 @@ impl KernelBinding {
         let e = self.host_result.as_ref().expect("a host result");
         match r {
             Ok(n) => Ok(crate::host_type::host_int_value_of(e, n)),
-            Err(err) if err.state == SqlState::NumericValueOutOfRange => Err(e.out_of_range()),
+            Err(err) if err.state() == SqlState::NumericValueOutOfRange => Err(e.out_of_range()),
             Err(err) => Err(err),
         }
     }

@@ -23,7 +23,8 @@ fn script_summary_counts_and_commits_atomically_when_idle() {
     // counts (rows_affected_total sums the DML command tags — DDL and SELECT contribute nothing).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let summary = db
         .execute_script(
             "CREATE TABLE t (id i32 PRIMARY KEY, v i32);
@@ -49,7 +50,8 @@ fn script_is_all_or_nothing_on_error() {
     // first two inserts roll back too — the table is left empty and the session returns to Idle.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
@@ -70,7 +72,8 @@ fn script_select_rows_are_discarded_but_the_statement_is_counted() {
     // discarded and it adds nothing to rows_affected_total.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let summary = db
         .execute_script(
             "CREATE TABLE t (id i32 PRIMARY KEY);
@@ -89,7 +92,8 @@ fn empty_script_is_a_no_op_success() {
     // open.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let summary = db
         .execute_script("  -- just a comment\n /* and a block */ ;;; ")
         .unwrap();
@@ -105,7 +109,8 @@ fn in_script_transaction_control_is_feature_not_supported() {
     // the partial run rolls back (the v1 narrowing — partitioning is deferred, §4.2/§11).
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
@@ -131,7 +136,8 @@ fn script_joins_an_open_transaction_without_committing() {
     // block but vanish on the caller's ROLLBACK.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
@@ -154,7 +160,8 @@ fn script_error_inside_an_open_transaction_leaves_it_failed_for_the_caller() {
     // execute_script does NOT roll back a transaction it does not own; the caller does.
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
@@ -176,11 +183,11 @@ fn additional_session_runs_a_script_over_the_shared_core() {
     // execute_script on an *additional* session (spec/design/session.md §2.1/§2.4) shares committed
     // storage through the Database core and commits the run all-or-nothing — another session sees it.
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
-    let mut a = db.session(SessionOptions::default());
+    let mut a = db.session(SessionOptions::default()).unwrap();
     a.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let summary = s
         .execute_script("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)")
         .unwrap();

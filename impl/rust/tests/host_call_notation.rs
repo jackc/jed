@@ -38,10 +38,11 @@ fn db_ext(environment: Environment, setup: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in setup {
         db.query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
     }
     db
 }
@@ -50,7 +51,7 @@ fn register(fs: Vec<HostFunction>) -> Environment {
     fs.into_iter()
         .fold(Environment::builder(), |b, f| {
             b.register_function(f)
-                .unwrap_or_else(|e| panic!("register: {}", e.message))
+                .unwrap_or_else(|e| panic!("register: {}", e.message()))
         })
         .build()
 }
@@ -59,7 +60,7 @@ fn register(fs: Vec<HostFunction>) -> Environment {
 fn one_val_p(db: &mut Session, sql: &str, params: &[Value]) -> String {
     match db
         .query_outcome(sql, params)
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => {
             assert_eq!(rows.len(), 1, "{sql}");
@@ -78,11 +79,11 @@ fn want_err(db: &mut Session, sql: &str, code: &str, message: &str) {
     match db.query_outcome(sql, &[]) {
         Ok(_) => panic!("{sql:?}: expected {code}, got success"),
         Err(e) => {
-            assert_eq!(e.state.code(), code, "{sql}: {}", e.message);
+            assert_eq!(e.state().code(), code, "{sql}: {}", e.message());
             assert!(
-                e.message.contains(message),
+                e.message().contains(message),
                 "{sql}: message {:?}, want it to contain {message:?}",
-                e.message
+                e.message()
             );
         }
     }
@@ -92,11 +93,11 @@ fn want_code(r: jed::Result<EnvironmentBuilder>, code: &str, message: &str) {
     match r {
         Ok(_) => panic!("registered, want {code}"),
         Err(e) => {
-            assert_eq!(e.state.code(), code, "{}", e.message);
+            assert_eq!(e.state().code(), code, "{}", e.message());
             assert!(
-                e.message.contains(message),
+                e.message().contains(message),
                 "message {:?}, want it to contain {message:?}",
-                e.message
+                e.message()
             );
         }
     }
@@ -186,7 +187,7 @@ fn call_notation_registration_errors() {
     ] {
         b = b
             .register_function(hf)
-            .unwrap_or_else(|e| panic!("register: {}", e.message));
+            .unwrap_or_else(|e| panic!("register: {}", e.message()));
     }
     // VARIADIC is no part of a signature's identity, as in PostgreSQL: f(i64[]) is
     // f(VARIADIC i64[]).
@@ -301,7 +302,7 @@ fn variadic_arguments() {
             "vpick",
             vec!["anycompatiblearray"],
             "anycompatiblearray",
-            Box::new(|_ctx, args| Ok(args[0].clone())),
+            |_ctx, args| Ok(args[0].clone()),
         )
         .variadic(),
         // A function taking the arguments as declared masks a variadic one's spread (PostgreSQL).
@@ -370,17 +371,12 @@ fn variadic_arguments() {
 fn literal_into_container_slot() {
     let empty_object = jed::json::jsonb_in("{}").unwrap();
     let env = register(vec![
-        HostFunction::new(
-            "alen",
-            vec!["text[]"],
-            "i64",
-            Box::new(|_ctx, a| {
-                Ok(match &a[0] {
-                    Value::Array(arr) => Value::Int(arr.elements.len() as i64),
-                    _ => Value::Null,
-                })
-            }),
-        ),
+        HostFunction::new("alen", vec!["text[]"], "i64", |_ctx, a| {
+            Ok(match &a[0] {
+                Value::Array(arr) => Value::Int(arr.elements.len() as i64),
+                _ => Value::Null,
+            })
+        }),
         f("rshow", &["int8range"], "text"),
         // The jsonpath query functions' shape: a jsonb constant default, a bare literal as a path.
         f("jp", &["jsonb", "jsonpath", "jsonb", "boolean"], "text")
@@ -443,7 +439,7 @@ fn call_notation_node_and_index() {
     ] {
         let Outcome::Query { rows, .. } = db
             .query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+            .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
         else {
             panic!("{sql}: expected rows");
         };
@@ -454,7 +450,7 @@ fn call_notation_node_and_index() {
         assert!(found, "{sql}: EXPLAIN lacks {explains:?}: {rows:?}");
     }
     db.query_outcome("CREATE INDEX t_dz ON t (dz(x))", &[])
-        .unwrap_or_else(|e| panic!("create index: {}", e.message));
+        .unwrap_or_else(|e| panic!("create index: {}", e.message()));
     assert_eq!(
         one_val(&mut db, "SELECT id FROM t WHERE dz(x) = '5|9'"),
         "2"

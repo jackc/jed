@@ -88,6 +88,7 @@ pub(crate) use dml::CachedInsert;
 pub(crate) use error_detail::{DUPLICATED, EXISTS};
 mod blocking_spill;
 pub use access_encode::{LANE_CEILING_ATTEMPTS, LANE_CEILING_OFF};
+#[cfg(any(test, feature = "tooling"))]
 pub use blocking_spill::LANE_GROUP_HANDOVERS;
 mod engine_kernel;
 pub(crate) use engine_kernel::*;
@@ -320,16 +321,24 @@ pub enum CollationVerdict {
 /// *referenced* collations it is `Skewed` when the file's pin differs from the loaded bundle's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollationInfo {
+    /// SQL collation name.
     pub name: String,
+    /// Unicode data version.
     pub unicode_version: String,
+    /// CLDR data version.
     pub cldr_version: String,
+    /// CRC-32 of the compiled table.
     pub content_hash: u32,
+    /// Provenance of the data.
     pub description: String,
+    /// Whether this is the default collation.
     pub is_default: bool,
+    /// Compatibility of the loaded data with the stored version.
     pub verdict: CollationVerdict,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Totals from a completed SQL script.
 pub struct ScriptSummary {
     /// How many statements ran (each non-empty span the splitter yielded).
     pub statements_run: u64,
@@ -1071,7 +1080,7 @@ impl ActualCostProfile {
         if let Some(plan) = plan {
             let nodes = std::rc::Rc::make_mut(plan);
             if let Some(root) = nodes.first_mut() {
-                root.loops = 1;
+                root.loops = Some(1);
             }
             self.apply(nodes, total, cursor_frame);
         }
@@ -1106,11 +1115,11 @@ impl ActualCostProfile {
                 if i != 0 {
                     op.actual_cost = sample.cost;
                 }
-                op.input_rows = sample.input;
-                op.actual_rows = sample.output;
-                op.loops = sample.loops;
-                op.hash_probe_rows = sample.probes;
-                op.hash_build_rows = sample.built;
+                op.input_rows = u64::try_from(sample.input).ok();
+                op.actual_rows = u64::try_from(sample.output).ok();
+                op.loops = u64::try_from(sample.loops).ok();
+                op.hash_probe_rows = u64::try_from(sample.probes).ok();
+                op.hash_build_rows = u64::try_from(sample.built).ok();
                 *at += 1;
                 if sample.loops == 0 && node.starts_with("Subquery") {
                     suppressed_depth = Some(depth);

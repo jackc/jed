@@ -2156,7 +2156,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut session = db.session(crate::SessionOptions::default());
+        let mut session = db.session(crate::SessionOptions::default()).unwrap();
         session
             .execute(
                 "CREATE TABLE t (id i32 PRIMARY KEY, g i32, h text, d decimal, v i32, b bool)",
@@ -2206,8 +2206,12 @@ mod tests {
         ];
         let mut run = |sql: &str, work_mem: usize, budget: i64, load_and_put: bool| -> String {
             LOAD_AND_PUT_FOR_TEST.set(load_and_put);
-            session.set_work_mem(work_mem);
-            session.set_max_query_memory_bytes(budget);
+            session
+                .set_work_mem(crate::Limit::effective((work_mem) as u64))
+                .unwrap();
+            session
+                .set_max_query_memory_bytes(crate::Limit::effective((budget) as u64))
+                .unwrap();
             let out = match session.query(sql, &[]) {
                 Err(e) => format!("error {}", e.code()),
                 Ok(mut rows) => {
@@ -2286,7 +2290,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut session = db.session(crate::SessionOptions::default());
+        let mut session = db.session(crate::SessionOptions::default()).unwrap();
         session
             .execute("CREATE TABLE t (id i32 PRIMARY KEY, unused text)", &[])
             .unwrap();
@@ -2308,7 +2312,7 @@ mod tests {
         drop(session);
         drop(db);
         let db = crate::Database::open(&path).unwrap();
-        let session = db.session(crate::SessionOptions::default());
+        let session = db.session(crate::SessionOptions::default()).unwrap();
         let engine = session.test_engine();
         let mut saw_inline = false;
         engine

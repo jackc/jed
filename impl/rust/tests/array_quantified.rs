@@ -20,7 +20,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 fn val(db: &mut Session, sql: &str) -> String {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => {
             assert_eq!(rows.len(), 1, "{sql}: expected one row");
@@ -35,7 +35,8 @@ fn val(db: &mut Session, sql: &str) -> String {
 fn any_equality_is_in() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // x = ANY(arr) is x IN (the elements).
     assert_eq!(val(&mut db, "SELECT 1 = ANY(ARRAY[1,2,3])"), "true");
     assert_eq!(val(&mut db, "SELECT 5 = ANY(ARRAY[1,2,3])"), "false");
@@ -52,7 +53,8 @@ fn any_equality_is_in() {
 fn all_universal() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(val(&mut db, "SELECT 3 = ALL(ARRAY[3,3,3])"), "true");
     assert_eq!(val(&mut db, "SELECT 3 = ALL(ARRAY[3,3,4])"), "false");
     // A FALSE element dominates a NULL element → FALSE; otherwise a NULL → NULL.
@@ -68,7 +70,8 @@ fn all_universal() {
 fn ordering_operators() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(val(&mut db, "SELECT 5 < ANY(ARRAY[1,2,10])"), "true");
     assert_eq!(val(&mut db, "SELECT 5 > ALL(ARRAY[1,2,3])"), "true");
     assert_eq!(val(&mut db, "SELECT 5 <= ALL(ARRAY[5,6,7])"), "true");
@@ -80,7 +83,8 @@ fn ordering_operators() {
 fn flattens_multidim_and_custom_lbounds() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The comparison is over the FLATTENED element multiset (any dimensionality).
     assert_eq!(
         val(&mut db, "SELECT 3 = ANY(ARRAY[ARRAY[1,2],ARRAY[3,4]])"),
@@ -101,7 +105,8 @@ fn flattens_multidim_and_custom_lbounds() {
 fn text_elements() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(val(&mut db, "SELECT 'b' = ANY(ARRAY['a','b','c'])"), "true");
     assert_eq!(val(&mut db, "SELECT 'z' = ALL(ARRAY['z','z'])"), "true");
 }
@@ -110,7 +115,8 @@ fn text_elements() {
 fn column_literal_adaptation() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, xs i32[])", &[])
         .unwrap();
     db.query_outcome(
@@ -138,7 +144,8 @@ fn column_literal_adaptation() {
 fn errors() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // A non-array right side is 42809 (op ANY/ALL (array) requires array on right side).
     assert_eq!(err(&mut db, "SELECT 1 = ANY(5)"), "42809");
     // An incomparable element type is 42883 (operator does not exist).

@@ -18,7 +18,7 @@ fn tmp(name: &str) -> PathBuf {
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
 }
 
 fn cost(db: &mut Session, sql: &str) -> i64 {
@@ -52,7 +52,7 @@ fn split_shape_order_db(name: &str, pk: impl Fn(i64) -> i64) -> (Database, Sessi
         },
     )
     .unwrap();
-    let mut db = database.session(SessionOptions::default());
+    let mut db = database.session(SessionOptions::default()).unwrap();
     run(&mut db, "CREATE TABLE t (id bigint PRIMARY KEY, v integer)");
     for i in 0..1210 {
         let pk = pk(i);
@@ -100,7 +100,7 @@ fn split_shape_costs_are_pinned() {
     // resulting exact node counts through cost. Rollback must restore the byte-exact committed image
     // and its original costs. This fails if working-tree mutation aliases the committed root.
     let before = shuf_db.to_image(256, 1).unwrap();
-    shuf.begin(true).unwrap();
+    shuf.execute("BEGIN READ WRITE", &[]).map(|_| ()).unwrap();
     run(&mut shuf, "UPDATE t SET v = 42 WHERE id = 1209");
     for id in 1210..=2209 {
         run(

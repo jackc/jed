@@ -79,7 +79,8 @@ def rust_file(es)
     /// A structured engine error's SQLSTATE. The string value is the canonical 5-char code from
     /// spec/errors/registry.toml (cross-checked in tests). Declaration order is registry order
     /// and carries no meaning — the discriminant is never serialized.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+    #[non_exhaustive]
     pub enum SqlState {
     #{es.map { |e| rust_variant(e) }.join("\n")}
     }

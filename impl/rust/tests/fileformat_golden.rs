@@ -103,9 +103,9 @@ fn golden_env_with(cent_val: bool) -> jed::Environment {
             "cent_val",
             vec!["cents"],
             "i64",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
                 Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))
-            }),
+            },
         )
         .volatility(jed::Volatility::Immutable)
         .component_id("jed.test/cent_val");
@@ -116,7 +116,7 @@ fn golden_env_with(cent_val: bool) -> jed::Environment {
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()));
 }
 
 /// `CREATE TABLE t (id i32 PRIMARY KEY, v i16)` with 20 rows (id 3 has a NULL
@@ -128,7 +128,8 @@ fn pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i16)");
     for i in 1..=20i64 {
         let v = if i == 3 {
@@ -148,7 +149,8 @@ fn one_table_empty_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i16)");
     db
 }
@@ -160,7 +162,8 @@ fn row_count_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
     run(&mut db, "INSERT INTO t VALUES (1), (2), (3)");
     db
@@ -173,7 +176,8 @@ fn statistics_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE fresh (id i32 PRIMARY KEY, v text)");
     run(&mut db, "CREATE TABLE stale (id i32 PRIMARY KEY, v text)");
     run(
@@ -200,7 +204,8 @@ fn statistics_decimal_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, amt numeric(6,2))",
@@ -223,7 +228,8 @@ fn statistics_terms_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, tags i32[], doc jsonb)",
@@ -250,7 +256,8 @@ fn composite_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (a i32, b i16, v i16, PRIMARY KEY (a, b))",
@@ -282,7 +289,8 @@ fn check_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (a int PRIMARY KEY, b int CHECK (b > 0), price numeric(8,2), \
@@ -309,7 +317,8 @@ fn index_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (a i32, b i32, u uuid, PRIMARY KEY (b, a))",
@@ -334,7 +343,8 @@ fn unique_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32, UNIQUE (v), CONSTRAINT wv UNIQUE (w, v))",
@@ -359,7 +369,8 @@ fn expr_index_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, email text)");
     run(&mut db, "CREATE INDEX ON t (email)");
     run(&mut db, "CREATE UNIQUE INDEX ON t (lower(email))");
@@ -378,7 +389,8 @@ fn partial_index_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, status text, amt i32)",
@@ -402,7 +414,8 @@ fn ordered_index_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, v text, n i32, d decimal)",
@@ -428,7 +441,8 @@ fn timezone_index_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, ts timestamptz)",
@@ -447,12 +461,12 @@ pub(crate) fn geo_hash_golden_function() -> jed::HostFunction {
         "geo_hash",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+        |_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
             let Value::Int(a) = &args[0] else {
                 unreachable!("strict + resolved i64 arg")
             };
             Ok(Value::Int(a * 10))
-        }),
+        },
     )
     .volatility(jed::Volatility::Immutable)
     .component_id("com.example/geo_hash")
@@ -471,7 +485,8 @@ fn hostfunc_index_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i64 PRIMARY KEY, a i64)");
     run(&mut db, "CREATE INDEX t_geo_idx ON t (geo_hash(a))");
     db
@@ -488,7 +503,8 @@ fn hostfunc_check_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i64 PRIMARY KEY, a i64 CHECK (a <> 0), CHECK (geo_hash(a) > 0))",
@@ -508,7 +524,8 @@ fn hostfunc_generated_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE DOMAIN small AS i64 CONSTRAINT small_check CHECK (geo_hash(VALUE) < 100)",
@@ -542,7 +559,8 @@ fn hostfunc_generic_index_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i64 PRIMARY KEY, a i32, xs i64[])",
@@ -568,7 +586,8 @@ fn fk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE p (pid i32 PRIMARY KEY, code i32 UNIQUE, a i32, b i32, UNIQUE (a, b))",
@@ -604,7 +623,8 @@ fn array_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, xs i32[], tags text[])",
@@ -633,7 +653,8 @@ fn container_default_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, tags text[] NOT NULL DEFAULT '{}', \
@@ -654,7 +675,8 @@ fn varbytes_length_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     let long = |s: &str| s.repeat(70_000);
     run(&mut db, "CREATE TYPE c AS (n i32, s text)");
     run(
@@ -711,7 +733,8 @@ fn range_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, br i64range)",
@@ -735,7 +758,8 @@ fn range_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (k i32range PRIMARY KEY, v i32)");
     run(&mut db, "INSERT INTO t VALUES ('empty', 0)");
     run(&mut db, "INSERT INTO t VALUES ('(,5)', 1)");
@@ -758,7 +782,8 @@ fn array_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE k (key i32[] PRIMARY KEY, v i32)");
     run(&mut db, "INSERT INTO k VALUES ('{}', 40)");
     run(&mut db, "INSERT INTO k VALUES ('{1,2}', 20)");
@@ -778,7 +803,8 @@ fn json_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j json)");
     run(&mut db, "INSERT INTO t VALUES (1, '{\"a\": 1}')");
     run(&mut db, "INSERT INTO t VALUES (2, '[1, 2, 3]')");
@@ -797,7 +823,8 @@ fn jsonpath_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TYPE pathrow AS (label text, path jsonpath)",
@@ -829,7 +856,8 @@ fn jsonb_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j jsonb)");
     run(
         &mut db,
@@ -850,7 +878,8 @@ fn gin_gap_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id bigint PRIMARY KEY, tags bigint[])",
@@ -870,7 +899,8 @@ fn gin_array_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, nums i32[], n i32)",
@@ -897,7 +927,8 @@ fn gin_uuid_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, tags uuid[], n i32)",
@@ -928,7 +959,8 @@ fn gist_range_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
     run(
         &mut db,
@@ -956,7 +988,8 @@ fn gist_scalar_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, room i32)");
     run(
         &mut db,
@@ -979,7 +1012,8 @@ fn gist_expression_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, lo i32, hi i32)",
@@ -1008,7 +1042,8 @@ fn gist_exclude_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE booking (id i32 PRIMARY KEY, room i32, during i32range, \
@@ -1039,7 +1074,8 @@ fn exclude_followon_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, a i32, c text, span i32range, b i32, \
@@ -1063,7 +1099,8 @@ fn gist_followon_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, room i32, span i32range, live boolean)",
@@ -1093,7 +1130,8 @@ fn gin_float_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, tags f64[], r f32[], n i32)",
@@ -1124,7 +1162,8 @@ fn gin_interval_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, v interval[], n i32)",
@@ -1150,7 +1189,8 @@ fn gin_text_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, tags text[], n i32)",
@@ -1176,7 +1216,8 @@ fn gin_decimal_bytea_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, d decimal[], b bytea[], n i32)",
@@ -1202,7 +1243,8 @@ fn gin_multi_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, nums i32[], doc jsonb)",
@@ -1229,7 +1271,8 @@ fn gin_jsonb_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, doc jsonb, n i32)",
@@ -1254,7 +1297,8 @@ fn nopk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE r (a i16, b i64)");
     for (a, b) in [(7, 70), (8, 80), (9, 90)] {
         run(&mut db, &format!("INSERT INTO r VALUES ({a}, {b})"));
@@ -1277,7 +1321,8 @@ fn max_sep_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE m (id i32 PRIMARY KEY, s text)");
     run(&mut db, "CREATE INDEX i_s ON m (s)");
     let tail = filler_text(104);
@@ -1295,7 +1340,8 @@ fn tall_tree_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, pad text)");
     for i in 1..=18i64 {
         let pad = format!("row-{i:02}-{}", "x".repeat(48));
@@ -1314,7 +1360,8 @@ fn text_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, s text)");
     run(&mut db, "INSERT INTO t VALUES (1, 'alice')");
     run(&mut db, "INSERT INTO t VALUES (2, '')");
@@ -1335,7 +1382,8 @@ fn varchar_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, code varchar(5), note text)",
@@ -1356,7 +1404,8 @@ fn bool_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, flag boolean)");
     run(&mut db, "INSERT INTO t VALUES (1, TRUE)");
     run(&mut db, "INSERT INTO t VALUES (2, FALSE)");
@@ -1376,7 +1425,8 @@ fn bool_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (k boolean PRIMARY KEY, v boolean)");
     run(&mut db, "INSERT INTO t VALUES (FALSE, TRUE)");
     run(&mut db, "INSERT INTO t VALUES (TRUE, NULL)");
@@ -1394,7 +1444,8 @@ fn text_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (k text PRIMARY KEY, v i32)");
     run(&mut db, "INSERT INTO t VALUES ('', 4)");
     run(&mut db, "INSERT INTO t VALUES ('Zeta', NULL)");
@@ -1415,7 +1466,8 @@ fn bytea_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (k bytea PRIMARY KEY, v i32)");
     run(&mut db, r"INSERT INTO t VALUES ('\x', 5)");
     run(&mut db, r"INSERT INTO t VALUES ('\x00', 6)");
@@ -1437,7 +1489,8 @@ fn decimal_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (k decimal PRIMARY KEY, v i32)");
     run(&mut db, "INSERT INTO t VALUES (-2.5, 6)");
     run(&mut db, "INSERT INTO t VALUES (-0.5, 5)");
@@ -1462,7 +1515,8 @@ fn interval_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (k interval PRIMARY KEY, v i32)");
     run(&mut db, "INSERT INTO t VALUES ('-1 mon', 6)");
     run(&mut db, "INSERT INTO t VALUES ('-1 day', 5)");
@@ -1485,7 +1539,8 @@ fn decimal_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, d numeric, m numeric(10,2))",
@@ -1518,7 +1573,8 @@ fn multiway_split_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE a (id i32 PRIMARY KEY, v i64, x i64)");
     const FAR: i64 = 4_000_000_000_000;
     for i in 1..=600 {
@@ -1562,7 +1618,8 @@ fn compact_leaf_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (tenant i32, id i64, status text, amount numeric(10,2), ts timestamp, \
@@ -1615,7 +1672,8 @@ fn decimal_fixed_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, a numeric(4,2), b numeric(9,0), c numeric(18,6), \
@@ -1653,7 +1711,8 @@ fn bytea_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, b bytea)");
     run(&mut db, "INSERT INTO t VALUES (1, '\\xdeadbeef')");
     run(&mut db, "INSERT INTO t VALUES (2, '\\x')");
@@ -1710,7 +1769,8 @@ fn overflow_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, body text, blob bytea)",
@@ -1740,7 +1800,8 @@ fn compressed_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, body text, blob bytea)",
@@ -1778,7 +1839,8 @@ fn uuid_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id uuid PRIMARY KEY, ref uuid)");
     run(
         &mut db,
@@ -1802,7 +1864,8 @@ fn default_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, n i32 DEFAULT 0, note text DEFAULT 'none', \
@@ -1828,7 +1891,8 @@ fn default_expr_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, g uuid DEFAULT uuidv7(), n i32 DEFAULT 1 + 1, \
@@ -1847,7 +1911,8 @@ fn generated_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, a i32, \
@@ -1869,7 +1934,8 @@ fn generated_virtual_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, a i32, \
@@ -1894,7 +1960,8 @@ fn timestamp_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, ts timestamp)");
     run(&mut db, "INSERT INTO t VALUES (1, '2024-01-01 12:00:00')");
     run(&mut db, "INSERT INTO t VALUES (2, '1969-12-31 23:59:59.5')");
@@ -1917,7 +1984,8 @@ fn timestamptz_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id i32 PRIMARY KEY, ts timestamptz)",
@@ -1951,7 +2019,8 @@ fn interval_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, d interval)");
     run(&mut db, "INSERT INTO t VALUES (1, '1 mon 2 days 03:04:05')");
     run(&mut db, "INSERT INTO t VALUES (2, '-1 day')");
@@ -1976,7 +2045,8 @@ fn float64_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, d f64)");
     run(&mut db, "INSERT INTO t VALUES (1, 1.5)");
     run(&mut db, "INSERT INTO t VALUES (2, -2.5)");
@@ -2003,7 +2073,8 @@ fn float32_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r f32)");
     run(&mut db, "INSERT INTO t VALUES (1, 1.5)");
     run(&mut db, "INSERT INTO t VALUES (2, -2.5)");
@@ -2030,7 +2101,8 @@ fn float64_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE fk (k f64 PRIMARY KEY, v i32)");
     run(&mut db, "INSERT INTO fk VALUES (1.5, 1)");
     run(&mut db, "INSERT INTO fk SELECT f64 '-Infinity', 2");
@@ -2049,7 +2121,8 @@ fn float32_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE fk (k f32 PRIMARY KEY, v i32)");
     run(&mut db, "INSERT INTO fk VALUES (1.5, 1)");
     run(&mut db, "INSERT INTO fk SELECT f32 '-Infinity', 2");
@@ -2071,7 +2144,8 @@ fn date_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, d date)");
     run(&mut db, "INSERT INTO t VALUES (1, '2024-01-15')");
     run(&mut db, "INSERT INTO t VALUES (2, '1969-12-31')");
@@ -2092,7 +2166,8 @@ fn composite_type_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TYPE addr AS (street text NOT NULL, zip i32)",
@@ -2116,7 +2191,8 @@ fn temporal_typmod_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TYPE stamp AS (at timestamp(1), d interval minute)",
@@ -2161,7 +2237,8 @@ fn composite_key_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TYPE addr AS (street text NOT NULL, zip i32 NOT NULL)",
@@ -2188,7 +2265,8 @@ fn function_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)");
     run(
         &mut db,
@@ -2240,12 +2318,13 @@ fn function_entry_corruption_is_rejected() {
     ] {
         match Database::from_image(&patched(&[patch]), golden_env()) {
             Ok(_) => panic!("{what}: must be rejected"),
-            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message()),
         }
     }
     let mut db = Database::from_image(&patched(&[]), golden_env())
-        .unwrap_or_else(|e| panic!("unpatched function_table.jed: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("unpatched function_table.jed: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query_rows(&mut db, "SELECT my_add(1, 2), dbl(2), shout()"),
         vec![vec![
@@ -2275,7 +2354,8 @@ fn operator_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in [
         "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'",
         "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'",
@@ -2396,7 +2476,7 @@ fn definition_entry_bodies() {
     assert_eq!(jed::format::agg_entry_body(&extra), X_AGG_ENTRY);
     match jed::format::decode_agg_entry("x(i64,i64)", X_AGG_ENTRY) {
         Ok(back) => assert_eq!(back, extra, "FINALFUNC_EXTRA aggregate entry decodes"),
-        Err(e) => panic!("FINALFUNC_EXTRA aggregate entry: {}", e.message),
+        Err(e) => panic!("FINALFUNC_EXTRA aggregate entry: {}", e.message()),
     }
     let kernel = jed::executor::AggDef {
         name: "s5".into(),
@@ -2407,7 +2487,7 @@ fn definition_entry_bodies() {
     assert_eq!(jed::format::agg_entry_body(&kernel), S5_AGG_ENTRY);
     match jed::format::decode_agg_entry("s5(cents)", S5_AGG_ENTRY) {
         Ok(back) => assert_eq!(back, kernel, "kernel aggregate entry decodes"),
-        Err(e) => panic!("kernel aggregate entry: {}", e.message),
+        Err(e) => panic!("kernel aggregate entry: {}", e.message()),
     }
     let cast = jed::executor::CastDef {
         source: "cents".into(),
@@ -2549,12 +2629,13 @@ fn definition_entry_corruption_is_rejected() {
     for (what, entry, patch) in cases {
         match Database::from_image(&patched(entry, &patch), operator_golden_env()) {
             Ok(_) => panic!("{what}: must be rejected"),
-            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message()),
         }
     }
     let mut db = Database::from_image(&patched(HASH_OPER_ENTRY, &[]), operator_golden_env())
-        .unwrap_or_else(|e| panic!("unpatched operator_table.jed: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("unpatched operator_table.jed: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query_rows(
             &mut db,
@@ -2584,8 +2665,9 @@ fn definition_entry_corruption_is_rejected() {
 #[test]
 fn definition_without_its_function() {
     let mut db = Database::from_image(&fixture("operator_table.jed"), golden_env_with(false))
-        .unwrap_or_else(|e| panic!("load operator_table.jed: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("load operator_table.jed: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         query_rows(
             &mut db,
@@ -2595,7 +2677,7 @@ fn definition_without_its_function() {
     );
     match db.query_outcome("SELECT CAST('3'::cents AS i64)", &[]) {
         Ok(_) => panic!("a cast whose function is missing must fail"),
-        Err(error) => assert_eq!(error.code(), "42846", "{}", error.message),
+        Err(error) => assert_eq!(error.code(), "42846", "{}", error.message()),
     }
 }
 
@@ -2609,7 +2691,8 @@ fn domain_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)");
     run(
         &mut db,
@@ -2653,7 +2736,8 @@ fn bpchar_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TYPE pc AS (f char(3), g bpchar)");
     run(
         &mut db,
@@ -2676,7 +2760,8 @@ fn time_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TYPE span AS (starts time(0), ends time)");
     run(
         &mut db,
@@ -2706,7 +2791,8 @@ fn decimal_wide_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TYPE c AS (h numeric(4,-1), hs numeric(3,-2)[])",
@@ -2749,7 +2835,8 @@ fn array_typmod_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TYPE c AS (xs decimal(4,1)[])");
     run(&mut db, "CREATE DOMAIN dn AS decimal(3,1)");
     run(&mut db, "CREATE DOMAIN da AS varchar(2)[]");
@@ -2801,7 +2888,8 @@ fn enum_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
     run(&mut db, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
     run(&mut db, "CREATE TYPE mood_note AS (m mood, n i32)");
@@ -2837,7 +2925,8 @@ fn array_composite_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TYPE addr AS (street text NOT NULL, zip i32)",
@@ -2865,7 +2954,8 @@ fn composite_array_field_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TYPE poly AS (name text, pts i32[])");
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, p poly)");
     run(&mut db, "INSERT INTO t VALUES (1, ROW('a', '{10,20,30}'))");
@@ -2885,7 +2975,8 @@ fn composite_range_field_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TYPE booking AS (room text, span i32range, amt numrange)",
@@ -2912,7 +3003,8 @@ fn nested_composite_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TYPE point AS (x i32 NOT NULL, y i32 NOT NULL)",
@@ -2936,7 +3028,8 @@ fn sequence_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE SEQUENCE s1");
     run(&mut db, "SELECT nextval('s1')");
     run(&mut db, "SELECT nextval('s1')");
@@ -2962,7 +3055,8 @@ fn view_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (a i32 PRIMARY KEY, b text)");
     run(&mut db, "INSERT INTO t VALUES (1, 'x'), (2, 'y')");
     run(
@@ -2987,7 +3081,8 @@ fn matview_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (a i32 PRIMARY KEY, b text)");
     run(
         &mut db,
@@ -3011,8 +3106,9 @@ fn matview_table_db() -> Session {
 #[test]
 fn matview_golden_reads_back() {
     let mut db = Database::from_image(&fixture("matview_table.jed"), golden_env())
-        .unwrap_or_else(|e| panic!("load matview_table.jed: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("load matview_table.jed: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     let text = |s: &str| Value::Text(s.to_string());
     assert_eq!(
         query_rows(
@@ -3090,7 +3186,8 @@ fn view_options_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
     run(&mut db, "CREATE SEQUENCE s");
     run(&mut db, "CREATE TABLE t (a i32 PRIMARY KEY, b text)");
@@ -3113,8 +3210,9 @@ fn view_options_table_db() -> Session {
 #[test]
 fn view_options_golden_reads_back() {
     let mut db = Database::from_image(&fixture("view_options_table.jed"), golden_env())
-        .unwrap_or_else(|e| panic!("load view_options_table.jed: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("load view_options_table.jed: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     let text = |s: &str| Value::Text(s.to_string());
     assert_eq!(
         query_rows(
@@ -3147,7 +3245,7 @@ fn view_options_golden_reads_back() {
 fn query_rows(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         jed::Outcome::Query { rows, .. } => rows,
         other => panic!("expected rows from {sql:?}, got {other:?}"),
@@ -3159,8 +3257,9 @@ fn query_rows(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 #[test]
 fn view_golden_reads_back() {
     let mut db = Database::from_image(&fixture("view_table.jed"), golden_env())
-        .unwrap_or_else(|e| panic!("load view_table.jed: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("load view_table.jed: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     let text = |s: &str| Value::Text(s.to_string());
     assert_eq!(
         query_rows(
@@ -3235,8 +3334,9 @@ fn view_unparsable_definition_loads() {
     let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
     refresh_test_page_crc(&mut image, page_start);
     let mut db = Database::from_image(&image, golden_env())
-        .unwrap_or_else(|e| panic!("an unparsable view definition must load: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("an unparsable view definition must load: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     let error = db.query_outcome("SELECT x FROM w", &[]).unwrap_err();
     assert_eq!(error.code(), "XX003");
     assert_eq!(
@@ -3256,8 +3356,9 @@ fn unparsable_definitions_round_trip() {
     ] {
         let image = fixture(name);
         let loaded = Database::from_image(&image, golden_env())
-            .unwrap_or_else(|e| panic!("load {name}: {}", e.message))
-            .session(SessionOptions::default());
+            .unwrap_or_else(|e| panic!("load {name}: {}", e.message()))
+            .session(SessionOptions::default())
+            .unwrap();
         assert_eq!(
             loaded.to_image(GOLDEN_PAGE_SIZE, 1).unwrap(),
             image,
@@ -3303,7 +3404,8 @@ fn serial_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id serial PRIMARY KEY, v text)");
     run(&mut db, "INSERT INTO t (v) VALUES ('hello')");
     db
@@ -3321,7 +3423,8 @@ fn identity_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
@@ -3345,7 +3448,8 @@ fn collation_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     db.set_default_collation("unicode").unwrap(); // vendored — no import
     run(
         &mut db,
@@ -3368,7 +3472,8 @@ fn collation_pk_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (name text COLLATE \"unicode\" PRIMARY KEY, tag text COLLATE \"unicode\")",
@@ -3391,7 +3496,8 @@ fn collation_array_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE TABLE t (k text[] COLLATE \"unicode\" PRIMARY KEY, tags text[] COLLATE \"unicode\")",
@@ -3418,6 +3524,7 @@ fn write_matches_goldens() {
                 })
                 .unwrap()
                 .session(SessionOptions::default())
+                .unwrap()
             }) as Builder,
         ),
         ("overflow_table.jed", overflow_table_db),
@@ -3679,8 +3786,9 @@ fn read_goldens_reproduces_rows() {
     ];
     for (name, build, table) in cases {
         let loaded = Database::from_image(&fixture(name), golden_env())
-            .unwrap_or_else(|e| panic!("load {name}: {}", e.message))
-            .session(SessionOptions::default());
+            .unwrap_or_else(|e| panic!("load {name}: {}", e.message()))
+            .session(SessionOptions::default())
+            .unwrap();
         let expected = build();
         assert_eq!(
             loaded.rows_in_key_order(table),
@@ -3692,7 +3800,8 @@ fn read_goldens_reproduces_rows() {
     // Empty database: zero tables, and a missing table reads as None.
     let empty = Database::from_image(&fixture("empty_db.jed"), golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert!(empty.table("t").is_none());
 }
 
@@ -3702,7 +3811,8 @@ fn read_goldens_reproduces_rows() {
 fn read_golden_fk_match_full() {
     let loaded = Database::from_image(&fixture("fk_table.jed"), golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let full: Vec<(String, bool)> = loaded
         .table("c")
         .expect("table c")
@@ -3727,7 +3837,8 @@ fn read_golden_fk_match_full() {
 fn read_golden_reconstructs_catalog() {
     let loaded = Database::from_image(&fixture("pk_table.jed"), golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let t = loaded.table("t").expect("table t");
     assert_eq!(t.name, "t");
     assert_eq!(t.columns.len(), 2);
@@ -3754,7 +3865,8 @@ fn read_golden_reconstructs_catalog() {
 fn default_survives_load() {
     let mut loaded = Database::from_image(&fixture("default_table.jed"), golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut loaded, "INSERT INTO t (id) VALUES (3)");
     let rows = loaded.rows_in_key_order("t").unwrap();
     let last = rows.last().expect("a row");
@@ -3774,7 +3886,8 @@ fn default_survives_load() {
 fn container_default_survives_load() {
     let mut loaded = Database::from_image(&fixture("container_default_table.jed"), golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut loaded, "INSERT INTO t (id) VALUES (3)");
     let rows = loaded.rows_in_key_order("t").unwrap();
     let last: Vec<String> = rows
@@ -3794,7 +3907,8 @@ fn rowid_counter_survives_serialize_and_load() {
     let image = db.to_image(GOLDEN_PAGE_SIZE, 1).unwrap();
     let mut loaded = Database::from_image(&image, golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // The next insert must get rowid 3, not 0 — otherwise it collides (23505).
     loaded
         .query_outcome("INSERT INTO r VALUES (10, 100)", &[])
@@ -3813,7 +3927,8 @@ fn round_trip_at_default_page_size() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i16)");
     for i in 1..=20i64 {
         let v = if i == 3 {
@@ -3826,7 +3941,8 @@ fn round_trip_at_default_page_size() {
     let image = db.to_image(8192, 1).unwrap();
     let loaded = Database::from_image(&image, golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         loaded.rows_in_key_order("t"),
         db.rows_in_key_order("t"),
@@ -3861,7 +3977,7 @@ fn patched_enum_image(patch: &[(usize, u8)]) -> Vec<u8> {
 fn assert_enum_image_rejected(image: &[u8], what: &str) {
     match Database::from_image(image, golden_env()) {
         Ok(_) => panic!("{what} must be rejected"),
-        Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+        Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message()),
     }
 }
 
@@ -3921,7 +4037,7 @@ const ID_COLUMN: &[u8] = b"\x02id\x16\x02\x00\x05small";
 fn domain_entry_corruption_is_rejected() {
     let rejected = |image: Vec<u8>, what: &str| match Database::from_image(&image, golden_env()) {
         Ok(_) => panic!("{what} must be rejected"),
-        Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+        Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message()),
     };
     rejected(
         patched_domain_image(POSINT_ENTRY, &[(7, 0x08)]),
@@ -3967,12 +4083,13 @@ fn enum_value_with_unknown_sort_key_is_rejected() {
     let image = patched_enum_image(&[(29, 0x83)]);
     // The entry itself is valid, so the load succeeds; only reading a stored value fails.
     let mut db = Database::from_image(&image, golden_env())
-        .unwrap_or_else(|e| panic!("a well-formed enum entry must load: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("a well-formed enum entry must load: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     let error = db
         .query_outcome("SELECT m, ms, note, d FROM t", &[])
         .expect_err("a stored enum value naming no label must be rejected");
-    assert_eq!(error.code(), "XX001", "{}", error.message);
+    assert_eq!(error.code(), "XX001", "{}", error.message());
 }
 
 /// `bpchar_table.jed` with the bytes at `pattern` replaced by `replacement` and the page checksum
@@ -4015,20 +4132,22 @@ fn bpchar_entry_corruption_is_rejected() {
     ] {
         match Database::from_image(&patched_bpchar_image(pattern, replacement), golden_env()) {
             Ok(_) => panic!("{what} must be rejected"),
-            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message()),
         }
     }
     let mut db = Database::from_image(&patched_bpchar_image(b"free", b"\xffree"), golden_env())
-        .unwrap_or_else(|e| panic!("the catalog is intact: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("the catalog is intact: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     let error = db
         .query_outcome("SELECT b FROM t", &[])
         .expect_err("a non-UTF-8 bpchar value must be rejected");
-    assert_eq!(error.code(), "XX001", "{}", error.message);
+    assert_eq!(error.code(), "XX001", "{}", error.message());
     // The unpatched fixture loads and reads, so each rejection is the patch's doing.
     let mut db = Database::from_image(&fixture("bpchar_table.jed"), golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert!(db.query_outcome("SELECT b FROM t", &[]).is_ok());
 }
 
@@ -4066,7 +4185,7 @@ fn time_entry_corruption_is_rejected() {
         } else {
             match loaded {
                 Ok(_) => panic!("{what} must be rejected"),
-                Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+                Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message()),
             }
         }
     }
@@ -4093,11 +4212,12 @@ fn gist_followon_entry_corruption_is_rejected() {
     refresh_page_crc_at(&mut image, at / PS * PS, PS);
     match Database::from_image(&image, golden_env()) {
         Ok(_) => panic!("a partial GIN index must be rejected"),
-        Err(error) => assert_eq!(error.code(), "XX001", "{}", error.message),
+        Err(error) => assert_eq!(error.code(), "XX001", "{}", error.message()),
     }
     let mut db = Database::from_image(&fixture("gist_followon_table.jed"), golden_env())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     let rows = query_rows(
         &mut db,
         "SELECT id FROM t WHERE live AND span && int4range(2,6) ORDER BY id",
@@ -4190,7 +4310,7 @@ fn array_element_typmod_corruption_is_rejected() {
             golden_env(),
         ) {
             Ok(_) => panic!("{what} must be rejected"),
-            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message()),
         }
     }
     // The unpatched fixture loads, so each rejection is the patch's doing.
@@ -4237,7 +4357,8 @@ fn host_inet_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in HOST_INET_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -4274,8 +4395,8 @@ fn host_inet_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for (sql, want) in [
         (
             "SELECT id, a, n, tags, e FROM t ORDER BY id",
@@ -4293,7 +4414,7 @@ fn host_inet_golden_read() {
     ] {
         let rows = match s
             .query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
         {
             jed::Outcome::Query { rows, .. } => rows,
             jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
@@ -4319,7 +4440,7 @@ fn host_inet_golden_read() {
                 "main",
                 &jed::IntegrityCheckOptions {
                     level,
-                    max_findings: 0,
+                    max_findings: crate::Limit::Unlimited,
                     constraints: level == jed::IntegrityLevel::Full,
                     cancel: None,
                 },
@@ -4357,7 +4478,8 @@ fn host_exclude_golden_write() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in HOST_EXCLUDE_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -4385,11 +4507,11 @@ fn host_exclude_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     match s.query_outcome("INSERT INTO t VALUES (8, '10.0.3.0/24')", &[]) {
         Ok(_) => panic!("overlapping insert: Ok, want 23P01"),
-        Err(e) => assert_eq!(e.code(), "23P01", "overlapping insert: {}", e.message),
+        Err(e) => assert_eq!(e.code(), "23P01", "overlapping insert: {}", e.message()),
     }
     run(&mut s, "INSERT INTO t VALUES (8, '10.2.0.0/16')");
     for level in [jed::IntegrityLevel::Quick, jed::IntegrityLevel::Full] {
@@ -4398,7 +4520,7 @@ fn host_exclude_golden_read() {
                 "main",
                 &jed::IntegrityCheckOptions {
                     level,
-                    max_findings: 0,
+                    max_findings: crate::Limit::Unlimited,
                     constraints: level == jed::IntegrityLevel::Full,
                     cancel: None,
                 },
@@ -4436,7 +4558,8 @@ fn host_gin_golden_write() {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in HOST_GIN_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -4464,8 +4587,8 @@ fn host_gin_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let ids: Vec<Value> = s
         .query("SELECT id FROM t WHERE s && 'yellow,blue' ORDER BY id", &[])
         .unwrap()
@@ -4478,7 +4601,7 @@ fn host_gin_golden_read() {
                 "main",
                 &jed::IntegrityCheckOptions {
                     level,
-                    max_findings: 0,
+                    max_findings: crate::Limit::Unlimited,
                     constraints: level == jed::IntegrityLevel::Full,
                     cancel: None,
                 },
@@ -4545,7 +4668,8 @@ fn host_layouts_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in HOST_LAYOUTS_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -4576,7 +4700,8 @@ fn host_bool_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in HOST_BOOL_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -4614,8 +4739,8 @@ fn host_bool_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for (sql, want) in [
         (
             "SELECT k, id, v, xs, p FROM t ORDER BY k, id",
@@ -4634,7 +4759,7 @@ fn host_bool_golden_read() {
     ] {
         let rows = match s
             .query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
         {
             jed::Outcome::Query { rows, .. } => rows,
             jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
@@ -4660,7 +4785,7 @@ fn host_bool_golden_read() {
                 "main",
                 &jed::IntegrityCheckOptions {
                     level,
-                    max_findings: 0,
+                    max_findings: crate::Limit::Unlimited,
                     constraints: level == jed::IntegrityLevel::Full,
                     cancel: None,
                 },
@@ -4678,11 +4803,11 @@ fn host_bool_golden_read() {
 
     // Without the extension the database opens; a column of an unregistered type is XX002.
     let db = Database::open_with_options(&path, jed::OpenOptions::default())
-        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     match s.query_outcome("SELECT k FROM t", &[]) {
         Ok(_) => panic!("SELECT over an unregistered host type succeeded, want XX002"),
-        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message),
+        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message()),
     }
     drop(s);
     drop(db);
@@ -4717,7 +4842,8 @@ fn host_class_rule_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in HOST_CLASS_RULE_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -4755,8 +4881,8 @@ fn host_class_rule_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for (sql, want) in [
         (
             "SELECT k, s, w, v, u, d, xs, ys, p FROM t ORDER BY k, s",
@@ -4773,7 +4899,7 @@ fn host_class_rule_golden_read() {
     ] {
         let rows = match s
             .query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
         {
             jed::Outcome::Query { rows, .. } => rows,
             jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
@@ -4799,7 +4925,7 @@ fn host_class_rule_golden_read() {
                 "main",
                 &jed::IntegrityCheckOptions {
                     level,
-                    max_findings: 0,
+                    max_findings: crate::Limit::Unlimited,
                     constraints: level == jed::IntegrityLevel::Full,
                     cancel: None,
                 },
@@ -4817,11 +4943,11 @@ fn host_class_rule_golden_read() {
 
     // Without the extension the database opens; a column of an unregistered type is XX002.
     let db = Database::open_with_options(&path, jed::OpenOptions::default())
-        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     match s.query_outcome("SELECT k FROM t", &[]) {
         Ok(_) => panic!("SELECT over an unregistered host type succeeded, want XX002"),
-        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message),
+        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message()),
     }
     drop(s);
     drop(db);
@@ -4856,7 +4982,8 @@ fn host_class_lanes_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in HOST_CLASS_LANES_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -4896,8 +5023,8 @@ fn host_class_lanes_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for (sql, want) in [
         (
             "SELECT c, k, m, s, d, w, xs, r FROM t ORDER BY c",
@@ -4930,7 +5057,7 @@ fn host_class_lanes_golden_read() {
                 "main",
                 &jed::IntegrityCheckOptions {
                     level,
-                    max_findings: 0,
+                    max_findings: crate::Limit::Unlimited,
                     constraints: level == jed::IntegrityLevel::Full,
                     cancel: None,
                 },
@@ -4948,8 +5075,8 @@ fn host_class_lanes_golden_read() {
 
     // Without the extension the database opens; a column of an unregistered type is XX002.
     let db = Database::open_with_options(&path, jed::OpenOptions::default())
-        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in [
         "SELECT m FROM t",
         "SELECT d FROM t",
@@ -4981,7 +5108,8 @@ fn bool_bits_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in BOOL_BITS_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -5015,8 +5143,8 @@ fn bool_bits_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for (sql, want) in [
         (
             "SELECT count(*), count(a), count(b), count(f) FROM t",
@@ -5033,7 +5161,7 @@ fn bool_bits_golden_read() {
     ] {
         let rows = match s
             .query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
         {
             jed::Outcome::Query { rows, .. } => rows,
             jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
@@ -5058,7 +5186,7 @@ fn bool_bits_golden_read() {
             "main",
             &jed::IntegrityCheckOptions {
                 level: jed::IntegrityLevel::Full,
-                max_findings: 0,
+                max_findings: crate::Limit::Unlimited,
                 constraints: true,
                 cancel: None,
             },
@@ -5106,8 +5234,8 @@ fn host_layouts_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for (sql, want) in [
         (
             "SELECT id, a, b, c, d, e FROM t WHERE id = '#5'",
@@ -5137,7 +5265,7 @@ fn host_layouts_golden_read() {
     ] {
         let rows = match s
             .query_outcome(sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message()))
         {
             jed::Outcome::Query { rows, .. } => rows,
             jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
@@ -5163,7 +5291,7 @@ fn host_layouts_golden_read() {
                 "main",
                 &jed::IntegrityCheckOptions {
                     level,
-                    max_findings: 0,
+                    max_findings: crate::Limit::Unlimited,
                     constraints: level == jed::IntegrityLevel::Full,
                     cancel: None,
                 },
@@ -5181,11 +5309,11 @@ fn host_layouts_golden_read() {
 
     // Without the extension the database opens; a column of an unregistered type is XX002.
     let db = Database::open_with_options(&path, jed::OpenOptions::default())
-        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     match s.query_outcome("SELECT id FROM t", &[]) {
         Ok(_) => panic!("SELECT over an unregistered host type succeeded, want XX002"),
-        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message),
+        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message()),
     }
     drop(s);
     drop(db);
@@ -5217,7 +5345,8 @@ fn type_directory_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for sql in TYPE_DIRECTORY_GOLDEN_SQL {
         run(&mut db, sql);
     }
@@ -5275,8 +5404,8 @@ fn type_directory_golden_read() {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+    .unwrap_or_else(|e| panic!("open: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for (sql, want) in [
         (
             "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal",
@@ -5302,8 +5431,8 @@ fn type_directory_golden_read() {
     // Without the extension the database opens: tag and scaled are unavailable (XX002), and the
     // columns of preloaded types read.
     let db = Database::open_with_options(&path, jed::OpenOptions::default())
-        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
-    let mut s = db.session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message()));
+    let mut s = db.session(SessionOptions::default()).unwrap();
     for sql in ["SELECT k FROM t", "SELECT sc FROM t", "SELECT p FROM t"] {
         assert_eq!(joined_rows(&mut s, sql), "ERROR XX002", "{sql}");
     }
@@ -5344,11 +5473,11 @@ fn unused_type_directory_entry_is_rejected() {
     match Database::from_image(&patched, layouts_env()) {
         Ok(_) => panic!("an unused directory entry must be rejected"),
         Err(error) => {
-            assert_eq!(error.code(), "XX001", "{}", error.message);
+            assert_eq!(error.code(), "XX001", "{}", error.message());
             assert!(
-                error.message.contains("no reference uses it"),
+                error.message().contains("no reference uses it"),
                 "{}",
-                error.message
+                error.message()
             );
         }
     }
@@ -5456,7 +5585,8 @@ fn set_function_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE FUNCTION nums(a i64, b i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.test/k.series'",
@@ -5525,13 +5655,14 @@ fn set_function_entry_corruption_is_rejected() {
         let image = patched_entry("set_function_table.jed", LABELLED_ENTRY, &[patch]);
         match Database::from_image(&image, set_golden_env()) {
             Ok(_) => panic!("{what}: must be rejected"),
-            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message()),
         }
     }
     let image = patched_entry("set_function_table.jed", LABELLED_ENTRY, &[]);
     let mut db = Database::from_image(&image, set_golden_env())
-        .unwrap_or_else(|e| panic!("unpatched set_function_table.jed: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("unpatched set_function_table.jed: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         rendered_rows(
             &mut db,
@@ -5546,8 +5677,9 @@ fn set_function_entry_corruption_is_rejected() {
 #[test]
 fn set_function_kernel_missing_on_reopen() {
     let mut db = Database::from_image(&fixture("set_function_table.jed"), golden_env())
-        .unwrap_or_else(|e| panic!("the file must open: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("the file must open: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     for sql in [
         "SELECT * FROM nums(1, 2)",
         "SELECT * FROM labelled(1)",
@@ -5608,7 +5740,8 @@ fn window_function_table_db() -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     run(
         &mut db,
         "CREATE FUNCTION rn() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.test/k.rn'",
@@ -5634,12 +5767,13 @@ fn window_function_entry_corruption_is_rejected() {
     let image = patched_entry("window_function_table.jed", RN_ENTRY, &[(11, 4)]);
     match Database::from_image(&image, window_golden_env()) {
         Ok(_) => panic!("an unknown returns byte must be rejected"),
-        Err(error) => assert_eq!(error.code(), "XX001", "{}", error.message),
+        Err(error) => assert_eq!(error.code(), "XX001", "{}", error.message()),
     }
     let image = patched_entry("window_function_table.jed", RN_ENTRY, &[]);
     let mut db = Database::from_image(&image, window_golden_env())
-        .unwrap_or_else(|e| panic!("unpatched window_function_table.jed: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("unpatched window_function_table.jed: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     run(&mut db, "INSERT INTO t VALUES (2, 5), (3, 7)");
     assert_eq!(
         query_rows(
@@ -5669,8 +5803,9 @@ fn window_function_entry_corruption_is_rejected() {
 #[test]
 fn window_function_kernel_missing_on_reopen() {
     let mut db = Database::from_image(&fixture("window_function_table.jed"), golden_env())
-        .unwrap_or_else(|e| panic!("the file must open: {}", e.message))
-        .session(SessionOptions::default());
+        .unwrap_or_else(|e| panic!("the file must open: {}", e.message()))
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(
         golden_err_code(&mut db, "SELECT rn() OVER () FROM t"),
         "XX002",

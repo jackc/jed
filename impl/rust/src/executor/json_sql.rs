@@ -226,7 +226,7 @@ pub(crate) fn resolve_json_behavior(
         ));
     }
     reject_default_structure(expr, host_registry(scope)).map_err(|e| {
-        if e.code() == "0A000" && e.message.contains("column reference") {
+        if e.code() == "0A000" && e.message().contains("column reference") {
             EngineError::new(
                 SqlState::DatatypeMismatch,
                 "DEFAULT expression must not contain column references",
@@ -530,7 +530,7 @@ pub(crate) fn apply_json_behavior(
                             "could not coerce ON {name} expression (DEFAULT) to the RETURNING type"
                         ),
                     )
-                    .with_detail(Some(e.message.clone()))
+                    .with_detail(Some(e.message().to_owned()))
                     })
                 }
                 v => Ok(v),
@@ -1068,7 +1068,7 @@ fn jt_domain_behavior(
                 SqlState::DatatypeMismatch,
                 format!("could not coerce ON {name} expression ({label}) to the RETURNING type"),
             )
-            .with_detail(Some(e.message.clone()))
+            .with_detail(Some(e.message().to_owned()))
         })
 }
 

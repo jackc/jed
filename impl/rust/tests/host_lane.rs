@@ -64,17 +64,15 @@ fn twice_row(fail_at: Option<i64>) -> HostFunction {
         "host_twice",
         vec![ScalarType::Int64],
         ScalarType::Int64,
-        Box::new(
-            move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
-                let Value::Int(x) = &args[0] else {
-                    unreachable!("strict + resolved i64 arg")
-                };
-                if Some(*x) == fail_at {
-                    return Err(refuses(*x));
-                }
-                Ok(Value::Int(x * 2))
-            },
-        ),
+        move |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
+            let Value::Int(x) = &args[0] else {
+                unreachable!("strict + resolved i64 arg")
+            };
+            if Some(*x) == fail_at {
+                return Err(refuses(*x));
+            }
+            Ok(Value::Int(x * 2))
+        },
     )
     .volatility(Volatility::Immutable)
     .cost(5)
@@ -86,10 +84,11 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -98,7 +97,7 @@ fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
 fn batch_db(f: HostFunction, n: i64) -> Session {
     let env = Environment::builder()
         .register_function(f)
-        .unwrap_or_else(|e| panic!("register: {}", e.message))
+        .unwrap_or_else(|e| panic!("register: {}", e.message()))
         .build();
     db_ext(
         env,
@@ -120,7 +119,7 @@ fn batch_run(db: &mut Session, sql: &str) -> String {
             cost,
             rows_affected,
         }) => format!("affected {rows_affected:?} cost {cost}"),
-        Err(e) => format!("error {} {}", e.code(), e.message),
+        Err(e) => format!("error {} {}", e.code(), e.message()),
     }
 }
 
@@ -144,7 +143,7 @@ fn err_of(db: &mut Session, sql: &str) -> EngineError {
 fn rows_of(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
@@ -406,16 +405,16 @@ fn host_lane_out_of_range_row_is_22000() {
         "SELECT host_bad(3)",
     ] {
         let e = err_of(&mut db, sql);
-        assert_eq!(e.code(), "22000", "{sql}: {}", e.message);
+        assert_eq!(e.code(), "22000", "{sql}: {}", e.message());
         let rest = e
-            .message
+            .message()
             .strip_prefix("host function host_bad reported a failure at row ")
-            .unwrap_or_else(|| panic!("{sql}: {}", e.message));
+            .unwrap_or_else(|| panic!("{sql}: {}", e.message()));
         let (row, n) = rest
             .strip_suffix(" rows")
             .and_then(|r| r.split_once(" of a batch of "))
-            .unwrap_or_else(|| panic!("{sql}: {}", e.message));
-        assert_eq!(row, n, "{sql}: {}", e.message);
+            .unwrap_or_else(|| panic!("{sql}: {}", e.message()));
+        assert_eq!(row, n, "{sql}: {}", e.message());
     }
 }
 
@@ -434,9 +433,14 @@ fn host_lane_registration_refuses_types_without_a_lane() {
             .register_function(HostFunction::lanes("f", args.clone(), result, noop()))
             .err()
             .unwrap_or_else(|| panic!("{args:?} -> {result}: registered"));
-        assert_eq!(err.code(), "22023", "{args:?} -> {result}: {}", err.message);
         assert_eq!(
-            err.message,
+            err.code(),
+            "22023",
+            "{args:?} -> {result}: {}",
+            err.message()
+        );
+        assert_eq!(
+            err.message(),
             format!("host function f: a lane kernel cannot take type {bad}")
         );
     }
@@ -449,7 +453,7 @@ fn host_lane_registration_refuses_types_without_a_lane() {
     )) else {
         panic!("an unknown type registered");
     };
-    assert_eq!(err.code(), "42704", "{}", err.message);
+    assert_eq!(err.code(), "42704", "{}", err.message());
 }
 
 fn hex_in(text: &str) -> jed::Result<Vec<u8>> {
@@ -611,7 +615,7 @@ fn host_lane_every_form_round_trips() {
             .volatility(Volatility::Immutable);
         b = b
             .register_function(f)
-            .unwrap_or_else(|e| panic!("register lane_id({typ}): {}", e.message));
+            .unwrap_or_else(|e| panic!("register lane_id({typ}): {}", e.message()));
         defs.push(format!("{name} {typ}"));
     }
     // A json or jsonpath argument resolves to no host function yet, so their lanes are checked as
@@ -782,7 +786,7 @@ fn host_lane_text_result_must_be_utf8() {
     let env = Environment::builder()
         .register_function(bad("bad_text", "text"))
         .and_then(|b| b.register_function(bad("bad_json", "json")))
-        .unwrap_or_else(|e| panic!("register: {}", e.message))
+        .unwrap_or_else(|e| panic!("register: {}", e.message()))
         .build();
     let mut db = db_ext(
         env,

@@ -107,14 +107,32 @@ pub type HostBatchKernel =
 /// `bytes(n)` or `varbytes` lane.
 #[derive(Clone, Copy, Debug)]
 pub enum Lane<'a> {
+    /// Boolean values.
     Bool(&'a [bool]),
+    /// Signed 16-bit values.
     I16(&'a [i16]),
+    /// Signed 32-bit values.
     I32(&'a [i32]),
+    /// Signed 64-bit values.
     I64(&'a [i64]),
+    /// Single-precision values.
     F32(&'a [f32]),
+    /// Double-precision values.
     F64(&'a [f64]),
-    Fixed { bytes: &'a [u8], stride: usize },
-    Var { blob: &'a [u8], ends: &'a [u32] },
+    /// Fixed-width byte values.
+    Fixed {
+        /// Concatenated values.
+        bytes: &'a [u8],
+        /// Bytes per value.
+        stride: usize,
+    },
+    /// Variable-length byte values.
+    Var {
+        /// Concatenated values.
+        blob: &'a [u8],
+        /// Exclusive end offsets.
+        ends: &'a [u32],
+    },
 }
 
 impl<'a> Lane<'a> {
@@ -208,13 +226,26 @@ impl<'a> Lane<'a> {
 /// another class).
 #[derive(Debug)]
 pub enum LaneOut<'a> {
+    /// Boolean values.
     Bool(&'a mut [bool]),
+    /// Signed 16-bit values.
     I16(&'a mut [i16]),
+    /// Signed 32-bit values.
     I32(&'a mut [i32]),
+    /// Signed 64-bit values.
     I64(&'a mut [i64]),
+    /// Single-precision values.
     F32(&'a mut [f32]),
+    /// Double-precision values.
     F64(&'a mut [f64]),
-    Fixed { bytes: &'a mut [u8], stride: usize },
+    /// Fixed-width byte values.
+    Fixed {
+        /// Concatenated values.
+        bytes: &'a mut [u8],
+        /// Bytes per value.
+        stride: usize,
+    },
+    /// Variable-length byte values.
     Var(&'a mut [Vec<u8>]),
 }
 
@@ -639,15 +670,15 @@ impl HostFunction {
     /// the rule decided. A result the slots cannot decide is `42P13` at registration.
     pub fn new<A: Into<DeclaredType>>(
         name: impl Into<String>,
-        arg_types: Vec<A>,
+        arg_types: impl IntoIterator<Item = A>,
         result: impl Into<DeclaredType>,
-        kernel: HostKernel,
+        kernel: impl Fn(&mut HostContext<'_>, &[Value]) -> Result<Value> + Send + Sync + 'static,
     ) -> Self {
         HostFunction::with_kernel(
             name,
-            arg_types,
+            arg_types.into_iter().collect(),
             result.into(),
-            Kernel::Row(std::sync::Arc::from(kernel)),
+            Kernel::Row(std::sync::Arc::new(kernel)),
         )
     }
 
@@ -3328,5 +3359,13 @@ pub(crate) fn checked_result_of(
             // UTF-8 check (`lane_value`).
             crate::executor::read_host_json_value(out, None)
         }
+    }
+}
+
+impl std::fmt::Debug for HostFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostFunction")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }

@@ -61,9 +61,9 @@ fn run(db: &Database, sql: &str) -> String {
 }
 
 fn run_with(db: &Database, sql: &str, params: &[Value]) -> String {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     match s.query_outcome(sql, params) {
-        Err(e) => format!("ERROR {}: {}", e.code(), e.message),
+        Err(e) => format!("ERROR {}: {}", e.code(), e.message()),
         Ok(Outcome::Statement { .. }) => String::new(),
         Ok(Outcome::Query { rows, .. }) => rows
             .iter()
@@ -96,7 +96,7 @@ fn mismatch_code(sql: &str) -> &'static str {
 }
 
 fn exec_state(db: &Database, sql: &str, params: &[Value]) -> String {
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     state_of(s.query_outcome(sql, params))
 }
 
@@ -180,7 +180,7 @@ fn generic_operator_messages() {
             ))
         }) {
             Ok(_) => String::new(),
-            Err(e) => format!("ERROR {}: {}", e.code(), e.message),
+            Err(e) => format!("ERROR {}: {}", e.code(), e.message()),
         };
         assert_eq!(got, want, "register_operator({sym})");
     }
@@ -217,55 +217,53 @@ fn host_type_registration_errors() {
             "blob_text",
             vec!["blob"],
             "text",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 Ok(Value::Text(
                     String::from_utf8_lossy(a[0].host_body().unwrap_or_default()).into_owned(),
                 ))
-            }),
+            },
         ),
         HostFunction::new(
             "blob_id",
             vec!["blob"],
             "blob",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone()),
         ),
         HostFunction::new(
             "blob_has",
             vec!["blob", "blob"],
             "bool",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true))),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true)),
         ),
         HostFunction::new(
             "blob_bad",
             vec!["blob"],
             "blob",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
-                Ok(Value::Text("x".to_string()))
-            }),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Text("x".to_string())),
         ),
         HostFunction::new(
             "bytea_cat",
             vec!["bytea", "bytea"],
             "bytea",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone()),
         ),
         HostFunction::new(
             "bytea_has",
             vec!["bytea", "bytea"],
             "bool",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true))),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true)),
         ),
         HostFunction::new(
             "i32_add",
             vec!["i32", "i32"],
             "i32",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone()),
         ),
         HostFunction::new(
             "text_cat",
             vec!["text", "text"],
             "text",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone()),
         ),
     ];
     for f in functions {
@@ -509,7 +507,7 @@ fn host_type_on_attached_file() {
         })
         .unwrap();
         db.attach("aux", AttachSource::file(&aux_path), false)
-            .unwrap_or_else(|e| panic!("attach: {}", e.message));
+            .unwrap_or_else(|e| panic!("attach: {}", e.message()));
         db
     };
 
@@ -576,13 +574,13 @@ fn open(path: &PathBuf, environment: Environment) -> Database {
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open: {}", e.message))
+    .unwrap_or_else(|e| panic!("open: {}", e.message()))
 }
 
 fn check_integrity(db: &Database, skips: &[(&str, &str)]) {
     let rep = db
         .integrity_check("main", &IntegrityCheckOptions::default())
-        .unwrap_or_else(|e| panic!("integrity: {}", e.message));
+        .unwrap_or_else(|e| panic!("integrity: {}", e.message()));
     assert!(
         rep.findings.is_empty(),
         "integrity findings: {:#?}",
@@ -843,7 +841,7 @@ fn host_type_class_registration() {
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
     if let Err(e) = b.clone().register_gist_opclass("num", op) {
-        panic!("register_gist_opclass on int16: {}", e.message);
+        panic!("register_gist_opclass on int16: {}", e.message());
     }
     // Values the class cannot hold.
     let ty = num_type("n16", HostIntClass::Int16);
@@ -869,7 +867,7 @@ fn host_type_class_registration() {
         exec_state(&db, "INSERT INTO t VALUES ($1)", &[h.int_value(-32768)]),
         ""
     );
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let rows = match s.query_outcome("SELECT v FROM t", &[]).unwrap() {
         Outcome::Query { rows, .. } => rows,
         Outcome::Statement { .. } => panic!("expected rows"),
@@ -1012,10 +1010,10 @@ fn host_type_key_kinds() {
     ] {
         match Environment::builder().register_type(ty) {
             Err(e) => assert!(
-                e.code() == "22023" && e.message.contains(want),
+                e.code() == "22023" && e.message().contains(want),
                 "got {} {}, want 22023 {want}",
                 e.code(),
-                e.message
+                e.message()
             ),
             Ok(_) => panic!("registered; want 22023 {want}"),
         }
@@ -1081,10 +1079,10 @@ fn host_type_category() {
             .register_type(HostType::new("k", "test/k", input, output).with_category(c))
         {
             Err(e) => assert!(
-                e.code() == "22023" && e.message.contains("category"),
+                e.code() == "22023" && e.message().contains("category"),
                 "category {c:?}: got {} {}, want 22023",
                 e.code(),
-                e.message
+                e.message()
             ),
             Ok(_) => panic!("category {c:?}: registered, want 22023"),
         }
@@ -1095,7 +1093,7 @@ fn host_type_category() {
                 .with_category(c)
                 .preferred(),
         ) {
-            panic!("category {c:?}: {}", e.message);
+            panic!("category {c:?}: {}", e.message());
         }
     }
 
@@ -1119,12 +1117,12 @@ fn host_type_category() {
             name,
             vec![arg],
             result,
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 let s = String::from_utf8_lossy(a[0].host_body().unwrap_or_default()).into_owned();
                 s.parse::<i64>().map(Value::Int).map_err(|_| {
                     EngineError::new(SqlState::InvalidTextRepresentation, "not an integer")
                 })
-            }),
+            },
         );
         b = b.register_function(f).unwrap();
     }
@@ -1234,10 +1232,10 @@ fn host_type_typmod() {
     ] {
         match Environment::builder().register_type(ty) {
             Err(e) => assert!(
-                e.code() == "22023" && e.message.contains(want),
+                e.code() == "22023" && e.message().contains(want),
                 "got {} {}, want 22023 {want:?}",
                 e.code(),
-                e.message
+                e.message()
             ),
             Ok(_) => panic!("registered, want 22023 {want:?}"),
         }
@@ -1249,7 +1247,7 @@ fn host_type_typmod() {
         HostType::new_bytes("m", "test/m", 4, input, output).with_typmod(tm_in, tm_out, apply),
     ] {
         if let Err(e) = Environment::builder().register_type(ty) {
-            panic!("register: {}", e.message);
+            panic!("register: {}", e.message());
         }
     }
 
@@ -1363,13 +1361,13 @@ fn bytea_is_a_preloaded_type() {
             "bytea_echo",
             vec!["bytea"],
             "bytea",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone()),
         ),
         HostFunction::new(
             "bytea_uuid",
             vec!["bytea"],
             "uuid",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Uuid([0; 16]))),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Uuid([0; 16])),
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -1380,7 +1378,7 @@ fn bytea_is_a_preloaded_type() {
             &format!("{ty}_op"),
             vec![ty, ty],
             "bool",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true))),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Bool(true)),
         );
         b = b.register_function(f).unwrap();
         b = b
@@ -1410,7 +1408,7 @@ fn bytea_is_a_preloaded_type() {
     );
     assert_eq!(run(&db, r"INSERT INTO t VALUES (1, '\x00ff', 'a')"), "");
     let one = |sql: &str, params: &[Value]| -> Value {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         match s.query_outcome(sql, params) {
             Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
             other => panic!("{sql}: {other:?}"),
@@ -1482,16 +1480,16 @@ fn integers_are_preloaded_types() {
             "i64_twice",
             vec!["bigint"],
             "i64",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
                 Value::Int(n) => Ok(Value::Int(2 * n)),
                 ref v => panic!("i64_twice({v:?})"),
-            }),
+            },
         ),
         HostFunction::new(
             "i32_to_i64",
             vec!["i32"],
             "i64",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone())),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(a[0].clone()),
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -1525,7 +1523,7 @@ fn integers_are_preloaded_types() {
         ""
     );
     let one = |sql: &str| -> Value {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         match s.query_outcome(sql, &[]) {
             Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
             other => panic!("{sql}: {other:?}"),
@@ -1616,34 +1614,34 @@ fn temporal_types_are_preloaded_types() {
             "tz_next",
             vec!["timestamp with time zone"],
             "timestamptz",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 *tz_seen.lock().unwrap() = Some(a[0].clone());
                 match a[0] {
                     Value::Timestamptz(n) => Ok(Value::Timestamptz(n + 1_000_000)),
                     ref v => panic!("tz_next({v:?})"),
                 }
-            }),
+            },
         ),
         HostFunction::new(
             "date_next",
             vec!["date"],
             "date",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 *date_seen.lock().unwrap() = Some(a[0].clone());
                 match a[0] {
                     Value::Date(d) => Ok(Value::Date(d + 1)),
                     ref v => panic!("date_next({v:?})"),
                 }
-            }),
+            },
         ),
         HostFunction::new(
             "date_ts",
             vec!["date"],
             "timestamp",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
                 Value::Date(d) => Ok(Value::Timestamp(i64::from(d) * 86_400_000_000)),
                 ref v => panic!("date_ts({v:?})"),
-            }),
+            },
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -1685,7 +1683,7 @@ fn temporal_types_are_preloaded_types() {
 
     let db = open(&path, env);
     let one = |sql: &str| -> Value {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         match s.query_outcome(sql, &[]) {
             Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
             other => panic!("{sql}: {other:?}"),
@@ -1852,9 +1850,9 @@ fn host_type_bool_class() {
         match Environment::builder().register_type(ty) {
             Ok(_) => panic!("a bool type with a typmod registered"),
             Err(e) => {
-                assert_eq!(e.code(), "22023", "{}", e.message);
+                assert_eq!(e.code(), "22023", "{}", e.message());
                 assert_eq!(
-                    e.message,
+                    e.message(),
                     "host type tb: a bool class takes no type modifier"
                 );
             }
@@ -1888,7 +1886,7 @@ fn host_type_bool_class() {
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
     if let Err(e) = b.clone().register_gist_opclass("tb", op) {
-        panic!("register_gist_opclass on bool: {}", e.message);
+        panic!("register_gist_opclass on bool: {}", e.message());
     }
     let db = Database::create_memory(MemoryOptions {
         environment: b.build(),
@@ -1927,16 +1925,16 @@ fn host_type_bool_class() {
     }
     // A boolean bound for an integer-class type is 22000 (built in another class's form), and the
     // text names the class's form.
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     match s.query_outcome(
         "INSERT INTO t (id, w) VALUES (9, $1)",
         &[Value::host_bool("ti", true)],
     ) {
         Ok(_) => panic!("a boolean for ti was stored"),
         Err(e) => {
-            assert_eq!(e.code(), "22000", "{}", e.message);
+            assert_eq!(e.code(), "22000", "{}", e.message());
             assert_eq!(
-                e.message,
+                e.message(),
                 "a value of host type ti must be built from an integer"
             );
         }
@@ -1947,7 +1945,7 @@ fn host_type_bool_class() {
     ) {
         Ok(_) => panic!("an integer for tb was stored"),
         Err(e) => assert_eq!(
-            e.message,
+            e.message(),
             "a value of host type tb must be built from a boolean"
         ),
     }
@@ -2009,34 +2007,34 @@ fn floats_are_preloaded_types() {
             "f64_twice",
             vec!["double precision"],
             "f64",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen64.lock().unwrap().push(a[0].clone());
                 match a[0] {
                     Value::Float64(f) => Ok(Value::Float64(2.0 * f)),
                     ref v => panic!("f64_twice({v:?})"),
                 }
-            }),
+            },
         ),
         HostFunction::new(
             "f32_half",
             vec!["real"],
             "f32",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen32.lock().unwrap().push(a[0].clone());
                 match a[0] {
                     Value::Float32(f) => Ok(Value::Float32(f / 2.0)),
                     ref v => panic!("f32_half({v:?})"),
                 }
-            }),
+            },
         ),
         HostFunction::new(
             "f32_to_f64",
             vec!["f32"],
             "f64",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| match a[0] {
                 Value::Float32(f) => Ok(Value::Float64(f64::from(f))),
                 ref v => panic!("f32_to_f64({v:?})"),
-            }),
+            },
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -2076,7 +2074,7 @@ fn floats_are_preloaded_types() {
 
     let db = open(&path, env);
     let one = |sql: &str| -> Value {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         match s.query_outcome(sql, &[]) {
             Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
             other => panic!("{sql}: {other:?}"),
@@ -2229,22 +2227,22 @@ fn string_types_are_preloaded_types() {
             "shout",
             vec!["text"],
             "text",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen.lock().unwrap().push(a[0].clone());
                 match &a[0] {
                     Value::Text(s) => Ok(Value::Text(s.to_uppercase() + "!")),
                     v => panic!("shout({v:?})"),
                 }
-            }),
+            },
         ),
         HostFunction::new(
             "text_to_bpchar",
             vec!["text"],
             "bpchar",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| match &a[0] {
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| match &a[0] {
                 Value::Text(s) => Ok(Value::Bpchar(s.clone())),
                 v => panic!("text_to_bpchar({v:?})"),
-            }),
+            },
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -2287,7 +2285,7 @@ fn string_types_are_preloaded_types() {
 
     let db = open(&path, env);
     let one = |sql: &str| -> Value {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         match s.query_outcome(sql, &[]) {
             Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
             other => panic!("{sql}: {other:?}"),
@@ -2449,37 +2447,37 @@ fn decimal_interval_are_preloaded_types() {
             "dec_twice",
             vec!["numeric"],
             "decimal",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_dec.lock().unwrap().push(a[0].clone());
                 match &a[0] {
                     Value::Decimal(d) => Ok(Value::Decimal(d.add(d)?)),
                     v => panic!("dec_twice({v:?})"),
                 }
-            }),
+            },
         ),
         HostFunction::new(
             "iv_days",
             vec!["interval"],
             "i64",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_iv.lock().unwrap().push(a[0].clone());
                 match &a[0] {
                     Value::Interval(iv) => Ok(Value::Int(i64::from(iv.days))),
                     v => panic!("iv_days({v:?})"),
                 }
-            }),
+            },
         ),
         HostFunction::new(
             "dec_to_iv",
             vec!["decimal"],
             "interval",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
                 Ok(Value::Interval(Interval {
                     months: 0,
                     days: 0,
                     micros: 0,
                 }))
-            }),
+            },
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -2523,7 +2521,7 @@ fn decimal_interval_are_preloaded_types() {
 
     let db = open(&path, env);
     let one = |sql: &str| -> Value {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         match s.query_outcome(sql, &[]) {
             Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
             other => panic!("{sql}: {other:?}"),
@@ -2731,34 +2729,34 @@ fn json_types_are_preloaded_types() {
             "json_kind",
             vec!["json"],
             "text",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_json.lock().unwrap().push(a[0].clone());
                 Ok(Value::Text(a[0].render()))
-            }),
+            },
         ),
         HostFunction::new(
             "jsonb_kind",
             vec!["jsonb"],
             "text",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_jsonb.lock().unwrap().push(a[0].clone());
                 Ok(Value::Text(a[0].render()))
-            }),
+            },
         ),
         HostFunction::new(
             "jsonpath_kind",
             vec!["jsonpath"],
             "text",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 seen_path.lock().unwrap().push(a[0].clone());
                 Ok(Value::Text(a[0].render()))
-            }),
+            },
         ),
         HostFunction::new(
             "to_doc",
             vec!["text"],
             "json",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(Value::Json(a[0].render()))),
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| Ok(Value::Json(a[0].render())),
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -2805,7 +2803,7 @@ fn json_types_are_preloaded_types() {
 
     let db = open(&path, env);
     let one = |sql: &str| -> Value {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         match s.query_outcome(sql, &[]) {
             Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
             other => panic!("{sql}: {other:?}"),
@@ -3024,21 +3022,21 @@ fn boolean_is_a_preloaded_type() {
             "negate",
             vec!["boolean"],
             "bool",
-            Box::new(move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 *seen.lock().unwrap() = Some(a[0].clone());
                 match a[0] {
                     Value::Bool(v) => Ok(Value::Bool(!v)),
                     ref v => panic!("negate({v:?})"),
                 }
-            }),
+            },
         ),
         HostFunction::new(
             "yn",
             vec!["bool"],
             "yn",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 Ok(Value::host_bool("yn", matches!(a[0], Value::Bool(true))))
-            }),
+            },
         ),
     ] {
         b = b.register_function(f).unwrap();
@@ -3066,7 +3064,7 @@ fn boolean_is_a_preloaded_type() {
 
     let db = open(&path, env);
     let one = |sql: &str| -> Value {
-        let mut s = db.session(SessionOptions::default());
+        let mut s = db.session(SessionOptions::default()).unwrap();
         match s.query_outcome(sql, &[]) {
             Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
             other => panic!("{sql}: {other:?}"),
@@ -3196,10 +3194,10 @@ fn host_type_class_rule() {
     ] {
         match Environment::builder().register_type(ty) {
             Err(e) => assert!(
-                e.code() == "22023" && e.message.contains(want),
+                e.code() == "22023" && e.message().contains(want),
                 "got {} {}, want 22023 {want:?}",
                 e.code(),
-                e.message
+                e.message()
             ),
             Ok(_) => panic!("registered, want 22023 {want:?}"),
         }
@@ -3223,11 +3221,11 @@ fn host_type_class_rule() {
     match b.register_gist_opclass("cr", op) {
         Err(e) => assert!(
             e.code() == "22023"
-                && e.message
+                && e.message()
                     .contains("a type with a class rule takes no GiST operator class"),
             "register_gist_opclass: {} {}",
             e.code(),
-            e.message
+            e.message()
         ),
         Ok(_) => panic!("register_gist_opclass registered, want 22023"),
     }
@@ -3356,7 +3354,7 @@ fn pattern_operator_reopen_preserves_partial_index() {
                 "label_never_matches",
                 vec!["label", "text"],
                 "bool",
-                Box::new(|_ctx, _args| Ok(Value::Bool(false))),
+                |_ctx, _args| Ok(Value::Bool(false)),
             )
             .volatility(jed::Volatility::Immutable)
             .component_id("test/label_never_matches"),

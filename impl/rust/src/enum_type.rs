@@ -19,7 +19,9 @@ pub(crate) const MAX_SORT_KEY: usize = 255;
 /// One label of an enum type: its text and its immutable sort key.
 #[derive(Debug, PartialEq, Eq)]
 pub struct EnumLabel {
+    /// Label text.
     pub label: String,
+    /// Binary ordering key for this label.
     pub sort_key: Vec<u8>,
 }
 

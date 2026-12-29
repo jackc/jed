@@ -15,7 +15,8 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn seeded(rows: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])
         .unwrap();
     for (i, s) in rows.iter().enumerate() {
@@ -113,7 +114,8 @@ fn text_to_float_overflow_and_malformed() {
 fn text_to_float_null_propagates() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO t VALUES (1, NULL)", &[])

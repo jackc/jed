@@ -373,3 +373,11 @@ mod tests {
         );
     }
 }
+
+impl std::fmt::Debug for SplitStatements<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplitStatements")
+            .field("pos", &self.pos)
+            .finish_non_exhaustive()
+    }
+}

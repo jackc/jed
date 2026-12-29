@@ -203,7 +203,7 @@ fn dynamic_zone_cache() {
         ..Default::default()
     })
     .unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let ddl = "CREATE INDEX dynamic_idx ON d (account) WHERE (ts AT TIME ZONE zone)::date >= DATE '2024-01-01'";
     for sql in [
         "CREATE TABLE d (id int PRIMARY KEY, account int, ts timestamptz, zone text)",
@@ -214,7 +214,7 @@ fn dynamic_zone_cache() {
     }
     let stmt=s.prepare("SELECT id FROM d WHERE (ts AT TIME ZONE zone)::date >= DATE '2024-01-01' AND account = 7").unwrap();
     for _ in 0..2 {
-        let mut q = s.query_prepared(&stmt, &[]).unwrap();
+        let mut q = s.query(&stmt, &[]).unwrap();
         for row in &mut q {
             assert!(!row.unwrap().is_empty());
         }
@@ -224,7 +224,7 @@ fn dynamic_zone_cache() {
         .prepare("INSERT INTO d VALUES ($1,7,'2024-06-01 00:00:00+00','UTC') RETURNING id")
         .unwrap();
     for id in [90, 91] {
-        let mut q = s.query_prepared(&ins, &[Value::Int(id)]).unwrap();
+        let mut q = s.query(&ins, &[Value::Int(id)]).unwrap();
         for row in &mut q {
             assert!(!row.unwrap().is_empty());
         }
@@ -243,18 +243,18 @@ fn dynamic_zone_cache() {
     let image = db.to_image(4096, 1).unwrap();
     drop(s);
     let db = Database::from_image(&image, added).unwrap();
-    let mut s = db.session(SessionOptions::default());
+    let mut s = db.session(SessionOptions::default()).unwrap();
     let stmt=s.prepare("SELECT id FROM d WHERE (ts AT TIME ZONE zone)::date >= DATE '2024-01-01' AND account = 7").unwrap();
     let ins = s
         .prepare("INSERT INTO d VALUES ($1,7,'2024-06-01 00:00:00+00','UTC') RETURNING id")
         .unwrap();
     {
-        let mut q = s.query_prepared(&stmt, &[]).unwrap();
+        let mut q = s.query(&stmt, &[]).unwrap();
         for row in &mut q {
             assert!(!row.unwrap().is_empty());
         }
     }
-    match s.query_prepared(&ins, &[Value::Int(92)]) {
+    match s.query(&ins, &[Value::Int(92)]) {
         Err(e) => assert_eq!(e.code(), "XX002"),
         Ok(mut q) => {
             let err = q.by_ref().find_map(|r| r.err()).expect("XX002");

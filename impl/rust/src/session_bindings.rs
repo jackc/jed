@@ -132,3 +132,15 @@ impl fmt::Debug for SessionBindings {
             .finish()
     }
 }
+
+impl<T> std::fmt::Debug for SessionKey<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionKey").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SessionBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionBinding").finish_non_exhaustive()
+    }
+}

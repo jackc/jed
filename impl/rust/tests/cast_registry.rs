@@ -43,10 +43,11 @@ fn session(environment: Environment, stmts: &[&str]) -> Session {
         ..Default::default()
     })
     .unwrap()
-    .session(SessionOptions::default());
+    .session(SessionOptions::default())
+    .unwrap();
     for q in stmts {
         s.query_outcome(q, &[])
-            .unwrap_or_else(|e| panic!("setup {q:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {q:?}: {}", e.message()));
     }
     s
 }
@@ -180,9 +181,7 @@ fn cast_registry_holds_registered_casts() {
             "m2d",
             vec!["money"],
             "decimal",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
-                Ok(Value::Decimal(Decimal::from_i64(0)))
-            }),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Decimal(Decimal::from_i64(0))),
         ))
         .unwrap()
         .register_cast(HostCast::new("money", "numeric", "m2d", CastContext::Implicit).cost(4))
@@ -220,33 +219,29 @@ fn host_json_family_signatures() {
             "mk_jsonb",
             vec!["i64"],
             "jsonb",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
                 Ok(Value::Jsonb(crate::json::jsonb_in(
                     r#"{"a": 1, "b": [1, 2]}"#,
                 )?))
-            }),
+            },
         ),
         HostFunction::new(
             "mk_json",
             vec!["i64"],
             "json",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
-                Ok(Value::Json(r#"{"a":  1}"#.into()))
-            }),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::Json(r#"{"a":  1}"#.into())),
         ),
         HostFunction::new(
             "mk_path",
             vec!["i64"],
             "jsonpath",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
-                Ok(Value::JsonPath(r#"$."a""#.into()))
-            }),
+            |_ctx: &mut jed::HostContext<'_>, _: &[Value]| Ok(Value::JsonPath(r#"$."a""#.into())),
         ),
         HostFunction::new(
             "jb_plus",
             vec!["jsonb", "i64"],
             "i64",
-            Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+            |_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
                 let n = match &a[0] {
                     Value::Jsonb(crate::json::JsonNode::Array(elems)) => elems.len(),
                     _ => 0,
@@ -255,7 +250,7 @@ fn host_json_family_signatures() {
                     unreachable!("an i64 argument")
                 };
                 Ok(Value::Int(i64::try_from(n).unwrap() + k))
-            }),
+            },
         ),
     ] {
         b = b
@@ -295,7 +290,7 @@ fn host_json_family_signatures() {
                 .map(|r| r.iter().map(Value::render).collect())
                 .collect(),
             Ok(Outcome::Statement { .. }) => Vec::new(),
-            Err(e) => panic!("{sql}: {}: {}", e.code(), e.message),
+            Err(e) => panic!("{sql}: {}: {}", e.code(), e.message()),
         }
     };
     for (sql, want) in [

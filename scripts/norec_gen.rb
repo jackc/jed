@@ -474,7 +474,7 @@ require_relative "pqs"
 NOREC_FILTER = { "JED_CONFORMANCE_FILTER" => "metamorphic/_norec_" }.freeze
 CORES = {
   "rust" => { dir: %w[impl rust], env: NOREC_FILTER,
-              cmd: %w[cargo run --profile checked --quiet --bin conformance], disk: %w[-- disk] },
+              cmd: %w[cargo run --profile checked --quiet --features tooling --bin conformance], disk: %w[-- disk] },
   "go" => { dir: %w[impl go], env: NOREC_FILTER, cmd: %w[go run -tags jedtooling ./cmd/conformance],
             disk: %w[disk] },
   "ts" => { dir: %w[impl ts], env: NOREC_FILTER, cmd: %w[npm run --silent conformance], disk: %w[-- disk] },

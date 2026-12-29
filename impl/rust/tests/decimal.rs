@@ -7,10 +7,11 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn db_with(stmts: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -19,7 +20,7 @@ fn db_with(stmts: &[&str]) -> Session {
 fn rendered(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -56,7 +57,8 @@ fn on_disk_round_trip_preserves_decimals_and_typmod() {
     let image = db.to_image(8192, 1).unwrap();
     let mut loaded = Database::from_image(&image, jed::Environment::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     // values survive byte-for-byte (re-serialization is identical)
     assert_eq!(loaded.to_image(8192, 1).unwrap(), image);
     // and the reloaded numeric(10,2) typmod still coerces a new insert
@@ -108,7 +110,7 @@ fn cost_ceiling_aborts_ahead_of_a_big_multiply() {
         "INSERT INTO t VALUES (1)",
     ]);
     let big = format!("{}.5", "9".repeat(20000));
-    db.set_max_cost(1000);
+    db.set_max_cost(crate::Limit::At(1000)).unwrap();
     match db.query_outcome(&format!("SELECT {big} * {big} FROM t"), &[]) {
         Err(e) => assert_eq!(e.code(), "54P01", "want the cost-limit abort"),
         Ok(_) => panic!("expected the cost ceiling to abort the multiply"),

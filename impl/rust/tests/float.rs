@@ -8,10 +8,11 @@ use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 fn db_with(stmts: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
-            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message));
+            .unwrap_or_else(|e| panic!("setup {s:?}: {}", e.message()));
     }
     db
 }
@@ -19,7 +20,7 @@ fn db_with(stmts: &[&str]) -> Session {
 fn rendered(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { rows, .. } => rows
             .iter()
@@ -39,7 +40,7 @@ fn one(db: &mut Session, sql: &str) -> String {
 fn col_types(db: &mut Session, sql: &str) -> Vec<String> {
     match db
         .query_outcome(sql, &[])
-        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message()))
     {
         Outcome::Query { column_types, .. } => column_types,
         Outcome::Statement { .. } => panic!("expected a query for {sql:?}"),
@@ -130,7 +131,8 @@ fn distinct_and_group_by_collapse_neg_zero_and_nan() {
 fn rendering_of_special_values() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
-        .session(SessionOptions::default());
+        .session(SessionOptions::default())
+        .unwrap();
     assert_eq!(one(&mut db, "SELECT float 'Infinity'"), "Infinity");
     assert_eq!(one(&mut db, "SELECT float '-Infinity'"), "-Infinity");
     assert_eq!(one(&mut db, "SELECT float 'NaN'"), "NaN");

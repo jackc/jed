@@ -593,7 +593,7 @@ impl Engine {
                 Err(e)
                     if df.if_exists
                         && matches!(
-                            e.state,
+                            e.state(),
                             SqlState::UndefinedFunction | SqlState::UndefinedObject
                         ) => {}
                 Err(e) => return Err(e),

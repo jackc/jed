@@ -23,10 +23,10 @@ const VALUE_TEXT: u8 = 4;
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
-fn node_error(e: jed::EngineError) -> Error {
+fn node_error(e: jed::Error) -> Error {
     Error::new(
         Status::GenericFailure,
-        format!("{}: {}", e.code(), e.message),
+        format!("{}: {}", e.code(), e.message()),
     )
 }
 
@@ -209,7 +209,7 @@ pub struct NativeDatabase {
 
 impl NativeDatabase {
     fn from_database(db: Database) -> NativeDatabase {
-        let session = db.session(SessionOptions::default());
+        let session = db.session(SessionOptions::default()).unwrap();
         NativeDatabase {
             db: Some(db),
             session: Some(session),
@@ -274,7 +274,7 @@ impl NativeDatabase {
             .ok_or_else(|| Error::new(Status::InvalidArg, "unknown prepared statement"))?;
         let result = self
             .session()?
-            .execute_prepared(&prepared, &values)
+            .execute(&prepared, &values)
             .map(|_| ())
             .map_err(node_error);
         self.statements.insert(statement, prepared);
@@ -290,7 +290,7 @@ impl NativeDatabase {
             .ok_or_else(|| Error::new(Status::InvalidArg, "unknown prepared statement"))?;
         let rows = self
             .session()?
-            .query_prepared(&prepared, &values)
+            .query(&prepared, &values)
             .map_err(node_error);
         self.statements.insert(statement, prepared);
         encode_rows(rows?)
@@ -355,7 +355,7 @@ impl Checksum {
 }
 
 fn reader_query(
-    session: &mut Session,
+    session: &mut jed::Transaction,
     sql: &str,
     params: &[Value],
     mut checksum: Option<&mut Checksum>,
@@ -403,11 +403,13 @@ pub fn bench_concurrent_read(
             let db = db.clone();
             let sql = sql.clone();
             std::thread::spawn(move || -> std::result::Result<(), String> {
-                let mut session = db.read_session();
+                let mut session = db
+                    .begin(jed::AccessMode::ReadOnly)
+                    .map_err(|e| e.to_string())?;
                 for params in &block {
                     reader_query(&mut session, &sql, params, None)?;
                 }
-                session.close();
+                drop(session);
                 Ok(())
             })
         })
@@ -427,7 +429,9 @@ pub fn bench_concurrent_read(
             let sql = sql.clone();
             std::thread::spawn(
                 move || -> std::result::Result<(u64, Vec<i64>, u64), String> {
-                    let mut session = db.read_session();
+                    let mut session = db
+                        .begin(jed::AccessMode::ReadOnly)
+                        .map_err(|e| e.to_string())?;
                     let mut checksum = Checksum::new();
                     let mut elapsed = Vec::with_capacity(block.len());
                     let mut rows_total = 0u64;
@@ -442,7 +446,7 @@ pub fn bench_concurrent_read(
                             ));
                         }
                     }
-                    session.close();
+                    drop(session);
                     Ok((checksum.value, elapsed, rows_total))
                 },
             )

@@ -130,8 +130,6 @@ Historical records: [durable-commit-experiments.md](durable-commit-experiments.m
 ## Host API and embedding
 
 - [api.md](api.md) — the host API across cores.
-- [rust-api-proposal.md](rust-api-proposal.md) — **unratified proposal**: an idiomatic revision of the
-  Rust host API.
 - [change-notifications.md](change-notifications.md) — `data_version` and the post-commit hook.
 - [session.md](session.md) — sessions, the configured host context.
 - [environment.md](environment.md) — the immutable `Environment` of outside inputs.

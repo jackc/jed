@@ -1,37 +1,11 @@
-//! rusqlite-style ergonomic host bindings for the Rust core (spec/design/api.md §11).
-//!
-//! The raw handle surface (`Database`/`Session`/`Transaction`) speaks `&[Value]` parameters and
-//! yields `Vec<Value>` rows — full fidelity, but the caller hand-builds `Value::Int(..)` and
-//! pattern-matches every column. This module layers the **rusqlite idiom** on top, *additively*:
-//! the raw `execute`/`query` stay exactly as they are (the FFI wraps and the conformance harness
-//! depend on them), and these new methods give the rusqlite feel without a single change to the
-//! low-level path.
-//!
-//! Three pieces, mirroring rusqlite's `ToSql` / `FromSql` / `Row`:
-//!
-//!   - [`ToValue`] converts one native Rust value into a bind [`Value`]; [`Params`] is a *set* of
-//!     them, implemented for `()`, tuples up to 12-arity, arrays, slices, and `Vec` — so a caller
-//!     writes `db.run("… $1, $2", (1, "ada"))?` instead of `&[Value::Int(1), Value::Text(..)]`. A
-//!     raw `&[Value]` is still a `Params` (via `Value: ToValue`), so nothing is lost.
-//!   - [`FromValue`] converts one column [`Value`] into a native Rust value, with `Option<T>` the
-//!     nullable target (a bare `T` rejects SQL NULL — rusqlite's rule); [`Row`] wraps one result
-//!     row and offers `row.get::<T>(idx)` / `row.get_by_name::<T>(name)` / `row.value(idx)`.
-//!   - The methods [`Database::run`]/[`query_row`](Database::query_row)/[`query_map`](Database::query_map)/
-//!     [`query_rows`](Database::query_rows) (and the same on [`Session`] and [`Transaction`]) tie
-//!     them together. `run` returns the affected-row count; the `query_*` family returns typed rows.
-//!
-//! This is a per-impl surface, NOT the shared conformance corpus (api.md §1): each core spells the
-//! ergonomics in its own idiom (Go: `database/sql` `Scan`; TS: better-sqlite3; here: rusqlite), and
-//! it is unit-tested per core. The conformance contract is untouched — every method funnels through
-//! the same parser + executor the raw path uses.
-
-use std::rc::Rc;
-
-use crate::api::{Rows, Transaction};
+//! Typed statement parameters and streaming results.
+use crate::api::Transaction;
 use crate::decimal::Decimal;
 use crate::error::{EngineError, Result, SqlState};
 use crate::shared::{Database, Session};
 use crate::value::Value;
+use crate::{Interval, PreparedStatement};
+use std::sync::Arc;
 
 // ───────────────────────────── ToValue (native → Value) ─────────────────────────────
 
@@ -48,12 +22,6 @@ pub trait ToValue {
 impl ToValue for Value {
     fn to_value(&self) -> Result<Value> {
         Ok(self.clone())
-    }
-}
-
-impl ToValue for &Value {
-    fn to_value(&self) -> Result<Value> {
-        Ok((*self).clone())
     }
 }
 
@@ -127,31 +95,13 @@ impl ToValue for str {
     }
 }
 
-impl ToValue for &str {
-    fn to_value(&self) -> Result<Value> {
-        Ok(Value::Text((*self).to_string()))
-    }
-}
-
 impl ToValue for String {
     fn to_value(&self) -> Result<Value> {
         Ok(Value::Text(self.clone()))
     }
 }
 
-impl ToValue for &String {
-    fn to_value(&self) -> Result<Value> {
-        Ok(Value::Text((*self).clone()))
-    }
-}
-
 impl ToValue for [u8] {
-    fn to_value(&self) -> Result<Value> {
-        Ok(Value::Bytea(self.to_vec()))
-    }
-}
-
-impl ToValue for &[u8] {
     fn to_value(&self) -> Result<Value> {
         Ok(Value::Bytea(self.to_vec()))
     }
@@ -198,13 +148,19 @@ impl<T: ToValue> ToValue for Array<T> {
 
 // ───────────────────────────── Params (a set of binds) ─────────────────────────────
 
-/// A set of bind parameters (rusqlite's `Params`). Implemented for `()` (no parameters), tuples up
-/// to 12-arity (`(a, b, …)`, heterogeneous), and the homogeneous containers `[T; N]` / `&[T]` /
-/// `Vec<T>` where `T: ToValue` — so `&[Value]` is a `Params` too (via `Value: ToValue`), keeping the
-/// raw path reachable through the ergonomic methods.
+/// A set of bind parameters in positional order. Use `()`, a tuple (up to
+/// twelve parameters), a vector, an array, or a borrowed slice of values.
 pub trait Params {
     /// Lower the parameter set into the engine's `Vec<Value>` (the order is `$1, $2, …`).
     fn into_values(self) -> Result<Vec<Value>>;
+
+    /// Borrow raw parameters directly where possible.
+    fn with_values<R>(self, f: impl FnOnce(&[Value]) -> Result<R>) -> Result<R>
+    where
+        Self: Sized,
+    {
+        f(&self.into_values()?)
+    }
 }
 
 /// `()` is the empty parameter set — the rusqlite spelling of "no binds".
@@ -244,21 +200,56 @@ impl<T: ToValue, const N: usize> Params for [T; N] {
     }
 }
 
-impl<T: ToValue> Params for &[T] {
-    fn into_values(self) -> Result<Vec<Value>> {
-        self.iter().map(ToValue::to_value).collect()
-    }
-}
-
 impl<T: ToValue> Params for Vec<T> {
     fn into_values(self) -> Result<Vec<Value>> {
         self.iter().map(ToValue::to_value).collect()
     }
 }
 
-impl<T: ToValue> Params for &Vec<T> {
+impl Params for &[Value] {
     fn into_values(self) -> Result<Vec<Value>> {
-        self.iter().map(ToValue::to_value).collect()
+        Ok(self.to_vec())
+    }
+    fn with_values<R>(self, f: impl FnOnce(&[Value]) -> Result<R>) -> Result<R> {
+        f(self)
+    }
+}
+impl<const N: usize> Params for &[Value; N] {
+    fn into_values(self) -> Result<Vec<Value>> {
+        Ok(self.to_vec())
+    }
+    fn with_values<R>(self, f: impl FnOnce(&[Value]) -> Result<R>) -> Result<R> {
+        f(self)
+    }
+}
+impl Params for &Vec<Value> {
+    fn into_values(self) -> Result<Vec<Value>> {
+        Ok(self.clone())
+    }
+    fn with_values<R>(self, f: impl FnOnce(&[Value]) -> Result<R>) -> Result<R> {
+        f(self)
+    }
+}
+
+/// Bind an iterator of native values, including a borrowed slice.
+pub fn params_from_iter<I: IntoIterator<Item: ToValue>>(items: I) -> impl Params {
+    struct IterParams<I>(I);
+    impl<I: IntoIterator<Item: ToValue>> Params for IterParams<I> {
+        fn into_values(self) -> Result<Vec<Value>> {
+            self.0.into_iter().map(|v| v.to_value()).collect()
+        }
+    }
+    IterParams(items)
+}
+
+impl<T: ?Sized + ToValue> ToValue for &T {
+    fn to_value(&self) -> Result<Value> {
+        T::to_value(self)
+    }
+}
+impl<T: ?Sized + ToValue + ToOwned> ToValue for std::borrow::Cow<'_, T> {
+    fn to_value(&self) -> Result<Value> {
+        self.as_ref().to_value()
     }
 }
 
@@ -452,36 +443,164 @@ impl<T: FromValue> FromValue for Option<T> {
 
 // ───────────────────────────── Row (one typed result row) ─────────────────────────────
 
-/// One row of a query result, with its column names (rusqlite's `Row`). Built by the `query_*`
-/// methods; `get::<T>(idx)` / `get_by_name::<T>(name)` convert a column via [`FromValue`], and
-/// `value(idx)` hands back the raw [`Value`]. The column names are shared (`Rc`) across every row of
-/// one result, so building a `Vec<Row>` does not clone the header per row.
-#[derive(Clone, Debug)]
+impl ToValue for Interval {
+    fn to_value(&self) -> Result<Value> {
+        Ok(Value::Interval(*self))
+    }
+}
+impl FromValue for Interval {
+    fn from_value(v: &Value) -> Result<Self> {
+        match v {
+            Value::Interval(x) => Ok(*x),
+            Value::Null => Err(EngineError::new(
+                SqlState::NullValueNotAllowed,
+                "use Option<T> for NULL",
+            )),
+            _ => Err(mismatch(v, "Interval")),
+        }
+    }
+}
+impl ToValue for [u8; 16] {
+    fn to_value(&self) -> Result<Value> {
+        Ok(Value::Uuid(*self))
+    }
+}
+impl FromValue for [u8; 16] {
+    fn from_value(v: &Value) -> Result<Self> {
+        match v {
+            Value::Uuid(x) => Ok(*x),
+            Value::Null => Err(EngineError::new(
+                SqlState::NullValueNotAllowed,
+                "use Option<T> for NULL",
+            )),
+            _ => Err(mismatch(v, "Uuid")),
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Array<T> {
+    fn from_value(v: &Value) -> Result<Self> {
+        match v {
+            Value::Array(a) if a.dims.is_empty() || (a.dims.len() == 1 && a.lbounds == [1]) => a
+                .elements
+                .iter()
+                .map(T::from_value)
+                .collect::<Result<_>>()
+                .map(Array),
+            Value::Null => Err(EngineError::new(
+                SqlState::NullValueNotAllowed,
+                "use Option<T> for NULL",
+            )),
+            _ => Err(mismatch(v, "one-dimensional array with lower bound 1")),
+        }
+    }
+}
+
+macro_rules! value_from {
+    ($ty:ty, $variant:ident) => {
+        impl From<$ty> for Value {
+            fn from(v: $ty) -> Self {
+                Self::$variant(v.into())
+            }
+        }
+    };
+}
+value_from!(i8, Int);
+value_from!(i16, Int);
+value_from!(i32, Int);
+value_from!(i64, Int);
+value_from!(u8, Int);
+value_from!(u16, Int);
+value_from!(u32, Int);
+value_from!(String, Text);
+value_from!(&str, Text);
+value_from!(f32, Float32);
+value_from!(f64, Float64);
+value_from!(bool, Bool);
+value_from!(Vec<u8>, Bytea);
+value_from!(&[u8], Bytea);
+value_from!(Decimal, Decimal);
+value_from!(Interval, Interval);
+value_from!(crate::ArrayVal, Array);
+value_from!(crate::RangeVal, Range);
+
+value_from!([u8; 16], Uuid);
+
+/// SQL text or a borrowed prepared statement.
+pub trait Statement: sealed::Input {}
+impl Statement for &str {}
+impl Statement for &String {}
+impl Statement for &PreparedStatement {}
+
+mod sealed {
+    use super::*;
+    pub trait Input {
+        fn statement(&self) -> StatementRef<'_>;
+    }
+    impl Input for &str {
+        fn statement(&self) -> StatementRef<'_> {
+            StatementRef::Sql(self)
+        }
+    }
+    impl Input for &String {
+        fn statement(&self) -> StatementRef<'_> {
+            StatementRef::Sql(self)
+        }
+    }
+    impl Input for &PreparedStatement {
+        fn statement(&self) -> StatementRef<'_> {
+            StatementRef::Prepared(self)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum StatementRef<'a> {
+    Sql(&'a str),
+    Prepared(&'a PreparedStatement),
+}
+
+/// A zero-based index or an exact output column name.
+pub trait ColumnIndex {
+    /// Resolve the index against the output names.
+    fn index(self, names: &[String]) -> Result<usize>;
+}
+impl ColumnIndex for usize {
+    fn index(self, _: &[String]) -> Result<usize> {
+        Ok(self)
+    }
+}
+impl ColumnIndex for &str {
+    fn index(self, names: &[String]) -> Result<usize> {
+        names.iter().position(|c| c == self).ok_or_else(|| {
+            EngineError::new(
+                SqlState::UndefinedColumn,
+                format!("no column named {self:?}"),
+            )
+        })
+    }
+}
+impl ColumnIndex for &String {
+    fn index(self, names: &[String]) -> Result<usize> {
+        self.as_str().index(names)
+    }
+}
+
+/// One owned result row. Column names are shared across the result.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    names: Rc<[String]>,
-    values: Vec<Value>,
+    pub(crate) names: Arc<[String]>,
+    pub(crate) values: Vec<Value>,
 }
 
 impl Row {
-    /// Convert column `idx` (0-based) to `T`. An out-of-range index is `42703`; a type/NULL
-    /// mismatch is `42804`/`22004`/`22003` per [`FromValue`].
-    pub fn get<T: FromValue>(&self, idx: usize) -> Result<T> {
-        T::from_value(self.value(idx)?)
+    /// Read a column by zero-based index or name. Use `Option<T>` for nullable values.
+    pub fn get<T: FromValue>(&self, column: impl ColumnIndex) -> Result<T> {
+        T::from_value(self.value(column)?)
     }
-
-    /// Convert the column named `name` to `T`. An unknown name is `42703`.
-    pub fn get_by_name<T: FromValue>(&self, name: &str) -> Result<T> {
-        let idx = self.names.iter().position(|c| c == name).ok_or_else(|| {
-            EngineError::new(
-                SqlState::UndefinedColumn,
-                format!("no column named {name:?}"),
-            )
-        })?;
-        T::from_value(&self.values[idx])
-    }
-
-    /// The raw [`Value`] at column `idx` (0-based) — full fidelity. An out-of-range index is `42703`.
-    pub fn value(&self, idx: usize) -> Result<&Value> {
+    /// Borrow a raw column value. Missing columns report `42703`.
+    pub fn value(&self, column: impl ColumnIndex) -> Result<&Value> {
+        let idx = column.index(&self.names)?;
         self.values.get(idx).ok_or_else(|| {
             EngineError::new(
                 SqlState::UndefinedColumn,
@@ -492,120 +611,85 @@ impl Row {
             )
         })
     }
-
-    /// The number of columns in this row.
-    pub fn len(&self) -> usize {
-        self.values.len()
+    /// Take the raw values without copying.
+    pub fn into_values(self) -> Vec<Value> {
+        self.values
     }
-
-    /// Whether the row has no columns (a `SELECT` with an empty target list).
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
-
-    /// The output column names (shared with every other row of the same result).
+    /// Output names in column order.
     pub fn column_names(&self) -> &[String] {
         &self.names
     }
 }
 
-// ───────────────────────────── shared lowering helpers ─────────────────────────────
-
-/// Bind `params`, run the total `query` seam, drain-and-discard the rows, and return the affected-row
-/// count (`0` for a SELECT / DDL / transaction control, which carry no count — matching PostgreSQL).
-/// This is the exec-side "throw away the rows, keep the tag": a write already ran at the `query` call,
-/// and a SELECT run via `run` streams to completion (O(1) peak, releasing its pin on drop). The full
-/// drain surfaces a mid-drain streaming error (a `54P01` cost abort, `57014` cancellation, or an
-/// arithmetic trap — streaming.md §6) rather than silently dropping it.
-fn run_with(q: impl FnOnce(&[Value]) -> Result<Rows>, params: impl Params) -> Result<u64> {
-    let values = params.into_values()?;
-    crate::api::drain_affected(q(&values)?)
-}
-
-/// Bind `params`, run `q`, and collect the result into typed [`Row`]s (column names shared `Rc`).
-/// Drains the cursor explicitly so a mid-drain streaming error (a `54P01` cost abort, `57014`
-/// cancellation, or an arithmetic trap — streaming.md §6) is surfaced via [`Rows::error`] rather than
-/// silently truncating the result.
-fn rows_with(q: impl FnOnce(&[Value]) -> Result<Rows>, params: impl Params) -> Result<Vec<Row>> {
-    let values = params.into_values()?;
-    let mut rows = q(&values)?;
-    let names = rows.column_names_rc();
-    let mut out = Vec::new();
-    while let Some(values) = rows.next() {
-        let values = values?; // an error raised mid-drain (streaming.md §6)
-        rows.admit_collected(&values)?;
-        out.push(Row {
-            names: names.clone(),
-            values,
-        });
+impl std::ops::Deref for Row {
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        &self.values
     }
-    Ok(out)
+}
+impl IntoIterator for Row {
+    type Item = Value;
+    type IntoIter = std::vec::IntoIter<Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.into_iter()
+    }
+}
+impl<'a> IntoIterator for &'a Row {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.iter()
+    }
 }
 
-/// Map every typed row through `f`, short-circuiting on the first error.
-fn map_rows<T>(rows: Vec<Row>, mut f: impl FnMut(&Row) -> Result<T>) -> Result<Vec<T>> {
-    rows.iter().map(|r| f(r)).collect()
-}
-
-/// The four ergonomic methods, generated for each handle type (`Database`, `Session`,
-/// `Transaction`). Each delegates to that type's raw total `query` seam — so the conformance contract
-/// is untouched — including `run`, which drains the rows and reads the command tag off the cursor (the
-/// one internal exec/query seam). Inherent methods cannot be shared by a trait without shadowing the
-/// raw `query`, so a small macro keeps the three copies identical rather than hand-drifting
-/// (CLAUDE.md §5 — data over divergence). A `Database` is a shared handle whose methods mint a
-/// fresh session each, so its copies take `&self`; a `Session` and a `Transaction` carry state and
-/// take `&mut self` (the `mut` argument).
 macro_rules! ergonomic_methods {
-    ($query:ident $(, $mutability:tt)?) => {
-        /// Run a statement, binding native `params`, and return the affected-row count (`0` for a
-        /// SELECT / DDL / transaction control). The ergonomic sibling of rusqlite's `execute` — sugar
-        /// over the total `query` seam: run, drain-and-discard the rows, return the tag.
-        pub fn run<P: Params>(& $($mutability)? self, sql: &str, params: P) -> Result<u64> {
-            run_with(|v| self.$query(sql, v), params)
+    ($($mutability:tt)?) => {
+        /// Execute a statement to completion, discarding rows. Returns zero for
+        /// statements without an affected-row count.
+        pub fn execute(& $($mutability)? self, sql: impl Statement, params: impl Params) -> Result<u64> {
+            crate::api::drain_affected(self.query(sql, params)?)
         }
 
-        /// Run a query, binding native `params`, and return every row as a typed [`Row`]
-        /// (call `row.get::<T>(..)`). The materialized analog of rusqlite's `query`.
-        pub fn query_rows<P: Params>(& $($mutability)? self, sql: &str, params: P) -> Result<Vec<Row>> {
-            rows_with(|v| self.$query(sql, v), params)
-        }
-
-        /// Run a query, binding native `params`, and map each row through `f` (rusqlite's
-        /// `query_map`, materialized). The first mapping error short-circuits.
-        pub fn query_map<P: Params, T>(
-            & $($mutability)? self,
-            sql: &str,
-            params: P,
-            f: impl FnMut(&Row) -> Result<T>,
-        ) -> Result<Vec<T>> {
-            map_rows(self.query_rows(sql, params)?, f)
-        }
-
-        /// Run a query, binding native `params`, and map its **first** row through `f`, returning
-        /// `None` when the query produced no rows (rusqlite's `query_row`, but `Option` rather than
-        /// a no-rows error — the idiomatic-Rust "maybe a row"). Extra rows are ignored.
-        pub fn query_row<P: Params, T>(
-            & $($mutability)? self,
-            sql: &str,
-            params: P,
-            f: impl FnOnce(&Row) -> Result<T>,
-        ) -> Result<Option<T>> {
-            match self.query_rows(sql, params)?.into_iter().next() {
-                Some(row) => Ok(Some(f(&row)?)),
-                None => Ok(None),
+        /// Collect mapped rows, charging each input row to query memory.
+        /// Mapping stops on the first error. For streaming, iterate `query` directly.
+        pub fn query_map<T>(& $($mutability)? self, sql: impl Statement, params: impl Params,
+            mut f: impl FnMut(&Row) -> Result<T>) -> Result<Vec<T>> {
+            let mut rows = self.query(sql, params)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next() {
+                let row = row?;
+                rows.admit_collected(&row)?;
+                out.push(f(&row)?);
             }
+            Ok(out)
+        }
+
+        /// Map the first row, returning `None` if empty. Later rows are never pulled.
+        pub fn query_row<T>(& $($mutability)? self, sql: impl Statement, params: impl Params,
+            f: impl FnOnce(&Row) -> Result<T>) -> Result<Option<T>> {
+            self.query(sql, params)?.next().map(|row| f(&row?)).transpose()
         }
     };
 }
-
 impl Database {
-    ergonomic_methods!(query);
+    ergonomic_methods!();
 }
-
 impl Session {
-    ergonomic_methods!(query, mut);
+    ergonomic_methods!(mut);
+}
+impl Transaction<'_> {
+    ergonomic_methods!(mut);
 }
 
-impl Transaction<'_> {
-    ergonomic_methods!(query, mut);
+#[cfg(test)]
+impl PartialEq<Vec<Value>> for Row {
+    fn eq(&self, other: &Vec<Value>) -> bool {
+        self.values == *other
+    }
+}
+#[cfg(test)]
+impl<const N: usize> PartialEq<[Value; N]> for Row {
+    fn eq(&self, other: &[Value; N]) -> bool {
+        self.values == *other
+    }
 }
