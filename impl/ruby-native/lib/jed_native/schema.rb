@@ -466,7 +466,9 @@ module JedNative
         end
       end
       definition = sequence_definition(options.reject { |key, _| key == :name }.merge(type: column[:type]))
-      @sequences[name] = definition.merge(owned_by: [table[:name], ordinal])
+      definition = definition.merge(owned_by: [table[:name], ordinal])
+      definition[:temporary] = true if table[:temporary]
+      @sequences[name] = definition
       name
     end
 

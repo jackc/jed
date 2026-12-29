@@ -266,7 +266,7 @@ module JedNative
         raise Error.new('42601', 'conflicting serial, identity, or default') if column[:default] || serial_type && identity
         type = serial_type || Types.normalize(column[:type])
         raise Error.new('22023', 'identity requires an integer column') unless Types::INTEGER_BITS.key?(type)
-        name = create_owned_sequence({ name: stmt[:name] }, column.merge(type: type), ordinal,
+        name = create_owned_sequence({ name: stmt[:name], temporary: stmt[:temporary] }, column.merge(type: type), ordinal,
                                      identity ? identity[:options] : {})
         identities[ordinal] = identity[:mode] if identity
         column.reject { |key, _| key == :identity }.merge(type: type, nullable: false,

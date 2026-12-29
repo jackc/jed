@@ -65,6 +65,15 @@ module NativeSessionTests
       held.close
       impatient.close
     end
+    JedNative.memory do |core|
+      sessions = Array.new(2) { core.session }
+      sessions.each do |session|
+        session.execute('create temp table scratch (id serial, v text)')
+        session.execute("insert into scratch (v) values ('x'), ('y')")
+        assert(session.query('select name, last_value from temp.jed_sequences').rows == [['scratch_id_seq', 2]], 'a temp serial counts in its own session')
+      end
+      assert(core.query('select name from jed_sequences').rows.empty?, 'the sequence of a temp serial is never published')
+    end
     spans = JedNative.split_statements("-- ;\nSELECT ';'; /* ; /* ; */ */ SELECT $$a;b$$; SELECT E'a\\\';b'; -- final").to_a
     assert(spans.length == 3 && spans[1].text.include?('$$a;b$$'), 'splitter respects quoted and commented semicolons')
     assert(spans.all? { |span| span.offset.is_a?(Integer) }, 'split spans expose byte offsets')
