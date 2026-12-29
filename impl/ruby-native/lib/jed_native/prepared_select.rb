@@ -271,6 +271,11 @@ module JedNative
         projections = expand_stars(statement[:columns], scope)
         expressions = projections.map { |entry| fold_constants(compile(entry[:expr], scope)) }
         columns = projections.zip(expressions).map { |entry, expression| { name: entry[:alias] || expression_name(entry[:expr]), type: expression.type } }
+        plain = expressions.none? { |expression| aggregate_expr?(expression) }
+        if local_aggregate?(statement[:where]) || plain && local_aggregate?(statement[:order_by])
+          raise Error.new('42803', 'aggregate functions are not allowed here')
+        end
+        (statement[:order_by] || []).each { |order| select_order_key(order, projections, columns, scope) if order_names_output?(order[:expr], columns) }
         predicate = compile_filter(statement[:where], scope)
         parameters = []
         pending = expressions + [predicate]

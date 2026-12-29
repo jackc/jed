@@ -1286,7 +1286,8 @@ module JedNative
     def expression_name(node)
       case node[:kind]
       when :column then node[:name]
-      when :call then node[:name]
+      # EXTRACT is syntax, not a call by name (grammar.md §8).
+      when :call then node[:name] == 'extract' ? '?column?' : node[:name]
       when :cast then expression_name(node[:expr])
       else '?column?'
       end
@@ -1514,7 +1515,13 @@ module JedNative
           if known.any? { |t| t.end_with?('[]') } && (other = known.find { |t| !t.end_with?('[]') })
             raise Error.new('42804', "types #{known.find { |t| t.end_with?('[]') }} and #{other} cannot be matched")
           end
-          site_common_type(args)
+          begin
+            site_common_type(args)
+          rescue Error => error
+            # NULLIF compares its arguments, so a mismatch is a missing operator.
+            raise unless name == 'nullif' && error.sqlstate == '42804'
+            raise Error.new('42883', "operator does not exist: #{args.map(&:type).join(' = ')}")
+          end
         else Functions.return_type(name, args.map(&:type))
         end
         extra = node.merge(filter_expr: compile_boolean_value(node[:filter], columns))
