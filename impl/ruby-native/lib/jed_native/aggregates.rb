@@ -92,6 +92,14 @@ module JedNative
       left.kind == right.kind && left.value == right.value && %i[column outer].include?(left.kind)
     end
 
+    # A sort key may add a COLLATE to an item written without one (grammar.md §11).
+    def distinct_key_match?(item, key, columns)
+      return true if item == key || same_column?(item, key, columns)
+      return false unless key[:kind] == :collate
+      return distinct_key_match?(item, key[:expr], columns) unless item[:kind] == :collate
+      item[:name] == key[:name] && distinct_key_match?(item[:expr], key[:expr], columns)
+    end
+
     def validate_aggregate_scope(statement, columns, grouped)
       [statement[:where], *(statement[:joins] || []).map { |join| join[:on] }].each do |value|
         raise Error.new('42803', 'aggregates are not allowed in this clause') if local_aggregate?(value)
@@ -103,7 +111,8 @@ module JedNative
           key = order[:expr]
           next if key[:kind] == :literal && key[:value].is_a?(Integer)
           key = aliases[key[:name]] if key[:kind] == :column && !key[:table] && aliases[key[:name]]
-          raise Error.new('42P10', 'DISTINCT ORDER BY expressions must appear in the select list') unless projections.any? { |item| item[:expr] == key || same_column?(item[:expr], key, columns) }
+          next if projections.any? { |item| distinct_key_match?(item[:expr], key, columns) }
+          raise Error.new('42P10', 'for SELECT DISTINCT, ORDER BY expressions must appear in select list')
         end
       end
       return unless grouped

@@ -709,8 +709,8 @@ module JedNative
         dedup_width = distinct_on_order(distinct_on, order_exprs, projections, compiled, columns, rel.columns) if distinct_on
         orders = order_exprs.map(&:last)
         keys = order_exprs.map { |kind, expression, _| kind == :output ? compiled[expression] : expression }
-        projected_slots = projected_distinct_slots(compiled, keys, grouped, windowed) if plain_distinct
-        unless keys.empty? || projected_slots || windowed_scan || ordered_join
+        projected_keys = projected_distinct_keys(compiled, keys, grouped, windowed) if plain_distinct
+        unless keys.empty? || projected_keys || windowed_scan || ordered_join
           top_k = top_k_rows(limit, offset) unless grouped || windowed || plain_distinct || distinct_on
           units = windowed && row_number_order?(stmt, orders, keys, rel.columns) ? 0 : order_units(top_k)
           key_owner = query_memory_owner if @query_memory
@@ -719,17 +719,17 @@ module JedNative
         end
         output_owner = query_memory_owner if @query_memory && (plain_distinct || query_memory_collect_result?)
         if plain_distinct
-          profile_checkpoint(:sort) if @explain_profile_frames && !projected_slots
+          profile_checkpoint(:sort) if @explain_profile_frames && !projected_keys
           results = distinct_rows(contexts, compiled, columns, output_owner)
           query_memory_release(rel) if @query_memory
           query_memory_release(key_owner) if key_owner
           profile_checkpoint(:distinct) if @explain_profile_frames
-          results = sort_projected_rows(results, projected_slots, orders) if projected_slots
+          results = sort_projected_rows(results, projected_keys, orders) if projected_keys
         else
           profile_checkpoint(:distinct) if @explain_profile_frames
           results = contexts
         end
-        profile_checkpoint(:sort) if @explain_profile_frames && !(plain_distinct && !projected_slots)
+        profile_checkpoint(:sort) if @explain_profile_frames && !(plain_distinct && !projected_keys)
         results = results.drop(offset) if offset.positive?
         results = results.take(limit) if limit
         output = cursor_output(columns)

@@ -64,16 +64,21 @@ module JedNative
     end
 
     # A direct-column DISTINCT dedups before its sort, so only first occurrences
-    # reach it (grammar.md §11). Answers each key's projected slot, or nil when
+    # reach it (grammar.md §11). Answers each key over the projected row, or nil when
     # the shape does not qualify.
-    def projected_distinct_slots(compiled, keys, grouped, windowed)
+    def projected_distinct_keys(compiled, keys, grouped, windowed)
       return nil if grouped || windowed || keys.empty?
-      return nil unless compiled.all? { |expression| expression.kind == :column }
-      slots = keys.map do |key|
-        next nil unless key.kind == :column
-        compiled.index { |expression| expression.value == key.value }
+      bare = ->(expression) { expression.kind == :collate ? expression.args.first : expression }
+      return nil unless compiled.all? { |expression| bare.call(expression).kind == :column }
+      projected = keys.map do |key|
+        column = bare.call(key)
+        slot = compiled.index { |expression| bare.call(expression).value == column.value } if column.kind == :column
+        next nil unless slot
+        output = Expression.new(kind: :column, type: column.type, value: slot, extra: column.extra)
+        next output if key.equal?(column)
+        Expression.new(kind: :collate, type: key.type, value: key.value, args: [output], extra: key.extra)
       end
-      slots unless slots.include?(nil)
+      projected unless projected.include?(nil)
     end
 
     # Sorts the row contexts of the query and, for DISTINCT ON, keeps the first
@@ -157,10 +162,10 @@ module JedNative
       rows
     end
 
-    def sort_projected_rows(rows, slots, orders)
+    def sort_projected_rows(rows, keys, orders)
       charge_order_work(rows.length, FULL_SORT)
       entries = rows.map do |row|
-        values = slots.map { |slot| row[slot] }
+        values = keys.map { |key| evaluate(key, row) }
         charge_sort_keys(values)
         [row, values]
       end
