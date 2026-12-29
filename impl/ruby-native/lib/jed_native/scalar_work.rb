@@ -56,6 +56,9 @@ module JedNative
       elsif Resolution::COMPARISONS.include?(operator) && left.is_a?(String) && right.is_a?(String)
         length = [left.is_a?(Bytea) ? left.bytesize : left.length, right.is_a?(Bytea) ? right.bytesize : right.length].min
         charge_checked(length - 1) if length > 1
+      elsif left.is_a?(Bpchar) && right.is_a?(Bpchar)
+        # A bpchar pair compares its stripped values (bpchar.md §11).
+        scalar_work(operator, Bpchar.as_text(left), Bpchar.as_text(right))
       end
     end
   end
@@ -65,6 +68,7 @@ module JedNative
   # group's first non-NULL input as GREATEST/LEAST do (cost.md "Aggregate folds").
   module MinMaxFoldWork
     def minmax_fold_work(running, value)
+      running, value = Bpchar.as_text(running), Bpchar.as_text(value) if running.is_a?(Bpchar)
       return unless running.is_a?(String) && value.is_a?(String) && !running.is_a?(UUID) && !value.is_a?(UUID)
       label = CollationRules.combine([CollationRules.label(running), CollationRules.label(value)])
       if label&.table

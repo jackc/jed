@@ -12,7 +12,7 @@ module JedNative
     def payload(value, type = nil)
       case value
       when nil, UUID then 0
-      when String then value.bytesize
+      when String, Bpchar then value.bytesize
       when Decimal
         value.zero? ? 0 : (value.coefficient.abs.to_s.length + 3) / 4 * MemorySchedule::DECIMAL_GROUP
       when JsonValue then value.binary ? JsonValue.payload(value.value) : value.to_s.bytesize
@@ -66,7 +66,7 @@ module JedNative
                expression.kind == :call && GROWTH_FUNCTIONS.include?(expression.value)
       if expression.kind == :cast
         source = expression.args[0].type
-        growth ||= expression.type == 'text' && !expression.extra&.dig(:type_mod) && (source.end_with?('[]') || %w[bytea jsonb].include?(source)) ||
+        growth ||= expression.type == 'text' && !expression.extra&.dig(:type_mod) && (source.end_with?('[]') || %w[bytea jsonb].include?(source) || @types[source].is_a?(Array)) ||
                    expression.type == 'json' && source == 'jsonb' || expression.type == 'text[]' && source == 'bytea[]'
       end
       charge_checked(LogicalMemory.payload(result, expression.type)) if growth

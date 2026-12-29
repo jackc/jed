@@ -44,7 +44,10 @@ module JedNative
     end
 
     def evaluate(expression, row, group = nil)
-      return Decimal.parse(evaluate(expression.args.first, row, group)) if expression.kind == :numeric_context
+      if expression.kind == :numeric_context
+        value = evaluate(expression.args.first, row, group)
+        return value && Decimal.parse(value)
+      end
       super
     end
 

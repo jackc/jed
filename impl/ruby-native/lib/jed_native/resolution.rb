@@ -4,12 +4,11 @@ module JedNative
   module Resolution
     COMPARISONS = %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from].freeze
     FLOAT_OPERATORS = (COMPARISONS + %w[+ - * / % ^]).freeze
-    # A NULL literal cast to one of these is the typed NULL itself. A numeric or
-    # boolean cast of it stays a cast, which constant folding may still fold.
-    NULL_LITERAL_TYPES = %w[text bpchar bytea uuid json jsonb jsonpath date time timestamp timestamptz interval].freeze
     # Numeric and boolean targets keep a run-time cast node over the typed
     # parameter; these targets type the parameter with no node (api.md §5).
     PARAMETER_CAST_TYPES = %w[text bytea uuid json jsonb date time timestamp timestamptz interval].freeze
+    # NULL::type is the NULL itself for these; a number's or a boolean's cast stays a node.
+    NULL_CAST_TYPES = (PARAMETER_CAST_TYPES + %w[bpchar jsonpath]).freeze
 
     def compile(node, columns)
       if node[:kind] == :in && !node[:query]
@@ -34,19 +33,18 @@ module JedNative
       case expression.kind
       when :array
         expression.type = expression.type.sub(/(?:\[\])+\z/, '') + '[]'
-        # An f32 element of a flat ARRAY[…] of f64 is wrapped in an ordinary
-        # charged f32 → f64 cast, as a COALESCE arm is (array.md §1, cost.md).
-        if expression.type == 'f64[]'
-          expression.args = expression.args.map { |arg| widen_float(arg) }
-        end
+        # An element of a flat float ARRAY[…] is wrapped in an ordinary charged
+        # cast, as a COALESCE arm is (array.md §1, cost.md).
+        element = expression.type.delete_suffix('[]')
+        expression.args = expression.args.map { |arg| float_argument(arg, element) } if %w[f32 f64].include?(element)
       when :cast
         arg = expression.args.first
         validate_explicit_cast(arg, expression.type)
         # An array cast with the same element type is the identity (array.md
         # §7), including a constructor whose elements already have that type.
         return arg if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
-        if arg.kind == :literal && arg.value.nil? &&
-           (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || @types.key?(expression.type) || NULL_LITERAL_TYPES.include?(expression.type))
+        if arg.kind == :literal && arg.value.nil? && !arg.type.to_s.end_with?('[]') &&
+           (expression.type.end_with?('[]') || NULL_CAST_TYPES.include?(expression.type) && %w[unknown null].include?(arg.type) || Types::RANGES.key?(expression.type) || @types.key?(expression.type))
           typed = Expression.new(kind: :literal, type: expression.type, value: nil)
           return typed unless temporal_precision_cast?(expression)
           expression.args = [arg = typed]
@@ -65,15 +63,13 @@ module JedNative
           cast_value(@params[arg.value], expression.type)
           return Expression.new(kind: :param, type: expression.type, value: arg.value, extra: { context_type: true, explicit_cast: true })
         end
-        # Only the string literal itself reads as the target here. A cast of a
-        # cast is an ordinary cast, which constant folding may still fold.
-        if arg.kind == :literal && arg.value.is_a?(String) && node[:expr][:kind] != :cast && (expression.type != 'jsonpath' || node[:expr][:kind] == :literal)
+        if arg.kind == :literal && arg.value.is_a?(String) && (arg.extra&.dig(:untyped) || arg.type == 'unknown') && (expression.type != 'jsonpath' || node[:expr][:kind] == :literal)
           value = cast_value(arg.value, expression.type, source_type: arg.type)
           value = explicit_modifier(value, expression.type, expression.extra[:type_mod])
           return Expression.new(kind: :literal, type: expression.type, value: value)
         end
         # A precision applies after the conversion, as its own charged step.
-        if temporal_precision_cast?(expression) && arg.type != expression.type
+        if arg.type != expression.type && (temporal_precision_cast?(expression) || expression.type == 'interval' && arg.type == 'time' && expression.extra&.dig(:type_mod))
           expression.args = [Expression.new(kind: :cast, type: expression.type, args: [arg])]
         end
       when :binary
@@ -113,16 +109,18 @@ module JedNative
         if expression.value == 'nullif'
           validate_comparison(*expression.args)
           if float_crossing?(*expression.args.map(&:type))
-            expression.args = expression.args.map { |arg| widen_float(arg) }
+            expression.args = expression.args.map { |arg| %w[f32 f64].include?(arg.type) ? arg : widen_float(arg) }
           end
           expression.type = expression.args.first.type
+        elsif %w[greatest least coalesce].include?(expression.value)
+          expression.args = expression.args.map { |arg| convert_to_common(arg, expression.type) }
         elsif expression.type == 'f64' && !Functions.aggregate?(expression.value)
-          common = %w[greatest least coalesce].include?(expression.value)
-          expression.args = expression.args.map { |arg| common || arg.type == 'f32' ? widen_float(arg) : arg }
+          expression.args = expression.args.map { |arg| arg.type == 'f32' ? widen_float(arg) : arg }
         end
       when :case
-        operand, branches = expression.args
-        branches.each { |test, _| validate_comparison(operand, test) } if operand
+        operand, branches, fallback = expression.args
+        branches = branches.map { |condition, value| [condition, convert_to_common(value, expression.type)] }
+        expression.args = [operand, branches, convert_to_common(fallback, expression.type)]
       when :quantified
         left, right = expression.args
         if right.type.end_with?('[]')
@@ -153,20 +151,6 @@ module JedNative
         charge_checked
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         return left.nil? || right.nil? ? nil : Bytea.new(left + right)
-      end
-      if expression.kind == :case && expression.args[0]
-        charge_checked
-        operand, branches, fallback = expression.args
-        value = evaluate(operand, row, group)
-        branches.each do |condition, result|
-          charge_checked
-          test = evaluate(condition, row, group)
-          a, b = comparison_values(value, test, operand.type, condition.type)
-          if !a.nil? && !b.nil? && Types.compare(a, b).zero?
-            return cast_value(evaluate(result, row, group), expression.type)
-          end
-        end
-        return cast_value(evaluate(fallback, row, group), expression.type)
       end
       if expression.kind == :binary && COMPARISONS.include?(expression.value) && expression.args.all? { |arg| arg.type == 'record' }
         charge_checked
@@ -226,6 +210,21 @@ module JedNative
         return Expression.new(kind: :literal, type: target, value: cast_value(arg.value, target, source_type: arg.type))
       end
       Expression.new(kind: :cast, type: target, args: [arg])
+    end
+
+    # An input of a common-type site as that type. A float takes an ordinary
+    # charged cast, an array whose elements change a free one, and any other
+    # value converts with the result (types.md §4, cost.md §3).
+    def convert_to_common(expression, type)
+      return float_argument(expression, type) if %w[f32 f64].include?(type)
+      return expression unless type.to_s.end_with?('[]') && expression.type.to_s.end_with?('[]')
+      return expression unless element_widens?(expression.type.delete_suffix('[]'), type.delete_suffix('[]'))
+      Expression.new(kind: :cast, type: type, args: [expression], extra: { kind: :cast, type: type, implicit: true, unify: true })
+    end
+
+    def element_widens?(from, to)
+      exact = Types::INTEGER_BITS.key?(from) || from == 'decimal'
+      from != 'decimal' && exact && to == 'decimal' || from == 'f32' && to == 'f64' || exact && %w[f32 f64].include?(to) || [from, to].sort == %w[bpchar text]
     end
 
     def widen_float(expression) = float_argument(expression, 'f64')

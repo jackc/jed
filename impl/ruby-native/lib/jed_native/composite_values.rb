@@ -13,6 +13,11 @@ module JedNative
         elsif child[:kind] == :column
           columns.find { |column| column[:name] == child[:name] && (!child[:table] || column[:table] == child[:table]) }&.dig(:type)
         end
+        # A length or padding applies to the text a user-defined value renders as.
+        rendered = source_type && (@types[source_type] || @enums&.key?(source_type) || target == 'bpchar' && source_type.end_with?('[]'))
+        if rendered && (target == 'bpchar' || target == 'text' && node[:type_mod])
+          return compile(node.merge(expr: { kind: :cast, expr: child, type: 'text', type_mod: nil }), columns)
+        end
         if @types[target] && child[:kind] == :row
           fields = @types[target]
           children = child[:args] || child[:values] || child[:elements]
@@ -46,7 +51,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :composite_literal
-        charge_checked
+        charge_checked(expression.value.constructors)
         return expression.value
       elsif expression.kind == :composite_construct
         charge_checked

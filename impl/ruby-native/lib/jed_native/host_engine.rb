@@ -500,9 +500,7 @@ module JedNative
       if node[:kind] == :quantified && (rebuilt = adopt_quantified_literals(node, columns))
         return super(rebuilt, columns)
       end
-      if node[:kind] == :case && node[:operand] && (rebuilt = adopt_case_operand_literals(node, columns))
-        return compile(rebuilt, columns)
-      end
+      return compile(search_case(node), columns) if node[:kind] == :case && node[:operand]
       if UNIFYING_KINDS.include?(node[:kind]) && (rebuilt = compile_unifying(node, columns))
         return super(rebuilt, columns)
       end
@@ -720,7 +718,7 @@ module JedNative
       when :host_typmod
         host_apply_typmod(evaluate(expression.args[0], row, group), expression.value, expression.extra[:typmod], true)
       when :cast
-        if expression.extra.is_a?(Hash) && expression.extra[:host_argument]
+        if expression.extra.is_a?(Hash) && (expression.extra[:host_argument] || expression.extra[:unify])
           return cast_value(evaluate(expression.args.first, row, group), expression.type, source_type: expression.args.first.type)
         end
         return super unless expression.extra.is_a?(Hash) && expression.extra[:host_output]
@@ -819,7 +817,8 @@ module JedNative
         elsif %w[unknown null].include?(expression.type)
           expression.kind == :literal ? Expression.new(kind: :literal, type: want, value: expression.value.nil? ? nil : cast_value(expression.value, want, source_type: 'text'), extra: { kind: :literal }) : expression
         elsif FunctionCatalog::ARG_COERCIONS.key?([expression.type, want])
-          Expression.new(kind: :cast, type: want, args: [expression])
+          # Binding an argument to the aggregate's type charges nothing.
+          Expression.new(kind: :cast, type: want, args: [expression], extra: { kind: :cast, type: want, implicit: true, host_argument: true })
         else host_unify_conversion(expression, want)
         end
       end
@@ -1553,18 +1552,13 @@ module JedNative
     end
 
     # CASE x WHEN 'lit': a bare string literal compared with a host operand reads as the operand's type.
-    def adopt_case_operand_literals(node, columns)
-      branches = node[:branches]
-      return nil if host_registry.types.empty? || !branches.is_a?(Array)
-      return nil unless branches.any? { |condition, _| untyped_string_node?(condition) }
-      return nil if host_subquery_node?(node[:operand])
-      type = compile(node[:operand], columns).type
-      return nil unless host_type?(type.to_s) && !type.to_s.end_with?('[]')
-      adopted = branches.map do |condition, value|
-        condition = { kind: :cast, expr: condition, type: type, type_mod: nil, adopted_literal: true } if untyped_string_node?(condition)
-        [condition, value]
+    # `CASE x WHEN v` tests `x = v`, each tested branch evaluating x again (cost.md §3).
+    def search_case(node)
+      branches = node[:branches].map do |branch|
+        condition, value = branch.is_a?(Array) ? branch : [branch[:when], branch[:then]]
+        [{ kind: :binary, op: '=', left: node[:operand], right: condition }, value]
       end
-      node.merge(branches: adopted)
+      node.merge(operand: nil, branches: branches)
     end
 
     def adopt_quantified_literals(node, columns)

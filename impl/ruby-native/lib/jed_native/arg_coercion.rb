@@ -27,7 +27,10 @@ module JedNative
       true
     end
 
+    # A bpchar argument matches a text slot only through its conversion.
     def builtin_exact?(name, types)
+      return false if types.each_with_index.any? { |type, index| Types.base(type) == 'bpchar' && Functions.bpchar_slot(name, types.length, index) == :text }
+
       !!Functions.resolve_signature(name, types)
     rescue Error => error
       raise unless error.sqlstate == '42883'

@@ -1038,7 +1038,7 @@ module JedNative
         full = "#{name} #{zone} time zone"
         reject_timetz(full)
         syntax('expected a string literal') unless current.kind == :string
-        return { kind: :cast, expr: literal(advance.value, 'text'), type: TYPE_ALIASES.fetch(full, full),
+        return { kind: :cast, expr: literal(advance.value, 'text', true), type: TYPE_ALIASES.fetch(full, full),
                  type_mod: { precision: [precision, 6].min, scale: nil } }
       end
       reject_timetz(name, quoted) if current.kind == :string
@@ -1053,7 +1053,7 @@ module JedNative
         name = accept('varying') ? 'character varying' : 'bpchar'
       end
       if current.kind == :string && (quoted || !RESERVED_WORDS.key?(name))
-        value = { kind: :cast, expr: literal(advance.value, 'text'), type: TYPE_ALIASES.fetch(name, name), type_mod: nil }
+        value = { kind: :cast, expr: literal(advance.value, 'text', true), type: TYPE_ALIASES.fetch(name, name), type_mod: nil }
         value[:type_mod] = interval_modifier if name == 'interval' && interval_field?
         return value
       end
@@ -1101,7 +1101,7 @@ module JedNative
         syntax('interval takes one precision') if modifier[:scale]
         modifier[:precision] = [modifier[:precision], 6].min
       end
-      value = { kind: :cast, expr: literal(advance.value, 'text'), type: type, type_mod: modifier }
+      value = { kind: :cast, expr: literal(advance.value, 'text', true), type: type, type_mod: modifier }
       syntax('no interval qualifier follows a precision') if type == 'interval' && interval_field?
       value
     end

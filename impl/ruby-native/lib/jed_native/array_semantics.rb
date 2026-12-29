@@ -67,7 +67,31 @@ module JedNative
         expression.kind, expression.value, expression.extra = :call, name, { array_operator: true }
       end
       unknown_polymorphic_arguments(expression) if expression.kind == :call && node[:kind] == :call
+      widen_polymorphic_arguments(expression) if expression.kind == :call && !expression.extra&.dig(:over)
       expression
+    end
+
+    # array-functions.md §2 "Applying the widening": an argument whose values
+    # change on the way to the common element type is cast, an array element by
+    # element. Integer widths share one representation.
+    def widen_polymorphic_arguments(expression)
+      slots = FunctionCatalog::SIGNATURES[expression.value]&.find { |entry| entry[0].length == expression.args.length }&.first
+      return unless slots&.include?('anycompatiblearray')
+
+      positions = slots.each_index.select { |index| slots[index].start_with?('anycompatible') }
+      elements = positions.map { |index| expression.args[index].type.to_s.delete_suffix('[]') }.reject { |type| %w[null unknown].include?(type) }
+      return unless elements.uniq.length > 1 && elements.all? { |type| Types::INTEGER_BITS.key?(type) || %w[decimal f32 f64].include?(type) }
+
+      common = elements.reduce { |left, right| common_type(left, right) }
+      return if Types::INTEGER_BITS.key?(common)
+
+      expression.args = expression.args.each_with_index.map do |argument, index|
+        element = argument.type.to_s.delete_suffix('[]')
+        next argument if !positions.include?(index) || element == common || %w[null unknown].include?(element)
+        next Expression.new(kind: :literal, type: common, value: cast_value(argument.value, common)) if argument.kind == :literal && argument.extra&.dig(:untyped)
+
+        Expression.new(kind: :cast, type: argument.type.to_s.end_with?('[]') ? "#{common}[]" : common, args: [argument])
+      end
     end
 
     # functions.md §9.1 "Functions with their own resolvers": when every

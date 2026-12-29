@@ -14,6 +14,8 @@ module JedNative
     FOLD_OPERANDS = (FOLD_SCALARS + %w[bpchar]).freeze
     # Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
     FOLD_CLOCK_TARGETS = %w[date timestamp interval].freeze
+    # A cast between two of these is a conversion of its own, never folded.
+    FOLD_DATETIMES = %w[date time timestamp timestamptz].freeze
     FOLD_LIKE = ['like', 'ilike', 'not like', 'not ilike'].freeze
     # The output-size bound on a folded function call's payload (planner.md §3.7).
     FOLD_MAX_CALL_BYTES = 1024
@@ -180,7 +182,8 @@ module JedNative
       when :cast
         type = expression.type.to_s
         source = expression.args&.first&.type.to_s
-        !type.end_with?(']') && !Types::RANGES.key?(type) && !@types.key?(type) && !source.end_with?(']')
+        !type.end_with?(']') && !Types::RANGES.key?(type) && !@types.key?(type) && !source.end_with?(']') &&
+          !(type != source && FOLD_DATETIMES.include?(type) && FOLD_DATETIMES.include?(source))
       when :unary then FOLD_UNARY.include?(expression.value)
       when :binary
         expression.value == '||' && %w[text bytea].include?(expression.type) ||
@@ -197,8 +200,8 @@ module JedNative
     def fold_safe_function?(expression)
       name = expression.value
       return false if expression.extra&.dig(:over) || expression.extra&.dig(:filter_expr) || expression.extra&.dig(:array_operator)
-      return false if name.start_with?('regexp_') || %w[similar_to_escape timezone extract nullif].include?(name)
-      return true if %w[mod div gcd lcm width_bucket num_nulls num_nonnulls].include?(name)
+      return false if name.start_with?('regexp_') || expression.args.any? { |a| Types::RANGES.key?(a.type) } || %w[timezone extract nullif].include?(name)
+      return true if %w[div gcd lcm mod width_bucket num_nulls num_nonnulls].include?(name)
       return expression.args.none? { |a| a.type == 'timestamptz' } if name == 'date_trunc'
       rows = FunctionCatalog::VOLATILITY[name]
       return false unless rows
@@ -220,12 +223,9 @@ module JedNative
           arg.kind == :literal && arg.type == 'timestamptz' && !arg.extra&.dig(:subquery_origin)
         end
       end
-      if expression.kind == :width_bucket_array
-        return expression.args.all? { |arg| fold_constant?(arg.kind == :collate ? arg.args.first : arg) }
-      end
       if expression.kind == :cast
         source = expression.args.first
-        return false if %w[text unknown].include?(source&.type.to_s) && FOLD_CLOCK_TARGETS.include?(expression.type.to_s)
+        return false if %w[text bpchar unknown].include?(source&.type.to_s) && FOLD_CLOCK_TARGETS.include?(expression.type.to_s)
       end
       if expression.kind == :case
         operand, branches, fallback = expression.args
@@ -233,12 +233,19 @@ module JedNative
         return false unless branches.all? { |condition, value| fold_constant?(condition) && fold_constant?(value) }
         return fold_constant?(fallback)
       end
-      (expression.args || []).all? { |argument| fold_constant?(argument) }
+      (expression.args || []).all? { |argument| fold_constant?(argument) || bare_json_argument?(expression, argument) }
+    end
+
+    # An argument written as a bare string is a text constant until the call reads it.
+    def bare_json_argument?(expression, argument)
+      expression.kind == :call && argument.is_a?(Expression) && argument.kind == :literal && %w[json jsonb].include?(argument.type) && argument.extra&.dig(:untyped)
     end
 
     # An independent subquery's value is a literal only to execution; it is
-    # never a plan-time constant (planner.md §3.7).
+    # never a plan-time constant (planner.md §3.7). A bpchar constant is an
+    # operand, though no node folds to one.
     def fold_constant?(expression)
+      expression = expression.args.first while expression.is_a?(Expression) && expression.kind == :collate
       expression.is_a?(Expression) && expression.kind == :literal && !expression.extra&.dig(:subquery_origin) &&
         (FOLD_OPERANDS.include?(expression.type) || fold_value?(expression.value, expression.type))
     end
@@ -249,7 +256,9 @@ module JedNative
       return value.is_a?(String) if type == 'unknown'
       return FOLD_SCALARS.include?(type) unless type.end_with?('[]')
       element = type[0...-2]
-      FOLD_SCALARS.include?(element) && value.is_a?(Array) && value.none? { |item| item.is_a?(Array) }
+      return false unless value.is_a?(Array) && value.none? { |item| item.is_a?(Array) }
+      # NULL is in the domain whatever its type.
+      FOLD_SCALARS.include?(element) || value.all?(&:nil?)
     end
 
     def fold_evaluate(expression)
@@ -267,7 +276,10 @@ module JedNative
              expression.kind == :call && fold_safe_function?(expression)
       return nil if call &&
                     LogicalMemory.payload(value, expression.type) > FOLD_MAX_CALL_BYTES
-      Expression.new(kind: :literal, type: expression.type, value: value, extra: { folded: true, folded_from: expression })
+      folded = Expression.new(kind: :literal, type: expression.type, value: value, extra: { folded: true, folded_from: expression })
+      label = expression.instance_variable_get(:@native_collation)
+      folded.instance_variable_set(:@native_collation, label) if label
+      folded
     rescue StandardError
       nil
     ensure

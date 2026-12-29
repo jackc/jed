@@ -63,10 +63,14 @@ module JedNative
       if value.kind == :literal && value.type == 'text' && node[:kind] == :literal
         value = Expression.new(kind: :literal, type: type, value: cast_value(value.value, type))
       elsif value.type != type && !%w[null unknown jsonb boolean].include?(value.type)
-        if %w[json jsonb].include?(type) && !%w[json jsonb text].include?(value.type) || value.type == 'json' && !%w[json jsonb text].include?(type)
+        if %w[json jsonb].include?(type) && !%w[json jsonb text bpchar].include?(value.type) || value.type == 'json' && !%w[json jsonb text].include?(type)
           raise Error.new('42846', 'cannot cast DEFAULT to the RETURNING type')
         end
+        validate_explicit_cast(value, type)
+        raise Error.new('42846', "cannot cast type #{value.type} to #{type}") if Types::RANGES.key?(value.type)
         value = Expression.new(kind: :cast, type: type, args: [value])
+      elsif value.type == 'boolean' && !['boolean', 'i32'].include?(type)
+        value = json_converted(value)
       end
       behavior.merge(expression: value)
     end
@@ -101,8 +105,20 @@ module JedNative
         if !binding[:format_json] && %w[date timestamp timestamptz].include?(expr.type)
           raise Error.new('0A000', 'JSON path datetime items are not supported')
         end
+        if expr.type == 'json' || binding[:format_json] && expr.type == 'text'
+          expr = Expression.new(kind: :cast, type: 'jsonb', args: [expr])
+        elsif !PATH_VALUES.include?(expr.type) && !(binding[:format_json] && expr.type == 'bytea') || binding[:format_json] && !%w[unknown null text jsonb bytea].include?(expr.type)
+          expr = json_converted(expr)
+        end
         binding.merge(expression: expr)
       end
+    end
+
+    # Types a path variable holds as they are; any other passes through to_jsonb.
+    PATH_VALUES = %w[unknown null boolean i16 i32 i64 decimal f32 f64 text jsonb].freeze
+
+    def json_converted(expression)
+      Expression.new(kind: :json_image, value: 'to_jsonb', args: [expression], type: 'jsonb', extra: { kind: :call, name: 'to_jsonb' })
     end
 
     def json_document(value)

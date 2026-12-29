@@ -43,11 +43,17 @@ module JedNative
       when :subscript
         value = compile(node[:expr], columns)
         raise Error.new('42804', 'subscript needs an array') unless value.type.end_with?('[]')
+        # The bounds are operands like the array: a spec holds their positions.
+        operands = [value]
         specs = node[:specs].map do |spec|
-          spec.transform_values { |v| v.is_a?(Hash) ? compile(v, columns) : v }
+          spec.transform_values do |bound|
+            next bound unless bound.is_a?(Hash)
+            operands << compile(bound, columns)
+            operands.length - 1
+          end
         end
         slice = specs.any? { |s| s[:slice] }
-        Expression.new(kind: :subscript, type: slice ? value.type : value.type[0...-2], args: [value], extra: specs)
+        Expression.new(kind: :subscript, type: slice ? value.type : value.type[0...-2], args: operands, extra: specs)
       when :quantified
         Expression.new(kind: :quantified, type: 'boolean', args: [compile(node[:left], columns), compile(node[:right], columns)], extra: node)
       when :is_json
@@ -165,9 +171,9 @@ module JedNative
         # Every subscript is evaluated, left to right, before any decides.
         bounds = expr.extra.map do |spec|
           if spec[:slice]
-            [spec[:low] && evaluate(spec[:low], row, group), spec[:high] && evaluate(spec[:high], row, group)]
+            [spec[:low] && evaluate(expr.args[spec[:low]], row, group), spec[:high] && evaluate(expr.args[spec[:high]], row, group)]
           else
-            evaluate(spec[:index], row, group)
+            evaluate(expr.args[spec[:index]], row, group)
           end
         end
         if value.respond_to?(:dimensions) && !expr.extra.any? { |spec| spec[:slice] }

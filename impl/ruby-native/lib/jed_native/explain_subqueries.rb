@@ -79,6 +79,7 @@ module JedNative
         raise
       end
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
+      left = membership_operand(left, metadata[:columns].first[:type]) unless row_value
       Expression.new(kind: :query_membership, type: 'boolean', value: query, args: [left],
                      extra: { scope: columns, correlated: metadata[:correlated], rows: nil, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
                               quantified: quantified, quantifier: quantified ? node[:quantifier] : 'any',

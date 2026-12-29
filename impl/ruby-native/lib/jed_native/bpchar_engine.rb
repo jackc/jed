@@ -47,7 +47,9 @@ module JedNative
       when :binary then bpchar_binary(expression)
       when :in then bpchar_in(expression)
       when :call
-        if %w[coalesce greatest least nullif].include?(expression.value) && !expression.extra&.dig(:over)
+        if expression.value == 'nullif'
+          bpchar_nullif(expression)
+        elsif %w[coalesce greatest least].include?(expression.value) && !expression.extra&.dig(:over)
           bpchar_unify(expression, expression.args) { |args| expression.args = args }
         end
       when :case
@@ -59,6 +61,12 @@ module JedNative
         end
       when :array
         bpchar_unify(expression, expression.args, array: true) { |args| expression.args = args }
+      when :cast
+        # A scalar reaches bpchar through its text rendering (bpchar.md §6).
+        source = expression.args.first
+        if expression.type == 'bpchar' && !%w[text bpchar unknown null].include?(source.type) && !source.type.end_with?('[]')
+          expression.args = [Expression.new(kind: :cast, type: 'text', args: [source])]
+        end
       end
       expression
     end
@@ -193,6 +201,16 @@ module JedNative
       expression.args = [subject] + items
     end
 
+    # NULLIF compares as `=` does and returns its first argument unchanged.
+    def bpchar_nullif(expression)
+      left, right = expression.args
+      return unless [left.type, right.type].include?('bpchar')
+
+      bpchar_adapt_literal(left) if bpchar_literal?(left)
+      bpchar_adapt_literal(right) if bpchar_literal?(right)
+      expression.type = left.type
+    end
+
     # The common type of bpchar and text inputs is the first non-literal input's (bpchar.md §5).
     def bpchar_unify(expression, inputs, array: false)
       return unless inputs.all? { |input| input.is_a?(Expression) }
@@ -206,6 +224,8 @@ module JedNative
           target == 'bpchar' ? bpchar_adapt_literal(input) : input
         elsif input.type == target || !%w[bpchar text].include?(input.type)
           input
+        elsif target == 'bpchar' && input.kind == :literal && input.value
+          bpchar_adapt_literal(input)
         else
           Expression.new(kind: :cast, type: target, args: [input])
         end

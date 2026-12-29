@@ -399,6 +399,9 @@ module JedNative
 
   class CompositeValue < Array
     attr_accessor :type_name, :field_names
+    # The row constructors this value takes: its own and each nested one's.
+    def constructors = 1 + sum { |field| field.is_a?(CompositeValue) ? field.constructors : 0 }
+
     def initialize(values = [], type_name: 'record', field_names: nil)
       super(values)
       @type_name, @field_names = type_name, field_names
@@ -686,6 +689,7 @@ end
         format(value, source_type)
       when 'bytea'
         return value if value.is_a?(Bytea)
+        return Bytea.new([value.delete('-')].pack('H*')) if value.is_a?(UUID)
         text = value.to_s
         if text.start_with?('\\x')
           body = text[2..]
@@ -717,6 +721,10 @@ end
         end
       when 'uuid'
         return value if value.is_a?(UUID)
+        if value.is_a?(Bytea)
+          raise Error.new('22P02', "invalid length for type uuid: #{value.bytesize} bytes (expected 16)") unless value.bytesize == 16
+          return UUID.new(value.unpack('H8H4H4H4H12').join('-'))
+        end
         text = value.to_s
         if text.start_with?('{')
           raise Error.new('22P02', 'invalid input syntax for uuid') unless text.end_with?('}')

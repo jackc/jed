@@ -237,11 +237,17 @@ module JedNative
       # Uncorrelated sources run on first use unless key-bound (compile_filter).
       deferred = !metadata[:correlated]
       rows = nil
+      left = membership_operand(left, metadata[:columns].first[:type]) unless row_value
       Expression.new(kind: :query_membership, type: 'boolean', value: query, args: [left],
                      extra: { scope: columns, correlated: metadata[:correlated], rows: rows, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
                               native_unfolded: deferred, element_type: metadata[:columns].first[:type],
                               quantified: quantified, quantifier: quantified ? node[:quantifier] : 'any',
                               op: quantified ? node[:op] : '=', negated: node[:negated] })
+    end
+
+    # An integer or decimal compared with float rows is cast once, before them.
+    def membership_operand(operand, type)
+      %w[f32 f64].include?(operand.type) || !float_crossing?(operand.type, type) ? operand : widen_float(operand)
     end
 
     def hoisted_query(query)
