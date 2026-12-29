@@ -146,7 +146,7 @@ module JedNative
         @explain_profile_frames.pop
         total = @cost - start
         root.actual = total
-        count = result.rows.empty? ? result.rows_affected : result.rows.length
+        count = result.rows.empty? ? result.rows_affected.to_i : result.rows.length
         count ||= 0
         analyzed = plan_node('Analyze', "cost=#{total} rows=#{count}", root.rows, root.cost, [root], :analyze)
         analyzed.actual = total

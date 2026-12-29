@@ -155,10 +155,8 @@ module JedNative
       else
         step = values[2] || 1
       end
-      raise Error.new('22023', 'step size cannot equal zero') if step.zero?
-
       first, last = values
-      return 0 if step.positive? ? first > last : first < last
+      return 0 if step.zero? || (step.positive? ? first > last : first < last)
 
       EstimateMath.clamp((last - first) / step + 1)
     end

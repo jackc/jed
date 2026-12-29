@@ -61,7 +61,7 @@ module JedNative
       view[:sequence_dependencies], view[:type_dependencies] = view_catalog_dependencies(frozen_query, schema)
       @views[name] = view
       @dirty = true
-      return Result.new(rows_affected: 0) if statement[:with_no_data]
+      return Result.new if statement[:with_no_data]
       Result.new(rows_affected: matview_fill(name))
     end
 

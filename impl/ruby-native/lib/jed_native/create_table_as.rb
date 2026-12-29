@@ -59,7 +59,7 @@ module JedNative
         @tables[name] = @tables.fetch(name).merge(rows: rows, rowids: (0...rows.length).to_a, next_rowid: rows.length)
       end
       @cte_working_tables = @tables if @cte_working_tables
-      Result.new(rows_affected: relation ? relation.rows.length : 0)
+      Result.new(rows_affected: relation&.rows&.length)
     end
 
     def expression_name(node)

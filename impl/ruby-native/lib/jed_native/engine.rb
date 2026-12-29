@@ -868,7 +868,9 @@ module JedNative
       columns = rel.columns.each_with_index.map do |c, i|
         name = column_names&.dig(i) || (source[:kind] == :function && rel.columns.length == 1 ? source[:alias] : nil) || c[:name]
         ordinal = source[:kind] == :join_group && !alias_name ? c[:source_ordinal] : i
-        c.merge(table: alias_name || c[:table], name: name, source_ordinal: ordinal)
+        # An untyped output of a derived table is text (grammar.md §42).
+        type = %w[unknown null].include?(c[:type]) ? 'text' : c[:type]
+        c.merge(table: alias_name || c[:table], name: name, type: type, source_ordinal: ordinal)
       end
       result = Relation.new(columns: columns, rows: rel.rows)
       query_memory_transfer(rel, result) if @query_memory
@@ -1406,6 +1408,8 @@ module JedNative
         validate_type(type, node[:type_mod]) if node[:type_mod] && (UNMODIFIABLE_TYPES.include?(type.delete_suffix('[]')) || Types::RANGES.key?(type))
         operand = compile(node[:expr], columns)
         return operand if operand.type == type && !node[:type_mod] && bare_identity_cast?(operand)
+        # json '…' is a constant, where '…'::json converts at run time (types.md §5).
+        return Expression.new(kind: :literal, type: type, value: cast_value(operand.value, type)) if node[:typed_literal] && %w[json jsonb].include?(type)
         Expression.new(kind: kind, type: type, args: [operand], extra: node)
       when :unary
         arg = compile(node[:expr] || node[:operand], columns)
