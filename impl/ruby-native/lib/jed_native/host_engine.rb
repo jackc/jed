@@ -1715,14 +1715,14 @@ module JedNative
     # A domain over a host type persists its base as the host type's reference, with the base's typmod
     # (format.md type directory, host-types.md §8).
     def domain_storage_list
-      entries = super
-      return entries if host_registry.types.empty?
-      entries.map do |entry|
+      super.map do |entry|
         base = entry[:base].to_s
         array = base.end_with?('[]')
         host = host_type(array ? base[0...-2] : base)
-        next entry unless host
-        mod = @domains[entry[:name]]&.dig(:base_mod)
+        domain = @domains[entry[:name]]
+        # A domain over a type that is not registered is written back as it was read (host-types.md §2.3).
+        next domain[:host_storage] ? entry.merge(base: domain[:host_storage]) : entry unless host
+        mod = domain[:base_mod]
         typmod = mod.is_a?(Hash) ? mod[:host] : nil
         entry.merge(base: HostStandIn.for_type(host, typmod, array: array))
       end
@@ -1738,6 +1738,7 @@ module JedNative
         entry.merge(base: name)
       end
       result = super(mapped)
+      entries.each { |entry| @domains[entry[:name]][:host_storage] = entry[:base] if entry[:base].is_a?(HostStandIn) }
       typmods.each do |name, typmod|
         next unless typmod && (domain = @domains[name])
         mod = { precision: nil, scale: nil, host: typmod }

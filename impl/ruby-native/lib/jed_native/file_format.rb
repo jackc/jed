@@ -1921,7 +1921,13 @@ module JedNative
 
     def string_col?(c) = STRING_TYPES.include?(c[:type])
     def offset_col?(c) = !c[:key_at] && (OFFSET_TYPES.include?(c[:type]) || [2, 4, 8].include?(fixed_decimal_width(c)))
-    def packed_width(c) = c[:type].is_a?(String) ? PACKED_ARRAY_WIDTH[c[:type]] : nil
+    # An array of a bytes(n) host type reads as the integers of its width but is not packed.
+    def packed_width(c)
+      return unless c[:type].is_a?(String)
+      return if c[:type].is_a?(HostStandIn) && c[:type].host[:cls] == TypeDirectory::CLASS_BYTES
+      PACKED_ARRAY_WIDTH[c[:type]]
+    end
+
     # A stored column of class bool (boolean, a bool-class host type, a domain over either): its region
     # is kind 7 from two records on (format.md "Leaf node", v72).
     def bits_col?(c) = !c[:key_at] && c[:type] == "boolean"

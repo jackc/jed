@@ -1106,7 +1106,7 @@ module JedNative
       when Integer, Decimal then [:num, value.to_s]
       when String then [:str, value]
       when Array then [:arr, value.map { |v| json_storage_node(v) }]
-      when Hash then [:obj, value.keys.sort_by(&:b).map { |key| [key, json_storage_node(value[key])] }]
+      when Hash then [:obj, value.keys.sort_by { |key| [key.bytesize, key.b] }.map { |key| [key, json_storage_node(value[key])] }]
       end
     end
     def json_from_storage_node(node)
