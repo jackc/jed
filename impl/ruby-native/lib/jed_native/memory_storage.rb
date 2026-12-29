@@ -27,7 +27,7 @@ module JedNative
       @page_ids, @overflow_ids = {}.compare_by_identity, {}.compare_by_identity
       @version = state&.dig(:meta, :txid) || 0
       @state = state || { tables: [], types: [], sequences: [], views: [], collations: [] }
-      @live = live_pages.count
+      @live = state&.dig(:meta, :live)
     end
 
     def prepare(state, limit: 0, stages_rows: -> { true })
@@ -71,7 +71,7 @@ module JedNative
     private
 
     def build(state)
-      CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, reuse_allowed? ? @free : []), page_ids: @page_ids, overflow_ids: @overflow_ids, catalog: @catalog, committed: [live_pages, @live])
+      CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, reuse_allowed? ? @free : []), page_ids: @page_ids, overflow_ids: @overflow_ids, catalog: @catalog, committed: [live_pages, @live ||= live_pages.count])
     end
 
     def reuse_allowed? = !@reuse_allowed_provider || @reuse_allowed_provider.call
