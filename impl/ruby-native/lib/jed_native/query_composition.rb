@@ -67,7 +67,8 @@ module JedNative
     end
 
     def select_set(stmt)
-      left, right = select(stmt[:left]), select(stmt[:right])
+      left = nested_execution { select(stmt[:left]) }
+      right = nested_execution { select(stmt[:right]) }
       raise Error.new('42601', 'set-operation width mismatch') unless left.columns.length == right.columns.length
       literal_sides = {}
       columns = left.columns.each_with_index.map do |column, index|
@@ -190,7 +191,7 @@ module JedNative
 
     def values_cell(expression)
       if expression.kind == :subquery
-        relation = select(expression.value)
+        relation = nested_execution { select(expression.value) }
         raise Error.new('42601', 'scalar subquery must have one column') unless relation.columns.length == 1
         raise Error.new('21000', 'scalar subquery returned multiple rows') if relation.rows.length > 1
         [relation.columns.first[:type], relation.rows.first&.first]

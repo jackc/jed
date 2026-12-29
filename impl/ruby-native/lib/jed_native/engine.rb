@@ -88,7 +88,9 @@ module JedNative
         begin
           @ctes = @ctes.dup
           materialize_ctes(stmt)
-          return dispatch(stmt.reject { |key, _| key == :with })
+          result = nested_execution { dispatch(stmt.reject { |key, _| key == :with }) }
+          guard_statement_total
+          return result
         ensure
           @ctes = previous_ctes
         end
@@ -678,13 +680,27 @@ module JedNative
       end
     end
 
+    # The query a WITH applies to, or nil for a statement without one. One object
+    # per statement, since the read plans are cached by identity.
+    def with_body(stmt)
+      return stmt[:query] if stmt[:kind] == :with
+      return nil if (stmt[:with] || stmt[:ctes] || []).empty?
+      @native_with_bodies ||= {}.compare_by_identity
+      @native_with_bodies.shift if @native_with_bodies.length >= 64 && !@native_with_bodies.key?(stmt)
+      @native_with_bodies[stmt] ||= stmt.reject { |key, _| %i[with ctes recursive].include?(key) }
+    end
+
     def select(stmt)
       old_ctes = @ctes
       old_windows = @window_values
       @ctes = @ctes.dup
       begin
-        materialize_ctes(stmt)
-        return select(stmt[:query]) if stmt[:kind] == :with
+        if (body = with_body(stmt))
+          materialize_ctes(stmt)
+          relation = nested_execution { select(body) }
+          guard_statement_total
+          return relation
+        end
         return select_values(stmt) if stmt[:kind] == :values
         return select_set(stmt) if %i[set_operation setop].include?(stmt[:kind])
         distinct_on = stmt[:distinct_on]
@@ -711,8 +727,11 @@ module JedNative
           stored = table(source[:name])
           scope = table_columns(stored, source[:alias] || source[:name])
           predicate = compile_filter(stmt[:where], scope)
-          scan = primary_scan(stored, predicate)
-          if scan
+          windowed_scan, reverse_windowed = window_ordered_relation(stmt, stored, scope, predicate)
+          scan = primary_scan(stored, predicate) unless windowed_scan
+          if windowed_scan
+            rel = windowed_scan
+          elsif scan
             charge_each(scan.length)
             rel = Relation.new(columns: scope, rows: scan)
             query_memory_relation(rel, mask: query_memory_mask(scope)) if @query_memory
@@ -720,12 +739,14 @@ module JedNative
             rel = source_relation(source)
           end
         else
-          rel, where_node = materialize_from(from, stmt[:joins] || [], where_node)
+          rel, where_node, ordered_join = materialize_from(from, stmt[:joins] || [], where_node)
         end
         predicate ||= compile_filter(where_node, rel.columns)
-        profile_checkpoint(:scan) if @explain_profile_frames
-        filter_kernel = native_compiled_relation_filter(predicate, memory: !!@query_memory) if rel.rows.is_a?(Array)
-        rel = if filter_kernel
+        profile_checkpoint(:scan) if @explain_profile_frames && !windowed_scan
+        filter_kernel = native_compiled_relation_filter(predicate, memory: !!@query_memory) if rel.rows.is_a?(Array) && !windowed_scan
+        rel = if windowed_scan
+          windowed_scan
+        elsif filter_kernel
           if @query_memory
             owner = rel.instance_variable_get(:@native_memory_owner)
             mask = rel.instance_variable_get(:@native_memory_mask)
@@ -770,19 +791,22 @@ module JedNative
         end
         profile_checkpoint(:aggregate) if @explain_profile_frames
         columns = projections.zip(compiled).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
-        prepare_window_values(stmt, rel.columns, contexts) if respond_to?(:prepare_window_values)
-        profile_checkpoint(:window) if @explain_profile_frames
-        offset, limit = select_window_bounds(stmt)
         windowed = contains_window?(stmt[:columns]) || contains_window?(stmt[:order_by])
+        stmt = stmt.merge(order_by: separate_window_orders(stmt[:order_by], projections, columns)) if windowed && stmt[:order_by]
+        prepare_window_values(stmt, rel.columns, contexts)
+        profile_checkpoint(:window) if @explain_profile_frames
+        contexts.reverse! if reverse_windowed
+        offset, limit = select_window_bounds(stmt)
         order_exprs = (stmt[:order_by] || []).map { |order| select_order_key(order, projections, columns, rel.columns) }
         order_exprs.each { |kind, expression, _| ensure_comparable_type(kind == :output ? columns[expression][:type] : expression.type) }
         dedup_width = distinct_on_order(distinct_on, order_exprs, projections, compiled, columns, rel.columns) if distinct_on
         orders = order_exprs.map(&:last)
         keys = order_exprs.map { |kind, expression, _| kind == :output ? compiled[expression] : expression }
         projected_slots = projected_distinct_slots(compiled, keys, grouped, windowed) if plain_distinct
-        unless keys.empty? || projected_slots
+        unless keys.empty? || projected_slots || windowed_scan || ordered_join
           top_k = top_k_rows(limit, offset) unless grouped || windowed || plain_distinct || distinct_on
-          contexts = sort_contexts(contexts, keys, orders, units: order_units(top_k), dedup_width: dedup_width)
+          units = windowed && row_number_order?(stmt, orders, keys, rel.columns) ? 0 : order_units(top_k)
+          contexts = sort_contexts(contexts, keys, orders, units: units, dedup_width: dedup_width)
         end
         output_owner = query_memory_owner if @query_memory && (plain_distinct || query_memory_collect_result?)
         if plain_distinct
@@ -876,16 +900,23 @@ module JedNative
     # An ORDER BY key: [:output, ordinal, order] for a select item named by
     # position or output name, else [:input, expression, order].
     def select_order_key(order, projections, columns, input_columns)
-      node = order[:expr] || order
-      if node[:kind] == :literal && node[:value].is_a?(Integer)
+      node = order[:expr]
+      return [:input, fold_constants(compile(node, input_columns)), order] unless order_names_output?(node, columns)
+      if node[:kind] == :literal
         index = node[:value] - 1
         raise Error.new('42P10', 'ORDER BY position out of range') unless index.between?(0, columns.length - 1)
-        [:output, index, order]
-      elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
-        [:output, index, order]
-      else
-        [:input, fold_constants(compile(node, input_columns)), order]
+        return [:output, index, order]
       end
+      matches = columns.each_index.select { |ordinal| columns[ordinal][:name] == node[:name] }
+      if matches.map { |ordinal| projections[ordinal][:expr] }.uniq.length > 1
+        raise Error.new('42702', "ORDER BY \"#{node[:name]}\" is ambiguous")
+      end
+      [:output, matches.first, order]
+    end
+
+    def order_names_output?(node, columns)
+      node[:kind] == :literal && node[:value].is_a?(Integer) ||
+        node[:kind] == :column && !node[:table] && columns.any? { |column| column[:name] == node[:name] }
     end
 
     def select_window_bounds(stmt)
@@ -904,7 +935,7 @@ module JedNative
           rel = @ctes[name]
           charge_each(rel.rows.length, CostSchedule::CTE_SCAN_ROW)
         elsif plain_view?(name)
-          rel = select(source[:native_body_query] || plain_view(name)[:query])
+          rel = nested_execution { select(source[:native_body_query] || plain_view(name)[:query]) }
         else
           t = table(name)
           bound_columns = table_columns(t, source[:alias] || name)
@@ -924,7 +955,7 @@ module JedNative
           rel = Relation.new(columns: table_columns(t), rows: input)
         end
       when :subquery, :derived
-        rel = select(source[:query])
+        rel = nested_execution { select(source[:query]) }
       when :join_group
         rel, = materialize_from(source[:from], source[:joins])
         charge_checked(rel.rows.length) unless source[:native_inline_group]

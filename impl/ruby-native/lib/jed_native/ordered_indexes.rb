@@ -27,6 +27,10 @@ module JedNative
       orders = stream_order_by(statement)
       return :blocking unless orders
       return :none if orders.empty?
+      if !statement[:distinct_on] && fixed_index_key?(stored, candidate)
+        scope = scan_source_columns(stored, statement[:from].first)
+        return :forward if primary_scan_order(orders, stored, scope, expand_stars(statement[:columns], scope)) == :forward
+      end
       metadata = stored[:native_secondary_metadata][candidate[:name]]
       keys = metadata[:expressions]
       return :blocking if orders.length < keys.length

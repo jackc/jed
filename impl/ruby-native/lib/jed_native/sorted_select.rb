@@ -67,44 +67,42 @@ module JedNative
         sorter = ExternalSorter.new(self, measure: ->(entry) { LogicalMemory.row_bytes(entry[0] + added_keys.map { |index| entry[1][index] }) }, &compare)
       end
       ordinal = 0
-      unless limit == 0 && keys.all? { |expression| expression.kind == :column } && !collated && !spill_sort
-        input.each do |row|
-          begin
-          predicate ? charge_checked : charge
-          profile_accumulate(:scan, @cost - scan_resume) if @explain_profile_frames
-          filter_start = @cost if @explain_profile_frames
-          accepted = !predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(predicate, row)) == true
-          profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
-          next unless accepted
-          sort_start = @cost if @explain_profile_frames
-          debit(units)
-          values = key_kernel ? key_kernel.call(self, row, @params) : keys.map { |expression| evaluate(expression, row) }
-          charge_sort_keys(values)
-          profile_accumulate(:sort, @cost - sort_start) if @explain_profile_frames
-          next if capacity == 0
-          entry = [row, values, ordinal]
-          entry[0] = row.each_with_index.map { |value, index| touched[index] ? value : nil } if touched && !collated
-          ordinal += 1
-          if sorter
-            sorter.push(entry)
-            next
+      input.each do |row|
+        begin
+        predicate ? charge_checked : charge
+        profile_accumulate(:scan, @cost - scan_resume) if @explain_profile_frames
+        filter_start = @cost if @explain_profile_frames
+        accepted = !predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(predicate, row)) == true
+        profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
+        next unless accepted
+        sort_start = @cost if @explain_profile_frames
+        debit(units)
+        values = key_kernel ? key_kernel.call(self, row, @params) : keys.map { |expression| evaluate(expression, row) }
+        charge_sort_keys(values)
+        profile_accumulate(:sort, @cost - sort_start) if @explain_profile_frames
+        next if capacity == 0
+        entry = [row, values, ordinal]
+        entry[0] = row.each_with_index.map { |value, index| touched[index] ? value : nil } if touched && !collated
+        ordinal += 1
+        if sorter
+          sorter.push(entry)
+          next
+        end
+        if capacity && !collated && rows.length >= capacity
+          next unless compare.call(entry, rows.first).negative?
+          if @query_memory
+            query_memory_add_row(owner, row, scope, mask)
+            query_memory_release(owner, query_memory_row_bytes(rows.first[0], scope, mask))
           end
-          if capacity && !collated && rows.length >= capacity
-            next unless compare.call(entry, rows.first).negative?
-            if @query_memory
-              query_memory_add_row(owner, row, scope, mask)
-              query_memory_release(owner, query_memory_row_bytes(rows.first[0], scope, mask))
-            end
-            rows[0] = entry
-            sort_heap_down(rows, 0, compare)
-          else
-            query_memory_add_row(owner, row, scope, mask) if @query_memory
-            rows << entry
-            sort_heap_up(rows, rows.length - 1, compare) if capacity && !collated
-          end
-          ensure
-            scan_resume = @cost if @explain_profile_frames
-          end
+          rows[0] = entry
+          sort_heap_down(rows, 0, compare)
+        else
+          query_memory_add_row(owner, row, scope, mask) if @query_memory
+          rows << entry
+          sort_heap_up(rows, rows.length - 1, compare) if capacity && !collated
+        end
+        ensure
+          scan_resume = @cost if @explain_profile_frames
         end
       end
       if @explain_profile_frames

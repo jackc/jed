@@ -67,6 +67,25 @@ module JedNative
       charge(units)
     end
 
+    # A subquery, derived table, inline CTE body or set-operation arm runs on its
+    # own statement counter under the same ceiling. The session pays as it runs.
+    # The enclosing statement takes the total in one debit, for its next
+    # checkpoint to test (cost.md §6).
+    def nested_execution
+      outer, @cost = @cost, 0
+      yield
+    ensure
+      inner = @cost
+      inner = [inner, [@max_cost - outer, 0].max].min if @max_cost > 0
+      @cost = [outer + inner, MAX_COST].min
+    end
+
+    # The parts of a WITH each run under the full ceiling, so their running total
+    # is tested between them. A completed part already checked the session budget.
+    def guard_statement_total
+      cost_exhausted if @max_cost > 0 && @cost >= @max_cost
+    end
+
     def cost_exhausted
       if @max_cost > 0 && @cost >= @max_cost
         raise Error.new('54P01', "query exceeded the cost limit of #{@max_cost} (accrued #{@cost})")

@@ -113,18 +113,18 @@ module JedNative
       orders = stream_order_by(statement)
       return :blocking unless orders
       return :none if orders.empty?
-      secondary = %i[secondary secondary_interval].include?(candidate[:kind])
-      metadata = secondary ? stored[:native_secondary_metadata][candidate[:name]] : stored[:native_primary_metadata]
-      keys = secondary ? metadata[:expressions] : metadata[:columns].each_with_index.map { |column, i| Expression.new(kind: :column, type: metadata[:types][i], value: column) }
-      return :blocking if keys.empty? || secondary && orders.length > keys.length
-      directions = orders.take(keys.length).map { |order| order[:direction] == :desc }
-      return :blocking unless directions.uniq.length == 1
-      return :blocking if directions.first && (secondary || orders.length < keys.length)
-      return :blocking if secondary && metadata[:orders].any? { |descending, nulls_first| descending || nulls_first }
-      source = statement[:from].first
-      scope = scan_source_columns(stored, source)
-      projections = expand_stars(statement[:columns], scope)
-      valid = orders.take(keys.length).each_with_index.all? do |order, i|
+      scope = scan_source_columns(stored, statement[:from].first)
+      primary_scan_order(orders, stored, scope, expand_stars(statement[:columns], scope)) || :blocking
+    end
+
+    # The direction in which a primary-key scan yields +orders+, or nil: a
+    # reverse scan must cover the whole key, since ties sort forward (cost.md §3).
+    def primary_scan_order(orders, stored, scope, projections = [])
+      metadata = stored[:native_primary_metadata]
+      return nil if !metadata || metadata[:columns].empty? || !stored[:collation_skew].to_a.empty?
+      reverse = orders.first[:direction] == :desc
+      return nil if reverse && orders.length < metadata[:columns].length
+      orders.each_with_index do |order, i|
         node = order[:expr]
         if node[:kind] == :literal && node[:value].is_a?(Integer)
           node = projections[node[:value] - 1]&.dig(:expr)
@@ -132,10 +132,20 @@ module JedNative
           projection = projections.find { |entry| (entry[:alias] || expression_name(entry[:expr])) == node[:name] }
           node = projection[:expr] if projection
         end
-        next false unless node && metadata_expression?(node)
-        same_key_expression?(compile(node, scope), keys[i])
+        return nil unless node && metadata_expression?(node)
+        expression = compile(node, scope)
+        return nil unless expression.kind == :column
+        next if i >= metadata[:columns].length
+        return nil unless expression.value == metadata[:columns][i] && (order[:direction] == :desc) == reverse
       end
-      valid ? (directions.first ? :reverse : :forward) : :blocking
+      reverse ? :reverse : :forward
+    end
+
+    # One fully fixed index key holds its entries in primary-key order.
+    def fixed_index_key?(stored, access)
+      return false unless access[:kind] == :secondary && !access[:parts].empty?
+      access[:parts].length == stored[:native_secondary_metadata][access[:name]][:expressions].length &&
+        access[:parts].all? { |part| part[:point] }
     end
 
     private

@@ -63,7 +63,8 @@ module JedNative
         limit = plan_constant(plan_compile(statement[:limit], []))
         offset = statement[:offset] ? plan_constant(plan_compile(statement[:offset], [])) : 0
         if limit.is_a?(Integer) && offset.is_a?(Integer)
-          prefix = window_scan_prefix(statement.merge(limit: { kind: :literal, type: 'i64', value: limit }, offset: { kind: :literal, type: 'i64', value: offset }))
+          prefix = window_scan_prefix(statement.merge(limit: { kind: :literal, type: 'i64', value: limit }, offset: { kind: :literal, type: 'i64', value: offset }), stored, node.access)
+          prefix = nil unless prefix&.fetch(:count)
         end
       end
       if prefix
@@ -106,6 +107,11 @@ module JedNative
       node.phase = nil
       @explain_cte_references << { name: source[:name], alias: source[:alias], query: query, original: source[:native_body_query] || binding.query, node: node }
       node
+    end
+
+    def with_body(statement)
+      main = @explain_cte_main&.[](statement.object_id) if @explain_runtime_plans
+      main ? main[:statement] : super
     end
 
     def materialize_ctes(statement)

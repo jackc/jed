@@ -663,7 +663,7 @@ module JedNative
             orders = (aggregate.extra[:aggregate_order] || []).map { |argument, _| evaluate(argument, row) }
             charge_sort_keys(orders)
             if aggregate.extra[:distinct]
-              next if values.first.nil? && !aggregate.value.match?(/\A(?:array_agg|string_agg|json)/)
+              next if values.first.nil? && !distinct_keeps_null?(aggregate)
               charge_hash_key(values.first)
               next unless seen.insert([state[0], index, *values])
               charge_state_entry

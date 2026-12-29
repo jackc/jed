@@ -60,7 +60,7 @@ module JedNative
         query_memory_transfer(result, reordered) if @query_memory
         result = reordered
       end
-      [result, plan[:ordered] ? nil : predicate]
+      [result, plan[:ordered] ? nil : predicate, plan[:ordered]]
     end
 
     def base_join_plan(sources, joins, predicate, statement)

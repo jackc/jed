@@ -60,7 +60,7 @@ module JedNative
       when :initplan then initplan_value(expression)
       when :query_value
         charge_checked
-        relation = correlated(expression.extra[:scope], row) { select(expression.value) }
+        relation = correlated(expression.extra[:scope], row) { nested_execution { select(expression.value) } }
         begin
           query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
         ensure
@@ -99,7 +99,7 @@ module JedNative
                   end
         left = evaluate(expression.args.first, row, group)
         if data[:correlated]
-          query_relation = correlated(data[:scope], row) { select(expression.value) }
+          query_relation = correlated(data[:scope], row) { nested_execution { select(expression.value) } }
           choices = query_relation.rows
         end
         all = data[:quantifier] == 'all'
@@ -245,10 +245,10 @@ module JedNative
     end
 
     def hoisted_query(query)
-      return select(query) unless @subquery_hoists
+      return nested_execution { select(query) } unless @subquery_hoists
       entries = (@subquery_hoists[query] ||= {})
       scope = subquery_cte_scope(query)
-      entries[scope] ||= select(query)
+      entries[scope] ||= nested_execution { select(query) }
     end
 
     # The visible CTE bindings a subquery reads: its value changes only with them.

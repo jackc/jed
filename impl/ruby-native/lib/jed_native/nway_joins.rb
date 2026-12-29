@@ -33,7 +33,7 @@ module JedNative
       inverse = physical.each_with_index.to_h
       result = Relation.new(columns: plan[:scope], rows: relation.rows.map { |row| plan[:scope].each_index.map { |ordinal| row[inverse[ordinal]] } })
       query_memory_transfer(relation, result) if @query_memory
-      [result, plan[:ordered] ? nil : predicate]
+      [result, plan[:ordered] ? nil : predicate, plan[:ordered]]
     ensure
       bases&.each_value { |relation| query_memory_release(relation) } if @query_memory
     end

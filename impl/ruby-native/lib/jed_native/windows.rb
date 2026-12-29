@@ -52,33 +52,57 @@ module JedNative
       super
     end
 
-    def select(statement)
-      old_prefix = @window_scan_prefix
-      @window_scan_prefix = window_scan_prefix(statement)
-      super
-    ensure
-      @window_scan_prefix = old_prefix
-    end
-
-    def source_relation(source)
-      prefix = @window_scan_prefix
-      return super unless prefix && prefix[:source].equal?(source)
-      stored = table(source[:name])
-      # Eligibility proves that both window and output order match the complete
-      # primary key. Walk that order directly, retaining only the needed prefix.
-      # The page/payload block still covers the full bound; only row work stops.
-      debit(full_scan_pages(stored))
-      charge_scan_payload(stored)
+    # The filtered input of a window query whose ORDER BY its scan already
+    # yields, so no sort follows (window.md §5.2), and whether the window stage's
+    # output is still to be reversed. A LIMIT reads only the rows it needs when
+    # every window looks backward over that order.
+    def window_ordered_relation(statement, stored, scope, predicate)
+      return nil unless window_order_shape?(statement)
+      access = scan_access_plan(stored, predicate, statement)
+      order = window_access_order(statement, stored, access)
+      return nil unless order
+      wanted = window_prefix_rows(statement, stored, scope, order) if %i[full primary].include?(access[:kind])
+      # Window ties keep forward key order, so a full reverse scan is turned
+      # around only after the window stage.
+      reverse = order == :reverse
+      previous = [@native_stream_scan, @native_reverse_scan, @native_ordered_scan]
+      @native_stream_scan, @native_reverse_scan, @native_ordered_scan = true, reverse && !wanted.nil?, true
+      start = @cost
+      input = execute_scan_access(stored, predicate, access) || storage_stream_rows(stored, reverse: reverse && !wanted.nil?)
+      owner, mask = query_memory_owner, query_memory_mask(scope) if @query_memory
       rows = []
-      if prefix[:count].positive?
-        storage_scan_entries(stored, reverse: prefix[:descending]).each do |_, ordinal|
-          charge
-          rows << storage_row(stored, ordinal)
-          break if rows.length >= prefix[:count]
+      filter_work = 0
+      unless wanted == 0
+        input.each do |row|
+          if predicate
+            charge_checked
+            before = @cost
+            accepted = evaluate(predicate, row) == true
+            filter_work += @cost - before
+            next unless accepted
+          else
+            charge
+          end
+          query_memory_add_row(owner, row, scope, mask) if owner
+          rows << row
+          break if rows.length == wanted
         end
       end
-      columns = table_columns(stored, source[:alias] || source[:name])
-      Relation.new(columns: columns, rows: rows)
+      profile_accumulate(:scan, @cost - start - filter_work) if @explain_profile_frames
+      relation = Relation.new(columns: scope, rows: rows)
+      query_memory_attach(relation, owner, mask) if owner
+      [relation, reverse && wanted.nil?]
+    ensure
+      @native_stream_scan, @native_reverse_scan, @native_ordered_scan = previous if previous
+    end
+
+    # The scan prefix EXPLAIN prices for the same rule.
+    def window_scan_prefix(statement, stored, access)
+      return nil unless window_order_shape?(statement) && %i[full primary].include?(access[:kind])
+      order = window_access_order(statement, stored, access)
+      return nil unless order
+      wanted = window_prefix_rows(statement, stored, scan_source_columns(stored, statement[:from].first), order)
+      { count: wanted, descending: order == :reverse }
     end
 
     def evaluate(expr, row, group = nil)
@@ -164,39 +188,83 @@ module JedNative
 
     private
 
-    def window_scan_prefix(statement)
-      return nil unless statement[:kind] == :select && statement[:limit] && !statement[:distinct] && !statement[:where] && !statement[:with]
-      return nil unless (statement[:group_by] || []).empty? && (statement[:joins] || []).empty? && (statement[:from] || []).length == 1
-      source = statement[:from].first
-      return nil unless source[:kind] == :table && @tables.key?(source[:name]) && !source[:columns]
-      return nil if contains_aggregate?(statement[:columns]) || contains_aggregate?(statement[:windows])
-      key = @tables[source[:name]][:constraints].find { |constraint| constraint[:kind] == :primary_key }
-      return nil unless key
-      keys = key[:columns]
-      orders = statement[:order_by] || []
-      return nil unless orders.length == keys.length && orders.each_with_index.all? { |order, index| order[:expr][:kind] == :column && order[:expr][:name] == keys[index] }
-      descending = orders.first[:direction] == :desc
-      return nil unless orders.all? { |order| (order[:direction] == :desc) == descending }
+    # An ORDER BY key naming a select item that holds a window call computes that
+    # call again, as its own window (cost.md §3).
+    def separate_window_orders(orders, projections, columns)
+      orders.map do |order|
+        kind, index, = select_order_key(order, projections, columns, []) if order_names_output?(order[:expr], columns)
+        next order unless kind == :output && contains_window?(projections[index][:expr])
+        order.merge(expr: plan_copy_query(projections[index][:expr]))
+      end
+    end
+
+    # A sole unpartitioned row_number() over the query's own ORDER BY leaves its
+    # rows sorted, so the outer sort does no work (cost.md §3).
+    def row_number_order?(statement, orders, keys, columns)
       nodes = window_nodes(statement[:columns]) + window_nodes(statement[:order_by])
-      return nil if nodes.empty?
+      return false unless nodes.length == 1 && nodes.first[:name] == 'row_number'
       definitions = {}
       (statement[:windows] || {}).each { |name, spec| definitions[name] = resolve_window_spec(spec, definitions) }
-      nodes.each do |node|
-        return nil if window_candidates(node)
-        return nil if %w[lead percent_rank cume_dist ntile].include?(node[:name])
-        spec = resolve_window_spec(node[:over], definitions)
-        return nil unless spec[:partition_by].empty?
-        window_order = spec[:order_by]
-        return nil unless window_order.length == keys.length && window_order.each_with_index.all? do |order, index|
-          order[:expr][:kind] == :column && order[:expr][:name] == keys[index] && (order[:direction] == :desc) == descending
-        end
-        bound = spec[:frame]&.dig(:end)
-        return nil if bound && bound[:direction] == :following
+      spec = resolve_window_spec(nodes.first[:over], definitions)
+      return false unless spec[:partition_by].empty? && spec[:order_by].length == orders.length
+      spec[:order_by].each_with_index.all? do |order, i|
+        expression = compile(order[:expr], columns)
+        keys[i].kind == :column && expression.kind == :column && expression.value == keys[i].value &&
+          !expression.instance_variable_get(:@native_collation)&.table && !keys[i].instance_variable_get(:@native_collation)&.table &&
+          (order[:direction] == :desc) == (orders[i][:direction] == :desc) && order_nulls_first?(order) == order_nulls_first?(orders[i])
       end
-      limit = evaluate(compile(statement[:limit], []), [])
-      offset = statement[:offset] ? evaluate(compile(statement[:offset], []), []) : 0
-      return nil unless limit.is_a?(Integer) && offset.is_a?(Integer) && limit >= 0 && offset >= 0
-      { source: source, count: limit.zero? ? 0 : limit + offset, descending: descending }
+    end
+
+    def order_nulls_first?(order)
+      order[:nulls] ? order[:nulls] == :first : order[:direction] == :desc
+    end
+
+    def window_order_shape?(statement)
+      return false if statement[:kind] != :select || statement[:distinct_on] || (statement[:order_by] || []).empty? || statement[:having]
+      return false unless (statement[:group_by] || []).empty? && (statement[:joins] || []).empty? && (statement[:from] || []).length == 1
+      source = statement[:from].first
+      return false unless source[:kind] == :table && @tables.key?(source[:name]) && !@ctes.key?(source[:name])
+      windowed = [statement[:columns], statement[:order_by]]
+      contains_window?(windowed) && !contains_aggregate?(windowed + [statement[:windows]])
+    end
+
+    def window_access_order(statement, stored, access)
+      return nil if %i[gin gist].include?(access[:kind])
+      projections = expand_stars(statement[:columns], scan_source_columns(stored, statement[:from].first))
+      order = primary_scan_order(statement[:order_by], stored, scan_source_columns(stored, statement[:from].first), projections)
+      return order if %i[full primary primary_interval].include?(access[:kind])
+      order if order == :forward && fixed_index_key?(stored, access)
+    end
+
+    # OFFSET + LIMIT when a scan of that many rows decides them, else nil.
+    def window_prefix_rows(statement, stored, scope, order)
+      return nil if statement[:distinct] || !statement[:limit]
+      definitions = {}
+      (statement[:windows] || {}).each { |name, spec| definitions[name] = resolve_window_spec(spec, definitions) }
+      nodes = window_nodes(statement[:columns]) + window_nodes(statement[:order_by])
+      return nil unless nodes.all? { |node| window_reads_backward?(node, resolve_window_spec(node[:over], definitions), stored, scope, order) }
+      offset, limit = select_window_bounds(statement)
+      top_k_rows(limit, offset)
+    end
+
+    def window_reads_backward?(node, spec, stored, scope, order)
+      return false if window_candidates(node) || !spec[:partition_by].empty? || spec[:order_by].empty?
+      return false unless primary_scan_order(spec[:order_by], stored, scope) == order
+      case node[:name]
+      when 'row_number', 'rank', 'dense_rank' then return true
+      when 'percent_rank', 'cume_dist', 'ntile', 'lead' then return false
+      when 'lag'
+        shift = node[:args][1]
+        return true unless shift
+        return false unless metadata_expression?(shift)
+        shift = fold_constants(compile(shift, scope))
+        return shift.kind == :literal && (shift.value.nil? || !shift.value.negative?)
+      end
+      unique = spec[:order_by].length >= stored[:native_primary_metadata][:columns].length
+      frame = spec[:frame]
+      return unique unless frame
+      return frame[:mode] == :rows || unique if frame[:end][:kind] == :current_row
+      frame[:end][:direction] == :preceding
     end
 
     def validate_window_key(expression)

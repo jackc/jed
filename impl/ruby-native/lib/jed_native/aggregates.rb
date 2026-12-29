@@ -520,6 +520,13 @@ module JedNative
       ArrayValue.new(values, element_type: input.delete_suffix('[]'))
     end
 
+    # A strict DISTINCT transition never sees NULL, so NULL takes no state.
+    def distinct_keeps_null?(expression)
+      host = expression.extra[:host_aggregate]
+      return !(host.is_a?(TransitionAggregate) && host.step.strict) if host
+      expression.value.match?(/\A(?:array_agg|jsonb?_agg)/)
+    end
+
     def aggregate_inputs(expression, group)
       rows = []
       extra = expression.extra
@@ -538,7 +545,7 @@ module JedNative
         strict = name.end_with?('_strict')
       end
       seen = {} if distinct
-      keeps_null = distinct && name.match?(/\A(?:array_agg|string_agg|json)/)
+      keeps_null = distinct && distinct_keeps_null?(expression)
       argument_kernel = native_compiled_aggregate_arguments(expression)
       group.each_with_index do |row, ordinal|
         next if filter && evaluate(filter, row) != true

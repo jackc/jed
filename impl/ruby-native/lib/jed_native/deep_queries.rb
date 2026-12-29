@@ -47,10 +47,10 @@ module JedNative
         stack << stage
         current = body
       end
-      relation = select(current)
+      relation = nested_execution { select(current) }
       stack.reverse_each do |stage|
         source = stage[:from].first.merge(native_linear_relation: relation)
-        relation = select(stage.merge(from: [source]))
+        relation = nested_execution { select(stage.merge(from: [source])) }
       end
       relation
     ensure

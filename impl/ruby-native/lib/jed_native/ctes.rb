@@ -121,11 +121,12 @@ module JedNative
         if materialized
           definition_start = @cost
           if modifying
-            result = dispatch(body)
+            result = nested_execution { dispatch(body) }
             relation = Relation.new(columns: columns, rows: result.rows)
           else
-            relation = select(body)
+            relation = nested_execution { select(body) }
           end
+          guard_statement_total
           @ctes[cte[:name]] = CTEBinding.new(columns: columns, rows: relation.rows, side_effect: modifying && !body[:returning])
           explain_cte_definition(cte[:name], definition_start) if respond_to?(:explain_cte_definition)
         else
@@ -144,7 +145,7 @@ module JedNative
         previous_ctes, previous_outer = @ctes, @outer
         begin
           @ctes, @outer = binding.ctes.dup, binding.outer.dup
-          relation = select(body)
+          relation = nested_execution { select(body) }
         ensure
           @ctes, @outer = previous_ctes, previous_outer
         end
@@ -372,7 +373,8 @@ module JedNative
 
     def materialize_recursive_cte(cte)
       body = cte[:query]
-      relation = select(body[:left])
+      relation = nested_execution { select(body[:left]) }
+      guard_statement_total
       metadata = view_query_columns(body[:left], nil, @outer.flat_map(&:first))
       if cte[:columns] && cte[:columns].length > relation.columns.length
         raise Error.new('42P10', 'too many CTE column names')
@@ -418,7 +420,8 @@ module JedNative
       end
       until working.empty?
         @ctes[cte[:name]] = Relation.new(columns: recursive_scope, rows: working)
-        next_relation = select(recursive_query)
+        next_relation = nested_execution { select(recursive_query) }
+        guard_statement_total
         previous_working = working_owner
         working = next_relation.rows.filter_map do |row|
           own = row.first(columns.length).each_with_index.map { |value, index| cast_value(value, columns[index][:type], source_type: literal_columns[index] ? 'text' : nil) }
