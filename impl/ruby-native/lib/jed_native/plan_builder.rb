@@ -1,0 +1,724 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Resolves a query's syntax into plans. Every expression is compiled against
+  # the flat input row: the relations' columns in FROM order, with a USING
+  # pair's second column hidden from unqualified names.
+  module PlanBuilder
+    include QueryPlan
+    Relation = QueryPlan::Relation
+
+    ORDER_EXPRESSION = 1 << 40
+
+    def plan_query(statement, pushed = [])
+      return plan_with(statement) unless statement[:with].to_a.empty?
+
+      case statement[:kind]
+      when :select then plan_select(statement, pushed)
+      when :values
+        tail = !(statement[:order_by] || []).empty? || statement[:limit] || statement[:offset]
+        tail ? plan_select(values_select(statement), pushed) : plan_values(statement)
+      when :set_operation, :setop then plan_set(statement, pushed)
+      else raise Error.new('42601', 'statement has no query plan')
+      end
+    end
+
+    def values_select(statement)
+      body = statement.reject { |key, _| %i[order_by limit offset].include?(key) }
+      { kind: :select, from: [{ kind: :subquery, query: body, alias: '*VALUES*' }], joins: [], columns: [{ expr: { kind: :star } }],
+        order_by: statement[:order_by], limit: statement[:limit], offset: statement[:offset] }
+    end
+
+    def resolve(node, scope) = @engine.send(:plan_compile, node, scope)
+    def compile(node, scope) = fold(resolve(node, scope))
+    def compile_filter(node, scope) = order_conjuncts(compile(node, scope))
+    def fold(expression) = @engine.send(:fold_constants, expression)
+
+    # Evaluates cheap conjuncts first and correlated subqueries last, ties as
+    # written (planner.md §3.0).
+    def order_conjuncts(expression)
+      return expression unless expression && shape(expression).kind == :and
+
+      parts = conjuncts(expression)
+      keys = parts.each_with_index.map { |part, index| [correlated?(part) ? 1 : 0, operator_nodes(part), index] }
+      sorted = keys.sort
+      sorted == keys ? expression : conjunction(sorted.map { |_, _, index| parts[index] })
+    end
+
+    def correlated?(expression)
+      @engine.send(:expression_nodes, expression).any? { |node| node.extra.is_a?(Hash) && node.extra[:native_subplan] && node.extra[:correlated] }
+    end
+
+    def outer_columns = @engine.planning_outer.flat_map(&:first)
+    def query_columns(statement) = @engine.send(:query_metadata, statement, outer_columns)[:columns]
+
+    def plan_values(statement)
+      rows = statement[:rows].map { |row| row.map { |expression| resolve(expression, []) } }
+      ValuesPlan.new(statement: statement, rows: rows, columns: query_columns(statement))
+    end
+
+    def plan_set(statement, pushed)
+      columns = query_columns(statement)
+      left = plan_set_arm(statement[:left], pushed, columns)
+      right = plan_set_arm(statement[:right], pushed, columns)
+      limit, offset = row_counts(statement)
+      SetPlan.new(statement: statement, operation: statement[:op], all: !!statement[:all], left: left, right: right,
+                  columns: columns, order: statement[:order_by] || [], limit: limit, offset: offset)
+    end
+
+    # A pushed conjunct reads the set operation's columns; each arm gets its own.
+    def plan_set_arm(statement, pushed, columns)
+      return plan_query(statement) if pushed.empty?
+
+      plan_pushed_query(statement, shape_of(statement), pushed, columns.map { |column| column[:type] })
+    end
+
+    def shape_of(statement)
+      saved, @planning_shape = @planning_shape, true
+      plan_query(statement)
+    ensure
+      @planning_shape = saved
+    end
+
+    # The LIMIT and OFFSET a plan may rely on. nil when absent, NULL or unbound.
+    def row_counts(statement)
+      %i[limit offset].map do |clause|
+        next unless statement[clause]
+
+        value = constant(compile(statement[clause], []))&.value
+        value if value.is_a?(Integer)
+      end
+    end
+
+    # FROM ----------------------------------------------------------------
+
+    # The FROM list as one left-deep chain of [source, join kind, join].
+    def from_chain(statement)
+      chain = []
+      (statement[:from] || []).each_with_index do |source, index|
+        joins = (statement[:joins] || []).select { |join| (join[:from_index] || 0) == index }
+        if !index.zero? && joins.any? { |join| %i[right full].include?(join_kind(join[:kind])) }
+          source = { kind: :join_group, from: [source], joins: joins.map { |join| join.merge(from_index: 0) } }
+          joins = []
+        end
+        while source[:kind] == :join_group && !source[:alias]
+          break if joins.empty? && !index.zero? && source[:joins].any? { |join| %i[right full].include?(join_kind(join[:kind])) }
+
+          joins = source[:joins] + joins
+          source = source[:from].first
+        end
+        chain << [source, :cross, nil]
+        joins.each { |join| chain << [join[:relation], join_kind(join[:kind]), join] }
+      end
+      chain
+    end
+
+    def join_kind(kind) = kind.to_s.sub('_outer', '').to_sym
+
+    # Builds plan.relations and plan.joins; returns the scope columns and the
+    # slots `*` expands to.
+    def plan_from(plan, statement)
+      chain = from_chain(statement)
+      scope, star, segment_star, segment = [], [], [], 0
+      chain.each_with_index do |(source, kind, join), index|
+        sources = chain.first(index)
+        relation = plan_relation(source, scope, right_side: %i[right full].include?(kind), first: index.zero?)
+        relation.offset = scope.length
+        relation.nullable = %i[left full].include?(kind)
+        plan.relations.each { |prior| prior.nullable = true } if %i[right full].include?(kind)
+        plan.relations << relation
+        hidden = relation.columns.map { |column| column[:qualified_only] || column[:star_hidden] }
+        shown = relation.range.reject.with_index { |_, ordinal| hidden[ordinal] }
+        if join.nil?
+          star.concat(segment_star)
+          segment_star = shown
+          segment = relation.offset
+          scope += relation.columns
+          plan.joins << Join.new(:cross, nil) unless sources.empty?
+          next
+        end
+        names = using_names(join, scope, segment_star, relation)
+        scope += relation.columns
+        on = nil
+        if names.empty?
+          segment_star += shown
+          if join[:on]
+            visible = scope.each_with_index.map { |column, slot| slot < segment ? column.merge(name: nil, table: nil) : column }
+            on = simplify_join_equalities(compile_filter(join[:on], visible), scope)
+          end
+        else
+          segment_star, on = merge_using(names, scope, segment_star, shown, relation, kind)
+        end
+        plan.joins << Join.new(kind, on)
+      end
+      [scope, star + segment_star]
+    end
+
+    def using_names(join, scope, segment_star, relation)
+      return join[:using] if join[:using]
+      return [] unless join[:natural]
+
+      right = relation.columns.reject { |column| column[:qualified_only] }.map { |column| column[:name] }
+      segment_star.map { |slot| scope[slot][:name] } & right
+    end
+
+    def merge_using(names, scope, left_star, right_star, relation, kind)
+      raise Error.new('0A000', 'FULL JOIN with a merged (USING/NATURAL) condition is not supported yet') if kind == :full
+
+      pairs = names.map do |name|
+        left = left_star.find { |slot| scope[slot][:name] == name }
+        right = relation.offset + relation.columns.index { |column| column[:name] == name && !column[:qualified_only] }
+        [left, right]
+      end
+      condition = pairs.map { |left, right| { kind: :binary, op: '=', left: slot_node(left), right: slot_node(right) } }
+                       .reduce { |left, right| { kind: :binary, op: 'and', left: left, right: right } }
+      on = compile_filter(condition, scope)
+      pairs.each { |pair| hide = kind == :right ? pair[0] : pair[1]; scope[hide] = scope[hide].merge(qualified_only: true) }
+      merged = pairs.map { |left, right| kind == :right ? right : left }
+      [merged + (left_star - pairs.map(&:first)) + (right_star - pairs.map(&:last)), on]
+    end
+
+    def slot_node(slot) = { kind: :column, native_ordinal: slot }
+
+    # `scope` is the columns of the relations before it.
+    def plan_relation(source, scope, right_side:, first:)
+      common = source[:kind] == :table && !source[:database] ? @engine.planning_ctes[source[:name]] : nil
+      columns = relation_columns(source, scope)
+      name = source[:name]
+      base = { source: source, name: name, label: source[:alias] || name, columns: columns, offset: 0, lateral: false }
+      case source[:kind]
+      when :table
+        if common then plan_common_reference(source, common, base)
+        elsif @engine.send(:introspection_relation?, name)
+          Relation.new(**base, kind: :catalog, function: FunctionSource.new(name: name, arguments: [], scope: @engine.send(:introspection_scope, source[:database])))
+        elsif (view = @engine.send(:plain_view, name))
+          Relation.new(**base, kind: :derived, name: base[:label], **plan_body(view[:query], ctes: {}, outer: []))
+        else
+          stored = @engine.send(:table, name)
+          Relation.new(**base, kind: :table, name: stored[:local_name] || stored[:name], stored: stored)
+        end
+      when :subquery, :derived, :join_group
+        query = source[:query] || join_group_query(source)
+        lateral = !first && !right_side && @engine.send(:lateral_source_dependency?, source, scope)
+        outer = @engine.planning_outer
+        outer += [[scope.dup, []]] if lateral
+        Relation.new(**base, kind: :derived, name: source[:alias], lateral: lateral, **plan_body(query, ctes: @engine.planning_ctes, outer: outer))
+      else plan_function(source, scope, base, lateral: !first && !right_side)
+      end
+    end
+
+    def relation_columns(source, scope)
+      analyzer = ParameterBindings.new(@engine, nil)
+      ctes = @engine.planning_ctes.transform_values(&:columns)
+      @engine.send(:query_source_columns, source, ctes, outer_columns + scope, analyzer)
+    end
+
+    # A parenthesized join is the SELECT * of its chain, plus the columns only
+    # a qualified name reaches.
+    def join_group_query(source)
+      { kind: :select, from: source[:from], joins: source[:joins], columns: [{ expr: { kind: :star } }], native_join_group: true }
+    end
+
+    # A body is planned for its outputs first; plan_bodies plans it again with
+    # the conjuncts the reading query moves into it.
+    def plan_body(query, ctes:, outer:)
+      scope = { ctes: ctes, outer: outer }
+      { body: @engine.planning_scope(**scope) { shape_of(query) }, query: query, scope: scope }
+    end
+
+    def plan_function(source, scope, base, lateral:)
+      call = source[:expr] || source[:call] || source
+      lateral &&= @engine.send(:lateral_source_dependency?, source, scope)
+      outer = lateral ? @engine.planning_outer + [[scope, []]] : @engine.planning_outer
+      arguments, signature = @engine.planning_scope(outer: outer) do
+        nodes = call[:kind] == :json_table ? [call[:context], *(call[:passing] || []).map { |binding| binding[:expr] }] : call[:args] || []
+        compiled = nodes.map { |node| resolve(node, []) }
+        candidates = @engine.send(:set_candidates, call) if call[:name]
+        [compiled, candidates && @engine.send(:bind_host_signature, call, compiled, candidates)&.first]
+      end
+      name = call[:kind] == :json_table ? 'json_table' : call[:name]
+      Relation.new(**base, kind: :function, name: name, label: source[:alias] || name, lateral: lateral,
+                           function: FunctionSource.new(name: name, arguments: arguments, call: call, signature: signature))
+    end
+
+    # WITH ----------------------------------------------------------------
+
+    def plan_common_reference(source, binding, base)
+      table = @common_tables[binding]
+      relation = Relation.new(**base, kind: :cte, cte: table)
+      return relation unless table&.at_reference && !@planning_shape && !@expansion_off && !table.expanded
+
+      table.expanded = true
+      plan_body(table.query, ctes: binding.ctes, outer: []).each { |field, value| relation[field] = value }
+      relation
+    end
+
+    def plan_with(statement)
+      engine = @engine
+      main = statement.reject { |key, _| %i[with recursive].include?(key) }
+      engine.planning_scope(ctes: engine.planning_ctes.dup) do
+        tables = plan_common_tables(statement, main)
+        body = plan_statement(main)
+        settle_common_modes(tables)
+        WithPlan.new(statement: statement, tables: tables, body: body)
+      end
+    end
+
+    def settle_common_modes(tables)
+      tables.each do |table|
+        table.mode = if table.recursive || table.modifying then :materialize
+                     elsif table.expanded then :inline
+                     elsif !table.hint.nil? then table.hint ? :materialize : :inline
+                     else table.references >= 2 ? :materialize : :inline
+                     end
+        table.at_reference = false if table.mode == :materialize
+      end
+    end
+
+    def plan_common_tables(statement, main)
+      items = @engine.cte_planning_order(statement)
+      items.each_with_index.map do |item, index|
+        references = @engine.send(:cte_reference_count, main, item[:name]) +
+                     items.drop(index + 1).sum { |later| @engine.send(:cte_reference_count, later[:query], item[:name]) }
+        table = CommonTable.new(name: item[:name], query: item[:query], hint: item[:materialized], references: references)
+        plan_common_table(table, item, statement, main, items.length)
+        table
+      end
+    end
+
+    def plan_common_table(table, item, statement, main, count)
+      ctes = @engine.planning_ctes
+      visible = ctes.dup
+      if %i[insert update delete merge].include?(table.query[:kind])
+        table.modifying = true
+        table.plan = plan_statement(table.query)
+        table.columns = common_columns(table, item, query_columns(table.query))
+      elsif statement[:recursive] && @engine.send(:cte_reference_count, table.query, table.name).positive?
+        plan_recursive_table(table, item, visible)
+      else
+        metadata = @engine.send(:query_metadata, table.query, outer_columns)
+        candidate = table.references == 1 && table.hint != true && !metadata[:correlated]
+        table.plan = candidate ? without_expansion { plan_query(table.query) } : plan_query(table.query)
+        pull = !statement[:recursive] && count == 1 && table.hint == true && !metadata[:correlated] && single_reader_limit?(main, table)
+        table.at_reference = candidate || pull
+        table.columns = common_columns(table, item, metadata[:columns])
+      end
+      table.binding ||= CTEs::CTEBinding.new(columns: table.columns, rows: [], query: table.query, ctes: visible, outer: @engine.planning_outer)
+      @common_tables[table.binding] = table
+      ctes[table.name] = table.binding
+    end
+
+    def without_expansion
+      saved, @expansion_off = @expansion_off, true
+      yield
+    ensure
+      @expansion_off = saved
+    end
+
+    def common_columns(table, item, columns)
+      columns.each_with_index.map { |column, index| column.merge(table: table.name, name: item[:columns]&.[](index) || column[:name]) }
+    end
+
+    # The recursive term reads a population of zero; later readers see the seed.
+    def plan_recursive_table(table, item, visible)
+      body = table.query
+      table.plan = plan_query(body[:left])
+      seed = common_columns(table, item, query_columns(body[:left]))
+      added = @engine.send(:cte_search_cycle_columns, item, seed)
+      table.columns = seed + added
+      table.rows = 0
+      table.binding = CTEs::CTEBinding.new(columns: seed + added.map { |column| column.merge(star_hidden: true) }, rows: [], ctes: visible, outer: @engine.planning_outer)
+      @common_tables[table.binding] = table
+      table.recursive = @engine.planning_scope(ctes: visible.merge(table.name => table.binding)) { plan_query(body[:right]) }
+      table.rows = nil
+      table.binding = nil
+    end
+
+    # WITH x AS MATERIALIZED (...) SELECT ... FROM x LIMIT n reads only what it
+    # needs of a body that streams.
+    def single_reader_limit?(main, table)
+      body = table.plan
+      return false unless body.is_a?(SelectPlan) && !body.aggregate && body.relations.length == 1 && streaming_scan?(body)
+      return false unless main[:kind] == :select && main[:limit] && !main[:distinct] && main[:having].nil?
+      return false unless %i[order_by joins group_by].all? { |clause| (main[clause] || []).empty? } && main[:from]&.length == 1
+
+      source = main[:from].first
+      source[:kind] == :table && source[:name] == table.name && !source[:database] && @engine.send(:cte_reference_count, main, table.name) == 1
+    end
+
+    # SELECT --------------------------------------------------------------
+
+    def plan_select(statement, pushed = [])
+      plan = SelectPlan.new
+      plan.statement = statement
+      plan.relations, plan.joins = [], []
+      scope, star = plan_from(plan, statement)
+      frame = { statement: statement, scope: scope, star: star, aliases: output_names(statement, scope, star) }
+      plan_grouping(plan, frame)
+      plan_outputs(plan, frame)
+      plan.filter = statement[:where] && compile_filter(statement[:where], scope)
+      plan.filter = order_conjuncts(conjunction([plan.filter, *pushed])) unless pushed.empty?
+      plan_order(plan, frame)
+      finish_windows(plan, frame)
+      plan.order.each { |slot| slot.slot = plan.order_base + slot.slot - ORDER_EXPRESSION if slot.slot >= ORDER_EXPRESSION }
+      plan.limit, plan.offset = row_counts(statement)
+      plan.join_group = !!statement[:native_join_group]
+      prune_dependent_keys(plan, frame[:explicit_keys])
+      plan.touched = touched_columns(plan)
+      rewrite_plan_filters(plan)
+      return plan if @planning_shape
+
+      plan_bodies(plan)
+      plan.physical = Physical.new(plan.relations.length)
+      select_access_paths(plan)
+      plan
+    end
+
+    # A lone reader of a MATERIALIZED body leaves the body as it is.
+    def rewrite_plan_filters(plan)
+      relation = plan.relations.first if plan.relations.length == 1
+      return if relation&.kind == :cte && relation.body && relation.cte.hint
+
+      windowed = relation&.body.is_a?(SelectPlan) && !relation.body.windows.empty?
+      plan.filter = simplify_join_equalities(plan.filter, relation.columns) if plan.filter && windowed
+      rewrite_filters(plan)
+    end
+
+    # The select list with stars expanded to slots of the input row.
+    def output_names(statement, scope, star)
+      items = statement[:columns].flat_map do |item|
+        node = item[:expr]
+        next [item] unless node[:kind] == :star && !node[:table]
+        raise Error.new('42601', 'SELECT * requires a FROM relation') if scope.empty?
+
+        slots = star
+        slots += scope.each_index.select { |slot| scope[slot][:qualified_only] && !scope[slot][:star_hidden] } - star if statement[:native_join_group]
+        slots.map { |slot| { expr: slot_node(slot), alias: scope[slot][:name] } }
+      end
+      @engine.send(:expand_stars, items, scope).map { |item| { name: item[:alias] || @engine.send(:expression_name, item[:expr]), expr: item[:expr] } }
+    end
+
+    def plan_grouping(plan, frame)
+      statement, scope = frame[:statement], frame[:scope]
+      plan.aggregate = !(statement[:group_by] || []).empty? || !!statement[:having] || @engine.send(:local_aggregate?, [statement[:columns], statement[:windows]])
+      @engine.send(:validate_aggregate_scope, statement, scope, plan.aggregate)
+      plan.group_keys, plan.group_expressions, plan.group_sets = [], [], []
+      plan.aggregates, plan.groupings = [], []
+      frame[:keys] = []
+      return unless plan.aggregate
+
+      nodes = @engine.send(:resolve_group_nodes, statement.merge(columns: frame[:aliases].map { |item| { alias: item[:name], expr: item[:expr] } }), scope)
+      frame[:explicit_keys] = 0
+      written = (statement[:group_by] || []).length
+      plan.group_sets = @engine.send(:expand_grouping_sets, nodes).map do |set|
+        set.map do |node|
+          key = compile(node, scope)
+          position = frame[:keys].index { |prior| same?(prior, key) }
+          unless position
+            position = frame[:keys].length
+            frame[:keys] << key
+            slot = key.kind == :column ? key.value : plan.input_width + plan.group_expressions.length
+            plan.group_expressions << key unless key.kind == :column
+            plan.group_keys << slot
+          end
+          plan.group_keys[position]
+        end
+      end
+      explicit = nodes.first(written)
+      frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| compile(node, scope) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }.length
+    end
+
+    def plan_outputs(plan, frame)
+      scope, statement = frame[:scope], frame[:statement]
+      plan.windows, plan.window_keys = [], []
+      frame[:definitions] = {}
+      (statement[:windows] || {}).each { |name, spec| frame[:definitions][name] = @engine.send(:resolve_window_spec, spec, frame[:definitions]) }
+      frame[:rewritten] = {}.compare_by_identity
+      compiled = frame[:aliases].map { |item| compile(item[:expr], scope) }
+      plan.projections = compiled.map { |expression| lift(expression, plan, frame) }
+      plan.columns = frame[:aliases].each_with_index.map { |item, index| { name: item[:name], type: compiled[index].type } }
+      plan.having = statement[:having] && lift(compile_filter(statement[:having], scope), plan, frame)
+    end
+
+    # An expression of the select list as its own row holds it: grouping keys,
+    # aggregate calls and window calls become slots.
+    def lift(expression, plan, frame)
+      return expression.map { |item| lift(item, plan, frame) } if expression.is_a?(Array)
+      return expression unless expression.is_a?(Expression)
+      return frame[:rewritten][expression] if frame[:rewritten].key?(expression)
+
+      frame[:rewritten][expression] = lift_node(expression, plan, frame)
+    end
+
+    def lift_node(expression, plan, frame)
+      extra = expression.extra.is_a?(Hash) ? expression.extra : {}
+      if expression.kind == :call && extra[:over]
+        plan.windows << lift_window(expression, plan, frame)
+        return slot_expression(expression, ORDER_EXPRESSION + plan.windows.length - 1)
+      end
+      if plan.aggregate
+        position = frame[:keys].index { |key| same?(key, expression) } unless expression.kind == :literal
+        return slot_expression(expression, position) if position
+        if expression.kind == :call && Functions.aggregate?(expression.value) || extra[:host_aggregate]
+          plan.aggregates << expression
+          return slot_expression(expression, plan.group_keys.length + plan.aggregates.length - 1)
+        end
+        if expression.kind == :grouping
+          plan.groupings << expression.args.map { |argument| frame[:keys].index { |key| same?(key, argument) } }
+          return slot_expression(expression, 2 * ORDER_EXPRESSION + plan.groupings.length - 1)
+        end
+      end
+      return expression if expression.args.nil? || expression.args.empty?
+
+      args = expression.args.map { |argument| lift(argument, plan, frame) }
+      return expression if same_items?(args, expression.args)
+
+      copy = expression.dup
+      copy.instance_variables.each { |name| copy.instance_variable_set(name, expression.instance_variable_get(name)) }
+      copy.args = args
+      copy.extra = lift_metadata(expression.extra, plan, frame)
+      copy
+    end
+
+    # Metadata may repeat an operand; it is lifted once.
+    def lift_metadata(value, plan, frame)
+      case value
+      when Expression then frame[:rewritten].key?(value) ? frame[:rewritten][value] : value
+      when Array then value.map { |item| lift_metadata(item, plan, frame) }
+      when Hash then value.transform_values { |item| item.is_a?(Hash) ? item : lift_metadata(item, plan, frame) }
+      else value
+      end
+    end
+
+    def slot_expression(expression, slot)
+      result = Expression.new(kind: :column, type: expression.type, value: slot)
+      %i[@native_collation @record_fields].each do |name|
+        result.instance_variable_set(name, expression.instance_variable_get(name)) if expression.instance_variable_defined?(name)
+      end
+      result
+    end
+
+    def lift_window(expression, plan, frame)
+      spec = @engine.send(:resolve_window_spec, expression.extra[:over], frame[:definitions])
+      arguments = (expression.args || []).map { |argument| lift(argument, plan, frame) }
+      partition = spec[:partition_by].map { |node| window_slot(lift(compile(node, frame[:scope]), plan, frame), plan) }
+      order = spec[:order_by].map do |item|
+        key = lift(compile(item[:expr], frame[:scope]), plan, frame)
+        OrderSlot.new(window_slot(key, plan), descending?(item), nulls_first?(item), order_collation(key, item[:expr], frame[:scope]))
+      end
+      filter = expression.extra[:filter_expr] && lift(expression.extra[:filter_expr], plan, frame)
+      Window.new(call: expression, partition: partition, order: order, arguments: arguments, filter: filter, frame: spec[:frame])
+    end
+
+    def window_slot(expression, plan)
+      return expression.value if expression.kind == :column
+
+      plan.window_keys << expression
+      3 * ORDER_EXPRESSION + plan.window_keys.length - 1
+    end
+
+    # Window keys, window results and GROUPING masks get their slots once the
+    # widths before them are known.
+    def finish_windows(plan, _frame)
+      groupings = plan.group_keys.length + plan.aggregates.length
+      results = plan.window_base + plan.window_keys.length
+      place = lambda do |slot|
+        case slot / ORDER_EXPRESSION
+        when 1 then results + slot % ORDER_EXPRESSION
+        when 2 then groupings + slot % ORDER_EXPRESSION
+        when 3 then plan.window_base + slot % ORDER_EXPRESSION
+        else slot
+        end
+      end
+      seen = {}.compare_by_identity
+      expressions = plan.projections + plan.order_expressions + plan.window_keys + [plan.having].compact +
+                    plan.windows.flat_map { |window| window.arguments + [window.filter].compact }
+      expressions.each do |expression|
+        @engine.send(:expression_nodes, expression).each do |node|
+          next if node.kind != :column || seen.key?(node) || node.value < ORDER_EXPRESSION
+
+          seen[node] = true
+          node.value = place.call(node.value)
+        end
+      end
+      plan.windows.each do |window|
+        window.partition.map!(&place)
+        window.order.each { |slot| slot.slot = place.call(slot.slot) }
+      end
+    end
+
+    # ORDER BY ------------------------------------------------------------
+
+    def descending?(item) = !!(item[:descending] || item[:direction].to_s == 'desc' || item[:desc])
+
+    def nulls_first?(item)
+      case item[:nulls]&.to_s
+      when 'first' then true
+      when 'last' then false
+      else descending?(item)
+      end
+    end
+
+    # [syntax node, explicit collation] an ORDER BY or DISTINCT ON key names:
+    # an output column by position or name, or an expression over the input.
+    def order_target(node, frame)
+      collation = nil
+      while node[:kind] == :collate
+        collation ||= node[:name]
+        node = node[:expr]
+      end
+      if node[:kind] == :literal && node[:value].is_a?(Integer) && collation.nil?
+        raise Error.new('42P10', 'ORDER BY position is not in select list') unless node[:value].between?(1, frame[:aliases].length)
+
+        node = frame[:aliases][node[:value] - 1][:expr]
+      elsif node[:kind] == :column && !node[:table] && !node.key?(:native_ordinal) && collation.nil?
+        named = frame[:aliases].select { |item| item[:name] == node[:name] }
+        targets = named.map { |item| compile(item[:expr], frame[:scope]) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }
+        raise Error.new('42702', 'ORDER BY name is ambiguous') if targets.length > 1
+
+        node = named.first[:expr] unless named.empty?
+      end
+      return [node, collation] unless node[:kind] == :collate
+
+      [node[:expr], collation || node[:name]]
+    end
+
+    def plan_order(plan, frame)
+      plan.order, plan.order_expressions = [], []
+      items = (frame[:statement][:order_by] || []).map { |item| [order_target(item[:expr], frame), item] }
+      items, plan.distinct_on = distinct_on_order(items, frame) if frame[:statement][:distinct_on]
+      plan.distinct = !!frame[:statement][:distinct] && plan.distinct_on.nil?
+      items.each do |(node, collation), item|
+        expression = compile(node, frame[:scope])
+        lifted = lift(expression, plan, frame)
+        name = collation || order_collation(expression, node, frame[:scope])
+        slot = if expression.kind == :column
+          lifted.value
+        else
+          plan.order_expressions << lifted
+          ORDER_EXPRESSION + plan.order_expressions.length - 1
+        end
+        plan.order << OrderSlot.new(slot, descending?(item), nulls_first?(item), name == 'C' ? nil : name)
+      end
+    end
+
+    def order_collation(expression, _node, scope)
+      label = expression.instance_variable_get(:@native_collation)
+      name = label&.name
+      name ||= scope[expression.value][:collation] if expression.kind == :column && expression.value < scope.length
+      name == 'C' ? nil : name
+    end
+
+    # The effective sort keys of DISTINCT ON, and how many of them it groups by.
+    def distinct_on_order(items, frame)
+      identity = lambda do |(node, collation)|
+        [@engine.send(:aggregate_expression_key, compile(node, frame[:scope])), collation]
+      end
+      keys = frame[:statement][:distinct_on].map { |node| order_target(node, frame) }
+      identities = keys.map(&identity)
+      matched = {}
+      skipped = false
+      prefix = 0
+      mismatch = -> { raise Error.new('42P10', 'SELECT DISTINCT ON expressions must match initial ORDER BY expressions') }
+      items.each do |target, _|
+        hits = identities.each_index.select { |index| identities[index] == identity.call(target) }
+        hits.each { |index| matched[index] = true }
+        if hits.empty? then skipped = true
+        elsif skipped then mismatch.call
+        else prefix += 1
+        end
+      end
+      effective = items.dup
+      keys.each_with_index do |target, index|
+        next if matched[index] || identities.first(index).include?(identities[index])
+
+        mismatch.call if skipped
+        effective << [target, {}]
+        prefix += 1
+      end
+      [effective, prefix]
+    end
+
+    # Columns read --------------------------------------------------------
+
+    # Which columns of each relation the plan reads.
+    def touched_columns(plan)
+      width = plan.input_width
+      touched = Array.new(width, false)
+      read = ->(expression, *) { touch_expression(expression, touched, width) if expression }
+      read.call(plan.filter)
+      plan.joins.each { |join| read.call(join.on) }
+      if plan.aggregate
+        plan.group_keys.each { |slot| touched[slot] = true if slot < width }
+        plan.group_expressions.each(&read)
+        plan.aggregates.each do |call|
+          (call.args || []).each { |argument| read.call(argument) }
+          read.call(call.extra[:filter_expr])
+          (call.extra[:aggregate_order] || []).each { |argument, _| read.call(argument) }
+          (call.extra[:direct_args] || []).each { |argument| read.call(argument) } if call.extra[:direct_args].is_a?(Array)
+        end
+      else
+        (plan.projections + plan.order_expressions + plan.window_keys).each(&read)
+        plan.order.each { |slot| touched[slot.slot] = true if slot.slot < width }
+        plan.windows.each do |window|
+          (window.partition + window.order.map(&:slot)).each { |slot| touched[slot] = true if slot < width }
+          window.arguments.each(&read)
+          read.call(window.filter)
+        end
+      end
+      plan.relations.each do |relation|
+        relation.function&.arguments&.each { |argument| touch_outer(argument, 0, touched, width) }
+        touch_plan(relation.body, 0, touched, width) if relation.lateral && relation.body
+      end
+      plan.relations.map { |relation| touched[relation.range] }
+    end
+
+    def touch_expression(expression, touched, width)
+      @engine.send(:expression_nodes, expression).each do |node|
+        touched[node.value] = true if node.kind == :column && node.value < width
+        touch_subplan(node, 0, touched, width)
+      end
+    end
+
+    # A correlated subquery reads this row as its outer level `depth`.
+    def touch_subplan(node, depth, touched, width)
+      body = node.extra.is_a?(Hash) && node.extra[:native_subplan]
+      touch_plan(body, depth, touched, width) if body
+    end
+
+    def touch_outer(expression, depth, touched, width)
+      @engine.send(:expression_nodes, expression).each do |node|
+        touched[node.value[1]] = true if node.kind == :outer && node.value[0] == depth && node.value[1] < width
+        touch_subplan(node, depth + 1, touched, width)
+      end
+    end
+
+    def touch_plan(plan, depth, touched, width)
+      plan_expressions(plan).each { |expression| touch_outer(expression, depth, touched, width) }
+      child_plans(plan).each { |child, levels| touch_plan(child, depth + levels, touched, width) }
+    end
+
+    # Every expression a plan evaluates itself.
+    def plan_expressions(plan)
+      case plan
+      when SelectPlan
+        [plan.filter, plan.having, *plan.joins.map(&:on), *plan.group_expressions, *plan.projections, *plan.order_expressions,
+         *plan.window_keys, *plan.windows.flat_map { |window| [*window.arguments, window.filter] },
+         *plan.aggregates.flat_map { |call| [*call.args, call.extra[:filter_expr], *(call.extra[:aggregate_order] || []).map(&:first)] },
+         *plan.relations.flat_map { |relation| relation.function&.arguments || [] }].grep(Expression)
+      when ValuesPlan then plan.rows.flatten
+      else []
+      end
+    end
+
+    # The plans under a plan, with the outer levels each adds.
+    def child_plans(plan)
+      case plan
+      when SelectPlan then plan.relations.filter_map { |relation| [relation.body, relation.lateral ? 1 : 0] if relation.body }
+      when SetPlan then [[plan.left, 0], [plan.right, 0]]
+      when WithPlan then plan.tables.filter_map { |table| [table.plan, 0] if table.plan } + [[plan.body, 0]]
+      else []
+      end
+    end
+  end
+end

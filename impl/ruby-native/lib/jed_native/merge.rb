@@ -460,60 +460,21 @@ module JedNative
         plan
       end
       return_scope, return_exprs, return_columns = merge_returning(statement, t, label, source_label, source_scope)
-      filter = view_context && view_context[:filter] && compile_filter(view_context[:filter], target_scope)
-      touched = merge_touched(width, on, clauses, return_exprs, source_width, statement[:origin])
-      access = correlated(source_scope, Array.new(source_width)) { scan_access_plan(t, probe, statement) }
-      prepared = { t: t, label: label, source_scope: source_scope, query: query, width: width, source_width: source_width,
-                   origin: statement[:origin], on: on, probe: probe, clauses: clauses, filter: filter, touched: touched, access: access,
-                   return_scope: return_scope, return_exprs: return_exprs, return_columns: return_columns,
-                   by_source: clauses.any? { |clause| clause[:match] == :by_source } }
-      keys = access[:kind] == :full && hash_join_keys(on, width, costed: true)
-      prepared[:hash] = keys if keys && merge_hash_estimate(prepared, keys, statement)
-      prepared
+      view_filter = view_context && view_context[:filter]
+      filter = view_filter && compile_filter(view_filter, target_scope)
+      { t: t, label: label, condition: statement[:on], view_filter: view_filter, source_scope: source_scope, query: query, width: width,
+        source_width: source_width, on: on, probe: probe, clauses: clauses, filter: filter,
+        touched: merge_touched(width, on, clauses, return_exprs, source_width, statement[:origin]), origin: statement[:origin],
+        return_scope: return_scope, return_exprs: return_exprs, return_columns: return_columns,
+        by_source: clauses.any? { |clause| clause[:match] == :by_source } }
     end
 
-    # estimator.md §9.4: the two loop estimates over the same source plan.
-    def merge_loop_estimates(prepared, source, statement)
-      t, access = prepared[:t], prepared[:access]
-      rows = source.rows
-      saturate = ->(value) { [value, QueryPlans::MAX_ESTIMATE].min }
-      nested = saturate.call(source.cost + rows * access[:pipeline_cost])
-      keys = prepared[:hash] || (access[:kind] == :full && hash_join_keys(prepared[:on], prepared[:width], costed: true))
-      return [nested, nil] unless keys
-      full = estimate_scan_candidate(t, nil, { kind: :full, terms: [] }, statement)
-      bytes = keys.sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }
-      matches = saturate.call(rows * access[:output_rows])
-      hashed = saturate.call(source.cost + full[:scan_cost] + full[:scan_rows] * bytes + rows * bytes +
-                             matches * (4 * keys.length + bytes) + hash_join_operator_count(prepared[:on]) * matches)
-      [nested, hashed]
-    end
-
-    def merge_hash_estimate(prepared, keys, statement)
-      source = merge_source_plan(prepared[:query])
-      return false unless source
-      nested, hashed = merge_loop_estimates(prepared.merge(hash: keys), source, statement)
-      hashed < nested
-    end
-
-    # Plan the source query without running it; plain execution needs its
-    # estimate only to choose the matching loop's form. Planning is unmetered.
-    MERGE_PLAN_STATE = %i[@explain_options @explain_plans @explain_runtime_plans @explain_rewritten_from @explain_group_components
-                          @explain_join_plans @explain_nway_plans @explain_cte_references @explain_cte_definitions @explain_cte_main
-                          @cost].freeze
-
-    def merge_source_plan(query)
-      saved = MERGE_PLAN_STATE.map { |name| instance_variable_get(name) }
-      session_total = @session_cost.total
-      @explain_options ||= { verbose: false, costs: true, analyze: false }
-      @explain_plans, @explain_runtime_plans = {}, nil
-      @explain_rewritten_from, @explain_group_components, @explain_join_plans, @explain_nway_plans = {}, {}, {}, {}
-      @explain_cte_references, @explain_cte_definitions, @explain_cte_main = [], {}, {}
-      build_query_plan(plan_copy_query(query))
-    rescue Error
-      nil
-    ensure
-      MERGE_PLAN_STATE.each_with_index { |name, index| instance_variable_set(name, saved[index]) }
-      @session_cost.total = session_total
+    # The matching loop's hash keys as [target column, source column, type],
+    # or nil to probe the target once per source row.
+    def merge_hash_choice(prepared)
+      planner = QueryPlanner.new(self, @params)
+      keys = with_planner(planner) { planner.plan_merge_loop(prepared).hash_keys }
+      keys&.map { |key| [key.right, key.left, key.type] }
     end
 
     def merge_hash_build(t, rows, keys)
@@ -576,7 +537,7 @@ module JedNative
         plan_action.call(choose.call(:matched, context), row, context, source_row)
         true
       end
-      if (keys = prepared[:hash])
+      if (keys = merge_hash_choice(prepared))
         mark = @cost
         target_rows = merge_target_rows(t, nil).map { |row| charge; row }
         probe_cost = @cost - mark
@@ -764,52 +725,18 @@ module JedNative
       result
     end
 
-    # EXPLAIN MERGE (explain.md §5, estimator.md §9.4): the Merge root over
-    # the matching loop and, with NOT MATCHED BY SOURCE, the full target scan.
+    # The plan tree EXPLAIN ANALYZE MERGE attributes its costs to.
     def plan_merge(original)
-      statement, view_context = merge_target_statement(original)
-      prepared = merge_prepare(statement, view_context)
-      t, access, on = prepared.values_at(:t, :access, :on)
-      source = build_query_plan(prepared[:query])
-      rows = source.rows
-      saturate = ->(value) { [value, QueryPlans::MAX_ESTIMATE].min }
-      touched = prepared[:touched].empty? ? '' : "; touched=#{prepared[:touched].length}"
-      conjuncts = @explain_options[:verbose] ? "on=#{plan_expression(on)}" : "on:conjuncts=#{conjunctions(on).length}"
-      nested, hashed = merge_loop_estimates(prepared, source, statement)
-      if (keys = prepared[:hash])
-        full = estimate_scan_candidate(t, nil, { kind: :full, terms: [] }, statement)
-        scan = plan_scan(t, nil, statement, full)
-        scan.detail += touched
-        loop = plan_node('Hash Join', "left; keys=#{keys.length}; #{conjuncts}", saturate.call(rows * access[:output_rows]), hashed, [source, scan])
-      else
-        scan = correlated(prepared[:source_scope], Array.new(prepared[:source_width])) { plan_scan(t, prepared[:probe], statement, access) }
-        scan.detail = scan.detail.gsub(/outer\([^)]*\)/, 'outer') + touched
-        scan.rows = saturate.call(scan.rows * rows)
-        scan.cost = saturate.call(scan.cost * rows)
-        loop = plan_node('Nested Loop', "left; #{conjuncts}", saturate.call(rows * access[:output_rows]), nested, [source, scan])
-      end
-      scan.phase = nil
-      children = [loop]
-      profile = { query: prepared[:query], loop: loop, probe: scan }
-      if prepared[:by_source]
-        filter = prepared[:filter]
-        full = estimate_scan_candidate(t, filter, scan_access_plan(t, filter, statement), statement)
-        tail = plan_scan(t, filter, statement, full)
-        tail.detail += touched
-        tail.phase = nil
-        profile[:scan] = tail
-        if filter
-          detail = @explain_options[:verbose] ? "filter=#{plan_expression(filter)}" : "conjuncts=#{conjunctions(filter).length}"
-          tail = plan_node('Filter', detail, [tail.rows, estimate_predicate(t[:rows].length, filter)].min, saturate.call(tail.cost + tail.rows * expression_work(filter)), [tail])
-          profile[:filter] = tail
-        end
-        children << tail
-      end
-      by_source = children[1]
-      root = plan_node("#{(original[:origin] || :merge).to_s.capitalize} #{t[:local_name] || t[:name]}",
-                       original[:origin] ? 'joined' : "when=#{original[:clauses].length}",
-                       saturate.call(rows + (by_source ? by_source.rows : 0)), saturate.call(loop.cost + (by_source ? by_source.cost : 0)), children)
+      planner = QueryPlanner.new(self, @params)
+      plan, lines = planner.explain(original, verbose: @explain_options[:verbose])
+      root = plan_node_tree(lines)
+      loop, tail = root.children
+      source = plan.source.statement
+      loop.children[0] = build_query_plan(source)
       plan_nodes(root).each { |node| node.actual ||= 0 }
+      profile = { query: source, loop: loop, probe: loop.children[1] }
+      profile[:scan] = tail && (tail.children.first || tail)
+      profile[:filter] = tail if tail && !tail.children.empty?
       root.instance_variable_set(:@native_merge_profile, profile)
       root
     end

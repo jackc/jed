@@ -132,6 +132,7 @@ module JedNative
       @native_binding_types, @native_binding_active = binding.types, true
       @explain_options = statement
       @explain_plans = {}
+      return explain_result(statement, planned_rows(statement, inner)) unless statement[:analyze]
       before_cost, before_lifetime = @cost, @session_cost.total
       root = build_query_plan(inner)
       # Compilation is unmetered metadata work, including static validation.
@@ -152,8 +153,49 @@ module JedNative
         analyzed.lane = root.lane
         @cost = before_cost
       end
+      adopt_plan_estimates(root, inner, statement)
+      analyzed.rows, analyzed.cost = root.rows, root.cost if analyzed
       rows = []
       render_plan(analyzed || root, 0, rows, statement)
+      explain_result(statement, rows)
+    ensure
+      @native_binding_types, @native_binding_active = old_types, old_active
+      @explain_options = @explain_plans = @explain_runtime_plans = @explain_profile_frames = nil
+    end
+
+    def planned_rows(statement, inner)
+      planner = QueryPlanner.new(self, @params)
+      plan, lines = planner.explain(inner, verbose: !!statement[:verbose])
+      lane = planner.lane(inner, plan)
+      lines.map do |line|
+        row = [line.depth, line.node, line.detail]
+        row << line.estimate.rows << line.estimate.cost if statement[:costs]
+        row << lane if statement[:lane]
+        row
+      end
+    end
+
+    # The selected plan's estimates, when execution ran that plan.
+    def adopt_plan_estimates(root, inner, statement)
+      _, lines = QueryPlanner.new(self, @params).explain(inner, verbose: !!statement[:verbose])
+      ran = plan_nodes(root)
+      return unless ran.length == lines.length && ran.zip(lines).all? { |node, line| node.label == line.node && [node.detail, '-'].include?(line.detail) }
+
+      ran.zip(lines) { |node, line| node.rows, node.cost = line.estimate.rows, line.estimate.cost }
+    end
+
+    def plan_node_tree(lines)
+      open = []
+      lines.each do |line|
+        node = plan_node(line.node, line.detail, line.estimate.rows, line.estimate.cost)
+        open = open.first(line.depth)
+        open.last&.children&.push(node)
+        open << node
+      end
+      open.first
+    end
+
+    def explain_result(statement, rows)
       # Rendering is already complete. Its outcome meter records rows without
       # another execution checkpoint; a ceiling is checked when work starts.
       @cost = [MAX_ESTIMATE, @cost + rows.length].min
@@ -172,9 +214,6 @@ module JedNative
         types << 'text'
       end
       Result.new(columns: columns, column_types: types, rows: rows)
-    ensure
-      @native_binding_types, @native_binding_active = old_types, old_active
-      @explain_options = @explain_plans = @explain_runtime_plans = @explain_profile_frames = nil
     end
 
     def plan_node(label, detail, rows, cost, children = [], phase = nil)
@@ -520,7 +559,7 @@ module JedNative
       when :width_bucket_array then "width_bucket(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
       when :datetime_format, :number_format then "to_char(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
       when :array then "array[#{args.map { |argument| plan_expression(argument) }.join(', ')}]"
-      when :row then "row(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
+      when :row, :composite_construct then "row(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
       when :star then '*'
       when :case
         operand, branches, fallback = args

@@ -12,11 +12,11 @@ module JedNative
         end
         add.call('band_or_null', %w[band64 i64], strict: false) { |v, q| !v || !q || v.int.div(10) == q }
         add.call('band_volatile', %w[i64 band64], volatility: :volatile) { |q, v| v.int.div(10) == q }
-        add.call('band_lt', %w[band64 band64]) { |a, b| a.int < b.int }
+        add.call('band_lt', %w[band64 band64], traps: false) { |a, b| a.int < b.int }
         distance = ->(a, b) { (a.int.to_f - b.int.to_f).abs }
-        add.call('band_near', %w[band64 band64 f64]) { |a, b, r| distance.call(a, b) <= r }
-        add.call('band_distance', %w[band64 band64], 'f64', &distance)
-        add.call('band_nullable_distance', %w[band64 band64], 'f64') { |a, b| distance.call(a, b) unless a.int.zero? || b.int.zero? }
+        add.call('band_near', %w[band64 band64 f64], traps: false) { |a, b, r| distance.call(a, b) <= r }
+        add.call('band_distance', %w[band64 band64], 'f64', traps: false, &distance)
+        add.call('band_nullable_distance', %w[band64 band64], 'f64', traps: false) { |a, b| distance.call(a, b) unless a.int.zero? || b.int.zero? }
         env = env.register_operator('~#', 'band_or_null', 'band64', 'i64')
         env = env.register_operator('~%', 'band_volatile', 'i64', 'band64', commutator: '~=')
         env = env.register_operator('<^>', 'band_distance', 'band64', 'band64', commutator: '<^>')

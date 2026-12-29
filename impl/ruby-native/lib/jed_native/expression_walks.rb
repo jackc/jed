@@ -94,6 +94,7 @@ module JedNative
         (left_type.equal?(right_type) || left_type == right_type) &&
         (left_value.equal?(right_value) || left_value == right_value)
       return false if left_kind == :cast && left.extra&.dig(:type_mod) != right.extra&.dig(:type_mod)
+      return false if left_kind == :host_call && left.extra&.dig(:operator) != right.extra&.dig(:operator)
 
       a = left.args || EMPTY_ARGS
       b = right.args || EMPTY_ARGS

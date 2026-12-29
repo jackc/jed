@@ -1,0 +1,87 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Plans one statement. The memo tables live as long as the planner: an
+  # expression's shape, a parameter's value and a table's facts do not change
+  # while a statement is planned.
+  class QueryPlanner
+    include PlanFacts
+    include PlanSelectivity
+    include PlanGinTerms
+    include PlanAccessPaths
+    include PlanScanEstimates
+    include PlanCardinality
+    include PlanJoinEstimates
+    include PlanPipelineEstimates
+    include PlanOrder
+    include PlanExistence
+    include PlanSelection
+    include PlanJoinSearch
+    include PlanRewrite
+    include PlanBuilder
+    include PlanMutations
+    include PlanRender
+
+    # `params` are the bound values, empty for a plan that does not know them.
+    def initialize(engine, params = [], replay: nil)
+      @engine = engine
+      @params = params
+      @replay = replay
+      @shapes = {}.compare_by_identity
+      @bound_literals = {}.compare_by_identity
+      @localized = {}
+      @readable_intervals = {}.compare_by_identity
+      @gin_term_columns = {}.compare_by_identity
+      @gin_term_tables = {}
+      @common_tables = {}.compare_by_identity
+      @plan_tables = {}.compare_by_identity
+      @existence_joins = {}.compare_by_identity
+      @outer_reads = {}.compare_by_identity
+      @subqueries = {}
+    end
+
+    def plan(statement)
+      @engine.with_planner(self) { plan_statement(statement) }
+    end
+
+    def explain(statement, verbose: false)
+      @engine.with_planner(self) { super }
+    end
+
+    # The plan of a subquery in an expression over `columns`.
+    def plan_subquery(query, columns)
+      @subqueries[[query.object_id, @planning_shape, @expansion_off]] ||=
+        @engine.planning_scope(outer: @engine.planning_outer + [[columns, []]]) { plan_query(query) }
+    end
+  end
+
+  # What the planner needs of the engine's name scopes.
+  module PlanningScope
+    def planning_ctes = @ctes
+    def planning_outer = @outer
+
+    def planning_scope(ctes: @ctes, outer: @outer)
+      saved_ctes, saved_outer = @ctes, @outer
+      @ctes, @outer = ctes, outer
+      yield
+    ensure
+      @ctes, @outer = saved_ctes, saved_outer
+    end
+
+    # Expressions compile with their subqueries planned, not run, and charge
+    # nothing.
+    def with_planner(planner)
+      saved = [@query_planner, @native_subquery_plan_frame, @cost, @session_cost.total]
+      @query_planner = planner
+      @native_subquery_plan_frame = {}
+      yield
+    ensure
+      @query_planner, @native_subquery_plan_frame, @cost, @session_cost.total = saved
+    end
+
+    def plan_subquery_body(site, query, columns, correlated)
+      @query_planner ? @query_planner.plan_subquery(query, columns) : super
+    end
+  end
+  Engine.prepend(PlanningScope)
+end
