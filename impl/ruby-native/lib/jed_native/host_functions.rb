@@ -8,7 +8,7 @@ module JedNative
       @engine, @volatility = engine, volatility
     end
 
-    def charge = @engine.charge
+    def charge = @engine.charge_checked
 
     def reserve(bytes)
       raise Error.new('22023', 'invalid reservation') if bytes.negative?
@@ -256,7 +256,7 @@ module JedNative
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :host_call
       function = expression.value
-      charge(function.cost)
+      charge_checked(function.cost)
       value = @host_batch_stack ? host_batch_outcome(expression, row) : HostBatches::MISSING_OUTCOME
       if value.equal?(HostBatches::MISSING_OUTCOME)
         if expression.args.length == 1
@@ -265,7 +265,7 @@ module JedNative
             domain_check(argument, function.definition[:args].first)
           end
           return nil if function.strict && argument.nil?
-          charge(function.size_cost * argument.bytesize) if function.size_cost.positive? && argument
+          charge_checked(function.size_cost * argument.bytesize) if function.size_cost.positive? && argument
           value = function.call_one(argument)
         else
           values = expression.args.map { |argument| evaluate(argument, row, group) }
@@ -275,7 +275,7 @@ module JedNative
             end
           end
           return nil if function.strict && values.any?(&:nil?)
-          charge(function.size_cost * values.compact.sum(&:bytesize)) if function.size_cost.positive?
+          charge_checked(function.size_cost * values.compact.sum(&:bytesize)) if function.size_cost.positive?
           value = function.call(values)
         end
       end

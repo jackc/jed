@@ -8,10 +8,11 @@ module JedNative
   Relation = Struct.new(:columns, :rows, keyword_init: true)
 
   class Engine
+    include Meter
+
     attr_reader :tables, :cost, :max_scalar_bytes
     attr_accessor :max_cost
     attr_accessor :lifetime_max_cost
-    attr_reader :lifetime_cost
     def max_scalar_bytes=(amount)
       @max_scalar_bytes = amount.positive? ? amount : 64 * 1024 * 1024
     end
@@ -22,7 +23,7 @@ module JedNative
       @tables, @views, @types, @sequences = {}, {}, {}, {}
       @cost, @max_cost, @max_scalar_bytes = 0, max_cost, max_scalar_bytes
       self.max_scalar_bytes = max_scalar_bytes
-      @lifetime_cost, @lifetime_max_cost = 0, lifetime_max_cost
+      @session_cost, @lifetime_max_cost = Meter::SessionCost.new(0), lifetime_max_cost
       @params, @ctes, @outer = [], {}, []
       @transaction, @failed, @dirty = nil, false, false
       @savepoints = []
@@ -31,9 +32,7 @@ module JedNative
 
     def run(statement, params = [])
       raise Error.new('55000', 'database is closed') if @closed
-      if @lifetime_max_cost.positive? && @lifetime_cost >= @lifetime_max_cost
-        raise Error.new('54P02', 'session cost limit exceeded')
-      end
+      cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
       @cost, @scalar_bytes, @params = 0, 0, params
       @statement_clock, @uuid_counter = nil, 0
       @foreign_key_checks = {}
@@ -74,13 +73,6 @@ module JedNative
         @failed = true if @transaction
         raise
       end
-    end
-
-    def charge(amount = 1)
-      @cost += amount
-      @lifetime_cost += amount
-      raise Error.new('54P01', 'statement cost limit exceeded') if @max_cost.positive? && @cost >= @max_cost
-      raise Error.new('54P02', 'session cost limit exceeded') if @lifetime_max_cost.positive? && @lifetime_cost >= @lifetime_max_cost
     end
 
     def consume_scalar_bytes(amount)
@@ -303,7 +295,8 @@ module JedNative
         raise Error.new('42P07', 'index exists')
       end
       raise Error.new('0A000', 'only btree indexes are implemented') if stmt[:method] && stmt[:method] != 'btree'
-      charge(full_scan_pages(t) + t[:rows].length) unless t[:rows].empty?
+      debit(full_scan_pages(t))
+      charge_each(t[:rows].length)
       scope = table_columns(t)
       (stmt[:elements] || []).each { |element| validate_index_expression(element[:expr], scope) }
       if stmt[:where]
@@ -512,9 +505,9 @@ module JedNative
         [i, compile(a[:expr], cols)]
       end
       changed, changes = [], []
-      charge unless t[:rows].empty?
+      debit unless t[:rows].empty?
       rows = t[:rows].map do |row|
-        charge
+        charge_checked
         next row unless predicate.nil? || evaluate(predicate, row) == true
         new_row = row.dup
         assignments.each { |i, expr| new_row[i] = assign(evaluate(expr, row), t[:columns][i], expr) }
@@ -535,9 +528,9 @@ module JedNative
       cols = table_columns(t, stmt[:alias] || t[:name])
       predicate = compile_filter(stmt[:where], cols)
       deleted, kept, kept_ids = [], [], []
-      charge unless t[:rows].empty?
+      debit unless t[:rows].empty?
       t[:rows].each_with_index do |row, index|
-        charge
+        charge_checked
         if predicate.nil? || evaluate(predicate, row) == true
           deleted << row
         else
@@ -638,7 +631,7 @@ module JedNative
       sequence = @sequences[name] || raise(Error.new('42P01', "sequence #{name} does not exist"))
       case operation.to_s
       when 'nextval'
-        charge
+        charge_checked
         sequence[:value] += sequence[:increment] if sequence[:called]
         sequence[:called] = true
         @last_sequence = name
@@ -719,7 +712,7 @@ module JedNative
           predicate = compile_filter(stmt[:where], scope)
           scan = primary_scan(stored, predicate)
           if scan
-            charge(scan.length)
+            charge_each(scan.length)
             rel = Relation.new(columns: scope, rows: scan)
             query_memory_relation(rel, mask: query_memory_mask(scope)) if @query_memory
           else
@@ -881,12 +874,9 @@ module JedNative
         cursor_rows = cursor_output(columns) if cursor_output?
         if defer_projection
           host_batch_rows(results, compiled, row_at: ->(entry) { entry[1] }).each do |entry|
-            charge(0)
-            @cost += 1
-            @lifetime_cost += 1
-            @cursor_session.engine.instance_variable_set(:@lifetime_cost, @lifetime_cost) if @cursor_session
+            charge
             entry[0] = compiled.each_with_index.map do |expression, index|
-              charge(0)
+              guard
               evaluate(expression, entry[1], entry[2])
             end
             query_memory_add_row(output_owner, entry[0], columns) if output_owner
@@ -901,18 +891,7 @@ module JedNative
         elsif !cursor_rows && !defer_projection
           # The output checkpoint precedes each row's accrual. There is no
           # trailing guard after the final produced row (cost.md §6).
-          if @max_cost.positive? || @lifetime_max_cost.positive?
-            results.length.times do
-              charge(0)
-              @cost += 1
-              @lifetime_cost += 1
-              @cursor_session.engine.instance_variable_set(:@lifetime_cost, @lifetime_cost) if @cursor_session
-            end
-          else
-            @cost += results.length
-            @lifetime_cost += results.length
-            @cursor_session.engine.instance_variable_set(:@lifetime_cost, @lifetime_cost) if @cursor_session
-          end
+          charge_each(results.length)
         end
         profile_checkpoint(:root) if @explain_profile_frames
         result = Relation.new(columns: columns, rows: cursor_rows || results.map(&:first))
@@ -999,7 +978,7 @@ module JedNative
         name = source[:name]
         if @ctes.key?(name)
           rel = @ctes[name]
-          charge(rel.rows.length)
+          charge_each(rel.rows.length, CostSchedule::CTE_SCAN_ROW)
         elsif plain_view?(name)
           rel = select(source[:native_body_query] || plain_view(name)[:query])
         else
@@ -1013,18 +992,18 @@ module JedNative
             bound && primary_scan(t, bound)
           end
           unless input
-            charge(full_scan_pages(t))
+            debit(full_scan_pages(t))
             charge_scan_payload(t)
             input = t[:native_primary_entries] ? t[:native_primary_entries].map { |_, index| t[:rows][index] } : t[:rows]
           end
-          charge(input.length)
+          charge_each(input.length)
           rel = Relation.new(columns: table_columns(t), rows: input)
         end
       when :subquery, :derived
         rel = select(source[:query])
       when :join_group
         rel, = materialize_from(source[:from], source[:joins])
-        charge(rel.rows.length) unless source[:native_inline_group]
+        charge_checked(rel.rows.length) unless source[:native_inline_group]
       when :function, :call, :srf
         call = source[:expr] || source[:call] || source
         name = call[:name]
@@ -1389,7 +1368,7 @@ module JedNative
         { name: "column#{i + 1}", type: type }
       end
       rows = compiled.map { |row| row.each_with_index.map { |e, i| cast_value(evaluate(e, []), columns[i][:type]) } }
-      charge(rows.length)
+      charge_checked(rows.length)
       Relation.new(columns: columns, rows: rows)
     end
 
@@ -1439,7 +1418,7 @@ module JedNative
       compiled = projections.map { |p| compile(p[:expr], rel.columns) }
       columns = projections.zip(compiled).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       rows = rel.rows.map { |row| compiled.map { |e| evaluate(e, row) } }
-      charge(rows.length)
+      charge_checked(rows.length)
       Relation.new(columns: columns, rows: rows)
     end
 
@@ -1700,10 +1679,10 @@ module JedNative
       when :outer then @outer[-1 - expr.value[0]][1][expr.value[1]]
       when :param then expr.extra&.dig(:context_type) ? cast_value(@params[expr.value], expr.type) : @params[expr.value]
       when :cast
-        charge
+        charge_checked
         cast_value(evaluate(expr.args[0], row, group), expr.type, source_type: expr.args[0].type)
       when :unary
-        charge
+        charge_checked
         value = evaluate(expr.args[0], row, group)
         case expr.value
         when 'is null' then value.nil?
@@ -1717,7 +1696,7 @@ module JedNative
         else Types.unary(expr.value, value, type: expr.type)
         end
       when :binary
-        charge
+        charge_checked
         a = evaluate(expr.args[0], row, group)
         return false if expr.value == 'and' && a == false
         return true if expr.value == 'or' && a == true
@@ -1733,7 +1712,7 @@ module JedNative
       when :call
         return aggregate(expr, group) if Functions.aggregate?(expr.value) && group
         raise Error.new('0A000', 'window execution is not implemented') if expr.extra[:over]
-        charge
+        charge_checked
         if expr.value == 'coalesce'
           expr.args.each do |arg|
             value = evaluate(arg, row, group)
@@ -1751,7 +1730,7 @@ module JedNative
         else Functions.call(expr.value, args, context: self, arg_types: expr.args.map(&:type))
         end
       when :case
-        charge
+        charge_checked
         operand, branches, fallback = expr.args
         value = evaluate(operand, row, group) if operand
         branches.each do |condition, result|
@@ -1761,7 +1740,7 @@ module JedNative
         end
         cast_value(evaluate(fallback, row, group), expr.type)
       when :in
-        charge
+        charge_checked
         value = evaluate(expr.args.first, row, group)
         choices = if expr.extra[:query]
           correlated(expr.extra[:scope], row) { select(expr.extra[:query]).rows.map(&:first) }
@@ -1779,7 +1758,7 @@ module JedNative
         end
         expr.extra[:negated] && !answer.nil? ? !answer : answer
       when :between
-        charge
+        charge_checked
         value, low, high = expr.args.map { |e| evaluate(e, row, group) }
         answer = value.nil? || low.nil? || high.nil? ? nil : Types.compare(value, low) >= 0 && Types.compare(value, high) <= 0
         expr.extra[:negated] && !answer.nil? ? !answer : answer
@@ -1831,7 +1810,7 @@ module JedNative
       values = []
       group.each do |row|
         next if expr.extra[:filter_expr] && evaluate(expr.extra[:filter_expr], row) != true
-        charge
+        charge_checked
         values << (expr.args[0]&.kind == :star ? 1 : evaluate(expr.args[0], row))
       end
       values = values.uniq if expr.extra[:distinct]

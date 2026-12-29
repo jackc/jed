@@ -157,7 +157,7 @@ module NativePreparedJoinBoundTests
 
   module ObserveProbes
     attr_accessor :bound_events, :nested_bound_probe
-    def charge(amount = 1)
+    def debit(amount = 1)
       bound_events << [:charge, amount, cost] if bound_events
       if (nested = nested_bound_probe)
         self.nested_bound_probe = nil
@@ -184,7 +184,7 @@ module NativePreparedJoinBoundTests
   def probe_outcome(engine, plan, left, values, failure: nil, limit: 0, lifetime: 0)
     events = engine.bound_events = []
     engine.instance_variable_set(:@cost, 0)
-    engine.instance_variable_set(:@lifetime_cost, 7)
+    engine.instance_variable_get(:@session_cost).total = 7
     engine.max_cost, engine.lifetime_max_cost = limit, lifetime.positive? ? 7 + lifetime : 0
     before_outer = engine.instance_variable_get(:@outer).dup
     row = ProbeRow.new(values, events, failure)

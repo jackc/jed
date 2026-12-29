@@ -145,13 +145,13 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :variadic_count
-        charge
+        charge_checked
         values = evaluate(expression.args.first, row, group)
         return nil unless values
         nulls = values.count(nil)
         return expression.value == 'num_nulls' ? nulls : values.length - nulls
       elsif expression.kind == :subscript && expression.extra.any? { |spec| spec[:slice] }
-        charge
+        charge_checked
         value = evaluate(expression.args.first, row, group)
         return nil unless value
         ranges = expression.extra.each_with_index.map do |spec, index|

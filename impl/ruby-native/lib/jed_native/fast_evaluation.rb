@@ -38,7 +38,7 @@ module JedNative
         if Types::INTEGER_BITS.key?(expression.type) && Types::INTEGER_BITS.key?(expression.args[0].type) &&
            !@types.key?(expression.type) && !@types.key?(expression.args[0].type) && !expression.extra&.dig(:type_mod) &&
            !@native_evaluation_depth && !expression.instance_variable_get(:@native_deep_evaluation)
-          charge
+          charge_checked
           value = evaluate(expression.args[0], row, group)
           return value.nil? ? nil : Types.check_integer(value, expression.type)
         end
@@ -47,7 +47,7 @@ module JedNative
         if Types::INTEGER_BITS.key?(expression.type) && !@types.key?(expression.type) &&
            (operator == '+' || operator == '-' || operator == '~') && !@native_evaluation_depth &&
            !expression.instance_variable_get(:@native_deep_evaluation)
-          charge
+          charge_checked
           value = evaluate(expression.args[0], row, group)
           return value if value.nil? || operator == '+'
           value = operator == '-' ? -value : ~value
@@ -61,7 +61,7 @@ module JedNative
            Types::INTEGER_BITS.key?(expression.args[0].type) && !@types.key?(expression.args[0].type) &&
            !expression.extra&.dig(:over) && !@native_evaluation_depth &&
            !expression.instance_variable_get(:@native_deep_evaluation)
-          charge
+          charge_checked
           value = evaluate(expression.args[0], row, group)
           return value.nil? ? nil : Types.check_integer(value.abs, expression.args[0].type)
         end
@@ -72,7 +72,7 @@ module JedNative
            !expression.extra&.dig(:over) && !@native_evaluation_depth &&
            !expression.instance_variable_get(:@native_deep_evaluation) &&
            expression.args.all? { |arg| Types::INTEGER_BITS.key?(arg.type) && !@types.key?(arg.type) }
-          charge
+          charge_checked
           if name == 'coalesce'
             expression.args.each do |arg|
               value = evaluate(arg, row, group)
@@ -97,7 +97,7 @@ module JedNative
       when :binary
         if expression.extra&.dig(:integer_kernel) && !@native_evaluation_depth &&
            !expression.instance_variable_get(:@native_deep_evaluation)
-          charge
+          charge_checked
           left = evaluate(expression.args[0], row, group)
           right = evaluate(expression.args[1], row, group)
           return integer_binary(expression, left, right)

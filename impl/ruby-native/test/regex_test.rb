@@ -9,7 +9,7 @@ require 'toml-rb'
 module NativeRegexTests
   ROOT = File.expand_path('../../..', __dir__)
   Meter = Struct.new(:cost) do
-    def charge(amount = 1) = self.cost += amount
+    def charge_checked(amount = 1) = self.cost += amount
   end
   module_function
 

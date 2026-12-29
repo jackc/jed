@@ -46,7 +46,7 @@ module NativeCompiledAggregateTests
     instance = engine(params, types)
     instance.max_cost = statement_limit
     instance.lifetime_max_cost = lifetime_limit
-    instance.instance_variable_set(:@lifetime_cost, prior)
+    instance.instance_variable_get(:@session_cost).total = prior
     events = []
     rows = values.each_with_index.map { |row, index| ProbeRow.new(row, index, events, failure) }
     begin

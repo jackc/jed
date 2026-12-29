@@ -114,10 +114,10 @@ module JedNative
       path, locals = fk_access_path(child, parent, foreign, remote)
       if path
         pages, ordinals = fk_probe(child, path, locals, key)
-        charge(pages)
+        debit(pages)
         raise Error.new('23503', 'referencing row still exists') unless ordinals.empty?
       else
-        charge(full_scan_pages(child))
+        debit(full_scan_pages(child))
         charge_scan_payload(child, nil, locals)
         entries = child[:native_primary_entries] || child[:rows].each_index.map { |index| [nil, index] }
         entries.each do |_, ordinal|
@@ -134,15 +134,15 @@ module JedNative
         keys.each do |key|
           pages, ordinals = fk_probe(child, path, locals, key)
           pages += ordinals.length * ((child.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH) if path[:kind] == :secondary
-          charge(pages)
+          debit(pages)
           charge_scan_payload(child, ordinals, locals)
           gathered.concat(ordinals)
         end
-        gathered.uniq { |row| auxiliary_row_identity(row) }.each { charge }
+        charge_each(gathered.uniq { |row| auxiliary_row_identity(row) }.length)
       else
-        charge(full_scan_pages(child))
+        debit(full_scan_pages(child))
         charge_scan_payload(child, nil, locals)
-        child[:rows].each { charge }
+        charge_each(child[:rows].length)
       end
     end
   end

@@ -154,11 +154,11 @@ module JedNative
     def evaluate(expr, row, group = nil)
       case expr.kind
       when :field
-        charge
+        charge_checked
         value = evaluate(expr.args[0], row, group)
         value && value[expr.value]
       when :subscript
-        charge
+        charge_checked
         value = evaluate(expr.args[0], row, group)
         return nil unless value
         # Every subscript is evaluated, left to right, before any decides.
@@ -197,7 +197,7 @@ module JedNative
         end
         value
       when :quantified
-        charge
+        charge_checked
         left = evaluate(expr.args[0], row, group)
         right_expr = expr.args[1]
         values = if right_expr.kind == :subquery

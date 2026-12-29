@@ -73,7 +73,7 @@ module JedNative
         before = @cost
         values = resolved.expressions.map { |expression| evaluate(expression, row) }
         query_memory_add_row(output_owner, values, columns) if output_owner
-        charge
+        charge_checked
         produced_cost += @cost - before
         emitted += 1
         output << values
@@ -83,7 +83,7 @@ module JedNative
       end
       if emitted < limit
         # Omitted NULL keys and exact NULL distances share one storage-order pass.
-        charge(full_scan_pages(stored))
+        debit(full_scan_pages(stored))
         charge_scan_payload(stored)
         ordinals = stored[:native_primary_entries]&.lazy&.map(&:last) || stored[:rows].each_index
         scan_rows(stored, ordinals).each do |row|
@@ -125,7 +125,7 @@ module JedNative
       frontier = [[-Float::INFINITY, 0, 0, index[:tree]]]
       seen, winners, serial = Set.new, [], 0
       until frontier.empty?
-        charge(0)
+        guard
         break if winners.length == capacity && Types.compare(frontier.first[0], winners.first[0]).positive?
         _, kind, key, node = frontier.first
         tail = frontier.pop
@@ -136,12 +136,12 @@ module JedNative
         size = MemorySchedule::ENTRY + (kind.zero? ? 0 : key.bytesize)
         query_memory_release(pending, size) if pending
         if node
-          charge(CostSchedule::PAGE_READ)
+          debit(CostSchedule::PAGE_READ)
           query_memory_add(pending, MemorySchedule::ENTRY + 4) if pending
           raise Error.new('XX001', 'GiST page reached twice') if node[:page] && !seen.add?(node[:page])
           node = node.load if node.is_a?(PagedGistNode)
           leaf = node[:leaf]
-          charge(CostSchedule::GIST_DESCENT) unless leaf
+          debit(CostSchedule::GIST_DESCENT) unless leaf
           node[leaf ? :entries : :children].each do |bounds, child|
             lower = nil
             if leaf || !bounds.first.empty?
@@ -157,7 +157,7 @@ module JedNative
         end
         ordinal = index[:row_positions].fetch(key) { raise Error.new('XX001', 'missing GiST row') }
         row = scan_rows(stored, [ordinal], lookup: true).first
-        charge
+        debit
         next unless qualifies.call(row)
         distance = evaluate(nearest[:exact], row)
         next if distance.nil?

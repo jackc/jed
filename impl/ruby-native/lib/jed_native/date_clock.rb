@@ -27,7 +27,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :date_clock
-      charge
+      charge_checked
       date_clock_value(expression.value)
     end
 
@@ -36,7 +36,7 @@ module JedNative
         unless source&.kind == :literal && source.extra&.dig(:untyped)
           raise Error.new('22007', 'clock-relative date data requires an explicit cast')
         end
-        charge
+        charge_checked
         value = date_clock_value(offset)
       end
       super(value, column, source)
@@ -61,7 +61,7 @@ module JedNative
     end
 
     def date_clock_value(offset)
-      charge
+      charge_checked
       local = resolve_timezone.instant_to_local(clock_value('now').micros)
       DateValue.new(local.div(TimestampValue::DAY) + offset)
     end

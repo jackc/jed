@@ -77,7 +77,7 @@ module JedNative
       end
       return [] if minimum && maximum && minimum > maximum
       return [] if equal && (minimum && equal < minimum || maximum && equal > maximum)
-      charge unless stored[:rows].empty?
+      debit unless stored[:rows].empty?
       if equal
         row = stored[:native_primary_index][equal]
         row ? [row] : []
@@ -129,7 +129,7 @@ module JedNative
           bits = Types::INTEGER_BITS[key_type]
           key = nil if key && bits && !key.between?(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
         end
-        charge((stored.dig(:native_primary_metadata, :height) || 1) + primary_point_fetch(stored, point: true)) unless key.nil? || stored[:rows].empty?
+        debit((stored.dig(:native_primary_metadata, :height) || 1) + primary_point_fetch(stored, point: true)) unless key.nil? || stored[:rows].empty?
         row = key.nil? ? nil : plan.index[key]
         if row.is_a?(PagedRow)
           charge_scan_payload(stored, [row])
@@ -140,14 +140,14 @@ module JedNative
       elsif stored
         candidates = primary_scan(stored, plan.predicate)
         unless candidates
-          charge(full_scan_pages(stored))
+          debit(full_scan_pages(stored))
           charge_scan_payload(stored)
         end
         candidates || (stored[:native_primary_entries] ? stored[:native_primary_entries].map { |_, ordinal| stored[:rows][ordinal] } : stored[:rows])
       else
         [[]]
       end
-      charge(input.length) if stored
+      charge_each(input.length) if stored
       if @query_memory
         gathered_owner = query_memory_owner
         output_owner = query_memory_owner if query_memory_collect_result?
@@ -216,7 +216,7 @@ module JedNative
             end
           end
           query_memory_add_row(output_owner, values, plan.columns) if output_owner
-          charge if streaming
+          charge_checked if streaming
           output << values
           unless plan.orders.empty?
             sort_start = @cost if @explain_profile_frames
@@ -243,7 +243,7 @@ module JedNative
         end
         output = indices.map { |index| output[index] }
       end
-      charge(output.length) unless streaming
+      charge_checked(output.length) unless streaming || output.empty?
       profile_checkpoint(:root) if @explain_profile_frames
       result = Relation.new(columns: plan.columns, rows: output)
       query_memory_attach(result, output_owner) if output_owner

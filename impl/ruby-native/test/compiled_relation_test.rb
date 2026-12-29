@@ -105,7 +105,7 @@ module NativeCompiledRelationTests
 
   module AccountProbe
     attr_accessor :relation_events
-    def charge(amount = 1)
+    def debit(amount = 1)
       relation_events << [:charge, amount, cost]
       super
     end
@@ -124,7 +124,7 @@ module NativeCompiledRelationTests
     current.singleton_class.prepend(AccountProbe)
     events = current.relation_events = []
     current.max_cost, current.lifetime_max_cost = max_cost, lifetime_max_cost
-    current.instance_variable_set(:@lifetime_cost, prior)
+    current.instance_variable_get(:@session_cost).total = prior
     account = JedNative::QueryMemoryAccount.new(8192)
     account.reserve(4096)
     current.instance_variable_set(:@query_memory, account) if memory

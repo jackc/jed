@@ -343,8 +343,7 @@ module JedNative
     end
 
     def query_memory_guard
-      raise Error.new('54P01', 'statement cost limit exceeded') if @max_cost.positive? && @cost >= @max_cost
-      raise Error.new('54P02', 'session cost limit exceeded') if @lifetime_max_cost.positive? && @lifetime_cost >= @lifetime_max_cost
+      guard
       raise Error.new('54P05', "query memory exceeded the limit of #{@query_memory.limit} bytes")
     end
 
@@ -508,7 +507,7 @@ module JedNative
       gist, others = definitions.partition { |index| index[:method] == 'gist' }
       # Q3 measures encoded leaf entries, not the routing structure. Resolve
       # each definition once and avoid building a singleton GiST per row.
-      cost, lifetime, maximum, lifetime_maximum = @cost, @lifetime_cost, @max_cost, @lifetime_max_cost
+      cost, lifetime, maximum, lifetime_maximum = @cost, @session_cost.total, @max_cost, @lifetime_max_cost
       @max_cost = @lifetime_max_cost = 0
       gist = gist.map do |index|
         details = secondary_metadata(stored, index)
@@ -529,7 +528,7 @@ module JedNative
         query_memory_replace_records(stored[:name], {}, records)
       end
     ensure
-      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum if defined?(cost) && cost
+      @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum if defined?(cost) && cost
     end
 
     def query_memory_storage_key(table, row, rowid, codec)

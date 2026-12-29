@@ -136,7 +136,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :json_operator
-        charge
+        charge_checked
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         return nil if left.nil? || right.nil?
         return JsonMutator.delete(left, right) if expression.value == '-'
@@ -144,12 +144,12 @@ module JedNative
         result = Types.binary(expression.value, left, right, type: expression.type)
         if %w[->> #>>].include?(expression.value) && left.binary && result && !constant_expression?(expression)
           selected = left.operator(expression.value == '->>' ? '->' : '#>', right)
-          charge(result.bytesize) if selected && (selected.value.is_a?(Hash) || selected.value.is_a?(Array))
+          charge_checked(result.bytesize) if selected && (selected.value.is_a?(Hash) || selected.value.is_a?(Array))
         end
-        charge(JsonValue.payload(result.value)) if expression.value == '||' && !(respond_to?(:growth_constant?, true) && growth_constant?(expression))
+        charge_checked(JsonValue.payload(result.value)) if expression.value == '||' && !(respond_to?(:growth_constant?, true) && growth_constant?(expression))
         return result
       elsif expression.kind == :json_mutator
-        charge
+        charge_checked
         target, path, replacement, create, treatment = expression.args.map { |arg| evaluate(arg, row, group) }
         return nil if target.nil? || path.nil? || create.nil?
         mode = expression.value == 'jsonb_insert' ? :insert : :set
@@ -169,7 +169,7 @@ module JedNative
           return nil if replacement.nil?
         end
         result = JsonMutator.change(target, path, replacement&.value, mode: mode, create: mode == :insert || create, after: mode == :insert && create)
-        charge(JsonValue.payload(result.value)) unless mode == :delete || respond_to?(:growth_constant?, true) && growth_constant?(expression)
+        charge_checked(JsonValue.payload(result.value)) unless mode == :delete || respond_to?(:growth_constant?, true) && growth_constant?(expression)
         return result
       end
       super

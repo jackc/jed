@@ -78,7 +78,7 @@ module JedNative
       return super unless access[:native_order_only]
       # An order-only walk prepays the complete index-tree block; LIMIT bounds
       # table lookups and projections, as specified by cost.md §3.
-      charge(stored[:native_secondary_metadata][access[:name]][:node_count])
+      debit(stored[:native_secondary_metadata][access[:name]][:node_count])
       iterator = Enumerator.new do |output|
         secondary_walk_entries(stored, access[:name], nil, nil).each do |_, ordinal|
           charge(stored[:native_primary_metadata][:height] + CostSchedule::INDEX_FETCH)

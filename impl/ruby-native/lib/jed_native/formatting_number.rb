@@ -389,11 +389,11 @@ module JedNative
     end
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :number_format
-      charge
+      charge_checked
       value, template = expression.args.map { |arg| evaluate(arg, row, group) }
       return nil if value.nil? || template.nil?
       result = NumberFormatting.to_char(value, template, type: expression.args[0].type)
-      charge(result.bytesize) unless respond_to?(:constant_expression?) && constant_expression?(expression)
+      charge_checked(result.bytesize) unless respond_to?(:constant_expression?) && constant_expression?(expression)
       result
     end
   end

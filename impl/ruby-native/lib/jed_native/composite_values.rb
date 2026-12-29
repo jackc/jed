@@ -46,17 +46,17 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :composite_literal
-        charge
+        charge_checked
         return expression.value
       elsif expression.kind == :composite_construct
-        charge
+        charge_checked
         values = expression.args.map { |argument| evaluate(argument, row, group) }
         return CompositeValue.new(values, type_name: expression.type, field_names: @types[expression.type].map { |field| field[:name] })
       elsif expression.kind == :row
-        charge
+        charge_checked
         return CompositeValue.new(expression.args.map { |argument| evaluate(argument, row, group) })
       elsif expression.kind == :unary && %w[is\ null is\ not\ null].include?(expression.value) && (@types[expression.args[0].type] || expression.args[0].type == 'record')
-        charge
+        charge_checked
         value = evaluate(expression.args[0], row, group)
         return value.nil? || value.all?(&:nil?) if expression.value == 'is null'
         return !value.nil? && value.none?(&:nil?)

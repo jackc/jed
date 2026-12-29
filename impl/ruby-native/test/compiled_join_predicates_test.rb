@@ -56,7 +56,7 @@ module NativeCompiledJoinPredicateTests
 
   module Charges
     attr_accessor :join_events
-    def charge(amount = 1)
+    def debit(amount = 1)
       join_events << [:charge, amount, cost]
       super
     end
@@ -67,7 +67,7 @@ module NativeCompiledJoinPredicateTests
     current.singleton_class.prepend(Charges)
     events = current.join_events = []
     current.max_cost, current.lifetime_max_cost = statement, lifetime
-    current.instance_variable_set(:@lifetime_cost, prior)
+    current.instance_variable_get(:@session_cost).total = prior
     row = ProbeRow.new(values, events, failure)
     begin
       value = kernel ? kernel.call(current, row, params) : current.evaluate(node, row)
@@ -368,7 +368,7 @@ module NativeCompiledJoinPredicateTests
     current.instance_variable_set(:@native_compilation_immediate, immediate)
     current.max_cost = limit
     current.lifetime_max_cost = lifetime
-    current.instance_variable_set(:@lifetime_cost, 7) if lifetime.positive?
+    current.instance_variable_get(:@session_cost).total = 7 if lifetime.positive?
     right = JedNative::Relation.new(columns: COLUMNS.drop(2), rows: [[1, true], [2, false], [0, nil]])
     current.define_singleton_method(:source_relation) { |_| right }
     left = JedNative::Relation.new(columns: COLUMNS.take(2), rows: [[1, true], [2, nil], [3, false]])

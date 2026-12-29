@@ -16,7 +16,7 @@ module JedNative
       base = pending.base_table
       codec = statistics_codec
       capacity = storage_capacity(table)
-      cost, lifetime, maximum, lifetime_maximum = @cost, @lifetime_cost, @max_cost, @lifetime_max_cost
+      cost, lifetime, maximum, lifetime_maximum = @cost, @session_cost.total, @max_cost, @lifetime_max_cost
       @max_cost = @lifetime_max_cost = 0
       changes = pending.each_change.map do |before, after, rowid|
         [before, after, before&.storage_key, after && query_memory_storage_key(table, after, rowid, codec)]
@@ -38,11 +38,11 @@ module JedNative
         metadata = base[:native_secondary_metadata]&.[](name) || base[:native_auxiliary_indexes]&.[](name)
         next index unless metadata
         if metadata[:kind] == 'gist'
-          @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
+          @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
           begin
             updated = @staged_gist&.[](metadata) || pending_gist_tree(base, metadata, changes, codec)
           ensure
-            cost, lifetime = @cost, @lifetime_cost
+            cost, lifetime = @cost, @session_cost.total
             @max_cost = @lifetime_max_cost = 0
           end
           index.merge(storage_gist_profile: updated)
@@ -71,7 +71,7 @@ module JedNative
         native_primary_tree: rows.tree, storage_tree_rows: rows, storage_rows: rows,
         storage_tree_profile: rows.profile, storage_keys: rows.keys)
     ensure
-      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
+      @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
     end
 
     def pending_tree_put(codec, tree, key, record, capacity)
@@ -116,7 +116,7 @@ module JedNative
 
     def gist_entry_changes(codec, operations, metadata, changes)
       # Projection costs belong to the write, not the maintenance walk.
-      cost, lifetime, maximum, lifetime_maximum = @cost, @lifetime_cost, @max_cost, @lifetime_max_cost
+      cost, lifetime, maximum, lifetime_maximum = @cost, @session_cost.total, @max_cost, @lifetime_max_cost
       @max_cost = @lifetime_max_cost = 0
       changes.filter_map do |before, after, old_key, key|
         old = gist_row_bound(codec, operations, metadata, before)
@@ -125,7 +125,7 @@ module JedNative
         [old, old_key, bound, key]
       end
     ensure
-      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
+      @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
     end
 
     def pending_gist_tree(table, metadata, changes, codec)
@@ -141,7 +141,7 @@ module JedNative
           visited = query_memory_owner
           seen = Set.new
           tree = codec.public_send(action, operations, tree, bound, key) do |node, phase, &work|
-            charge(CostSchedule::PAGE_READ)
+            charge_checked(CostSchedule::PAGE_READ)
             frame = query_memory_owner
             begin
               if @query_memory
@@ -149,7 +149,7 @@ module JedNative
                 query_memory_add(visited, MemorySchedule::ENTRY + 4)
               end
               raise Error.new('XX001', 'GiST page reached twice') if phase != :promotion && node[:page] && !seen.add?(node[:page])
-              charge(CostSchedule::GIST_DESCENT) unless node[:leaf]
+              charge_checked(CostSchedule::GIST_DESCENT) unless node[:leaf]
               work.call
             ensure
               query_memory_release(frame)

@@ -71,7 +71,7 @@ module JedNative
         add.call('shout', %w[text], 'text', ->(s) { Functions.call('upper', [s], context: HostRegistry.engine, arg_types: ['text']) })
         add.call('clip', %w[text], 'text', ->(s) { Functions.call('btrim', [s], context: HostRegistry.engine, arg_types: ['text']) })
         add.call('glue', %w[text text], 'text', lambda do |a, b|
-          HostRegistry.engine.charge(a.bytesize + b.bytesize)
+          HostRegistry.engine.charge_checked(a.bytesize + b.bytesize)
           a + b
         end)
         %w[f32 f64].each { |type| add.call('magnitude', [type], type, ->(v) { v.abs }) }

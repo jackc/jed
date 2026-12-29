@@ -183,7 +183,7 @@ module JedNative
       if expression.kind == :collate
         return CollationRules.wrap(evaluate(expression.args[0], row, group), expression.value)
       elsif expression.kind == :binary && %w[< <= > >= = <> != like ilike not\ like not\ ilike].include?(expression.value) && expression.args.any? { |arg| collatable_type?(arg.type) }
-        charge
+        charge_checked
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         return nil if left.nil? || right.nil?
         if expression.value.include?('like')
@@ -198,7 +198,7 @@ module JedNative
         end
         raise Error.new('42P22', 'indeterminate collation') if label&.conflict || label&.none
         if label&.table
-          charge(collation_comparison_points(left, right))
+          charge_checked(collation_comparison_points(left, right))
           left, right = CollationRules.wrap(left, label), CollationRules.wrap(right, label)
         elsif respond_to?(:scalar_work)
           scalar_work(expression.value, left, right)

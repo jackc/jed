@@ -164,7 +164,7 @@ module JedNative
         raise Error.new('22003', 'factorial of a negative number is undefined') if a.negative?
         raise Error.new('54000', 'factorial argument too large') if a > 32_000
         product = 1
-        2.upto(a) { |i| context&.charge(((product.to_s.length + 3) / 4) * ((i.to_s.length + 3) / 4) - 1); product *= i }
+        2.upto(a) { |i| context&.charge_checked(((product.to_s.length + 3) / 4) * ((i.to_s.length + 3) / 4) - 1); product *= i }
         Decimal.new(product)
       when 'pi' then Math::PI
       when 'degrees', 'radians'
@@ -216,7 +216,7 @@ module JedNative
       when 'reverse' then a.reverse
       when 'repeat'
         count = [b, 0].max
-        context&.charge(a.bytesize)
+        context&.charge_checked(a.bytesize)
         reserve(context, a.bytesize * count)
         a * count
       when 'replace'
@@ -426,7 +426,7 @@ module JedNative
       raise Error.new('54000', 'requested result is too large') if bytes > 1_073_741_823
       raise Error.new('54P04', 'scalar allocation limit exceeded') if bytes > 64 * 1024 * 1024 && !context
       if context
-        context.charge(bytes) if context.respond_to?(:charge)
+        context.charge_checked(bytes) if context.respond_to?(:charge_checked)
         context.consume_scalar_bytes(bytes) if context.respond_to?(:consume_scalar_bytes)
       end
     end
@@ -662,7 +662,7 @@ when 'hex'
       ascending = step.is_a?(IntervalValue) ? step.span.positive? : step.positive?
       result, value = [], first
       while ascending ? Types.compare(value, last) <= 0 : Types.compare(value, last) >= 0
-        context&.charge(1)
+        context&.charge_checked(1)
         result << value
         raise Error.new('54000', 'series allocation requires a bounded streaming consumer') if result.length > 1_000_000
         value = value.is_a?(TimestampValue) ? Types.datetime_binary('+', value, step) : value + step

@@ -171,7 +171,7 @@ module JedNative
         pc, saves = stack.pop
         next if @marks[pc] == generation
         @marks[pc] = generation
-        context&.charge
+        context&.charge_checked
         instruction = @code[pc]
         case instruction[0]
         when :jump then stack << [instruction[1], saves]

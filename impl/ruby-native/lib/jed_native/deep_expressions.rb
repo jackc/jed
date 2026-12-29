@@ -26,7 +26,7 @@ module JedNative
       return super unless expression.instance_variable_get(:@native_iterative_arithmetic)
       spine, current = [], expression
       while current.kind == :binary && ARITHMETIC.include?(current.value)
-        charge
+        charge_checked
         spine << current
         current = current.args.first
       end

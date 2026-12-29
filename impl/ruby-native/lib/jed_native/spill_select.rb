@@ -174,13 +174,10 @@ module JedNative
         deferred = grouped && root_output?
         host_batch_rows(window, expressions, pulled: true).each do |row|
           values = expressions.map { |expression| evaluate(expression, row) } unless deferred
-          charge(0)
-          @cost += 1
-          @lifetime_cost += 1
-          @cursor_session.engine.instance_variable_set(:@lifetime_cost, @lifetime_cost) if @cursor_session
+          charge
           if deferred
             values = expressions.map do |expression|
-              charge(0)
+              guard
               evaluate(expression, row)
             end
           end
@@ -229,7 +226,7 @@ module JedNative
         access = scan_access_plan(stored, predicate, statement)
         selected = execute_scan_access(stored, predicate, access)
         unless selected
-          charge(full_scan_pages(stored))
+          debit(full_scan_pages(stored))
           charge_scan_payload(stored)
           ordinals = stored[:native_primary_entries]&.lazy&.map(&:last) || stored[:rows].each_index
           selected = scan_rows(stored, ordinals)
@@ -237,7 +234,7 @@ module JedNative
         selected
       end
       input.each do |row|
-        charge
+        predicate ? charge_checked : charge
         next if predicate && evaluate(predicate, row) != true
         key = [evaluate(key_expression, row)]
         fresh = false
@@ -261,7 +258,7 @@ module JedNative
         end
         state = state.dup
         aggregates.each_with_index do |aggregate, index|
-          charge
+          charge_checked
           values = aggregate.args.map { |argument| argument.kind == :star ? 1 : evaluate(argument, row) }
           before = LogicalMemory.value_bytes(state[index + 1])
           state[index + 1] = spill_fold(aggregate, state[index + 1], values, nil, index)
@@ -355,13 +352,13 @@ module JedNative
           end
         end
       end
-      charge(scan_units + scanned + survivors * aggregates.length)
+      charge_checked(scan_units + scanned + survivors * aggregates.length)
       row = aggregates.each_with_index.map { |aggregate, index| spill_finalize(aggregate, states[index], nil, index) }
       output = cursor_output(columns)
       if offset.zero? && limit != 0
         projections = expressions.map { |expression| spill_rewrite(expression, [], aggregates) }
         host_batch_rows([row], projections, pulled: true).each do |values|
-          charge
+          charge_checked
           output << projections.map { |expression| evaluate(expression, values) }
         end
       end
@@ -439,13 +436,13 @@ module JedNative
         pushed = compile_filter(source[:native_pushed_filter], scope)
         input = source[:native_access_plan] ? execute_scan_access(stored, predicate, source[:native_access_plan]) : primary_scan(stored, predicate)
         unless input
-          charge(full_scan_pages(stored))
+          debit(full_scan_pages(stored))
           charge_scan_payload(stored)
           ordinals = stored[:native_primary_entries]&.lazy&.map(&:last) || stored[:rows].each_index
           input = scan_rows(stored, ordinals)
         end
         input.each do |row|
-          charge
+          pushed ? charge_checked : charge
           next if pushed && evaluate(pushed, row) != true
           output.push(mask.each_index.map { |index| mask[index] ? row[index] : nil })
         end
@@ -522,7 +519,7 @@ module JedNative
           spool = spill_owner(owners, RowSpool)
           if encoded
             build.each(statistics_hash(encoded)) do |stored_key, row|
-              charge([[encoded.bytesize, stored_key.bytesize].min, 1].max)
+              charge(CostSchedule::HASH_PROBE * hash_key_blocks([encoded.bytesize, stored_key.bytesize].min))
               spool.push(row) if encoded == stored_key
             end
           end
@@ -656,7 +653,7 @@ module JedNative
           end
           aggregates.each_with_index do |aggregate, index|
             next if aggregate.extra[:filter_expr] && evaluate(aggregate.extra[:filter_expr], row) != true
-            charge
+            charge_checked
             if aggregate.extra[:within_group]
               values = aggregate.extra[:aggregate_order].map { |argument, _| evaluate(argument, row) }
               next if !aggregate.extra[:host_aggregate] && !AggregateExecution::HYPOTHETICAL.include?(aggregate.value) && values.first.nil?
@@ -667,7 +664,7 @@ module JedNative
             end
             kernel = argument_kernels[index]
             values = kernel ? kernel.call(self, row, @params) : aggregate.args.map { |argument| argument.kind == :star ? 1 : evaluate(argument, row) }
-            charge if aggregate.value == 'string_agg' || aggregate.value.include?('object_agg') || AggregateExecution::PAIRS.include?(aggregate.value)
+            charge_checked if aggregate.value == 'string_agg' || aggregate.value.include?('object_agg') || AggregateExecution::PAIRS.include?(aggregate.value)
             orders = (aggregate.extra[:aggregate_order] || []).map { |argument, _| evaluate(argument, row) }
             charge_sort_keys(orders)
             if aggregate.extra[:distinct]
@@ -754,7 +751,7 @@ module JedNative
         return packed if name == 'string_agg' && value.nil?
         return CompositeValue.new([true]) if name.end_with?('_strict') && value.nil?
         if name.start_with?('json')
-          charge
+          charge_checked
           image = json_image_value(value, expression.args.first.type, expression.args.first, binary: name.start_with?('jsonb'))
           values = [JsonValue.new(image.value, binary: true, source: name.start_with?('jsonb') ? nil : image.to_s)]
         end

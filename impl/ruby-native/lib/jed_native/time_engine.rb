@@ -33,7 +33,7 @@ module JedNative
 
     def cast_value(value, type, source_type: nil)
       if value.is_a?(TimestampValue) && value.zoned && !value.micros.is_a?(Float) && Types.base(type) == 'time'
-        charge
+        charge_checked
         return TimeValue.new(resolve_timezone.instant_to_local(value.micros) % TimeValue::DAY)
       end
       super

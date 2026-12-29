@@ -91,14 +91,14 @@ module NativeCompiledPipelineTests
       end
     elsif limit != 0
       input.each do |row|
-        instance.charge
+        predicate ? instance.charge_checked : instance.charge
         next if predicate && instance.evaluate(predicate, row) != true
         if offset.positive?
           offset -= 1
           next
         end
         values = projections.map { |expression| instance.evaluate(expression, row) }
-        instance.charge
+        instance.charge_checked
         output << values
         break if limit && output.length >= limit
       end
@@ -110,7 +110,7 @@ module NativeCompiledPipelineTests
                    failure, input_failure, output_failure, max_cost, lifetime_max_cost, prior)
     instance = engine(params, types)
     instance.max_cost, instance.lifetime_max_cost = max_cost, lifetime_max_cost
-    instance.instance_variable_set(:@lifetime_cost, prior)
+    instance.instance_variable_get(:@session_cost).total = prior
     trace = []
     input = ProbeInput.new(values, trace, failure, input_failure)
     output = ProbeOutput.new(trace, output_failure)

@@ -58,7 +58,7 @@ module JedNative
     end
 
     def evaluate(expression, row, group = nil)
-      charge if %i[array row].include?(expression.kind) && !@native_literal_container
+      charge_checked if %i[array row].include?(expression.kind) && !@native_literal_container
       result = super
       return result if result.nil? || growth_constant?(expression)
       growth = expression.kind == :array ||
@@ -69,7 +69,7 @@ module JedNative
         growth ||= expression.type == 'text' && !expression.extra&.dig(:type_mod) && (source.end_with?('[]') || %w[bytea jsonb].include?(source)) ||
                    expression.type == 'json' && source == 'jsonb' || expression.type == 'text[]' && source == 'bytea[]'
       end
-      charge(LogicalMemory.payload(result, expression.type)) if growth
+      charge_checked(LogicalMemory.payload(result, expression.type)) if growth
       result
     end
 

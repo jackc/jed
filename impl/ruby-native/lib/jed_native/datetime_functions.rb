@@ -151,10 +151,10 @@ module JedNative
         raise Error.new('22008', 'cannot subtract infinite timestamps') if args.any? { |value| value.micros.is_a?(Float) }
         values = args
         if args.length == 1
-          context.charge
+          context.charge_checked
           today = context.resolve_timezone.instant_to_local(context.clock_value('now').micros).div(TimestampValue::DAY) * TimestampValue::DAY
           if args.first.zoned
-            context.charge
+            context.charge_checked
             today = context.local_to_instant(today)
           end
           values = [TimestampValue.new(today, zoned: args.first.zoned), args.first]
@@ -163,7 +163,7 @@ module JedNative
         values = values.reverse if negative
         values = values.map do |value|
           next value unless value.zoned
-          context.charge
+          context.charge_checked
           TimestampValue.new(context.resolve_timezone.instant_to_local(value.micros))
         end
         result = age(*values, ordered: true)

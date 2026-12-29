@@ -55,7 +55,7 @@ module NativeCompiledMethodSharingTests
 
   module Charges
     attr_accessor :sharing_events
-    def charge(amount = 1)
+    def debit(amount = 1)
       sharing_events << [:charge, amount, cost]
       super
     end
@@ -115,10 +115,10 @@ module NativeCompiledMethodSharingTests
           end
         when :array, :stream
           rows.each_with_object([]) do |row, output|
-            current.charge if mode == :stream
+            current.charge_checked if mode == :stream
             next unless current.evaluate(predicate, row) == true
             values = expressions.map { |expression| current.evaluate(expression, row) }
-            current.charge if mode == :stream
+            current.charge_checked if mode == :stream
             output << values
           end
         end

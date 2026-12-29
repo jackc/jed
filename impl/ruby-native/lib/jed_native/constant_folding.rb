@@ -251,11 +251,11 @@ module JedNative
     end
 
     def fold_evaluate(expression)
-      saved = [@cost, @lifetime_cost, @max_cost, @lifetime_max_cost, @scalar_bytes, @cursor_session, @host_batch_source_charges]
-      # The plan-time meter is private: no cursor session or host batch sees it.
-      @cursor_session = @host_batch_source_charges = nil
+      saved = [@cost, @session_cost, @max_cost, @lifetime_max_cost, @scalar_bytes, @host_batch_source_charges]
+      # The plan-time meter is private: no session or host batch sees it.
+      @host_batch_source_charges = nil
       @cost = 0
-      @lifetime_cost = 0
+      @session_cost = Meter::SessionCost.new(0)
       @scalar_bytes = 0
       @max_cost = FOLD_COST_LIMIT
       @lifetime_max_cost = 0
@@ -269,7 +269,7 @@ module JedNative
     rescue StandardError
       nil
     ensure
-      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost, @scalar_bytes, @cursor_session, @host_batch_source_charges = saved
+      @cost, @session_cost, @max_cost, @lifetime_max_cost, @scalar_bytes, @host_batch_source_charges = saved
     end
 
     # TRUE decides OR and FALSE decides AND. A deciding left operand replaces
@@ -301,7 +301,7 @@ module JedNative
         when Expression
           if current.kind == :literal && (cost = current.extra&.dig(:subquery_cost)).to_i.positive?
             @cost -= cost
-            @lifetime_cost -= cost
+            @session_cost.total -= cost
             current.extra[:subquery_cost] = 0
           end
           pending.concat(current.args) if current.args.is_a?(Array)

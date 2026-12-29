@@ -252,7 +252,7 @@ module JedNative
       if zone
         micros -= zone * 1_000_000
       else
-        context&.charge
+        context&.charge_checked
         micros = context.local_to_instant(micros) if context&.respond_to?(:local_to_instant)
       end
       if precision > 0 && precision < 6

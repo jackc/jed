@@ -51,7 +51,7 @@ module JedNative
         if %i[forward reverse].include?(order)
           input = storage_stream_rows(stored, reverse: order == :reverse)
         else
-          charge(full_scan_pages(stored))
+          debit(full_scan_pages(stored))
           charge_scan_payload(stored)
           ordinals = stored[:native_primary_entries]&.lazy&.map(&:last) || stored[:rows].each_index
           input = scan_rows(stored, ordinals)
@@ -73,16 +73,16 @@ module JedNative
           remaining = limit && -> { offset + limit - output.length }
           host_batch_rows(input, [predicate, *expressions], pulled: true, remaining: remaining).each do |row|
             begin
-              charge
+              predicate ? charge_checked : charge
               profile_accumulate(:scan, @cost - scan_resume) if @explain_profile_frames
               filter_start = @cost if @explain_profile_frames
               accepted = !predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(predicate, row)) == true
               profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
               next unless accepted
               if distinct_keys
-                metered = @cost
+                metered, session_metered = @cost, @session_cost.total
                 key = distinct_keys.map { |expression| evaluate(expression, row) }
-                @cost = metered
+                @cost, @session_cost.total = metered, session_metered
                 next if previous_key && distinct_keys.each_index.all? { |i| order_compare(key[i], previous_key[i], {}).zero? }
                 previous_key = key
               end
@@ -103,7 +103,7 @@ module JedNative
               end
               result_row = (projection_kernel ? projection_kernel.call(self, row, @params) : expressions.map { |expression| evaluate(expression, row) }) unless seen
               query_memory_add_row(memory_owner, result_row, columns) if memory_owner
-              charge
+              charge_checked
               output << result_row
               break if limit && output.length >= limit
             ensure
@@ -224,7 +224,7 @@ module JedNative
       value = evaluate(point.expression, [])
       return [] if value.nil?
       return [] unless value.between?(point.minimum, point.maximum)
-      charge(point.pages) unless point.pages.zero?
+      debit(point.pages) unless point.pages.zero?
       row = point.index[value]
       return [] unless row
       ordinal = row.is_a?(PagedRow) ? row : stored[:native_row_positions]&.[](row.object_id)

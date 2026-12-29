@@ -392,7 +392,7 @@ module JedNative
     def merge_target_rows(t, predicate)
       candidates = primary_scan(t, predicate)
       unless candidates
-        charge(full_scan_pages(t))
+        debit(full_scan_pages(t))
         charge_scan_payload(t)
       end
       candidates || t[:rows]
@@ -477,10 +477,11 @@ module JedNative
     # estimate only to choose the matching loop's form. Planning is unmetered.
     MERGE_PLAN_STATE = %i[@explain_options @explain_plans @explain_runtime_plans @explain_rewritten_from @explain_group_components
                           @explain_join_plans @explain_nway_plans @explain_cte_references @explain_cte_definitions @explain_cte_main
-                          @cost @lifetime_cost].freeze
+                          @cost].freeze
 
     def merge_source_plan(query)
       saved = MERGE_PLAN_STATE.map { |name| instance_variable_get(name) }
+      session_total = @session_cost.total
       @explain_options ||= { verbose: false, costs: true, analyze: false }
       @explain_plans, @explain_runtime_plans = {}, nil
       @explain_rewritten_from, @explain_group_components, @explain_join_plans, @explain_nway_plans = {}, {}, {}, {}
@@ -490,6 +491,7 @@ module JedNative
       nil
     ensure
       MERGE_PLAN_STATE.each_with_index { |name, index| instance_variable_set(name, saved[index]) }
+      @session_cost.total = session_total
     end
 
     def merge_hash_build(t, rows, keys)
@@ -570,7 +572,7 @@ module JedNative
           probe_cost += @cost - mark
           loop_cost += @cost - mark
           candidates.each do |row|
-            charge
+            charge_checked
             probe_cost += 1
             loop_cost += 1
             found = true if pair.call(row, source_row)
@@ -591,7 +593,7 @@ module JedNative
         target_rows = merge_target_rows(t, filter)
         scan_cost, filter_cost = @cost - mark, 0
         target_rows.each do |row|
-          charge
+          filter ? charge_checked : charge
           scan_cost += 1
           if filter
             mark = @cost
@@ -718,7 +720,7 @@ module JedNative
           current = kind == :delete ? old_row : new_row
           context = MutationFrame.new([source_row || null_source, current, old_row || null_target, new_row || null_target, [kind.to_s.upcase]])
           values = return_exprs.map { |expression| evaluate(expression, context) }
-          charge
+          charge_checked
           query_memory_add_row(memory_owner, values, return_columns) if @query_memory
           values
         end

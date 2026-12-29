@@ -49,7 +49,7 @@ module JedNative
       instant = left.micros
       [[:months, right.months], [:days, right.days]].each do |field, amount|
         next if amount.zero?
-        charge
+        charge_checked
         zone = resolve_timezone
         wall = TimestampValue.new(zone.instant_to_local(instant))
         step = IntervalValue.new(field == :months ? amount : 0, field == :days ? amount : 0, 0)
@@ -61,7 +61,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :binary && %w[+ -].include?(expression.value) && expression.type == 'timestamptz' && expression.args.any? { |arg| arg.type == 'interval' }
-        charge
+        charge_checked
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         return nil if left.nil? || right.nil?
         left, right = right, left if left.is_a?(IntervalValue)

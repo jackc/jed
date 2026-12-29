@@ -38,7 +38,7 @@ module JedNative
       types = Array.new(width, 'unknown')
       memory_owner = query_memory_owner if @query_memory
       rows = compiled.map do |row|
-        charge
+        charge_checked
         values = row.each_with_index.map do |expr, index|
           type, value = values_cell(expr)
           types[index] = common_type(types[index], type)
@@ -54,7 +54,7 @@ module JedNative
       relation = Relation.new(columns: columns, rows: rows)
       query_memory_attach(relation, memory_owner) if @query_memory
       relation = apply_query_tail(stmt, relation, set_operation: false)
-      charge(relation.rows.length) unless relation_only
+      charge_checked(relation.rows.length) unless relation_only
       relation
     end
 

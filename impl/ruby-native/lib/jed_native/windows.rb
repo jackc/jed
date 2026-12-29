@@ -67,7 +67,7 @@ module JedNative
       # Eligibility proves that both window and output order match the complete
       # primary key. Walk that order directly, retaining only the needed prefix.
       # The page/payload block still covers the full bound; only row work stops.
-      charge(full_scan_pages(stored))
+      debit(full_scan_pages(stored))
       charge_scan_payload(stored)
       rows = []
       if prefix[:count].positive?
@@ -410,7 +410,7 @@ module JedNative
       previous_low = 0
       previous_high = 0
       partition.each_with_index do |entry, index|
-        charge
+        charge_checked
         value = case name
                 when 'row_number' then index + 1
                 when 'rank' then entry[:peer_start] + 1
@@ -456,7 +456,7 @@ module JedNative
                       end
                       if name == 'count'
                         previous_low.upto([low, previous_high].min - 1) do |position|
-                          charge
+                          charge_checked
                           accumulator[:count] -= 1 unless values_at.call(position)[0].nil?
                         end
                       end
@@ -480,7 +480,7 @@ module JedNative
                         previous_result
                       elsif expression.extra[:filter_expr]
                         selected = indices.filter_map do |position|
-                          charge
+                          charge_checked
                           input = partition[position]
                           next unless evaluate(expression.extra[:filter_expr], input[:row], input[:group]) == true
                           values_at.call(position)
@@ -502,7 +502,7 @@ module JedNative
     end
 
     def window_accumulate(state, value, name, type)
-      charge
+      charge_checked
       if name == 'array_agg'
         (state[:value] ||= []) << value
         return

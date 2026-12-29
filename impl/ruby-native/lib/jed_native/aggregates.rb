@@ -540,9 +540,9 @@ module JedNative
       argument_kernel = native_compiled_aggregate_arguments(expression)
       group.each_with_index do |row, ordinal|
         next if filter && evaluate(filter, row) != true
-        charge unless extra[:window_fold_charged]
+        charge_checked unless extra[:window_fold_charged]
         values = argument_kernel ? argument_kernel.call(self, row, @params) : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }
-        charge if extra_charge
+        charge_checked if extra_charge
         if ordered
           keys = extra[:direct_args] ? values : orderings.map { |compiled, _| evaluate(compiled, row) }
           charge_sort_keys(keys)
@@ -590,7 +590,7 @@ module JedNative
       binary = name.start_with?('jsonb')
       values = values.compact if name.end_with?('_strict')
       converted = values.map do |value|
-        charge
+        charge_checked
         json_image_value(value, expression.args[0].type, expression.args[0], binary: binary)
       end
       data = converted.map(&:value)
@@ -618,7 +618,7 @@ module JedNative
         raise Error.new('22030', 'duplicate JSON object key') if unique && seen[key]
         seen[key] = true
         next if strict && value.nil?
-        charge
+        charge_checked
         converted = json_image_value(value, expression.args[1].type, expression.args[1], binary: binary)
         data[key] = converted.value
         pairs << JsonValue.escape(key) + ' : ' + converted.to_s
@@ -631,7 +631,7 @@ module JedNative
       rows = []
       group.each do |row|
         next if expression.extra[:filter_expr] && evaluate(expression.extra[:filter_expr], row) != true
-        charge
+        charge_checked
         values = orders.map { |compiled, _| evaluate(compiled, row) }
         if HYPOTHETICAL.include?(expression.value)
           charge_sort_keys(values)
@@ -834,7 +834,7 @@ module JedNative
       a = [1, (left_digits + 3) / 4].max
       b = [1, (right_digits + 3) / 4].max
       work = operation == :* ? a * b : [a, b].max
-      charge(work - 1) if work > 1
+      charge_checked(work - 1) if work > 1
     end
 
     def expression_name(node)

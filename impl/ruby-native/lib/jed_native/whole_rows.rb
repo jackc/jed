@@ -120,10 +120,10 @@ module JedNative
       if expression.kind == :row && expression.extra&.dig(:whole_row)
         sentinel = expression.extra[:sentinel]
         unless sentinel.nil?
-          charge(2)
+          charge_checked(2)
           return nil if evaluate(expression.args[sentinel], row, group).nil?
         end
-        charge
+        charge_checked
         return CompositeValue.new(expression.args.map { |arg| evaluate(arg, row, group) }, field_names: expression.extra[:names])
       end
       super

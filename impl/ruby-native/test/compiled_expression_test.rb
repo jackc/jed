@@ -50,7 +50,7 @@ module NativeCompiledExpressionTests
     instance = engine(params, types)
     instance.max_cost = max_cost
     instance.lifetime_max_cost = lifetime_max_cost
-    instance.instance_variable_set(:@lifetime_cost, lifetime)
+    instance.instance_variable_get(:@session_cost).total = lifetime
     row = ProbeRow.new(values, failure)
     begin
       value = kernel ? kernel.call(instance, row, params) : instance.evaluate(expression, row)

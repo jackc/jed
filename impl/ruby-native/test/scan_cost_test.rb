@@ -103,7 +103,7 @@ module NativeScanCostTests
         engine.storage_stream_rows(table).first
         raise 'expected page-block ceiling failure'
       rescue JedNative::Error => error
-        assert(error.sqlstate == '54P01' && engine.cost == pages, 'page block was split across row pulls')
+        assert(error.sqlstate == '54P01' && engine.cost == ceiling, 'page block debit passed its ceiling')
         assert(trace.empty?, 'page-block failure resolved a row before guarding')
       end
     end

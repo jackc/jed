@@ -338,7 +338,7 @@ module JedNative
       iterator = Enumerator.new do |output|
         intervals.each do |lower, upper|
           if name
-            charge(secondary_page_count(stored, name, lower, upper))
+            debit(secondary_page_count(stored, name, lower, upper))
             secondary_walk_entries(stored, name, lower, upper).each do |_, ordinal|
               charge((stored.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH)
               charge_scan_payload(stored, [ordinal])

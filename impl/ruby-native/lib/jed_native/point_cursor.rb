@@ -71,6 +71,9 @@ module JedNative
   Engine.prepend(PointCursorPlanning)
 
   class PointRows < Rows
+    include Meter
+    private(*Meter.instance_methods(false))
+
     def self.build(session, statement, params)
       engine = session.engine
       plan = engine.point_cursor_plan(statement.ast)
@@ -87,6 +90,9 @@ module JedNative
     def initialize(session, plan, key)
       @session, @database, @plan, @key = session, session.database, plan, key
       @meter = session.engine
+      # Admission already required both ceilings to be off.
+      @max_cost = @lifetime_max_cost = 0
+      @session_cost = @meter.instance_variable_get(:@session_cost)
       @columns, @column_types = plan.names.map(&:dup), plan.types.map(&:dup)
       @service_roles = session.engine.instance_variable_get(:@service_roles)&.dup
       @cost = 0
@@ -114,11 +120,6 @@ module JedNative
 
     private
 
-    def charge(amount)
-      @cost += amount
-      @meter.instance_variable_set(:@lifetime_cost, @meter.lifetime_cost + amount)
-    end
-
     def pull
       return nil if @closed
       return finish if @started
@@ -131,7 +132,7 @@ module JedNative
       end
       point = @plan.read.point
       return finish if @key.nil? || !@key.between?(point.minimum, point.maximum)
-      charge(point.pages) unless point.pages.zero?
+      debit(point.pages) unless point.pages.zero?
       row = point.index[@key]
       return finish unless row
       stored = @plan.table
@@ -144,16 +145,16 @@ module JedNative
                   @meter.primary_scan_units(stored, [ordinal], selected)
                 end
         payload_cost = units.sum
-        charge(payload_cost) unless payload_cost.zero?
+        charge_checked(payload_cost) unless payload_cost.zero?
       end
-      charge(1) # storage_row_read
-      charge(1) # the original integer equality residual
+      charge_checked(1) # storage_row_read
+      charge_checked(1) # the original integer equality residual
       return finish unless row[stored[:native_primary_ordinal]] == @key
       values = Array.new(@plan.ordinals.length) do |index|
         column = @plan.ordinals[index]
         HostValues.copy(CollationRules.wrap(row[column], @plan.labels[index]))
       end
-      charge(1) # row_produced, after projection/decode
+      charge_checked(1) # row_produced, after projection/decode
       Row.new(values, @plan.names)
     rescue Exception
       finish

@@ -46,7 +46,7 @@ module JedNative
         line('input.each do |row|')
         @indent += 1
         # Scan-row charges follow the storage pull, before touching any column.
-        charge
+        predicate ? charge_checked : charge
       end
 
       if predicate
@@ -65,7 +65,7 @@ module JedNative
       line("result_row = [#{values.join(', ')}]")
       # Streaming output must charge before CursorOutput can suspend execution.
       # The materialized-array executor charges its output count after the loop.
-      charge if mode == :stream
+      charge_checked if mode == :stream
       line('output << result_row')
       line('break if limit && output.length >= limit') if limit
       @indent -= 1

@@ -40,7 +40,7 @@ module JedNative
       raise Error.new('42P10', 'too many column aliases') if aliases && aliases.length > columns.length
       columns = columns.each_with_index.map { |column, index| aliases&.at(index) ? column.merge(name: aliases[index]) : column }
       rows = introspection_rows(name, introspection_scope(source[:database]))
-      rows.each { charge }
+      charge_each(rows.length)
       Relation.new(columns: columns, rows: rows)
     end
 

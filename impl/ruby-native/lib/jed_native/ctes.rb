@@ -150,7 +150,7 @@ module JedNative
         end
       else
         relation = binding
-        charge(relation.rows.length)
+        charge_each(relation.rows.length, CostSchedule::CTE_SCAN_ROW)
       end
       aliases = source[:columns] || source[:column_aliases]
       raise Error.new('42P10', 'too many relation column names') if aliases && aliases.length > binding.columns.length

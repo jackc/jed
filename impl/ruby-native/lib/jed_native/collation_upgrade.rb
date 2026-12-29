@@ -30,7 +30,7 @@ module JedNative
       return 0 if changed.empty?
 
       before, dirty = snapshot, @dirty
-      old_cost, old_lifetime = @cost, @lifetime_cost
+      old_cost, old_lifetime = @cost, @session_cost.total
       old_max, old_lifetime_max = @max_cost, @lifetime_max_cost
       begin
         @max_cost = @lifetime_max_cost = 0
@@ -58,7 +58,7 @@ module JedNative
         @dirty = dirty
         raise
       ensure
-        @cost, @lifetime_cost = old_cost, old_lifetime
+        @cost, @session_cost.total = old_cost, old_lifetime
         @max_cost, @lifetime_max_cost = old_max, old_lifetime_max
       end
     end

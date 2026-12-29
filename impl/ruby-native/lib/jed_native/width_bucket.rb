@@ -34,7 +34,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :width_bucket_array
-      charge
+      charge_checked
       # A strict call evaluates every argument before a NULL decides it.
       operand = evaluate(expression.args[0], row, group)
       thresholds = evaluate(expression.args[1], row, group)
@@ -48,9 +48,9 @@ module JedNative
       while left < right
         middle = (left + right) / 2
         threshold = CollationRules.wrap(thresholds[middle], label)
-        charge
+        charge_checked
         if label&.table
-          charge(collation_comparison_points(operand, threshold))
+          charge_checked(collation_comparison_points(operand, threshold))
         else
           scalar_work('<', operand, threshold)
         end

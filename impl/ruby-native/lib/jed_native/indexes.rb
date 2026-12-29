@@ -80,7 +80,8 @@ module JedNative
         return Result.new if statement[:if_not_exists]
         raise Error.new('42P07', 'index exists')
       end
-      charge(full_scan_pages(stored) + stored[:rows].length) unless stored[:rows].empty?
+      debit(full_scan_pages(stored))
+      charge_each(stored[:rows].length)
       @tables[stored[:name]] = stored.merge(indexes: stored[:indexes] + [statement])
       @dirty = true
       Result.new
@@ -337,7 +338,7 @@ module JedNative
         if node[:leaf]
           node[:entries].each { |bound, key| keys << key if matches.call(bound, true) }
         else
-          charge(CostSchedule::GIST_DESCENT)
+          debit(CostSchedule::GIST_DESCENT)
           descents += 1
           node[:children].each { |bound, child| visit.call(child) if matches.call(bound, false) }
         end
@@ -400,7 +401,7 @@ module JedNative
     end
 
     def build_auxiliary_indexes(table, codec, definitions, fresh: false)
-      cost, lifetime = @cost, @lifetime_cost
+      cost, lifetime = @cost, @session_cost.total
       @scalar_bytes ||= 0
       maximum, lifetime_maximum = @max_cost, @lifetime_max_cost
       @max_cost, @lifetime_max_cost = 0, 0
@@ -523,7 +524,7 @@ module JedNative
       end
       result
     ensure
-      @cost, @lifetime_cost = cost, lifetime
+      @cost, @session_cost.total = cost, lifetime
       @max_cost, @lifetime_max_cost = maximum, lifetime_maximum
     end
 
@@ -585,7 +586,7 @@ module JedNative
     end
 
     def build_secondary_indexes(table, codec, definitions = nil, fresh: false)
-      cost, lifetime = @cost, @lifetime_cost
+      cost, lifetime = @cost, @session_cost.total
       @scalar_bytes ||= 0
       maximum, lifetime_maximum = @max_cost, @lifetime_max_cost
       @max_cost, @lifetime_max_cost = 0, 0
@@ -618,7 +619,7 @@ module JedNative
       end
       [metadata, indexes]
     ensure
-      @cost, @lifetime_cost = cost, lifetime
+      @cost, @session_cost.total = cost, lifetime
       @max_cost, @lifetime_max_cost = maximum, lifetime_maximum
     end
   end

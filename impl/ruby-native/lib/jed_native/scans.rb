@@ -41,7 +41,7 @@ module JedNative
     def charge_scan_payload(stored, ordinals = nil, columns = nil)
       return unless stored[:native_primary_metadata]
       columns ||= @native_scan_columns&.[](stored[:name])
-      charge(primary_scan_units(stored, ordinals, columns).sum)
+      debit(primary_scan_units(stored, ordinals, columns).sum)
     end
 
     def scan_rows(stored, ordinals, lookup: false, reverse: @native_reverse_scan)
@@ -209,7 +209,7 @@ module JedNative
         last = upper ? entries.bsearch_index { |key, _| key >= upper } || entries.length : entries.length
         ordinals = entries[first...last].map(&:last)
       end
-      charge(primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
+      debit(primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
       charge_scan_payload(stored, ordinals)
       scan_rows(stored, ordinals)
     end
@@ -306,7 +306,7 @@ module JedNative
       else
         entries.empty? ? 0 : 1
       end
-      charge(pages)
+      debit(pages)
       if @native_reverse_scan
         return scan_rows(stored, secondary_walk_entries(stored, name, lower, upper).lazy.map(&:last), lookup: true, reverse: false)
       end

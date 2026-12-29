@@ -77,7 +77,7 @@ module JedNative
       else
         micros, offset, zone = value.micros, 0, value.zoned ? 'UTC' : nil
         if value.zoned
-          context&.charge
+          context&.charge_checked
           if context&.respond_to?(:timezone_at)
             offset, zone = context.timezone_at(micros)
             micros += offset * 1_000_000
@@ -197,11 +197,11 @@ module JedNative
     end
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :datetime_format
-      charge
+      charge_checked
       value, template = expression.args.map { |arg| evaluate(arg, row, group) }
       return nil if value.nil? || template.nil?
       result = DateFormatting.to_char(value, template, context: self)
-      charge(result.bytesize) if result && !(respond_to?(:constant_expression?) && constant_expression?(expression))
+      charge_checked(result.bytesize) if result && !(respond_to?(:constant_expression?) && constant_expression?(expression))
       result
     end
   end

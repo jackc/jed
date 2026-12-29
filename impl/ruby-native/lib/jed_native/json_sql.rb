@@ -123,7 +123,7 @@ module JedNative
         format = binding[:format_json]
         type = binding[:expression].type
         item = if format && (value.is_a?(String) || value.is_a?(JsonValue))
-          charge if value.is_a?(String) && !value.is_a?(UUID)
+          charge_checked if value.is_a?(String) && !value.is_a?(UUID)
           json_document(value)
         elsif !format && value.is_a?(Float)
           raise Error.new('0A000', 'nonfinite JSON path numbers are not supported') unless value.finite?
@@ -139,7 +139,7 @@ module JedNative
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :json_sql
       spec = expression.extra
-      charge
+      charge_checked
       document = evaluate(spec[:context], row, group)
       path = evaluate(spec[:path], row, group)
       return nil if document.nil? || path.nil?
@@ -155,13 +155,13 @@ module JedNative
         evaluator = JsonPathEvaluator.new(path, document, vars: vars, context: self, passing: true,
                                           variable_bases: vars.length, source_text: source_text)
         items = evaluator.run(exists: spec[:kind] == :json_exists)[:items]
-        charge(items.length) unless source_text
+        charge_checked(items.length) unless source_text
         if spec[:kind] == :json_exists
           value = !items.empty?
           return json_column_value(spec, spec[:type] == 'boolean' ? value : cast_value(value, spec[:type]))
         end
         if spec[:kind] == :json_query && (spec[:wrapper] == :unconditional || spec[:wrapper] == :conditional && items.length != 1)
-          charge(JsonValue.payload(items)) unless constant
+          charge_checked(JsonValue.payload(items)) unless constant
           return json_column_value(spec, json_result_value(items, spec[:type]))
         end
         empty = items.empty?
@@ -339,7 +339,7 @@ module JedNative
         items = evaluation[:error] ? [] : evaluation[:items]
         rows = json_table_expand(tree, items, vars)
       end
-      charge(rows.length)
+      charge_each(rows.length)
       columns = columns.each_with_index.map { |column, i| column.merge(table: source[:alias] || 'json_table', name: source[:columns]&.[](i) || column[:name]) }
       Relation.new(columns: columns, rows: rows)
     end

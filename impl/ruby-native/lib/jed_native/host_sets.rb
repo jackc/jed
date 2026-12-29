@@ -76,7 +76,7 @@ module JedNative
       prepared = sig.prepare&.call(self, values.last)
       sig.kernel.call(values, columns, prepared) do |row|
         charge
-        charge(sig.cost)
+        charge_checked(sig.cost)
         raise Error.new('22000', 'incorrect set row width') unless row.size == columns.size
         row.each_with_index do |value, i|
           domain_check(value, columns[i][:domain]) if columns[i][:domain]
@@ -138,7 +138,7 @@ module JedNative
           end
           result = expressions.map { |expr| evaluate(expr, row) }
           query_memory_add_row(owner, result, columns) if owner
-          charge
+          charge_checked
           output << result
           break if limit && output.length >= limit
         end

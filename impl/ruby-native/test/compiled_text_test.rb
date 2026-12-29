@@ -60,7 +60,7 @@ module NativeCompiledTextTests
 
   module AccountProbe
     attr_accessor :text_events
-    def charge(amount = 1)
+    def debit(amount = 1)
       text_events << [:charge, amount, cost]
       super
     end
@@ -71,7 +71,7 @@ module NativeCompiledTextTests
     current.singleton_class.prepend(AccountProbe)
     events = current.text_events = []
     current.max_cost, current.lifetime_max_cost = statement, lifetime
-    current.instance_variable_set(:@lifetime_cost, prior)
+    current.instance_variable_get(:@session_cost).total = prior
     row = ProbeRow.new(values, events, failure)
     begin
       value = kernel ? kernel.call(current, row, params) : current.evaluate(expression, row)

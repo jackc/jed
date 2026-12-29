@@ -15,19 +15,19 @@ module JedNative
       a, b, c, d = args
       case name
       when 'jsonb_pretty'
-        context&.charge(LogicalMemory.payload(a))
+        context&.charge_checked(LogicalMemory.payload(a))
         reserve(context, json_pretty_bytes(a.value))
         a.pretty
       when 'repeat'
         return '' if b <= 0 || a.empty?
-        context&.charge(a.bytesize)
+        context&.charge_checked(a.bytesize)
         reserve(context, a.bytesize * b)
         a * b
       when 'lpad', 'rpad'
         raise Error.new('54000', 'requested length too large') if b > MAX_RESULT_BYTES
         return '' if b <= 0
         fill = c || ' '
-        context&.charge(a.bytesize + fill.bytesize)
+        context&.charge_checked(a.bytesize + fill.bytesize)
         if b <= a.length || fill.empty?
           result = a[0, b]
           reserve(context, result.bytesize)
@@ -39,7 +39,7 @@ module JedNative
         padding = fill * copies + suffix
         name == 'lpad' ? padding + a : a + padding
       when 'replace'
-        context&.charge(a.bytesize)
+        context&.charge_checked(a.bytesize)
         count, position = 0, 0
         unless b.empty?
           while (found = a.index(b, position))
@@ -53,7 +53,7 @@ module JedNative
       when 'array_replace'
         return nil if a.nil?
         input_size = LogicalMemory.payload(a)
-        context&.charge(input_size)
+        context&.charge_checked(input_size)
         new_size = LogicalMemory.value_bytes(c, a.element_type)
         output_size = input_size
         a.each { |value| output_size += new_size - LogicalMemory.value_bytes(value, a.element_type) if Types.compare(value, b).zero? }
@@ -61,7 +61,7 @@ module JedNative
         array(a.map { |value| Types.compare(value, b).zero? ? c : value }, a)
       when 'array_to_string'
         return nil if a.nil? || b.nil?
-        context&.charge(LogicalMemory.payload(a))
+        context&.charge_checked(LogicalMemory.payload(a))
         items = a.filter_map { |value| value.nil? ? c : scalar_output_text(value, a.element_type, context) }
         reserve(context, items.sum(&:bytesize) + [items.length - 1, 0].max * b.bytesize)
         items.join(b)
@@ -85,7 +85,7 @@ module JedNative
 
     def reserve_array(context, bytes)
       if context
-        context.charge(bytes)
+        context.charge_checked(bytes)
         context.consume_scalar_bytes(bytes)
       elsif bytes > 64 * 1024 * 1024
         raise Error.new('54P04', 'scalar allocation limit exceeded')
@@ -97,7 +97,7 @@ module JedNative
       return 'f' if value == false
       return context.render_value(value, type, meter: true) if context&.respond_to?(:render_value)
       if value.is_a?(TimestampValue) && value.zoned && value.micros.is_a?(Integer)
-        context&.charge
+        context&.charge_checked
       end
       Types.format(value, type)
     end
@@ -118,7 +118,7 @@ module JedNative
     # Store literal/rendered pieces and integer padding lengths, never padding
     # buffers. This also reports malformed later specifiers before admission.
     def format_parts(template, values, types, context)
-      context&.charge(template.bytesize)
+      context&.charge_checked(template.bytesize)
       parts, size, position, next_argument = [], 0, 0, 0
       while position < template.length
         percent = template.index('%', position)
@@ -240,7 +240,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :text_builder
-      charge
+      charge_checked
       values = expression.args.map { |arg| evaluate(arg, row, group) }
       types = expression.args.map(&:type)
       if expression.extra[:variadic]
@@ -251,7 +251,7 @@ module JedNative
         types.concat(Array.new((array || []).length, type))
       end
       result = Functions.call(expression.value, values, context: self, arg_types: types)
-      charge(result.bytesize) if expression.value == 'concat' && result && !constant_expression?(expression)
+      charge_checked(result.bytesize) if expression.value == 'concat' && result && !constant_expression?(expression)
       result
     end
   end

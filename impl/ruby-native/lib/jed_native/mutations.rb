@@ -151,7 +151,7 @@ module JedNative
       changes = []
       candidates = dml_target_scan(t, predicate)
       unless candidates
-        charge(full_scan_pages(t))
+        debit(full_scan_pages(t))
         charge_scan_payload(t)
       end
       paged = t[:rows].is_a?(PagedRows)
@@ -159,7 +159,7 @@ module JedNative
       profile_checkpoint(:scan) if @explain_profile_frames
       rows = paged ? PendingRows.new(t) : t[:rows].dup
       (candidates || t[:rows]).each_with_index do |row, index|
-        charge
+        predicate ? charge_checked : charge
         profile_accumulate(:scan, 1) if @explain_profile_frames
         filter_start = @cost if @explain_profile_frames
         accepted = !predicate || evaluate(predicate, row) == true
@@ -202,14 +202,14 @@ module JedNative
       changes, removed = [], {}
       candidates = dml_target_scan(t, predicate)
       unless candidates
-        charge(full_scan_pages(t))
+        debit(full_scan_pages(t))
         charge_scan_payload(t)
       end
       paged = t[:rows].is_a?(PagedRows)
       positions = !paged && candidates && t[:rows].each_with_index.to_h { |row, index| [row.object_id, index] }
       profile_checkpoint(:scan) if @explain_profile_frames
       (candidates || t[:rows]).each_with_index do |row, index|
-        charge
+        predicate ? charge_checked : charge
         profile_accumulate(:scan, 1) if @explain_profile_frames
         filter_start = @cost if @explain_profile_frames
         accepted = !predicate || evaluate(predicate, row) == true
@@ -345,7 +345,7 @@ module JedNative
         end
         context = MutationFrame.new(segments)
         values = expressions.map { |expression| evaluate(expression, context) }
-        charge
+        charge_checked
         query_memory_add_row(memory_owner, values, columns) if @query_memory
         values
       end

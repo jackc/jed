@@ -7,7 +7,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :binary && OPERATORS.include?(expression.value) && expression.args.any? { |arg| %w[decimal text bytea].include?(Types.base(arg.type)) }
-        charge
+        charge_checked
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         scalar_work(expression.value, left, right)
         return Types.binary(expression.value, left, right, type: expression.type)
@@ -33,10 +33,10 @@ module JedNative
         when '%' then groups.call(aligned_first) * groups.call(aligned_second)
         else [groups.call(aligned_first), groups.call(aligned_second)].max
         end
-        charge(units - 1) if units > 1
+        charge_checked(units - 1) if units > 1
       elsif Resolution::COMPARISONS.include?(operator) && left.is_a?(String) && right.is_a?(String)
         length = [left.is_a?(Bytea) ? left.bytesize : left.length, right.is_a?(Bytea) ? right.bytesize : right.length].min
-        charge(length - 1) if length > 1
+        charge_checked(length - 1) if length > 1
       end
     end
   end
@@ -49,7 +49,7 @@ module JedNative
       return unless running.is_a?(String) && value.is_a?(String) && !running.is_a?(UUID) && !value.is_a?(UUID)
       label = CollationRules.combine([CollationRules.label(running), CollationRules.label(value)])
       if label&.table
-        charge(collation_comparison_points(running, value))
+        charge_checked(collation_comparison_points(running, value))
       else
         scalar_work('<', running, value)
       end

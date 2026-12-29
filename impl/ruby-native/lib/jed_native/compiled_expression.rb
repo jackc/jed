@@ -51,7 +51,7 @@ module JedNative
         end
         raise Error.new('42P22', 'indeterminate collation') if label&.conflict || label&.none
         if label&.table
-          engine.charge(engine.collation_comparison_points(left, right))
+          engine.charge_checked(engine.collation_comparison_points(left, right))
           left, right = CollationRules.wrap(left, label), CollationRules.wrap(right, label)
         elsif engine.respond_to?(:scalar_work)
           engine.scalar_work(operator, left, right)
@@ -339,9 +339,9 @@ module JedNative
       args
     end
 
-    def charge
-      line('engine.charge')
-    end
+    # Generated code uses the evaluator's meter calls (meter.rb).
+    def charge = line('engine.charge')
+    def charge_checked = line('engine.charge_checked')
 
     def checked_integer(value, type, message: nil)
       bits = Types::INTEGER_BITS.fetch(type)
@@ -360,7 +360,7 @@ module JedNative
                    expression.type == 'text' && (argument.type == 'text' || null)
       raise Unsupported unless compatible
       raise Unsupported if expression.extra&.dig(:type_mod)
-      charge
+      charge_checked
       value = child(argument, depth)
       if expression.type == 'text'
         line("#{output} = engine.cast_value(#{value}, #{pooled('text')}, source_type: #{pooled(argument.type)})")
@@ -387,7 +387,7 @@ module JedNative
       elsif !%w[is\ null is\ not\ null is\ true is\ false is\ not\ true is\ not\ false is\ unknown is\ not\ unknown].include?(operator)
         raise Unsupported
       end
-      charge
+      charge_checked
       value = child(argument, depth)
       case operator
       when '+' then line("#{output} = #{value}")
@@ -420,7 +420,7 @@ module JedNative
       if COMPARISONS.key?(operator) && [left, right].any? { |argument| argument.type == 'text' }
         raise Unsupported unless expression.type == 'boolean' &&
                                  [left, right].all? { |argument| %w[text null unknown].include?(argument.type) }
-        charge
+        charge_checked
         label = c_label_source(expression.instance_variable_get(:@native_collation))
         # Both children must normalize their own values under static C labels.
         # An unlabeled host String can have singleton comparison methods that
@@ -444,7 +444,7 @@ module JedNative
       arithmetic = ARITHMETIC[operator]
       raise Unsupported unless comparison || arithmetic || operator == '/' || operator == '%'
       raise Unsupported unless comparison ? expression.type == 'boolean' : integer?(expression.type)
-      charge
+      charge_checked
       a, b = child(left, depth), child(right, depth)
       line("if #{a}.nil? || #{b}.nil?")
       @indent += 1
@@ -550,7 +550,7 @@ module JedNative
       raise Unsupported if labels.include?('nil')
       shape, literal = literal_like_shape(right.value)
       line('# literal LIKE specialization')
-      charge
+      charge_checked
       # A C leaf normally wraps its value, stripping singleton methods and
       # replacing transient labels. Preserve that snapshot before reading the
       # pattern. Cast boundaries keep their ordinary wrapping behavior.
@@ -699,7 +699,7 @@ module JedNative
       line("left_length_#{output} = #{a}.length")
       line("right_length_#{output} = #{b}.length")
       line("length_#{output} = left_length_#{output} < right_length_#{output} ? left_length_#{output} : right_length_#{output}")
-      line("engine.charge(length_#{output} - 1) if length_#{output} > 1")
+      line("engine.charge_checked(length_#{output} - 1) if length_#{output} > 1")
       line("#{output} = #{a} #{COMPARISONS.fetch(expression.value)} #{b}")
       @indent -= 1
       line('else')
@@ -718,7 +718,7 @@ module JedNative
     end
 
     def emit_boolean(expression, output, depth)
-      charge
+      charge_checked
       left = child(expression.args[0], depth)
       filter = expression.instance_variable_defined?(:@native_filter_conjunction)
       if filter
@@ -759,7 +759,7 @@ module JedNative
       raise Unsupported if extra[:over] || extra[:filter] || extra[:filter_expr] || extra[:distinct] ||
                            extra[:within_group] || !(extra[:order_by] || []).empty?
       raise Unsupported if name == 'abs' && args.length != 1 || name == 'nullif' && args.length != 2
-      charge
+      charge_checked
       if name == 'coalesce'
         emit_coalesce(args, 0, output, expression.type, depth)
         return
@@ -810,7 +810,7 @@ module JedNative
       raise Unsupported unless branches.is_a?(Array) && !branches.empty? && branches.all? do |branch|
         branch.is_a?(Array) && branch.length == 2 && branch[0].is_a?(Expression) && boolean?(branch[0].type)
       end
-      charge
+      charge_checked
       emit_case_branch(branches, 0, fallback, output, expression.type, depth)
     end
 

@@ -15,7 +15,7 @@ module JedNative
       else
         LogicalMemory.payload(value)
       end
-      charge(units) if units.positive?
+      charge_checked(units) if units.positive?
     end
 
     def charge_sort_keys(values)
@@ -26,13 +26,13 @@ module JedNative
     def charge_hash_keys(values)
       values.each do |value|
         units = LogicalMemory.payload(value)
-        charge(units) if units.positive?
+        charge_checked(units) if units.positive?
       end
     end
 
     def charge_hash_key(value)
       units = LogicalMemory.payload(value)
-      charge(units) if units.positive?
+      charge_checked(units) if units.positive?
     end
   end
   Engine.include(KeyMetering)

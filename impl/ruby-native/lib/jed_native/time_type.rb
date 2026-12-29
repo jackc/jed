@@ -285,7 +285,7 @@ module JedNative
         raise Error.new('0A000', 'clock functions require an injected clock') unless context && context.respond_to?(:clock_value)
 
         value = context.clock_value('now')
-        context.charge
+        context.charge_checked
         local = context.resolve_timezone.instant_to_local(value.micros)
         return name == 'localtime' ? TimeValue.new(local % TimeValue::DAY) : TimestampValue.new(local)
       end

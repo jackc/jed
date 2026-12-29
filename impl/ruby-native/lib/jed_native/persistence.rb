@@ -393,13 +393,13 @@ module JedNative
     end
 
     def unmetered_storage_evaluate(expression, table, stored_row, type)
-      cost, lifetime = @cost, @lifetime_cost
+      cost, lifetime = @cost, @session_cost.total
       maximum, lifetime_maximum = @max_cost, @lifetime_max_cost
       @max_cost, @lifetime_max_cost = 0, 0
       row = stored_row.each_with_index.map { |value, i| from_storage_value(table[:columns][i][:type], value) }
       storage_value(type, evaluate(expression, row))
     ensure
-      @cost, @lifetime_cost = cost, lifetime
+      @cost, @session_cost.total = cost, lifetime
       @max_cost, @lifetime_max_cost = maximum, lifetime_maximum
     end
 

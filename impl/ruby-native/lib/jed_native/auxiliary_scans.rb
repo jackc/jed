@@ -316,17 +316,17 @@ module JedNative
         return values unless values.any?(&:nil?)
         return nil
       end
-      cost, lifetime, maximum, lifetime_maximum = @cost, @lifetime_cost, @max_cost, @lifetime_max_cost
+      cost, lifetime, maximum, lifetime_maximum = @cost, @session_cost.total, @max_cost, @lifetime_max_cost
       spent = @native_initplan_spent || 0
       @max_cost, @lifetime_max_cost = 0, 0
       value = evaluate(expression, [])
-      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
+      @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
       cost = nil
       ran = (@native_initplan_spent || 0) - spent
-      charge(ran) if ran.positive?
+      debit(ran)
       value
     ensure
-      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum if cost
+      @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum if cost
     end
 
     def gin_query_terms(stored, name, arm)
@@ -438,7 +438,7 @@ module JedNative
       if mode == :any || terms.length == 1
         return terms.flat_map do |term|
           list = postings[term] || []
-          charge(gin_page_count(stored, name, term, prefix_successor(term)) + list.length)
+          debit(gin_page_count(stored, name, term, prefix_successor(term)) + list.length)
           list
         end.uniq { |row| auxiliary_row_identity(row) }
       end
@@ -448,7 +448,7 @@ module JedNative
         span = gin_page_count(stored, name, term, upper)
         peeked = span == height
         if peeked
-          charge(span)
+          debit(span)
           if (paged = metadata[:paged_rows])
             runs = paged.each_entry(lower: term, upper: upper).to_a
           else
@@ -463,8 +463,8 @@ module JedNative
       end.sort
       span, _, _, term, peeked = ordered.shift
       candidates = postings[term] || []
-      charge(span) unless peeked
-      charge(candidates.length)
+      debit(span) unless peeked
+      debit(candidates.length)
       row_keys = auxiliary_row_keys(stored)
       ordered.each do |_span, _runs, _bytes, next_term, _peeked|
         break if candidates.empty?
@@ -491,7 +491,7 @@ module JedNative
           else
             upper_probe + "\0".b
           end
-          charge(gin_page_count(stored, name, lower, upper) + finish - start)
+          debit(gin_page_count(stored, name, lower, upper) + finish - start)
           (start...finish).each { |index| survivors << candidates[index] if posting_set[auxiliary_row_identity(candidates[index])] }
           start = finish
         end

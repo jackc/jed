@@ -57,7 +57,7 @@ module JedNative
           end.join(v.first)
         end
         prepare = lambda do |engine, text|
-          engine.charge(10)
+          engine.charge_checked(10)
           parts = text.split('|', -1)
           raise Error.new('2201B', 'empty alternative') if parts.empty? || parts.any?(&:empty?)
           parts

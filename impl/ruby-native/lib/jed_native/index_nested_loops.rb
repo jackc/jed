@@ -109,7 +109,7 @@ module JedNative
         scan_start = @cost if plan[:scan_profile]
         rows = join_empty_bound?(plan) ? [] : execute_scan_access(plan[:stored], plan[:predicate], plan[:access])
         unless rows
-          charge(full_scan_pages(plan[:stored]))
+          debit(full_scan_pages(plan[:stored]))
           charge_scan_payload(plan[:stored])
           rows = plan[:stored][:native_primary_entries].map { |_, index| plan[:stored][:rows][index] }
         end
@@ -119,7 +119,7 @@ module JedNative
         elsif rows.is_a?(Enumerator)
           rows = rows.to_a
         end
-        charge(rows.length)
+        charge_each(rows.length)
         plan[:scan_profile].actual += @cost - scan_start if scan_start
         filter_start = @cost if plan[:filter_profile]
         if block_given?

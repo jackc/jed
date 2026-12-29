@@ -91,7 +91,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :json_image
-      charge
+      charge_checked
       values = expression.args.map { |arg| evaluate(arg, row, group) }
       args = expression.args
       name = expression.value
@@ -104,10 +104,10 @@ module JedNative
         args = args[0...-1] + array.map { Expression.new(kind: :literal, type: type) }
         values.concat(array)
       end
-      charge(values.length) if name.include?('_build_')
+      charge_checked(values.length) if name.include?('_build_')
       if %w[json_object jsonb_object].include?(name)
         return nil if values.any?(&:nil?)
-        charge(values.first.length / (values.length == 1 ? 2 : 1))
+        charge_checked(values.first.length / (values.length == 1 ? 2 : 1))
         if values.length == 2
           raise Error.new('2202E', 'arrays must be one-dimensional') if values.any? { |v| v.dimensions.length > 1 }
           raise Error.new('2202E', 'mismatched array dimensions') unless values[0].length == values[1].length
@@ -140,7 +140,7 @@ module JedNative
       end
       result = JsonValue.parse(text, binary: binary)
       unless respond_to?(:constant_expression?) && constant_expression?(expression)
-        charge(defined?(LogicalMemory) ? LogicalMemory.payload(result, expression.type) : binary ? JsonValue.payload(result.value) : text.bytesize)
+        charge_checked(defined?(LogicalMemory) ? LogicalMemory.payload(result, expression.type) : binary ? JsonValue.payload(result.value) : text.bytesize)
       end
       result
     end

@@ -6,21 +6,6 @@ module JedNative
   module HostBatches
     MISSING_OUTCOME = Object.new.freeze
 
-    def charge(units = 1)
-      if (capture = @host_batch_source_charges)
-        previous = capture[0]
-        if previous.nil?
-          capture[0] = units
-        elsif previous.is_a?(Array)
-          previous << units
-        else
-          capture[0] = [previous, units]
-        end
-        return
-      end
-      super
-    end
-
     def host_batch_nodes(expressions)
       found, stack = [], Array(expressions).compact
       until stack.empty?
@@ -44,7 +29,7 @@ module JedNative
       return nil if unit.zero?
       remaining = @max_cost - @cost if @max_cost.positive?
       if @lifetime_max_cost.positive?
-        lifetime_remaining = @lifetime_max_cost - @lifetime_cost
+        lifetime_remaining = @lifetime_max_cost - @session_cost.total
         remaining = lifetime_remaining if !remaining || lifetime_remaining < remaining
       end
       return nil unless remaining
@@ -105,9 +90,9 @@ module JedNative
 
     def host_batch_replay_charge(recorded)
       if recorded.is_a?(Integer)
-        charge(recorded)
+        replay_source_charge(recorded)
       elsif recorded
-        recorded.each { |units| charge(units) }
+        recorded.each { |event| replay_source_charge(event) }
       end
     end
 

@@ -48,7 +48,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :assign_coerce
-      charge
+      charge_checked
       column = expression.extra[:column]
       assign(evaluate(expression.args[0], row, group), column, expression.args[0])
     end

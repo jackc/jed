@@ -496,7 +496,7 @@ module JedNative
     end
 
     def pk_plan_intervals(stored, predicate, access)
-      saved = [@cost, @lifetime_cost]
+      saved = [@cost, @session_cost.total]
       if access[:tuple_members]
         tuple_scan_intervals(stored, access)
       else
@@ -506,7 +506,7 @@ module JedNative
     rescue Error, StandardError
       nil
     ensure
-      @cost, @lifetime_cost = saved
+      @cost, @session_cost.total = saved
     end
 
     # The expected position of the T-th of S survivors among N delivered
@@ -600,7 +600,7 @@ module JedNative
       intervals = intervals.reverse if @native_reverse_scan
       iterator = Enumerator.new do |output|
         intervals.each do |lower, upper|
-          charge(name ? secondary_page_count(stored, name, lower, upper) : primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
+          debit(name ? secondary_page_count(stored, name, lower, upper) : primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
           if stored[:rows].is_a?(PagedRows)
             ordinals = paged_scan_ordinals(stored, name, lower: lower, upper: upper)
           else

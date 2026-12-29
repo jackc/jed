@@ -43,7 +43,7 @@ module JedNative
       validate_flags(name, options)
       unless program
         program = compile(name, pattern, options)
-        context&.charge(program.code.length)
+        context&.charge_checked(program.code.length)
       end
       original = RegexText.new(source)
       group = 0 if group == 1 && program.groups.zero?
@@ -83,7 +83,7 @@ module JedNative
         replacement_pieces(program, input, template, options.include?('g'), args[2].bytesize, context) do |piece|
           bytes += piece.is_a?(String) ? piece.bytesize : original.byte_offset(piece[1]) - original.byte_offset(piece[0])
         end
-        context&.charge(bytes)
+        context&.charge_checked(bytes)
         context&.consume_scalar_bytes(bytes)
         # Replay the deterministic matcher only after exact output admission.
         # The first pass owns its canonical VM/template cost; neither pass
@@ -126,7 +126,7 @@ module JedNative
       groups = program.groups.zero? ? [0] : (1..program.groups)
       spans = groups.map { |group| program.span(match, group) }
       bytes = 16 + spans.sum { |span| 32 + (span ? original.byte_offset(span[1]) - original.byte_offset(span[0]) : 0) }
-      context&.charge(bytes)
+      context&.charge_checked(bytes)
       context&.consume_scalar_bytes(bytes)
       ArrayValue.new(spans.map { |span| span && original.slice(*span) }, element_type: 'text')
     end
@@ -160,7 +160,7 @@ module JedNative
       while search_at <= length
         match = program.search(input, search_at, context: context)
         break unless match
-        context&.charge(template_bytes)
+        context&.charge_checked(template_bytes)
         first, last = program.span(match)
         yield [position, first]
         template.each do |token|
@@ -270,20 +270,20 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless %i[regex_operator regex_function].include?(expression.kind)
-      charge
+      charge_checked
       return similar_substring(expression, row, group) if expression.value == 'substring_similar'
       args = expression.args.map { |arg| evaluate(arg, row, group) }
       return nil if args.any?(&:nil?)
       program = expression.extra[:program]
       charge_key = expression.extra[:charge_key] || expression
       if program && !(@regex_charged ||= {}.compare_by_identity).key?(charge_key)
-        charge(program.code.length)
+        charge_checked(program.code.length)
         @regex_charged[charge_key] = true
       end
       if expression.kind == :regex_operator
         unless program
           program = expression.extra[:similar] ? Similar.compile(args[1]) : RegexProgram.new(args[1], insensitive: expression.extra[:flags] == 'i')
-          charge(program.code.length)
+          charge_checked(program.code.length)
         end
         matched = program.match?(args[0], context: self)
         expression.value.start_with?('!') ? !matched : matched
@@ -308,15 +308,15 @@ module JedNative
       charge_key = expression.extra[:charge_key] || expression
       if matcher
         unless (@regex_charged ||= {}.compare_by_identity).key?(charge_key)
-          charge(matcher.instructions)
+          charge_checked(matcher.instructions)
           @regex_charged[charge_key] = true
         end
       else
         translated = Similar.translate(pattern, escape)
-        charge(translated.bytesize)
+        charge_checked(translated.bytesize)
         consume_scalar_bytes(translated.bytesize)
         matcher = Similar::Matcher.new(pattern, escape)
-        charge(matcher.instructions)
+        charge_checked(matcher.instructions)
       end
       return nil if source.nil?
       original = RegexText.new(source)
@@ -331,7 +331,7 @@ module JedNative
       expression = compile(call, [])
       @regex_source_compile = false
       values = evaluate(expression, []) || []
-      charge(values.length)
+      charge_checked(values.length)
       name = source[:columns]&.first || source[:column_aliases]&.first || source[:alias] || call[:name]
       table = source[:alias] || call[:name]
       columns = [{ name: name, table: table, type: expression.type }]

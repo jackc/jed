@@ -152,14 +152,14 @@ module JedNative
       # Cost counts every structural page and touched payload in the bound,
       # even when LIMIT stops before reaching its last leaf. The page block is
       # paid before pulling rows; physical row/value reads remain lazy.
-      charge(primary_page_count(table, lower, upper) + primary_point_fetch(table, lower, upper))
+      debit(primary_page_count(table, lower, upper) + primary_point_fetch(table, lower, upper))
       ordinals = paged_scan_ordinals(table, lower: lower, upper: upper) if lower || upper
       charge_scan_payload(table, ordinals)
       Enumerator.new do |output|
         storage_scan_entries(table, lower: lower, upper: upper, reverse: reverse).each do |_, ordinal|
           # A suspended cursor shares its session's lifetime budget. Recheck
           # it before resolving a row when another query spent that budget.
-          charge(0)
+          guard
           output << storage_row(table, ordinal)
         end
       end

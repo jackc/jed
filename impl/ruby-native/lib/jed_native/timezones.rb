@@ -25,14 +25,14 @@ module JedNative
         return nil if args.any?(&:nil?)
         zone, value = args
         return TimestampValue.new(value.micros, zoned: !value.zoned) if value.micros.is_a?(Float)
-        context.charge
+        context.charge_checked
         resolved = context.resolve_timezone(zone)
         micros = value.zoned ? resolved.instant_to_local(value.micros) : resolved.local_to_instant(value.micros)
         return TimestampValue.new(micros, zoned: !value.zoned)
       elsif name == 'make_timestamptz'
         return nil if args.any?(&:nil?)
         wall = super('make_timestamp', args[0, 6], context: context, arg_types: arg_types&.first(6))
-        context.charge
+        context.charge_checked
         name = args[6]
         if name && (match = /\A([+-])(\d{1,4})(?::(\d{1,2})(?::(\d{1,2}))?)?\z/.match(name))
           hours, minutes, seconds = match[2].to_i, match[3].to_i, match[4].to_i
@@ -45,7 +45,7 @@ module JedNative
         return TimestampValue.new(zone.local_to_instant(wall.micros), zoned: true)
       elsif name == 'current_date'
         value = context.clock_value(name)
-        context.charge
+        context.charge_checked
         return DateValue.new(context.resolve_timezone.instant_to_local(value.micros).div(TimestampValue::DAY))
       elsif name == 'date_trunc' && args[1].is_a?(TimestampValue) && args[1].zoned
         return nil if args.any?(&:nil?)
@@ -53,17 +53,17 @@ module JedNative
         datetime_unit(unit, truncate: true)
         return value if value.micros.is_a?(Float)
         zone = context.resolve_timezone(zone_name)
-        context.charge
+        context.charge_checked
         wall = TimestampValue.new(zone.instant_to_local(value.micros))
         truncated = super(name, [unit, wall], context: context, arg_types: ['text', 'timestamp'])
-        context.charge
+        context.charge_checked
         return TimestampValue.new(zone.local_to_instant(truncated.micros), zoned: true)
       elsif %w[extract date_part].include?(name) && args[1].is_a?(TimestampValue) && args[1].zoned
         return nil if args.any?(&:nil?)
         unit, value = args
         unit = datetime_unit(unit)
         return super(name, args, context: context, arg_types: arg_types) if unit.downcase == 'epoch' || value.micros.is_a?(Float)
-        context.charge
+        context.charge_checked
         offset = context.timezone_at(value.micros)[0]
         if %w[timezone timezone_hour timezone_minute].include?(unit.downcase)
           result = case unit.downcase
@@ -144,7 +144,7 @@ module JedNative
     def render_value(value, type = nil, meter: false)
       return 'NULL' if value.nil?
       if value.is_a?(TimestampValue) && value.zoned
-        charge if meter && !value.micros.is_a?(Float)
+        charge_checked if meter && !value.micros.is_a?(Float)
         return render_timestamp(value)
       elsif value.is_a?(ArrayValue)
         prefix = value.lower_bounds.any? { |bound| bound != 1 } ? value.dimensions.each_with_index.map { |size, i| "[#{value.lower_bounds[i]}:#{value.lower_bounds[i] + size - 1}]" }.join + '=' : ''
@@ -192,23 +192,23 @@ module JedNative
         explicit = /(?:Z|UTC|[+-]\d{1,2}(?::?\d{2})?(?::?\d{2})?)(?:\s+(?:BC|AD))?\s*\z/i.match?(value) && /[T ]\d{1,2}:\d{2}/.match?(value)
         parsed = TimestampValue.parse(value, zoned: true)
         return parsed if explicit || parsed.micros.is_a?(Float)
-        charge if source_type == 'text' && !@timezone_literal
+        charge_checked if source_type == 'text' && !@timezone_literal
         return TimestampValue.new(local_to_instant(parsed.micros), zoned: true)
       elsif type == 'timestamptz' && value.is_a?(DateValue)
         return TimestampValue.new(value.days, zoned: true) if value.days.is_a?(Float)
-        charge
+        charge_checked
         return TimestampValue.new(local_to_instant(value.days * TimestampValue::DAY), zoned: true)
       elsif value.is_a?(TimestampValue)
         if type == 'timestamptz' && !value.zoned
           return TimestampValue.new(value.micros, zoned: true) if value.micros.is_a?(Float)
-          charge
+          charge_checked
           return TimestampValue.new(local_to_instant(value.micros), zoned: true)
         elsif type == 'date' && !value.zoned && value.micros.is_a?(Float)
           return DateValue.new(value.micros)
         elsif value.zoned && %w[timestamp date].include?(type)
           micros = value.micros
           unless micros.is_a?(Float)
-            charge
+            charge_checked
             micros = resolve_timezone.instant_to_local(micros)
           end
           return type == 'date' ? DateValue.new(micros.is_a?(Float) ? micros : micros.div(TimestampValue::DAY)) : TimestampValue.new(micros)
@@ -219,7 +219,7 @@ module JedNative
 
     def json_image_text(value, type, expression = nil, pretty: false)
       if value.is_a?(TimestampValue) && value.zoned
-        charge unless value.micros.is_a?(Float)
+        charge_checked unless value.micros.is_a?(Float)
         return JsonValue.escape(render_timestamp(value, json: true))
       elsif value.is_a?(RangeValue)
         return JsonValue.escape(render_value(value, type, meter: true))

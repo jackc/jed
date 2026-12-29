@@ -19,7 +19,7 @@ module JedNative
       evaluator = JsonPathEvaluator.new(path, document.value, vars: variables.value, context: context, variable_bases: operator ? 0 : 1)
       result = evaluator.run(exists: base == 'jsonb_path_exists', silent: silent)
       items = result[:items]
-      context&.charge(items.length) unless set_returning
+      context&.charge_checked(items.length) unless set_returning
       case base
       when 'jsonb_path_exists'
         result[:error] ? nil : !items.empty?
@@ -30,7 +30,7 @@ module JedNative
         end
         items[0]
       when 'jsonb_path_query_array'
-        context&.charge(JsonValue.payload(items)) unless constant
+        context&.charge_checked(JsonValue.payload(items)) unless constant
         JsonValue.new(items)
       when 'jsonb_path_query_first'
         items.empty? ? nil : JsonValue.new(items[0])
@@ -81,7 +81,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :jsonpath_function
-      charge
+      charge_checked
       args = expression.args.map { |arg| evaluate(arg, row, group) }
       JsonPathFunctions.call(expression.value, args, context: self, operator: expression.extra[:operator], constant: respond_to?(:constant_expression?) && constant_expression?(expression))
     end
@@ -96,7 +96,7 @@ module JedNative
       @jsonpath_source_compile = false
       arguments = expression.args.map { |argument| evaluate(argument, []) }
       values = JsonPathFunctions.call(expression.value, arguments, context: self, set_returning: true) || []
-      charge(values.length)
+      charge_checked(values.length)
       name = source[:columns]&.first || source[:column_aliases]&.first || source[:alias] || call[:name]
       columns = [{ name: name, table: source[:alias] || call[:name], type: 'jsonb' }]
       rows = values.map { |value| [value] }

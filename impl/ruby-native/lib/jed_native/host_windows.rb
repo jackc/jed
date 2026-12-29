@@ -81,7 +81,7 @@ module JedNative
     def read(arg, index)
       refuse unless arg.between?(0, @args.length - 1)
       return unless index.between?(0, size - 1)
-      @engine.charge
+      @engine.charge_checked
       cache = @cache[arg]
       unless cache.key?(index)
         entry = @rows[index]
@@ -139,8 +139,8 @@ module JedNative
       owner = query_memory_owner if @query_memory
       window = HostWindow.new(self, expression, partition, frame, spec[:order_by], owner)
       partition.each_with_index do |entry, index|
-        charge
-        charge(sig.cost)
+        charge_checked
+        charge_checked(sig.cost)
         value = window.run(sig.kernel, index)
         unless value.nil?
           if Types::INTEGER_BITS.key?(expression.type)

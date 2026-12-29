@@ -14,7 +14,7 @@ module JedNative
       groups = (digits + 3) / 4
       work = groups * groups
       work *= digits.bit_length if sqrt
-      context.charge(work)
+      context.charge_checked(work)
       context.consume_scalar_bytes(8 * digits) if context.respond_to?(:consume_scalar_bytes)
     end
     def mul(a, b, scale) = Decimal.new(a.coefficient * b.coefficient, a.scale + b.scale, check: false).round(scale)

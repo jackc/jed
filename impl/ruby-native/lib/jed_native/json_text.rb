@@ -75,14 +75,14 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :json_constructor
-        charge
+        charge_checked
         value = evaluate(expression.args[0], row, group)
         return nil if value.nil?
         value = JsonValue.parse(value)
         raise Error.new('22030', 'duplicate JSON object key') if expression.extra[:unique] && !value.unique_keys?
         return value
       elsif expression.kind == :is_json
-        charge
+        charge_checked
         value = evaluate(expression.args[0], row, group)
         return nil if value.nil?
         begin

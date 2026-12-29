@@ -36,7 +36,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless expression.instance_variable_defined?(:@native_filter_conjunction)
-      charge
+      charge_checked
       left = evaluate(expression.args[0], row, group)
       return left unless left == true
       evaluate(expression.args[1], row, group)

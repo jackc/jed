@@ -416,7 +416,7 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :enum_function
-        charge
+        charge_checked
         enum = @enums[expression.extra[:enum]] or raise Error.new('42704', "type \"#{expression.extra[:enum]}\" does not exist")
         values = enum.values
         case expression.value

@@ -17,7 +17,7 @@ module JedNative
 
     def run(exists: false, silent: false)
       @existence = exists
-      charge((@source_text || @path.to_s).bytesize)
+      charge_checked((@source_text || @path.to_s).bytesize)
       charge_regex(@path.root)
       items = []
       catch(:jsonpath_first_item) do
@@ -33,7 +33,7 @@ module JedNative
     end
 
     private
-    def charge(amount = 1) = @context&.charge(amount)
+    def charge_checked(units = 1) = @context&.charge_checked(units)
     def json_error(code, message) = raise(Error.new(code, message))
     def keys(object) = object.keys.sort_by { |key| [key.bytesize, key.b] }
     def unwrap(items) = @strict ? items : items.flat_map { |item| item.is_a?(Array) ? item : [item] }
@@ -44,7 +44,7 @@ module JedNative
         current = pending.pop
         case current
         when Hash
-          charge(current[:program].code.length) if current[:kind] == :regex
+          charge_checked(current[:program].code.length) if current[:kind] == :regex
           # Reverse the push order to keep the original preorder checkpoints.
           current.values.reverse_each { |value| pending << value if value.is_a?(Array) || value.is_a?(Hash) }
         when Array
@@ -77,20 +77,20 @@ module JedNative
         json_error('22038', 'left arithmetic operand is not a single number') unless left.length == 1 && numeric?(left[0])
         json_error('22038', 'right arithmetic operand is not a single number') unless right.length == 1 && numeric?(right[0])
         a, b = Decimal.parse(left[0]), Decimal.parse(right[0])
-        charge
-        charge(decimal_extra(node[:op], a, b)) unless b.zero? && %w[/ %].include?(node[:op])
+        charge_checked
+        charge_checked(decimal_extra(node[:op], a, b)) unless b.zero? && %w[/ %].include?(node[:op])
         result = Types.binary(node[:op], a, b, type: 'decimal')
-        charge
+        charge_checked
         output.call(result)
       when :unary
         values = unwrap(collect(node[:expr], current, last, suppressed))
         values.each do |value|
-          charge
+          charge_checked
           unless numeric?(value)
             next if @existence && !@strict && !@unary_continuation
             json_error('2203B', 'unary arithmetic operand is not a number')
           end
-          charge
+          charge_checked
           output.call(node[:op] == '-' ? -value : value)
         end
       else output.call(predicate(node, current, last, suppressed))
@@ -137,9 +137,9 @@ module JedNative
         unwrapping = %i[member members filter].include?(step[:kind]) || step[:kind] == :method && !%w[type size].include?(step[:name])
         targets = !@strict && unwrapping && value.is_a?(Array) ? value : [value]
         targets.each do |target|
-          charge
+          charge_checked
           emit = lambda do |item, next_last = last, suppress = suppressed|
-            charge
+            charge_checked
             out << [item, next_last, suppress, @container_bases[item] || origin]
           end
           case step[:kind]
@@ -147,7 +147,7 @@ module JedNative
             if target.is_a?(Hash)
               found = false
               keys(target).each do |key|
-                charge
+                charge_checked
                 next unless key == step[:name]
                 emit.call(target[key])
                 found = true
@@ -201,7 +201,7 @@ module JedNative
             until pending.empty?
               child, level = pending.pop
               next if high != :last && level > high
-              charge
+              charge_checked
               nested = container_children(child)
               selected = if low == :last then high == :last && nested.empty? && !child.is_a?(Array) && !child.is_a?(Hash)
               else level >= low
@@ -260,12 +260,12 @@ module JedNative
         yes, unknown = false, false
         left.each do |a|
           right.each do |b|
-            charge
+            charge_checked
             result = if node[:kind] == :regex
               a.is_a?(String) ? node[:program].match?(a, context: @context) : nil
             elsif node[:kind] == :starts
               if a.is_a?(String) && b.is_a?(String)
-                charge([[a.length, b.length].min - 1, 0].max)
+                charge_checked([[a.length, b.length].min - 1, 0].max)
                 a.start_with?(b)
               end
             else
@@ -291,10 +291,10 @@ module JedNative
         return op == '!=' if a.nil? != b.nil?
         comparison = 0
       elsif numeric?(a) && numeric?(b)
-        charge(decimal_extra('=', Decimal.parse(a), Decimal.parse(b)))
+        charge_checked(decimal_extra('=', Decimal.parse(a), Decimal.parse(b)))
         comparison = a <=> b
       elsif a.is_a?(String) && b.is_a?(String)
-        charge([[a.length, b.length].min - 1, 0].max)
+        charge_checked([[a.length, b.length].min - 1, 0].max)
         comparison = a <=> b
       elsif [true, false].include?(a) && [true, false].include?(b)
         comparison = (a ? 1 : 0) <=> (b ? 1 : 0)

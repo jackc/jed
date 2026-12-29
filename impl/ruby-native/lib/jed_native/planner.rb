@@ -111,7 +111,7 @@ module JedNative
       units = 0
       forms, compressed, size = codec.plan_record(table, key, values, capacity,
         compression_units: meter ? ->(count) { units += count } : nil)
-      charge(units) if meter && units.positive?
+      charge_checked(units) if meter && units.positive?
       changed = false
       values.each_with_index do |value, index|
         next unless value.is_a?(StoredValue) && forms[index] != value.form
@@ -190,7 +190,7 @@ module JedNative
       overflow = false
       null_count, width_sum, occurrences = 0, 0, 0
       terms, pruned, oversized_terms = {}, false, false
-      charge(primary_page_count(stored))
+      debit(primary_page_count(stored))
       positions = stored[:rows].each_with_index.to_h { |row, index| [row.object_id, index] } unless stored[:rows].is_a?(PagedRows)
       rows.each_with_index do |(storage_key, row), position|
         location = positions ? positions.fetch(row.object_id) : row
@@ -198,7 +198,7 @@ module JedNative
         value = statistics_value(type, row[ordinal])
         priority = statistics_hash(storage_key)
         if value.nil?
-          charge
+          debit
           null_count += 1
           sample.retain([priority, position, false, false, nil, nil])
           next
@@ -206,7 +206,7 @@ module JedNative
         body = codec.encode_value(type, value)
         key = eligible ? codec.key_body(type, value, column[:collation] == 'C' ? nil : column[:collation]) : nil
         width = key ? key.bytesize : body.bytesize - 1
-        charge([width, 1].max)
+        debit([width, 1].max)
         width_sum = [MAX_I64, width_sum + width].min
         if eligible
           hash = statistics_hash(key)
@@ -219,7 +219,7 @@ module JedNative
         end
         if term_eligible
           codec.gin_value_terms(type, value).each do |term|
-            charge([term.bytesize, 1].max)
+            debit([term.bytesize, 1].max)
             occurrences = [MAX_I64, occurrences + 1].min
             bucket = (occurrences + FileFormat::TERM_BUCKET_WIDTH - 1) / FileFormat::TERM_BUCKET_WIDTH
             if term.bytesize > RETAINED_BYTES
@@ -311,8 +311,8 @@ module JedNative
         next if definitions.empty?
         definitions.each { |index| secondary_metadata(stored, index) }
         definitions.each do |_index|
-          charge(primary_page_count(stored))
-          stored[:rows].each { charge }
+          debit(primary_page_count(stored))
+          charge_each(stored[:rows].length)
         end
         codec = statistics_codec
         ordered, auxiliary = definitions.partition { |index| !index[:method] || index[:method] == 'btree' }

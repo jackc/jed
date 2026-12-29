@@ -84,7 +84,7 @@ module JedNative
           rows = document.value.map do |item|
             value = JsonValue.new(item)
             result = name.end_with?('_text') ? value.text : value
-            charge(result.bytesize) if name.end_with?('_text') && (item.is_a?(Hash) || item.is_a?(Array)) && !arguments.all? { |arg| constant_expression?(arg) }
+            charge_checked(result.bytesize) if name.end_with?('_text') && (item.is_a?(Hash) || item.is_a?(Array)) && !arguments.all? { |arg| constant_expression?(arg) }
             [result]
           end
         else
@@ -100,12 +100,12 @@ module JedNative
         end
         rows = entries.map do |key, value|
           if name.end_with?('_text') && value.binary && (value.value.is_a?(Hash) || value.value.is_a?(Array)) && !arguments.all? { |arg| constant_expression?(arg) }
-            charge(value.text.bytesize)
+            charge_checked(value.text.bytesize)
           end
           name.end_with?('object_keys') ? [key] : [key, name.end_with?('_text') ? value.binary ? value.text : value.subtree(value.tree, text: true) : value]
         end
       end
-      charge(rows.length)
+      charge_each(rows.length)
       Relation.new(columns: columns, rows: rows)
     end
 

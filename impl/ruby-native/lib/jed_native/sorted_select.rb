@@ -35,7 +35,7 @@ module JedNative
       scan_start = @cost if @explain_profile_frames
       input = execute_scan_access(stored, predicate, access)
       unless input
-        charge(full_scan_pages(stored))
+        debit(full_scan_pages(stored))
         charge_scan_payload(stored)
         ordinals = stored[:native_primary_entries]&.lazy&.map(&:last) || stored[:rows].each_index
         input = scan_rows(stored, ordinals)
@@ -69,7 +69,7 @@ module JedNative
       unless limit == 0 && keys.all? { |expression| expression.kind == :column } && !collated && !spill_sort
         input.each do |row|
           begin
-          charge
+          predicate ? charge_checked : charge
           profile_accumulate(:scan, @cost - scan_resume) if @explain_profile_frames
           filter_start = @cost if @explain_profile_frames
           accepted = !predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(predicate, row)) == true
@@ -146,7 +146,7 @@ module JedNative
         row = entry[0]
         values = projection_kernel ? projection_kernel.call(self, row, @params) : expressions.map { |expression| evaluate(expression, row) }
         query_memory_add_row(output_owner, values, columns) if output_owner
-        charge
+        charge_checked
         output << values
       end
       profile_checkpoint(:root) if @explain_profile_frames

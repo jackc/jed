@@ -47,7 +47,7 @@ module NativeCompiledTextElisionTests
   module EngineProbe
     attr_accessor :elision_events, :elision_charge_hook, :elision_observe_work
 
-    def charge(amount = 1)
+    def debit(amount = 1)
       elision_events << [:charge, amount, cost]
       elision_charge_hook&.call(amount, cost)
       super
@@ -109,7 +109,7 @@ module NativeCompiledTextElisionTests
       rows.map do |row|
         current.charge if mode == :stream
         values = expressions.map { |expression| current.evaluate(expression, row) }
-        current.charge if mode == :stream
+        current.charge_checked if mode == :stream
         values
       end
     when :aggregate then current.compute_aggregate(expressions.first, rows)
@@ -124,7 +124,7 @@ module NativeCompiledTextElisionTests
     current.elision_events, current.elision_charge_hook = events, hook
     current.elision_observe_work = observe_work
     current.max_cost, current.lifetime_max_cost = statement, lifetime
-    current.instance_variable_set(:@lifetime_cost, prior)
+    current.instance_variable_get(:@session_cost).total = prior
     account = JedNative::QueryMemoryAccount.new(8192)
     account.reserve(4096)
     owner = nil

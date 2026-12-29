@@ -72,7 +72,7 @@ module JedNative
         accepted = emit(filter, 1)
         line("next unless #{accepted} == true")
       end
-      charge
+      charge_checked
       if argument.kind == :star
         raise Unsupported if @node_count >= MAX_NODES
         @node_count += 1

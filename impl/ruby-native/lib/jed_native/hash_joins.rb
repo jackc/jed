@@ -79,17 +79,21 @@ module JedNative
       own + (expression.args || []).sum { |arg| hash_join_operator_count(arg) }
     end
 
+    # The four-byte blocks of join-key work in one encoded key (cost.md "JOIN").
+    def hash_key_blocks(bytes) = bytes > 4 ? (bytes + 3) / 4 : 1
+
     def hash_join_row_key(row, keys, side, codec)
+      unit = side == 1 ? CostSchedule::HASH_BUILD : CostSchedule::HASH_PROBE
       parts = []
       present = true
       keys.each do |key|
         value, type = row[key[side]], key[2]
         if value.nil?
-          charge
+          charge(unit)
           present = false
         else
           body = codec.key_body(type, statistics_value(type, value))
-          charge([body.bytesize, 1].max)
+          charge(unit * hash_key_blocks(body.bytesize))
           parts << [body.bytesize].pack('N') << body
         end
       end
@@ -101,7 +105,7 @@ module JedNative
       bytes = hash_join_row_key(row, keys, 0, codec)
       return [] unless bytes
       (buckets[statistics_hash(bytes)] || []).filter_map do |candidate, index|
-        charge([[bytes.bytesize, candidate.bytesize].min, 1].max)
+        charge(CostSchedule::HASH_PROBE * hash_key_blocks([bytes.bytesize, candidate.bytesize].min))
         index if bytes == candidate
       end
     end

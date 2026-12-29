@@ -123,31 +123,31 @@ module JedNative
     def evaluate(expression, row, group = nil)
       if expression.kind == :cast && expression.type == 'jsonpath'
         value = evaluate(expression.args.first, row, group)
-        charge
+        charge_checked
         return nil if value.nil?
-        charge(value.bytesize)
+        charge_checked(value.bytesize)
         return cast_value(value, 'jsonpath')
       end
       if expression.kind == :cast && expression.extra&.dig(:type_mod)
-        charge
+        charge_checked
         value = cast_value(evaluate(expression.args.first, row, group), expression.type, source_type: expression.args.first.type)
         source = expression.args.first.type
         if !constant_expression?(expression) && expression.type == 'text' && (source.end_with?('[]') || %w[bytea jsonb].include?(source))
-          charge(LogicalMemory.payload(value, expression.type))
+          charge_checked(LogicalMemory.payload(value, expression.type))
         end
         return explicit_modifier(value, expression.type, expression.extra[:type_mod])
       end
       if expression.kind == :binary && expression.value == '||' && expression.type == 'bytea'
-        charge
+        charge_checked
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         return left.nil? || right.nil? ? nil : Bytea.new(left + right)
       end
       if expression.kind == :case && expression.args[0]
-        charge
+        charge_checked
         operand, branches, fallback = expression.args
         value = evaluate(operand, row, group)
         branches.each do |condition, result|
-          charge
+          charge_checked
           test = evaluate(condition, row, group)
           a, b = comparison_values(value, test, operand.type, condition.type)
           if !a.nil? && !b.nil? && Types.compare(a, b).zero?
@@ -157,7 +157,7 @@ module JedNative
         return cast_value(evaluate(fallback, row, group), expression.type)
       end
       if expression.kind == :binary && COMPARISONS.include?(expression.value) && expression.args.all? { |arg| arg.type == 'record' }
-        charge
+        charge_checked
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         a, b = expression.args
         if a.kind == :row && b.kind == :row

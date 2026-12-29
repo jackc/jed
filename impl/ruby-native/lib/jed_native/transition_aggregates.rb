@@ -192,7 +192,7 @@ module JedNative
     end
 
     def call_transition(fn, values)
-      charge(fn.cost)
+      charge_checked(fn.cost)
       if fn.is_a?(InternalFunction)
         fn.definition[:args].each_with_index do |type, i|
           domain_check(values[i], type) if domain_erase(type)
@@ -244,7 +244,7 @@ module JedNative
       reset = !left || low < left || high < right || low > right
       unless reset
         left.upto(low - 1) do |i|
-          charge
+          charge_checked
           args = values_at.call(i)
           next if agg.inverse.strict && args.any?(&:nil?)
           count -= 1
@@ -261,7 +261,7 @@ module JedNative
       end
       state, count, right = agg.initial, 0, low if reset
       right.upto(high - 1) do |i|
-        charge
+        charge_checked
         args = values_at.call(i)
         next if agg.step.strict && args.any?(&:nil?)
         state = if agg.step.strict && count.zero? && state.nil?

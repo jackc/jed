@@ -391,7 +391,7 @@ module JedNative
         return ArrayValue.new(elements, element_type: value.element_type, dimensions: value.dimensions, lower_bounds: value.lower_bounds)
       end
       return value unless value.is_a?(HostValue)
-      charge
+      charge_checked
       lane = value.lane
       result = host.typmod_apply.call(lane.is_a?(String) ? lane.dup : lane, typmod, explicit)
       result = result.b if result.is_a?(String)
@@ -697,7 +697,7 @@ module JedNative
         unless expression.extra[:array]
           # A call of the cast's function: its cost is charged before its strict NULL check, as
           # any host call's is (extensibility.md §4.2), then a NULL operand yields NULL.
-          charge(function.cost)
+          charge_checked(function.cost)
           value = evaluate(expression.args[0], row, group)
           return nil if value.nil?
           return bind_host_result(function, function.call_one(value))
@@ -707,7 +707,7 @@ module JedNative
         if expression.extra[:array]
           # An element-wise array cast is a cast node (one operator_eval) calling the function per
           # present element (host-types.md §5.2); an implicit unifying conversion charges only the calls.
-          charge if expression.extra[:node]
+          charge_checked if expression.extra[:node]
           return ArrayValue.new(value.map { |element| element.nil? ? nil : host_cast_call(function, element) },
                                 element_type: expression.type.delete_suffix('[]'), dimensions: value.dimensions, lower_bounds: value.lower_bounds)
         end
@@ -717,7 +717,7 @@ module JedNative
         return value unless collatable_type?(expression.type)
         CollationRules.wrap(value, expression.instance_variable_get(:@native_collation))
       when :host_typmod_input
-        charge(2)
+        charge_checked(2)
         text = evaluate(expression.args.first, row, group)
         return nil if text.nil?
         return read_host_text(text, expression.value, expression.extra[:typmod], expression.extra[:array])
@@ -731,11 +731,11 @@ module JedNative
         # anynonarray || text renders the host value through its output, not a registered cast.
         value = evaluate(expression.args[0], row, group)
         return super unless value.is_a?(HostValue)
-        charge
+        charge_checked
         render_value(value, expression.args.first.type, meter: true)
       when :binary
         if HOST_VARLEN_COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
-          charge
+          charge_checked
           left, right = expression.args.map { |arg| evaluate(arg, row, group) }
           scalar_work(expression.value, left, right)
           return Types.binary(expression.value, left, right, type: expression.type)
@@ -884,7 +884,7 @@ module JedNative
           started = true
           next
         end
-        aggregate.cost.times { charge } if aggregate.cost.positive?
+        aggregate.cost.times { charge_checked } if aggregate.cost.positive?
         state = host_aggregate_step(aggregate, state, values)
         dead = true if state.nil?
       end
@@ -932,14 +932,14 @@ module JedNative
         # Only a varbytes value compares as bytea; a bytes(n) value is a fixed-width scalar (§10).
         return if [left, right].any? { |value| (cls = value.key_type&.cls) && cls != TypeDirectory::CLASS_VARBYTES }
         width = [a.bytesize, b.bytesize].min
-        charge(width - 1) if width > 1
+        charge_checked(width - 1) if width > 1
         return
       end
       super
     end
 
     def host_cast_call(function, value)
-      charge(function.cost)
+      charge_checked(function.cost)
       bind_host_result(function, function.call_one(value))
     end
 

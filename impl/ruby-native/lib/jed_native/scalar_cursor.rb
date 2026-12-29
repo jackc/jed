@@ -54,7 +54,7 @@ module JedNative
 
     def initialize_scalar_cursor(cursor, session, plan, params)
       @types, @params = plan.catalog_types, params
-      @native_cursor, @cursor_session = cursor, session
+      @native_cursor = cursor
       @native_binding_types, @native_binding_active = plan.binding.types, true
       @cost = @scalar_bytes = 0
       @transaction, @dirty, @closed = nil, false, false
@@ -73,10 +73,7 @@ module JedNative
     def scalar_cursor_values(cursor_plan)
       # Engine#run checks this before compilation, even for a predicate that
       # suppresses all output without charging any work.
-      @lifetime_cost = @cursor_session.engine.lifetime_cost
-      if @lifetime_max_cost.positive? && @lifetime_cost >= @lifetime_max_cost
-        raise Error.new('54P02', 'session cost limit exceeded')
-      end
+      cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
       statement = cursor_plan.ast
       types = @native_binding_types
       context = read_plan_context
@@ -97,18 +94,15 @@ module JedNative
         # General deferred projections reserve the output row before evaluating
         # its expressions. Their zero-work checkpoints and error cost prefixes
         # differ from the prepared expression lane, which charges afterward.
-        charge(0)
-        @cost += 1
-        @lifetime_cost += 1
-        @cursor_session.engine.instance_variable_set(:@lifetime_cost, @lifetime_cost)
+        charge
         values = Array.new(plan.projections.length) do |index|
-          charge(0)
+          guard
           evaluate(plan.projections[index], EMPTY_ARRAY)
         end
       else
         values = kernels&.projection ? kernels.projection.call(self, EMPTY_ARRAY, @params) :
           Array.new(plan.projections.length) { |index| evaluate(plan.projections[index], EMPTY_ARRAY) }
-        charge # row_produced, after all projection work
+        charge_checked # row_produced, after all projection work
       end
       values
     end

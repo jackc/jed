@@ -37,7 +37,7 @@ module JedNative
           args.last.times { emit.call([args.first]) }
         end
         prepare = lambda do |engine, separator|
-          engine.charge(5)
+          engine.charge_checked(5)
           raise Error.new('22023', 'separator must be nonempty') if separator.empty?
           separator
         end

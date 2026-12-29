@@ -132,10 +132,10 @@ module JedNative
       @native_binding_types, @native_binding_active = binding.types, true
       @explain_options = statement
       @explain_plans = {}
-      before_cost, before_lifetime = @cost, @lifetime_cost
+      before_cost, before_lifetime = @cost, @session_cost.total
       root = build_query_plan(inner)
       # Compilation is unmetered metadata work, including static validation.
-      @cost, @lifetime_cost = before_cost, before_lifetime
+      @cost, @session_cost.total = before_cost, before_lifetime
       analyzed = nil
       if statement[:analyze]
         @explain_runtime_plans = @explain_plans
@@ -157,7 +157,7 @@ module JedNative
       # Rendering is already complete. Its outcome meter records rows without
       # another execution checkpoint; a ceiling is checked when work starts.
       @cost = [MAX_ESTIMATE, @cost + rows.length].min
-      @lifetime_cost = [MAX_ESTIMATE, @lifetime_cost + rows.length].min
+      @session_cost.total = [MAX_ESTIMATE, @session_cost.total + rows.length].min
       columns, types = %w[depth node detail], %w[i32 text text]
       if statement[:costs]
         columns += %w[est_rows est_cost]

@@ -59,7 +59,7 @@ module JedNative
         CompositeValue.new(values, type_name: 'record', field_names: values.each_index.map { |index| "f#{index + 1}" })
       when :initplan then initplan_value(expression)
       when :query_value
-        charge
+        charge_checked
         relation = correlated(expression.extra[:scope], row) { select(expression.value) }
         begin
           query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
@@ -67,19 +67,19 @@ module JedNative
           query_memory_release(relation) if @query_memory
         end
       when :row_query_compare
-        charge
+        charge_checked
         left, right = expression.args.map { |argument| evaluate(argument, row, group) }
         a, b = expression.args
         left, right = comparison_fields(left, right, a.args.map(&:type), b.extra[:field_types])
         compare_sql_rows(expression.value, left, right)
       when :quantified
-        charge
+        charge_checked
         left, values = expression.args.map { |argument| evaluate(argument, row, group) }
         return nil if values.nil?
         all = expression.extra[:quantifier] == 'all'
         unknown = false
         values.each do |right|
-          charge
+          charge_checked
           a, b = comparison_values(left, right, expression.args.first.type, expression.args.last.type.delete_suffix('[]'))
           scalar_work(expression.extra[:op], a, b) if a.is_a?(Decimal) || b.is_a?(Decimal)
           value = Types.binary(expression.extra[:op], a, b, type: 'boolean')
@@ -88,7 +88,7 @@ module JedNative
         end
         unknown ? nil : all
       when :query_membership
-        charge
+        charge_checked
         data = expression.extra
         # An uncorrelated source runs on first use, before its left operand.
         choices = if data[:correlated]
@@ -106,7 +106,7 @@ module JedNative
         result = all
         unknown = false
         choices.each do |values|
-          charge
+          charge_checked
           right = data[:row_value] ? values : values.first
           operand = expression.args.first
           value = if data[:row_value]

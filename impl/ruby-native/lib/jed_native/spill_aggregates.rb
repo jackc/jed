@@ -34,7 +34,7 @@ module JedNative
           raise Error.new('22030', 'duplicate JSON object key')
         end
         unless name.end_with?('_strict') && operand.nil?
-          charge
+          charge_checked
           image = json_image_value(operand, expression.args[1].type, expression.args[1], binary: name.start_with?('jsonb'))
           collections.push(owner, [key, image])
         end

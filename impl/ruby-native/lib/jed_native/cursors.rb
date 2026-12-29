@@ -120,12 +120,6 @@ module JedNative
       return false if cursor_output?
       super
     end
-    def charge(amount = 1)
-      @lifetime_cost = @cursor_session.engine.lifetime_cost if @cursor_session
-      super
-    ensure
-      @cursor_session.engine.instance_variable_set(:@lifetime_cost, @lifetime_cost) if @cursor_session
-    end
   end
   Engine.prepend(CursorExecution)
 
@@ -181,7 +175,6 @@ module JedNative
       @engine.instance_variable_set(:@dirty, false)
       @engine.instance_variable_set(:@closed, false)
       @engine.instance_variable_set(:@native_cursor, self)
-      @engine.instance_variable_set(:@cursor_session, session)
       @engine.instance_variable_set(:@cost, 0)
       @engine.instance_variable_set(:@native_cursor_emitted, false)
       @engine.instance_variable_set(:@cursor_select_depth, 0)
@@ -204,7 +197,6 @@ module JedNative
             @engine.instance_variable_set(:@native_binding_types, prebound_types)
             @engine.instance_variable_set(:@native_binding_active, true)
           end
-          @engine.instance_variable_set(:@lifetime_cost, session.engine.lifetime_cost)
           result = @engine.run(ast, params)
           unless @engine.instance_variable_get(:@native_cursor_emitted)
             result.rows.each { |row| accept_row(row, result.columns.zip(result.column_types).map { |name, type| { name: name, type: type } }) }

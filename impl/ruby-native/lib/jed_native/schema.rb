@@ -19,7 +19,8 @@ module JedNative
       scan = lambda do
         unless scanned
           unless original[:rows].empty?
-            charge(full_scan_pages(original) + original[:rows].length)
+            debit(full_scan_pages(original))
+            charge_each(original[:rows].length)
             charge_scan_payload(original, nil, (0...original[:columns].length).to_a)
           end
           scanned = true
@@ -259,8 +260,8 @@ module JedNative
                   checked_length = !expr && column[:type_mod] && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
                   t[:rows].each do |row|
                     if checked_length
-                      charge if old_type != column[:type]
-                      charge
+                      charge_checked if old_type != column[:type]
+                      charge_checked
                     end
                     row[index] = assign(expr ? evaluate(expr, row) : row[index], column, expr)
                   end
@@ -288,7 +289,8 @@ module JedNative
           # Imported UNIQUE constraints retain their backing index for paging.
           # Their keys were checked above, just as for an in-memory constraint.
           next if t[:constraints].any? { |constraint| constraint[:kind] == :unique && constraint[:name] == index[:name] }
-          charge(1 + t[:rows].length) unless t[:rows].empty?
+          debit unless t[:rows].empty?
+          charge_each(t[:rows].length)
           columns = table_columns(t)
           expressions = (index[:elements] || []).map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
           predicate = compile_bound_predicate(index, columns)
