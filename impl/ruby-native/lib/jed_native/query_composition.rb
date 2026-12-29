@@ -58,14 +58,6 @@ module JedNative
       relation
     end
 
-    def sql_set_key(value)
-      case value
-      when Float then value.nan? ? :sql_nan : value
-      when Array then value.map { |item| sql_set_key(item) }
-      else value
-      end
-    end
-
     def select_set(stmt)
       left = nested_execution { select(stmt[:left]) }
       right = nested_execution { select(stmt[:right]) }
@@ -107,17 +99,17 @@ module JedNative
         state_owner = query_memory_owner
         types = columns.map { |column| column[:type] }
         remember = lambda do |set, row|
-          unless set.key?(sql_set_key(row))
+          unless set.key?(grouping_key(row))
             query_memory_add(state_owner, MemorySchedule::ENTRY + query_memory_key_bytes(row, types))
-            set[sql_set_key(row)] = 0
+            set[grouping_key(row)] = 0
           end
-          set[sql_set_key(row)] += 1
+          set[grouping_key(row)] += 1
         end
         seen = {}
         rows = if operation == 'union'
           (lrows + rrows).select do |row|
             next true if stmt[:all]
-            next false if seen.key?(sql_set_key(row))
+            next false if seen.key?(grouping_key(row))
             remember.call(seen, row)
             true
           end
@@ -125,11 +117,11 @@ module JedNative
           counts = {}
           rrows.each { |row| remember.call(counts, row) }
           lrows.select do |row|
-            found = counts.fetch(sql_set_key(row), 0).positive?
-            counts[sql_set_key(row)] -= 1 if found && stmt[:all]
+            found = counts.fetch(grouping_key(row), 0).positive?
+            counts[grouping_key(row)] -= 1 if found && stmt[:all]
             next false unless operation == 'intersect' ? found : !found
             next true if stmt[:all]
-            next false if seen.key?(sql_set_key(row))
+            next false if seen.key?(grouping_key(row))
             remember.call(seen, row)
             true
           end
@@ -143,13 +135,13 @@ module JedNative
         end
       else
         rows = case operation
-             when 'union' then stmt[:all] ? lrows + rrows : (lrows + rrows).uniq { |row| sql_set_key(row) }
+             when 'union' then stmt[:all] ? lrows + rrows : (lrows + rrows).uniq { |row| grouping_key(row) }
              when 'intersect', 'except'
-               counts = rrows.map { |row| sql_set_key(row) }.tally
-               input = stmt[:all] ? lrows : lrows.uniq { |row| sql_set_key(row) }
+               counts = rrows.map { |row| grouping_key(row) }.tally
+               input = stmt[:all] ? lrows : lrows.uniq { |row| grouping_key(row) }
                input.select do |row|
-                 found = counts.fetch(sql_set_key(row), 0).positive?
-                 counts[sql_set_key(row)] -= 1 if found && stmt[:all]
+                 found = counts.fetch(grouping_key(row), 0).positive?
+                 counts[grouping_key(row)] -= 1 if found && stmt[:all]
                  operation == 'intersect' ? found : !found
                end
              else raise Error.new('42601', 'unknown set operation')
@@ -235,8 +227,12 @@ module JedNative
           end
         end
       end
+      offset, limit = select_window_bounds(stmt)
       rows = relation.rows
       unless keys.empty?
+        # VALUES sorts as the SELECT it abbreviates; a set operation's sort pays
+        # only for its keys (cost.md §3 "Set operations").
+        charge_order_work(rows.length, order_units(top_k_rows(limit, offset))) unless set_operation
         keyed = rows.each_with_index.map { |row, index| [row, keys.map { |key| evaluate(key, row) }, index] }
         keyed.each { |_, values| charge_sort_keys(values) }
         if @query_memory
@@ -256,11 +252,6 @@ module JedNative
         rows = keyed.map(&:first)
         query_memory_release(decoration_owner) if decoration_owner
       end
-      offset = stmt[:offset] ? evaluate(compile(stmt[:offset], []), []) : 0
-      limit = stmt[:limit] ? evaluate(compile(stmt[:limit], []), []) : nil
-      offset ||= 0
-      raise Error.new('2201X', 'negative OFFSET') if offset.negative?
-      raise Error.new('2201W', 'negative LIMIT') if limit && limit.negative?
       rows = rows.drop(offset) unless offset.zero?
       rows = rows.take(limit) if limit
       result = Relation.new(columns: relation.columns, rows: rows)

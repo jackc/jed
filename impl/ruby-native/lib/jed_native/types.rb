@@ -70,6 +70,13 @@ module JedNative
       s = [@scale, other.scale].max
       self.class.new(@coefficient * 10**(s - @scale) + other.coefficient * 10**(s - other.scale), s)
     end
+    # A running SUM may pass the result range and come back (cost.md §3
+    # "Aggregate folds"), so only #in_range tests it.
+    def accumulate(other)
+      s = [@scale, other.scale].max
+      self.class.new(@coefficient * 10**(s - @scale) + other.coefficient * 10**(s - other.scale), s, check: false)
+    end
+    def in_range = self.class.new(@coefficient, @scale)
     def -(other) = self + -self.class.parse(other)
     def *(other)
       other = self.class.parse(other)

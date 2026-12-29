@@ -155,7 +155,7 @@ module JedNative
         rows.each do |row|
           values = expressions.map { |expression| evaluate(expression, row) }
           charge_hash_keys(values)
-          next unless seen.insert(values)
+          next unless seen.insert(grouping_key(values))
           charge_state_entry
           output.push(values)
         end
@@ -228,7 +228,7 @@ module JedNative
       input.each do |row|
         predicate ? charge_checked : charge
         next if predicate && evaluate(predicate, row) != true
-        key = [evaluate(key_expression, row)]
+        key = grouping_key([evaluate(key_expression, row)])
         fresh = false
         if groups
           found, state = groups.get(key)
@@ -638,6 +638,7 @@ module JedNative
             keys[index].kind == :column ? row[keys[index].value] : row[scope.length + decorated.index(index)]
           end
           charge_hash_keys(tuple)
+          tuple = grouping_key(tuple)
           found, state = groups.get(tuple)
           if found
             state = state.dup
@@ -665,7 +666,7 @@ module JedNative
             if aggregate.extra[:distinct]
               next if values.first.nil? && !distinct_keeps_null?(aggregate)
               charge_hash_key(values.first)
-              next unless seen.insert([state[0], index, *values])
+              next unless seen.insert(grouping_key([state[0], index, *values]))
               charge_state_entry
             end
             unless orders.empty?
@@ -731,9 +732,7 @@ module JedNative
       when 'count' then state[0] += 1 unless value.nil?
       when 'sum', 'avg'
         unless value.nil?
-          operand = cast_value(value, expression.type)
-          decimal_aggregate_work(state[0], operand, :+) if operand.is_a?(Decimal)
-          state[0] = Types.binary('+', state[0], operand, type: expression.type)
+          state[0] = sum_fold(state[0], cast_value(value, expression.type), expression.type)
           state[1] = name == 'sum' ? true : state[1] + 1
         end
       when 'min', 'max'
@@ -760,8 +759,8 @@ module JedNative
     def spill_finalize(expression, state, collections, owner)
       name = expression.value
       case name
-      when 'sum' then state[1] ? state[0] : nil
-      when 'avg' then state[1].zero? ? nil : Types.binary('/', state[0], cast_value(state[1], expression.type), type: expression.type)
+      when 'sum' then state[1] ? sum_result(expression, state[0], nil) : nil
+      when 'avg' then state[1].zero? ? nil : sum_result(expression, state[0], state[1])
       when *FIXED_SPILL_AGGREGATES then state[0]
       when 'array_agg'
         return nil unless state[0]

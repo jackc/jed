@@ -908,10 +908,21 @@ module JedNative
         return [:output, index, order]
       end
       matches = columns.each_index.select { |ordinal| columns[ordinal][:name] == node[:name] }
-      if matches.map { |ordinal| projections[ordinal][:expr] }.uniq.length > 1
+      if matches.length > 1 && matches.map { |ordinal| output_identity(projections[ordinal][:expr], input_columns) }.uniq.length > 1
         raise Error.new('42702', "ORDER BY \"#{node[:name]}\" is ambiguous")
       end
       [:output, matches.first, order]
+    end
+
+    # Two select items that read one input column are the same output, however
+    # each spells it.
+    def output_identity(node, input_columns)
+      return node if contains_aggregate?(node)
+      expression = compile(node, input_columns)
+      if expression.kind == :field && expression.args[0].extra.is_a?(Hash) && expression.args[0].extra[:whole_row]
+        expression = expression.args[0].args[expression.value]
+      end
+      expression.kind == :column ? expression.value : node
     end
 
     def order_names_output?(node, columns)
@@ -1682,7 +1693,9 @@ module JedNative
         when 'or' then a == true || b == true ? true : (a.nil? || b.nil? ? nil : false)
         when 'is distinct from' then a.nil? || b.nil? ? a != b : Types.compare(a, b) != 0
         when 'is not distinct from' then a.nil? || b.nil? ? a == b : Types.compare(a, b) == 0
-        else Types.binary(expr.value, a, b, type: expr.type)
+        else
+          array_traversal_work(a, b) if ScalarWork::ARRAY_MATCHES.include?(expr.value) && a.is_a?(ArrayValue) && b.is_a?(ArrayValue)
+          Types.binary(expr.value, a, b, type: expr.type)
         end
       when :call
         return aggregate(expr, group) if Functions.aggregate?(expr.value) && group
@@ -1702,7 +1715,10 @@ module JedNative
         when 'lastval'
           raise Error.new('55000', 'no previous nextval') if @sequence_last.nil?
           @sequence_session.fetch(@sequence_last)
-        else Functions.call(expr.value, args, context: self, arg_types: expr.args.map(&:type))
+        else
+          result = Functions.call(expr.value, args, context: self, arg_types: expr.args.map(&:type))
+          character_work(args[0], result) if result && ScalarWork::CHARACTER_COUNTS.include?(expr.value)
+          result
         end
       when :case
         charge_checked

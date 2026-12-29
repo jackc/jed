@@ -4,6 +4,25 @@ module JedNative
   # Work scales with logical values, independent of Ruby's integer limb size.
   module ScalarWork
     OPERATORS = (Resolution::COMPARISONS + %w[+ - * / %]).freeze
+    ARRAY_MATCHES = %w[@> <@ &&].freeze
+    CHARACTER_COUNTS = %w[length char_length character_length].freeze
+
+    # Traversing every pair is priced before matching starts, NULL elements
+    # included, so no element is walked just to measure it (cost.md §Calibration).
+    def array_traversal_work(left, right)
+      debit(4 * (left.length + right.length) + left.length * right.length)
+      guard
+    end
+
+    # A character count pays by its operand's UTF-8 size and, for each multibyte
+    # scalar, by its continuation bytes. Padding a bpchar count drops is still
+    # size (cost.md §Calibration). A binary length is stored, not counted.
+    def character_work(value, count)
+      return if value.is_a?(Bytea)
+      count = value.length if value.is_a?(Bpchar)
+      bytes = value.bytesize
+      debit(bytes / CharacterWork::BYTES_PER_BLOCK + (bytes - count) / CharacterWork::CONTINUATIONS_PER_BLOCK)
+    end
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :binary && OPERATORS.include?(expression.value) && expression.args.any? { |arg| %w[decimal text bytea].include?(Types.base(arg.type)) }

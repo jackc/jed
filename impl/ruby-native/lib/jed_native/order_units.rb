@@ -106,10 +106,24 @@ module JedNative
       entries.map(&:first)
     end
 
-    # Hash equality is SQL grouping equality except for NaN, which equals itself.
+    # Ruby's hash equality is SQL grouping equality except for NaN, which equals
+    # itself. Hash lookup tests identity first, so one shared NaN object is enough.
     def grouping_key(values)
-      return values unless values.any? { |value| value.is_a?(Float) && value.nan? }
-      values.map { |value| value.is_a?(Float) && value.nan? ? :sql_nan : value }
+      return values unless values.any? { |value| holds_nan?(value) }
+      values.map { |value| shared_nan(value) }
+    end
+
+    def holds_nan?(value)
+      case value
+      when Float then value.nan?
+      when Array then value.any? { |item| holds_nan?(item) }
+      else false
+      end
+    end
+
+    def shared_nan(value)
+      return value unless holds_nan?(value)
+      value.is_a?(Float) ? Float::NAN : value.dup.map! { |item| shared_nan(item) }
     end
 
     # Projects every row and keeps first occurrences.

@@ -211,6 +211,7 @@ module JedNative
         relation.rows.each_with_index do |row, index|
           key = slots.empty? ? empty_key : slots.map { |slot| key_values[index][slot] }
           charge_hash_keys(key)
+          key = grouping_key(key)
           if @query_memory && !groups.key?(key)
             owners[key] = query_memory_owner
             query_memory_add(owners[key], MemorySchedule::ENTRY + query_memory_key_bytes(key))
@@ -478,11 +479,9 @@ module JedNative
         end
         sum = cast_value(0, expression.type)
         nonnull.each do |value|
-          value = cast_value(value, expression.type)
-          decimal_aggregate_work(sum, value, :+) if value.is_a?(Decimal)
-          sum = Types.binary('+', sum, value, type: expression.type)
+          sum = sum_fold(sum, cast_value(value, expression.type), expression.type)
         end
-        name == 'sum' ? sum : Types.binary('/', sum, cast_value(nonnull.length, expression.type), type: expression.type)
+        sum_result(expression, sum, nonnull.length)
       when 'min', 'max' then minmax_fold(nonnull, name)
       when 'bool_and', 'every' then nonnull.empty? ? nil : nonnull.all?
       when 'bool_or' then nonnull.empty? ? nil : nonnull.any?
@@ -505,6 +504,18 @@ module JedNative
       when /\Ajsonb?_object_agg/ then aggregate_json_object(name, rows, expression)
       else raise Error.new('0A000', "aggregate #{name} is not implemented")
       end
+    end
+
+    # The decimal result cap applies to the finished total alone.
+    def sum_fold(total, value, type)
+      return Types.binary('+', total, value, type: type) unless value.is_a?(Decimal)
+      decimal_aggregate_work(total, value, :+)
+      total.accumulate(value)
+    end
+
+    def sum_result(expression, total, count)
+      return Types.binary('/', total, cast_value(count, expression.type), type: expression.type) if expression.value == 'avg'
+      total.is_a?(Decimal) ? total.in_range : total
     end
 
     def aggregate_array_value(expression, values)

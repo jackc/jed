@@ -116,7 +116,7 @@ module JedNative
           raise Error.new('23502', 'NULL primary key') if primary
           next
         end
-        raise Error.new('23505', 'duplicate key') unless state.insert(sql_set_key(key))
+        raise Error.new('23505', 'duplicate key') unless state.insert(grouping_key(key))
       end
     ensure
       state&.close
