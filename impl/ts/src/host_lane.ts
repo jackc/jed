@@ -6,8 +6,9 @@
 // types, the lane forms fixed at registration, and the reusable lane storage the engine fills and
 // reads back. Mirrors the lane half of impl/go/extension.go.
 
+import { decodeIntAt } from "./encoding.ts";
 import { engineError, type EngineError } from "./errors.ts";
-import type { HostContext } from "./host_context.ts";
+import { type HostContext, payloadCharge } from "./host_context.ts";
 import {
   type HostSig,
   type HostTypeEntry,
@@ -18,8 +19,11 @@ import {
   sigIsHost,
   sigName,
 } from "./host_type.ts";
-import { scalarLayout } from "./layout.ts";
-import { decodeUtf8Text } from "./utf8_text.ts";
+import { classBodyWidth, classInteger, scalarLayout } from "./layout.ts";
+import { TAG_INLINE_BARE } from "./leaf_compact.ts";
+import type { PackedLeaf, Span } from "./pmap.ts";
+import { isTextLike } from "./types.ts";
+import { decodeUtf8Text, utf8CodePoints } from "./utf8_text.ts";
 import type { LayoutClass } from "./layout_gen.ts";
 import {
   boolValue,
@@ -221,6 +225,12 @@ class LaneBuffer {
   // A non-strict function's NULL mask storage for this lane (HostLaneKernel's nulls).
   mask: Uint8Array = EMPTY_U8;
 
+  maskOf(n: number): Uint8Array {
+    const v = sized(this.mask, n, (k) => new Uint8Array(k));
+    if (v.length > this.mask.length) this.mask = v;
+    return v.fill(0);
+  }
+
   // u8Of is a Uint8Array view of n bytes over the buffer, grown (doubling) when it is too small.
   u8Of(n: number): Uint8Array {
     if (this.u8.length < n) this.u8 = new Uint8Array(Math.max(n, this.u8.length * 2));
@@ -382,47 +392,50 @@ function writeUtf8(s: string, buf: Uint8Array, pos: number): number {
   return pos;
 }
 
-// fillLane sets buffer b's lane of form `form` to column col (n ≥ 1 values of a type of that form,
+function inputAt(col: Value[] | Value, i: number): Value {
+  return Array.isArray(col) ? col[i]! : col;
+}
+
+// fillLane sets buffer b's lane of form `form` to column col (or one repeated value,
 // each as its class carries it) and returns it. A NULL (a non-strict function's argument) takes its
 // class's zero.
-function fillLane(b: LaneBuffer, form: LaneForm, col: Value[]): Lane {
-  const n = col.length;
+function fillLane(b: LaneBuffer, form: LaneForm, col: Value[] | Value, n: number): Lane {
   switch (form.cls) {
     case "bool": {
       const l = b.u8Exact(n);
-      for (let i = 0; i < n; i++) l[i] = laneBool(col[i]!) ? 1 : 0;
+      for (let i = 0; i < n; i++) l[i] = laneBool(inputAt(col, i)) ? 1 : 0;
       return l;
     }
     case "int16": {
       const l = b.i16Of(n);
-      for (let i = 0; i < n; i++) l[i] = Number(laneInt(col[i]!));
+      for (let i = 0; i < n; i++) l[i] = Number(laneInt(inputAt(col, i)));
       return l;
     }
     case "int32": {
       const l = b.i32Of(n);
-      for (let i = 0; i < n; i++) l[i] = Number(laneInt(col[i]!));
+      for (let i = 0; i < n; i++) l[i] = Number(laneInt(inputAt(col, i)));
       return l;
     }
     case "int64": {
       const l = b.i64Of(n);
-      for (let i = 0; i < n; i++) l[i] = laneInt(col[i]!);
+      for (let i = 0; i < n; i++) l[i] = laneInt(inputAt(col, i));
       return l;
     }
     case "float32": {
       const l = b.f32Of(n);
-      for (let i = 0; i < n; i++) l[i] = laneFloat(col[i]!);
+      for (let i = 0; i < n; i++) l[i] = laneFloat(inputAt(col, i));
       return l;
     }
     case "float64": {
       const l = b.f64Of(n);
-      for (let i = 0; i < n; i++) l[i] = laneFloat(col[i]!);
+      for (let i = 0; i < n; i++) l[i] = laneFloat(inputAt(col, i));
       return l;
     }
     case "bytes": {
       const s = form.stride;
       const bytes = b.u8Of(n * s);
       for (let i = 0; i < n; i++) {
-        const v = col[i]!;
+        const v = inputAt(col, i);
         if (v.kind === "null") bytes.fill(0, i * s, (i + 1) * s);
         else bytes.set((laneBytes(v) ?? EMPTY_U8).subarray(0, s), i * s);
       }
@@ -435,7 +448,7 @@ function fillLane(b: LaneBuffer, form: LaneForm, col: Value[]): Lane {
       const ends = b.endsOf(n);
       let pos = 0;
       for (let i = 0; i < n; i++) {
-        const v = col[i]!;
+        const v = inputAt(col, i);
         const body = laneBytes(v);
         if (body !== null) {
           b.reserve(pos + body.length, pos);
@@ -484,13 +497,115 @@ function prepareOut(b: LaneBuffer, form: LaneForm, n: number): LaneOut {
   }
 }
 
+// Read the column's actual storage class into the declared lane. Always
+// write our own buffer, even when the page already holds contiguous bytes.
+// A deferred body or an unsupported codec declines the whole window before
+// the call. The Value reader handles that window, including read errors.
+function packedColumn(
+  b: LaneBuffer,
+  form: LaneForm,
+  p: PackedLeaf,
+  c: number,
+  start: number,
+  member: number[],
+  n: number,
+  sp: Span,
+): Lane | null {
+  const t = p.colTypes[c];
+  if (t?.kind !== "scalar" || t.fixedDec || t.host?.storedValid) return null;
+  const cls = scalarLayout(t.scalar)?.class;
+  switch (form.cls) {
+    case "int16":
+    case "int32":
+    case "int64": {
+      if (!classInteger(t.scalar)) return null;
+      const lane =
+        form.cls === "int64" ? b.i64Of(n) : form.cls === "int32" ? b.i32Of(n) : b.i16Of(n);
+      if (classBodyWidth(t.scalar) > lane.BYTES_PER_ELEMENT) return null;
+      const read = p.bindNumSlot(c);
+      for (let k = 0; k < member.length; k++) {
+        const i = member[k]!;
+        if (i < 0) continue;
+        const v = read ? read(start + k) : p.numSlot(start + k, c);
+        if (Number.isNaN(v)) {
+          // The safe-number reader declines a wide int64. Read all bits
+          // from its reconstructed slot, including on an elided key.
+          if (cls !== "int64" || !p.span(start + k, c, sp) || sp.end - sp.start !== 8) return null;
+          lane[i] = decodeIntAt(t.scalar, sp.buf, sp.start);
+        } else {
+          const x = v === Infinity ? 0 : v;
+          lane[i] = form.cls === "int64" ? BigInt(x) : x;
+        }
+      }
+      return lane;
+    }
+    case "float32":
+    case "float64": {
+      if (cls !== "float32" && cls !== form.cls) return null;
+      const read = p.bindFloatSlot(c, cls === "float32" ? "f32" : "f64");
+      if (!read) return null;
+      const lane = form.cls === "float32" ? b.f32Of(n) : b.f64Of(n);
+      for (let k = 0; k < member.length; k++) {
+        const i = member[k]!;
+        if (i >= 0) lane[i] = read(start + k) ?? 0;
+      }
+      return lane;
+    }
+    case "bool":
+    case "bytes": {
+      if (cls !== form.cls || (cls === "bytes" && t.hostWidth !== form.stride)) return null;
+      const stride = cls === "bytes" ? form.stride : 1;
+      const lane = b.u8Of(n * stride);
+      for (let k = 0; k < member.length; k++) {
+        const i = member[k]!;
+        if (i < 0) continue;
+        if (!p.span(start + k, c, sp)) lane.fill(0, i * stride, (i + 1) * stride);
+        else if (sp.end - sp.start !== stride) return null;
+        else if (cls === "bool") {
+          const bit = sp.buf[sp.start]!;
+          if (bit > 1) return null;
+          lane[i] = bit;
+        } else lane.set(sp.buf.subarray(sp.start, sp.end), i * stride);
+      }
+      if (cls === "bool") return lane;
+      b.fixed.bytes = lane;
+      b.fixed.stride = stride;
+      return b.fixed;
+    }
+    case "varbytes": {
+      if (cls !== "varbytes" || t.host?.stringInput) return null;
+      const text = isTextLike(t.scalar);
+      const ends = b.endsOf(n);
+      let pos = 0;
+      for (let k = 0; k < member.length; k++) {
+        const i = member[k]!;
+        if (i < 0) continue;
+        if (p.span(start + k, c, sp)) {
+          const { buf, start: lo, end } = sp;
+          if (lo >= end || buf[lo] !== TAG_INLINE_BARE) return null;
+          if (text && utf8CodePoints(buf, lo + 1, end) < 0) return null;
+          b.reserve(pos + end - lo - 1, pos);
+          b.u8.set(buf.subarray(lo + 1, end), pos);
+          pos += end - lo - 1;
+        }
+        ends[i] = pos;
+      }
+      b.var.blob = b.u8.subarray(0, pos);
+      b.var.ends = ends;
+      return b.var;
+    }
+    default:
+      return null;
+  }
+}
+
 // HostLaneScratch is a lane kernel's reusable argument and output lanes, kept beside the Value frames
 // a batch reuses (the prefetch slot, the value run, the batch-of-one call frame), so a call allocates
 // only what a larger batch or a varbytes result needs (§4.2.1 "The call path's floor"). Its buffers
 // are made on first use, so the scratch of a function with another kernel shape stays empty.
 export class HostLaneScratch {
   private readonly argBufs: LaneBuffer[] = [];
-  private readonly args: Lane[] = [];
+  readonly args: Lane[] = [];
   private outBuf: LaneBuffer | null = null;
   // Each argument lane's NULL mask, as the last lanes() call filled them: null for a lane with no
   // NULL row (HostLaneKernel's nulls).
@@ -510,10 +625,78 @@ export class HostLaneScratch {
         this.argBufs[j] = b;
       }
       const col = args[j]!;
-      lanes[j] = fillLane(b, forms[j]!, col);
+      lanes[j] = fillLane(b, forms[j]!, col, col.length);
       nulls[j] = nullMask(b, col);
     }
     return lanes;
+  }
+
+  // One map compacts all strict arguments in scan order. A non-strict
+  // kernel keeps every position with separate masks and zero payloads.
+  packed(
+    forms: readonly LaneForm[],
+    sources: (number | Value)[],
+    p: PackedLeaf,
+    start: number,
+    member: number[],
+    strict: boolean,
+  ): number | null {
+    if (forms.length !== sources.length) return null;
+    let n = 0;
+    for (let k = 0; k < member.length; k++) {
+      member[k] = -1;
+      let skip = false;
+      if (strict) {
+        for (const src of sources) {
+          if (typeof src === "number" ? p.isNull(start + k, src) : src.kind === "null") {
+            skip = true;
+            break;
+          }
+        }
+      }
+      if (!skip) member[k] = n++;
+    }
+    if (!n) return 0;
+    const sp = { buf: p.payload, start: 0, end: 0 };
+    this.args.length = this.nulls.length = sources.length;
+    for (let j = 0; j < sources.length; j++) {
+      const src = sources[j]!;
+      this.argBufs[j] ??= new LaneBuffer();
+      const b = this.argBufs[j];
+      const form = forms[j]!;
+      let mask: Uint8Array | null = null;
+      if (typeof src === "number") {
+        const lane = packedColumn(b, form, p, src, start, member, n, sp);
+        if (!lane) return null;
+        this.args[j] = lane;
+        if (!strict) {
+          for (let i = 0; i < n; i++) {
+            if (!p.isNull(start + i, src)) continue;
+            mask ??= b.maskOf(n);
+            mask[i] = 1;
+          }
+        }
+      } else {
+        this.args[j] = fillLane(b, form, src, n);
+        if (src.kind === "null") mask = b.maskOf(n).fill(1);
+      }
+      this.nulls[j] = mask;
+    }
+    return n;
+  }
+
+  // Only varbytes lanes carry payload (memory.md §3). Measure before
+  // entering host code. A NULL or empty body has equal adjacent offsets.
+  sizeCharges(forms: readonly LaneForm[], perByte: bigint, n: number, sizes: bigint[]): void {
+    for (let i = 0; i < n; i++) {
+      let bytes = 0;
+      for (let j = 0; j < forms.length; j++) {
+        if (forms[j]!.cls !== "varbytes") continue;
+        const { ends } = this.args[j] as VarLane;
+        bytes += ends[i]! - (i === 0 ? 0 : ends[i - 1]!);
+      }
+      sizes.push(payloadCharge(perByte, bytes));
+    }
   }
 
   // out is the output lane of n rows of form.
@@ -531,9 +714,7 @@ function nullMask(b: LaneBuffer, col: Value[]): Uint8Array | null {
   for (let i = 0; i < n; i++) {
     if (col[i]!.kind !== "null") continue;
     if (mask === null) {
-      const v = sized(b.mask, n, (k) => new Uint8Array(k));
-      if (v.length > b.mask.length) b.mask = v;
-      mask = v.fill(0);
+      mask = b.maskOf(n);
     }
     mask[i] = 1;
   }

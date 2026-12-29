@@ -119,6 +119,13 @@ Boolean, floating-point and decimal values. Compare each layout to its
 own previous timing as well as its paired control. A direct column and
 a function that constructs a new key need different work.
 
+Use paired SQL expressions and typed callbacks to measure the cost of
+building argument lanes from packed leaves. Cover multiple column widths,
+NULLs at different positions, repeated constants, non-strict input, mixed
+float widths and a variable-length argument with a Boolean flag. Compare
+each callback against its own baseline. Keep the boxed and row forms of
+the integer function as controls for changes to shared callback handling.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

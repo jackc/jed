@@ -276,6 +276,50 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 		slot.member = make([]int32, n)
 	}
 	slot.member = slot.member[:n]
+	slot.sizes = slot.sizes[:0]
+	var batchRows int
+	var direct bool
+	if leaf != nil && leaf.packed != nil && hf.laneKernel != nil {
+		batchRows, direct = slot.gatherPacked(leaf.packed, hf, strict, env, scratch)
+	}
+	if !direct {
+		batchRows = slot.gatherValues(rows, leaf, hf, strict, env, scratch)
+	}
+	slot.results, slot.err = nil, nil
+	slot.valid = n
+	if batchRows > 0 {
+		if cap(slot.out) < batchRows {
+			slot.out = make([]Value, 0, n)
+		}
+		slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.hostColl, call.hostInfo, true)
+		if direct {
+			slot.results, slot.err = hf.callLanes(&slot.ctx, batchRows, slot.out[:0], &slot.lanes)
+		} else {
+			slot.results, slot.err = hf.callBatch(&slot.ctx, slot.cols, batchRows, slot.out[:0], &slot.lanes, call.hostArgs)
+		}
+		if slot.ctx.abandoned {
+			// The kernel charged, reserved or failed through its context: those must happen at
+			// replay's point, so the chunk is dropped and the site calls the kernel row by row.
+			slot.disabled = true
+			slot.results, slot.err = nil, nil
+			return
+		}
+	}
+	if slot.err != nil {
+		// The chunk settles through the failing row; a later row starts a new chunk.
+		for k, m := range slot.member {
+			if int(m) == len(slot.results) {
+				slot.valid = k + 1
+				break
+			}
+		}
+	}
+}
+
+// gatherValues is the general route for boxed kernels, rows already in
+// hand and any leaf input that could not go directly into typed lanes.
+func (slot *hostBatchSlot) gatherValues(rows []storedRow, leaf *pnode, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter) int {
+	call, start, n := slot.node, slot.base, len(slot.member)
 	if slot.cols == nil {
 		slot.cols = make([][]Value, len(call.sargs))
 	}
@@ -325,31 +369,7 @@ rows:
 		slot.member[k] = int32(batchRows)
 		batchRows++
 	}
-	slot.results, slot.err = nil, nil
-	slot.valid = n
-	if batchRows > 0 {
-		if cap(slot.out) < batchRows {
-			slot.out = make([]Value, 0, n)
-		}
-		slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.hostColl, call.hostInfo, true)
-		slot.results, slot.err = hf.callBatch(&slot.ctx, cols, batchRows, slot.out[:0], &slot.lanes, call.hostArgs)
-		if slot.ctx.abandoned {
-			// The kernel charged, reserved or failed through its context: those must happen at
-			// replay's point, so the chunk is dropped and the site calls the kernel row by row.
-			slot.disabled = true
-			slot.results, slot.err = nil, nil
-			return
-		}
-	}
-	if slot.err != nil {
-		// The chunk settles through the failing row; a later row starts a new chunk.
-		for k, m := range slot.member {
-			if int(m) == len(slot.results) {
-				slot.valid = k + 1
-				break
-			}
-		}
-	}
+	return batchRows
 }
 
 // readAhead is a pulled site's read-ahead window (extensibility.md §4.2.1 "In-hand and pulled sites"):

@@ -377,16 +377,28 @@ Today's batch kernel receives `args[j][i]` as an array of boxed values
 | Go | `[]int64` | `[]float64` | `[]byte` with stride `n` |
 | TypeScript | `BigInt64Array` | `Float64Array` | `Uint8Array` with stride `n` |
 
-The kernel writes its results into an output column of the result class and returns success, or
-the index of the first failing row. Everything else is the batch kernel's contract unchanged: no
-NULL reaches the kernel, results never depend on the batch size, and the engine's speculative
-batch with scalar replay keeps rows, cost and errors identical to one-row calls. A function
-registered with only a row kernel or only a boxed batch kernel keeps working; the engine adapts
-in whichever direction is needed.
+The kernel writes its results into an output column of the result class and
+returns success or the index of the first failing row. The batch contract
+applies, including strictness, context use, ordered errors and result checks
+([extensibility.md §4.2.1](extensibility.md)). A non-strict argument lane
+also carries nullness. A variable-width input uses a blob and end offsets.
 
-Arguments of a variable class are passed as a blob and an offsets column. Which sites hand a
-kernel real lanes (rather than a batch of one) is a per-core matter that results never depend on;
-the columnar lanes are the sites where it pays.
+**From a packed leaf.** A direct fold can decode the requested columns
+into the callback's typed input lanes. Use the bound argument's value
+class and the column's actual storage layout. Preserve the whole integer
+range, floating-point values, Boolean bits, complete byte bodies and
+variable-width boundaries. Compact selected positions in input order
+across all arguments together. The row map still locates NULLs, missed
+arguments and the first failing row. A constant or parameter may supply
+a repeated argument alongside the decoded columns.
+
+Use the fold's existing bounded window, checks and cost limits. Reuse
+scratch across windows, keeping writable callback inputs independent
+of database storage and other calls. Before invoking host code, fall
+back to ordinary argument gathering wherever the decoder cannot prove
+the representation or perform required validation. Avoid eager reads of
+deferred bodies. Changing the gather method must never invoke a callback
+twice or change logical sizes, metering or result types.
 
 ### 7.5 Aggregates
 

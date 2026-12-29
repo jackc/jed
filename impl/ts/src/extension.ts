@@ -403,7 +403,7 @@ export class HostFuncEntry {
   private readonly laneKernel: HostLaneKernel | null;
   // A lane kernel's lane forms, one per argument and the result, fixed at registration
   // (extensibility.md §4.2.1 "Lane kernels"); null otherwise.
-  private readonly laneForms: { args: LaneForm[]; result: LaneForm } | null;
+  readonly laneForms: { args: LaneForm[]; result: LaneForm } | null;
   private readonly spec: HostFunctionSpec;
   // Whether any declared argument type may need coerceArg (a host, decimal, f64 or uuid parameter of
   // a kernel other than a lane kernel).
@@ -705,7 +705,10 @@ export class HostFuncEntry {
     out: Value[],
     lanes: HostLaneScratch,
   ): HostBatchFailure | null {
-    if (this.laneKernel !== null) return this.runLanes(ctx, args, n, out, lanes);
+    if (this.laneKernel !== null) {
+      lanes.lanes(this.laneForms!.args, args);
+      return this.runLanes(ctx, n, out, lanes);
+    }
     let failed = false;
     let err: unknown;
     try {
@@ -742,26 +745,24 @@ export class HostFuncEntry {
     return null;
   }
 
-  // runLanes runs the lane kernel over args (column-major, n ≥ 1 rows, already coerced; a NULL row
+  // runLanes runs the lane kernel over filled lanes (n ≥ 1 rows, already coerced; a NULL row
   // of a non-strict function's argument is its lane's zero, marked in the lane's NULL mask) under ctx
   // through ls's reusable lanes, and pushes the results to out with runBatch's prefix meaning: every
   // row on success; the rows before a HostLaneError's row, failing with its cause; none on any other
   // throw, which fails at the batch's first row. A row outside [0, n), or an output lane the kernel
   // shortened, breaks the shape: 22000 at the first row, as runBatch's shape error.
-  private runLanes(
+  runLanes(
     ctx: HostContext,
-    args: Value[][],
     n: number,
     out: Value[],
     ls: HostLaneScratch,
   ): HostBatchFailure | null {
     const forms = this.laneForms!;
-    const lanes = ls.lanes(forms.args, args);
     const lo = ls.out(forms.result, n);
     let answered = n;
     let failure: HostBatchFailure | null = null;
     try {
-      this.laneKernel!(ctx, lanes, lo, ls.nulls);
+      this.laneKernel!(ctx, ls.args, lo, ls.nulls);
       failure = ctx.unreported();
       if (failure !== null) answered = 0;
     } catch (e) {

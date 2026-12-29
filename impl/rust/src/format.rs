@@ -7828,6 +7828,23 @@ impl PackedLeaf {
         Some((((word << shift) as i64) ^ i64::MIN) >> shift)
     }
 
+    /// The column's storage carrier, including any typmod-dependent change
+    /// of width. Keep stored range checks and special inline codecs on
+    /// the ordinary value path. The lane reader checks UTF-8 and bool bytes.
+    pub(crate) fn lane_carrier(&self, c: usize) -> Option<ScalarType> {
+        match &self.shape.col_types[c] {
+            ColType::Scalar(s) => Some(*s),
+            ColType::Host(h)
+                if h.entry.stored_valid.is_none()
+                    && h.entry.stored_range.is_none()
+                    && h.entry.inline_scalarless().is_none() =>
+            {
+                Some(h.carrier())
+            }
+            _ => None,
+        }
+    }
+
     /// Float keys are not body-equivalent and floats are never offset
     /// encoded. parse_pax_leaf has checked the extent and bitmap length.
     #[inline]
@@ -7840,9 +7857,7 @@ impl PackedLeaf {
         else {
             return None;
         };
-        let ColType::Scalar(ty) = self.shape.col_types[c] else {
-            return None;
-        };
+        let ty = self.lane_carrier(c)?;
         let p = self.payload();
         let bytes = &p[body..body + width * self.n];
         let values = match width {
@@ -7903,6 +7918,12 @@ impl PackedLeaf {
             (0..n as usize)
                 .map(move |j| base.wrapping_add(get_bits(offsets, first + j * bits, bits)) & mask),
         )
+    }
+
+    /// A strict gather can keep the selection unchanged when the whole
+    /// window is present. Variable-width columns need individual checks.
+    pub(crate) fn fixed_all_present(&self, c: usize, r: std::ops::Range<usize>) -> bool {
+        fixed_value_width(&self.shape.col_types[c]).is_some() && self.fixed_null_count(c, r) == 0
     }
 
     /// Count only bits in the requested span. The first and last byte

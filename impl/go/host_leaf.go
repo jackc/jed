@@ -1,0 +1,272 @@
+package jed
+
+import "unicode/utf8"
+
+// gatherPacked fills a lane call from a direct fold's current window.
+// A decline is still speculative. No host code has run, so gatherValues
+// can handle any conversion, deferred body or fallible decoder as usual.
+func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter) (int, bool) {
+	first, n := s.base, len(s.member)
+	if n > typedBatchRows {
+		return 0, false
+	}
+	args := s.node.sargs
+	// A strict call needs the intersection of all columns' present rows.
+	// The common all-present case only needs a bitmap check per column.
+	for i := range s.member {
+		s.member[i] = int32(i)
+	}
+	rows := n
+	if strict {
+		for _, a := range args {
+			if a.kind != reColumn {
+				continue
+			}
+			r := &p.dirs.regions[a.index]
+			if r.lazy != nil {
+				return 0, false
+			}
+			if r.width > 0 && countFixed(r.bitmap, first, first+n) == n {
+				continue
+			}
+			for i := range s.member {
+				if p.dirs.isNull(a.index, first+i) && s.member[i] >= 0 {
+					s.member[i] = -1
+					rows--
+				}
+			}
+		}
+	}
+	if rows == 0 {
+		return 0, true
+	}
+	if rows != n {
+		var dest int32
+		for i, m := range s.member {
+			if m >= 0 {
+				s.member[i] = dest
+				dest++
+			}
+		}
+	}
+	if hf.perByte > 0 {
+		s.sizes = zeroed(s.sizes, rows)
+	}
+	s.lanes.prepareArgs(len(args))
+	for j, a := range args {
+		l, form, nulls := &s.lanes.args[j], hf.laneArgs[j], &s.lanes.nulls[j]
+		l.reset()
+		l.Stride = form.stride
+		if a.kind == reColumn {
+			if !s.gatherColumn(p, a.index, j, form, rows, strict) {
+				return 0, false
+			}
+			continue
+		}
+		// Trivial non-column inputs are constant within the fold.
+		if unfetchedArg(a, nil, env) {
+			return 0, false
+		}
+		v, err := a.eval(nil, env, scratch)
+		if err != nil {
+			return 0, false
+		}
+		if v.kind == ValNull {
+			if strict {
+				for i := range s.member {
+					s.member[i] = -1
+				}
+				return 0, true
+			}
+			*nulls = zeroed(*nulls, rows)
+			l.Nulls = *nulls
+			for i := range l.Nulls {
+				l.Nulls[i] = true
+			}
+		}
+		if hf.perByte > 0 {
+			size := memPayloadBytes(v)
+			for i := range s.sizes {
+				s.sizes[i] = saturatingCostAdd(s.sizes[i], size)
+			}
+		}
+		v, _ = coerceSigArg(s.node.hostArgs[j], v)
+		for range rows {
+			l.appendNullable(form, v)
+		}
+	}
+	for i, size := range s.sizes {
+		s.sizes[i] = saturatingCostMul(hf.perByte, size)
+	}
+	return rows, true
+}
+
+// The column's use (including its typmod) determines how to decode it.
+// The callback signature determines the destination lane.
+func (s *hostBatchSlot) gatherColumn(p *packedLeaf, c, j int, form laneForm, rows int, strict bool) bool {
+	first, member := s.base, s.member
+	l, nulls := &s.lanes.args[j], &s.lanes.nulls[j]
+	t, r := &p.colTypes[c], &p.dirs.regions[c]
+	src, ok := t.Scalar.layout()
+	if !ok || t.Composite || t.Elem != nil || t.RangeElem != nil || t.Enum != nil || t.DecSlot != 0 || r.lazy != nil {
+		return false
+	}
+	if t.Host != nil && (t.Host.storedValid != nil || t.Host.stringInput != nil) {
+		return false // requires storage validation by the type
+	}
+	n := len(member)
+	if !strict && (r.width == 0 || countFixed(r.bitmap, first, first+n) != n) {
+		for i := range n {
+			if p.dirs.isNull(c, first+i) {
+				if l.Nulls == nil {
+					*nulls = zeroed(*nulls, n)
+					l.Nulls = *nulls
+				}
+				l.Nulls[i] = true
+			}
+		}
+	}
+	if form.class == layoutBytes || form.class == layoutVarbytes {
+		if src.class != form.class || r.width != form.stride || t.Host != nil && t.Host.class() != form.class {
+			return false
+		}
+		return s.gatherBytes(p, c, l)
+	}
+	if src.class == layoutBool && form.class == layoutBool {
+		if r.width != 1 {
+			return false
+		}
+		for i, m := range member {
+			if m < 0 {
+				continue
+			}
+			var bit uint64
+			if l.Nulls == nil || !l.Nulls[m] {
+				bit = p.dirs.fixedU64(r, first+i)
+				if bit > 1 {
+					return false
+				}
+			}
+			l.Bool = append(l.Bool, bit != 0)
+		}
+		return true
+	}
+	if !p.dirs.acceptsTyped(c, src.class) {
+		return false
+	}
+	if src.class != form.class {
+		// A narrower integer carrier and a widened SQL argument both
+		// require sign extension from the physical width.
+		if layoutClasses[src.class].integer && layoutClasses[form.class].integer {
+			for i, m := range member {
+				if m < 0 {
+					continue
+				}
+				var x int64
+				if l.Nulls == nil || !l.Nulls[m] {
+					x = int64(p.dirs.fixedU64(r, first+i) - uint64(1)<<(8*r.width-1))
+				}
+				switch form.class {
+				case layoutInt16:
+					l.Int16 = append(l.Int16, int16(x))
+				case layoutInt32:
+					l.Int32 = append(l.Int32, int32(x))
+				case layoutInt64:
+					l.Int64 = append(l.Int64, x)
+				}
+			}
+			return true
+		}
+		if src.class != layoutFloat32 || form.class != layoutFloat64 {
+			return false
+		}
+	}
+	return l.gatherNumeric(p.dirs, r, form.class, first, member, rows)
+}
+
+// Copy into invocation-owned scratch. Never expose page bytes,
+// dictionary entries or the key prefix to a writable lane.
+func (s *hostBatchSlot) gatherBytes(p *packedLeaf, c int, l *Lane) bool {
+	t, r := &p.colTypes[c], &p.dirs.regions[c]
+	var buf [16]byte
+	for i, m := range s.member {
+		if m < 0 {
+			continue
+		}
+		if l.Nulls != nil && l.Nulls[m] {
+			for range l.Stride {
+				l.Bytes = append(l.Bytes, 0)
+			}
+		} else if l.Stride > 0 {
+			l.Bytes = append(l.Bytes, p.dirs.fixedSlot(r, s.base+i, &buf)...)
+		} else {
+			span, err := p.dirs.value(c, s.base+i, nil)
+			if err != nil || len(span) == 0 || span[0] != tagInlineBare {
+				return false
+			}
+			body := span[1:]
+			if t.Scalar.IsTextLike() && !utf8.Valid(body) {
+				return false
+			}
+			l.Bytes = append(l.Bytes, body...)
+			if len(s.sizes) != 0 {
+				s.sizes[m] = saturatingCostAdd(s.sizes[m], int64(len(body)))
+			}
+		}
+		if l.Stride == 0 {
+			l.Ends = append(l.Ends, uint32(len(l.Bytes)))
+		}
+	}
+	return true
+}
+
+// Reuse the projection decoders, pointing their output directly at
+// the lane. Numeric slots, including FOR exceptions, need no Values.
+func (l *Lane) gatherNumeric(p *paxLeaf, r *paxRegion, class layoutClass, first int, member []int32, rows int) bool {
+	n := len(member)
+	b := batchColumn{class: class}
+	switch class {
+	case layoutInt16:
+		b.i16 = zeroed(l.Int16, n)
+	case layoutInt32:
+		b.i32 = zeroed(l.Int32, n)
+	case layoutInt64:
+		b.i64 = zeroed(l.Int64, n)
+	case layoutFloat32:
+		b.f32 = zeroed(l.Float32, n)
+	case layoutFloat64:
+		b.f64 = zeroed(l.Float64, n)
+	default:
+		return false
+	}
+	b.loadFixed(p, r, first, 0, n)
+	l.Int16 = compactLane(b.i16, member, rows, l.Nulls)
+	l.Int32 = compactLane(b.i32, member, rows, l.Nulls)
+	l.Int64 = compactLane(b.i64, member, rows, l.Nulls)
+	l.Float32 = compactLane(b.f32, member, rows, l.Nulls)
+	l.Float64 = compactLane(b.f64, member, rows, l.Nulls)
+	return true
+}
+
+// Strict calls compact in order (destination never exceeds source).
+// Non-strict calls keep all positions, zeroing the NULL placeholders.
+func compactLane[T any](v []T, member []int32, rows int, nulls []bool) []T {
+	if len(v) == 0 {
+		return nil
+	}
+	if rows != len(member) {
+		for i, m := range member {
+			if m >= 0 {
+				v[m] = v[i]
+			}
+		}
+	} else if nulls != nil {
+		var zero T
+		for i, null := range nulls {
+			if null {
+				v[i] = zero
+			}
+		}
+	}
+	return v[:rows]
+}

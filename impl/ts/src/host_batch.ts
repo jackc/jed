@@ -27,6 +27,7 @@ import {
 } from "./extension.ts";
 import { HostContext } from "./host_context.ts";
 import { HostLaneScratch } from "./host_lane.ts";
+import type { PackedLeaf } from "./pmap.ts";
 import type { Row } from "./storage.ts";
 import type { Value } from "./value.ts";
 
@@ -71,6 +72,8 @@ type Slot = {
   rowVals: Value[];
   // A lane kernel's argument and output lanes, reused from chunk to chunk as cols is.
   lanes: HostLaneScratch;
+  // A packed argument reads a column number or repeats one constant value.
+  sources?: (number | Value)[];
   // Each batch row's size-scaled argument charge (HostFuncEntry.sizeCharge), measured when the
   // function declares one, so replay charges it without re-evaluating the arguments.
   sizes: bigint[];
@@ -202,12 +205,19 @@ export class HostBatch {
   // Make row `i` of the site current. When a slot's chunk does not settle it, prefetch a new chunk
   // starting at `i` over rows[i..end) (at most HOST_BATCH_ROWS rows, further capped by the meter's
   // headroom).
-  setRow(i: number, rows: Row[] | ColumnAt, end: number, env: EvalEnv, meter: Meter): void {
+  setRow(
+    i: number,
+    rows: Row[] | ColumnAt,
+    end: number,
+    env: EvalEnv,
+    meter: Meter,
+    leaf?: PackedLeaf,
+  ): void {
     this.row = i;
     for (const slot of this.slots) {
       if (slot.disabled) continue;
       if (i < slot.base || i >= slot.base + slot.valid)
-        this.prefetch(slot, i, rows, end, env, meter, meter.headroom());
+        this.prefetch(slot, i, rows, end, env, meter, meter.headroom(), leaf);
     }
   }
 
@@ -265,41 +275,47 @@ export class HostBatch {
     throw slot.failure!.error;
   }
 
-  // Prefetch one slot's chunk starting at site row `start`. The kernel runs under a speculative
-  // context on meter; a call that uses the context otherwise disables the slot (Slot.disabled).
-  private prefetch(
-    slot: Slot,
-    start: number,
-    rows: Row[] | ColumnAt,
-    end: number,
-    env: EvalEnv,
-    meter: Meter,
-    headroom: bigint | undefined,
-  ): void {
+  // Resolve a repeated input once. Leave any argument conversion to the
+  // existing Value gather. No callback runs on a miss.
+  private gatherPacked(slot: Slot, leaf: PackedLeaf, start: number, env: EvalEnv): number | null {
+    const call = slot.node;
+    const hf = call.fn;
+    if (!hf.laneForms || call.argTypes !== hf.argTypes) return null;
+    slot.sources ??= [];
+    const sources = slot.sources;
+    let scratch: Meter | undefined;
+    try {
+      for (let j = 0; j < call.args.length; j++) {
+        const a = call.args[j]!;
+        if (a.kind === "column") sources[j] = a.index;
+        else {
+          if (unfetchedArg(a, [], env)) return null;
+          scratch ??= new Meter();
+          const v = evalExpr(a, [], env, scratch);
+          if (v.kind === "unfetched") return null;
+          sources[j] = v;
+        }
+      }
+      return slot.lanes.packed(hf.laneForms.args, sources, leaf, start, slot.member, call.strict);
+    } catch {
+      // The normal gather defers any read error to the row reaching the call.
+      return null;
+    }
+  }
+
+  private gather(slot: Slot, start: number, rows: Row[] | ColumnAt, env: EvalEnv): number {
     const call = slot.node;
     const hf = call.fn;
     const strict = call.strict;
     const column = typeof rows === "function" ? rows : null;
-    let n = Math.min(end - start, column ? FOLD_BATCH_ROWS : HOST_BATCH_ROWS);
-    // Every replayed row charges at least the declared cost, so the kernel never runs on more rows
-    // than the remaining budget could pay for, plus the one that trips it (§4.2.1).
-    if (headroom !== undefined && hf.cost > 0n) {
-      const cap = (headroom > 0n ? headroom : 0n) / hf.cost + 1n;
-      if (cap < BigInt(n)) n = Number(cap);
-    }
-    slot.base = start;
-    slot.valid = n;
-    slot.failure = null;
-    slot.results.length = 0;
     const member = slot.member;
-    member.length = n;
+    const n = member.length;
     // Gather the argument columns over the chunk rows whose arguments are all fetched, and non-NULL
     // for a strict call; `member` maps each chunk row to its batch row.
     const cols = slot.cols;
     for (const col of cols) col.length = 0;
     const vals = slot.rowVals;
     const sizes = slot.sizes;
-    sizes.length = 0;
     const scratch = new Meter();
     const empty: Row = [];
     let batchRows = 0;
@@ -330,9 +346,47 @@ export class HostBatch {
       if (hf.perByte > 0n) sizes.push(hf.sizeCharge(vals));
       member[k] = batchRows++;
     }
+    return batchRows;
+  }
+
+  // Prefetch one slot's chunk starting at site row `start`. The kernel runs under a speculative
+  // context on meter; a call that uses the context otherwise disables the slot (Slot.disabled).
+  private prefetch(
+    slot: Slot,
+    start: number,
+    rows: Row[] | ColumnAt,
+    end: number,
+    env: EvalEnv,
+    meter: Meter,
+    headroom: bigint | undefined,
+    leaf?: PackedLeaf,
+  ): void {
+    const call = slot.node;
+    const hf = call.fn;
+    let n = Math.min(end - start, typeof rows === "function" ? FOLD_BATCH_ROWS : HOST_BATCH_ROWS);
+    // Every replayed row charges at least the declared cost, so the kernel never runs on more rows
+    // than the remaining budget could pay for, plus the one that trips it (§4.2.1).
+    if (headroom !== undefined && hf.cost > 0n) {
+      const cap = (headroom > 0n ? headroom : 0n) / hf.cost + 1n;
+      if (cap < BigInt(n)) n = Number(cap);
+    }
+    slot.base = start;
+    slot.valid = n;
+    slot.failure = null;
+    slot.results.length = 0;
+    slot.sizes.length = 0;
+    const member = slot.member;
+    member.length = n;
+    const packed = leaf ? this.gatherPacked(slot, leaf, start, env) : null;
+    const batchRows = packed ?? this.gather(slot, start, rows, env);
     if (batchRows === 0) return;
+    if (packed !== null && hf.perByte > 0n)
+      slot.lanes.sizeCharges(hf.laneForms!.args, hf.perByte, packed, slot.sizes);
     slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.coll, call.info ?? null, true);
-    slot.failure = hf.callBatch(slot.ctx, cols, batchRows, slot.results, slot.lanes, call.argTypes);
+    slot.failure =
+      packed === null
+        ? hf.callBatch(slot.ctx, slot.cols, batchRows, slot.results, slot.lanes, call.argTypes)
+        : hf.runLanes(slot.ctx, batchRows, slot.results, slot.lanes);
     if (slot.ctx.abandoned) {
       // The kernel charged, reserved or failed through its context: those must happen at replay's
       // point, so the chunk is dropped and the site calls the kernel row by row.

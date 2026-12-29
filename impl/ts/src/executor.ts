@@ -36870,7 +36870,7 @@ export class Engine {
               scratch.nextRecord();
             }
             nsurv++;
-            callbacks?.setRow(i, at!, last + 1, env, meter);
+            callbacks?.setRow(i, at!, last + 1, env, meter, n.packed);
             const foldStart = meter.accrued;
             if (!grouped) {
               for (let s = 0; s < plan.aggSpecs.length; s++) {

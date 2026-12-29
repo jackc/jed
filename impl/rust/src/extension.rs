@@ -1154,7 +1154,7 @@ impl HostFunction {
         }
     }
 
-    /// Run the kernel over `args` (column-major, `n ≥ 1` rows, no NULLs), appending the results of
+    /// Run the kernel over `args` (column-major, `n ≥ 1` rows, no NULLs for strict calls), appending the results of
     /// the rows it answered, in order, to `out` (the caller's reusable result storage, handed in
     /// empty): all `n`, returning `None`, or the leading rows `0..k` and the error of row `k`, every
     /// later row never computed. Enforces the ABI shape (§4.2.1, all `22000`): a successful return
@@ -1191,9 +1191,15 @@ impl HostFunction {
         } else {
             args
         };
-        let mut res = match &self.kernel {
+        let res = match &self.kernel {
             Kernel::Batch(k) => k(ctx, args, out),
-            Kernel::Lane(k) => self.call_lanes(ctx, k, args, n, out, lanes),
+            Kernel::Lane(_) => {
+                let sig = self.lane.as_ref().expect("registered lane forms");
+                for ((cols, form), col) in lanes.inputs(sig).zip(args) {
+                    cols.fill(form, col.iter());
+                }
+                return self.call_filled_lanes(ctx, n, out, lanes);
+            }
             Kernel::Row(k) => (|| {
                 let mut row = Vec::with_capacity(args.len());
                 for i in 0..n {
@@ -1206,6 +1212,16 @@ impl HostFunction {
             Kernel::Engine(_) => unreachable!("an engine kernel's call binds to its built-in node"),
             Kernel::Set(_) | Kernel::Window(_) => Err(self.not_a_value()),
         };
+        self.finish_batch(ctx, n, out, res)
+    }
+
+    fn finish_batch(
+        &self,
+        ctx: &mut HostContext<'_>,
+        n: usize,
+        out: &mut Vec<Value>,
+        mut res: Result<()>,
+    ) -> Option<EngineError> {
         if res.is_ok()
             && let Some(failed) = ctx.unreported()
         {
@@ -1236,7 +1252,22 @@ impl HostFunction {
         )
     }
 
-    /// Run lane kernel `k` under `ctx` over `args` (column-major, `n ≥ 1` rows, already coerced;
+    /// Run a kernel once its inputs are filled, whether from values or a packed leaf.
+    pub(crate) fn call_filled_lanes(
+        &self,
+        ctx: &mut HostContext<'_>,
+        n: usize,
+        out: &mut Vec<Value>,
+        ls: &mut LaneScratch,
+    ) -> Option<EngineError> {
+        let Kernel::Lane(k) = &self.kernel else {
+            unreachable!("only a lane kernel has lane inputs")
+        };
+        let res = self.call_lanes(ctx, k, n, out, ls);
+        self.finish_batch(ctx, n, out, res)
+    }
+
+    /// Run lane kernel `k` under `ctx` over `ls` (column-major, `n ≥ 1` rows, already coerced;
     /// NULLs only for a non-strict function, marked in the lanes' NULL masks) through `ls`'s reusable
     /// lanes, appending the results to `out` with [`call_batch_into`](Self::call_batch_into)'s prefix
     /// meaning: every row on success; the rows before a [`LaneError`]'s `row`, then its error. A
@@ -1246,7 +1277,6 @@ impl HostFunction {
         &self,
         ctx: &mut HostContext<'_>,
         k: &LaneCode,
-        args: &[Vec<Value>],
         n: usize,
         out: &mut Vec<Value>,
         ls: &mut LaneScratch,
@@ -1255,12 +1285,6 @@ impl HostFunction {
             .lane
             .as_ref()
             .expect("a lane kernel's forms are fixed at registration");
-        if ls.args.len() < args.len() {
-            ls.args.resize_with(args.len(), LaneCols::default);
-        }
-        for ((cols, form), col) in ls.args.iter_mut().zip(&sig.args).zip(args) {
-            cols.fill(*form, col);
-        }
         ls.out.prepare(sig.result, n, &mut ls.var);
         let LaneScratch {
             args: arg_cols,
@@ -1269,13 +1293,13 @@ impl HostFunction {
         } = ls;
         let res = {
             let mut lane_out = out_cols.output(sig.result, n, var);
-            let mut lane_ctx = ctx.with_lanes(&arg_cols[..args.len()]);
-            let mut res = if args.len() <= LANE_INLINE_ARGS {
+            let mut lane_ctx = ctx.with_lanes(&arg_cols[..sig.args.len()]);
+            let mut res = if sig.args.len() <= LANE_INLINE_ARGS {
                 let mut inline = [Lane::Bool(&[]); LANE_INLINE_ARGS];
                 for (j, form) in sig.args.iter().enumerate() {
                     inline[j] = arg_cols[j].lane(*form);
                 }
-                k(&mut lane_ctx, &inline[..args.len()], &mut lane_out)
+                k(&mut lane_ctx, &inline[..sig.args.len()], &mut lane_out)
             } else {
                 let lanes: Vec<Lane<'_>> = std::iter::zip(arg_cols.iter(), &sig.args)
                     .map(|(c, form)| c.lane(*form))
@@ -1558,18 +1582,17 @@ impl LaneCols {
     /// value its value), a float its value, a `bytes(n)` or `varbytes` value its body. A NULL (a
     /// non-strict function's argument) is marked in the NULL mask and takes its class's zero: `0`,
     /// `false`, `0.0`, `n` zero bytes, or an empty string.
-    fn fill(&mut self, form: LaneForm, col: &[Value]) {
+    pub(crate) fn fill<'a>(
+        &mut self,
+        form: LaneForm,
+        col: impl Iterator<Item = &'a Value> + Clone,
+    ) {
         use crate::layout_gen::LayoutClass as C;
-        self.has_nulls = col.iter().any(|v| matches!(v, Value::Null));
-        if self.has_nulls {
-            self.null_mask.clear();
-            self.null_mask
-                .extend(col.iter().map(|v| matches!(v, Value::Null)));
-        }
+        self.set_nulls(col.clone().map(|v| matches!(v, Value::Null)));
         match form.class {
             C::Bool => {
                 self.bools.clear();
-                self.bools.extend(col.iter().map(|v| match v {
+                self.bools.extend(col.map(|v| match v {
                     Value::Bool(b) => *b,
                     Value::Host(h) => h.as_bool() == Some(true),
                     _ => false,
@@ -1577,20 +1600,20 @@ impl LaneCols {
             }
             C::Int16 => {
                 self.i16s.clear();
-                self.i16s.extend(col.iter().map(|v| lane_int(v) as i16));
+                self.i16s.extend(col.map(|v| lane_int(v) as i16));
             }
             C::Int32 => {
                 self.i32s.clear();
-                self.i32s.extend(col.iter().map(|v| lane_int(v) as i32));
+                self.i32s.extend(col.map(|v| lane_int(v) as i32));
             }
             C::Int64 => {
                 self.i64s.clear();
-                self.i64s.extend(col.iter().map(lane_int));
+                self.i64s.extend(col.map(lane_int));
             }
             C::Float32 => {
                 self.f32s.clear();
                 // A float32-class host value is read as its f32 (§7 step 6c item 6d).
-                self.f32s.extend(col.iter().map(|v| match v {
+                self.f32s.extend(col.map(|v| match v {
                     Value::Float32(f) => *f,
                     Value::Host(h) => match h.repr {
                         crate::host_type::HostRepr::F32(f) => f,
@@ -1601,7 +1624,7 @@ impl LaneCols {
             }
             C::Float64 => {
                 self.f64s.clear();
-                self.f64s.extend(col.iter().map(|v| match v {
+                self.f64s.extend(col.map(|v| match v {
                     Value::Float64(f) => *f,
                     Value::Float32(f) => f64::from(*f),
                     Value::Host(h) => h.as_float().unwrap_or(0.0),
@@ -1625,6 +1648,124 @@ impl LaneCols {
                     self.bytes.extend_from_slice(lane_body(v));
                     self.ends.push(self.bytes.len() as u32);
                 }
+            }
+        }
+    }
+
+    fn set_nulls(&mut self, nulls: impl Iterator<Item = bool> + Clone) {
+        self.has_nulls = nulls.clone().any(|b| b);
+        if self.has_nulls {
+            self.null_mask.clear();
+            self.null_mask.extend(nulls);
+        }
+    }
+
+    /// Gather selected positions using the stored width for reads and
+    /// the kernel's declared form for writes (layout-classes.md §7.4).
+    /// Decline before dispatch on any deferred or unchecked input.
+    pub(crate) fn fill_packed(
+        &mut self,
+        form: LaneForm,
+        leaf: &crate::format::PackedLeaf,
+        c: usize,
+        rows: impl Iterator<Item = usize> + Clone,
+        strict: bool,
+    ) -> Option<()> {
+        use crate::layout_gen::LayoutClass as C;
+        let ty = leaf.lane_carrier(c)?;
+        let stored = ty.layout().class;
+        if strict {
+            self.has_nulls = false;
+        } else {
+            self.set_nulls(rows.clone().map(|i| leaf.is_null(c, i)));
+        }
+        let integer = |i| leaf.integer_slot(c, i, ty).unwrap_or_default();
+        match form.class {
+            C::Bool if stored == C::Bool => {
+                self.bools.clear();
+                for i in rows {
+                    self.bools.push(match leaf.value_span(c, i).as_deref() {
+                        None | Some([0]) => false,
+                        Some([1]) => true,
+                        _ => return None,
+                    });
+                }
+            }
+            C::Int16 if stored == C::Int16 => {
+                self.i16s.clear();
+                self.i16s.extend(rows.map(|i| integer(i) as i16));
+            }
+            C::Int32 if matches!(stored, C::Int16 | C::Int32) => {
+                self.i32s.clear();
+                self.i32s.extend(rows.map(|i| integer(i) as i32));
+            }
+            C::Int64 if ty.class_integer() => {
+                self.i64s.clear();
+                self.i64s.extend(rows.map(integer));
+            }
+            C::Float32 if stored == C::Float32 => {
+                let col = leaf.float_column(c)?;
+                self.f32s.clear();
+                self.f32s
+                    .extend(rows.map(|i| f32::from_bits(col.bits(i).unwrap_or_default() as u32)));
+            }
+            C::Float64 if matches!(stored, C::Float32 | C::Float64) => {
+                let col = leaf.float_column(c)?;
+                self.f64s.clear();
+                self.f64s.extend(rows.map(|i| {
+                    let bits = col.bits(i).unwrap_or_default();
+                    if stored == C::Float32 {
+                        f64::from(f32::from_bits(bits as u32))
+                    } else {
+                        f64::from_bits(bits as u64)
+                    }
+                }));
+            }
+            C::Bytes | C::Varbytes if matches!(stored, C::Bytes | C::Varbytes) => {
+                let utf8 = stored == C::Varbytes && !ty.is_varbytes_carrier();
+                self.bytes.clear();
+                self.ends.clear();
+                for i in rows {
+                    if let Some(span) = leaf.value_span(c, i) {
+                        let body = if stored == C::Bytes {
+                            &span[..]
+                        } else {
+                            crate::format::inline_string_payload(&span)?
+                        };
+                        if utf8 {
+                            std::str::from_utf8(body).ok()?;
+                        }
+                        if form.class == C::Bytes && body.len() != form.stride {
+                            return None;
+                        }
+                        self.bytes.extend_from_slice(body);
+                    } else if form.class == C::Bytes {
+                        self.bytes.resize(self.bytes.len() + form.stride, 0);
+                    }
+                    if form.class == C::Varbytes {
+                        self.ends.push(self.bytes.len() as u32);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// Only a varbytes *value* has a payload charge, even if its column
+    /// uses a fixed stride. Keep the charge at the original row.
+    pub(crate) fn add_sizes(
+        &self,
+        form: LaneForm,
+        members: &[usize],
+        sizes: &mut [i64],
+        rate: i64,
+    ) {
+        if form.class == crate::layout_gen::LayoutClass::Varbytes {
+            let mut start = 0;
+            for (&k, &end) in members.iter().zip(&self.ends) {
+                sizes[k] = sizes[k].saturating_add(rate.saturating_mul(i64::from(end - start)));
+                start = end;
             }
         }
     }
@@ -1735,7 +1876,7 @@ pub(crate) fn with_one_row_lanes<R>(
         ls.args.resize_with(args.len(), LaneCols::default);
     }
     for ((cols, form), v) in ls.args.iter_mut().zip(forms).zip(args) {
-        cols.fill(*form, std::slice::from_ref(v));
+        cols.fill(*form, std::iter::once(v));
     }
     let out = if args.len() <= LANE_INLINE_ARGS {
         let mut inline = [Lane::Bool(&[]); LANE_INLINE_ARGS];
@@ -1766,6 +1907,16 @@ pub(crate) struct LaneScratch {
 }
 
 impl LaneScratch {
+    pub(crate) fn inputs<'a>(
+        &'a mut self,
+        sig: &'a LaneSig,
+    ) -> impl Iterator<Item = (&'a mut LaneCols, LaneForm)> {
+        if self.args.len() < sig.args.len() {
+            self.args.resize_with(sig.args.len(), LaneCols::default);
+        }
+        self.args.iter_mut().zip(sig.args.iter().copied())
+    }
+
     pub(crate) const fn new() -> Self {
         LaneScratch {
             args: Vec::new(),

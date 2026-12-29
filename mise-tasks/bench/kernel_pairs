@@ -60,15 +60,41 @@ layout_setup = [
   "(g%64)::f32, (g%64)::text::kelvin, (g%64)::f64, (g%64)::text::celsius, " \
   "(g%64)::decimal, (g%64)::text::money2 FROM generate_series(1,4096) g"
 ]
-groups = families.merge(callbacks).merge(layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } })
+# Offset the NULL positions across the two integer columns. Every group
+# has a fixed flag, so changing case preserves the label partition.
+lanes = {
+  "scale" => ["sum(v*w)::i64", "sum(lane_scale(v,w))::i64"],
+  "constant" => ["sum(v*3)::i64", "sum(lane_scale(v,3))::i64"],
+  "narrow" => ["sum(-k)", "sum(lane_ord(short_key))"],
+  "non_strict" => ["sum(coalesce(v,0::i64))::i64", "ksum(ord_or_zero(o))::i64"],
+  "ratio" => ["sum(x::f64/y)::i64", "sum(lane_ratio(x,y))::i64"],
+  "label" => ["sum(k) FROM s GROUP BY l", "sum(k) FROM s GROUP BY lane_tag(l,b)"]
+}
+lane_setup = [
+  "CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64, w i32, short_key ord16, o ord64, " \
+  "x f32, y f64, l label, b bool)",
+  "INSERT INTO s SELECT g, g%64, CASE WHEN g%7<>0 THEN (g-2048)::i64 END, " \
+  "CASE WHEN g%11<>0 THEN g%13 END, ('#'||(g%64)::text)::ord16, " \
+  "CASE WHEN g%7<>0 THEN ord64((g-2048)::i64) END, (g%64)::f32, (1+g%2)::f64, " \
+  "('Ab'||(g%64)::text)::label, g%2=0 FROM generate_series(1,4096) g"
+]
+layout_queries = layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } }
+groups = families.merge(callbacks).merge(layout_queries).merge(lanes)
 cases = groups.flat_map do |family, variants|
+  fixture = if layouts.key?(family)
+    layout_setup
+  elsif lanes.key?(family)
+    lane_setup
+  else
+    setup
+  end
   variants.each_with_index.map do |expr, i|
     sql = "SELECT #{expr}"
     sql += " FROM s" unless expr.include?(" FROM ")
     count = family == "boolean" ? 2 : (sql.include?("GROUP BY") ? 64 : 1)
     {"name" => "kernel_#{family}_#{i}", "kind" => "query", "dataset" => "scratch",
      "seed" => 30, "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
-     "expect_rows_per_iter" => count, "setup_sql" => layouts.key?(family) ? layout_setup : setup, "sql" => sql}
+     "expect_rows_per_iter" => count, "setup_sql" => fixture, "sql" => sql}
   end
 end
 
@@ -103,9 +129,9 @@ BenchRun.lock do
       if callbacks.key?(family) && i > 0
         # Row/batch/lane have the same contract. Byte results have their
         # own payload charges, and the SQL control uses several operators.
-        expected = profile.map { |node| node[1..3] } if i == 1 || i == 4
+        expected = profile.map { |node| node[1..3] } if i == 1 || i == mix.size
       end
-      if !layouts.key?(family) && profile.map { |node| node[1..3] } != expected
+      if (families.key?(family) || callbacks.key?(family)) && profile.map { |node| node[1..3] } != expected
         abort "#{name} estimates or costs differ within #{family}"
       end
       sql = cases.find { |c| c["name"] == name }.fetch("sql")

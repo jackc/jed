@@ -675,7 +675,11 @@ func (f *hostFuncEntry) callBatch(ctx *HostContext, args [][]Value, n int, out [
 	var err error
 	switch {
 	case f.laneKernel != nil:
-		out, err = f.callLanes(ctx, args, n, out, ls)
+		ls.prepareArgs(len(args))
+		for j, col := range args {
+			ls.args[j].fill(f.laneArgs[j], col, &ls.nulls[j])
+		}
+		return f.callLanes(ctx, n, out, ls)
 	case f.batchKernel != nil:
 		out, err = f.batchKernel(ctx, args, out)
 	default:
@@ -847,8 +851,25 @@ func resolveLaneForms(name string, argTypes []hostSigType, result hostSigType) (
 type hostLaneScratch struct {
 	args []Lane
 	out  LaneOut
+	// A kernel may replace a slice header. Keep the engine's headers
+	// separate so the next window never overwrites a replacement.
+	callArgs []Lane
 	// nulls is each argument lane's Nulls storage, reused as the lanes are.
 	nulls [][]bool
+}
+
+func (ls *hostLaneScratch) prepareArgs(n int) {
+	if cap(ls.args) < n {
+		ls.args = append(ls.args[:cap(ls.args)], make([]Lane, n-cap(ls.args))...)
+	}
+	ls.args = ls.args[:n]
+	if cap(ls.callArgs) < n {
+		ls.callArgs = make([]Lane, n)
+	}
+	ls.callArgs = ls.callArgs[:n]
+	if len(ls.nulls) < n {
+		ls.nulls = append(ls.nulls, make([][]bool, n-len(ls.nulls))...)
+	}
 }
 
 // reset empties every field of a lane, keeping its storage.
@@ -878,7 +899,10 @@ func (l *Lane) fill(form laneForm, col []Value, nulls *[]bool) {
 		l.Nulls[i] = true
 	}
 	if l.Nulls != nil {
-		l.fillNullable(form, col)
+		l.Stride = form.stride
+		for _, v := range col {
+			l.appendNullable(form, v)
+		}
 		return
 	}
 	switch form.class {
@@ -919,52 +943,48 @@ func (l *Lane) fill(form laneForm, col []Value, nulls *[]bool) {
 	}
 }
 
-// fillNullable is fill over a column holding NULLs (l.Nulls set): a NULL row takes its class's zero.
-func (l *Lane) fillNullable(form laneForm, col []Value) {
-	if form.class == layoutBytes {
-		l.Stride = form.stride
+// appendNullable puts a boxed or repeated value into one lane position.
+// A NULL row takes the class's zero.
+func (l *Lane) appendNullable(form laneForm, v Value) {
+	null := v.kind == ValNull
+	num := v.num
+	if null {
+		num = 0
 	}
-	for i, v := range col {
-		null := l.Nulls[i]
-		num := v.num
+	switch form.class {
+	case layoutBool:
+		l.Bool = append(l.Bool, num != 0)
+	case layoutInt16:
+		l.Int16 = append(l.Int16, int16(num))
+	case layoutInt32:
+		l.Int32 = append(l.Int32, int32(num))
+	case layoutInt64:
+		l.Int64 = append(l.Int64, num)
+	case layoutFloat32:
+		var f float32
+		if !null {
+			f = v.f32()
+		}
+		l.Float32 = append(l.Float32, f)
+	case layoutFloat64:
+		var f float64
+		if !null {
+			f = v.f64()
+		}
+		l.Float64 = append(l.Float64, f)
+	case layoutBytes:
 		if null {
-			num = 0
+			for range form.stride {
+				l.Bytes = append(l.Bytes, 0)
+			}
+		} else {
+			l.Bytes = append(l.Bytes, v.str()...)
 		}
-		switch form.class {
-		case layoutBool:
-			l.Bool = append(l.Bool, num != 0)
-		case layoutInt16:
-			l.Int16 = append(l.Int16, int16(num))
-		case layoutInt32:
-			l.Int32 = append(l.Int32, int32(num))
-		case layoutInt64:
-			l.Int64 = append(l.Int64, num)
-		case layoutFloat32:
-			var f float32
-			if !null {
-				f = v.f32()
-			}
-			l.Float32 = append(l.Float32, f)
-		case layoutFloat64:
-			var f float64
-			if !null {
-				f = v.f64()
-			}
-			l.Float64 = append(l.Float64, f)
-		case layoutBytes:
-			if null {
-				for range form.stride {
-					l.Bytes = append(l.Bytes, 0)
-				}
-			} else {
-				l.Bytes = append(l.Bytes, v.str()...)
-			}
-		default: // layoutVarbytes
-			if !null {
-				l.Bytes = append(l.Bytes, v.str()...)
-			}
-			l.Ends = append(l.Ends, uint32(len(l.Bytes)))
+	default: // layoutVarbytes
+		if !null {
+			l.Bytes = append(l.Bytes, v.str()...)
 		}
+		l.Ends = append(l.Ends, uint32(len(l.Bytes)))
 	}
 }
 
@@ -1079,25 +1099,19 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 	return IntValue(n)
 }
 
-// callLanes runs a lane kernel over args (column-major, n ≥ 1 rows, no NULLs, already coerced),
-// through ls's reusable lanes, and appends the results to out with callBatch's prefix meaning: every
+// callLanes runs a lane kernel over ls.args (n ≥ 1 rows, already coerced), from boxed
+// arguments or directly from a packed leaf. It appends results with callBatch's prefix meaning: every
 // row on success; the rows before a *LaneError's Row with its Err; none with any other error, which
 // raises at the batch's first row. A Row outside [0, n), a LaneError with no Err, or an output lane
 // the kernel replaced with a shorter one breaks the shape: 22000 at the first row, as callBatch's
 // shape error.
-func (f *hostFuncEntry) callLanes(ctx *HostContext, args [][]Value, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
-	if cap(ls.args) < len(args) {
-		ls.args = append(ls.args[:cap(ls.args)], make([]Lane, len(args)-cap(ls.args))...)
-	}
-	if len(ls.nulls) < len(args) {
-		ls.nulls = append(ls.nulls, make([][]bool, len(args)-len(ls.nulls))...)
-	}
-	lanes := ls.args[:len(args)]
-	for j, col := range args {
-		lanes[j].fill(f.laneArgs[j], col, &ls.nulls[j])
-	}
+func (f *hostFuncEntry) callLanes(ctx *HostContext, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
 	ls.out.prepare(f.laneResult, n)
-	err := f.laneKernel(ctx, lanes, &ls.out)
+	copy(ls.callArgs, ls.args)
+	storage := ls.out
+	err := f.laneKernel(ctx, ls.callArgs, &ls.out)
+	result := ls.out
+	ls.out = storage
 	if err == nil {
 		err = ctx.unreported()
 	}
@@ -1112,7 +1126,7 @@ func (f *hostFuncEntry) callLanes(ctx *HostContext, args [][]Value, n int, out [
 			answered, err = le.Row, le.Err
 		}
 	}
-	if !ls.out.holds(f.laneResult, answered) {
+	if !result.holds(f.laneResult, answered) {
 		return out, newError(DataException, fmt.Sprintf("host function %s replaced its output lane with a shorter one", f.name))
 	}
 	// A text-family result is UTF-8 checked as convert_from checks its input (extensibility.md §4.2.1
@@ -1121,12 +1135,12 @@ func (f *hostFuncEntry) callLanes(ctx *HostContext, args [][]Value, n int, out [
 	checkText := f.result.outputIsUTF8Text()
 	for i := range answered {
 		if checkText {
-			if b := ls.out.Var[i]; !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+			if b := result.Var[i]; !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
 				_, bad := decodeUTF8Text(string(b))
 				return out, bad
 			}
 		}
-		out = append(out, f.laneResultValue(&ls.out, i))
+		out = append(out, f.laneResultValue(&result, i))
 	}
 	return out, err
 }

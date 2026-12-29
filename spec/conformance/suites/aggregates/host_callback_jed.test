@@ -1,6 +1,6 @@
 # Jed's layouts extension supplies observable batch, lane and context
 # behavior. These registrations have no PostgreSQL counterpart.
-# requires: host.types, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
+# requires: host.types, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
 # load-extension: layouts
 
 statement ok
@@ -164,3 +164,58 @@ SELECT count(*),sum(id) FROM bodies GROUP BY lane_tag(t,true) ORDER BY sum(id)
 # max_cost: 1000
 statement error 54P01
 SELECT sum(sized_len(v)) FROM bodies
+
+# Strict argument positions are compacted together. Keep exact wide
+# integers, empty variable-width bodies and distinct NULL masks across
+# windows. The two error rows must be invisible under the filter.
+statement ok
+CREATE TABLE slots(id i32 PRIMARY KEY, v i64, w i32, o ord16, x f32, y f64, t label, b bool)
+
+statement ok
+INSERT INTO slots SELECT g,9007199254740993::i64,1,'#7'::ord16,1.5::f32,2::f64,'Ab'::label,true FROM generate_series(1,512) g
+
+statement ok
+INSERT INTO slots VALUES (513,NULL,3,'#-32767',NULL,0,'',true),(514,-9007199254740993,2,NULL,1,NULL,NULL,false),(515,11,NULL,'#1',2,0.5,'Ab',NULL),(516,0,1,'#-32768',2,2,'z',false),(517,0,1,'#0',1,0,'z',false)
+
+# max_cost: 50000
+# max_query_memory_bytes: 1048576
+query IIIIRI nosort
+SELECT min(lane_scale(v,w)),max(lane_scale(v,w)),count(lane_scale(v,w)),max(lane_ord(o)),sum(lane_ratio(x,y)),count(lane_tag(t,b)) FROM slots WHERE id<516
+----
+-18014398509481986
+9007199254740993
+513
+32767
+388
+513
+
+# Widen a primary key and a floating-point slot to their argument types.
+# max_cost: 50000
+query TR nosort
+SELECT sum(lane_scale(id,w)),sum(lane_ratio(x,x)) FROM slots WHERE id<516
+----
+133895
+514
+
+# max_cost: 50000
+query II nosort
+SELECT count(*),sum(id) FROM slots GROUP BY lane_tag(t,b) ORDER BY sum(id)
+----
+1
+513
+2
+1029
+2
+1033
+512
+131328
+
+# The failure of an earlier row wins even if another argument slot has
+# already reported a later error during prefetch.
+# max_cost: 50000
+statement error 22003 lane_ord out of range
+SELECT sum(lane_ratio(x,y)),max(lane_ord(o)) FROM slots
+
+# max_cost: 50000
+statement error 22012 division by zero
+SELECT sum(lane_ratio(x,y)) FROM slots

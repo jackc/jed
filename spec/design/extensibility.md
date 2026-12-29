@@ -667,13 +667,14 @@ first row, as a batch kernel's shape error is.
 | lane kernel | `Box<dyn Fn(&mut HostContext, &[Lane], &mut LaneOut) -> Result<(), LaneError> + Send + Sync>` | `func(ctx *HostContext, args []Lane, out *LaneOut) error` | `(ctx: HostContext, args: Lane[], out: LaneOut) => void` |
 | register | `HostFunction::lanes(name, args, result, kernel)` | `NewHostLaneFunction(name, args, result, kernel)` | `{ …, laneKernel }` in place of `kernel` |
 
-**How the engine calls it.** A lane kernel is a batch kernel to every rule of this section: it is
-eligible for the prefetch on the same terms (rule 1 counts it as a batch kernel), it is replayed row
-by row with the same charges, guards and errors, and a site that calls batch-of-one hands it lanes
-of one row. The engine builds the lanes from the argument values the prefetch gathered and reads
-results back from the output lane; whether a core does so by copying or by viewing stored regions
-directly is per-core and unobservable. Results, cost and errors are identical to a single-row kernel
-over the same rows, by construction.
+**How the engine calls it.** The same prefetch rules, charges, guards and
+ordered errors apply to batch and lane kernels. A single-row call hands
+the kernel lanes of one row. A direct fold may [decode a packed leaf into
+lanes](layout-classes.md#74-host-lane-kernels) or gather argument values
+first. Either route preserves the same strict NULL compaction, non-strict
+NULL indicators, size charges and prefix error handling. No writable
+callback buffer may expose page storage. Validate output and apply the
+same context and preparation rules on both routes.
 
 ### 4.2.2 Host operators — overloads of the built-in symbols and new symbols (decided 2026-12-05; new symbols decided 2026-12-09, builtin-registration.md D11)
 

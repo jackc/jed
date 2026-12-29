@@ -9377,7 +9377,8 @@ end
 
 # The FILTER form stays on the ordinary aggregate path. Compare it with
 # a direct fold and an independent arithmetic expression. Vary callback
-# NULLs and survivors across several 256-row windows.
+# NULLs independently across arguments, including exact wide integers,
+# constants and partial windows after selection.
 def gen_host_fold(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
@@ -9389,26 +9390,30 @@ def gen_host_fold(seed)
   out.insert(-2, "# load-extension: layouts")
   stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64, f flag, keep bool)")
   rows = Array.new(820) do |i|
-    [i, rng.rand(-5..5), rng.rand(6).zero? ? nil : rng.rand(-100..100),
+    v = [nil, 9_007_199_254_740_993, -9_007_199_254_740_993, rng.rand(-100..100)].sample(random: rng)
+    [i, rng.rand(7).zero? ? nil : rng.rand(-5..5), v,
      [false, true, nil].sample(random: rng), rng.rand(3).positive?]
   end
   rows.each_slice(128) do |batch|
     tuples = batch.map do |i, k, v, flag, keep|
       f = flag.nil? ? "NULL" : flag ? "'yes'" : "'no'"
-      "(#{i},#{k},#{v || 'NULL'},#{f},#{keep})"
+      "(#{i},#{k || 'NULL'},#{v || 'NULL'},#{f},#{keep})"
     end
     stmt(out, "INSERT INTO t VALUES #{tuples.join(',')}")
   end
   expected = [true, false, nil].flat_map do |flag|
     members = rows.select { |r| r[4] && r[3] == flag }
     next [] if members.empty?
-    products = members.filter_map { |_, k, v, *| k * v if v }
+    products = members.filter_map { |_, k, v, *| k * v if k && v }
+    scaled = members.filter_map { |_, _, v, *| 3 * v if v }
     key = flag.nil? ? "NULL" : flag ? "no" : "yes"
-    [key, members.size.to_s, products.empty? ? "NULL" : products.sum.to_s]
+    [key, members.size.to_s, products.empty? ? "NULL" : products.sum.to_s, scaled.empty? ? "NULL" : scaled.sum.to_s]
   end
-  ["sum(lane_scale(v,k))", "sum(lane_scale(v,k)) FILTER (WHERE TRUE)", "sum(v*k)"].each do |expr|
+  ["sum(lane_scale(v,k)),sum(lane_scale(v,3))",
+   "sum(lane_scale(v,k)) FILTER (WHERE TRUE),sum(lane_scale(v,3)) FILTER (WHERE TRUE)",
+   "sum(v*k),sum(v*3)"].each do |expr|
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
-    q(out, "TIT", "SELECT lane_flag_not(f),count(*),#{expr} FROM t WHERE keep " \
+    q(out, "TITT", "SELECT lane_flag_not(f),count(*),#{expr} FROM t WHERE keep " \
       "GROUP BY lane_flag_not(f) ORDER BY lane_flag_not(f)", expected)
   end
   out.join("\n") + "\n"

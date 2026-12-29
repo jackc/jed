@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { HostLaneScratch } from "../src/host_lane.ts";
 import {
   createMemoryDatabase,
   EngineError,
@@ -21,7 +22,7 @@ import {
   type VarLane,
 } from "../src/lib.ts";
 import type { Session } from "../src/shared.ts";
-import { intValue, render, type Value } from "../src/value.ts";
+import { intValue, render, textValue, type Value } from "../src/value.ts";
 import { queryOutcome } from "./util.ts";
 
 function dbExt(environment: Environment, stmts: string[] = []): Session {
@@ -418,6 +419,82 @@ function withLaneTypes(): EnvironmentBuilder {
   for (const t of laneTypes()) b.registerType(t);
   return b;
 }
+
+test("packed fold inputs are compacted together and independent of storage and other lanes", (t) => {
+  const gather = t.mock.method(HostLaneScratch.prototype, "packed");
+  const b = withLaneTypes();
+  const replacement = new Uint8Array(1024).fill(17);
+  for (const strict of [true, false]) {
+    const spec: HostFunctionSpec = {
+      name: strict ? "probe_strict" : "probe_nullable",
+      argTypes: ["i32", "i64", "lint", "lfix", "lvar", "lvar", "text", "boolean"],
+      result: "i32",
+      volatility: "immutable",
+      strict,
+      cost: 3n,
+      laneKernel: (_ctx, args, out, masks) => {
+        const id = args[0] as Int32Array;
+        const wide = args[1] as BigInt64Array;
+        const fixed = args[3] as FixedLane;
+        const variable = args[4] as VarLane;
+        const same = args[5] as VarLane;
+        const param = args[6] as VarLane;
+        for (let i = 0; i < id.length; i++) {
+          const missing = id[i]! % 3 === 0;
+          assert.equal(Boolean(masks[1]?.[i]), missing);
+          assert.equal(wide[i], missing ? 0n : 9223372036854775807n);
+          assert.equal((args[2] as Int32Array)[i], -19);
+          assert.equal(fixed.bytes[i * 4], 0xde);
+          assert.equal(variable.ends[i], i + 1);
+          assert.equal(variable.blob[i], 65);
+          assert.equal(param.blob[i], 66);
+          assert.equal((args[7] as Uint8Array)[i], id[i]! % 2);
+        }
+        // Even a misbehaving kernel cannot write into a stored body or
+        // repeated parameter, nor redirect the next gather's writes.
+        fixed.bytes.fill(0);
+        variable.blob.fill(0);
+        variable.ends.fill(0);
+        param.blob.fill(0);
+        assert.ok(same.blob.every((x) => x === 65));
+        fixed.bytes = replacement;
+        variable.blob = replacement;
+        args[7] = replacement;
+        (out as Int32Array).fill(1);
+      },
+    };
+    b.registerFunction(spec);
+    b.registerFunction({ ...spec, name: `${spec.name}_sized`, sizeCost: 5n });
+  }
+  const db = createMemoryDatabase({ environment: b.build(), pageSize: 1024 });
+  const s = db.session({ maxCost: 1_000_000n, lifetimeMaxCost: 10_000_000n });
+  s.execute("CREATE TABLE t(id i32 PRIMARY KEY,w i64,k lint,f lfix,v lvar,b boolean)");
+  s.execute(
+    "INSERT INTO t SELECT g,CASE WHEN g%3=0 THEN NULL ELSE 9223372036854775807 END,'-19'::lint,'deadbeef'::lfix,'A'::lvar,g%2=1 FROM generate_series(1,600) g",
+  );
+  const param = textValue("B");
+  for (const [fn, count] of [
+    ["probe_strict", 400],
+    ["probe_nullable", 600],
+  ] as const) {
+    const cost = (name: string) => {
+      gather.mock.resetCalls();
+      const out = queryOutcome(s, `SELECT sum(${name}(id,w,k,f,v,v,$1,b)) FROM t`, [param]);
+      assert.equal(out.kind, "query");
+      assert.equal(show(out.rows[0]![0]!), String(count));
+      assert.ok(
+        gather.mock.calls.some((c) => (c.result ?? 0) > 1),
+        name,
+      );
+      assert.ok(replacement.every((x) => x === 17));
+      return out.cost;
+    };
+    assert.equal(cost(`${fn}_sized`) - cost(fn), 5n * 3n * BigInt(count));
+  }
+  assert.equal(show(oneVal(s, "SELECT count(*) FROM t WHERE v='A' AND f='deadbeef'")), "600");
+  s.close();
+  db.close();
+});
 
 // copyLane copies its one argument lane to the output, sharing varbytes storage with the argument
 // (the engine copies a varbytes result after the call).

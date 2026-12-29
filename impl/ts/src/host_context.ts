@@ -503,6 +503,10 @@ export class HostContext {
 export function sizeCharge(perByte: bigint, args: readonly Value[]): bigint {
   let bytes = 0;
   for (let i = 0; i < args.length; i++) bytes += payloadBytes(args[i]!);
+  return payloadCharge(perByte, bytes);
+}
+
+export function payloadCharge(perByte: bigint, bytes: number): bigint {
   if (perByte === 0n || bytes === 0) return 0n;
   const n = perByte * BigInt(bytes);
   return n > I64_MAX ? I64_MAX : n;

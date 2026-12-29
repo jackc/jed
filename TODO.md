@@ -561,13 +561,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Prefetch batch and lane callbacks in direct aggregate scans and accept
     grouping keys with class equality over registered Boolean, floating-point,
     decimal, fixed and variable byte layouts. See [memory.md §5.4](spec/design/memory.md).
+  - [x] Decode packed direct-fold inputs into typed callback buffers while
+    isolating writable lanes from storage. See [layout-classes.md §7.4](spec/design/layout-classes.md).
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
     `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments
     beyond columns, constants and parameters (§4.2.1). _(size: M)_
   - [ ] _follow-on:_ fixed composite, enum and domain slots, and runtime enforcement of `cross_core`.
-  - [ ] _follow-on:_ lane forms for `interval`, `decimal` and `jsonb`, direct views of stored leaf
-    regions, and consistent UTF-8 validation of row, batch and lane text results.
+  - [ ] _follow-on:_ lane forms for `interval`, `decimal` and `jsonb`, and
+    consistent UTF-8 validation of row, batch and lane text results.
 - [x] **Host aggregates.** → [extensibility.md §4.2.3](spec/design/extensibility.md)
   - [ ] _follow-on:_ combine partial states when a plan produces them, batch multiple input rows,
     and run host aggregates in the columnar aggregate lane.
