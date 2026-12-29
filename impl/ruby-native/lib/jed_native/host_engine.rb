@@ -1204,7 +1204,7 @@ module JedNative
         a, b = b, a if same_key_expression?(key, b)
         return ['=', b] if same_key_expression?(key, a) && scan_constant?(b)
       end
-      return nil unless term.kind == :host_call && term.value.strict && term.value.volatility == :immutable
+      return nil unless term.kind == :host_call && term.value.strict && term.value.volatility != :volatile
       if (positions = opclass.predicates[term.value.name])
         pos = positions.find { |i| same_key_expression?(key, term.args[i]) }
         if pos
