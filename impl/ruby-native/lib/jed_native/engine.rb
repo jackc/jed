@@ -1556,6 +1556,11 @@ module JedNative
       fold_constants(expression)
     end
 
+    BOOLEAN_TESTS = ['is true', 'is not true', 'is false', 'is not false', 'is unknown', 'is not unknown'].freeze
+
+    # A bare string is text here: it never becomes boolean (types.md §5).
+    def boolean_operand?(expression) = %w[boolean unknown null].include?(Types.normalize(expression.type))
+
     def compile(node, columns)
       raise Error.new('42601', 'missing expression') unless node
       kind = node[:kind]
@@ -1599,6 +1604,9 @@ module JedNative
           raise Error.new('42725', 'operator is not unique')
         end
         type = op.start_with?('is ') || op == 'not' ? 'boolean' : arg.type
+        if BOOLEAN_TESTS.include?(op) && !boolean_operand?(arg)
+          raise Error.new('42804', "argument of #{op.upcase} must be type boolean, not type #{arg.type}")
+        end
         # A bare string never becomes boolean (types.md §5).
         raise Error.new('42804', 'argument of NOT must be type boolean') if op == 'not' && !%w[boolean unknown null].include?(Types.normalize(arg.type))
         Expression.new(kind: kind, type: type, value: op, args: [arg])

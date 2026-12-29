@@ -35,7 +35,9 @@ module JedNative
       elsif byte == 39 || byte == 34
         content = true
         quote = byte
-        escaped = quote == 39 && i.positive? && [69, 101].include?(sql.getbyte(i - 1))
+        # An e that ends a longer word (date'...') opens no escape string.
+        escaped = quote == 39 && i > start && [69, 101].include?(sql.getbyte(i - 1)) &&
+                  !(i - 1 > start && sql.byteslice(i - 2, 1).match?(/[A-Za-z0-9_]/n))
         i += 1
         closed = false
         while i < length

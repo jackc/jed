@@ -358,21 +358,60 @@ module JedNative
         syntax('multiple ORDER BY clauses') if result[:order_by] && !result[:order_by].empty?
         result[:order_by] = separated { order_term }
       end
-      2.times do
-        if accept('limit')
-          syntax('multiple LIMIT clauses') if result[:limit]
-          result[:limit] = accept('all') ? nil : expression(31)
-        elsif accept('offset')
-          syntax('multiple OFFSET clauses') if result[:offset]
-          result[:offset] = expression(31)
-          accept('rows') || accept('row')
-        else
-          break
-        end
-      end
+      row_limits(result)
       result.merge(native_query_base: query_base, native_depth: @depth_peak - query_base)
     ensure
       @depth_peak = [previous_peak || 0, @depth_peak || 0].max
+    end
+
+    # LIMIT, OFFSET and FETCH in any order (grammar.md §9). ALL and NULL store
+    # nothing, so the locals, not the slots, detect a repeated clause.
+    def row_limits(result)
+      limited = offset_seen = false
+      loop do
+        if at?('limit') || at?('fetch')
+          syntax('duplicate LIMIT clause') if limited || result[:limit]
+          limited = true
+          result[:limit] = if accept('limit')
+                             accept('all') ? nil : row_count('2201W', 'LIMIT')
+                           else
+                             fetch_first
+                           end
+        elsif accept('offset')
+          syntax('duplicate OFFSET clause') if offset_seen || result[:offset]
+          offset_seen = true
+          result[:offset] = row_count('2201X', 'OFFSET')
+          accept('row') || accept('rows')
+        else
+          return
+        end
+      end
+    end
+
+    # FETCH {FIRST | NEXT} [count] {ROW | ROWS} ONLY is LIMIT count.
+    def fetch_first
+      expect('fetch')
+      syntax('FETCH must be followed by FIRST or NEXT') unless accept('first') || accept('next')
+      count = at?('row') || at?('rows') ? integer_literal(1) : row_count('2201W', 'LIMIT')
+      syntax('expected ROW or ROWS') unless accept('row') || accept('rows')
+      if accept('with')
+        expect('ties')
+        unsupported('WITH TIES is not supported')
+      end
+      expect('only')
+      count
+    end
+
+    def row_count(negative_code, clause)
+      return nil if accept('null')
+      return { kind: :param, index: advance.value } if current.kind == :param
+      negative = accept('-')
+      syntax('expected an integer count') unless current.kind == :integer
+      value = advance.value
+      value = -value if negative
+      raise Error.new('22003', 'value out of range: count exceeds the maximum signed 64-bit value') if value > 9_223_372_036_854_775_807
+      raise Error.new(negative_code, "#{clause} must not be negative") if value.negative?
+      integer_literal(value)
     end
 
     def set_expression(minimum)
@@ -674,7 +713,7 @@ module JedNative
         inner = @tokens[index + 1]
         direct = inner.kind == :word && (inner.value == 'select' || inner.value == 'with' || (inner.value == 'values' && @tokens[index + 2].value == '('))
         following = @tokens[closes[index] + 1]
-        continuation = following && ((following.kind == :symbol && following.value == ')') || (following.kind == :word && %w[union intersect except order limit offset].include?(following.value)))
+        continuation = following && ((following.kind == :symbol && following.value == ')') || (following.kind == :word && %w[union intersect except order limit offset fetch].include?(following.value)))
         @paren_queries[index] = (direct || @paren_queries[index + 1]) && continuation
       end
     end
@@ -699,10 +738,10 @@ module JedNative
         loop do
           if minimum <= 30 && (at?('is') || at?('between') || at?('in') || at?('like') || at?('ilike') || similar_to?(0) ||
                                 (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
-            syntax('comparison predicates cannot be chained') if compared
-            compared = true
+            syntax('comparison predicates cannot be chained') if compared && (compared == :distinct || !boolean_test?)
             @left_tokens = @index - start
             left = predicate(left)
+            compared = left[:kind] == :binary && left[:op].end_with?('distinct from') ? :distinct : true
           elsif minimum <= 65 && at?('at') && at?('time', 1) && at?('zone', 2)
             @index += 3
             right = expression(66)
@@ -733,6 +772,10 @@ module JedNative
         end
         left
       end
+    end
+
+    def boolean_test?
+      at?('is') && %w[true false unknown].any? { |word| at?(word, at?('not', 1) ? 2 : 1) }
     end
 
     def similar_to?(offset) = at?('similar', offset) && at?('to', offset + 1)
@@ -1060,8 +1103,29 @@ module JedNative
       values
     end
 
+    # TRIM([BOTH | LEADING | TRAILING] [chars] [FROM] s [, more]) is btrim,
+    # ltrim or rtrim with chars as the last argument (grammar.md §67).
+    def trim_call
+      name = accept('both') ? 'btrim' : (accept('leading') ? 'ltrim' : (accept('trailing') ? 'rtrim' : 'btrim'))
+      characters = nil
+      args = []
+      unless at?('from')
+        first = expression
+        at?('from') ? characters = first : args << first
+      end
+      if args.empty?
+        expect('from')
+        args << expression
+      end
+      args << expression while accept(',')
+      expect(')')
+      args << characters if characters
+      { kind: :call, name: name, args: args, distinct: false }
+    end
+
     def function_call(name, quoted)
       expect('(')
+      return trim_call if !quoted && name == 'trim'
       return json_special(name) if !quoted && %w[json json_value json_query json_exists json_table].include?(name)
       if !quoted && name == 'position'
         substring = expression(31)
@@ -1964,6 +2028,8 @@ module JedNative
           { columns: columns, expr: expression }
         else
           column = identifier
+          fields = []
+          fields << identifier while accept('.')
           specs = []
           while accept('[')
             low = at?(':') ? nil : expression
@@ -1975,15 +2041,21 @@ module JedNative
           expect('=')
           value = { column: column, expr: expression }
           value[:subscripts] = specs unless specs.empty?
+          value[:field] = fields.first unless fields.empty?
           value
         end
       end
     end
 
+    def target_alias(clause = nil)
+      return identifier if accept('as')
+      identifier if alias_available?(RELATION_STOPS) && !(clause && at?(clause) && current.kind == :word)
+    end
+
     def update_statement
       expect('update')
       table, database = qualified_name
-      table_alias = accept('as') ? identifier : nil
+      table_alias = target_alias('set')
       expect('set')
       result = { kind: :update, table: table, database: database, alias: table_alias, assignments: assignments }
       result[:from], result[:joins] = from_clause if accept('from')
@@ -1996,7 +2068,7 @@ module JedNative
       expect('delete')
       expect('from')
       table, database = qualified_name
-      table_alias = accept('as') ? identifier : nil
+      table_alias = target_alias
       result = { kind: :delete, table: table, database: database, alias: table_alias }
       result[:using], result[:joins] = from_clause if accept('using')
       result[:where] = expression if accept('where')

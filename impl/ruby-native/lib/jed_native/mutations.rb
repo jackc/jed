@@ -248,8 +248,18 @@ module JedNative
       names.map { |name| t[:columns].index { |c| c[:name] == name } || raise(Error.new('42703', "unknown column #{name}")) }
     end
 
+    def reject_field_assignment(t, assignment)
+      column = t[:columns][mutation_target_indices(t, [assignment[:column]]).first]
+      if @types.key?(column[:type])
+        raise Error.new('0A000', "assigning to a field of column #{column[:name]} is not supported")
+      end
+      raise Error.new('42804', "cannot assign to field \"#{assignment[:field]}\" of column \"#{column[:name]}\" " \
+                               "because its type #{column[:type]} is not a composite type")
+    end
+
     def resolve_assignments(t, assignments, scope)
       names = assignments.flat_map { |assignment| assignment[:columns] || [assignment[:column]] }
+      assignments.each { |assignment| reject_field_assignment(t, assignment) if assignment[:field] }
       mutation_target_indices(t, names)
       assignments.map do |assignment|
         targets = mutation_target_indices(t, assignment[:columns] || [assignment[:column]])

@@ -44,6 +44,9 @@ module JedNative
           kind = quote == 34 ? :identifier : :string
           identifier_length(value) if kind == :identifier
           result << Token.new(kind, value, start)
+        elsif (byte == 69 || byte == 101) && @sql.getbyte(@offset + 1) == 39
+          @offset += 2
+          result << Token.new(:string, escape_string_body, start)
         elsif byte == 39 || byte == 34
           value = quoted(byte)
           kind = byte == 34 ? :identifier : :string
@@ -78,7 +81,7 @@ module JedNative
             @offset += 1
             result << Token.new(:symbol, punctuation, start)
           else
-            fail_syntax("unexpected character #{@sql.byteslice(@offset, 1).inspect}")
+            fail_syntax("unexpected character '#{@sql.byteslice(@offset, 4).dup.force_encoding(Encoding::UTF_8).scrub('')[0]}'")
           end
         end
       end
@@ -170,6 +173,86 @@ module JedNative
           @offset += 1
         end
       end
+    end
+
+    BACKSLASH_BYTES = { 98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, 118 => 11 }.freeze
+
+    # The body of an escape string E'...', from the byte after its opening quote
+    # (grammar.md §3). Byte escapes may combine into one character, so UTF-8 is
+    # checked on the finished body.
+    def escape_string_body
+      body = +''.b
+      byte_escape = false
+      high_surrogate = nil
+      loop do
+        byte = @sql.getbyte(@offset)
+        following = @sql.getbyte(@offset + 1)
+        if high_surrogate && !(byte == 92 && (following == 117 || following == 85))
+          fail_syntax('invalid Unicode surrogate pair')
+        end
+        fail_syntax('unterminated string literal') if byte.nil? || byte == 92 && following.nil?
+        if byte == 39
+          @offset += 1
+          break unless following == 39
+          @offset += 1
+          body << 39
+          next
+        end
+        if byte != 92
+          body << byte
+          @offset += 1
+          next
+        end
+        @offset += 2
+        if (control = BACKSLASH_BYTES[following])
+          body << control
+        elsif following.between?(48, 55)
+          value = following - 48
+          2.times do
+            digit = @sql.getbyte(@offset)
+            break unless digit&.between?(48, 55)
+            value = value * 8 + digit - 48
+            @offset += 1
+          end
+          body << (value & 255)
+          byte_escape = true
+        elsif following == 120 && radix_digit?(@sql.getbyte(@offset), 16)
+          width = radix_digit?(@sql.getbyte(@offset + 1), 16) ? 2 : 1
+          body << @sql.byteslice(@offset, width).to_i(16)
+          @offset += width
+          byte_escape = true
+        elsif following == 117 || following == 85
+          point = escaped_code_point(following == 85 ? 8 : 4)
+          low = point.between?(0xdc00, 0xdfff)
+          fail_syntax('invalid Unicode surrogate pair') if high_surrogate ? !low : low
+          if point.between?(0xd800, 0xdbff)
+            high_surrogate = point
+            next
+          end
+          if high_surrogate
+            point = 0x10000 + ((high_surrogate & 0x3ff) << 10 | point & 0x3ff)
+            high_surrogate = nil
+          end
+          fail_syntax('invalid Unicode escape value') if point.zero? || point > 0x10ffff
+          body << [point].pack('U').b
+        else
+          body << following
+        end
+      end
+      body.force_encoding(Encoding::UTF_8)
+      if byte_escape && (!body.valid_encoding? || body.include?("\0"))
+        raise Error.new('22021', 'invalid byte sequence for encoding "UTF8"')
+      end
+      body
+    end
+
+    def escaped_code_point(width)
+      digits = @sql.byteslice(@offset, width).to_s
+      unless digits.bytesize == width && digits.each_byte.all? { |byte| radix_digit?(byte, 16) }
+        raise Error.new('22025', 'invalid Unicode escape')
+      end
+      @offset += width
+      digits.to_i(16)
     end
 
     def unicode_escape_character
