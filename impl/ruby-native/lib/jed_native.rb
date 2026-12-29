@@ -113,6 +113,7 @@ require_relative 'jed_native/column_defaults'
 JedNative::Engine.prepend(JedNative::ColumnDefaults)
 require_relative 'jed_native/mutation_resolution'
 require_relative 'jed_native/foreign_key_work'
+require_relative 'jed_native/insert_checks'
 require_relative 'jed_native/function_relations'
 require_relative 'jed_native/view_mutations'
 require_relative 'jed_native/storage_limits'

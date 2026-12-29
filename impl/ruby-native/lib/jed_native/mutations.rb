@@ -92,6 +92,7 @@ module JedNative
       # A batch pays each row's write as the row is validated; a single VALUES
       # row and ON CONFLICT pay after every check (cost.md §2 "Calibration").
       per_row_write = !conflict && (source || candidates.length > 1)
+      key_probes = unique_key_probes(t) unless conflict
       candidates.each do |candidate|
         # Defaults retain their per-candidate schedule: sequence defaults in an
         # ON CONFLICT update interleave with the next candidate's defaults.
@@ -118,9 +119,7 @@ module JedNative
           affected[target] = true
           changes << [existing, replacement]
         else
-          if !conflict && respond_to?(:view_checks_pending?, true) && view_checks_pending?
-            validate_rows(t.merge(constraints: t[:constraints].select { |c| %i[primary_key unique].include?(c[:kind]) }), rows + [candidate])
-          end
+          key_probes&.each { |probe| probe.admit.call(candidate) }
           validate_view_candidate(t, candidate) if respond_to?(:validate_view_candidate, true)
           affected[rows.length] = true
           if paged
@@ -134,7 +133,9 @@ module JedNative
           charge_checked(CostSchedule::ROW_WRITE) if per_row_write
         end
       end
-      validate_rows(t.merge(constraints: t[:constraints].reject { |c| c[:kind] == :check }), rows)
+      validated = conflict ? %i[primary_key unique exclude] : [:exclude]
+      validate_rows(t.merge(constraints: t[:constraints].select { |c| validated.include?(c[:kind]) }, indexes: conflict ? t[:indexes] : []), rows)
+      check_written_references(t, rows, changes)
       result = project_mutation(stmt, t, :insert, changes, return_scope, return_exprs, return_columns, rows_paid: per_row_write)
       unless changes.empty?
         @tables[t[:name]] = t.merge(rows: rows, rowids: rowids, next_rowid: next_id)
@@ -142,6 +143,8 @@ module JedNative
         @dirty = true
       end
       result
+    ensure
+      close_unique_keys(key_probes) if key_probes
     end
 
     def update(stmt)
@@ -178,8 +181,9 @@ module JedNative
         end
       end
       profile_inherit(:filter, :scan) if @explain_profile_frames
-      validate_rows(t.merge(constraints: t[:constraints].reject { |c| c[:kind] == :check }), rows)
+      validate_rows(t.merge(constraints: t[:constraints].reject { |c| %i[check foreign_key].include?(c[:kind]) }), rows)
       changes.each { |_, replacement| validate_view_candidate(t, replacement) } if respond_to?(:validate_view_candidate, true)
+      check_written_references(t, rows, changes)
       result = project_mutation(stmt, t, :update, changes, return_scope, return_exprs, return_columns)
       unless changes.empty?
         @tables[t[:name]] = t.merge(rows: rows)

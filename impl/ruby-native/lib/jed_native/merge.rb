@@ -690,7 +690,7 @@ module JedNative
         rows.concat(appended)
         rowids.concat(appended_ids)
       end
-      validate_rows(t.merge(constraints: t[:constraints].reject { |constraint| constraint[:kind] == :check }), rows)
+      validate_rows(t.merge(constraints: t[:constraints].reject { |constraint| %i[check foreign_key].include?(constraint[:kind]) }), rows)
       if view_context
         actions.each do |_, _, new_row, _|
           next unless new_row
@@ -700,6 +700,7 @@ module JedNative
         end
       end
       changes = actions.map { |_, old_row, new_row, _| [old_row, new_row] }
+      check_written_references(t, rows, changes)
       result = project_mutation(statement, t, :merge, changes, nil, nil, nil) do
         next Result.new(rows_affected: actions.length) unless return_exprs
         width = t[:columns].length

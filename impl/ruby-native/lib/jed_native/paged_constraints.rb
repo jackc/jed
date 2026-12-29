@@ -15,7 +15,7 @@ module JedNative
           paged_validate_unique(table, rows, constraint, columns)
         when :foreign_key
           if @checking_foreign_keys
-            paged_validate_foreign(table, rows, constraint, columns)
+            validate_foreign(table, rows, constraint, columns)
           else
             @foreign_key_checks[table[:name]] = true
           end
@@ -122,9 +122,10 @@ module JedNative
       state&.close
     end
 
-    def paged_validate_foreign(table, rows, constraint, columns)
+    def validate_foreign(table, rows, constraint, columns)
       name = constraint[:table] || constraint[:ref_table] || constraint.dig(:references, :table)
-      parent = name == table[:name] ? table.merge(rows: rows) : table(name)
+      parent = name == table[:name] ? table : table(name)
+      return super unless parent[:rows].is_a?(PagedRows) || parent[:rows].is_a?(PendingRows)
       names = constraint[:ref_columns] || constraint[:reference_columns] || constraint.dig(:references, :columns)
       names ||= parent[:constraints].find { |item| item[:kind] == :primary_key }&.dig(:columns)
       raise Error.new('42830', 'no referenced key') unless names

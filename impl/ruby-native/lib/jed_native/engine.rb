@@ -362,6 +362,27 @@ module JedNative
       end
     end
 
+    # Each of +rows+ references a key of its parent. A self-reference reads +t+.
+    def validate_foreign(t, rows, constraint, cols)
+      parent_name = constraint[:table] || constraint[:ref_table] || constraint[:references]&.dig(:table)
+      parent = parent_name == t[:name] ? t : table(parent_name)
+      names = constraint[:ref_columns] || constraint[:reference_columns] || constraint[:references]&.dig(:columns)
+      names ||= parent[:constraints].find { |c| c[:kind] == :primary_key }&.dig(:columns)
+      raise Error.new('42830', 'no referenced key') unless names
+      indices = constraint[:columns].map { |n| cols.index { |c| c[:name] == n } }
+      parent_indices = names.map { |n| parent[:columns].index { |c| c[:name] == n } }
+      keys = parent[:rows].to_h { |r| [parent_indices.map { |i| r[i] }, true] }
+      rows.each do |row|
+        key = indices.map { |i| row[i] }
+        if key.any?(&:nil?)
+          raise Error.new('23503', 'MATCH FULL does not allow mixed nulls') if constraint[:match] == :full && !key.all?(&:nil?)
+          next
+        end
+        matches = keys.key?(key) || keys.each_key.any? { |candidate| key.zip(candidate).all? { |a, b| Types.compare(a, b).zero? } }
+        raise Error.new('23503', 'foreign key violation') unless matches
+      end
+    end
+
     def validate_rows(t, rows)
       cols = table_columns(t)
       constraints = t[:constraints]
@@ -388,23 +409,7 @@ module JedNative
             @foreign_key_checks[t[:name]] = true
             next
           end
-          parent_name = constraint[:table] || constraint[:ref_table] || constraint[:references]&.dig(:table)
-          parent = parent_name == t[:name] ? t.merge(rows: rows) : table(parent_name)
-          names = constraint[:ref_columns] || constraint[:reference_columns] || constraint[:references]&.dig(:columns)
-          names ||= parent[:constraints].find { |c| c[:kind] == :primary_key }&.dig(:columns)
-          raise Error.new('42830', 'no referenced key') unless names
-          indices = constraint[:columns].map { |n| cols.index { |c| c[:name] == n } }
-          parent_indices = names.map { |n| parent[:columns].index { |c| c[:name] == n } }
-          keys = parent[:rows].to_h { |r| [parent_indices.map { |i| r[i] }, true] }
-          rows.each do |row|
-            key = indices.map { |i| row[i] }
-            if key.any?(&:nil?)
-              raise Error.new('23503', 'MATCH FULL does not allow mixed nulls') if constraint[:match] == :full && !key.all?(&:nil?)
-              next
-            end
-            matches = keys.key?(key) || keys.each_key.any? { |candidate| key.zip(candidate).all? { |a, b| Types.compare(a, b).zero? } }
-            raise Error.new('23503', 'foreign key violation') unless matches
-          end
+          validate_foreign(t, rows, constraint, cols)
         when :exclude
           predicate = compile_bound_predicate(constraint, cols)
           elements = constraint[:elements].map { |e| [compile(e[:expr], cols), e[:op]] }

@@ -61,11 +61,11 @@ module JedNative
         @indent -= 1
         line('end')
       end
+      # A streamed row pays before it is projected, as in the evaluator. The
+      # materialized-array executor charges its output count after the loop.
+      charge_checked if mode == :stream
       values = projections.map { |expression| emit(expression, 1) }
       line("result_row = [#{values.join(', ')}]")
-      # Streaming output must charge before CursorOutput can suspend execution.
-      # The materialized-array executor charges its output count after the loop.
-      charge_checked if mode == :stream
       line('output << result_row')
       line('break if limit && output.length >= limit') if limit
       @indent -= 1
