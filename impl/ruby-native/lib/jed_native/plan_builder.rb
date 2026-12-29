@@ -371,7 +371,7 @@ module JedNative
       plan_bodies(plan)
       plan.physical = Physical.new(plan.relations.length)
       select_access_paths(plan)
-      plan
+      pushed.empty? ? group_before_join(plan, statement) : plan
     end
 
     # A lone reader of a MATERIALIZED body leaves the body as it is.

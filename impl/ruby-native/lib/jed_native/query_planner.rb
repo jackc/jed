@@ -17,6 +17,7 @@ module JedNative
     include PlanExistence
     include PlanSelection
     include PlanJoinSearch
+    include PlanGroupBeforeJoin
     include PlanRewrite
     include PlanBuilder
     include PlanMutations
