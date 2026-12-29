@@ -531,48 +531,130 @@ module JedNative
     end
 
     PLAN_ARRAY_OPERATORS = { "@>" => "contains", "<@" => "contained_by", "&&" => "overlaps" }.freeze
+    PLAN_RANGE_OPERATORS = {
+      '@>' => 'contains', '<@' => 'contained_by', '&&' => 'overlaps', '<<' => 'before', '>>' => 'after',
+      '&<' => 'overleft', '&>' => 'overright', '-|-' => 'adjacent', '+' => 'union', '*' => 'intersect', '-' => 'difference'
+    }.freeze
+    PLAN_CALL_NAMES = {
+      'substring' => 'substr', 'position' => 'strpos', 'power' => 'pow', 'ceiling' => 'ceil', 'substring_regex' => 'substring', 'substring_similar' => 'substring',
+      'char_length' => 'length', 'character_length' => 'length'
+    }.freeze
+    PLAN_NUMBER_TYPES = %w[i16 i32 i64 decimal f32 f64 boolean].freeze
 
+    # The text of a resolved expression in EXPLAIN VERBOSE (explain.md).
     def plan_expression(expression)
       args = expression.args || []
       case expression.kind
-      when :literal
-        value = expression.value
-        return 'NULL' if value.nil?
-        return value ? 'true' : 'false' if value == true || value == false
-        return plan_string(Types.format(value, expression.type)) if %w[text uuid date timestamp timestamptz interval bytea json jsonb jsonpath].include?(expression.type) || value.is_a?(Array) || value.is_a?(RangeValue)
-        Types.format(value, expression.type)
+      when :literal then plan_literal(expression)
       when :column then "##{expression.value}"
       when :param then "$#{expression.value + 1}"
       when :outer then "outer(#{Array(expression.value).join(',')})"
-      when :binary, :json_operator, :regex_operator
-        # Array containment renders as its catalog function (contains / contained_by / overlaps).
-        if expression.kind == :binary && (name = PLAN_ARRAY_OPERATORS[expression.value]) && args.any? { |argument| argument.type.to_s.end_with?('[]') }
-          return "#{name}(#{plan_expression(args[0])}, #{plan_expression(args[1])})"
-        end
-        "(#{plan_expression(args[0])} #{expression.value} #{plan_expression(args[1])})"
+      when :binary then plan_binary(expression, args)
+      when :json_operator
+        # Containment has one direction once resolved.
+        args = args.reverse if (flipped = expression.value == '<@')
+        "(#{plan_expression(args[0])} #{flipped ? '@>' : expression.value} #{plan_expression(args[1])})"
+      when :regex_operator then "(#{plan_expression(args[0])} #{expression.value} #{plan_expression(args[1])})"
       when :unary
-        expression.value.start_with?('is ') ? "(#{plan_expression(args[0])} #{expression.value})" : "(#{expression.value} #{plan_expression(args[0])})"
-      when :cast then "cast(#{plan_expression(args[0])} as #{expression.type})"
-      when :call, :jsonpath_function
-        name = { 'substring' => 'substr', 'position' => 'strpos' }.fetch(expression.value, expression.value)
-        "#{name}(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
-      when :width_bucket_array then "width_bucket(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
-      when :datetime_format, :number_format then "to_char(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
+        return "(#{plan_expression(args[0])} #{expression.value})" if expression.value.start_with?('is ')
+        "(#{expression.value}#{' ' if expression.value == 'not'}#{plan_expression(args[0])})"
+      when :cast
+        return "array_cast(#{plan_expression(args[0])})" if args[0].type.to_s.end_with?('[]') || expression.type.to_s.end_with?('[]')
+        "cast(#{plan_expression(args[0])} as #{expression.type})"
+      when :collate then plan_expression(args[0])
+      when :domain_check
+        return plan_expression(args[0]) unless expression.extra[:charge]
+        "cast(#{plan_expression(args[0])} as #{expression.value})"
+      when :assign_coerce then "assign(#{plan_expression(args[0])} as #{expression.extra[:column][:name]})"
+      when :call then plan_call(expression, args)
+      when :jsonpath_function
+        # @? and @@ are the silent forms, whose vars and silent flag are fixed.
+        operands = expression.extra[:operator] ? args.take(2) : args
+        plan_named_call("#{expression.value}#{'_silent' if expression.extra[:operator]}", operands)
+      when :regex_function, :json_mutator, :json_image, :enum_function, :variadic_count, :text_builder
+        plan_named_call(PLAN_CALL_NAMES.fetch(expression.value, expression.value), args)
+      when :width_bucket_array then plan_named_call('width_bucket', args)
+      when :datetime_format, :number_format then plan_named_call('to_char', args)
+      when :json_constructor then "json(#{plan_expression(args[0])}#{' with unique keys' if expression.extra[:unique]})"
+      when :date_clock then "date_clock(#{expression.value})"
       when :array then "array[#{args.map { |argument| plan_expression(argument) }.join(', ')}]"
-      when :row, :composite_construct then "row(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
+      when :row, :composite_construct then plan_named_call('row', args)
+      when :composite_literal then plan_composite(expression.value, expression.type)
       when :star then '*'
-      when :case
-        operand, branches, fallback = args
-        text = +'(case'
-        text << " #{plan_expression(operand)}" if operand
-        branches.each { |condition, value| text << " when #{plan_expression(condition)} then #{plan_expression(value)}" }
-        text << " else #{plan_expression(fallback)} end)"
+      when :case then plan_case(*args)
       when :quantified
         "#{plan_expression(args[0])} #{expression.extra[:op]} #{expression.extra[:quantifier]}(#{plan_expression(args[1])})"
-      when :field then "(#{plan_expression(args[0])}).#{expression.value}"
+      when :field then "#{plan_expression(args[0])}.field#{expression.value}"
+      when :subscript
+        bounds = expression.extra.map do |spec|
+          next "[#{plan_expression(args[spec[:index]])}]" unless spec[:slice]
+          "[#{plan_expression(args[spec[:low]]) if spec[:low]}:#{plan_expression(args[spec[:high]]) if spec[:high]}]"
+        end
+        plan_expression(args[0]) + bounds.join
+      when :is_json
+        node = expression.extra
+        shape = node[:json_kind] && node[:json_kind].to_s != 'value' ? " #{node[:json_kind]}" : ''
+        "(#{plan_expression(args[0])} is #{'not ' if node[:negated]}json#{shape}#{' with unique keys' if node[:unique]})"
       when :json_sql then plan_json_expression(expression)
       else raise Error.new('0A000', "resolved expression #{expression.kind} has no EXPLAIN renderer")
       end
+    end
+
+    def plan_named_call(name, args) = "#{name}(#{args.map { |argument| plan_expression(argument) }.join(', ')})"
+
+    def plan_literal(expression)
+      value = expression.value
+      return 'NULL' if value.nil?
+      return value ? 'true' : 'false' if value == true || value == false
+      text = Types.format(value, expression.type)
+      return "#{plan_string(text)}::bpchar" if expression.type == 'bpchar'
+      PLAN_NUMBER_TYPES.include?(Types.base(expression.type)) && !value.is_a?(Array) ? text : plan_string(text)
+    end
+
+    # A composite constant is a row of its field constants.
+    def plan_composite(value, type)
+      return 'NULL' if value.nil?
+      fields = @types[type].each_with_index.map do |field, index|
+        item = value[index]
+        next plan_composite(item, field[:type]) if @types.key?(field[:type])
+        plan_literal(Expression.new(kind: :literal, type: field[:type], value: item))
+      end
+      "row(#{fields.join(', ')})"
+    end
+
+    def plan_binary(expression, args)
+      operator = expression.value
+      if args.any? { |argument| argument.type.to_s.end_with?('[]') } && (name = PLAN_ARRAY_OPERATORS[operator])
+        return plan_named_call(name, args)
+      end
+      if args.any? { |argument| Types::RANGES.key?(argument.type.to_s) } && (name = PLAN_RANGE_OPERATORS[operator])
+        name = "#{name}_elem" if operator == '@>' && !Types::RANGES.key?(args[1].type.to_s)
+        name = "elem_#{name}" if operator == '<@' && !Types::RANGES.key?(args[0].type.to_s)
+        return plan_named_call("range_#{name}", args)
+      end
+      operator = '<>' if operator == '!='
+      "(#{plan_expression(args[0])} #{operator} #{plan_expression(args[1])})"
+    end
+
+    def plan_call(expression, args)
+      case expression.value
+      when 'extract' then "extract(#{args[0].value.to_s.downcase} from #{plan_expression(args[1])})"
+      when 'timezone' then "(#{plan_expression(args[1])} at time zone #{plan_expression(args[0])})"
+      when 'mod' then "(#{plan_expression(args[0])} % #{plan_expression(args[1])})"
+      when 'int4range', 'int8range' then plan_named_call(Types.normalize(expression.value), args)
+      else plan_named_call(PLAN_CALL_NAMES.fetch(expression.value, expression.value), args)
+      end
+    end
+
+    # CASE x WHEN y is written as the comparison it makes.
+    def plan_case(operand, branches, fallback)
+      text = +'(case'
+      branches.each do |condition, value|
+        test = plan_expression(condition)
+        test = "(#{plan_expression(operand)} = #{test})" if operand
+        text << " when #{test} then #{plan_expression(value)}"
+      end
+      text << " else #{fallback ? plan_expression(fallback) : 'NULL'} end)"
     end
 
     # A key bound's constant renders as an integer, boolean, decimal, float or text token; any other
@@ -583,13 +665,14 @@ module JedNative
     end
 
     def plan_string(value)
-      "'" + value.to_s.gsub('\\') { '\\\\' }.gsub("'", "''") + "'"
+      escaped = value.to_s.gsub('\\') { '\\\\' }.gsub("'", "''").gsub("\n", '\n').gsub("\r", '\r').gsub("\t", '\t')
+      "'#{escaped}'"
     end
 
     def plan_json_expression(expression)
       spec = expression.extra
       context = spec[:context]
-      if context.kind == :literal && context.type == 'text' && context.value
+      if context.kind == :literal && context.type == 'text' && context.value && context.extra&.dig(:untyped)
         begin
           context = Expression.new(kind: :literal, type: 'jsonb', value: JsonValue.parse(context.value, binary: true))
         rescue Error
@@ -599,14 +682,9 @@ module JedNative
       text = "#{spec[:kind]}(#{plan_expression(context)}, #{plan_expression(spec[:path])}"
       unless spec[:passing].empty?
         bindings = spec[:passing].map do |binding|
-          value = binding[:expression]
-          value = value.dup.tap { |copy| copy.type = 'jsonb' } if value.kind == :cast && value.type == 'json'
-          if value.kind == :literal && value.type == 'json'
-            value = Expression.new(kind: :cast, type: 'jsonb', args: [Expression.new(kind: :literal, type: 'text', value: value.value.to_s)])
-          end
           name = binding[:name]
           name = SQLRender.identifier(name) unless name.match?(/\A[a-z_][a-z_0-9]*\z/)
-          "#{plan_expression(value)} as #{name}"
+          "#{plan_expression(binding[:expression])} as #{name}"
         end
         text << " passing #{bindings.join(', ')}"
       end

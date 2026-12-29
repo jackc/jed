@@ -33,14 +33,16 @@ module JedNative
     end
 
     # Whether syntax changes data or a sequence, itself or through a view.
-    def writes?(node)
-      return node.any? { |item| writes?(item) } if node.is_a?(Array)
+    def writes?(node, views = [])
+      return node.any? { |item| writes?(item, views) } if node.is_a?(Array)
       return false unless node.is_a?(Hash)
       return true if %i[insert update delete merge].include?(node[:kind])
       return true if node[:kind] == :call && %w[nextval setval].include?(node[:name])
-      return true if node[:kind] == :table && (view = @engine.send(:plain_view, node[:name])) && writes?(view[:query])
+      # A recursive view's body names itself.
+      return true if node[:kind] == :table && !views.include?(node[:name]) && (view = @engine.send(:plain_view, node[:name])) &&
+                     writes?(view[:query], views + [node[:name]])
 
-      node.each_value.any? { |value| writes?(value) }
+      node.each_value.any? { |value| writes?(value, views) }
     end
 
     def line(depth, node, detail, owner, stage, index = 0)
