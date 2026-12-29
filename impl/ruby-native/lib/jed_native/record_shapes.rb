@@ -46,7 +46,8 @@ module JedNative
 
     def relation(node, outer)
       if node && node[:kind] == :function && node.dig(:expr, :name) == 'unnest'
-        argument = node[:expr][:args].first
+        argument, extra = node[:expr][:args]
+        raise Error.new('42883', 'unnest takes one array') if extra || argument.nil?
         type = expression(argument, outer)
         return @engine.record_unnest_columns(node, type, record_fields(argument, outer))
       end

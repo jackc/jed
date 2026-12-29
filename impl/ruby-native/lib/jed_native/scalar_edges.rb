@@ -72,6 +72,9 @@ module JedNative
         raise Error.new('42883', 'range operators require identical range types') unless left == right
       elsif operator == '||' && !left.end_with?('[]') && !right.end_with?('[]')
         return 'bytea' if [left, right].include?('bytea') && [left, right].all? { |type| %w[bytea null unknown].include?(type) }
+        if [left, right].include?('bpchar') && %w[bytea json jsonb].intersect?([left, right])
+          raise Error.new('42883', "operator does not exist: #{left} || #{right}")
+        end
         return 'text' if [left, right].any? { |type| %w[text bpchar null unknown].include?(type) }
         return 'bytea' if left == 'bytea' && right == 'bytea'
         return 'jsonb' if left == 'jsonb' && right == 'jsonb'

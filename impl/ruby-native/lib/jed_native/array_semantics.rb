@@ -32,7 +32,7 @@ module JedNative
           right.args.each { |arg| adapt_site_literal(arg, left.type) }
           right.type = "#{Types.normalize(left.type)}[]"
         end
-        raise Error.new('42P18', 'array type is indeterminate') if right.type == 'unknown'
+        raise Error.new('42P18', 'could not determine the array element type of a NULL ANY/ALL operand') if %w[null unknown].include?(right.type)
         raise Error.new('42809', 'ANY/ALL requires an array operand') unless right.type.end_with?('[]')
         element = Expression.new(kind: :element, type: right.type.delete_suffix('[]'))
         if left.kind == :row && right.kind == :array && element.type == 'record'
@@ -130,26 +130,27 @@ module JedNative
         end
       end
       if %w[|| @> <@ &&].include?(operator)
+        # Beside a float array, a decimal or integer constant reads as a float;
+        # any other pair keeps its own types.
         [[left, right], [right, left]].each do |value, sibling|
-          next unless sibling.type.end_with?('[]')
           target = sibling.type.delete_suffix('[]')
-          if operator == '||' && value.kind == :literal && value.extra&.dig(:untyped) && literal_adapts?(value, target)
-            value.value, value.type = cast_value(value.value, target), target
+          next unless sibling.type.end_with?('[]') && %w[f32 f64].include?(target)
+          elements = value.kind == :array ? value.args : [value]
+          next if value.kind != :array && operator != '||'
+          next unless elements.any? { |child| float_constant?(child) } &&
+                      elements.all? { |child| float_constant?(child) || child.type == target || child.kind == :literal && child.value.nil? }
+          elements.each do |child|
+            next unless float_constant?(child)
+            child.value, child.type = cast_value(child.value, target), target
           end
-          next unless value.kind == :array
-          # Strict array containment takes identical element types. Only
-          # concatenation supplies a numeric element context.
-          next if operator != '||' && (value.equal?(left) || value.args.any? { |arg| arg.kind == :literal && arg.value.is_a?(Numeric) })
-          # Untyped literal (and NULL) elements adapt to the sibling's element
-          # type alongside elements already of that type (`ARRAY[o.k, 99]`).
-          adapts = lambda { |child| child.kind == :literal && (child.value.nil? && %w[null unknown].include?(child.type) || child.extra&.dig(:untyped) && literal_adapts?(child, target)) }
-          if value.args.all? { |child| adapts.(child) || child.kind != :literal && child.type == target } && value.args.any? { |child| adapts.(child) }
-            value.args.each { |child| next unless adapts.(child); child.value = cast_value(child.value, target); child.type = target }
-            value.type = sibling.type
-          end
+          value.type = sibling.type if value.kind == :array
         end
       end
       super
+    end
+
+    def float_constant?(expression)
+      expression.kind == :literal && expression.extra&.dig(:untyped) && !expression.value.nil? && !expression.value.is_a?(String)
     end
 
     def binary_type(operator, left, right)

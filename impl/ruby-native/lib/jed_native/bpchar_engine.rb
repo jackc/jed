@@ -173,12 +173,7 @@ module JedNative
       op = expression.value
       if COMPARE_OPS.include?(op)
         expression.args = [[left, right], [right, left]].map do |side, other|
-          next side unless other.type == 'bpchar'
-
-          if bpchar_literal?(side) then bpchar_adapt_literal(side)
-          elsif side.type == 'text' then side
-          else side
-          end
+          other.type == 'bpchar' && bpchar_literal?(side) ? bpchar_adapt_literal(side) : side
         end
         left, right = expression.args
         if [left.type, right.type].sort == %w[bpchar text]

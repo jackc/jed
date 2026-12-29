@@ -27,6 +27,28 @@ module JedNative
       true
     end
 
+    # A bare string literal in an array or range slot is an unknown argument
+    # (functions.md §9.1): it reads as the array or range the other arguments
+    # bind. Answers each such slot's type by position.
+    def container_literals(name, types, literals)
+      return {} unless literals.any?
+      signatures = FunctionCatalog::SIGNATURES[name].map(&:first)
+      slots = signatures.find { |families| families.length == types.length }
+      return {} if slots.nil? || signatures.include?(['text'])
+      return {} if slots.each_with_index.any? { |slot, index| literals[index] && slot != 'text' && !slot.start_with?('any') }
+      open = slots.each_index.select { |index| literals[index] && %w[anyarray anycompatiblearray anyrange].include?(slots[index]) }
+      return {} if open.empty?
+
+      bound = nil
+      slots.each_with_index do |slot, index|
+        next if bound || open.include?(index) || !slot.start_with?('any') || %w[null unknown].include?(types[index])
+        bound = slot.end_with?('array') ? types[index].delete_suffix('[]') : types[index]
+      end
+      bound ||= 'text' if slots.any? { |slot| slot.start_with?('anycompatible') }
+      raise Error.new('42804', 'could not determine polymorphic type because input has type unknown') unless bound
+      open.to_h { |index| [index, slots[index] == 'anyrange' ? bound : "#{bound}[]"] }
+    end
+
     # A bpchar argument matches a text slot only through its conversion.
     def builtin_exact?(name, types)
       return false if types.each_with_index.any? { |type, index| Types.base(type) == 'bpchar' && Functions.bpchar_slot(name, types.length, index) == :text }
@@ -196,6 +218,11 @@ module JedNative
             raise unless error.sqlstate == '42883'
           end
         end
+        literals = arguments.map { |argument| argument.kind == :literal && argument.extra&.dig(:untyped) && argument.value.is_a?(String) }
+        ArgCoercion.container_literals(node[:name], arguments.map(&:type), literals).each do |index, type|
+          arguments[index].value = cast_value(arguments[index].value, type)
+          arguments[index].type = type
+        end
         types = arguments.map(&:type)
         unless ArgCoercion.builtin_exact?(node[:name], types)
           candidate = ArgCoercion.select(node[:name], ArgCoercion.expression_sources(arguments), types)
@@ -215,6 +242,11 @@ module JedNative
       name = node[:name].to_s.downcase
       if ArgCoercion.eligible?(node) && FunctionCatalog::SIGNATURES.key?(name) && !node[:args].any? { |argument| argument[:kind] == :param }
         types = node[:args].map { |argument| expression(argument, scope) }
+        containers = ArgCoercion.container_literals(name, types, node[:args].map { |argument| Types.untyped_string?(argument) })
+        unless containers.empty?
+          containers.each { |index, type| types[index] = type }
+          return Functions.return_type(name, types)
+        end
         sources = node[:args].each_with_index.map do |argument, index|
           ArgCoercion.source(argument[:kind], argument[:untyped], types[index], argument[:value])
         end

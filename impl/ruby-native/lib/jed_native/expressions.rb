@@ -48,7 +48,11 @@ module JedNative
         specs = node[:specs].map do |spec|
           spec.transform_values do |bound|
             next bound unless bound.is_a?(Hash)
-            operands << compile(bound, columns)
+            index = compile(bound, columns)
+            unless Types::INTEGER_BITS.key?(index.type) || %w[unknown null].include?(index.type)
+              raise Error.new('42804', "array subscript must be an integer, not #{index.type}")
+            end
+            operands << index
             operands.length - 1
           end
         end

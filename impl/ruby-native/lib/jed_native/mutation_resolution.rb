@@ -5,21 +5,22 @@ module JedNative
   # bare literal in a plain SELECT projection inherits the destination's type.
   module MutationResolution
     def update(statement)
-      reject_mutation_aggregates([statement[:assignments], statement[:where]])
+      reject_row_functions([statement[:assignments], statement[:where]])
       super
     end
 
     def delete(statement)
-      reject_mutation_aggregates(statement[:where])
+      reject_row_functions(statement[:where])
       super
     end
 
-    def reject_mutation_aggregates(expressions)
+    def reject_row_functions(expressions)
       raise Error.new('42803', 'aggregate functions are not allowed here') if local_aggregate?(expressions)
+      raise Error.new('42P20', 'window functions are not allowed here') unless window_nodes(expressions).empty?
     end
 
     def insert(statement)
-      reject_mutation_aggregates([statement[:rows], statement[:on_conflict]])
+      reject_row_functions([statement[:rows], statement[:on_conflict]])
       query = statement[:query]
       return super unless query
       view = plain_view(statement[:table])

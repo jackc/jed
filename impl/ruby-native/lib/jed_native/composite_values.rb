@@ -170,8 +170,8 @@ module JedNative
         fields.zip(source.args).each { |column, child| validate_composite_assignment(child, column[:type], field: true) }
         return
       end
-      return if source.kind == :literal && source.extra&.dig(:untyped) && source.value.is_a?(String)
-      return if !@types[target] && %w[i16 i32 i64 decimal f32 f64].include?(target) && %w[i16 i32 i64 decimal f32 f64].include?(source.type)
+      return if field && !@types[target] && context_assignable?(source, Types.normalize(target))
+      return if source.kind == :literal && source.extra&.dig(:untyped) && source.value.is_a?(String) && (!field || @types[target])
       return if !@types[target] && target.end_with?('[]') && source.type.end_with?('[]')
       raise Error.new(field || source.type == 'record' ? '42846' : '42804', 'value is not assignable to composite field')
     end

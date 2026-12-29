@@ -42,16 +42,17 @@ module JedNative
       return 'text' if name == 'regexp_split_to_table'
       return JsonPathFunctions.result_type(name) if defined?(JsonPathFunctions) && JsonPathFunctions.function?(name)
       signature = resolve_signature(name, arg_types)
-      if signature && !%w[promoted anycompatiblearray anyelement anyrange].include?(signature[1])
-        return signature[1]
-      end
-      if signature && signature[1] == 'anycompatiblearray'
-        elements = arg_types.reject { |t| t == 'unknown' }.map { |t| t.sub(/\[\]\z/, '') }
+      if signature&.first&.include?('anycompatiblearray')
+        elements = signature[0].zip(arg_types).filter_map { |slot, type| type.delete_suffix('[]') if slot.start_with?('anycompatible') && type != 'unknown' }
         begin
-          return elements.reduce('unknown') { |a, b| Types.promote(a, b) } + '[]'
+          element = elements.reduce('unknown') { |a, b| Types.promote(a, b) }
         rescue Error
           raise Error.new('42883', "function #{name} has incompatible array elements")
         end
+        return "#{element}[]" if signature[1] == 'anycompatiblearray'
+      end
+      if signature && !%w[promoted anycompatiblearray anyelement anyrange].include?(signature[1])
+        return signature[1]
       end
       first = arg_types.first || 'unknown'
       return first == 'bytea' ? 'bytea' : 'text' if %w[substr substring overlay string_agg].include?(name)
