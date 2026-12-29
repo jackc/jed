@@ -1,28 +1,6 @@
 # frozen_string_literal: true
 
 module JedNative
-  class PagedPostings
-    def initialize(index, rows)
-      @index, @rows = index, rows
-    end
-    def [](term)
-      ordinals = []
-      @index.each_entry(lower: term) do |key, _|
-        break unless key.start_with?(term)
-        @index.pool.codec.gin_decode_run(term, key).each do |storage_key|
-          ordinals << (@rows.point(storage_key) || raise(Error.new('XX001', 'index entry references absent row')))
-        end
-      end
-      ordinals
-    end
-  end
-
-  class PagedRowPositions
-    def initialize(rows) = (@rows = rows)
-    def fetch(key) = @rows.point(key) || raise(Error.new('XX001', 'index entry references absent row'))
-    alias [] fetch
-  end
-
   # A reference belongs to one snapshot. The bounded cache owns the decoded
   # page. Child references do not fault in pruned branches.
   class PagedGistNode

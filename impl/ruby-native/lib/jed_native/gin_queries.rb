@@ -122,28 +122,6 @@ module JedNative
       tree && [tree, :tree]
     end
 
-    def gather_gin_terms(stored, name, terms, mode)
-      return super unless mode == :tree
-      children = terms[:children].dup
-      if terms[:mode] == :any
-        result = terms[:terms].empty? ? [] : gather_gin_terms(stored, name, terms[:terms], :any)
-        children.each { |child| result.concat(gather_gin_terms(stored, name, child, :tree)) }
-        result.uniq { |row| auxiliary_row_identity(row) }
-      else
-        result = if terms[:terms].empty?
-                   gather_gin_terms(stored, name, children.shift, :tree)
-                 else
-                   gather_gin_terms(stored, name, terms[:terms], :all)
-                 end
-        children.each do |child|
-          break if result.empty?
-          candidates = gather_gin_terms(stored, name, child, :tree).to_h { |row| [auxiliary_row_identity(row), true] }
-          result.select! { |row| candidates[auxiliary_row_identity(row)] }
-        end
-        result
-      end
-    end
-
     def estimate_predicate(rows, expression)
       if expression&.kind == :jsonpath_function && expression.extra&.dig(:operator)
         estimate = @native_estimate_table && statistics_gin_predicate(expression, @native_estimate_table)

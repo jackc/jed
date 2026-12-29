@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'gin_gather'
+
 module JedNative
   module AuxiliaryScans
     def primary_scan(stored, predicate)
@@ -28,23 +30,116 @@ module JedNative
         return nil if values.compact.empty?
         candidates = gist_candidates(stored, name, values, strategies)
         return nil unless candidates
-        ordinals = candidates[:ordinals]
-      else
-        names = bound[:arm_names] || Array.new(arms.length, name)
-        if bound[:combined]
-          ordinals = combined_gin_gather(stored, name, arms)
-          return nil unless ordinals
-        else
-          prepared = arms.each_with_index.map { |arm, index| gin_query_terms(stored, names[index], arm) }
-          return nil if prepared.any?(&:nil?)
-          ordinals = prepared.each_with_index.flat_map { |(terms, mode), index| gather_gin_terms(stored, names[index], terms, mode) }.uniq { |row| auxiliary_row_identity(row) }
-        end
-        keys = auxiliary_row_keys(stored)
-        ordinals.sort_by! { |ordinal| keys[ordinal] }
+        return scan_storage_keys(stored, candidates[:keys])
       end
-      scan_rows(stored, ordinals, lookup: true)
+      keys = gin_candidate_keys(stored, bound)
+      keys && scan_storage_keys(stored, keys)
     end
 
+    # The storage keys of a GIN bound's candidates, ascending, or nil when its operand needs the full
+    # scan (gin.md §6).
+    def gin_candidate_keys(stored, bound)
+      name, arms = bound.values_at(:name, :arms)
+      if bound[:combined]
+        tree = combined_gin_tree(stored, name, arms)
+        return nil unless tree
+        queries = [[name, tree]]
+      else
+        names = bound[:arm_names] || Array.new(arms.length, name)
+        queries = arms.each_with_index.map do |arm, index|
+          terms, mode = gin_query_terms(stored, names[index], arm)
+          return nil unless terms
+          [names[index], mode == :tree ? terms : { mode: mode, terms: terms, children: [] }]
+        end
+      end
+      # An arm without terms matches nothing.
+      queries.reject! { |_, tree| tree[:terms].empty? && tree[:children].empty? }
+      return [] if queries.empty?
+      gather = GinGather.new(stored[:native_auxiliary_codec]) do |entries|
+        units = entries * CostSchedule::GIN_ENTRY
+        charge_checked(units) if units >= cost_headroom
+      end
+      keys = gather.union(queries.map do |index, tree|
+        metadata = stored[:native_auxiliary_indexes][index]
+        [metadata[:tree], metadata[:height], tree]
+      end)
+      debit(gather.entries * CostSchedule::GIN_ENTRY)
+      debit(gather.pages * CostSchedule::PAGE_READ)
+      keys
+    end
+
+    # The rows an index names by storage key, each fetched as the scan pulls it.
+    def scan_storage_keys(stored, keys)
+      height = stored.dig(:native_primary_metadata, :height) || 1
+      rows = Enumerator.new do |output|
+        (@native_reverse_scan ? keys.reverse_each : keys.each).each do |key|
+          ordinal = storage_key_ordinal(stored, key)
+          charge(height + CostSchedule::INDEX_FETCH)
+          charge_scan_payload(stored, [ordinal])
+          output << storage_row(stored, ordinal)
+        end
+      end
+      @native_stream_scan ? rows : rows.to_a
+    end
+
+    # Whether a GIN bound alone answers the query (gin.md §6 "Covering integer-array reads"): its
+    # postings are exactly the matches of the whole filter, and their storage keys are the one
+    # projected column, an integer primary key.
+    def gin_integer_cover?(stored, statement, predicate, projections, bound)
+      return false if statement[:distinct] || statement[:distinct_on] || projections.length != 1 || bound[:arms].length != 1
+      primary = primary_ordinals(stored)
+      return false unless primary.length == 1 && Types::INTEGER_BITS.key?(stored[:columns][primary[0]][:type])
+      return false unless projections[0].kind == :column && projections[0].value == primary[0]
+      position, operator, source = bound[:arms].first
+      type = stored[:native_auxiliary_indexes][bound[:name]][:types][position].to_s
+      return false unless type.end_with?('[]') && Types::INTEGER_BITS.key?(type.delete_suffix('[]'))
+      filter = PlanShape.of(predicate)
+      return filter.kind == :quantified && simple_integer_operand?(source) if operator == 'any'
+      return false unless filter.kind == :array_function && ['@>', '&&'].include?(operator)
+      operand = PlanShape.of(source)
+      return true if %i[const null param].include?(operand.kind)
+      # No other expression work may disappear with the recheck.
+      operand.kind == :array && operand.args.all? { |element| simple_integer_operand?(element) }
+    end
+
+    # An integer or NULL constant, or a parameter bound to one, plainly cast or not.
+    def simple_integer_operand?(expression)
+      expression = expression.args[0] if expression.kind == :cast && Types::INTEGER_BITS.key?(expression.type)
+      return false unless %i[literal param].include?(expression.kind)
+      value = expression.kind == :param ? @params[expression.value] : expression.value
+      value.nil? || value.is_a?(Integer)
+    end
+
+    # The primary keys of a covered GIN scan as rows that hold nothing else, or nil when the operand
+    # needs the full scan.
+    def covered_gin_rows(stored, bound)
+      keys = gin_candidate_keys(stored, bound) or return nil
+      codec = stored[:native_auxiliary_codec]
+      primary = primary_ordinals(stored).first
+      width = Types::INTEGER_BITS[stored[:columns][primary][:type]] / 8
+      Enumerator.new do |output|
+        (@native_reverse_scan ? keys.reverse_each : keys.each).each do |key|
+          raise codec.gin_corrupt unless key.bytesize == width
+          row = Array.new(stored[:columns].length)
+          row[primary] = codec.decode_int(width, key)
+          output << row
+        end
+      end
+    end
+
+    # Where a table holds the row stored under `key`: its ordinal, or the paged row itself.
+    def storage_key_ordinal(stored, key)
+      if stored[:rows].is_a?(PagedRows)
+        row = stored[:rows].point(key)
+        return row if row
+      else
+        entry = stored[:native_primary_entries].bsearch { |stored_key, _| stored_key >= key }
+        return entry[1] if entry && entry[0] == key
+      end
+      raise Error.new('XX001', 'index entry references absent row')
+    end
+
+    # The plan inventory uses this same structural matcher.
     # The plan inventory uses this same structural matcher. It reads no rows,
     # evaluates no operands, and keeps their expression identities for execution.
     def auxiliary_scan_bound(stored, predicate)
@@ -145,7 +240,7 @@ module JedNative
     # A combined multi-column gather (gin.md §4.4): each column's terms in key
     # order; a provably-empty column empties the bound, a full-scan-fallback
     # column is left to the residual (nil when every column falls back).
-    def combined_gin_gather(stored, name, arms)
+    def combined_gin_tree(stored, name, arms)
       trees = []
       arms.each do |arm|
         prepared = gin_query_terms(stored, name, arm)
@@ -154,13 +249,12 @@ module JedNative
         if mode == :tree
           trees << terms
         else
-          return [] if terms.empty?
+          return { mode: :any, terms: [], children: [] } if terms.empty?
           trees << { mode: mode, terms: terms.uniq.sort, children: [] }
         end
       end
       return nil if trees.empty?
-      tree = gin_tree_node(:all, trees)
-      gather_gin_terms(stored, name, tree, :tree)
+      gin_tree_node(:all, trees)
     end
 
     # A normalized term-tree node (gin.md §2.2): same-mode nodes and lone
@@ -178,11 +272,6 @@ module JedNative
       terms = terms.uniq.sort
       return children.first if terms.empty? && children.length == 1
       { mode: mode, terms: terms, children: children }
-    end
-
-    def auxiliary_row_keys(stored)
-      return Hash.new { |_, row| row.storage_key } if stored[:rows].is_a?(PagedRows)
-      stored[:native_primary_entries].to_h { |key, ordinal| [ordinal, key] }
     end
 
     # A lossy host probe must not suppress a trap elsewhere, even for
@@ -430,75 +519,6 @@ module JedNative
       value
     end
 
-    def gather_gin_terms(stored, name, terms, mode)
-      return [] if terms.empty?
-      metadata = stored[:native_auxiliary_indexes][name]
-      postings = metadata[:postings]
-      entries = metadata[:entries]
-      if mode == :any || terms.length == 1
-        return terms.flat_map do |term|
-          list = postings[term] || []
-          debit(gin_page_count(stored, name, term, prefix_successor(term)) + list.length)
-          list
-        end.uniq { |row| auxiliary_row_identity(row) }
-      end
-      height = metadata[:height]
-      ordered = terms.map do |term|
-        upper = prefix_successor(term)
-        span = gin_page_count(stored, name, term, upper)
-        peeked = span == height
-        if peeked
-          debit(span)
-          if (paged = metadata[:paged_rows])
-            runs = paged.each_entry(lower: term, upper: upper).to_a
-          else
-            first = entries.bsearch_index { |key, _| key >= term } || entries.length
-            last = upper ? entries.bsearch_index { |key, _| key >= upper } || entries.length : entries.length
-            runs = entries[first...last]
-          end
-          [span, runs.length, runs.sum { |key, _| key.bytesize }, term, true]
-        else
-          [span, Float::INFINITY, Float::INFINITY, term, false]
-        end
-      end.sort
-      span, _, _, term, peeked = ordered.shift
-      candidates = postings[term] || []
-      debit(span) unless peeked
-      debit(candidates.length)
-      row_keys = auxiliary_row_keys(stored)
-      ordered.each do |_span, _runs, _bytes, next_term, _peeked|
-        break if candidates.empty?
-        survivors = []
-        start = 0
-        posting_set = (postings[next_term] || []).to_h { |ordinal| [auxiliary_row_identity(ordinal), true] }
-        while start < candidates.length
-          lower = next_term + row_keys[candidates[start]]
-          finish = start + 1
-          while finish < candidates.length
-            bound = next_term + row_keys[candidates[finish]]
-            break if gin_page_count(stored, name, lower, bound + "\0".b) != height
-            finish += 1
-          end
-          upper_probe = next_term + row_keys[candidates[finish - 1]]
-          if (paged = metadata[:paged_rows])
-            last_key = paged.each_entry(lower: upper_probe).first&.first
-          else
-            last_run = entries.bsearch_index { |key, _| key >= upper_probe }
-            last_key = last_run && entries[last_run][0]
-          end
-          upper = if last_key && last_key.start_with?(next_term)
-            last_key + "\0".b
-          else
-            upper_probe + "\0".b
-          end
-          debit(gin_page_count(stored, name, lower, upper) + finish - start)
-          (start...finish).each { |index| survivors << candidates[index] if posting_set[auxiliary_row_identity(candidates[index])] }
-          start = finish
-        end
-        candidates = survivors
-      end
-      candidates
-    end
   end
   Engine.prepend(AuxiliaryScans)
 end

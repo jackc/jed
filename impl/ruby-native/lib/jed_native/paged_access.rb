@@ -59,15 +59,14 @@ module JedNative
           next if index[:unparsed]
           if index[:method] == 'gist'
             details = secondary_metadata(table, index).merge(index[:storage_gist_profile])
-            auxiliary[index[:name]] = details.merge(row_positions: PagedRowPositions.new(rows))
+            auxiliary[index[:name]] = details
             next
           end
           raw = index.dig(:storage_tree_profile, :paged_rows)
           next unless raw
           details = secondary_metadata(table, index).merge(raw.profile, physical_tree: raw.tree)
           if index[:method] == 'gin'
-            auxiliary[index[:name]] = details.merge(entries: raw.entries, postings: PagedPostings.new(raw, rows),
-                                                     row_positions: PagedRowPositions.new(rows))
+            auxiliary[index[:name]] = details
             next
           end
           secondary[index[:name]] = details

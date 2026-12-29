@@ -154,8 +154,7 @@ module JedNative
           end
           next
         end
-        ordinal = index[:row_positions].fetch(key) { raise Error.new('XX001', 'missing GiST row') }
-        row = scan_rows(stored, [ordinal], lookup: true).first
+        row = scan_storage_keys(stored, [key]).first
         debit
         next unless qualifies.call(row)
         distance = evaluate(nearest[:exact], row)

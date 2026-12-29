@@ -37,8 +37,9 @@ module JedNative
       end
       pipeline_mode = :stream unless resolved.point || statement[:distinct] || @query_memory ||
                                       @explain_profile_frames || @native_pipeline_disabled
+      covered = predicate && access && access[:kind] == :gin && gin_integer_cover?(stored, statement, predicate, expressions, access)
       kernels = native_compiled_kernels(resolved, predicate, expressions, pipeline: pipeline_mode,
-        offset: !!statement[:offset], limit: !!statement[:limit])
+        offset: !!statement[:offset], limit: !!statement[:limit]) unless covered
       pipeline = kernels&.pipeline if pipeline_mode
       predicate_kernel, projection_kernel = kernels&.predicate, kernels&.projection
       offset = statement[:offset] ? evaluate(compile(statement[:offset], []), []) || 0 : 0
@@ -50,7 +51,15 @@ module JedNative
       @native_ordered_scan = %i[forward reverse].include?(order)
       @native_scan_columns = resolved.scan_columns
       scan_start = @cost if @explain_profile_frames
-      input = point ? prepared_stream_point_rows(stored, point) : execute_scan_access(stored, predicate, access)
+      input = if point
+        prepared_stream_point_rows(stored, point)
+      elsif covered
+        covered_gin_rows(stored, access)
+      else
+        execute_scan_access(stored, predicate, access)
+      end
+      # Its postings already decided the whole filter.
+      predicate = nil if covered && input
       unless input
         if %i[forward reverse].include?(order)
           input = storage_stream_rows(stored, reverse: order == :reverse)
@@ -133,7 +142,7 @@ module JedNative
         end
       end
       profile_inherit(:filter, :scan) if @explain_profile_frames
-      profile_inherit(:distinct, predicate ? :filter : :scan) if @explain_profile_frames && distinct_keys
+      profile_inherit(:distinct, resolved.predicate ? :filter : :scan) if @explain_profile_frames && distinct_keys
       profile_checkpoint(:root) if @explain_profile_frames
       result = Relation.new(columns: columns, rows: output)
       query_memory_attach(result, memory_owner) if memory_owner

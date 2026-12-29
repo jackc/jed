@@ -423,7 +423,7 @@ module JedNative
       end
       visit.call(metadata[:tree]) if metadata[:tree]
       debit(CostSchedule::GIST_DESCENT * tested)
-      { ordinals: keys.sort.map { |key| metadata[:row_positions].fetch(key) }, pages: pages }
+      { keys: keys.sort, pages: pages }
     ensure
       query_memory_release(visited) if visited
     end
@@ -487,51 +487,26 @@ module JedNative
       result = {}
       return result if definitions.empty?
       row_keys = resident_storage_keys(table, codec)
-      positions = table[:rows].each_with_index.to_h { |row, ordinal| [row_keys.fetch(row.object_id), ordinal] }.freeze
       definitions.each do |definition|
         details = secondary_metadata(table, definition)
         if details[:kind] == 'gin' && details[:columns].any?(&:nil?)
           raise Error.new('0A000', 'GIN/GiST expression keys are not supported')
         end
         details[:types].each { |type| auxiliary_type_gate(details[:kind], type) }
-        entries, postings = [], {}
+        entries = []
         if details[:kind] == 'gin'
-          shape = table.merge(native_auxiliary_indexes: { definition[:name] => details }, native_auxiliary_codec: codec)
-          row_terms = {}
-          table[:rows].each_with_index do |row, ordinal|
-            next if details[:predicate] && evaluate(details[:predicate], row) != true
-            terms = []
-            details[:columns].each_with_index do |column, position|
-              gin_terms(shape, definition[:name], position, row[column], empty_item: true).each do |term|
-                (postings[term] ||= []) << ordinal
-                terms << term
-              end
-            end
-            row_terms[row_keys.fetch(row.object_id)] = terms.sort
-          end
-          postings.each do |term, ordinals|
-            ordinals.sort_by! { |ordinal| row_keys.fetch(table[:rows][ordinal].object_id) }
-            keys = ordinals.map { |ordinal| row_keys.fetch(table[:rows][ordinal].object_id) }
-            codec.gin_pack_runs(term, keys).each { |key| entries << [key.freeze, nil].freeze }
-            ordinals.freeze
-          end
-          entries.sort_by!(&:first)
-          imported = definition[:storage_tree_profile] if !fresh && table[:storage_tree_rows].equal?(table[:rows])
-          previous = table[:native_auxiliary_indexes]&.[](definition[:name]) unless fresh
-          staged = @staged_tables&.[](table[:name]) unless fresh
-          if previous && previous[:row_terms] && (staged || previous[:row_terms] == row_terms)
-            tree = staged ? staged.index_root(definition[:name], previous) : previous[:physical_tree]
-            entries = []
-            each_tree_key(tree) { |key| entries << [key, nil] }
+          prior = table[:native_auxiliary_indexes]&.[](definition[:name]) unless fresh
+          staged = @staged_tables&.[](table[:name]) if prior
+          postings = staged ? {} : gin_table_postings(table, codec, definition[:name], details, row_keys)
+          if staged || prior && gin_tree_holds?(codec, prior[:physical_tree], postings)
+            tree = staged ? staged.index_root(definition[:name], prior) : prior[:physical_tree]
             profile = compact_tree_profile(tree).merge(physical_tree: tree)
           else
+            postings.each { |term, keys| codec.gin_pack_runs(term, keys).each { |run| entries << [run.freeze, nil] } }
+            imported = definition[:storage_tree_profile] if !fresh && table[:storage_tree_rows].equal?(table[:rows])
             profile = secondary_tree_profile(codec, entries, table, imported: imported, gin: true)
-            if imported
-              entries = []
-              each_tree_key(profile[:tree]) { |key| entries << [key, nil] }
-            end
           end
-          details.merge!(profile, entries: entries.freeze, postings: postings.freeze, row_terms: row_terms.freeze)
+          details.merge!(profile)
         else
           shape = { columns: table[:columns] }
           ops = codec.gist_opclasses_for(shape, cols: gist_key_descriptors(details), opclass_deps: gist_bindings(definition, details[:types]))
@@ -565,13 +540,45 @@ module JedNative
           freeze_node.call(tree, 1) if tree
           details.merge!(tree: tree, node_count: count, height: height, entries: entries.freeze, opclasses: ops.freeze)
         end
-        details[:row_positions] = positions
         result[definition[:name]] = details.freeze
       end
       result
     ensure
       @cost, @session_cost.total = cost, lifetime
       @max_cost, @lifetime_max_cost = maximum, lifetime_maximum
+    end
+
+    # Every term of a table's rows with its storage keys, both ascending.
+    def gin_table_postings(table, codec, name, details, row_keys)
+      shape = table.merge(native_auxiliary_indexes: { name => details }, native_auxiliary_codec: codec)
+      postings = Hash.new { |hash, term| hash[term] = [] }
+      table[:rows].each do |row|
+        next if details[:predicate] && evaluate(details[:predicate], row) != true
+        key = row_keys.fetch(row.object_id)
+        details[:columns].each_with_index do |column, position|
+          gin_terms(shape, name, position, row[column], empty_item: true).each { |term| postings[term] << key }
+        end
+      end
+      postings.each_value(&:sort!)
+      postings.sort.to_h
+    end
+
+    # Whether a GIN tree holds exactly these postings, however its runs divide them.
+    def gin_tree_holds?(codec, tree, postings)
+      runs = BTreeRange.each_key(tree, nil, nil).to_a
+      position = 0
+      postings.each do |term, keys|
+        held = 0
+        while held < keys.length
+          run = runs[position]
+          return false unless run&.start_with?(term)
+          found = codec.gin_decode_run(term, run)
+          return false unless keys[held, found.length] == found
+          held += found.length
+          position += 1
+        end
+      end
+      position == runs.length
     end
 
     def gist_key_descriptors(details)
