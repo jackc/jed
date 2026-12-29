@@ -370,7 +370,7 @@ module JedNative
 
       plan_bodies(plan)
       plan.physical = Physical.new(plan.relations.length)
-      select_access_paths(plan)
+      select_requested_paths(plan, statement)
       pushed.empty? ? group_before_join(plan, statement) : plan
     end
 
@@ -500,7 +500,7 @@ module JedNative
 
     def lift_window(expression, plan, frame)
       spec = @engine.send(:resolve_window_spec, expression.extra[:over], frame[:definitions])
-      arguments = (expression.args || []).map { |argument| lift(argument, plan, frame) }
+      arguments = (expression.args || []).reject { |argument| argument.kind == :star }.map { |argument| lift(argument, plan, frame) }
       partition = spec[:partition_by].map { |node| window_slot(lift(compile(node, frame[:scope]), plan, frame), plan) }
       order = spec[:order_by].map do |item|
         key = lift(compile(item[:expr], frame[:scope]), plan, frame)

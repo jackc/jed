@@ -257,7 +257,9 @@ module JedNative
 
     # Interval sets -------------------------------------------------------
 
-    def key_members(table, terms, columns)
+    # In a tuple an equality makes the member a point, which a set of ranges
+    # would not be. The ranges still clip a key's only column.
+    def key_members(table, terms, columns, primary: false)
       members = []
       columns.each do |ordinal|
         type = table.column_type(ordinal)
@@ -278,7 +280,7 @@ module JedNative
         clip = terms.filter_map { |term| bound_term(term, key, type, collation) unless term.equal?(source) }
         equality = clip.any? { |term| term.op == '=' }
         points = intervals && point_intervals?(intervals)
-        intervals = source = nil if equality && !points
+        intervals = source = nil if equality && !points && !(primary && columns.length == 1)
         member = PlanAccess::Member.new(key, ordinal, type, intervals, source, clip, equality || points || false)
         if member.point
           members << member
@@ -356,7 +358,7 @@ module JedNative
 
     def primary_interval_access(table, terms)
       columns = table.primary_key
-      members = columns.empty? ? nil : key_members(table, terms, columns)
+      members = columns.empty? ? nil : key_members(table, terms, columns, primary: true)
       members && PlanAccess.new(:primary_interval, members: members, key_count: columns.length, unique: true)
     end
 

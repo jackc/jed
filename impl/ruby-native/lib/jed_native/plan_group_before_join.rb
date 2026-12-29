@@ -35,7 +35,7 @@ module JedNative
     end
 
     def group_before_join_candidate?(plan, statement)
-      plan.aggregate && @replay.nil? && plan.relations.length.between?(2, 3) && plan.statement.equal?(statement) &&
+      plan.aggregate && !statement.equal?(@requested_statement) && plan.relations.length.between?(2, 3) && plan.statement.equal?(statement) &&
         @engine.planning_outer.empty? && @engine.planning_ctes.empty? &&
         !statement[:group_by].to_a.empty? && !statement[:having] && !statement[:distinct] && !statement[:distinct_on] &&
         statement[:windows].to_a.empty? && plan.windows.empty? && !statement[:native_join_group] &&

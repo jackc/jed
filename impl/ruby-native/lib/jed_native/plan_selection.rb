@@ -11,11 +11,6 @@ module JedNative
 
     ALGORITHM_RANKS = { index_nested_loop: 0, hash: 1, nested_loop: 2 }.freeze
 
-    # A recorded plan being replayed admits only the choices it names.
-    def admits?(position, relation, method, access)
-      @replay.nil? || @replay.accept?(position, relation, method, access)
-    end
-
     def select_access_paths(plan)
       optimize(plan)
       place_pair_filter(plan)
@@ -136,20 +131,16 @@ module JedNative
           return
         end
       end
-      winner = scan_pipelines(plan, table, inventory).min_by.with_index do |pipeline, index|
-        next [EstimateMath::MAX + 1, 1, index] unless admits?(0, 0, scan_method(pipeline), pipeline.access)
-        next [EstimateMath::MAX + 1, 1, index] if admits?(0, 0, 'scan', PlanAccess::FULL) && empty_containment?(pipeline.access)
+      pipelines = scan_pipelines(plan, table, inventory)
+      whole = pipelines.find { |pipeline| pipeline.access.full? && pipeline.index_order.nil? }
+      pipelines.select! { |pipeline| admits?(0, 0, scan_method(pipeline), pipeline.access, pipeline.index_order) }
+      pipelines.reject! { |pipeline| empty_containment?(pipeline.access) } if pipelines.include?(whole)
+      return if pipelines.empty?
 
+      winner = pipelines.min_by.with_index do |pipeline, index|
         [with_physical(plan, pipeline_physical(plan, pipeline)) { estimate_select(plan, inventory: inventory, access: pipeline.estimate) }.root.cost, pipeline.empty ? 0 : 1, index]
       end
       plan.physical = pipeline_physical(plan, winner)
-    end
-
-    def scan_method(pipeline)
-      return 'reverse' if pipeline.primary_order == :reverse
-      return "index_order:#{pipeline.index_order.name}#{':reverse' if pipeline.index_order.reverse}" if pipeline.index_order
-
-      'scan'
     end
 
     # `column @> '{}'` matches every non-NULL array, which no term finds.
@@ -338,14 +329,6 @@ module JedNative
       end
       choices.select! { |choice| admits?(1, choice.order[1], join_method(choice.algorithm), choice.inner) }
       choices.sort_by.with_index { |choice, index| [choice.order, choice.outer.rank, choice.inner.rank, ALGORITHM_RANKS[choice.algorithm], index] }
-    end
-
-    def join_method(algorithm, on_index = nil)
-      case algorithm
-      when :index_nested_loop then on_index ? "inl:#{on_index}" : 'inl'
-      when :hash then 'hash'
-      else 'nested'
-      end
     end
 
     def pair_physical(plan, choice, both)

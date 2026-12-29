@@ -1,9 +1,9 @@
 # frozen_string_literal: true
 
 module JedNative
-  # Plans one statement. The memo tables live as long as the planner: an
-  # expression's shape, a parameter's value and a table's facts do not change
-  # while a statement is planned.
+  # Plans one statement, whose parameters the engine has bound. The memo tables
+  # live as long as the planner: an expression's shape, a parameter's value and
+  # a table's facts do not change while a statement is planned.
   class QueryPlanner
     include PlanFacts
     include PlanSelectivity
@@ -16,6 +16,7 @@ module JedNative
     include PlanOrder
     include PlanExistence
     include PlanSelection
+    include PlanReplays
     include PlanJoinSearch
     include PlanGroupBeforeJoin
     include PlanRewrite
@@ -24,10 +25,11 @@ module JedNative
     include PlanRender
 
     # `params` are the bound values, empty for a plan that does not know them.
-    def initialize(engine, params = [], replay: nil)
+    # `request` constrains the planned SELECT itself, not its subqueries.
+    def initialize(engine, params = [], request: nil)
       @engine = engine
       @params = params
-      @replay = replay
+      @request = request
       @shapes = {}.compare_by_identity
       @bound_literals = {}.compare_by_identity
       @localized = {}
@@ -42,6 +44,7 @@ module JedNative
     end
 
     def plan(statement)
+      @requested_statement = statement if @request
       @engine.with_planner(self) { plan_statement(statement) }
     end
 
