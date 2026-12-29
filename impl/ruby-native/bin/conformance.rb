@@ -173,6 +173,10 @@ class NativeCorpus
   def run
     corpus = ENV.fetch('JED_NATIVE_CORPUS_ROOT', File.join(ROOT, 'spec/conformance/suites'))
     paths = Dir[File.join(corpus, '**/*.test')].sort.select { |p| p.include?(@filter) }
+    if (list = ENV['JED_NATIVE_FILE_LIST'])
+      wanted = File.readlines(list, chomp: true).reject(&:empty?)
+      paths = paths.select { |p| wanted.include?(p.delete_prefix("#{corpus}/")) }
+    end
     if (shard = ENV['JED_NATIVE_SHARD'])
       index, count = shard.split('/').map { |v| Integer(v) }
       paths = paths.each_with_index.select { |_, i| i % count == index }.map(&:first)

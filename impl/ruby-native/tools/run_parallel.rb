@@ -6,6 +6,9 @@
 #
 #   run_parallel.rb conformance [filter]
 #   run_parallel.rb tests
+#
+# JED_NATIVE_FILE_LIST names a file of corpus paths (relative to the suites directory, one per
+# line) to run instead of the whole corpus.
 
 require 'English'
 require 'etc'
@@ -40,7 +43,12 @@ Dir.mktmpdir('jed-ruby-parallel') do |directory|
   when 'conformance'
     filter = ARGV.shift || ''
     corpus = ENV.fetch('JED_NATIVE_CORPUS_ROOT', File.join(ROOT, '../../spec/conformance/suites'))
-    count = Dir[File.join(corpus, '**/*.test')].count { |path| path.include?(filter) }
+    paths = Dir[File.join(corpus, '**/*.test')].select { |path| path.include?(filter) }
+    if (list = ENV['JED_NATIVE_FILE_LIST'])
+      wanted = File.readlines(list, chomp: true)
+      paths.select! { |path| wanted.include?(path.delete_prefix("#{corpus}/")) }
+    end
+    count = paths.length
     abort "no corpus paths match #{filter.inspect}" if count.zero?
     # More shards than jobs, so one slow file does not leave the other workers idle.
     shards = [jobs * 8, count].min
