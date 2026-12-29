@@ -20,16 +20,14 @@ module JedNative
         node = projection[:expr]
         next projection unless index < indices.length && projection_string_adapts?(query, projection, index)
         target = stored[:columns][indices[index]][:type]
-        next projection if %w[json jsonb jsonpath].include?(target)
+        next projection unless string_literal_adapts?(target)
         if target == 'date' && DateClock::OFFSETS.key?(node[:value].strip.downcase)
           raise Error.new('22007', 'clock-relative date data requires an explicit cast')
         end
-        expression = Expression.new(kind: :literal, type: 'text', value: node[:value], extra: node)
-        next projection unless context_assignable?(expression, target)
         mod = host_column_typmod(stored[:columns][indices[index]])
-        host = host_type(target.delete_suffix('[]'))
+        host = host_type(target)
         value = if mod && host&.typmod_input
-                  read_host_text(node[:value], host, mod, target.end_with?('[]'))
+                  read_host_text(node[:value], host, mod, false)
                 else
                   cast_value(node[:value], target, source_type: 'text')
                 end
@@ -40,11 +38,20 @@ module JedNative
       metadata.zip(indices).each do |column, ordinal|
         expression = Expression.new(kind: :source, type: column[:type])
         unless %w[unknown null].include?(expression.type) || context_assignable?(expression, stored[:columns][ordinal][:type])
-          raise Error.new('42804', 'INSERT source has incompatible type')
+          target = stored[:columns][ordinal]
+          raise Error.new('42804', "column #{target[:name]} is of type #{target[:type]} but expression is of type #{expression.type}")
         end
       end
       statement = statement.merge(query: query.merge(columns: projections)) if changed
       super(statement)
+    end
+
+    # The string-native types with a class codec (grammar.md, INSERT ... SELECT);
+    # the literal is text to every other column.
+    STRING_LITERAL_TARGETS = %w[uuid bytea date time timestamp timestamptz interval].freeze
+
+    def string_literal_adapts?(target)
+      STRING_LITERAL_TARGETS.include?(target) || host_type?(target) || !enum_type(target).nil?
     end
 
     def projection_string_adapts?(query, projection, ordinal)
