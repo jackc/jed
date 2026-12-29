@@ -247,13 +247,18 @@ module JedNative
             durable_sync(@file) if @sync
             @needs_stabilization = false
           end
-          pages.pages.keys.sort.each do |page|
-            next if page < 2
-
-            write_at(@file, pages.pages.fetch(page), page * @page_size)
+          size = @file.size
+          body = pages.pages.keys.select { |page| page >= 2 }.sort
+          body.slice_when { |page, following| following != page + 1 }.each do |run|
+            write_at(@file, run.map { |page| pages.pages.fetch(page) }.join, run.first * @page_size)
           end
           write_at(@file, pages.pages.fetch(slot), slot * @page_size)
-          durable_sync(@file) if @sync && @synchronous == :on
+          @grown = true if @file.size != size
+          if @sync && @synchronous == :on
+            # A file whose length is already durable needs only its data flushed.
+            @grown ? durable_sync(@file) : sync_data(@file)
+            @grown = false
+          end
           @shrink_pending ||= pages.page_count < @meta[:page_count]
           trim_slack(pages.page_count) if @synchronous == :on && @shrink_pending
         rescue SystemCallError, IOError => error
@@ -385,7 +390,9 @@ module JedNative
       floor = [16_384 / @page_size, 1].max
       cap = [1_048_576 / @page_size, 1].max
       target = [page_count + page_count.clamp(floor, cap), 0xFFFF_FFFF].min * @page_size
-      @file.truncate(target) if @file.size > target
+      return unless @file.size > target
+      @file.truncate(target)
+      @grown = true
     rescue SystemCallError, IOError
       nil
     end
@@ -601,6 +608,10 @@ module JedNative
       # Ruby exposes fcntl directly; Darwin's full device-cache barrier is part
       # of the shared host contract and does not require a native extension.
       file.fcntl(51, 0) if RUBY_PLATFORM.include?("darwin") # F_FULLFSYNC
+    end
+
+    def sync_data(file)
+      RUBY_PLATFORM.include?("darwin") ? durable_sync(file) : file.fdatasync
     end
 
     def sync_directory
