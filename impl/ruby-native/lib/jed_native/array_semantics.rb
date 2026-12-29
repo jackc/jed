@@ -181,8 +181,8 @@ module JedNative
         ranges = expression.extra.each_with_index.map do |spec, index|
           base = value.lower_bounds[index] || 1
           last = base + (value.dimensions[index] || 0) - 1
-          low = spec[:slice] ? (spec[:low] ? evaluate(spec[:low], row, group) : base) : 1
-          high = spec[:slice] ? (spec[:high] ? evaluate(spec[:high], row, group) : last) : evaluate(spec[:index], row, group)
+          low = spec[:slice] ? (spec[:low] ? evaluate(expression.args[spec[:low]], row, group) : base) : 1
+          high = spec[:slice] ? (spec[:high] ? evaluate(expression.args[spec[:high]], row, group) : last) : evaluate(expression.args[spec[:index]], row, group)
           return nil if low.nil? || high.nil?
           [[low, base].max - base, [high, last].min - base]
         end

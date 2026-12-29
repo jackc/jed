@@ -63,7 +63,7 @@ module JedNative
           cast_value(@params[arg.value], expression.type)
           return Expression.new(kind: :param, type: expression.type, value: arg.value, extra: { context_type: true, explicit_cast: true })
         end
-        if arg.kind == :literal && arg.value.is_a?(String) && (arg.extra&.dig(:untyped) || arg.type == 'unknown') && (expression.type != 'jsonpath' || node[:expr][:kind] == :literal)
+        if arg.kind == :literal && arg.value.is_a?(String) && (arg.extra&.dig(:untyped) || arg.type == 'unknown' || node[:expr].is_a?(Hash) && node[:expr][:kind] == :literal) && (expression.type != 'jsonpath' || node[:expr][:kind] == :literal)
           value = cast_value(arg.value, expression.type, source_type: arg.type)
           value = explicit_modifier(value, expression.type, expression.extra[:type_mod])
           return Expression.new(kind: :literal, type: expression.type, value: value)
