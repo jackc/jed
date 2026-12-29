@@ -126,9 +126,9 @@ module JedNative
       return nil unless grouped
 
       inner = { kind: :select, from: [relation.source], joins: [], group_by: keys, order_by: [], windows: {}, distinct: false, where: statement[:where],
-                columns: keys.map { |key| { expr: key } } + [{ expr: partial, alias: name, alias_explicit: true }] }.compact
+                columns: keys.map { |key| { expr: key } } + [{ expr: partial, alias: name }] }.compact
       outer = replace_fact(statement.merge(columns: items).reject { |key, _| key == :where }, fact,
-                           { kind: :subquery, query: inner, alias: relation.label, alias_explicit: true })
+                           { kind: :subquery, query: inner, alias: relation.label })
       return outer if kind == 'sum'
 
       final_count(outer, relation, grouped.length == plan.relations.length)
@@ -137,7 +137,7 @@ module JedNative
     # Partial counts over every dimension key are final; others are summed.
     def final_count(outer, relation, final)
       value = fact_column(relation, PARTIAL_COUNT)
-      value = { kind: :cast, expr: sum_call(value), type: 'i64', type_mod: nil, cast_syntax: true, type_text: 'bigint' } unless final
+      value = { kind: :cast, expr: sum_call(value), type: 'i64', type_mod: nil } unless final
       columns = outer[:columns].map { |item| item[:expr][:kind] == :call ? item.merge(expr: value) : item }
       outer.merge(columns: columns, group_by: final ? [] : outer[:group_by])
     end
@@ -150,7 +150,7 @@ module JedNative
       statement.merge(joins: joins)
     end
 
-    def fact_column(relation, name) = { kind: :column, name: name, table: relation.label, quoted: true, table_quoted: true }
+    def fact_column(relation, name) = { kind: :column, name: name, table: relation.label }
     def sum_call(argument) = { kind: :call, name: 'sum', args: [argument], distinct: false }
     def count_call = { kind: :call, name: 'count', args: [{ kind: :star }], distinct: false }
     def partial_sum(relation, sums) = sums.amount && sum_call(fact_column(relation, sums.amount))

@@ -7,7 +7,7 @@ module JedNative
     def opaque_definition?(node) = node.is_a?(Hash) && node[:kind] == :opaque_definition
 
     def parse_stored_expression(text, detail)
-      Parser.new(text).parse_expression
+      DefinitionText.parse(text)
     rescue Error
       { kind: :opaque_definition, text: text, detail: detail }
     end
@@ -27,8 +27,12 @@ module JedNative
       super
     end
 
-    def catalog_expression(node, parent_precedence = 0)
+    def catalog_expression(node)
       opaque_definition?(node) ? node[:text] : super
+    end
+
+    def rewritten_expression(node, table, names)
+      opaque_definition?(node) ? node : super
     end
 
     def view_schema(view)
@@ -117,7 +121,7 @@ module JedNative
       catalog_views(scope).map do |view_name, view|
         options = view[:options] || {}
         names = view[:columns] || view_schema(view).map { |column| column[:name] }
-        [view_name, catalog_view_definition(view), catalog_array(names), (view[:check_option] || 'NONE').to_s.upcase,
+        [view_name, view[:definition], catalog_array(names), (view[:check_option] || 'NONE').to_s.upcase,
          !!options['security_barrier'], !!options['security_invoker']]
       end
     end

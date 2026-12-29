@@ -91,7 +91,7 @@ module JedNative
       stored = @tables[statement[:name]]
       if stored
         columns = stored[:columns].map do |column|
-          next column unless column[:default] && timezone_type?(column[:type]) && !expression_default?(column)
+          next column unless column[:default] && literal_default?(column[:default]) && timezone_type?(column[:type]) && !expression_default?(column)
           expression = compile(column[:default], [])
           next column unless expression.kind == :literal
           value = assign(expression.value, column, expression)

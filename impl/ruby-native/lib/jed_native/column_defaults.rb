@@ -41,7 +41,7 @@ module JedNative
       return unless node
       length = character_length?(column)
       type, modifier = length ? [column[:type], nil] : [action[:type], action[:type_mod]]
-      text = length ? SQLRender.type_name(type, nil) : action[:type_text] || SQLRender.type_name(type, modifier)
+      text = length ? unbounded_type_text(column[:type], action[:type_text]) : action[:type_text] || SQLRender.type_name(type, modifier)
       if literal_default?(node) && !expression_default?(old)
         expression = compile(node, [])
         value = assign(evaluate(expression, []), old.merge(nullable: true), expression)
@@ -77,6 +77,12 @@ module JedNative
       !column[:type_mod].nil? && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
     end
 
+    # `varchar(3)` is cast to `varchar`, however it was spelled.
+    def unbounded_type_text(type, written)
+      return SQLRender.type_name(type) if type.delete_suffix('[]') == 'bpchar' || !written
+      written.sub(/ \( \d+ \)/, '')
+    end
+
     def cast_default_constant(value, old, column, type, modifier)
       # A domain's constraints apply when its default does, not now.
       type, modifier = column[:type], nil if column[:domain]
@@ -91,7 +97,7 @@ module JedNative
     end
 
     def default_cast(node, type, modifier, text)
-      { kind: :cast, expr: node, type: type, type_mod: modifier, cast_syntax: true, type_text: text }
+      { kind: :cast, expr: node, type: type, type_mod: modifier, type_text: text }
     end
   end
 end

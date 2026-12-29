@@ -105,7 +105,7 @@ module JedNative
       when 'jed_tables' then tables.reject { |table| table[:matview] }.map { |table| [table[:name]] }
       when 'jed_matviews'
         scope != 'main' ? [] : @views.select { |_, view| view[:materialized] }.sort_by { |name, _| name.b }.map do |view_name, view|
-          [view_name, catalog_view_definition(view), catalog_array(view_schema(view).map { |column| column[:name] }), !!view[:populated]]
+          [view_name, view[:definition], catalog_array(view_schema(view).map { |column| column[:name] }), !!view[:populated]]
         end
       when 'jed_columns'
         rows = tables.flat_map do |table|
@@ -133,7 +133,7 @@ module JedNative
             method = index[:method] || 'btree'
             descending = elements.map { |element| method == 'btree' && element[:direction] == :desc }
             nulls = elements.each_with_index.map { |element, ordinal| method == 'btree' && (element[:nulls] ? element[:nulls] == :first : descending[ordinal]) }
-            [index[:local_name] || index[:name], table[:name], catalog_array(elements.map { |element| catalog_expression(element[:expr]) }), !!index[:unique], method,
+            [index[:local_name] || index[:name], table[:name], catalog_array(elements.map { |element| catalog_key(element[:expr]) }), !!index[:unique], method,
              index[:where] && catalog_expression(index[:where]), catalog_array(descending, 'boolean'), catalog_array(nulls, 'boolean')]
           end
         end
@@ -142,7 +142,7 @@ module JedNative
           constraints = catalog_constraints(table)
           constraints.sort_by { |constraint| [%i[check unique foreign_key exclude].index(constraint[:kind]), constraint[:name].b] }.map do |constraint|
             kind = constraint[:kind]
-            names = constraint[:columns] || constraint[:elements]&.map { |element| catalog_expression(element[:expr]) }
+            names = constraint[:columns] || constraint[:elements]&.map { |element| catalog_key(element[:expr]) }
             parent = constraint[:table] || constraint[:ref_table]
             remote = constraint[:ref_columns] || constraint[:reference_columns]
             remote ||= @tables[parent]&.dig(:constraints)&.find { |item| item[:kind] == :primary_key }&.dig(:columns) if kind == :foreign_key
@@ -175,7 +175,7 @@ module JedNative
       when 'jed_views'
         catalog_views(scope).map do |view_name, view|
           options = view[:options] || {}
-          [view_name, catalog_view_definition(view), catalog_array(view_schema(view).map { |column| column[:name] }),
+          [view_name, view[:definition], catalog_array(view_schema(view).map { |column| column[:name] }),
            (view[:check_option] || 'NONE').to_s.upcase, !!options['security_barrier'], !!options['security_invoker']]
         end
       when 'jed_statistics'
@@ -264,9 +264,7 @@ module JedNative
           expression = compile(node, [])
           value = assign(evaluate(expression, []), column.merge(nullable: true), expression)
           return nil if value.nil?
-          text = Types.format(value, column[:type])
-          return text if %w[i16 i32 i64 decimal boolean].include?(column[:type])
-          return SQLRender.string(text)
+          return catalog_constant(value, column[:type])
         ensure
           @cost, @scalar_bytes = cost, scalar
         end
@@ -274,236 +272,30 @@ module JedNative
       catalog_expression(node)
     end
 
-    def catalog_view_definition(view)
-      if view[:storage_view] && view[:query] == view[:storage_query]
-        view[:storage_view][:definition]
-      else
-        catalog_query(view[:query])
-      end
+    def catalog_constant(value, type)
+      text = Types.format(value, type)
+      %w[i16 i32 i64 decimal boolean].include?(type) ? text : SQLRender.string(text)
     end
 
-    def catalog_expression(node, parent_precedence = 0)
-      return node[:sql] if node[:sql]
+    # A key is shown as a column's name, or as an expression's text.
+    def catalog_key(node) = node[:kind] == :column ? node[:name] : catalog_expression(node)
+
+    # A stored expression is its written text. An engine-made one is a constant,
+    # a sequence's nextval, or a cast of either.
+    def catalog_expression(node)
+      return node.text if node.is_a?(WrittenExpression)
       case node[:kind]
-      when :column
-        if node[:record_field]
-          return "( #{catalog_identifier(node[:table], node[:table_quoted])} ) . #{catalog_identifier(node[:name], node[:quoted])}"
-        end
-        parts = [[node[:table], node[:table_quoted]], [node[:name], node[:quoted]]]
-        parts.filter_map do |name, quoted|
-          next unless name
-          quoted || !name.match?(/\A[a-z_][a-z_0-9]*\z/) ? SQLRender.identifier(name) : name
-        end.join(' . ')
-      when :binary
-        precedence = Parser::PRECEDENCE[node[:op]] || 30
-        text = "#{catalog_expression(node[:left], precedence)} #{node[:op]} #{catalog_expression(node[:right], precedence + 1)}"
-        text += " escape #{catalog_expression(node[:escape])}" if node[:escape]
-        precedence < parent_precedence ? "( #{text} )" : text
-      when :unary
-        operand = catalog_expression(node[:expr] || node[:operand], 70)
-        node[:op].to_s.start_with?('is ') ? "#{operand} #{node[:op]}" : "#{node[:op]} #{operand}"
-      when :call
-        if node[:at_time_zone]
-          zone, source = node[:args]
-          text = "#{catalog_expression(source, 65)} at time zone #{catalog_expression(zone, 66)}"
-          return parent_precedence > 65 ? "( #{text} )" : text
-        end
-        if node[:name] == 'extract' && node[:args]&.length == 2
-          return "extract ( #{catalog_expression(node[:args][0])} from #{catalog_expression(node[:args][1])} )"
-        end
-        arguments = (node[:args] || []).each_with_index.map do |arg, index|
-          name = node[:arg_names]&.at(index)
-          prefix = name ? "#{catalog_identifier(name)} => " : ''
-          prefix += 'variadic ' if node[:variadic] && index == node[:args].length - 1
-          prefix + catalog_expression(arg)
-        end.join(' , ')
-        arguments += " order by #{node[:order_by].map { |order| catalog_order(order) }.join(' , ')}" unless (node[:order_by] || []).empty?
-        text = "#{catalog_identifier(node[:name])} ( #{node[:distinct] ? 'distinct ' : ''}#{arguments}#{arguments.empty? ? '' : ' '})"
-        text += " within group ( order by #{node[:within_group].map { |order| catalog_order(order) }.join(' , ')} )" if node[:within_group]
-        text += " filter ( where #{catalog_expression(node[:filter])} )" if node[:filter]
-        text += " over #{catalog_window(node[:over])}" if node[:over]
-        text
-      when :star then node[:table] ? "#{catalog_identifier(node[:table], node[:table_quoted])} . *" : '*'
       when :cast
-        type_text = node[:type_text] || SQLRender.type_name(node[:type], node[:type_mod])
-        if node[:cast_syntax]
-          "cast ( #{catalog_expression(node[:expr])} as #{type_text} )"
-        elsif node[:expr][:kind] == :literal && node[:expr][:value].is_a?(String) && node[:expr][:untyped] == false
-          "#{SQLRender.type_name(node[:type], node[:type_mod])} #{SQLRender.string(node[:expr][:value])}"
-        else
-          "#{catalog_expression(node[:expr], 70)} :: #{type_text}"
-        end
-      when :literal
-        text = SQLRender.expression(node)
-        node[:sign_token] && text.start_with?('-') ? "- #{text[1..]}" : text
-      when :subquery then "( #{catalog_query(node[:query])} )"
-      when :array_query then "array ( #{catalog_query(node[:query])} )"
-      when :quantified
-        right = node[:right][:kind] == :subquery ? catalog_query(node[:right][:query]) : catalog_expression(node[:right])
-        "#{catalog_expression(node[:left], 31)} #{node[:op]} #{node[:quantifier]} ( #{right} )"
-      when :subscript
-        text = "( #{catalog_expression(node[:expr])} )"
-        node[:specs].each do |spec|
-          index = spec[:slice] ? "#{spec[:low] && catalog_expression(spec[:low])} : #{spec[:high] && catalog_expression(spec[:high])}" : catalog_expression(spec[:index])
-          text += " [ #{index} ]"
-        end
-        text
-      when :field then "( #{catalog_expression(node[:expr])} ) . #{catalog_identifier(node[:name])}"
-      when :field_star then "( #{catalog_expression(node[:expr])} ) . *"
-      when :collate then "#{catalog_expression(node[:expr], 70)} collate #{catalog_identifier(node[:name])}"
-      when :is_json
-        text = "#{catalog_expression(node[:expr], 31)} is #{node[:negated] ? 'not ' : ''}json #{node[:json_kind]}"
-        text += " #{node[:unique] ? 'with' : 'without'} unique keys" unless node[:unique].nil?
-        text
-      when :case
-        text = +'case'
-        text += " #{catalog_expression(node[:operand])}" if node[:operand]
-        node[:branches].each do |branch|
-          condition, value = branch.is_a?(Array) ? branch : [branch[:when], branch[:then]]
-          text += " when #{catalog_expression(condition)} then #{catalog_expression(value)}"
-        end
-        text += " else #{catalog_expression(node[:else])}" if node[:else]
-        text + ' end'
-      when :rollup, :cube, :grouping_sets
-        name = node[:kind].to_s.tr('_', ' ')
-        sets = node[:sets].map { |set| "( #{set.map { |item| catalog_expression(item) }.join(' , ')} )" }
-        "#{name} ( #{sets.join(' , ')} )"
-      when :exists then "exists ( #{catalog_query(node[:query])} )"
-      when :in
-        values = node[:query] ? catalog_query(node[:query]) : (node[:values] || node[:list]).map { |arg| catalog_expression(arg) }.join(' , ')
-        "#{catalog_expression(node[:expr] || node[:left])} #{node[:negated] ? 'not ' : ''}in ( #{values} )"
-      when :between
-        "#{catalog_expression(node[:expr])} #{node[:negated] ? 'not ' : ''}between #{catalog_expression(node[:low] || node[:lower])} and #{catalog_expression(node[:high] || node[:upper])}"
-      when :row, :array
-        args = node[:args] || node[:elements] || []
-        open, close = node[:kind] == :row ? ['(', ')'] : ['[', ']']
-        "#{node[:kind]} #{open} #{args.map { |arg| catalog_expression(arg) }.join(' , ')}#{args.empty? ? '' : ' '}#{close}"
-      else SQLRender.expression(node)
+        type = node[:type_text] || SQLRender.type_name(node[:type], node[:type_mod])
+        "cast ( #{catalog_expression(node[:expr])} as #{type} )"
+      when :call then "#{catalog_identifier(node[:name])} ( #{node[:args].map { |arg| catalog_expression(arg) }.join(' , ')} )"
+      when :literal then node[:value].nil? ? 'null' : catalog_constant(node[:value], node[:type])
+      else raise Error.new('XX000', "a #{node[:kind]} has no stored text")
       end
     end
 
     def catalog_identifier(name, quoted = false)
       quoted || !name.match?(/\A[a-z_][a-z_0-9]*\z/) ? SQLRender.identifier(name) : name
-    end
-
-    def catalog_relation(source)
-      text = case source[:kind]
-             when :table
-               [source[:database] && catalog_identifier(source[:database], source[:database_quoted]),
-                catalog_identifier(source[:name], source[:quoted])].compact.join(' . ')
-             when :subquery, :derived then "( #{catalog_query(source[:query])} )"
-             when :function, :call then catalog_expression(source[:expr] || source)
-             when :join_group
-               "( #{catalog_from(source)} )"
-             else raise Error.new('0A000', "catalog rendering for relation #{source[:kind]} is not implemented")
-             end
-      text = "lateral #{text}" if source[:lateral]
-      if source[:alias]
-        text += "#{source[:alias_explicit] == false ? ' ' : ' as '}#{catalog_identifier(source[:alias], source[:alias_quoted])}"
-      end
-      text += " ( #{source[:columns].each_with_index.map { |name, index| catalog_identifier(name, source[:columns_quoted].is_a?(Array) ? source[:columns_quoted][index] : source[:columns_quoted]) }.join(' , ')} )" if source[:columns]
-      if source[:definitions]
-        text += ' as' unless source[:alias]
-        text += " ( #{source[:definitions].map { |column| "#{catalog_identifier(column[:name])} #{SQLRender.type_name(column[:type], column[:type_mod])}" }.join(' , ')} )"
-      end
-      text
-    end
-
-    def catalog_from(query)
-      text = (query[:from] || []).map { |source| catalog_relation(source) }.join(' , ')
-      (query[:joins] || []).each do |join|
-        kind = join[:kind] == :inner ? '' : "#{join[:kind]} "
-        text += " #{join[:natural] ? 'natural ' : ''}#{kind}join #{catalog_relation(join[:relation])}"
-        text += " on #{catalog_expression(join[:on])}" if join[:on]
-        text += " using ( #{join[:using].map { |name| catalog_identifier(name) }.join(' , ')} )" if join[:using]
-      end
-      text
-    end
-
-    def catalog_query(query)
-      text = case query[:kind]
-             when :select
-               projections = query[:columns].map do |item|
-                 text = catalog_expression(item[:expr])
-                 generated = item[:generated_star] || item[:expr][:quoted] && item[:expr][:table_quoted] && item[:alias] == item[:expr][:name]
-                 text += " as #{catalog_identifier(item[:alias], item[:alias_quoted])}" if item[:alias] && !generated
-                 text
-               end
-               distinct = query[:distinct] ? 'distinct ' : ''
-               distinct += "on ( #{query[:distinct_on].map { |node| catalog_expression(node) }.join(' , ')} ) " if query[:distinct_on]
-               result = "select #{distinct}#{projections.join(' , ')}"
-               result += " from #{catalog_from(query)}" unless (query[:from] || []).empty?
-               result += " where #{catalog_expression(query[:where])}" if query[:where]
-               result += " group by #{query[:group_by].map { |node| catalog_expression(node) }.join(' , ')}" unless (query[:group_by] || []).empty?
-               result += " having #{catalog_expression(query[:having])}" if query[:having]
-               unless (query[:windows] || {}).empty?
-                 result += " window #{query[:windows].map { |name, window| "#{catalog_identifier(name)} as #{catalog_window(window)}" }.join(' , ')}"
-               end
-               result
-             when :values
-               'values ' + query[:rows].map { |row| "( #{row.map { |node| catalog_expression(node) }.join(' , ')} )" }.join(' , ')
-             when :set_operation, :setop
-               "#{catalog_set_operand(query[:left], query[:op], false)} #{query[:op]} #{query[:all] ? 'all ' : ''}#{catalog_set_operand(query[:right], query[:op], true)}"
-             else raise Error.new('0A000', "catalog rendering for query #{query[:kind]} is not implemented")
-             end
-      unless (query[:order_by] || []).empty?
-        text += " order by #{query[:order_by].map { |order| catalog_order(order) }.join(' , ')}"
-      end
-      text += " limit #{catalog_expression(query[:limit])}" if query[:limit]
-      text += " offset #{catalog_expression(query[:offset])}" if query[:offset]
-      unless (query[:with] || []).empty?
-        items = query[:with].map do |cte|
-          names = cte[:columns] ? " ( #{cte[:columns].each_with_index.map { |name, index| catalog_identifier(name, cte[:columns_quoted].is_a?(Array) ? cte[:columns_quoted][index] : cte[:columns_quoted]) }.join(' , ')} )" : ''
-          materialized = cte[:materialized].nil? ? '' : (cte[:materialized] ? 'materialized ' : 'not materialized ')
-          item = "#{catalog_identifier(cte[:name], cte[:quoted])}#{names} as #{materialized}( #{catalog_query(cte[:query])} )"
-          if (search = cte[:search])
-            item += " search #{search[:order]} first by #{search[:columns].map { |name| catalog_identifier(name) }.join(' , ')} set #{catalog_identifier(search[:column])}"
-          end
-          if (cycle = cte[:cycle])
-            item += " cycle #{cycle[:columns].map { |name| catalog_identifier(name) }.join(' , ')} set #{catalog_identifier(cycle[:mark])} to #{catalog_expression(cycle[:value])} default #{catalog_expression(cycle[:default])} using #{catalog_identifier(cycle[:path])}"
-          end
-          item
-        end
-        text = "with #{query[:recursive] ? 'recursive ' : ''}#{items.join(' , ')} #{text}"
-      end
-      text
-    end
-
-    def catalog_set_operand(query, parent_operator, right)
-      text = catalog_query(query)
-      precedence = query[:op] == 'intersect' ? 2 : 1
-      parent_precedence = parent_operator == 'intersect' ? 2 : 1
-      nested = query[:kind] == :set_operation && (precedence < parent_precedence || right && precedence == parent_precedence)
-      nested ||= query[:with] || query[:limit] || query[:offset] || !(query[:order_by] || []).empty?
-      nested ? "( #{text} )" : text
-    end
-
-    def catalog_order(order)
-      text = catalog_expression(order[:written] || order[:expr])
-      text += " #{order[:direction]}" if order[:direction]
-      text += " nulls #{order[:nulls]}" if order[:nulls]
-      text
-    end
-
-    def catalog_window(window)
-      return catalog_identifier(window) if window.is_a?(String)
-      parts = []
-      parts << catalog_identifier(window[:name] || window[:base]) if window[:name] || window[:base]
-      parts << "partition by #{window[:partition_by].map { |node| catalog_expression(node) }.join(' , ')}" unless (window[:partition_by] || []).empty?
-      parts << "order by #{window[:order_by].map { |order| catalog_order(order) }.join(' , ')}" unless (window[:order_by] || []).empty?
-      if window[:frame]
-        frame = window[:frame]
-        bound = lambda do |node|
-          case node[:kind]
-          when :current_row then 'current row'
-          when :unbounded then "unbounded #{node[:direction]}"
-          else "#{catalog_expression(node[:value])} #{node[:direction]}"
-          end
-        end
-        parts << "#{frame[:mode] || frame[:kind]} between #{bound.call(frame[:start])} and #{bound.call(frame[:end])}"
-        parts << "exclude #{frame[:exclude].to_s.tr('_', ' ')}" if frame[:exclude]
-      end
-      "( #{parts.join(' ')}#{parts.empty? ? '' : ' '})"
     end
   end
 

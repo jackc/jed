@@ -32,22 +32,24 @@ module JedNative
       old = plain_view(name)
       raise Error.new('42P07', 'persistent view cannot become temporary') if old && !old[:temporary] && statement[:temporary]
       return Result.new if statement[:if_not_exists] && relation_name_taken?(name)
-      query = statement[:query]
+      definition = statement[:definition]
+      query = parse_definition(definition)
       if old && !statement[:recursive] && view_reaches?(view_references(query).map { |source| source[:name] }, name)
         raise Error.new('42P17', 'infinite recursion in view definition')
       end
       if statement[:recursive]
         seed = query[:kind] == :set_operation ? query[:left] : query
         raise Error.new('42P10', 'too many recursive view column names') if statement[:columns].length > view_query_columns(seed).length
-        query = { kind: :select, columns: statement[:columns].map { |column| { expr: { kind: :column, name: column, quoted: true } } }, from: [{ kind: :table, name: name, quoted: true }],
-                  with: [{ name: name, quoted: true, columns: statement[:columns], columns_quoted: Array.new(statement[:columns].length, true), query: query }], recursive: true }
+        label = SQLRender.identifier(name)
+        columns = statement[:columns].map { |column| SQLRender.identifier(column) }.join(' , ')
+        definition = "with recursive #{label} ( #{columns} ) as ( #{definition} ) select #{columns} from #{label}"
+        query = parse_definition(definition)
       end
       visit_view_nodes(query) do |node|
         raise Error.new('42P02', 'views cannot contain parameters') if node[:kind] == :param
         raise Error.new('0A000', 'views cannot contain data-modifying CTEs') if %i[insert update delete merge].include?(node[:kind])
       end
-      dependencies = {}
-      frozen_query = freeze_view_query(query, {}, [], dependencies)
+      frozen_query, definition, dependencies = freeze_view_definition(definition)
       temporary = statement[:temporary] || old&.dig(:temporary) || dependencies.keys.any? { |dependency| (@tables[dependency] || @views[dependency])&.dig(:temporary) }
       schema = view_query_columns(frozen_query)
       options = statement[:options] || {}
@@ -63,10 +65,10 @@ module JedNative
       schema = schema.each_with_index.map { |column, index| column.merge(name: names[index] || column[:name], type: Types.normalize(column[:type])) }
       raise Error.new('0A000', 'view must have at least one column') if schema.empty?
       raise Error.new('42701', 'duplicate view column') unless schema.map { |column| column[:name] }.uniq.length == schema.length
-      raise Error.new('0A000', 'view star expansion cannot be bound by name') if frozen_query[:native_ambiguous_star]
+      frozen_query = verify_view_definition(definition, frozen_query)
       raise Error.new('42P16', 'view column has pseudo-type record') if schema.any? { |column| %w[record record[]].include?(column[:type]) }
       schema.each { |column| column[:type] = 'text' if column[:type] == 'unknown' }
-      view = statement.merge(query: frozen_query, columns: schema.map { |column| column[:name] }, schema: schema, temporary: temporary,
+      view = statement.merge(query: frozen_query, definition: definition, columns: schema.map { |column| column[:name] }, schema: schema, temporary: temporary,
                              dependencies: dependencies, defaults: {}, check_option: check_option)
       view[:sequence_dependencies], view[:type_dependencies] = view_catalog_dependencies(frozen_query, schema)
       if (old = @views[name]) && statement[:replace]
@@ -81,6 +83,7 @@ module JedNative
       elsif relation_name_taken?(name)
         raise Error.new(statement[:replace] ? '42809' : '42P07', 'relation already exists')
       end
+      bind_view_dependents(name) if old
       @views[name] = view
       revalidate_view_bindings(name) if old
       @dirty = true
@@ -171,13 +174,8 @@ module JedNative
       if statement[:action] == :rename
         @views.transform_values! do |view|
           next view unless (view[:sequence_dependencies] || view_catalog_dependencies(view[:query], view_schema(view)).first).include?(statement[:name])
-          query = Marshal.load(Marshal.dump(view[:query]))
-          visit_view_nodes(query) do |node|
-            if node[:kind] == :call && %w[nextval currval setval].include?(node[:name]) && node[:args]&.first&.dig(:kind) == :literal && node[:args].first[:value] == statement[:name]
-              node[:args].first[:value] = statement[:new_name]
-            end
-          end
-          view.merge(query: query, sequence_dependencies: (view[:sequence_dependencies] || []).map { |name| name == statement[:name] ? statement[:new_name] : name })
+          rewritten_view(view, rename_sequence_text(view[:definition], statement[:name], statement[:new_name]))
+            .merge(sequence_dependencies: (view[:sequence_dependencies] || []).map { |name| name == statement[:name] ? statement[:new_name] : name })
         end
       end
       result
@@ -189,7 +187,7 @@ module JedNative
         raise Error.new('42809', "\"#{statement[:name]}\" is a materialized view")
       end
       return alter_view(statement) if @views.key?(statement[:name])
-      bind_imported_view_dependents(statement[:name])
+      bind_view_dependents(statement[:name])
       original_columns = @tables[statement[:name]]&.dig(:columns)&.map { |column| column[:name] } || []
       (statement[:actions] || []).each do |action|
         if %i[drop_column drop_identity].include?(action[:kind])
@@ -217,14 +215,8 @@ module JedNative
         next unless ordinal
         @views.transform_values! do |view|
           next view unless view_dependencies(view).key?(statement[:name])
-          query = Marshal.load(Marshal.dump(view[:query]))
-          visit_view_nodes(query) do |node|
-            if node[:kind] == :table && node[:name] == statement[:name] && node[:view_bound_relation] && node[:columns]
-              node[:columns].delete_at(ordinal)
-              node[:columns_quoted]&.delete_at(ordinal)
-            end
-          end
-          view.merge(query: query)
+          sources = view_sources(view[:definition], statement[:name])
+          rewritten_view(view, DefinitionText.drop_column_alias(view[:definition], sources, ordinal))
         end
         original_columns.delete_at(ordinal)
       end
@@ -236,6 +228,22 @@ module JedNative
       result
     end
 
+    # Validated and folded as a table column's (views.md §16.1).
+    def set_view_default(view, column, node)
+      target = { name: column[:name], type: Types.normalize(column[:type]), domain: column[:domain] }
+      record_default(target, node)
+      if target[:default] && literal_default?(node) && !expression_default?(target)
+        expression = compile(node, [])
+        value = assign(evaluate(expression, []), target.merge(nullable: true), expression)
+        target[:default] = value.nil? ? nil : { kind: :literal, type: target[:type], value: value }
+      end
+      if target[:default]
+        view[:defaults][column[:name]] = target[:default]
+      else
+        view[:defaults].delete(column[:name])
+      end
+    end
+
     def alter_view(statement)
       name = statement[:name]
       unless (view = plain_view(name))
@@ -243,7 +251,7 @@ module JedNative
         return Result.new if statement[:if_exists]
         raise Error.new('42P01', 'view does not exist')
       end
-      bind_imported_view_dependents(name)
+      bind_view_dependents(name)
       view = view.merge(schema: view_schema(view).map(&:dup), columns: view_schema(view).map { |column| column[:name] }, defaults: (view[:defaults] || {}).dup)
       case statement[:action]
       when :rename
@@ -279,24 +287,7 @@ module JedNative
           if %i[set_default drop_default].include?(action[:kind])
             raise Error.new('42703', 'view column does not exist') unless column
             if action[:kind] == :set_default
-              visit_view_nodes(action[:expr]) do |node|
-                raise Error.new('0A000', 'view defaults cannot reference columns or subqueries') if %i[column subquery exists array_query].include?(node[:kind])
-              end
-              raise Error.new('42803', 'aggregate in view default') if contains_aggregate?(action[:expr])
-              expr = compile(action[:expr], [])
-              literal = expr.kind == :literal && expr.extra&.dig(:untyped)
-              target = Types.base(column[:type])
-              source = Types.base(expr.type)
-              compatible = target == source || source == 'unknown' || Types::INTEGER_BITS.key?(target) && Types::INTEGER_BITS.key?(source) || target == 'decimal' && Types::INTEGER_BITS.key?(source)
-              raise Error.new('42804', 'view default has incompatible type') unless compatible || literal && source == 'text'
-              if expr.kind == :literal && expr.value.nil?
-                view[:defaults].delete(column[:name])
-              elsif expr.kind == :literal
-                value = cast_value(expr.value, column[:type], source_type: expr.type)
-                view[:defaults][column[:name]] = { kind: :literal, type: column[:type], value: value }
-              else
-                view[:defaults][column[:name]] = action[:expr]
-              end
+              set_view_default(view, column, action[:expr])
             else
               view[:defaults].delete(column[:name])
             end
@@ -348,22 +339,25 @@ module JedNative
       cache[name] = [depth, count]
     end
 
-    def view_references(node, ctes = {}, result = [])
+    def view_references(node) = relation_references(node).select { |source| plain_view?(source[:name]) }
+
+    # The FROM items that name a catalog relation, not a CTE.
+    def relation_references(node, ctes = {}, result = [])
       case node
-      when Array then node.each { |child| view_references(child, ctes, result) }
+      when Array then node.each { |child| relation_references(child, ctes, result) }
       when Hash
         if node[:kind] == :table
-          result << node if plain_view?(node[:name]) && !ctes[node[:name]] && [nil, 'main', 'temp'].include?(node[:database])
+          result << node if !ctes[node[:name]] && [nil, 'main', 'temp'].include?(node[:database])
         elsif node[:with]
           scope = ctes.dup
           node[:with].each do |cte|
             scope[cte[:name]] = true if node[:recursive]
-            view_references(cte[:query], scope, result)
+            relation_references(cte[:query], scope, result)
             scope[cte[:name]] = true
           end
-          node.each { |key, value| view_references(value, scope, result) unless key == :with }
+          node.each { |key, value| relation_references(value, scope, result) unless key == :with }
         else
-          node.each_value { |value| view_references(value, ctes, result) }
+          node.each_value { |value| relation_references(value, ctes, result) }
         end
       end
       result
@@ -634,7 +628,7 @@ module JedNative
         add_type.call(node[:type]) if node[:kind] == :cast || node[:type] && node[:name]
         Array(node[:definitions]).each { |definition| add_type.call(definition[:type]) } if node[:kind] == :function
         if node[:kind] == :call && %w[nextval currval setval].include?(node[:name]) && node[:args]&.first&.dig(:kind) == :literal
-          name = node[:args].first[:value]
+          name = sequence_name(node[:args].first[:value])
           sequences << name unless sequences.include?(name)
         end
       end
@@ -693,16 +687,18 @@ module JedNative
         end
         query[:columns] = query[:columns].flat_map do |item|
           relation = RelationFields.label(item[:expr], scope + outer) if item[:expr][:kind] == :field_star
-          item = item.merge(expr: { kind: :star, table: relation }) if relation
+          item = item.merge(expr: { kind: :star, table: relation, span: item[:expr][:span] }) if relation
           if item[:expr][:kind] == :star
             visible = scope.select { |column| item[:expr][:table] ? column[:table] == item[:expr][:table] : !column[:qualified_only] }
-            query[:native_ambiguous_star] = true if visible.group_by { |column| [column[:table], column[:name]] }.any? { |_, fields| fields.length > 1 }
-            expand_stars([item], scope).map do |expanded|
+            query[:ambiguous_star] = true if visible.group_by { |column| [column[:table], column[:name]] }.any? { |_, fields| fields.length > 1 }
+            expanded_items = expand_stars([item], scope).map do |expanded|
               original = scope[expanded[:expr][:native_ordinal]]
-              expression = expanded[:expr].reject { |key, _| key == :native_ordinal }.merge(quoted: true, table_quoted: true)
+              expression = expanded[:expr].except(:native_ordinal)
               expression[:table] = nil if original&.dig(:using_merged) && !item[:expr][:table]
-              expanded.merge(expr: expression, generated_star: true)
+              expanded.merge(expr: expression)
             end
+            @view_stars[item[:expr][:span]] = expanded_items.map { |expanded| expanded[:expr] } if @view_stars && item[:expr][:span]
+            expanded_items
           else
             [item]
           end
@@ -764,13 +760,13 @@ module JedNative
       when Hash
         return freeze_view_query(value, ctes, scope, dependencies) if %i[select values set_operation].include?(value[:kind])
         relation = RelationFields.label(value, scope) if value[:kind] == :field
-        value = RelationFields.column(value, relation, stored: true) if relation
+        value = RelationFields.column(value, relation) if relation
         if value[:kind] == :column
           matches = scope.select { |column| column[:name] == value[:name] && (value[:table] ? column[:table] == value[:table] : !column[:qualified_only]) }
           value = value.merge(view_binding: matches.map { |column| [column[:view_relation], column[:view_column], column[:table]] })
           matches.each { |column| record_view_dependency(column, dependencies) }
         elsif value[:kind] == :call && %w[nextval currval setval].include?(value[:name]) && value[:args]&.first&.dig(:kind) == :literal
-          name = value[:args].first[:value]
+          name = sequence_name(value[:args].first[:value])
           raise Error.new('42P01', 'sequence does not exist') unless @sequences.key?(name)
         end
         value.transform_values { |child| freeze_view_expression(child, ctes, scope, dependencies) }
@@ -845,83 +841,84 @@ module JedNative
       end
     end
 
+    # A rename of something a view reads edits the view's stored text (views.md §7).
     def rewrite_view_relation(old_name, new_name)
       @views.transform_values! do |view|
         next view unless view_dependencies(view).key?(old_name)
-        query = Marshal.load(Marshal.dump(view[:query]))
-        visit_view_nodes(query) do |node|
-            if node[:view_binding]
-              node[:view_binding] = node[:view_binding].map { |relation, column, label| [relation == old_name ? new_name : relation, column, label] }
-            end
-            if node[:kind] == :table && node[:name] == old_name && node[:view_bound_relation]
-              node[:name] = new_name
-              node[:quoted] = true
-              unless node[:alias]
-                node[:alias] = old_name
-                node[:alias_quoted] = true
-                node[:alias_explicit] = true
-              end
-          end
-        end
-        deps = view_dependencies(view).dup
-        deps[new_name] = deps.delete(old_name)
-        view.merge(query: query, dependencies: deps)
+        dependencies = view_dependencies(view).dup
+        dependencies[new_name] = dependencies.delete(old_name)
+        sources = view_sources(view[:definition], old_name)
+        rewritten_view(view, DefinitionText.rename_relation(view[:definition], sources, old_name, new_name))
+          .merge(dependencies: dependencies)
       end
     end
 
     def rewrite_view_column(relation, old_name, new_name)
+      columns = (@tables[relation] ? @tables[relation][:columns] : view_schema(@views[relation])).map { |column| column[:name] }
+      exposed = columns.first(columns.index(new_name)) << old_name
       @views.transform_values! do |view|
         next view unless view_dependencies(view).key?(relation)
-        query = rewrite_bound_view_column(view[:query], relation, old_name, new_name)
-        deps = view_dependencies(view).transform_values(&:dup)
-        deps[relation].map! { |name| name == old_name ? new_name : name }
-        view.merge(query: query, dependencies: deps)
+        dependencies = view_dependencies(view).transform_values(&:dup)
+        dependencies[relation].map! { |name| name == old_name ? new_name : name }
+        sources = view_sources(view[:definition], relation)
+        rewritten_view(view, DefinitionText.alias_columns(view[:definition], sources, relation, exposed))
+          .merge(dependencies: dependencies)
       end
     end
 
-    def rewrite_bound_view_column(query, relation, old_name, new_name)
-      return query.map { |item| rewrite_bound_view_column(item, relation, old_name, new_name) } if query.is_a?(Array)
-      return query unless query.is_a?(Hash)
-      if query[:view_binding]
-        query = query.merge(view_binding: query[:view_binding].map { |bound_relation, column, label| [bound_relation, bound_relation == relation && column == old_name ? new_name : column, label] })
-      end
-      if query[:kind] == :table && query[:name] == relation && query[:view_bound_relation]
-        columns = @tables[relation] ? @tables[relation][:columns] : view_schema(@views[relation])
-        aliases = query[:columns] || []
-        # Aliases reach up to the renamed column, which keeps its old name here.
-        renamed = columns.index { |column| column[:name] == new_name }
-        return query if aliases.length > renamed
-        added = columns[aliases.length...renamed].map { |column| column[:name] } << old_name
-        quoted = Array.new(aliases.length) { |index| query[:columns_quoted].is_a?(Array) ? query[:columns_quoted][index] : query[:columns_quoted] }
-        changed = query.merge(columns: aliases + added, columns_quoted: quoted + Array.new(added.length, true))
-        changed.merge!(alias: query[:name], alias_quoted: true, alias_explicit: true) unless query[:alias]
-        return changed
-      end
-      query.transform_values { |child| rewrite_bound_view_column(child, relation, old_name, new_name) }
+    def rewritten_view(view, definition)
+      view.merge(definition: definition, query: parse_definition(definition), unbound: true)
     end
 
-    # File open keeps stored views parse-only. One that reads a relation's field
+    # Each FROM item of a definition that binds the relation, with its tokens'
+    # positions. A CTE of the same name binds first.
+    def view_sources(definition, relation)
+      relation_references(parse_definition(definition, positions: true)).select { |source| source[:name] == relation }
+    end
+
+    def parse_definition(text, positions: false) = Parser.new(text, positions: positions).parse.first
+
+    # The bound query of a new view, its text with each `*` written out, and the
+    # relations it reads.
+    def freeze_view_definition(text)
+      @view_stars = {}
+      dependencies = {}
+      query = freeze_view_query(parse_definition(text, positions: true), {}, [], dependencies)
+      [query, DefinitionText.expand_stars(text, @view_stars), dependencies]
+    ensure
+      @view_stars = nil
+    end
+
+    # The query of the text a view stores, which must give the columns the
+    # written one gave (views.md §5).
+    def verify_view_definition(text, written)
+      ambiguous = false
+      visit_view_nodes(written) { |node| ambiguous ||= node[:ambiguous_star] }
+      unless ambiguous
+        query = freeze_view_query(parse_definition(text), {}, [], {})
+        names, expected = [query, written].map { |candidate| view_query_columns(candidate).map { |column| column.values_at(:name, :type) } }
+      end
+      raise Error.new('0A000', "a view's * expansion cannot be written by name") if ambiguous || names != expected
+      query
+    end
+
+    # File open and a rewrite keep a view's query as parsed. One that reads a relation's field
     # as `(t).a` is bound when it is first used, so that it reads the column.
     def bound_view(name)
       view = @views[name]
-      return view unless view && view[:storage_view]
+      return view unless view && view[:unbound] && RelationFields.candidate?(view[:query])
       @bound_views ||= {}.compare_by_identity
       return @bound_views[view] if @bound_views.key?(view)
       @bound_views.shift if @bound_views.length >= 64
-      @bound_views[view] = if view[:query] == view[:storage_query] && RelationFields.candidate?(view[:query])
-                             query = freeze_view_query(view[:query], {}, [], {})
-                             view.merge(query: query, storage_query: query)
-                           else view
-                           end
+      @bound_views[view] = view.merge(query: freeze_view_query(view[:query], {}, [], {}), unbound: false)
     end
 
     # Binding is also needed when a DDL edit must distinguish catalog relations
     # from CTEs with the same spelling.
-    def bind_imported_view_dependents(relation)
+    def bind_view_dependents(relation)
       @views.transform_values! do |view|
-        next view unless view[:storage_view] && view_dependencies(view).key?(relation)
-        query = freeze_view_query(view[:query], {}, [], {})
-        view.merge(query: query)
+        next view unless view[:unbound] && view_dependencies(view).key?(relation)
+        view.merge(query: freeze_view_query(view[:query], {}, [], {}), unbound: false)
       end
     end
 

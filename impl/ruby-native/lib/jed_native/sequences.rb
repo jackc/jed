@@ -234,11 +234,11 @@ module JedNative
     def rewrite_sequence_default(node, old_name, new_name)
       return node unless node.is_a?(Hash) && node[:kind] != :opaque_definition
 
-      copy = Marshal.load(Marshal.dump(node))
-      each_sequence_argument(copy) do |literal|
-        literal[:value] = new_name.match?(/\A[a-z_][a-z0-9_$]*\z/) ? new_name : %("#{new_name.gsub('"', '""')}") if sequence_literal_names?(literal[:value], old_name)
-      end
-      copy
+      DefinitionText.parse(rename_sequence_text(catalog_expression(node), old_name, new_name))
+    end
+
+    def rename_sequence_text(text, old_name, new_name)
+      DefinitionText.rename_sequence(text, new_name) { |argument| sequence_literal_names?(argument, old_name) }
     end
 
     def sequence_name(value)

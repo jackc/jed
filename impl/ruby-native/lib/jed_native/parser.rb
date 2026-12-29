@@ -50,12 +50,21 @@ module JedNative
       'int4range' => 'i32range', 'int8range' => 'i64range'
     }.freeze
 
-    def initialize(sql)
+    # With `positions`, the tokens of column references, of fields of a bare name,
+    # and of a query's relations and stars are recorded for a definition's edits.
+    def initialize(sql, positions: false)
       @tokens = Lexer.new(sql).tokens
       @index = 0
       @depth = 0
+      @positions = positions
+      @column_tokens = []
+      @field_tokens = []
       compute_parenthesized_queries
     end
+
+    attr_reader :column_tokens, :field_tokens
+
+    def tokens = @tokens[0...-1]
 
     def parse
       statements = []
@@ -75,6 +84,12 @@ module JedNative
     end
 
     private
+
+    # The expression the block parses, as a stored definition holds it.
+    def written
+      start = @index
+      WrittenExpression.new(yield, DefinitionText.render(@tokens[start...@index]))
+    end
 
     def normalize_select_into(node)
       return node.merge(statement: normalize_select_into(node[:statement])) if node[:kind] == :explain
@@ -514,31 +529,36 @@ module JedNative
       separated do
         expr = star_item || expression
         explicit = accept('as')
-        quoted = current.kind == :identifier
         name = identifier if explicit || alias_available?(LABEL_STOPS)
         syntax('a star projection cannot have an alias') if name && expr[:kind] == :star
-        { expr: expr, alias: name, alias_quoted: quoted, alias_explicit: explicit }
+        { expr: expr, alias: name }
       end
     end
 
     # `*` and `t.*` are select-list items only (grammar.md §15).
     def star_item
-      return { kind: :star } if accept('*')
+      if at?('*')
+        @index += 1
+        return spanned({ kind: :star }, @index - 1)
+      end
       return unless identifier_token? && at?('.', 1) && at?('*', 2)
-      quoted = current.kind == :identifier
       table = identifier
       @index += 2
-      { kind: :star, table: table, table_quoted: quoted }
+      spanned({ kind: :star, table: table }, @index - 3)
+    end
+
+    def spanned(star, start)
+      star[:span] = [start, @index] if @positions
+      star
     end
 
     # A bare name keeps naming an output column under an explicit COLLATE
-    # (grammar.md §10). The definition of a stored query keeps the text written.
+    # (grammar.md §10).
     def resolve_collated_alias(term, items)
       key = term[:expr]
       return unless key[:kind] == :collate && key[:expr][:kind] == :column && !key[:expr][:table]
       item = items.find { |candidate| candidate[:alias] == key[:expr][:name] }
       return unless item
-      term[:written] = key
       term[:expr] = key.merge(expr: Marshal.load(Marshal.dump(item[:expr])))
     end
 
@@ -569,18 +589,17 @@ module JedNative
                    end
         expect(')')
       else
-        first_quoted = current.kind == :identifier
-        last_quoted = at?('.', 1) ? token(2).kind == :identifier : first_quoted
         name, database = qualified_name
         relation = if at?('(')
                      syntax('table function names cannot be qualified') if database
                      { kind: :function, expr: function_call(name, false) }
                    else
-                     { kind: :table, name: name, database: database, quoted: last_quoted, database_quoted: first_quoted }
+                     { kind: :table, name: name, database: database }
                    end
       end
       relation[:lateral] = lateral
       relation[:native_ref_depth] = @depth + 1 if relation[:kind] == :table
+      relation[:name_at] = @index - 1 if @positions && relation[:kind] == :table
       if relation[:kind] == :function && accept('with')
         syntax('WITH ORDINALITY is not supported')
       end
@@ -588,21 +607,17 @@ module JedNative
       if explicit && at?('(')
         relation[:definitions] = relation_column_definitions
       elsif explicit || alias_available?(RELATION_STOPS)
-        relation[:alias_quoted] = current.kind == :identifier
-        relation[:alias_explicit] = explicit
+        relation[:alias_at] = @index if @positions
         relation[:alias] = identifier
         if at?('(')
           if relation[:kind] == :function && identifier_token?(1) && identifier_token?(2)
             relation[:definitions] = relation_column_definitions
           else
             expect('(')
-            quotes = []
-            relation[:columns] = separated do
-              quotes << (current.kind == :identifier)
-              identifier
-            end
+            open = @index - 1
+            relation[:columns] = separated { identifier }
+            relation[:columns_at] = [open, @index] if @positions
             expect(')')
-            relation[:columns_quoted] = quotes
           end
         end
       end
@@ -910,12 +925,13 @@ module JedNative
           else
             folded = integer_literal(-value[:value].to_i)
           end
-          return folded.merge(sign_token: true)
+          return folded
         end
         return { kind: :unary, op: op, expr: value }
       end
       # Only a parenthesized base, and a field of one, has fields (grammar.ebnf postfix).
       fields = at?('(')
+      start = @index
       value = primary
       chain = 0
       loop do
@@ -923,7 +939,7 @@ module JedNative
         fields = at?('.')
         if accept('::')
           type, modifier = type_name
-          value = with_type_text({ kind: :cast, expr: value, type: type, type_mod: modifier })
+          value = { kind: :cast, expr: value, type: type, type_mod: modifier }
         elsif accept('collate')
           value = { kind: :collate, expr: value, name: identifier }
         elsif accept('[')
@@ -939,7 +955,12 @@ module JedNative
           value = { kind: :subscript, expr: value, specs: specs }
         elsif accept('.')
           syntax('a row field base needs an enclosing pair of parentheses') if value[:kind] == :row && value[:bare_row]
-          value = accept('*') ? { kind: :field_star, expr: value } : { kind: :field, expr: value, name: identifier }
+          if accept('*')
+            value = spanned({ kind: :field_star, expr: value }, start)
+          else
+            @field_tokens << [@column_tokens.last.last, @index] if @positions && value[:kind] == :column && !value[:table]
+            value = { kind: :field, expr: value, name: identifier }
+          end
         else
           break
         end
@@ -977,13 +998,12 @@ module JedNative
       syntax('expected expression') unless identifier_token?
       # Qualification wins over keyword meaning: null.x is a column reference.
       if at?('.', 1)
-        table_quoted = current.kind == :identifier
         table = identifier
         expect('.')
-        quoted = current.kind == :identifier
         name = identifier
         syntax('a column reference has at most one qualifier') if at?('.')
-        return { kind: :column, name: name, table: table, quoted: quoted, table_quoted: table_quoted }
+        @column_tokens << [@index - 3, @index - 1] if @positions
+        return { kind: :column, name: name, table: table }
       end
       quoted = current.kind == :identifier
       name = advance.value
@@ -1030,7 +1050,7 @@ module JedNative
             expect('as')
             type, modifier = type_name
             expect(')')
-            return with_type_text({ kind: :cast, expr: expr, type: type, type_mod: modifier, cast_syntax: true })
+            return { kind: :cast, expr: expr, type: type, type_mod: modifier }
           end
         when 'extract'
           if accept('(')
@@ -1082,7 +1102,8 @@ module JedNative
       end
       return typmod_literal(name) if at?('(') && (quoted || !RESERVED_WORDS.key?(name)) && typmod_literal?(name)
       return function_call(name, quoted) if at?('(')
-      { kind: :column, name: name, quoted: quoted }
+      @column_tokens << [nil, @index - 1] if @positions
+      { kind: :column, name: name }
     end
 
     # type ( int [, int] ) 'string' is CAST('string' AS type(p[, s]))
@@ -1287,31 +1308,14 @@ module JedNative
       result
     end
 
-    # A cast keeps its type's written spelling when it differs from the canonical name, so its
-    # stored text is the canonical token rendering (format.md "Check-expression text").
-    def with_type_text(node)
-      text = @last_type_text
-      text == SQLRender.type_name(node[:type], node[:type_mod]) ? node : node.merge(type_text: text)
-    end
-
-    def render_tokens(tokens)
-      tokens.map do |token|
-        case token.kind
-        when :identifier then SQLRender.identifier(token.value)
-        when :string then SQLRender.string(token.value)
-        else token.value.to_s
-        end
-      end.join(' ')
+    # The type of a column's SET TYPE, with its canonical text.
+    def written_type_name
+      start = @index
+      type, modifier = type_name
+      { type: type, type_mod: modifier, type_text: DefinitionText.render(@tokens[start...@index]) }
     end
 
     def type_name
-      type_start = @index
-      result = type_name_body
-      @last_type_text = render_tokens(@tokens[type_start...@index])
-      result
-    end
-
-    def type_name_body
       quoted = current.kind == :identifier
       name = identifier
       if !quoted && name == 'double' && accept('precision')
@@ -1487,14 +1491,16 @@ module JedNative
         syntax('recursive view requires a column list') if recursive && !columns
         options = accept('with') ? option_list : {}
         expect('as')
+        start = @index
         body = at?('with') ? with_statement : query
+        definition = DefinitionText.render(@tokens[start...@index])
         check = nil
         if accept('with')
           check = accept('local') ? :local : (accept('cascaded'); :cascaded)
           expect('check')
           expect('option')
         end
-        { kind: :create_view, name: name, database: database, columns: columns, query: body,
+        { kind: :create_view, name: name, database: database, columns: columns, query: body, definition: definition,
           temporary: temporary, replace: replace, recursive: recursive, if_not_exists: skip,
           options: options, check_option: check }
       else
@@ -1511,13 +1517,15 @@ module JedNative
       columns = at?('(') ? name_list : nil
       syntax('storage parameters are not supported') if at?('with') || at?('using') || at?('tablespace')
       expect('as')
+      start = @index
       body = at?('with') ? with_statement : query
+      definition = DefinitionText.render(@tokens[start...@index])
       with_data = true
       if accept('with')
         with_data = !accept('no')
         expect('data')
       end
-      { kind: :create_matview, name: name, database: database, columns: columns, query: body,
+      { kind: :create_matview, name: name, database: database, columns: columns, query: body, definition: definition,
         if_not_exists: skip, with_no_data: !with_data }
     end
 
@@ -1598,7 +1606,7 @@ module JedNative
                  { kind: :unique, columns: name_list }
                elsif accept('check')
                  expect('(')
-                 expr = expression
+                 expr = written { expression }
                  expect(')')
                  { kind: :check, expr: expr }
                elsif accept('foreign')
@@ -1619,7 +1627,7 @@ module JedNative
                  predicate = nil
                  if accept('where')
                    expect('(')
-                   predicate = expression
+                   predicate = written { expression }
                    expect(')')
                  end
                  { kind: :exclude, method: method, elements: elements, where: predicate }
@@ -1650,14 +1658,14 @@ module JedNative
         elsif accept('default')
           generation_conflict(column, 'both default and generation expression') if column[:generated]
           syntax('multiple defaults or identity clauses') if column[:default] || column[:identity] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
-          column[:default] = expression
+          column[:default] = written { expression }
         elsif accept('unique')
           column[:unique] = true
           column[:unique_name] = constraint_name
         elsif accept('check')
           definition_order = @index
           expect('(')
-          column[:checks] << { kind: :check, expr: expression, name: constraint_name, definition_order: definition_order }
+          column[:checks] << { kind: :check, expr: written { expression }, name: constraint_name, definition_order: definition_order }
           expect(')')
         elsif at?('references')
           column[:references] = references.merge(name: constraint_name)
@@ -1715,7 +1723,7 @@ module JedNative
       expect('as')
       raise Error.new('42601', 'for a generated column, GENERATED ALWAYS must be specified') unless always
       expect('(')
-      expr = expression
+      expr = written { expression }
       expect(')')
       generation_conflict(column, 'multiple generation clauses specified') if column[:generated]
       generation_conflict(column, 'both default and generation expression') if column[:default]
@@ -1771,6 +1779,19 @@ module JedNative
       { mode: mode, options: options }
     end
 
+    # A parenthesized expression, a function call or a column (indexes.md §1).
+    def index_expression
+      if accept('(')
+        value = written { expression }
+        expect(')')
+      elsif at?('(', 1)
+        value = written { primary }
+      else
+        value = { kind: :column, name: identifier }
+      end
+      value[:kind] == :column ? {}.merge(value) : value
+    end
+
     def create_index(unique)
       skip = if_not_exists
       name = at?('on') && (!at?('on', 1) || at?('(', 2) || at?('.', 2)) ? nil : identifier
@@ -1780,9 +1801,7 @@ module JedNative
       method = accept('using') ? identifier : 'btree'
       expect('(')
       elements = separated do
-        parenthesized = at?('(')
-        expr = expression
-        syntax('index expression must be parenthesized') unless parenthesized || %i[column call].include?(expr[:kind])
+        expr = index_expression
         opclass = identifier if identifier_token? && !%w[asc desc nulls].any? { |word| at?(word) }
         direction_explicit = at?('desc') || at?('asc')
         direction = accept('desc') ? :desc : (accept('asc'); :asc)
@@ -1794,7 +1813,7 @@ module JedNative
       end
       expect(')')
       include_columns = accept('include') ? name_list : []
-      where = accept('where') ? expression : nil
+      where = accept('where') ? written { expression } : nil
       { kind: :create_index, name: name, table: table, database: database, unique: unique,
         if_not_exists: skip, method: method, elements: elements, columns: elements.map { |item| item[:expr][:name] },
         include: include_columns, where: where }
@@ -1975,18 +1994,17 @@ module JedNative
     def alter_column_action
       if accept('set')
         if accept('default')
-          { kind: :set_default, expr: expression }
+          { kind: :set_default, expr: written { expression } }
         elsif accept('not')
           expect('null')
           { kind: :set_not_null }
         elsif accept('data')
           expect('type')
-          type, modifier = type_name
-          { kind: :set_type, type: type, type_mod: modifier, type_text: @last_type_text, using: accept('using') ? expression : nil }
+          { kind: :set_type, **written_type_name, using: accept('using') ? expression : nil }
         elsif accept('expression')
           expect('as')
           expect('(')
-          expr = expression
+          expr = written { expression }
           expect(')')
           { kind: :set_expression, expr: expr }
         elsif accept('generated')
@@ -2012,8 +2030,7 @@ module JedNative
           syntax('expected DEFAULT, NOT NULL or IDENTITY')
         end
       elsif accept('type')
-        type, modifier = type_name
-        { kind: :set_type, type: type, type_mod: modifier, type_text: @last_type_text, using: accept('using') ? expression : nil }
+        { kind: :set_type, **written_type_name, using: accept('using') ? expression : nil }
       elsif accept('add')
         expect('generated')
         { kind: :add_identity, identity: identity_definition }

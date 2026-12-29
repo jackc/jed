@@ -33,8 +33,7 @@ module JedNative
       visit_view_nodes(query) do |node|
         raise Error.new('42P02', 'materialized views cannot contain parameters') if node[:kind] == :param
       end
-      dependencies = {}
-      frozen_query = freeze_view_query(query, {}, [], dependencies)
+      frozen_query, definition, dependencies = freeze_view_definition(statement[:definition])
       if dependencies.keys.any? { |dependency| (@tables[dependency] || @views[dependency])&.dig(:temporary) }
         raise Error.new('0A000', 'a materialized view cannot read a temporary relation')
       end
@@ -53,10 +52,11 @@ module JedNative
       raise Error.new('42701', 'duplicate column') unless columns.map { |column| column[:name] }.uniq.length == columns.length
       raise Error.new('42P16', 'anonymous record columns cannot be stored') if columns.any? { |column| %w[record record[]].include?(column[:type]) }
       raise Error.new('0A000', 'a materialized view must have at least one column') if columns.empty?
+      frozen_query = verify_view_definition(definition, frozen_query)
       create_table({ kind: :create_table, name: name, columns: columns, constraints: [] })
       @tables[name] = @tables.fetch(name).merge(matview: true)
       schema = columns.map { |column| { name: column[:name], type: column[:type], type_mod: column[:type_mod], collation: column[:collation] } }
-      view = { kind: :create_view, name: name, query: frozen_query, columns: schema.map { |column| column[:name] }, schema: schema,
+      view = { kind: :create_view, name: name, query: frozen_query, definition: definition, columns: schema.map { |column| column[:name] }, schema: schema,
                temporary: false, dependencies: dependencies, defaults: {}, materialized: true, populated: !statement[:with_no_data] }
       view[:sequence_dependencies], view[:type_dependencies] = view_catalog_dependencies(frozen_query, schema)
       @views[name] = view

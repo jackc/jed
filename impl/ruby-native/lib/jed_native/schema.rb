@@ -39,7 +39,8 @@ module JedNative
           other.merge(constraints: constraints)
         end
         t[:constraints].each { |constraint| constraint[:table] = new_name if constraint[:kind] == :foreign_key && constraint[:table] == t[:name] }
-        rename_table_qualifiers(t, new_name)
+        names = original[:columns].map { |column| column[:name] }
+        rewrite_table_expressions(t, stmt[:new_name], names) { |text| DefinitionText.rename_table(text, t[:local_name] || t[:name], names, stmt[:new_name]) }
         t[:name] = new_name
         t[:local_name] = stmt[:new_name]
         t.delete(:shadowed_main)
@@ -49,9 +50,11 @@ module JedNative
         raise Error.new('42701', 'column already exists') if t[:columns].any? { |c| c[:name] == stmt[:new_name] }
         t[:columns][index][:name] = stmt[:new_name]
         t[:constraints].each { |c| c[:columns] = c[:columns].map { |n| n == stmt[:column] ? stmt[:new_name] : n } if c[:columns] }
-        t[:constraints] = schema_rename_expression(t[:constraints], stmt[:column], stmt[:new_name])
-        t[:indexes] = schema_rename_expression(t[:indexes], stmt[:column], stmt[:new_name])
-        t[:columns].each { |column| column[:generated] = schema_rename_expression(column[:generated], stmt[:column], stmt[:new_name]) if column[:generated] }
+        names = original[:columns].map { |column| column[:name] }
+        own_name = t[:local_name] || t[:name]
+        rewrite_table_expressions(t, own_name, t[:columns].map { |column| column[:name] }) do |text|
+          DefinitionText.rename_column(text, own_name, names, stmt[:column], stmt[:new_name])
+        end
         t[:indexes].each { |index| index[:columns]&.map! { |name| name == stmt[:column] ? stmt[:new_name] : name } }
         @tables.transform_values! do |other|
           constraints = other[:constraints].map do |constraint|
@@ -359,30 +362,26 @@ module JedNative
       end
     end
 
-    # A table's own expressions may qualify its columns by its name.
-    def rename_table_qualifiers(table, new_name)
-      rename = lambda do |node|
-        case node
-        when Array then node.map(&rename)
-        when Hash
-          node = node.merge(table: new_name, table_quoted: true) if node[:kind] == :column && node[:table] == table[:name]
-          node.transform_values(&rename)
-        else node
+    # Rewrites the text of each expression of a table's own: its CHECKs, generated
+    # columns, index keys and partial predicates. The rewritten one names `table`,
+    # whose columns are `names`.
+    def rewrite_table_expressions(table, name, names, &rewrite)
+      replace = ->(holder, key) { holder[key] = rewritten_expression(holder[key], name, names, &rewrite) if holder[key] }
+      table[:columns].each { |column| replace.call(column, :generated) }
+      (table[:constraints] + (table[:indexes] || [])).each do |holder|
+        replace.call(holder, :expr)
+        replace.call(holder, :where)
+        holder[:elements] &&= holder[:elements].map do |element|
+          expression = rewritten_expression(element[:expr], name, names, &rewrite)
+          expression = { kind: :column, name: expression[:name] } if expression[:kind] == :column
+          element.merge(expr: expression)
         end
       end
-      table[:columns].each { |column| column[:generated] = rename.call(column[:generated]) if column[:generated] }
-      table[:constraints].each { |constraint| %i[expr where elements].each { |key| constraint[key] = rename.call(constraint[key]) if constraint[key] } }
-      (table[:indexes] || []).each { |index| %i[elements where].each { |key| index[key] = rename.call(index[key]) if index[key] } }
     end
 
-    def schema_rename_expression(node, old_name, new_name)
-      case node
-      when Array then node.map { |child| schema_rename_expression(child, old_name, new_name) }
-      when Hash
-        return node.merge(name: new_name, quoted: true) if node[:kind] == :column && node[:name] == old_name
-        node.transform_values { |child| schema_rename_expression(child, old_name, new_name) }
-      else node
-      end
+    def rewritten_expression(node, table, names)
+      text = yield(node[:kind] == :column ? SQLRender.identifier(node[:name]) : catalog_expression(node))
+      RelationFields.bind_table(DefinitionText.parse(text), table, names)
     end
 
     def name_schema_constraints(table)
@@ -515,6 +514,7 @@ module JedNative
 
     def copy_index_definitions(value)
       case value
+      when WrittenExpression then value
       when Hash
         value.to_h { |key, item| [key, key.to_s.start_with?('storage_') ? item : copy_index_definitions(item)] }
       when Array then value.map { |item| copy_index_definitions(item) }

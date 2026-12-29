@@ -278,7 +278,7 @@ module JedNative
       when Array then node.map { |item| route_domain_node(item, checks) }
       when Hash
         return node if node[:native_routed]
-        routed = node.transform_values { |value| route_domain_node(value, checks) }
+        routed = WrittenExpression.bind(node) { |value| route_domain_node(value, checks) }
         kind, database = routed[:kind], routed[:database]
         if database
           name_key = routed[:table].is_a?(String) ? :table : :name

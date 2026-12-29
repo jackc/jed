@@ -89,7 +89,7 @@ module JedNative
         end
         if accept('default')
           syntax('multiple default expressions') if result.key?(:default_set)
-          result[:default] = expression
+          result[:default] = written { expression }
           result[:default_set] = true
           next
         end
@@ -105,7 +105,7 @@ module JedNative
           result[:null] = true
         elsif accept('check')
           expect('(')
-          expr = expression
+          expr = written { expression }
           expect(')')
           check = { name: constraint, expr: expr }
           result[:checks] << check
@@ -123,7 +123,7 @@ module JedNative
       result = { kind: :alter_domain, name: name }
       if accept('set')
         if accept('default')
-          result.merge(action: :set_default, expr: expression)
+          result.merge(action: :set_default, expr: written { expression })
         elsif accept('not')
           expect('null')
           result.merge(action: :set_not_null, constraint: nil)
@@ -157,7 +157,7 @@ module JedNative
           result.merge(action: :set_not_null, constraint: constraint)
         elsif accept('check')
           expect('(')
-          expr = expression
+          expr = written { expression }
           expect(')')
           not_valid = false
           if accept('not')

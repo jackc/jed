@@ -556,7 +556,7 @@ module JedNative
         query = parse_stored_query(view[:definition], "view #{view[:name].inspect}")
         dependencies = view[:deps].select { |dependency| dependency[:kind] < 2 }.to_h { |dependency| [dependency[:name], dependency[:columns]] }
         [view[:name], { kind: :create_view, name: view[:name], columns: view[:columns], query: query,
-                       storage_view: view, storage_query: Marshal.load(Marshal.dump(query)),
+                       definition: view[:definition], unbound: true,
                        dependencies: dependencies,
                        sequence_dependencies: view[:deps].select { |dependency| dependency[:kind] == 2 }.map { |dependency| dependency[:name] },
                        type_dependencies: view[:deps].select { |dependency| dependency[:kind] == 3 }.map { |dependency| dependency[:name] },
@@ -638,7 +638,7 @@ module JedNative
       sequence_names.each { |sequence| dependencies << { name: sequence, kind: 2, columns: [] } }
       type_names.each { |type| dependencies << { name: type, kind: 3, columns: [] } }
       defaults = (view[:defaults] || {}).transform_values { |node| catalog_expression(node) }
-      { name: name, columns: columns, definition: catalog_view_definition(view),
+      { name: name, columns: columns, definition: view[:definition],
         deps: dependencies.sort_by { |dependency| [dependency[:name].b, dependency[:kind]] },
         check_option: { local: 1, cascaded: 2 }.fetch(view[:check_option], 0), defaults: defaults,
         security_barrier: !!options['security_barrier'], security_invoker: !!options['security_invoker'],

@@ -4,7 +4,6 @@ module JedNative
   # `(t).name` over a relation `t` IS the column `t.name`, and `(t).*` is `t.*`
   # (grammar.md §15). Rewriting both to those forms before a statement is planned
   # leaves grouping, DISTINCT, ORDER BY and access paths with a plain column.
-  # A stored definition keeps `record_field: true`, which renders as written.
   module RelationFields
     module_function
 
@@ -20,11 +19,7 @@ module JedNative
       name
     end
 
-    def column(node, relation, stored: false)
-      result = { kind: :column, table: relation, name: node[:name] }
-      return result unless stored
-      result.merge(record_field: true, table_quoted: node[:expr][:quoted], quoted: node[:quoted])
-    end
+    def column(node, relation) = { kind: :column, table: relation, name: node[:name] }
 
     def candidate?(value)
       case value
@@ -69,16 +64,18 @@ module JedNative
     # The select items one star item stands for.
     Replacements = Struct.new(:items)
 
-    # The fields of a table's own expressions, which see that table alone.
+    # The fields of a table's own expressions, which see that table alone. A
+    # stored expression keeps its text.
     def bind_table(value, table, names)
       case value
       when Array then value.map { |child| bind_table(child, table, names) }
       when Hash
         if value[:kind] == :field && value[:expr][:kind] == :column && !value[:expr][:table] &&
            value[:expr][:name] == table && !names.include?(table)
-          return column(value, table, stored: true)
+          bound = column(value, table)
+          return value.is_a?(WrittenExpression) ? WrittenExpression.new(bound, value.text) : bound
         end
-        value.transform_values { |child| bind_table(child, table, names) }
+        WrittenExpression.bind(value) { |child| bind_table(child, table, names) }
       else value
       end
     end

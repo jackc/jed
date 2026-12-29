@@ -17,7 +17,7 @@ module JedNative
         if defaults && (accept('default') || accept('='))
           start = @index
           expression
-          param[:default] = render_tokens(@tokens[start...@index])
+          param[:default] = DefinitionText.render(@tokens[start...@index])
         end
         param
       end
