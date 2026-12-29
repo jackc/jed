@@ -2,6 +2,7 @@
 //! the checked expressions before mutating any whole or grouped state.
 
 use super::*;
+use crate::extension::Lane;
 use expressions::{ROWS, SLOTS};
 use pipeline::{Word, WordProjection};
 
@@ -19,6 +20,7 @@ pub(in crate::executor::exec_scan) struct FloatWindow<'a> {
     /// Direct result slot -> projection. A call embedded in arithmetic
     /// has no projection of its own (only its raw answer is shared).
     direct: Vec<usize>,
+    selected: [u8; ROWS],
     keys: Option<Keys>,
     price: i64,
     budget: i64,
@@ -33,8 +35,8 @@ impl<'a> FloatWindow<'a> {
         batch: &'a HostBatch,
         db: &'a Engine,
     ) -> Option<Self> {
-        // Each output keeps one slot. Arithmetic reuses one additional
-        // scratch column for the right-hand operand of every step.
+        // Only projections need scratch. A grouped bare callback can
+        // drive the transition directly from its checked result lane.
         if !plan.group_exprs.is_empty() || plan.agg_specs.len() >= SLOTS {
             return None;
         }
@@ -56,7 +58,7 @@ impl<'a> FloatWindow<'a> {
             let mut call = None;
             let expr = WordProjection::bind_with(operand, types, |e| {
                 let (id, ty) = batch.numeric_input(e, db, &mut price)?;
-                if plan.agg_specs.len() > 1 && std::ptr::eq(e, operand) {
+                if std::ptr::eq(e, operand) {
                     direct.resize(id + 1, usize::MAX);
                     direct[id] = inputs.len();
                     call = Some(id);
@@ -69,7 +71,11 @@ impl<'a> FloatWindow<'a> {
             price = price.checked_add(expr.cost())?;
             inputs.push(Input {
                 expr,
-                values: vec![None; ROWS].into_boxed_slice(),
+                values: if !keys.is_empty() && call.is_some() {
+                    Box::default()
+                } else {
+                    vec![None; ROWS].into_boxed_slice()
+                },
                 direct: call,
                 source: inputs.len(),
             });
@@ -87,6 +93,7 @@ impl<'a> FloatWindow<'a> {
             budget,
             inputs,
             direct,
+            selected: [0; ROWS],
             keys,
             price,
             charges: FoldWindow::fixed(bound),
@@ -100,7 +107,7 @@ impl<'a> FloatWindow<'a> {
         keep: Option<&[bool]>,
         kept: usize,
     ) -> bool {
-        let mut rows = [0u8; ROWS];
+        let rows = &mut self.selected;
         let selected = keep.map(|bits| {
             let mut n = 0;
             for (i, &bit) in bits.iter().enumerate() {
@@ -111,13 +118,26 @@ impl<'a> FloatWindow<'a> {
         });
         self.inputs.iter_mut().enumerate().all(|(si, input)| {
             if let Some(slot) = input.direct
-                && let Some(owner) = self.batch.copied_from(slot)
+                && let Some(owner) = self.batch.borrowed_from(slot)
                 && self.direct[owner] != usize::MAX
             {
                 input.source = self.direct[owner];
                 return true;
             }
             input.source = si;
+            if self.keys.is_some()
+                && let Some(slot) = input.direct
+            {
+                // All expressions must succeed before the first group
+                // is admitted. No slot or position is consumed here.
+                return self
+                    .batch
+                    .with_numeric(slot, self.db, |lane, _, _| match lane {
+                        Lane::F32(_) | Lane::F64(_) => Ok(()),
+                        _ => Err(()),
+                    })
+                    .is_ok();
+            }
             input
                 .expr
                 .window(
@@ -164,58 +184,56 @@ impl<'a> FloatWindow<'a> {
                     break;
                 }
             }
-            // Projection sharing does not merge accumulator histories.
+            // Resolve all group IDs before dropping strict holes. A
+            // repeated result also has identical compact positions.
+            let ids = &ids[..progress.kept];
+            let mut sparse = CompactGroups::default();
             for (si, input) in self.inputs.iter().enumerate() {
-                let rows = ids[..progress.kept]
-                    .iter()
-                    .zip(&*self.inputs[input.source].values);
-                let ty = input.expr.ty;
-                match groups.plan.agg_specs[si].plan {
-                    AggPlan::SumFloat(width) | AggPlan::AvgFloat(width) => {
-                        for (&g, &value) in rows {
-                            let Some(bits) = value else { continue };
-                            let Acc::FloatFold { state, .. } = &mut groups.groups[g].1[si] else {
-                                unreachable!("float total")
+                let source = &self.inputs[input.source];
+                if let Some(slot) = source.direct {
+                    self.batch
+                        .with_numeric(slot, self.db, |lane, positions, count| {
+                            let ids = if count == kept {
+                                ids
+                            } else {
+                                sparse.for_lane(
+                                    slot,
+                                    ids,
+                                    positions,
+                                    keep.map(|_| &self.selected[..]),
+                                )
                             };
-                            state.add(width, ty.float(bits));
-                        }
-                    }
-                    AggPlan::Count => {
-                        for (&g, value) in rows {
-                            let Acc::Count(n) = &mut groups.groups[g].1[si] else {
-                                unreachable!("float count")
-                            };
-                            *n += i64::from(value.is_some());
-                        }
-                    }
-                    AggPlan::Min | AggPlan::Max => {
-                        for (&g, &value) in rows {
-                            let Some(bits) = value else { continue };
-                            let Acc::MinMax { cur, is_min, .. } = &mut groups.groups[g].1[si]
-                            else {
-                                unreachable!("float extremum")
-                            };
-                            // A built-in float needs no collation or
-                            // variable-length comparison charge. Keep
-                            // the first representative on SQL ties.
-                            let order = match cur {
-                                None => None,
-                                Some(Value::Float32(x)) => Some(crate::value::total_cmp_f32(
-                                    f32::from_bits(bits as u32),
-                                    *x,
-                                )),
-                                Some(Value::Float64(x)) => Some(crate::value::total_cmp_f64(
-                                    f64::from_bits(bits as u64),
-                                    *x,
-                                )),
-                                _ => unreachable!("float extremum"),
-                            };
-                            if order.is_none_or(|o| if *is_min { o.is_lt() } else { o.is_gt() }) {
-                                *cur = Some(ty.value(bits));
+                            #[cfg(test)]
+                            host_batch::COMPACT_ROWS
+                                .set(host_batch::COMPACT_ROWS.get() + ids.len());
+                            match lane {
+                                Lane::F32(xs) => transition_float(
+                                    groups,
+                                    si,
+                                    Word::Single,
+                                    ids.iter()
+                                        .copied()
+                                        .zip(xs.iter().map(|x| i64::from(x.to_bits()))),
+                                ),
+                                Lane::F64(xs) => transition_float(
+                                    groups,
+                                    si,
+                                    Word::Double,
+                                    ids.iter()
+                                        .copied()
+                                        .zip(xs.iter().map(|x| x.to_bits() as i64)),
+                                ),
+                                _ => unreachable!("validated float lane"),
                             }
-                        }
-                    }
-                    _ => unreachable!("bound floating accumulator"),
+                            Ok(())
+                        })
+                        .expect("checked lane remains unconsumed");
+                } else {
+                    let rows = ids
+                        .iter()
+                        .zip(&*source.values)
+                        .filter_map(|(&g, &x)| Some((g, x?)));
+                    transition_float(groups, si, input.expr.ty, rows);
                 }
             }
             if spill {
@@ -255,5 +273,99 @@ impl<'a> FloatWindow<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Only the current prefix is admitted. A strict hole drops that
+/// transition without removing the group or advancing the compact lane.
+struct CompactGroups {
+    source: Option<usize>,
+    ids: [usize; ROWS],
+    count: usize,
+}
+
+impl Default for CompactGroups {
+    fn default() -> Self {
+        Self {
+            source: None,
+            ids: [0; ROWS],
+            count: 0,
+        }
+    }
+}
+
+impl CompactGroups {
+    fn for_lane(
+        &mut self,
+        slot: usize,
+        ids: &[usize],
+        positions: &[usize],
+        selected: Option<&[u8]>,
+    ) -> &[usize] {
+        if self.source != Some(slot) {
+            self.count = 0;
+            for (i, &g) in ids.iter().enumerate() {
+                let offset = selected.map_or(i, |rows| usize::from(rows[i]));
+                let j = positions[offset];
+                if j != usize::MAX {
+                    debug_assert_eq!(j, self.count);
+                    self.ids[self.count] = g;
+                    self.count += 1;
+                }
+            }
+            self.source = Some(slot);
+        }
+        &self.ids[..self.count]
+    }
+}
+
+#[inline]
+fn transition_float(
+    groups: &mut GroupTable,
+    si: usize,
+    ty: Word,
+    rows: impl Iterator<Item = (usize, i64)>,
+) {
+    match groups.plan.agg_specs[si].plan {
+        AggPlan::SumFloat(width) | AggPlan::AvgFloat(width) => {
+            for (g, bits) in rows {
+                let Acc::FloatFold { state, .. } = &mut groups.groups[g].1[si] else {
+                    unreachable!("float total")
+                };
+                state.add(width, ty.float(bits));
+            }
+        }
+        AggPlan::Count => {
+            for (g, _) in rows {
+                let Acc::Count(n) = &mut groups.groups[g].1[si] else {
+                    unreachable!("float count")
+                };
+                *n += 1;
+            }
+        }
+        AggPlan::Min | AggPlan::Max => {
+            for (g, bits) in rows {
+                let Acc::MinMax { cur, is_min, .. } = &mut groups.groups[g].1[si] else {
+                    unreachable!("float extremum")
+                };
+                // A built-in float needs no collation or
+                // variable-length comparison charge. Keep
+                // the first representative on SQL ties.
+                let order = match cur {
+                    None => None,
+                    Some(Value::Float32(x)) => {
+                        Some(crate::value::total_cmp_f32(f32::from_bits(bits as u32), *x))
+                    }
+                    Some(Value::Float64(x)) => {
+                        Some(crate::value::total_cmp_f64(f64::from_bits(bits as u64), *x))
+                    }
+                    _ => unreachable!("float extremum"),
+                };
+                if order.is_none_or(|o| if *is_min { o.is_lt() } else { o.is_gt() }) {
+                    *cur = Some(ty.value(bits));
+                }
+            }
+        }
+        _ => unreachable!("bound floating accumulator"),
     }
 }

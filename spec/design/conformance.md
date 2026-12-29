@@ -768,8 +768,11 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   mixed-width division in SQL and a strict floating-point callback,
   both on its own and inside arithmetic. Interleave two repeated divisions
   with independently nullable divisors and compare counts and sums with
-  the row-wise callback and SQL arithmetic. Check filtered statistics and
-  grouped sums and averages against an independent power-of-two fixture.
+  the row-wise callback and SQL arithmetic. Repeat with ordinary and
+  widely spaced group keys, a NULL key and a group with no non-NULL
+  results. Compare fixed-width byte keys and decimal keys with differing
+  scales against the same integer partition. Check filtered statistics
+  and grouped sums and averages against an independent power-of-two fixture.
   Repeat the grouped reductions on an order-preserving relabeling of
   the keys that puts all distinguishing bits above the low 32 bits.
   **grouped_fold** — the bounded-spill aggregate folding its resident group state map in place

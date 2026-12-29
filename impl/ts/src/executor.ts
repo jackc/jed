@@ -269,6 +269,7 @@ import {
 } from "./domain.ts";
 import { executionStopped, Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
 import { bindOrderedFold, type FoldCharges, type FoldLane, type OrderedInput, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
+import { bindCompactGroups } from "./compact_groups.ts";
 import {
   classInteger,
   classKeyWidth,
@@ -36893,9 +36894,11 @@ export class Engine {
           recentKeys![slot] = x;
           return found;
         };
-        const apply = ordered && bindOrderedTransitions(
-          ordered.reads, plan.aggSpecs, meter, ordered.charges, bounded ? accountGrowth : undefined, ordered.pairs,
-        );
+        const compact = ordered?.group && callbacks &&
+          bindCompactGroups(ordered.reads, plan.aggSpecs, meter, ordered.charges);
+        const apply = ordered && !compact ? bindOrderedTransitions(
+          ordered.reads, plan.aggSpecs, meter, ordered.charges, bounded ? accountGrowth : undefined,
+        ) : undefined;
         // Arithmetic can fail and groups can spill. Consume these lanes
         // together in input order and keep the unread suffix on hand.
         const consumeOrdered = (
@@ -36909,14 +36912,17 @@ export class Engine {
             debit.pending += debit.filter;
             if (selected && !selected.keep[j + offset]) continue;
             nsurv++;
-            const accs = keys ? groups[groupId(keys[base + j]!)]!.accs
-              : window.group ? groups[lookup(window.group(j))]!.accs : whole;
-            apply!(accs, j);
+            const id = keys ? groupId(keys[base + j]!) : window.group ? lookup(window.group(j)) : -1;
+            const accs = id >= 0 ? groups[id]!.accs : whole;
+            if (compact) compact.add(id, accs, j);
+            else apply!(accs, j);
             if (bounded && (resident > budget || rejected)) {
+              compact?.finish();
               handover();
               return j + 1;
             }
           }
+          compact?.finish();
           return size;
         };
         // One loop per leaf (packed-leaf.md §11 Track A5): a record whose filter and operands need
@@ -58966,7 +58972,7 @@ function foldFloatInput(a: Acc, n: number): void {
   addFloatInput(a, n);
 }
 
-function addFloatInput(a: Acc, n: number): void {
+export function addFloatInput(a: Acc, n: number): void {
   if (Number.isNaN(n)) a.floatNaN = true;
   else if (n === Infinity) a.floatPosInf = true;
   else if (n === -Infinity) a.floatNegInf = true;
@@ -58979,13 +58985,13 @@ function addFloatInput(a: Acc, n: number): void {
 // Only a proven common immutable input reaches this check. Prior fold
 // state still belongs to each consumer, including across fallback. Use
 // bit-sensitive zero comparison before sharing a rounded transition.
-function sameFloatState(a: Acc, b: Acc): boolean {
+export function sameFloatState(a: Acc, b: Acc): boolean {
   return a.floatWidth === b.floatWidth && a.seen === b.seen && a.count === b.count &&
     Object.is(a.floatTotal, b.floatTotal) && a.floatNaN === b.floatNaN &&
     a.floatPosInf === b.floatPosInf && a.floatNegInf === b.floatNegInf;
 }
 
-function copyFloatState(to: Acc, from: Acc): void {
+export function copyFloatState(to: Acc, from: Acc): void {
   to.count = from.count;
   to.seen = from.seen;
   to.floatTotal = from.floatTotal;
@@ -59000,28 +59006,16 @@ function copyFloatState(to: Acc, from: Acc): void {
 // Expressions and checked sums retain left-to-right, reached charges.
 function bindOrderedTransitions(
   inputs: OrderedInput[], specs: AggSpec[], meter: Meter, debit: FoldCharges,
-  grow?: (a: Acc, before: number) => void, pairs?: number[],
+  grow?: (a: Acc, before: number) => void,
 ) {
   type Step = (accs: Acc[], j: number) => void;
   const fixed = inputs.every((input, s) => typeof input !== "function" && specs[s]!.plan !== "sumInt");
   let price = 0;
-  const steps = inputs.map((input, s): Step | undefined => {
+  const steps = inputs.map((input, s): Step => {
     const spec = specs[s]!;
     if (fixed && typeof input !== "function") {
       const { member, lane } = input;
       price += input.price;
-      const other = pairs?.[s];
-      if (other === -1) return;
-      if (other !== undefined) return (accs, j) => {
-        const pos = member[j]!;
-        if (pos < 0) return;
-        const x = lane.values![pos] as number;
-        const a = accs[s]!, b = accs[other]!;
-        const share = sameFloatState(a, b);
-        foldFloatInput(a, x);
-        if (share) copyFloatState(b, a);
-        else foldFloatInput(b, x);
-      };
       if (spec.plan === "count") return (accs, j) => {
         if (member[j]! >= 0) accs[s]!.count += 1n;
       };
@@ -59049,7 +59043,7 @@ function bindOrderedTransitions(
       if (grow) grow(a, before);
     };
     return (accs, j) => foldNumber(accs[s]!, read(j), meter, spec, debit);
-  }).filter((step): step is Step => step !== undefined);
+  });
   if (steps.length === 1) {
     const step = steps[0]!;
     if (!price) return step;

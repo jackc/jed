@@ -163,9 +163,9 @@ fn extreme(values: Lane<'_>, min: bool) -> usize {
 impl HostBatch {
     /// Direct float projections can consume one compact column twice.
     /// A retained answer from another range is private to its slot.
-    pub(in crate::executor) fn copied_from(&self, id: usize) -> Option<usize> {
+    pub(in crate::executor) fn borrowed_from(&self, id: usize) -> Option<usize> {
         let slot = &self.slots[id];
-        if slot.copied.get() && slot.base.get() == self.row.get() {
+        if slot.borrowed.get() && slot.base.get() == self.row.get() {
             slot.result_owner
         } else {
             None
@@ -210,20 +210,17 @@ impl HostBatch {
 
     // Only a complete typed gather can map a hole to a strict NULL.
     // Leave positions and kernel outcomes intact on a speculative read.
-    pub(in crate::executor) fn read_numeric(
+    pub(in crate::executor) fn with_numeric(
         &self,
         id: usize,
         db: &Engine,
-        selected: Option<&[u8]>,
-        dst: &mut [Option<i64>],
+        read: impl FnOnce(Lane<'_>, &[usize], usize) -> std::result::Result<(), ()>,
     ) -> std::result::Result<(), ()> {
-        let slot = &self.slots[id];
-        if slot.base.get() != self.row.get()
-            || slot.typed_rows.get().is_none()
-            || slot.error.borrow().is_some()
-        {
+        let slot = &self.slots[self.borrowed_from(id).unwrap_or(id)];
+        if slot.base.get() != self.row.get() || slot.error.borrow().is_some() {
             return Err(());
         }
+        let count = slot.typed_rows.get().ok_or(())?;
         let hf = slot
             .def
             .as_deref()
@@ -232,40 +229,51 @@ impl HostBatch {
         let lane = lanes
             .reduction_lane(hf.lane.as_ref().ok_or(())?, false)
             .ok_or(())?;
-        let positions = slot.positions.borrow();
-        // This gather covers exactly the current selection. With no
-        // strict holes its existing compact order is already correct.
-        let dense = slot.typed_rows.get() == Some(dst.len());
-        #[inline]
-        fn copy(
-            dst: &mut [Option<i64>],
-            positions: &[usize],
-            selected: Option<&[u8]>,
-            dense: bool,
-            read: impl Fn(usize) -> i64,
-        ) {
-            if dense {
-                for (i, v) in dst.iter_mut().enumerate() {
-                    *v = Some(read(i));
-                }
-            } else {
-                for (i, v) in dst.iter_mut().enumerate() {
-                    let j = positions[selected.map_or(i, |s| usize::from(s[i]))];
-                    *v = (j != usize::MAX).then(|| read(j));
+        read(lane, &slot.positions.borrow(), count)
+    }
+
+    pub(in crate::executor) fn read_numeric(
+        &self,
+        id: usize,
+        db: &Engine,
+        selected: Option<&[u8]>,
+        dst: &mut [Option<i64>],
+    ) -> std::result::Result<(), ()> {
+        self.with_numeric(id, db, |lane, positions, count| {
+            // This gather covers exactly the current selection. With no
+            // strict holes its existing compact order is already correct.
+            let dense = count == dst.len();
+            #[inline]
+            fn copy(
+                dst: &mut [Option<i64>],
+                positions: &[usize],
+                selected: Option<&[u8]>,
+                dense: bool,
+                read: impl Fn(usize) -> i64,
+            ) {
+                if dense {
+                    for (i, v) in dst.iter_mut().enumerate() {
+                        *v = Some(read(i));
+                    }
+                } else {
+                    for (i, v) in dst.iter_mut().enumerate() {
+                        let j = positions[selected.map_or(i, |s| usize::from(s[i]))];
+                        *v = (j != usize::MAX).then(|| read(j));
+                    }
                 }
             }
-        }
-        match lane {
-            Lane::F32(xs) => copy(dst, &positions, selected, dense, |j| {
-                i64::from(xs[j].to_bits())
-            }),
-            Lane::F64(xs) => copy(dst, &positions, selected, dense, |j| xs[j].to_bits() as i64),
-            Lane::I16(xs) => copy(dst, &positions, selected, dense, |j| i64::from(xs[j])),
-            Lane::I32(xs) => copy(dst, &positions, selected, dense, |j| i64::from(xs[j])),
-            Lane::I64(xs) => copy(dst, &positions, selected, dense, |j| xs[j]),
-            _ => return Err(()),
-        }
-        Ok(())
+            match lane {
+                Lane::F32(xs) => copy(dst, positions, selected, dense, |j| {
+                    i64::from(xs[j].to_bits())
+                }),
+                Lane::F64(xs) => copy(dst, positions, selected, dense, |j| xs[j].to_bits() as i64),
+                Lane::I16(xs) => copy(dst, positions, selected, dense, |j| i64::from(xs[j])),
+                Lane::I32(xs) => copy(dst, positions, selected, dense, |j| i64::from(xs[j])),
+                Lane::I64(xs) => copy(dst, positions, selected, dense, |j| xs[j]),
+                _ => return Err(()),
+            }
+            Ok(())
+        })
     }
 
     #[cfg(test)]

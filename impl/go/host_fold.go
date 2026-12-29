@@ -104,10 +104,11 @@ func (b *hostBatch) prepareWindow(n *pnode, first, end int, env *evalEnv, m *cos
 			return 0, filterCost, true
 		}
 	}
-	b.setInput(first, nil, n, end, env, m)
+	b.prefetchInput(first, nil, n, end, env, m, true)
 	for i := range b.slots {
 		s := &b.slots[i]
 		if s.disabled || s.err != nil || s.valid != rows || s.answered != kept && !s.strictNulls(n.packed) {
+			b.detachResults()
 			return 0, 0, false
 		}
 	}
@@ -142,7 +143,7 @@ func (b *hostBatch) reduceWindow(n *pnode, first, end int, accs []*acc, env *eva
 				(accs[i+1].plan == planMin || accs[i+1].plan == planMax) {
 				continue
 			}
-			if err = s.reduceLane(accs[from:i+1], m, &fold); err != nil {
+			if err = s.windowResult().reduceLane(accs[from:i+1], m, &fold); err != nil {
 				break
 			}
 		}

@@ -394,6 +394,37 @@ SELECT count(lane_ratio(x,y)),count(lane_ratio(x,x)),sum(lane_ratio(x,y)),sum(la
 388
 514
 
+# Match compact positions through the selection. Group 2 has a result
+# only in the second lane. Group 3 still exists with two empty lanes.
+# The NULL key comes last and receives the final selected row.
+# max_cost: 50000
+# max_query_memory_bytes: 1048576
+# cost: 5237
+query IIIRR nosort
+SELECT w,count(lane_ratio(x,y)),count(lane_ratio(x,x)),sum(lane_ratio(x,y)),sum(lane_ratio(x,x))
+FROM slots WHERE id<516 GROUP BY w ORDER BY w
+----
+1
+512
+512
+384
+512
+2
+0
+1
+NULL
+1
+3
+0
+0
+NULL
+NULL
+NULL
+1
+1
+4
+1
+
 # A successful earlier window cannot satisfy a failing final one.
 # max_cost: 50000
 statement error 22012 division by zero

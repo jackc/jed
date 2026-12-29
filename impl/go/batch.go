@@ -1,6 +1,9 @@
 package jed
 
-import "math"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // Vectorized batch execution (Go-core-internal; CLAUDE.md §2 "execution strategy is a per-core
 // free choice"). The PAX + vectorization program's executor track: a single-base-table aggregate
@@ -524,6 +527,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	keyIdx := 0
 	if grouped {
 		keyIdx = gset.keyCols[0]
+		if len(keys) == 1 && keyIdx < len(mask) && leafBinaryKey(&store.colTypes[keyIdx]) {
+			index.fixedBytes, _ = store.colTypes[keyIdx].hostBytesWidth()
+		}
 	}
 	// Charge each resident group for its base, text key bytes and any
 	// variable decimal or MIN/MAX state (memory.md §6.6.1). On spill-capable
@@ -1317,11 +1323,20 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			// Resolve each component in grouping order, before any operands.
 			var ready bool
+			var gi int
+			var found bool
 			if keySlot != nil {
 				var err error
 				keys[0], ready, err = keySlot.groupKey(keyFunc, i, meter)
 				if err != nil {
 					return err
+				}
+			} else if index.fixedBytes != 0 {
+				gi, found = index.lookupFixedBytes(n, i, gset.keyCols[0])
+				if found {
+					// Exact body equality. Charge the same typed key as
+					// the ordinary decoder without allocating another copy.
+					keys[0], ready = groups[gi].key, true
 				}
 			}
 			if !ready {
@@ -1364,7 +1379,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				foldLive += meter.Accrued - foldStart
 				return spilled.groups.put(keys, state)
 			}
-			gi, found := index.lookup(keys)
+			if !found {
+				gi, found = index.lookup(keys)
+			}
 			if !found {
 				var err error
 				gi, err = admitGroup(keys)
@@ -1810,11 +1827,12 @@ func (r aggregateReuse) finalizeRow(keys []Value, accs []*acc) (storedRow, error
 // Keep original key values on the groups. The equality index assigns
 // the same ordinals to record visits and compact typed transitions.
 type laneGroupIndex struct {
-	compact *hostWindowGroups // optional typed states addressed by these ordinals
-	words   map[int64]int
-	text    map[string]int
-	tuples  *keyMap[int]
-	null    int
+	compact    *hostWindowGroups // optional typed states addressed by these ordinals
+	fixedBytes int               // width of a single stored bytewise key, zero after spill
+	words      map[int64]int
+	text       map[string]int
+	tuples     *keyMap[int]
+	null       int
 }
 
 func newLaneGroupIndex() laneGroupIndex {
@@ -1828,9 +1846,32 @@ func laneSpanValue(v Value) bool {
 	return v.kind == ValText || v.kind == ValHost && span
 }
 
-// Use the same normalized word for native and carried floats. Preserve
-// the original SQL value in the group for output and spill. Tuples and
-// decimals need the general row key.
+// Probe the existing string index with a borrowed fixed slot or its
+// base-plus-offset word. Misses still decode and retain a typed key.
+func (idx *laneGroupIndex) lookupFixedBytes(n *pnode, i, c int) (int, bool) {
+	p, row := n.stored(i)
+	if p == nil {
+		return 0, false
+	}
+	r, w := &p.dirs.regions[c], idx.fixedBytes
+	if r.width != w || r.elided || r.isBits || p.dirs.isNull(c, row) {
+		return 0, false
+	}
+	if r.isFOR {
+		var buf [8]byte
+		if w > len(buf) {
+			return 0, false
+		}
+		binary.BigEndian.PutUint64(buf[:], r.forValue(row))
+		id, ok := idx.text[string(buf[8-w:])]
+		return id, ok
+	}
+	id, ok := idx.text[string(r.body[row*w:(row+1)*w])]
+	return id, ok
+}
+
+// Native and carried scalars have the same equality. Preserve the
+// original SQL value in the group for output and spill.
 func laneSingleKey(keys []Value) (Value, bool) {
 	if len(keys) != 1 {
 		return Value{}, false
@@ -1838,10 +1879,19 @@ func laneSingleKey(keys []Value) (Value, bool) {
 	k := keys[0]
 	if k.kind == ValHost {
 		if v, carried := k.hostCarried(); carried {
-			return v, v.isFloat()
+			return v, v.isFloat() || v.kind == ValDecimal
 		}
 	}
-	return k, k.kind != ValDecimal
+	return k, true
+}
+
+// The column has one fixed type. A decimal's canonical string is its
+// entire equality key, with no need for a tuple tag or another copy.
+func laneStringKey(k Value) string {
+	if k.kind == ValDecimal {
+		return k.decimal().canonicalString()
+	}
+	return k.str()
 }
 
 func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
@@ -1855,8 +1905,8 @@ func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
 	switch {
 	case k.IsNull():
 		return idx.null, idx.null >= 0
-	case laneSpanValue(k):
-		i, ok := idx.text[k.str()]
+	case k.kind == ValDecimal || laneSpanValue(k):
+		i, ok := idx.text[laneStringKey(k)]
 		return i, ok
 	default:
 		i, ok := idx.words[laneGroupKey(k)]
@@ -1876,11 +1926,11 @@ func (idx *laneGroupIndex) insert(keys []Value, id int) {
 	switch {
 	case k.IsNull():
 		idx.null = id
-	case laneSpanValue(k):
+	case k.kind == ValDecimal || laneSpanValue(k):
 		if idx.text == nil {
 			idx.text = make(map[string]int)
 		}
-		idx.text[k.str()] = id
+		idx.text[laneStringKey(k)] = id
 	default:
 		idx.words[laneGroupKey(k)] = id
 	}

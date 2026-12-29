@@ -4725,7 +4725,15 @@ impl Engine {
                         Some(0)
                     } else {
                         let ready = if let Some(batch) = &host {
-                            batch.set_leaf_row(visited, node, i..stop, keep, env, meter);
+                            batch.set_leaf_row(
+                                visited,
+                                node,
+                                i..stop,
+                                keep,
+                                env,
+                                meter,
+                                floats.is_some(),
+                            );
                             batch.covers_window(visited, n)
                                 && (direct
                                     || if let Some(fold) = &mut floats {
@@ -4847,7 +4855,7 @@ impl Engine {
                     if window.pending.is_some() {
                         batch.advance(visited - 1);
                     } else {
-                        batch.set_leaf_row(visited - 1, node, i..stop, keep, env, meter);
+                        batch.set_leaf_row(visited - 1, node, i..stop, keep, env, meter, false);
                         // A strict NULL can interrupt a run without invalidating
                         // the remaining prefetched rows. Check the live budgets
                         // again before admitting the suffix up to this checkpoint.

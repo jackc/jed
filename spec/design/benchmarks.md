@@ -147,6 +147,13 @@ inside grouped arithmetic. Keep `ratio`, `ratio_count` and `ratio_chain`
 as single-use controls. Compare the repeated cases with `ratio_stats`,
 `ratio_group` and `ratio_group_stats` on the original inputs.
 
+Measure compact grouped transitions with `float_group_single` and
+`float_group_nullable` on the same nullable columns. The second query
+has the same five consumers as `ratio_group_stats` on dense inputs.
+Use `float_group_mixed` to combine a selection with two interleaved
+divisions whose result positions differ. Check both whole-window
+coverage and zero input materialization.
+
 The `selected_4`, `selected_32` and `selected_60` families send 4, 32
 and 60 of every 64 rows to the same sum. Compare the direct operand
 with `filtered`, where arithmetic consumes the callback result, and

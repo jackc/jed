@@ -14,11 +14,13 @@ type hostWindowGroups struct {
 	resize  func(int64) bool
 	cache   [typedBatchRows + 1]hostGroupKey // last slot is NULL
 	ids     [typedBatchRows]int
+	compact [typedBatchRows]int // group ordinals by compact callback position
 	units   int64
 	ops     []hostGroupOp
 	ordered []*hostGroupOp
 	fixed   []*hostGroupOp
-	scratch []*acc // one group for the record visitor, spill or finalization
+	lanes   [][]*hostGroupOp // candidate transitions over one checked lane
+	scratch []*acc           // one group for the record visitor, spill or finalization
 }
 
 type hostGroupKey struct {
@@ -30,6 +32,7 @@ type hostGroupKey struct {
 // argument lanes have independent results and transition histories.
 type hostGroupOp struct {
 	input  *batchColumn
+	direct *hostBatchSlot
 	plan   aggPlan
 	prefix int64 // fixed work through this operand on a failed row
 	values denseVector[Value]
@@ -41,18 +44,36 @@ type hostGroupOp struct {
 func (g *hostWindowGroups) bind(w *hostFoldWindow, outputs []hostFoldOutput, specs []aggSpec, zone zoneRef) {
 	g.scratch = newAccsForSpecs(specs, zone)
 	g.ops = make([]hostGroupOp, len(specs))
+	lanes := make(map[*hostBatchSlot]int)
 	for i, root := range w.roots {
 		op := &g.ops[i]
 		g.units += outputs[i].units
 		op.plan, op.prefix = specs[i].plan, g.units
-		op.input = &w.batch.columns[root.slot]
+		if root != nil {
+			op.input = &w.batch.columns[root.slot]
+		} else {
+			op.direct = outputs[i].direct
+		}
 		switch op.plan {
 		case planSumDecimal, planAvg, planSumInt:
 			// Payload changes affect admission of the very next row.
 			// Narrow sums can trap at any intermediate prefix.
 			g.ordered = append(g.ordered, op)
 		default:
-			g.fixed = append(g.fixed, op)
+			if op.direct == nil {
+				g.fixed = append(g.fixed, op)
+				continue
+			}
+			src := op.direct
+			if src.repeated != nil {
+				src = src.repeated
+			}
+			if j, found := lanes[src]; found {
+				g.lanes[j] = append(g.lanes[j], op)
+			} else {
+				lanes[src] = len(g.lanes)
+				g.lanes = append(g.lanes, []*hostGroupOp{op})
+			}
 		}
 	}
 }
@@ -150,10 +171,19 @@ func (g *hostWindowGroups) fold(b *typedBatch, rows, selected int, filter *typed
 		}
 		g.ids[i] = id
 		for _, op := range g.ordered {
-			if op.input.missing(i) {
-				continue
+			var x int64
+			if s := op.direct; s != nil {
+				pos := s.member[i]
+				if pos < 0 {
+					continue
+				}
+				x = s.integer(int(pos))
+			} else {
+				if op.input.missing(i) {
+					continue
+				}
+				x = op.input.integer(i)
 			}
-			x := op.input.integer(i)
 			if op.plan == planSumInt {
 				v := op.values.at(id)
 				sum, overflow := checkedAddInt64(v.num, x)
@@ -194,7 +224,123 @@ func (g *hostWindowGroups) fold(b *typedBatch, rows, selected int, filter *typed
 	for _, op := range g.fixed {
 		op.scatter(&g.ids, &b.selected, read)
 	}
+	for _, ops := range g.lanes {
+		for len(ops) != 0 {
+			// Verify actual reuse before sharing a traversal. An
+			// independent gather may have different positions.
+			s := ops[0].direct.windowResult()
+			var lane hostLaneTransitions
+			for len(ops) != 0 && ops[0].direct.windowResult() == s && lane.bind(ops[0]) {
+				ops = ops[1:]
+			}
+			lane.apply(s, g.laneIDs(s, read))
+		}
+	}
 	return read, kept, nil
+}
+
+// Answers occupy consecutive positions in input order. A spill can cut
+// the window anywhere, including on a row omitted from this particular
+// lane. Never modify the original row map needed by the spill consumer.
+func (g *hostWindowGroups) laneIDs(s *hostBatchSlot, read int) []int {
+	if s.answered == len(s.member) {
+		return g.ids[:read]
+	}
+	n := 0
+	for i, pos := range s.member[:read] {
+		if pos >= 0 {
+			g.compact[pos] = g.ids[i]
+			n++
+		}
+	}
+	return g.compact[:n]
+}
+
+// One read of each compact input feeds independent accumulator states.
+// A second instance of the same transition starts another traversal.
+type hostLaneTransitions struct {
+	count, sum, avg, low, high *hostGroupOp
+}
+
+func (l *hostLaneTransitions) bind(op *hostGroupOp) bool {
+	dest := &l.avg
+	switch op.plan {
+	case planCount:
+		dest = &l.count
+	case planMin:
+		dest = &l.low
+	case planMax:
+		dest = &l.high
+	case planSumFloat32, planSumFloat64:
+		dest = &l.sum
+	}
+	if *dest != nil {
+		return false
+	}
+	*dest = op
+	return true
+}
+
+func (l *hostLaneTransitions) apply(s *hostBatchSlot, ids []int) {
+	count, sum, avg, low, high := l.count, l.sum, l.avg, l.low, l.high
+	if sum == nil && avg == nil && low == nil && high == nil {
+		for _, id := range ids {
+			*count.counts.at(id)++
+		}
+		return
+	}
+	class := s.typed.laneResult.class
+	if layoutClasses[class].integer {
+		// Integer results have independent invocations. Retain the
+		// registered type of the winning slot, including host types.
+		for pos, id := range ids {
+			x := s.integer(pos)
+			if count != nil {
+				*count.counts.at(id)++
+			}
+			if low != nil {
+				if v := low.values.at(id); v.IsNull() || x < v.num {
+					*v = s.typed.laneResultValue(&s.lanes.out, pos)
+				}
+			}
+			if high != nil {
+				if v := high.values.at(id); v.IsNull() || x > v.num {
+					*v = s.typed.laneResultValue(&s.lanes.out, pos)
+				}
+			}
+		}
+		return
+	}
+	for pos, id := range ids {
+		var x float64
+		if class == layoutFloat64 {
+			x = s.lanes.out.Float64[pos]
+		} else {
+			x = float64(s.lanes.out.Float32[pos])
+		}
+		if count != nil {
+			*count.counts.at(id)++
+		}
+		if sum != nil && avg != nil {
+			addFloatPair(sum.floats.at(id), avg.floats.at(id), x)
+		} else if sum != nil {
+			sum.floats.at(id).addNumber(x)
+		} else if avg != nil {
+			avg.floats.at(id).addNumber(x)
+		}
+		if low != nil {
+			v := low.values.at(id)
+			if v.IsNull() || floatLess(x, v.asF64()) {
+				*v = s.typed.laneResultValue(&s.lanes.out, pos)
+			}
+		}
+		if high != nil {
+			v := high.values.at(id)
+			if v.IsNull() || floatLess(v.asF64(), x) {
+				*v = s.typed.laneResultValue(&s.lanes.out, pos)
+			}
+		}
+	}
 }
 
 func (op *hostGroupOp) scatter(ids *[typedBatchRows]int, selected *[4]uint64, rows int) {

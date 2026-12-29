@@ -774,6 +774,21 @@ func (a *floatSumAcc) addNumber(f float64) {
 	}
 }
 
+// SUM and AVG of the same lane can share classification and zero
+// normalization. Both histories still receive their own ordered add.
+func addFloatPair(a, b *floatSumAcc, x float64) {
+	if a.is32 || b.is32 || math.Float64bits(x)&math.MaxInt64 >= 0x7ff0000000000000 {
+		a.addNumber(x)
+		b.addNumber(x)
+		return
+	}
+	x = canonicalizeFloat64(x)
+	a.count++
+	b.count++
+	a.total += x
+	b.total += x
+}
+
 func (a *floatSumAcc) markSpecial(f float64) {
 	if math.IsNaN(f) {
 		a.sawNaN = true

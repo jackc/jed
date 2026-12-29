@@ -76,7 +76,9 @@ struct Slot {
     /// to the very same registered function can reuse a result.
     plain_call: bool,
     result_owner: Option<usize>,
-    copied: Cell<bool>,
+    /// Until the first consuming read, a complete packed answer and
+    /// its position map belong to the earlier slot, both read-only.
+    borrowed: Cell<bool>,
     /// The chunk row the kernel reported failing, with its error. Taken on replay.
     error: RefCell<Option<(usize, EngineError)>>,
     /// The argument columns and result storage handed to the kernel, reused from chunk to chunk
@@ -294,7 +296,7 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                         && call_sigs.is_none()
                         && info.is_none(),
                     result_owner: None,
-                    copied: Cell::new(false),
+                    borrowed: Cell::new(false),
                     error: RefCell::new(None),
                     cols: RefCell::new(args.iter().map(|_| Vec::new()).collect()),
                     members: RefCell::new(Vec::new()),
@@ -442,7 +444,7 @@ impl HostBatch {
         env: &EvalEnv,
         meter: &Meter,
     ) {
-        self.set_source_row(i, end, BatchSource::Held(row_at), env, meter);
+        self.set_source_row(i, end, BatchSource::Held(row_at), env, meter, false);
     }
 
     /// Use scan-wide ordinals so a new leaf cannot hit a previous leaf's
@@ -455,6 +457,7 @@ impl HostBatch {
         selected: Option<&[bool]>,
         env: &EvalEnv,
         meter: &Meter,
+        read_only: bool,
     ) {
         self.set_source_row(
             visited,
@@ -462,6 +465,7 @@ impl HostBatch {
             BatchSource::Leaf(node, range.start, selected),
             env,
             meter,
+            read_only,
         );
     }
 
@@ -485,6 +489,7 @@ impl HostBatch {
         source: BatchSource,
         env: &EvalEnv,
         meter: &Meter,
+        read_only: bool,
     ) {
         self.row.set(i);
         for slot in &self.slots {
@@ -497,6 +502,31 @@ impl HostBatch {
             let base = slot.base.get();
             if i < base || i >= base + slot.valid.get() {
                 prefetch(slot, &self.slots, i, source, end, env, meter);
+            }
+            if !read_only && slot.borrowed.get() {
+                // A declined fold or a spill resumes at the same row
+                // or a suffix of this window. Detach before any reader
+                // can consume positions. Both slots cover exactly the
+                // same range, so neither can have refilled by itself.
+                let owner = &self.slots[slot.result_owner.unwrap()];
+                debug_assert_eq!(slot.base.get(), owner.base.get());
+                debug_assert_eq!(slot.valid.get(), owner.valid.get());
+                if slot.typed_rows.get() != Some(0) {
+                    #[cfg(test)]
+                    DETACHED.set(DETACHED.get() + 1);
+                    let hf = slot
+                        .def
+                        .as_deref()
+                        .unwrap_or_else(|| env.exec.host_registry().function(slot.id));
+                    slot.lanes.borrow_mut().copy_float_result(
+                        hf.lane.as_ref().expect("floating-point result"),
+                        &owner.lanes.borrow(),
+                    );
+                }
+                slot.positions
+                    .borrow_mut()
+                    .clone_from(&owner.positions.borrow());
+                slot.borrowed.set(false);
             }
         }
     }
@@ -644,7 +674,7 @@ fn prefetch(
     slot.base.set(start);
     slot.valid.set(n);
     slot.error.replace(None);
-    slot.copied.set(false);
+    slot.borrowed.set(false);
     // Earlier slots have either filled from this exact range and
     // selection or cleared their gather marker. A complete immutable
     // result can seed another slot, including after a different
@@ -658,18 +688,8 @@ fn prefetch(
             && s.error.borrow().is_none()
             && meter.poll().is_ok()
         {
-            let count = s.typed_rows.get().expect("complete packed gather");
-            if count > 0 {
-                slot.lanes.borrow_mut().copy_float_result(
-                    hf.lane.as_ref().expect("floating-point result"),
-                    &s.lanes.borrow(),
-                );
-            }
-            slot.typed_rows.set(Some(count));
-            slot.positions
-                .borrow_mut()
-                .clone_from(&s.positions.borrow());
-            slot.copied.set(true);
+            slot.typed_rows.set(s.typed_rows.get());
+            slot.borrowed.set(true);
             return;
         }
     }
@@ -1284,6 +1304,8 @@ thread_local! {
     static PACKED_ROWS: Cell<usize> = const { Cell::new(0) };
     static SHARED_ROWS: Cell<usize> = const { Cell::new(0) };
     static FOLDED_ROWS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static COMPACT_ROWS: Cell<usize> = const { Cell::new(0) };
+    static DETACHED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[test]
@@ -1481,6 +1503,8 @@ fn packed_float_results_are_shared_only_after_success() {
         let mut control = None;
         for (name, repeats) in [("steady", 2), ("wide", 1), ("narrower", 1)] {
             SUBMITTED.set(0);
+            COMPACT_ROWS.set(0);
+            DETACHED.set(0);
             let sql = format!(
                 "SELECT count({name}(a)),min(negated(a)),sum({name}(b))::i64,max({name}(a))::i64,
                  max(negated(a)),count({name}(b)) FROM t WHERE k<2{group}"
@@ -1493,6 +1517,10 @@ fn packed_float_results_are_shared_only_after_success() {
                 repeats * (160 + 120) + 160,
                 "{name} {group}"
             );
+            if !group.is_empty() {
+                assert_eq!(COMPACT_ROWS.get(), 4 * 160 + 2 * 120);
+                assert_eq!(DETACHED.get(), 0);
+            }
             if let Some(previous) = &control {
                 assert_eq!(previous, &result);
             } else {
@@ -1500,6 +1528,30 @@ fn packed_float_results_are_shared_only_after_success() {
             }
         }
     }
+    // Force a handoff inside the first checked window. The suffix
+    // resumes with private positions but no additional kernel calls.
+    let sql = "SELECT k,count(wide(a)),sum(wide(a)),count(wide(b)),max(wide(b))
+               FROM t WHERE k<2 GROUP BY k ORDER BY k";
+    let resident = db
+        .query(sql, &[])
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    let budget = db.work_mem();
+    db.set_work_mem(64);
+    SUBMITTED.set(0);
+    COMPACT_ROWS.set(0);
+    DETACHED.set(0);
+    let spilled = db
+        .query(sql, &[])
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(spilled, resident);
+    assert_eq!(SUBMITTED.get(), 160 + 120);
+    assert!((1..(2 * (160 + 120))).contains(&COMPACT_ROWS.get()));
+    assert!(DETACHED.get() > 0);
+    db.set_work_mem(budget);
     // A size-scaled price or prepare hook excludes sharing. A context
     // charge abandons both speculative calls and runs both scalarly.
     for name in ["priced", "prepared", "charging"] {

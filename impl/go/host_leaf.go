@@ -101,9 +101,6 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) {
 // copied into engine storage. Keep independent positions and an owned
 // prefix so either consumer can refill its writable buffers on fallback.
 func (s *hostBatchSlot) copyPackedResult(src *hostBatchSlot) {
-	s.origin = src
-	s.valid, s.answered, s.strictPacked = src.valid, src.answered, src.strictPacked
-	s.err = nil
 	s.member = append(s.member[:0], src.member...)
 	dst, from := &s.lanes.out, &src.lanes.out
 	if s.typed.laneResult.class == layoutFloat64 {

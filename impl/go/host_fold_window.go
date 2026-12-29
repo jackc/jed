@@ -2,15 +2,19 @@ package jed
 
 import "encoding/binary"
 
-// A composed or grouped fold needs the original row positions. Expand
-// each compact result into the same typed scratch as the stored inputs,
-// so all expressions share the usual checked column arithmetic.
+// Composed expressions use physical row positions for checked arithmetic.
+// A direct grouped operand stays in its compact callback lane.
 type hostFoldWindow struct {
 	typedExpressions
-	calls    []int // scratch slot for each hostBatch slot, in call order
-	roots    []*typedExpr
+	calls    []hostFoldColumn
+	roots    []*typedExpr // nil for direct grouped operands
 	group    *hostWindowGroups
 	floatRun bool // ungrouped, with no ordering dependencies between accumulators
+}
+
+type hostFoldColumn struct {
+	src *hostBatchSlot
+	dst int
 }
 
 func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env *evalEnv) *hostFoldWindow {
@@ -34,9 +38,13 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 		key = w.input(c, class)
 		w.batch.columns[key.slot].host = types[c].Host
 	}
+	compact := 0
 	for i := range b.outputs {
 		out := &b.outputs[i]
-		if out.direct != nil {
+		if key != nil && out.direct != nil {
+			compact++
+			continue
+		} else if out.direct != nil {
 			w.roots[i] = w.result(out.direct)
 		} else {
 			w.roots[i] = w.expression(out.root, types, env)
@@ -46,6 +54,9 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 		}
 		c := w.batch.columns[w.roots[i].slot].class
 		w.floatRun = w.floatRun && (c == layoutFloat32 || c == layoutFloat64)
+	}
+	if compact+len(w.batch.columns) > maxTypedSlots {
+		return nil
 	}
 	if key != nil {
 		// Bind column pointers only after the final scratch slot is added.
@@ -58,7 +69,7 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 func (w *hostFoldWindow) result(s *hostBatchSlot) *typedExpr {
 	x := w.add(s.typed.laneResult.class)
 	if x != nil {
-		w.calls = append(w.calls, x.slot)
+		w.calls = append(w.calls, hostFoldColumn{s, x.slot})
 		w.batch.columns[x.slot].host = s.typed.result.host
 	}
 	return x
@@ -150,11 +161,12 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 	} else {
 		w.batch.selected = b.filter.batch.selected
 	}
-	for i, dst := range w.calls {
-		b.slots[i].expandNumeric(&w.batch.columns[dst])
+	for _, col := range w.calls {
+		col.src.windowResult().expandNumeric(&w.batch.columns[col.dst])
 	}
 	for _, root := range w.roots {
-		if root.eval(&w.batch, &w.batch.selected) == nil {
+		if root != nil && root.eval(&w.batch, &w.batch.selected) == nil {
+			b.detachResults()
 			return 0, 0, nil
 		}
 	}
@@ -162,7 +174,11 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 		return 0, 0, err
 	}
 	if w.group != nil {
-		return w.group.fold(&w.batch, rows, selected, b.filter, filterCost, run)
+		read, kept, err = w.group.fold(&w.batch, rows, selected, b.filter, filterCost, run)
+		if read < rows && err == nil {
+			b.detachResults()
+		}
+		return read, kept, err
 	}
 	if w.floatRun {
 		// All fallible arithmetic is complete. Each independent

@@ -218,6 +218,69 @@ func TestHostPackedLaneGather(t *testing.T) {
 			}
 		}
 
+		t.Run("compact groups", func(t *testing.T) {
+			// Each input key has a distinct ordinal. A strict NULL in one
+			// of the two lanes must not move the other lane's results.
+			plans := []aggSpec{
+				{plan: planCount, operand: operand(3)},
+				{plan: planCount, operand: operand(4)},
+				{plan: planSumFloat64, operand: operand(3)},
+				{plan: planAvgFloat64, operand: operand(3)},
+				{plan: planMin, operand: operand(3)},
+				{plan: planMax, operand: operand(3)},
+			}
+			keys := []int{0}
+			for _, limit := range []int{n, 14} {
+				calls = 0
+				b := newFoldBatch(nil, plans, nil, cols, env)
+				w := b.bindWindow(keys, cols, plans, env)
+				if w == nil || len(w.calls) != 0 || len(w.batch.columns) != 1 || len(w.group.lanes) != 2 {
+					t.Fatal("direct operands should need only the key column and two compact lanes")
+				}
+				g := w.group
+				admitted := 0
+				g.lookup = func(Value) (int, bool, error) {
+					id := admitted
+					admitted++
+					g.add(id)
+					if id == 0 {
+						a := g.restore(id)
+						a[2].floatSum.addNumber(7)
+						a[3].floatSum.addNumber(11)
+					}
+					return id, admitted < limit, nil
+				}
+				run := &hostFoldRun{bound: b.foldBound(plans, cols, keys, false)}
+				read, kept, err := w.fold(b, node, 0, n, nil, env, m, run)
+				if err != nil || read != limit || kept != limit || calls != 2 || run.fold != int64(limit*len(plans))*f.cost {
+					t.Fatalf("read=%d kept=%d calls=%d cost=%d err=%v", read, kept, calls, run.fold, err)
+				}
+				a := g.restore(0)
+				if a[2].floatSum.total != 7.25 || a[3].floatSum.total != 11.25 ||
+					a[4].cur.asF64() != 0.25 || a[5].cur.asF64() != 0.25 {
+					t.Fatal("independent transition histories were lost")
+				}
+				if g.restore(9)[0].count != 0 || g.restore(9)[1].count != 1 ||
+					g.restore(12)[0].count != 1 || g.restore(12)[1].count != 0 {
+					t.Fatal("group at a strict NULL position lost the wrong operand")
+				}
+				if limit == n {
+					if b.slots[2].member != nil || b.slots[2].lanes.out.Float64 != nil {
+						t.Fatal("a complete window copied a borrowed result")
+					}
+					continue
+				}
+				// All maps must be independent before the visitor starts.
+				b.row = read
+				for i, spec := range plans {
+					col := spec.operand.sargs[0].index
+					if v, ok, _, err := b.take(spec.operand); !ok || err != nil || v.asF64() != rows[read][col].asF64() {
+						t.Fatalf("spill result %d: got %v, used %t, err %v", i, v, ok, err)
+					}
+				}
+			}
+		})
+
 		// One comparison pass may feed two independent histories. Keep
 		// the prior zero's sign on a tie and let NaN beat the prior max.
 		calls = 0

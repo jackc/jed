@@ -9548,7 +9548,7 @@ def gen_host_fold(seed)
   # Both floating widths must agree on the partition, including signed
   # zero. Give each bucket a unique binary key with embedded zeros and
   # high bytes. Reversing its bytes must preserve the same partition.
-  stmt(out, "CREATE TABLE readings(id i32 PRIMARY KEY, c celsius, k kelvin, bucket i32, h hex8)")
+  stmt(out, "CREATE TABLE readings(id i32 PRIMARY KEY, c celsius, k kelvin, bucket i32, h hex8, d decimal, m money2)")
   domain = [nil, "-0", "0", "12.5", "-1.5", "0.5", "42"]
   readings = Array.new(256) do |i|
     value = domain.sample(random: rng)
@@ -9558,12 +9558,15 @@ def gen_host_fold(seed)
     tuples = batch.map do |i, value, bucket|
       v = value ? "'#{value}'" : "NULL"
       h = value ? format("'ff00%08x0080'", bucket) : "NULL"
-      "(#{i},#{v},#{v},#{bucket},#{h})"
+      # Vary the scale without changing the partition, including zero.
+      decimal = value ? format("%.*f", 1 + i % 2, value.to_f) : "NULL"
+      money = value ? "'#{decimal}'" : "NULL"
+      "(#{i},#{v},#{v},#{bucket},#{h},#{decimal},#{money})"
     end
     stmt(out, "INSERT INTO readings VALUES #{tuples.join(',')}")
   end
   sums = readings.group_by(&:last).values.map { |group| group.sum(&:first) }.sort.map(&:to_s)
-  %w[c k bucket h lane_flip(h)].each do |key|
+  %w[c k bucket h lane_flip(h) d m].each do |key|
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "I", "SELECT sum(id) FROM readings GROUP BY #{key} ORDER BY sum(id)", sums)
   end
@@ -9589,32 +9592,46 @@ def gen_host_fold(seed)
     stmt(out, "INSERT INTO ratios VALUES #{tuples.join(',')}")
   end
   kept = samples.select(&:last)
-  # Interleave two repeated calls with different compaction maps.
-  # Compare each result with ordinary SQL and row-wise FILTER evaluation.
-  first = kept.filter_map { |_, _, x, y, _| x.fdiv(y) if x && y }
-  second = kept.filter_map { |id, _, x, _, _| x.fdiv(other.call(id)) if x && other.call(id) }
-  expected = [first.size, second.size, first.sum, second.sum].map(&:to_s)
-  [["x::f64/y", "x::f64/z", ""], ["lane_ratio(x,y)", "lane_ratio(x,z)", ""],
-   ["lane_ratio(x,y)", "lane_ratio(x,z)", " FILTER (WHERE TRUE)"]].each do |a, b, filter|
-    aggs = %w[count sum].product([a, b]).map { |op, ratio| "#{op}(#{ratio})#{filter}" }
-    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
-    q(out, "IIRR", "SELECT #{aggs.join(',')} FROM ratios WHERE keep", expected)
-  end
   [nil, "k", "spaced"].each do |key|
     grouped = !key.nil?
     groups = kept.group_by { |r| r[1] if grouped }
+    # Interleave two repeated divisions with different compact positions.
+    # Create groups before skipping NULL inputs, including the empty group.
+    compact = []
+    direct = []
     answers = groups.keys.sort_by { |k| [k.nil? ? 1 : 0, k] }.flat_map do |k|
       inputs = groups[k].select { |_, _, x, y, _| x && y }
       ratios = inputs.map { |_, _, x, y, _| x.fdiv(y) }
+      second = groups[k].filter_map { |id, _, x, _, _| x.fdiv(other.call(id)) if x && other.call(id) }
       # (x / y) * y + x with exact intermediates.
       total = inputs.empty? ? nil : inputs.sum { |r| 2 * r[2] }
       sum = ratios.empty? ? nil : ratios.sum
+      group_key = key == "spaced" ? spaced.call(k) : k
+      compact << group_key if grouped
+      compact.concat([ratios.size, second.size, sum, second.empty? ? nil : second.sum])
       values = [ratios.size, sum, sum&.fdiv(ratios.size), *ratios.minmax, total]
-      values.unshift(key == "spaced" ? spaced.call(k) : k) if grouped
-      values.map { |v| v.nil? ? "NULL" : v.to_s }
+      values.unshift(group_key) if grouped
+      rendered = values.map { |v| v.nil? ? "NULL" : v.to_s }
+      direct.concat(rendered[0...-1]) if grouped
+      rendered
+    end
+    expected = compact.map { |v| v.nil? ? "NULL" : v.to_s }
+    [["x::f64/y", "x::f64/z", ""], ["lane_ratio(x,y)", "lane_ratio(x,z)", ""],
+     ["lane_ratio(x,y)", "lane_ratio(x,z)", " FILTER (WHERE TRUE)"]].each do |a, b, filter|
+      aggs = %w[count sum].product([a, b]).map { |op, ratio| "#{op}(#{ratio})#{filter}" }
+      sql = "SELECT #{key + ',' if grouped}#{aggs.join(',')} FROM ratios WHERE keep"
+      sql += " GROUP BY #{key} ORDER BY #{key}" if grouped
+      out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+      q(out, grouped ? "IIIRR" : "IIRR", sql, expected)
     end
     [["x::f64/y", ""], ["lane_ratio(x,y)", ""], ["x/y", " FILTER (WHERE TRUE)"]].each do |ratio, filter|
       aggs = %w[count sum avg min max].map { |op| "#{op}(#{ratio})#{filter}" }
+      # Run direct transitions alone as well as beside an expression
+      # which may require a different, row-ordered transition loop.
+      if grouped
+        out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+        q(out, "IIRRRR", "SELECT #{key},#{aggs.join(',')} FROM ratios WHERE keep GROUP BY #{key} ORDER BY #{key}", direct)
+      end
       aggs << "sum((#{ratio})*y+x::f64)#{filter}"
       sql = "SELECT #{key + ',' if grouped}#{aggs.join(',')} FROM ratios WHERE keep"
       sql += " GROUP BY #{key} ORDER BY #{key}" if grouped

@@ -162,6 +162,13 @@ end
 lanes["float_composed"] = ratios.map do |r|
   "k,count(#{r}),sum((#{r})*y+x::f64)::i64,max(#{r})::i64 FROM s GROUP BY k"
 end
+# Compare one compact lane, five consumers of that lane, and two
+# interleaved lanes whose strict NULLs omit different selected rows.
+lanes["float_group_single"] = ratios.map { |r| "k,sum(#{r})::i64 FROM s GROUP BY k" }
+lanes["float_group_nullable"] = lanes.fetch("ratio_group_stats")
+lanes["float_group_mixed"] = different.map do |a, b|
+  "k,count(#{a}),count(#{b}),sum(#{a})::i64,sum(#{b})::i64 FROM s WHERE k<47 GROUP BY k"
+end
 layout_queries = layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } }
 groups = families.merge(callbacks).merge(layout_queries).merge(lanes)
 cases = groups.flat_map do |family, variants|
@@ -182,7 +189,7 @@ cases = groups.flat_map do |family, variants|
     count = case family
     when "boolean" then 2
     when "selected_group" then 4
-    when "group_mixed", "group_nullable" then 47
+    when "group_mixed", "group_nullable", "float_group_mixed" then 47
     else sql.include?("GROUP BY") ? 64 : 1
     end
     {"name" => "kernel_#{family}_#{i}", "kind" => "query", "dataset" => "scratch",

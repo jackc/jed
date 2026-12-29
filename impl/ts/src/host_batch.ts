@@ -91,8 +91,8 @@ export type FoldLane = NonNullable<HostLaneScratch["numeric"]>;
 // we may no longer decline and retry a calculation in another representation.
 type IntegerRead = (m: Meter, at: ColumnAt, leaf?: PackedLeaf) => bigint | null;
 type WindowRead = (offset: number) => bigint | number | null;
-// Direct results need no expression reader. Their compact positions
-// remain specific to that call even when it shared its input gather.
+// Direct results need no expression reader. Only a proven identical
+// immutable result can share its lane and compact positions.
 export type OrderedInput = WindowRead | { lane: FoldLane; member: number[]; price: number };
 
 function integerValue(v: Value): bigint | null {
@@ -465,7 +465,8 @@ export function bindOrderedFold(
     if (callbacks && spec.operand.kind === "hostFunc") {
       const slot = callbacks.slots[next++];
       if (!slot || slot.node !== spec.operand) return;
-      reads.push({ lane: slot.lanes.numeric!, member: slot.member, price: slot.foldPrice });
+      const source = slot.sameResult ?? slot;
+      reads.push({ lane: source.lanes.numeric!, member: source.member, price: slot.foldPrice });
       continue;
     }
     const projection = callbacks?.floats?.get(spec.operand);
@@ -522,7 +523,6 @@ export function bindOrderedFold(
     decodeKeys,
     charges,
     fill: undefined,
-    pairs: undefined,
   };
 }
 
@@ -621,6 +621,7 @@ export class HostBatch {
   // One pass has a single leaf, start and selection. An interrupted
   // pass cannot donate pending inputs to the next one.
   private pass = 0;
+  private borrowedPositions = false;
   private readonly slots: Slot[];
   private readonly registry: HostFunctions;
   private arithmeticCost = 0n;
@@ -746,8 +747,11 @@ export class HostBatch {
           slot.base = first;
           slot.valid = end - first;
           slot.failure = null;
-          slot.member.length = slot.valid;
-          for (let j = 0; j < slot.valid; j++) slot.member[j] = owner.member[j]!;
+          // A successful direct reduction only reads the owner's
+          // positions. The row reader marks answers consumed, so give
+          // it independent maps only on a partial fill or handover.
+          slot.member.length = 0;
+          this.borrowedPositions = true;
           lane.answered = owner.lanes.numeric!.answered;
           lane.values = owner.snapshot;
           continue;
@@ -772,16 +776,16 @@ export class HostBatch {
       }
       return true;
     };
-    const pairs = repeated ? floatPairs(this.slots, specs) : undefined;
     if (key !== undefined || this.composed || this.floatPrograms) {
       const window = bindOrderedFold(specs, types, params, key, 0n, {
         slots: this.slots,
         charges: this.charges,
         floats: this.floatPrograms,
       });
-      return window && { ...window, fill, pairs };
+      return window && { ...window, fill };
     }
     if (specs.length !== this.slots.length) return;
+    const pairs = repeated ? floatPairs(this.slots, specs) : undefined;
     const lanes: FoldLane[] = [];
     let price = 0;
     for (const [i, slot] of this.slots.entries()) {
@@ -807,6 +811,15 @@ export class HostBatch {
     leaf?: PackedLeaf,
     selected?: FoldSelection,
   ): void {
+    if (this.borrowedPositions) {
+      for (const slot of this.slots) {
+        if (!slot.sameResult || !slot.valid || slot.member.length) continue;
+        const source = slot.sameResult.member;
+        slot.member.length = slot.valid;
+        for (let j = 0; j < slot.valid; j++) slot.member[j] = source[j]!;
+      }
+      this.borrowedPositions = false;
+    }
     this.row = i;
     this.pass++;
     for (const slot of this.slots) {
@@ -822,6 +835,7 @@ export class HostBatch {
 
   // Forget every chunk — the site's row indexes restart (a new read-ahead window).
   reset(): void {
+    this.borrowedPositions = false;
     for (const slot of this.slots) slot.valid = 0;
   }
 
@@ -911,7 +925,7 @@ export class HostBatch {
         if (!slot || slot.node !== node) return;
         return (i) => {
           this.charges!.pending += slot.foldPrice;
-          const pos = slot.member[i - slot.base]!;
+          const pos = (slot.sameResult ?? slot).member[i - slot.base]!;
           return pos < 0 ? null : (slot.lanes.numeric!.values![pos]! as number);
         };
       },

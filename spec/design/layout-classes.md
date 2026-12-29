@@ -581,6 +581,28 @@ Calls that only share arguments still own separate results. A common
 argument or a matching value in one window does not establish that
 their accumulators have identical histories.
 
+**Compact grouped inputs.** A grouped transition may read a checked
+callback lane directly. Match compact positions to resident groups
+through the original selected rows. Use consecutive positions only
+when every row in that range has a result. Honor each call's own
+strict NULLs. Admit a selected row's group even when every operand
+is NULL. Reuse a position map or traversal only for proven matching
+inputs. A successful immutable result can supply several transitions.
+Keep call and transition charges per occurrence, including strict
+NULL charges, at the same bounded checkpoints.
+
+Resolve group membership in input order. If admission stops the window,
+consume only the admitted prefix, leaving the original answers and
+positions available for the rest. A spill, error or incomplete batch
+must neither lose nor double-count an input. Keep scratch bounded by
+the window and the number of bound operands.
+
+For a single grouping column the type is fixed. An in-memory lookup
+may use its canonical decimal string or exact fixed-width byte body
+without tuple framing. Apply the same rule to a registered carrier.
+Keep NULL distinct, retain the original representative for output
+and spill, and charge the ordinary logical key.
+
 Stop a window before switching consumers, keeping any prefetched
 answers available to the remaining input. Never reevaluate an already
 consumed operand.

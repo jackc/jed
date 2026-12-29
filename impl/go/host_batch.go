@@ -215,6 +215,12 @@ func (b *hostBatch) setRow(i int, rows []storedRow, end int, env *evalEnv, meter
 // One of rows and leaf supplies the arguments. A direct fold already
 // holds the leaf and does not need to construct a row buffer.
 func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env *evalEnv, meter *costMeter) {
+	b.prefetchInput(i, rows, leaf, end, env, meter, false)
+}
+
+// A whole window can borrow an earlier result until it either completes
+// or gives the remaining rows to the ordinary visitor.
+func (b *hostBatch) prefetchInput(i int, rows []storedRow, leaf *pnode, end int, env *evalEnv, meter *costMeter, borrow bool) {
 	b.row = i
 	var filter *typedScan
 	if b.filter != nil && b.filter.bound {
@@ -227,8 +233,29 @@ func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env 
 		if slot.needsInput(i) {
 			headroom, metered := meter.headroom()
 			slot.prefetch(i, rows, leaf, end, env, &b.scratch, meter, headroom, metered, filter)
+			if !borrow && slot.origin != nil && slot.origin != slot {
+				slot.copyPackedResult(slot.origin)
+			}
 		}
 	}
+}
+
+// The visitor consumes positions independently and may refill a source
+// before a sibling. Detach before handing it any part of this window.
+func (b *hostBatch) detachResults() {
+	for i := range b.slots {
+		s := &b.slots[i]
+		if s.origin != nil && s.origin != s {
+			s.copyPackedResult(s.origin)
+		}
+	}
+}
+
+func (s *hostBatchSlot) windowResult() *hostBatchSlot {
+	if s.origin != nil {
+		return s.origin
+	}
+	return s
 }
 
 func (slot *hostBatchSlot) needsInput(i int) bool {
@@ -332,7 +359,8 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 	}
 	slot.base = start
 	if src := slot.repeated; src != nil && src.origin != nil && src.valid == n {
-		slot.copyPackedResult(src)
+		slot.origin, slot.err = src, nil
+		slot.valid, slot.answered, slot.strictPacked = src.valid, src.answered, src.strictPacked
 		return
 	}
 	// A sibling can have a different declared cost. Accept its gather

@@ -825,6 +825,18 @@ test("floating folds consume ordered compact lanes without boxing extrema or com
       const sql = `SELECT count(${lhs}+y/(y-y)) FROM trap`;
       assert.equal(errOf(() => oneVal(s, sql))?.code(), "22012");
     }
+    // Revisit ordinals 0 and 256 in alternating positions. They must
+    // flush each other's scratch slot without changing either history.
+    s.execute("UPDATE t SET k=CASE WHEN id<=257 THEN id-1 ELSE (id%2)*256 END");
+    const stats = (x: string) =>
+      `SELECT k,count(${x}),sum(${x}),avg(${x}),min(${x}),max(${x}) FROM t GROUP BY k ORDER BY k`;
+    evaluations = 0;
+    const collision = s.query(stats("host_ratio(x,y)"), []);
+    const actual = [...collision];
+    collision.close();
+    assert.equal(collision.stats.paths.find((p) => p.path === "group/typed")?.rows, 516n);
+    assert.deepEqual(actual, rowsOf(s, stats("x::f64/y")));
+    assert.equal(evaluations, 296);
   } finally {
     s.close();
     db.close();
@@ -835,6 +847,18 @@ test("ordered reductions keep compact positions across groups and spill handover
   const calls: number[] = [];
   const builder = Environment.builder();
   builder.registerFunction(twiceLane(calls, null));
+  builder.registerFunction({
+    name: "float_id",
+    argTypes: ["f64"],
+    result: "f64",
+    cost: 2n,
+    volatility: "immutable",
+    laneKernel: (_ctx, args, out) => {
+      const values = args[0] as Float64Array;
+      calls.push(values.length);
+      (out as Float64Array).set(values);
+    },
+  });
   const dir = mkdtempSync(join(tmpdir(), "jed-lane-groups-"));
   const db = createDatabase(join(dir, "test.jed"), {
     environment: builder.build(),
@@ -886,7 +910,30 @@ test("ordered reductions keep compact positions across groups and spill handover
     assert.deepEqual(observe(), resident);
     assert.ok(take.mock.calls.length > 0);
     s.setLifetimeMaxCost(1_000_000n);
+    // All 20 rows fit one packed window. The first result skips the
+    // entire k=0 group. The second has different holes. Neither may
+    // be evaluated again when the first admitted row triggers spill.
+    s.execute("CREATE TABLE f(id i32 PRIMARY KEY,k i32,x f64,y f64,keep bool)");
+    s.execute(
+      "INSERT INTO f SELECT g,g%3,CASE WHEN g%3<>0 THEN g::f64 END,CASE WHEN g%5<>0 THEN g::f64 END,g%4<>0 FROM generate_series(1,20) g",
+    );
+    const observeFloats = (typedRows: bigint) => {
+      calls.length = 0;
+      const rows = s.query(
+        "SELECT k,count(float_id(x)),max(float_id(y)),sum(float_id(x)),avg(float_id(x)),min(float_id(y)) FROM f WHERE keep GROUP BY k ORDER BY k",
+        [],
+      );
+      const values = [...rows];
+      rows.close();
+      assert.deepEqual(calls, [10, 12]);
+      assert.equal(rows.stats.paths.find((p) => p.path === "group/typed")?.rows, typedRows);
+      assert.equal(values[0]![1]!.kind, "int");
+      assert.equal(show(values[0]![1]!), "0");
+      return { values, cost: rows.cost };
+    };
+    const floating = observeFloats(20n);
     s.setWorkMem(1);
+    assert.deepEqual(observeFloats(1n), floating);
     assert.deepEqual(observe(), resident);
     assert.ok(take.mock.calls.length > 0);
     s.setMaxCost(500n);
