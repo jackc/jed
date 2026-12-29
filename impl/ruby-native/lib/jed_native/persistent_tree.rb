@@ -59,11 +59,12 @@ module JedNative
     # A leaf's measure moves to the leaf that replaces it.
     def take_measure(node) = node.is_a?(Hash) ? node.delete(:measure) : node.take_measure
 
-    # The leaf after `before` gave way to `after` (either may be nil), with its measure kept current.
-    def edited_leaf(node, keys, records, before, after)
+    # The leaf after each change's old record gave way to its new one (either may be nil), with its
+    # measure kept current.
+    def edited_leaf(node, keys, records, changes)
       leaf = { keys: keys, recs: records, children: [] }
       measure = take_measure(node)
-      leaf[:measure] = measure if measure&.replace(self, before, after)
+      leaf[:measure] = measure if measure && changes.all? { |before, after| measure.replace(self, before, after) }
       leaf
     end
 
@@ -103,7 +104,7 @@ module JedNative
           keys.insert(index, key)
           records.insert(index, record)
         end
-        return split_node(edited_leaf(node, keys, records, replaced, record), capacity, index)
+        return split_node(edited_leaf(node, keys, records, [[replaced, record]]), capacity, index)
       end
       index = node[:keys].bsearch_index { |item| (item <=> key) > 0 } || node[:keys].length
       result = put_tree_key(node[:children][index], key, record, capacity)
@@ -161,6 +162,96 @@ module JedNative
       node[:keys].empty? && node[:children].empty?
     end
 
+    def empty_leaf = { keys: [], recs: [], children: [] }
+
+    def leaf_without(node, slot, count)
+      keys, records = node[:keys].dup, node[:recs].dup
+      keys.slice!(slot, count)
+      removed = records.slice!(slot, count)
+      edited_leaf(node, keys, records, removed.map { |record| [record, nil] })
+    end
+
+    def extend_delete_run(keys, slot, run)
+      return if keys.length < TreeWriter::RUN_MIN_LEAF
+      wanted, start = run.keys, run.start
+      limit = [TreeWriter::RUN_MAX, wanted.length - start, keys.length - slot].min
+      run.count += 1 while run.count < limit && keys[slot + run.count] == wanted[start + run.count]
+    end
+
+    # Take the longest prefix of the remaining edits that this leaf can make in place: a replacement
+    # stays between the leaf's first and last keys, and only a lone one may grow (gin.md §5.2).
+    def plan_key_edits(node, slot, run, capacity)
+      keys = node[:keys]
+      last = keys.length - 1
+      lone = run.edits.length - run.start == 1
+      index = run.start
+      while index < run.edits.length
+        old, new = run.edits[index]
+        if index > run.start
+          break if slot == last
+          slot = keys[slot + 1] == old ? slot + 1 : leaf_slot(keys, old)
+          break unless slot
+        end
+        if new
+          break if slot.zero? && new < keys[0] || slot == last && new > keys[last]
+          growth = new.bytesize - old.bytesize
+          break if growth.positive? && !(lone && leaf_fits?(node, capacity - growth))
+        else
+          run.removed += 1
+        end
+        run.slots << slot
+        index += 1
+      end
+      run.used = index - run.start
+      run.used.positive?
+    end
+
+    def edit_leaf_keys(node, run)
+      keys, records = node[:keys].dup, node[:recs].dup
+      changes = run.slots.each_with_index.map do |slot, offset|
+        new = run.edits[run.start + offset][1]
+        change = [records[slot], new && index_record(new, run.gin)]
+        keys[slot], records[slot] = new, change[1]
+        change
+      end
+      if run.removed.positive?
+        keys.compact!
+        records.compact!
+      end
+      edited_leaf(node, keys, records, changes)
+    end
+
+    # The first key in [lower, upper) and the last key in it; an upper of nil has no end.
+    def first_tree_key(node, lower, upper)
+      return nil unless node
+      keys = node[:keys]
+      if node[:children].empty?
+        slot = keys.bsearch_index { |item| item >= lower }
+        return slot && (upper.nil? || keys[slot] < upper) ? keys[slot] : nil
+      end
+      last = upper ? keys.bsearch_index { |item| item >= upper } || keys.length : keys.length
+      (child_slot(node, lower)..last).each do |index|
+        key = first_tree_key(node[:children][index], lower, upper)
+        return key if key
+      end
+      nil
+    end
+
+    def last_tree_key(node, lower, upper)
+      return nil unless node
+      keys = node[:keys]
+      if node[:children].empty?
+        slot = (keys.bsearch_index { |item| item >= upper } || keys.length) - 1
+        return slot >= 0 && keys[slot] >= lower ? keys[slot] : nil
+      end
+      last = keys.bsearch_index { |item| item >= upper } || keys.length
+      last.downto(child_slot(node, lower)) do |index|
+        key = last_tree_key(node[:children][index], lower, upper)
+        return key if key
+      end
+      nil
+    end
+
     def delete_tree_key(root, key, capacity)
       return nil unless root
       node = delete_tree_path(root, key, capacity)
@@ -168,22 +259,39 @@ module JedNative
       node[:children].empty? && node[:keys].empty? ? nil : node
     end
 
-    def delete_tree_path(node, key, capacity)
+    def leaf_slot(keys, key)
+      slot = keys.bsearch_index { |item| (item <=> key) >= 0 }
+      slot if slot && keys[slot] == key
+    end
+
+    def child_slot(node, key) = node[:keys].bsearch_index { |item| (item <=> key) > 0 } || node[:keys].length
+
+    # The tree without `key`, unbalanced at the root; the same node when the key is absent. A `run`
+    # (TreeWriter::DeleteRun, IndexWriter::KeyEdits) may widen the edit within the key's leaf.
+    def delete_tree_path(node, key, capacity, run = nil)
       if node[:children].empty?
-        index = node[:keys].bsearch_index { |item| (item <=> key) >= 0 }
-        return node unless index && node[:keys][index] == key
-        keys, records = node[:keys].dup, node[:recs].dup
-        keys.delete_at(index)
-        removed = records.delete_at(index)
-        return edited_leaf(node, keys, records, removed, nil)
+        keys = node[:keys]
+        slot = leaf_slot(keys, key)
+        return node unless slot
+        if run&.edits
+          return node unless plan_key_edits(node, slot, run, capacity)
+          return empty_leaf if run.removed == keys.length
+          return edit_leaf_keys(node, run)
+        end
+        extend_delete_run(keys, slot, run) if run
+        count = run ? run.count : 1
+        return empty_leaf if count > 1 && count == keys.length
+        return leaf_without(node, slot, count)
       end
-      index = node[:keys].bsearch_index { |item| (item <=> key) > 0 } || node[:keys].length
-      child = delete_tree_path(node[:children][index], key, capacity)
+      index = child_slot(node, key)
+      child = delete_tree_path(node[:children][index], key, capacity, run)
       return node if child.equal?(node[:children][index])
       children = node[:children].dup
       children[index] = child
       keys = node[:keys].dup
-      if children.length > 1 && !child[:children].empty? && empty_unary_tree?(child)
+      # format.md *Delete*: an edit of one record that empties a leaf merges it as before; one that
+      # took a run unlinks it.
+      if children.length > 1 && (run&.bulk? || !child[:children].empty?) && empty_unary_tree?(child)
         children.delete_at(index)
         keys.delete_at([index, keys.length - 1].min)
         return { keys: keys, recs: [], children: children }

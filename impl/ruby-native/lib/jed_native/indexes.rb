@@ -119,14 +119,18 @@ module JedNative
           row_positions[row.object_id] = index
           scan_units[index] = plan.units if plan.units
         end
-        tree = if stored[:storage_tree_profile] && imported
+        tree = if stored[:rows].empty?
+          nil
+        elsif stored[:storage_tree_profile] && imported
           codec.tree_from_profile(stored[:storage_tree_profile], entries.map { |key, index| [key, plans.by_row[stored[:rows][index]].record] })
         else
           # Scans use sorted storage keys, but page splits follow the
           # writer's row order, as they do for paged inserts.
           fresh.sort_by!(&:key) if ordinals.empty?
           pairs = fresh.map { |plan| [plan.key, plan.record] }
-          if known
+          if (staged = @staged_tables&.[](name))
+            staged.primary
+          elsif known
             replaced = {}
             known.by_row.each { |row, plan| replaced[plan.key] = plan.record unless plans.by_row[row].equal?(plan) }
             codec.edit_tree(stored[:native_primary_tree], replaced, pairs, cap)
@@ -497,62 +501,29 @@ module JedNative
             end
             row_terms[row_keys.fetch(row.object_id)] = terms.sort
           end
-          packed_runs = {}
           postings.each do |term, ordinals|
             ordinals.sort_by! { |ordinal| row_keys.fetch(table[:rows][ordinal].object_id) }
             keys = ordinals.map { |ordinal| row_keys.fetch(table[:rows][ordinal].object_id) }
-            packed_runs[term] = codec.gin_pack_runs(term, keys)
-            packed_runs[term].each { |key| entries << [key.freeze, nil].freeze }
+            codec.gin_pack_runs(term, keys).each { |key| entries << [key.freeze, nil].freeze }
             ordinals.freeze
           end
           entries.sort_by!(&:first)
           imported = definition[:storage_tree_profile] if !fresh && table[:storage_tree_rows].equal?(table[:rows])
-          previous_metadata = table[:native_auxiliary_indexes]&.[](definition[:name]) unless fresh
-          if previous_metadata && previous_metadata[:row_terms]
-            tree = previous_metadata[:physical_tree]
-            runs = previous_metadata[:runs].transform_values(&:dup)
-            old = previous_metadata[:row_terms]
-            capacity = storage_capacity(table)
-            old.sort_by(&:first).each do |key, terms|
-              (terms - (row_terms[key] || [])).each do |term|
-                tree = codec.gin_edit_posting(tree, runs[term] ||= [], term, key, false, capacity)
-              end
-            end
-            row_terms.each do |key, terms|
-              (terms - (old[key] || [])).each do |term|
-                tree = codec.gin_edit_posting(tree, runs[term] ||= [], term, key, true, capacity)
-              end
-            end
-            entries = runs.values.flatten.sort.map { |key| [key, nil] }
+          previous = table[:native_auxiliary_indexes]&.[](definition[:name]) unless fresh
+          staged = @staged_tables&.[](table[:name]) unless fresh
+          if previous && previous[:row_terms] && (staged || previous[:row_terms] == row_terms)
+            tree = staged ? staged.index_root(definition[:name], previous) : previous[:physical_tree]
+            entries = []
+            each_tree_key(tree) { |key| entries << [key, nil] }
             profile = compact_tree_profile(tree).merge(physical_tree: tree)
           else
             profile = secondary_tree_profile(codec, entries, table, imported: imported, gin: true)
             if imported
               entries = []
-              walk = lambda do |node|
-                next unless node
-                if node[:children].empty?
-                  entries.concat(node[:keys].map { |key| [key, nil] })
-                else
-                  node[:children].each { |child| walk.call(child) }
-                end
-              end
-              walk.call(profile[:tree])
-            end
-            runs = packed_runs
-            if imported
-              runs = postings.keys.to_h { |term| [term, []] }
-              terms = runs.keys.sort
-              entries.each do |key, _|
-                after = terms.bsearch_index { |term| term > key } || terms.length
-                term = terms[after - 1] if after.positive?
-                raise Error.new('XX001', 'GIN run has an unknown term') unless term && key.start_with?(term)
-                runs[term] << key
-              end
+              each_tree_key(profile[:tree]) { |key| entries << [key, nil] }
             end
           end
-          details.merge!(profile, entries: entries.freeze, postings: postings.freeze, row_terms: row_terms.freeze,
-                         runs: runs.transform_values(&:freeze).freeze)
+          details.merge!(profile, entries: entries.freeze, postings: postings.freeze, row_terms: row_terms.freeze)
         else
           shape = { columns: table[:columns] }
           ops = codec.gist_opclasses_for(shape, cols: gist_key_descriptors(details), opclass_deps: gist_bindings(definition, details[:types]))
@@ -561,7 +532,7 @@ module JedNative
             entries << [bound, row_keys.fetch(row.object_id)] if bound
           end
           prior = !fresh && table.dig(:native_auxiliary_indexes, definition[:name])
-          tree = if prior && (edited = @staged_gist&.[](prior))
+          tree = if prior && (edited = @staged_tables&.dig(table[:name])&.indexes&.[](definition[:name]))
             edited[:tree]
           elsif prior && prior[:definition] == definition && prior[:entries] == entries
             # A metadata refresh (including after rollback) preserves the
@@ -630,6 +601,12 @@ module JedNative
         end }
     end
 
+    # The tree of an ordered index after a statement's edits, or nil when none were staged.
+    def staged_index_tree(table, name)
+      staged = @staged_tables&.[](table[:name]) or return nil
+      staged.index_root(name, table[:native_secondary_metadata].fetch(name))
+    end
+
     def secondary_tree_profile(codec, entries, table = nil, previous: nil, imported: nil, gin: false)
       pairs = entries.map do |key, _|
         [key, codec.index_record(key, gin)]
@@ -678,8 +655,12 @@ module JedNative
         end
         indexes[index[:name]] = entries.sort_by(&:first).freeze
         imported = index[:storage_tree_profile] if !fresh && table[:storage_tree_rows].equal?(table[:rows])
-        previous = table[:native_secondary_metadata]&.dig(index[:name], :physical_tree) unless fresh
-        profile = secondary_tree_profile(codec, indexes[index[:name]], table, previous: previous, imported: imported)
+        profile = if !fresh && (tree = staged_index_tree(table, index[:name]))
+          compact_tree_profile(tree).merge(physical_tree: tree)
+        else
+          previous = table[:native_secondary_metadata]&.dig(index[:name], :physical_tree) unless fresh
+          secondary_tree_profile(codec, indexes[index[:name]], table, previous: previous, imported: imported)
+        end
         details.merge!(profile)
         details.freeze
       end

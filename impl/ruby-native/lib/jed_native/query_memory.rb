@@ -44,10 +44,8 @@ module JedNative
       @query_memory = QueryMemoryAccount.new(@max_query_memory_bytes, @query_memory_pending) if @max_query_memory_bytes.positive?
       @query_memory_contexts = [] if @query_memory
       @query_memory_aggregate_owner = nil
-      @staged_gist = {}.compare_by_identity
       super
     ensure
-      @staged_gist = nil
       @query_memory_peak = @query_memory&.peak || 0
       @query_memory = nil
       @query_memory_contexts = nil
@@ -98,11 +96,15 @@ module JedNative
     # (cost.md §2 "Calibration"): after validation and before RETURNING, except
     # that a DELETE projects RETURNING first.
     def project_mutation(statement, table, operation, changes, scope, expressions, columns, rows_paid: false, &returning)
-      written = query_memory_written_records(table, changes)
+      written = written_rows(table, changes)
       charge_row_writes(changes, written, rows_paid: rows_paid) unless operation == :delete
       result = super(statement, table, operation, changes, scope, expressions, columns, &returning)
       charge_row_writes(changes, written) if operation == :delete
-      query_memory_stage_changes(table, written)
+      if operation == :insert
+        operation = :insert_batch if rows_paid
+        operation = :upsert if statement[:on_conflict]
+      end
+      stage_table_writes(table, written, operation)
       result
     end
 
@@ -119,9 +121,9 @@ module JedNative
       if !existed && stored && !stored[:rows].empty?
         empty = stored.merge(rows: [], rowids: [], next_rowid: 1)
         changes = stored[:rows].map { |row| [nil, row] }
-        written = query_memory_written_records(empty, changes)
+        written = written_rows(empty, changes)
         charge_row_writes(changes, written)
-        query_memory_stage_changes(empty, written)
+        stage_table_writes(empty, written, :insert)
       end
       result
     end
@@ -141,18 +143,17 @@ module JedNative
         %i[add_column drop_column set_type drop_primary_key].include?(action[:kind]) || action[:kind] == :add_constraint && action.dig(:constraint, :kind) == :primary_key
       end
       if rewrite
-        codec = statistics_codec
-        original[:rows].each_with_index do |row, index|
+        query_memory_release_records { |key| key[0] == original[:name] || key[0] == name }
+        written = written_rows(stored.merge(rows: [], rowids: [], next_rowid: 0), stored[:rows].map { |row| [nil, row] })
+        written.each_with_index do |write, index|
+          charge_checked(write.compress_units * CostSchedule::VALUE_COMPRESS) if write.compress_units.positive?
           next if stored[:temporary]
-          query_memory_replace_records(original[:name], query_memory_storage_records(original, row, original[:rowids][index], codec).first, {})
+          key = stored[:constraints].any? { |constraint| constraint[:kind] == :primary_key } ? write.new_key : stored[:rowids][index]
+          stage_record([name, :primary, key], write.stored_bytes)
         end
-        stored[:rows].each_with_index do |row, index|
-          records, units = query_memory_storage_records(stored, row, stored[:rowids][index], codec)
-          charge_checked(units * CostSchedule::VALUE_COMPRESS) if units.positive?
-          query_memory_replace_records(name, {}, records) unless stored[:temporary]
-        end
+        stage_built_indexes(name, catalog_indexes(stored).map { |index| index[:name] }) unless stored[:temporary]
       else
-        query_memory_stage_new_indexes(original, stored) unless stored[:temporary]
+        stage_added_indexes(original, stored)
       end
       query_memory_check_pending
       result
@@ -162,7 +163,7 @@ module JedNative
       original = @tables[statement[:table]]
       result = super
       stored = @tables[statement[:table]]
-      query_memory_stage_new_indexes(original, stored) if original && stored && !stored[:temporary]
+      stage_added_indexes(original, stored) if original && stored
       query_memory_check_pending
       result
     end
@@ -174,11 +175,7 @@ module JedNative
         stored = @tables[name]
         next unless stored
         removed = catalog_indexes(original).map { |index| index[:name] } - catalog_indexes(stored).map { |index| index[:name] }
-        @query_memory_versions.delete_if do |key, bytes|
-          dropped = key[0] == name && key[1] == :index && removed.include?(key[2])
-          @query_memory_pending -= bytes if dropped
-          dropped
-        end
+        query_memory_release_records { |key| key[0] == name && key[1] == :index && removed.include?(key[2]) }
       end
       query_memory_check_pending
       result
@@ -451,61 +448,6 @@ module JedNative
       end
     end
 
-    WrittenRow = Struct.new(:before, :after, :rowid, :removed, :added, :compress_units)
-
-    # The storage records each change of a statement removes and adds, and the
-    # compression attempts of the row it writes.
-    def query_memory_written_records(table, changes)
-      return [] if changes.empty?
-      codec = statistics_codec
-      paged = table[:rows].is_a?(PagedRows) || table[:rows].is_a?(PendingRows)
-      primary = table[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
-      positions = table[:rows].each_with_index.to_h { |row, index| [row.object_id, index] } unless paged || changes.none?(&:first)
-      next_id = table[:next_rowid]
-      changes.map do |before, after|
-        rowid = if !before
-          next_id
-        elsif table[:rows].is_a?(PendingRows)
-          table[:rows].rowid_for(before)
-        elsif paged && before.respond_to?(:storage_key)
-          primary ? 0 : codec.decode_int(8, before.storage_key)
-        else
-          table[:rowids][positions.fetch(before.object_id)]
-        end
-        next_id += 1 unless before
-        removed = before && !@query_memory_versions.empty? ? query_memory_storage_records(table, before, rowid, codec).first : {}
-        added, units = after ? query_memory_storage_records(table, after, rowid, codec) : [{}, 0]
-        WrittenRow.new(before, after, rowid, removed, added, units)
-      end
-    end
-
-    def query_memory_stage_changes(table, written)
-      return if written.empty?
-      # Edit before charging the new pending version. Resident and paged
-      # stores use the same DML order and statement-private roots.
-      gist = (table[:native_auxiliary_indexes] || {}).values.select { |index| index[:kind] == 'gist' }
-      unless gist.empty?
-        codec = statistics_codec
-        edits = written.map do |write|
-          old_key = write.before && query_memory_storage_key(table, write.before, write.rowid, codec)
-          new_key = write.after && query_memory_storage_key(table, write.after, write.rowid, codec)
-          [write.before, write.after, old_key, new_key]
-        end
-        gist.each do |metadata|
-          previous = @staged_gist.fetch(metadata, metadata)
-          @staged_gist[metadata] = pending_gist_tree(table, metadata.merge(tree: previous[:tree]), edits, codec)
-        end
-      end
-      return if table[:temporary]
-      removed, added = {}, {}
-      written.each do |write|
-        removed.merge!(write.removed)
-        added.merge!(write.added)
-      end
-      query_memory_replace_records(table[:name], removed, added)
-      query_memory_check_pending
-    end
-
     def query_memory_check_pending
       if @query_memory
         @query_memory.pending = @query_memory_pending
@@ -513,100 +455,23 @@ module JedNative
       end
     end
 
-    def query_memory_replace_records(name, previous, current)
-      previous.each_key { |key| @query_memory_pending -= @query_memory_versions.delete([name, *key]) || 0 }
-      current.each do |key, bytes|
-        @query_memory_pending += bytes
-        @query_memory_versions[[name, *key]] = bytes if @query_memory
+    def query_memory_release_records
+      @query_memory_versions.delete_if do |key, bytes|
+        released = yield key
+        @query_memory_pending -= bytes if released
+        released
       end
     end
 
     def query_memory_forget_tables(names)
-      @query_memory_versions.delete_if do |key, bytes|
-        removed = names.include?(key[0])
-        @query_memory_pending -= bytes if removed
-        removed
-      end
+      query_memory_release_records { |key| names.include?(key[0]) }
       query_memory_check_pending
-    end
-
-    def query_memory_stage_new_indexes(original, stored)
-      existing = catalog_indexes(original).map { |index| index[:name] }
-      definitions = catalog_indexes(stored).reject { |index| existing.include?(index[:name]) }
-      return if definitions.empty?
-      codec = statistics_codec
-      gist, others = definitions.partition { |index| index[:method] == 'gist' }
-      # Q3 measures encoded leaf entries, not the routing structure. Resolve
-      # each definition once and avoid building a singleton GiST per row.
-      cost, lifetime, maximum, lifetime_maximum = @cost, @session_cost.total, @max_cost, @lifetime_max_cost
-      @max_cost = @lifetime_max_cost = 0
-      gist = gist.map do |index|
-        details = secondary_metadata(stored, index)
-        operations = codec.gist_opclasses_for(stored, cols: gist_key_descriptors(details), opclass_deps: gist_bindings(index, details[:types]))
-        [index[:name], details, operations]
-      end
-      stored[:rows].each_with_index do |row, ordinal|
-        records = others.empty? ? {} : query_memory_index_records(stored.merge(rows: [row], rowids: [stored[:rowids][ordinal]]), codec, others)
-        unless gist.empty?
-          key = row.respond_to?(:storage_key) ? row.storage_key : query_memory_storage_key(stored, row, stored[:rowids][ordinal], codec)
-          gist.each do |name, details, operations|
-            bound = gist_row_bound(codec, operations, details, row)
-            next unless bound
-            encoded = codec.gist_encode_bound(operations, bound)
-            records[[:index, name, encoded + key]] = 4 + encoded.bytesize + key.bytesize
-          end
-        end
-        query_memory_replace_records(stored[:name], {}, records)
-      end
-    ensure
-      @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum if defined?(cost) && cost
     end
 
     def query_memory_storage_key(table, row, rowid, codec)
       statistics_storage_rows(table.merge(rows: [row], rowids: [rowid]), codec).first.first
     end
 
-    # The records one stored row makes, with the compression attempts of its plan.
-    def query_memory_storage_records(table, row, rowid, codec)
-      key = query_memory_storage_key(table, row, rowid, codec)
-      values, forms, compressed, bytes, units = storage_record_plan(table, key, row, codec, storage_capacity(table))
-      forms.each_with_index do |form, index|
-        if form == :external
-          value = values[index]
-          bytes += value.is_a?(StoredValue) ? value.payload_length : codec.value_payload(table[:columns][index][:type], value).bytesize
-        end
-        bytes += compressed[index].bytesize if form == :external_comp
-      end
-      records = { [:primary, key] => bytes }
-      records.merge!(query_memory_index_records(table.merge(rows: [row], rowids: [rowid]), codec)) if table[:indexes].any? || table[:constraints].any? { |constraint| %i[unique exclude].include?(constraint[:kind]) }
-      [records, units]
-    end
-
-    def query_memory_index_records(table, codec, definitions = nil)
-      definitions ||= catalog_indexes(table)
-      records = {}
-      btrees, auxiliary = definitions.partition { |definition| !definition[:method] || definition[:method] == 'btree' }
-      # This table contains only staged versions. Q3 needs their entry bytes;
-      # applying them as a replacement for the committed index would walk and
-      # delete every unchanged key merely to size one row.
-      _, indexes = build_secondary_indexes(table, codec, btrees, fresh: true)
-      indexes.each do |name, entries|
-        entries.each { |key, _| records[[:index, name, key]] = key.bytesize }
-      end
-      unless auxiliary.empty?
-        build_auxiliary_indexes(table, codec, auxiliary, fresh: true).each do |name, details|
-          if details[:kind] == 'gin'
-            details[:entries].each { |key, _| records[[:index, name, key]] = key.bytesize }
-          else
-            details[:entries].each do |bound, key|
-              encoded = codec.gist_encode_bound(details[:opclasses], bound)
-              records[[:index, name, encoded + key]] = 4 + encoded.bytesize + key.bytesize
-            end
-          end
-        end
-      end
-      records
-    end
   end
   Engine.prepend(QueryMemory)
 end

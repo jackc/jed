@@ -1,14 +1,21 @@
 # frozen_string_literal: true
 
+require_relative 'tree_writer'
+
 module JedNative
   # GIN posting runs (spec/design/gin.md §4.5). A term's ascending storage keys are cut into runs, each
   # one record key: term ‖ last key ‖ body ‖ u16 trailer. The trailer's high bit selects the gap codec.
   module GinRuns
     GIN_RUN_MAX_BYTES = 64
     GIN_GAP_FLAG = 0x8000
-    # Batched maintenance (gin.md §5.1): the smallest window that is sorted, and the largest window.
-    GIN_BATCH_MIN = 64
-    GIN_EDIT_WINDOW = 1024
+
+    # The least byte string after every string that starts with `term`, or nil.
+    def self.successor(term)
+      length = term.bytesize
+      length -= 1 while length.positive? && term.getbyte(length - 1) == 0xFF
+      return nil if length.zero?
+      term.byteslice(0, length - 1) << (term.getbyte(length - 1) + 1)
+    end
 
     def gin_corrupt = Error.new('XX001', 'a GIN posting run is malformed')
 
@@ -182,42 +189,158 @@ module JedNative
     # compressed body alone leaves in place.
     def gin_separator(run) = run.byteslice(0, gin_run_header(run)[0])
 
-    def gin_edit_posting(tree, runs, term, key, insert, capacity)
-      position = runs.bsearch_index { |run| run >= term + key }
-      old = position && runs[position]
-      if old
-        keys = gin_decode_run(term, old)
-        slot = keys.bsearch_index { |item| item >= key } || keys.length
-        return tree if (keys[slot] == key) == insert
-        insert ? keys.insert(slot, key) : keys.delete_at(slot)
-        replacements = keys.empty? ? [] : gin_split_runs(term, keys)
-      elsif insert
-        position = runs.length
-        if runs.last
-          keys = gin_decode_run(term, runs.last) + [key]
-          grown = gin_encode_run(term, keys)
-          if grown.bytesize <= GIN_RUN_MAX_BYTES
-            old = runs.last
-            position -= 1
-            replacements = [grown]
-          end
+  end
+
+  # A GIN index's posting edits (gin.md §5). An entry is [term ‖ storage key, bytes of the term].
+  class GinWriter < IndexWriter
+    # Smallest list that is sorted, and the longest one sorted at once: compatibility pins of gin.md §5.1.
+    BATCH_MIN = 64
+    WINDOW = 1024
+
+    def initialize(codec, root, capacity, **hooks)
+      super(codec, root, capacity, gin: true, **hooks)
+    end
+
+    # One posting, in the order the statement met it. False when the posting is already there.
+    def insert_posting(term, key)
+      upper = GinRuns.successor(term)
+      run = @codec.first_tree_key(@root, term + key, upper)
+      return insert_in_run(term, key, run) if run
+      if (previous = @codec.last_tree_key(@root, term, term + key))
+        grown = @codec.gin_encode_run(term, @codec.gin_decode_run(term, previous) << key)
+        if grown.bytesize <= GinRuns::GIN_RUN_MAX_BYTES
+          replace_run(previous, [grown])
+          return true
         end
-        replacements ||= [gin_encode_run(term, [key])]
-      else
-        return tree
       end
-      tree = delete_tree_key(tree, old, capacity) if old
-      runs[position, old ? 1 : 0] = replacements
-      replacements.each do |encoded|
-        record = index_record(encoded, true)
-        if tree
-          result = put_tree_key(tree, encoded, record, capacity)
-          tree = grow_root(result, capacity)
+      add_absent(@codec.gin_encode_run(term, [key]))
+    end
+
+    def remove_posting(term, key)
+      run = @codec.first_tree_key(@root, term + key, GinRuns.successor(term)) or return false
+      keys = @codec.gin_decode_run(term, run)
+      slot = @codec.leaf_slot(keys, key) or return false
+      keys.delete_at(slot)
+      replace_run(run, keys.empty? ? [] : @codec.gin_split_runs(term, keys))
+      true
+    end
+
+    def insert_entry(entry) = insert_posting(entry[0].byteslice(0, entry[1]), entry[0].byteslice(entry[1]..))
+    def remove_entry(entry) = remove_posting(entry[0].byteslice(0, entry[1]), entry[0].byteslice(entry[1]..))
+
+    # A statement's whole list, window by window (gin.md §5.1). False when an insertion met its posting.
+    def insert_entries(entries)
+      entries.each_slice(WINDOW) do |window|
+        checkpoint
+        if window.length < BATCH_MIN
+          window.each { |entry| return false unless insert_entry(entry) }
         else
-          tree = { keys: [encoded], recs: [record], children: [] }
+          each_term(window) { |term, keys| return false unless add_postings(term, keys) }
         end
       end
-      tree
+      true
+    end
+
+    def remove_entries(entries)
+      edits = []
+      entries.each_slice(WINDOW) do |window|
+        checkpoint
+        if window.length < BATCH_MIN
+          window.each { |entry| remove_entry(entry) }
+          next
+        end
+        each_term(window) { |term, keys| subtract_postings(term, keys, edits) }
+        flush_edits(edits)
+      end
+    end
+
+    private
+
+    def each_term(window)
+      window = window.sort_by(&:first)
+      start = 0
+      while start < window.length
+        term = window[start][0].byteslice(0, window[start][1])
+        finish = start + 1
+        finish += 1 while finish < window.length && window[finish][1] == term.bytesize && window[finish][0].start_with?(term)
+        yield term, window[start...finish].map { |entry, length| entry.byteslice(length..) }
+        start = finish
+      end
+    end
+
+    def insert_in_run(term, key, run)
+      keys = @codec.gin_decode_run(term, run)
+      slot = keys.bsearch_index { |item| item >= key } || keys.length
+      return false if keys[slot] == key
+      replace_run(run, @codec.gin_split_runs(term, keys.insert(slot, key)))
+      true
+    end
+
+    def replace_run(old, runs)
+      if runs.length == 1 && [old, runs[0]].all? { |run| run.bytesize <= GinRuns::GIN_RUN_MAX_BYTES }
+        return edit_keys([[old, runs[0]]], limits: false)
+      end
+      remove(old)
+      runs.each { |run| add_absent(run) }
+    end
+
+    def flush_edits(edits)
+      edit_keys(edits)
+      edits.clear
+    end
+
+    # Take a term's ascending `keys` out of its runs, each run once. An absent posting is ignored.
+    def subtract_postings(term, keys, edits)
+      upper = GinRuns.successor(term)
+      start = 0
+      while start < keys.length
+        checkpoint
+        run = @codec.first_tree_key(@root, term + keys[start], upper) or return
+        held = @codec.gin_decode_run(term, run)
+        kept = held.reject do |key|
+          start += 1 while start < keys.length && keys[start] < key
+          start += 1 if (found = keys[start] == key)
+          found
+        end
+        start += 1 while start < keys.length && keys[start] <= held.last
+        next if kept.length == held.length
+        runs = kept.empty? ? [] : @codec.gin_split_runs(term, kept)
+        if run.bytesize <= GinRuns::GIN_RUN_MAX_BYTES && runs.length <= 1 && (runs.empty? || runs[0].bytesize <= run.bytesize)
+          edits << [run, runs[0]]
+        else
+          flush_edits(edits)
+          replace_run(run, runs)
+        end
+      end
+    end
+
+    # Add a term's ascending `keys`. Those before an existing run's end go in one at a time, as a split
+    # depends on their order; the rest fill the last run and then new ones, each written once.
+    def add_postings(term, keys)
+      upper = GinRuns.successor(term)
+      start = 0
+      while start < keys.length
+        checkpoint
+        run = @codec.first_tree_key(@root, term + keys[start], upper) or break
+        return false unless insert_in_run(term, keys[start], run)
+        start += 1
+      end
+      return true if start == keys.length
+      tail = @codec.last_tree_key(@root, term, term + keys[start])
+      held = tail ? @codec.gin_decode_run(term, tail) : []
+      keys = held + keys.drop(start)
+      return false if keys.each_cons(2).any? { |left, right| left == right }
+      until keys.empty?
+        checkpoint
+        count = @codec.gin_run_prefix(term, keys, held.length)
+        if count > held.length
+          run = @codec.gin_encode_run(term, keys.first(count))
+          tail ? replace_run(tail, [run]) : add_absent(run)
+        end
+        keys = keys.drop(count)
+        held, tail = [], nil
+      end
+      true
     end
   end
   FileFormat.include(GinRuns)

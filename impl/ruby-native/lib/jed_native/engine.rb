@@ -578,9 +578,9 @@ module JedNative
               rowids << child[:rowids]&.dig(index)
             end
           end
-          written = query_memory_written_records(child, child_changes)
+          written = written_rows(child, child_changes)
           charge_row_writes(child_changes, written)
-          query_memory_stage_changes(child, written)
+          stage_table_writes(child, written, operation == :delete && action == :cascade ? :delete : :update)
           @tables[name] = child.merge(rows: rows, rowids: rowids)
           validate_rows(@tables[name], rows)
           enforce_references(child, child_changes, operation, visited)
