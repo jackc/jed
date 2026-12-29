@@ -2731,8 +2731,8 @@ operators and declared call costs. Include both operands of eager arithmetic.
 On a SQL failure charge only reached work, using the expression's ordinary
 progress. Never repeat the calculation to determine a debit.
 For floating-point reductions, include each explicit widening cast and
-each occurrence of the arithmetic, even if several accumulators share
-a computed result. Keep the accumulate charge per input and aggregate
+each occurrence of the arithmetic or immutable callback, even if several
+accumulators share a computed result. Keep the accumulate charge per input and aggregate
 as in [float.md §7](float.md).
 
 Keep size charges, first-use preparation, context-dependent work and actual

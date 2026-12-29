@@ -36894,7 +36894,7 @@ export class Engine {
           return found;
         };
         const apply = ordered && bindOrderedTransitions(
-          ordered.reads, plan.aggSpecs, meter, ordered.charges, bounded ? accountGrowth : undefined,
+          ordered.reads, plan.aggSpecs, meter, ordered.charges, bounded ? accountGrowth : undefined, ordered.pairs,
         );
         // Arithmetic can fail and groups can spill. Consume these lanes
         // together in input order and keep the unread suffix on hand.
@@ -37020,7 +37020,16 @@ export class Engine {
                   // only the compact answered prefix updates this accumulator.
                   charges.pending += size * charges.filter + kept * reduction.price;
                   for (let s = 0; s < whole.length; s++) {
-                    foldNumberLane(whole[s]!, reduction.lanes[s]!, meter, plan.aggSpecs[s]!, charges);
+                    const other = reduction.pairs?.[s];
+                    if (other === -1) continue;
+                    const a = whole[s]!;
+                    const b = other === undefined ? undefined : whole[other]!;
+                    const share = b && sameFloatState(a, b);
+                    foldNumberLane(a, reduction.lanes[s]!, meter, plan.aggSpecs[s]!, charges);
+                    if (b) {
+                      if (share) copyFloatState(b, a);
+                      else foldNumberLane(b, reduction.lanes[other!]!, meter, plan.aggSpecs[other!]!, charges);
+                    }
                   }
                 }
                 if (selected && this.explainActualProfile) filterCost += selected.cost * BigInt(used);
@@ -58967,22 +58976,52 @@ function addFloatInput(a: Acc, n: number): void {
   }
 }
 
+// Only a proven common immutable input reaches this check. Prior fold
+// state still belongs to each consumer, including across fallback. Use
+// bit-sensitive zero comparison before sharing a rounded transition.
+function sameFloatState(a: Acc, b: Acc): boolean {
+  return a.floatWidth === b.floatWidth && a.seen === b.seen && a.count === b.count &&
+    Object.is(a.floatTotal, b.floatTotal) && a.floatNaN === b.floatNaN &&
+    a.floatPosInf === b.floatPosInf && a.floatNegInf === b.floatNegInf;
+}
+
+function copyFloatState(to: Acc, from: Acc): void {
+  to.count = from.count;
+  to.seen = from.seen;
+  to.floatTotal = from.floatTotal;
+  to.floatNaN = from.floatNaN;
+  to.floatPosInf = from.floatPosInf;
+  to.floatNegInf = from.floatNegInf;
+}
+
 // Bind the transition once per output. A complete direct lane has no
 // remaining call errors. Only SUM(i16/i32) can trap in its transition,
 // so the other direct folds can pay their fixed call prices together.
 // Expressions and checked sums retain left-to-right, reached charges.
 function bindOrderedTransitions(
   inputs: OrderedInput[], specs: AggSpec[], meter: Meter, debit: FoldCharges,
-  grow?: (a: Acc, before: number) => void,
+  grow?: (a: Acc, before: number) => void, pairs?: number[],
 ) {
   type Step = (accs: Acc[], j: number) => void;
   const fixed = inputs.every((input, s) => typeof input !== "function" && specs[s]!.plan !== "sumInt");
   let price = 0;
-  const steps = inputs.map((input, s): Step => {
+  const steps = inputs.map((input, s): Step | undefined => {
     const spec = specs[s]!;
     if (fixed && typeof input !== "function") {
       const { member, lane } = input;
       price += input.price;
+      const other = pairs?.[s];
+      if (other === -1) return;
+      if (other !== undefined) return (accs, j) => {
+        const pos = member[j]!;
+        if (pos < 0) return;
+        const x = lane.values![pos] as number;
+        const a = accs[s]!, b = accs[other]!;
+        const share = sameFloatState(a, b);
+        foldFloatInput(a, x);
+        if (share) copyFloatState(b, a);
+        else foldFloatInput(b, x);
+      };
       if (spec.plan === "count") return (accs, j) => {
         if (member[j]! >= 0) accs[s]!.count += 1n;
       };
@@ -59010,7 +59049,7 @@ function bindOrderedTransitions(
       if (grow) grow(a, before);
     };
     return (accs, j) => foldNumber(accs[s]!, read(j), meter, spec, debit);
-  });
+  }).filter((step): step is Step => step !== undefined);
   if (steps.length === 1) {
     const step = steps[0]!;
     if (!price) return step;

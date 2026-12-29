@@ -1900,6 +1900,13 @@ pub(crate) enum LaneScalar {
 }
 
 impl LaneSig {
+    // Every bit pattern of either fixed-width carrier is a valid
+    // answer. A domain with additional checks still needs replay.
+    pub(crate) fn reusable_float(&self) -> bool {
+        use crate::layout_gen::LayoutClass as C;
+        matches!(self.result.class, C::Float32 | C::Float64) && !self.needs_result_check()
+    }
+
     fn needs_result_check(&self) -> bool {
         self.result_entry.as_ref().is_some_and(|e| {
             e.stored_range.is_some() || e.stored_valid.is_some() || e.inline_scalarless().is_some()
@@ -1908,6 +1915,18 @@ impl LaneSig {
 }
 
 impl LaneScratch {
+    /// Keep writable scratch independent. The owner may be consumed
+    /// or refilled separately if the enclosing aggregate falls back.
+    pub(crate) fn copy_float_result(&mut self, sig: &LaneSig, owner: &Self) {
+        use crate::layout_gen::LayoutClass as C;
+        debug_assert!(sig.reusable_float());
+        match sig.result.class {
+            C::Float32 => self.out.f32s.clone_from(&owner.out.f32s),
+            C::Float64 => self.out.f64s.clone_from(&owner.out.f64s),
+            _ => unreachable!("floating-point lane"),
+        }
+    }
+
     /// A complete numeric output in compact call order. A custom
     /// comparison must never be replaced by the carrier's ordering.
     pub(crate) fn reduction_lane(&self, sig: &LaneSig, extrema: bool) -> Option<Lane<'_>> {

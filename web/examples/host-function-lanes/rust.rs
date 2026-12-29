@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(())
                 }),
             )
-            .volatility(Volatility::Immutable), // not volatile, so jed calls it once per chunk
+            .volatility(Volatility::Immutable), // jed can batch calls, so avoid relying on invocation counts
         )?
         // shout(text) -> the text with ASCII letters raised. A text lane is one byte blob holding
         // every row back to back (row(i) slices out row i); a text result is one byte vector per

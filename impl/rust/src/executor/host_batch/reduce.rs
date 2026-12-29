@@ -137,21 +137,41 @@ pub(in crate::executor) fn integers(
 
 fn extreme(values: Lane<'_>, min: bool) -> usize {
     use crate::value::{total_cmp_f32, total_cmp_f64};
-    let order = |i: usize, j: usize| match values {
-        Lane::Bool(xs) => xs[i].cmp(&xs[j]),
-        Lane::I16(xs) => xs[i].cmp(&xs[j]),
-        Lane::I32(xs) => xs[i].cmp(&xs[j]),
-        Lane::I64(xs) => xs[i].cmp(&xs[j]),
-        Lane::F32(xs) => total_cmp_f32(xs[i], xs[j]),
-        Lane::F64(xs) => total_cmp_f64(xs[i], xs[j]),
+    // Dispatch on the carrier only once per compact lane.
+    fn best<T: Copy>(xs: &[T], min: bool, order: impl Fn(T, T) -> std::cmp::Ordering) -> usize {
+        let mut winner = 0;
+        for i in 1..xs.len() {
+            let cmp = order(xs[i], xs[winner]);
+            let better = if min { cmp.is_lt() } else { cmp.is_gt() };
+            if better {
+                winner = i;
+            }
+        }
+        winner
+    }
+    match values {
+        Lane::Bool(xs) => best(xs, min, |a, b| a.cmp(&b)),
+        Lane::I16(xs) => best(xs, min, |a, b| a.cmp(&b)),
+        Lane::I32(xs) => best(xs, min, |a, b| a.cmp(&b)),
+        Lane::I64(xs) => best(xs, min, |a, b| a.cmp(&b)),
+        Lane::F32(xs) => best(xs, min, total_cmp_f32),
+        Lane::F64(xs) => best(xs, min, total_cmp_f64),
         _ => unreachable!("scalar extrema"),
-    };
-    (0..values.len())
-        .min_by(|&i, &j| if min { order(i, j) } else { order(j, i) })
-        .expect("nonempty compact output")
+    }
 }
 
 impl HostBatch {
+    /// Direct float projections can consume one compact column twice.
+    /// A retained answer from another range is private to its slot.
+    pub(in crate::executor) fn copied_from(&self, id: usize) -> Option<usize> {
+        let slot = &self.slots[id];
+        if slot.copied.get() && slot.base.get() == self.row.get() {
+            slot.result_owner
+        } else {
+            None
+        }
+    }
+
     // Keep the call's identity even when another operand has identical
     // arguments. Its price is fixed but each invocation owns its position.
     pub(in crate::executor) fn numeric_input(

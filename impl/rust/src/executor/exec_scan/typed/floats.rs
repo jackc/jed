@@ -8,12 +8,17 @@ use pipeline::{Word, WordProjection};
 struct Input {
     expr: WordProjection,
     values: Box<[Option<i64>]>,
+    direct: Option<usize>,
+    source: usize,
 }
 
 pub(in crate::executor::exec_scan) struct FloatWindow<'a> {
     batch: &'a HostBatch,
     db: &'a Engine,
     inputs: Vec<Input>,
+    /// Direct result slot -> projection. A call embedded in arithmetic
+    /// has no projection of its own (only its raw answer is shared).
+    direct: Vec<usize>,
     keys: Option<Keys>,
     price: i64,
     budget: i64,
@@ -34,6 +39,7 @@ impl<'a> FloatWindow<'a> {
             return None;
         }
         let mut inputs = Vec::new();
+        let mut direct = Vec::new();
         let mut price = 0i64;
         for s in &plan.agg_specs {
             if !matches!(
@@ -46,8 +52,15 @@ impl<'a> FloatWindow<'a> {
             ) {
                 return None;
             }
-            let expr = WordProjection::bind_with(s.operand.as_ref()?, types, |e| {
+            let operand = s.operand.as_ref()?;
+            let mut call = None;
+            let expr = WordProjection::bind_with(operand, types, |e| {
                 let (id, ty) = batch.numeric_input(e, db, &mut price)?;
+                if plan.agg_specs.len() > 1 && std::ptr::eq(e, operand) {
+                    direct.resize(id + 1, usize::MAX);
+                    direct[id] = inputs.len();
+                    call = Some(id);
+                }
                 Some((id, Word::bind(&ColType::Scalar(ty))?))
             })?;
             if expr.ty == Word::Boolean || expr.nodes() > SLOTS {
@@ -57,6 +70,8 @@ impl<'a> FloatWindow<'a> {
             inputs.push(Input {
                 expr,
                 values: vec![None; ROWS].into_boxed_slice(),
+                direct: call,
+                source: inputs.len(),
             });
         }
         let keys = Keys::bind(keys, types)?;
@@ -71,6 +86,7 @@ impl<'a> FloatWindow<'a> {
             db,
             budget,
             inputs,
+            direct,
             keys,
             price,
             charges: FoldWindow::fixed(bound),
@@ -93,7 +109,15 @@ impl<'a> FloatWindow<'a> {
             }
             &rows[..n]
         });
-        self.inputs.iter_mut().all(|input| {
+        self.inputs.iter_mut().enumerate().all(|(si, input)| {
+            if let Some(slot) = input.direct
+                && let Some(owner) = self.batch.copied_from(slot)
+                && self.direct[owner] != usize::MAX
+            {
+                input.source = self.direct[owner];
+                return true;
+            }
+            input.source = si;
             input
                 .expr
                 .window(
@@ -140,10 +164,11 @@ impl<'a> FloatWindow<'a> {
                     break;
                 }
             }
-            // Share only the ordinals. Even equal argument lists have
-            // distinct results and independent scan-order totals.
+            // Projection sharing does not merge accumulator histories.
             for (si, input) in self.inputs.iter().enumerate() {
-                let rows = ids[..progress.kept].iter().zip(&*input.values);
+                let rows = ids[..progress.kept]
+                    .iter()
+                    .zip(&*self.inputs[input.source].values);
                 let ty = input.expr.ty;
                 match groups.plan.agg_specs[si].plan {
                     AggPlan::SumFloat(width) | AggPlan::AvgFloat(width) => {
@@ -163,13 +188,34 @@ impl<'a> FloatWindow<'a> {
                             *n += i64::from(value.is_some());
                         }
                     }
-                    _ => {
+                    AggPlan::Min | AggPlan::Max => {
                         for (&g, &value) in rows {
-                            if let Some(bits) = value {
-                                groups.groups[g].1[si].fold(ty.value(bits), meter)?;
+                            let Some(bits) = value else { continue };
+                            let Acc::MinMax { cur, is_min, .. } = &mut groups.groups[g].1[si]
+                            else {
+                                unreachable!("float extremum")
+                            };
+                            // A built-in float needs no collation or
+                            // variable-length comparison charge. Keep
+                            // the first representative on SQL ties.
+                            let order = match cur {
+                                None => None,
+                                Some(Value::Float32(x)) => Some(crate::value::total_cmp_f32(
+                                    f32::from_bits(bits as u32),
+                                    *x,
+                                )),
+                                Some(Value::Float64(x)) => Some(crate::value::total_cmp_f64(
+                                    f64::from_bits(bits as u64),
+                                    *x,
+                                )),
+                                _ => unreachable!("float extremum"),
+                            };
+                            if order.is_none_or(|o| if *is_min { o.is_lt() } else { o.is_gt() }) {
+                                *cur = Some(ty.value(bits));
                             }
                         }
                     }
+                    _ => unreachable!("bound floating accumulator"),
                 }
             }
             if spill {
@@ -181,7 +227,10 @@ impl<'a> FloatWindow<'a> {
             progress.work = self.price * kept as i64;
             for (input, acc) in self.inputs.iter().zip(whole) {
                 let ty = input.expr.ty;
-                let values = input.values[..kept].iter().flatten().copied();
+                let values = self.inputs[input.source].values[..kept]
+                    .iter()
+                    .flatten()
+                    .copied();
                 match acc {
                     Acc::FloatFold { width, state, .. } => {
                         for bits in values {

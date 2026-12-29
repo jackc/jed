@@ -33,7 +33,7 @@ func main() {
 				}
 				return nil
 			}).
-			WithVolatility(jed.VolatilityImmutable)) // not volatile, so jed calls it once per chunk
+			WithVolatility(jed.VolatilityImmutable)) // jed can batch calls, so avoid relying on invocation counts
 	if err != nil {
 		log.Fatal(err)
 	}

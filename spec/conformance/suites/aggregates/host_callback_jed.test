@@ -382,6 +382,23 @@ SELECT count(lane_ratio(x,y)),sum(lane_ratio(x,y)),avg(lane_ratio(x,y)),min(lane
 4
 1540
 
+# The two divisions skip row 513. Only the first skips row 514.
+# Revisit each call after the other, including a widened denominator.
+# max_cost: 50000
+# cost: 5154
+query IIRR nosort
+SELECT count(lane_ratio(x,y)),count(lane_ratio(x,x)),sum(lane_ratio(x,y)),sum(lane_ratio(x,x)) FROM slots WHERE id<516
+----
+513
+514
+388
+514
+
+# A successful earlier window cannot satisfy a failing final one.
+# max_cost: 50000
+statement error 22012 division by zero
+SELECT count(lane_ratio(x,y)),sum(lane_ratio(x,y)),max(lane_ratio(x,y)) FROM slots
+
 # A callback fault must still be observed through an arithmetic operand
 # under COUNT, even when COUNT ultimately needs only nullness.
 # max_cost: 50000

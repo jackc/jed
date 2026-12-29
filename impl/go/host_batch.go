@@ -64,6 +64,10 @@ type hostBatchSlot struct {
 	staged    bool
 	stagedN   int
 	needSizes bool
+	// repeated points back to the first identical immutable floating
+	// call. origin identifies a complete result in this setInput only.
+	repeated *hostBatchSlot
+	origin   *hostBatchSlot
 	// sizes is each batch row's size-scaled argument charge (hostFuncEntry.sizeCharge), measured
 	// when the function declares one, so replay charges it without re-evaluating the arguments.
 	sizes []int64
@@ -177,9 +181,6 @@ func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []co
 		return nil
 	}
 	b := &hostBatch{slots: slots, scratch: costMeter{scalarLimit: defaultScalarBytes}}
-	if types != nil && len(slots) > 1 {
-		linkPackedInputs(slots, ext)
-	}
 	// Bind each operand to its own contiguous calls once the slot array
 	// is stable. A buffered site has no packed inputs to bind.
 	for first < len(slots) {
@@ -197,6 +198,9 @@ func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []co
 			}
 		}
 		first = end
+	}
+	if types != nil && len(slots) > 1 {
+		linkPackedInputs(slots, ext)
 	}
 	return b
 }
@@ -219,6 +223,7 @@ func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env 
 	}
 	for k := range b.slots {
 		slot := &b.slots[k]
+		slot.origin = nil
 		if slot.needsInput(i) {
 			headroom, metered := meter.headroom()
 			slot.prefetch(i, rows, leaf, end, env, &b.scratch, meter, headroom, metered, filter)
@@ -326,6 +331,10 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 		}
 	}
 	slot.base = start
+	if src := slot.repeated; src != nil && src.origin != nil && src.valid == n {
+		slot.copyPackedResult(src)
+		return
+	}
 	// A sibling can have a different declared cost. Accept its gather
 	// only after independently bounding this invocation's row range.
 	batchRows, direct := slot.stagedN, slot.staged && len(slot.member) == n
@@ -393,6 +402,8 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 				break
 			}
 		}
+	} else if direct && slot.answered == batchRows {
+		slot.origin = slot
 	}
 }
 

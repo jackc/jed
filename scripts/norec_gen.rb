@@ -9570,7 +9570,7 @@ def gen_host_fold(seed)
   # Power-of-two divisors make each quotient and sum exact. Rejected
   # rows have a zero divisor. Surviving rows have independent NULLs
   # and one group that accepts no inputs at all.
-  stmt(out, "CREATE TABLE ratios(id i32 PRIMARY KEY, k i32, x f32, y f64, keep bool, spaced i64)")
+  stmt(out, "CREATE TABLE ratios(id i32 PRIMARY KEY, k i32, x f32, y f64, keep bool, spaced i64, z f64)")
   samples = Array.new(821) do |id|
     k = [nil, -1, 0, 1, 2].sample(random: rng)
     x = k == 2 || rng.rand(7).zero? ? nil : rng.rand(-64..64)
@@ -9581,13 +9581,25 @@ def gen_host_fold(seed)
   # Preserve the partition and sort order, including NULL, but put
   # all key differences above the low 32 bits of a wide integer.
   spaced = ->(k) { k && 9_007_199_254_740_993 + (k << 32) }
+  other = ->(id) { id % 3 == 0 ? nil : 4 }
   samples.each_slice(128) do |chunk|
     tuples = chunk.map do |row|
-      "(#{(row + [spaced.call(row[1])]).map { |v| v.nil? ? 'NULL' : v }.join(',')})"
+      "(#{(row + [spaced.call(row[1]), other.call(row.first)]).map { |v| v.nil? ? 'NULL' : v }.join(',')})"
     end
     stmt(out, "INSERT INTO ratios VALUES #{tuples.join(',')}")
   end
   kept = samples.select(&:last)
+  # Interleave two repeated calls with different compaction maps.
+  # Compare each result with ordinary SQL and row-wise FILTER evaluation.
+  first = kept.filter_map { |_, _, x, y, _| x.fdiv(y) if x && y }
+  second = kept.filter_map { |id, _, x, _, _| x.fdiv(other.call(id)) if x && other.call(id) }
+  expected = [first.size, second.size, first.sum, second.sum].map(&:to_s)
+  [["x::f64/y", "x::f64/z", ""], ["lane_ratio(x,y)", "lane_ratio(x,z)", ""],
+   ["lane_ratio(x,y)", "lane_ratio(x,z)", " FILTER (WHERE TRUE)"]].each do |a, b, filter|
+    aggs = %w[count sum].product([a, b]).map { |op, ratio| "#{op}(#{ratio})#{filter}" }
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "IIRR", "SELECT #{aggs.join(',')} FROM ratios WHERE keep", expected)
+  end
   [nil, "k", "spaced"].each do |key|
     grouped = !key.nil?
     groups = kept.group_by { |r| r[1] if grouped }

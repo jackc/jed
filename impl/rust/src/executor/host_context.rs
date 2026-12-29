@@ -92,7 +92,7 @@ pub(crate) struct AggSession<'a> {
 /// A host call's input collation (PostgreSQL's `fncollation`, collation.md §1), derived at resolve
 /// from the call's collatable arguments: a collation name, or indeterminate (two implicit
 /// collations met), which is `42P22` when the kernel reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum HostInputColl {
     Named(String),
     Indeterminate,

@@ -139,6 +139,10 @@ type Slot = {
   // Only complete packed gathers can supply the next compatible site.
   copyTo?: Slot;
   copied?: { pass: number; count: number };
+  // Identical immutable floating calls may consume a complete result.
+  // The owner's snapshot is never handed to a host as a writable lane.
+  sameResult?: Slot;
+  snapshot?: Float32Array | Float64Array;
   // Each batch row's size-scaled argument charge (HostFuncEntry.sizeCharge), measured when the
   // function declares one, so replay charges it without re-evaluating the arguments.
   sizes: bigint[];
@@ -157,6 +161,7 @@ type Slot = {
 function linkPackedInputs(slots: Slot[]): void {
   const tails = new Map<string, Slot>();
   const types = new Map<HostSig, number>();
+  let results: Map<HostFuncEntry, Map<string, Slot>> | undefined;
   sites: for (const slot of slots) {
     const { args, fn, argTypes, strict } = slot.node;
     if (!fn.laneForms || argTypes !== fn.argTypes) continue;
@@ -185,6 +190,49 @@ function linkPackedInputs(slots: Slot[]): void {
         default:
           continue sites;
       }
+    }
+    // The entry fixes the declared signature. Require the ordinary call
+    // form and its static context, with no site-specific preparation,
+    // coercion, variadic binding, operator or cast options.
+    const call = slot.node;
+    const cls = fn.laneForms.result.cls;
+    if (
+      slot.lanes.numeric &&
+      (cls === "float32" || cls === "float64") &&
+      fn.volatility === "immutable" &&
+      !fn.perByte &&
+      !fn.prepare &&
+      typeof fn.result === "string" &&
+      call.result === fn.result &&
+      !call.res &&
+      call.info === fn.staticInfo &&
+      !call.info?.prep &&
+      !call.callSigs &&
+      !call.op &&
+      !call.operator &&
+      !call.viaCast &&
+      !call.volatile &&
+      !fn.variadic &&
+      !fn.variadicAny
+    ) {
+      results ??= new Map();
+      let byArgs = results.get(fn);
+      if (!byArgs) {
+        byArgs = new Map();
+        results.set(fn, byArgs);
+      }
+      const coll = call.coll;
+      const identity = key + (coll ? (coll.indeterminate ? "?" : "!") + coll.name : "");
+      const owner = byArgs.get(identity);
+      if (owner) {
+        owner.snapshot ??=
+          cls === "float32" ? new Float32Array(FOLD_BATCH_ROWS) : new Float64Array(FOLD_BATCH_ROWS);
+        slot.sameResult = owner;
+        // This site needs no writable inputs on a successful fold.
+        // Keep linking distinct consumers of the original inputs.
+        continue;
+      }
+      byArgs.set(identity, slot);
     }
     const prior = tails.get(key);
     if (prior) {
@@ -217,6 +265,29 @@ function floatAccumulator(spec: AggSpec): boolean {
     spec.plan === "avgFloat" ||
     ((spec.plan === "min" || spec.plan === "max") && !!spec.floatWidth)
   );
+}
+
+// SUM and AVG of the same immutable result have the same transition.
+// Pair only direct operands, leaving expression and error order alone.
+function floatPairs(slots: Slot[], specs: AggSpec[]) {
+  if (slots.length !== specs.length) return;
+  const first = new Map<Slot, number>();
+  const pairs: number[] = [];
+  for (const [i, slot] of slots.entries()) {
+    const spec = specs[i]!;
+    if (spec.operand !== slot.node || spec.plan === "sumInt") return;
+    if (spec.plan !== "sumFloat" && spec.plan !== "avgFloat") continue;
+    const source = slot.sameResult ?? slot;
+    if (!source.snapshot) continue;
+    const prior = first.get(source);
+    if (prior === undefined) first.set(source, i);
+    else if (specs[prior]!.floatWidth === spec.floatWidth) {
+      pairs[prior] = i;
+      pairs[i] = -1;
+      first.delete(source);
+    }
+  }
+  return pairs.length ? pairs : undefined;
 }
 
 type FloatPrograms = Map<RExpr, { packed: FloatBind; slots: number }>;
@@ -443,7 +514,16 @@ export function bindOrderedFold(
     ready = true;
     return true;
   };
-  return { kind: "ordered" as const, start, reads, group, decodeKeys, charges, fill: undefined };
+  return {
+    kind: "ordered" as const,
+    start,
+    reads,
+    group,
+    decodeKeys,
+    charges,
+    fill: undefined,
+    pairs: undefined,
+  };
 }
 
 // Whether `e` is free and cannot raise, so a prefetch may evaluate it without a meter: a column or
@@ -631,8 +711,10 @@ export class HostBatch {
   // On any decline, keep all prefetched outcomes live for the row reader.
   bindReduction(specs: AggSpec[], types: ColType[], params: Value[], key?: number) {
     if (!this.charges || specs.some((spec) => !spec.operand)) return;
+    let repeated = false;
     for (const slot of this.slots) {
       if (!slot.lanes.numeric) return;
+      if (slot.sameResult) repeated = true;
       for (const arg of slot.node.args) {
         if (arg.kind !== "column") continue;
         const t = types[arg.index];
@@ -649,8 +731,27 @@ export class HostBatch {
       selected: FoldSelection | null,
     ): boolean => {
       this.pass++;
+      // A prior window can still supply ordinary reads after a partial
+      // fill. Check every reader before overwriting any shared snapshot.
+      if (repeated)
+        for (const slot of this.slots) {
+          if (slot.disabled || (slot.valid > 0 && first < slot.base + slot.valid)) return false;
+        }
       for (const slot of this.slots) {
-        if (slot.disabled || (slot.valid > 0 && first < slot.base + slot.valid)) return false;
+        if (!repeated && (slot.disabled || (slot.valid > 0 && first < slot.base + slot.valid)))
+          return false;
+        if (slot.sameResult) {
+          const owner = slot.sameResult;
+          const lane = slot.lanes.numeric!;
+          slot.base = first;
+          slot.valid = end - first;
+          slot.failure = null;
+          slot.member.length = slot.valid;
+          for (let j = 0; j < slot.valid; j++) slot.member[j] = owner.member[j]!;
+          lane.answered = owner.lanes.numeric!.answered;
+          lane.values = owner.snapshot;
+          continue;
+        }
         const complete = this.prefetch(
           slot,
           first,
@@ -663,16 +764,22 @@ export class HostBatch {
           selected ?? undefined,
         );
         if (!complete) return false;
+        if (slot.snapshot) {
+          const lane = slot.lanes.numeric!;
+          if (lane.answered) slot.snapshot.set(lane.values! as Float32Array | Float64Array);
+          lane.values = slot.snapshot;
+        }
       }
       return true;
     };
+    const pairs = repeated ? floatPairs(this.slots, specs) : undefined;
     if (key !== undefined || this.composed || this.floatPrograms) {
       const window = bindOrderedFold(specs, types, params, key, 0n, {
         slots: this.slots,
         charges: this.charges,
         floats: this.floatPrograms,
       });
-      return window && { ...window, fill };
+      return window && { ...window, fill, pairs };
     }
     if (specs.length !== this.slots.length) return;
     const lanes: FoldLane[] = [];
@@ -685,7 +792,7 @@ export class HostBatch {
       price += slot.foldPrice;
       lanes.push(slot.lanes.numeric!);
     }
-    return { kind: "direct" as const, lanes, price, fill };
+    return { kind: "direct" as const, lanes, price, fill, pairs };
   }
 
   // Make row `i` of the site current. When a slot's chunk does not settle it, prefetch a new chunk

@@ -125,6 +125,7 @@ func (b *hostBatch) reduceWindow(n *pnode, first, end int, accs []*acc, env *eva
 		return 0, ok, nil
 	}
 	var fold int64
+	from := 0
 	for i := range b.outputs {
 		s := b.outputs[i].direct
 		// The declared charge applies to every selected row, including
@@ -134,10 +135,18 @@ func (b *hostBatch) reduceWindow(n *pnode, first, end int, accs []*acc, env *eva
 			break
 		}
 		if s.answered != 0 {
-			if err = s.reduceLane(accs[i:i+1], m, &fold); err != nil {
+			// One comparison pass produces both extrema. Apply each
+			// winner to its own state, preserving ties and prior windows.
+			if i+1 < len(accs) && s.origin != nil && b.outputs[i+1].direct.origin == s.origin &&
+				(accs[i].plan == planMin || accs[i].plan == planMax) &&
+				(accs[i+1].plan == planMin || accs[i+1].plan == planMax) {
+				continue
+			}
+			if err = s.reduceLane(accs[from:i+1], m, &fold); err != nil {
 				break
 			}
 		}
+		from = i + 1
 	}
 	m.Charge(filterCost + fold)
 	*foldLive += fold

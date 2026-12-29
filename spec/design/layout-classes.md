@@ -412,10 +412,27 @@ an unavailable source cannot supply the next call's arguments.
 Share only engine-owned input data. Immutable lanes may be borrowed.
 Give every writable argument its own contents before calling the host,
 including its NULL mask. Never copy from a buffer after a callback could
-have modified it. Keep each call's invocation, result validation, failure
-prefix, context and charges independent. A failed call must neither
-truncate another call's input nor cause an answered call to run twice.
+have modified it. Except for the successful result reuse below, keep each
+call's invocation, result validation, failure prefix and context independent.
+A failed call must neither truncate another call's input nor cause an
+answered call to run twice.
 Bound the scratch by the existing window and its bound arguments.
+
+**Repeated immutable results.** A packed aggregate window may evaluate
+an identical immutable floating-point lane call once for several consumers.
+In addition to the input checks above, require the same bound function,
+resolved argument and result types, collation and call options. Exclude
+site-specific preparation, dynamic charges and abandoned speculation.
+Only reuse a complete successful checked lane over the same selected
+positions. A partial answer, error, disabled site or mismatched range
+keeps ordinary independent execution. Keep any shared output read-only,
+out of writable host storage and confined to this window.
+
+The physical saving changes no logical work. Each reached occurrence
+pays its own declared cost, including on strict NULLs. Preserve independent
+consumption through fallback and spill, error order, cancellation checks,
+and the scan's normal budget checkpoints. Never merge accumulator histories
+on the strength of one window of equal values.
 
 **Filtering a fold window.** A bounded, side-effect-free predicate over
 available inputs can produce a selection before dispatch. Share it with
@@ -520,8 +537,8 @@ at each step. Use the operator's resolved precision and check each
 operation for errors, even under COUNT. Do not contract multiply and
 add, reassociate the expression or turn division into multiplication
 by a reciprocal. A batch may share pure computations across consumers
-while charging each occurrence. Preserve callback invocation and
-charging rules. Fold each group's finite inputs in scan order and
+while charging each occurrence. Apply the immutable result reuse
+rules above to callbacks. Fold each group's finite inputs in scan order and
 retain the special-value flags, rounding and total order specified in
 [float.md §§3,7](float.md). Separate partial sums change the answer.
 On a checked expression fault, only switch to ordered evaluation
@@ -560,7 +577,7 @@ Bind transition operations once per output when possible. Independent
 transitions can run by column over known resident groups when they
 cannot change error order, admission or spill. Combining work must
 preserve each output's actual inputs, NULL positions, state and charges.
-Two calls with the same arguments still own separate results. A common
+Calls that only share arguments still own separate results. A common
 argument or a matching value in one window does not establish that
 their accumulators have identical histories.
 

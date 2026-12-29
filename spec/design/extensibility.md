@@ -476,6 +476,14 @@ Prefetch works with both cost ceilings. The enclosing operator keeps
 its deterministic checkpoints ([cost.md §6](cost.md)). Never repeat
 work solely to determine which earlier charge crossed a ceiling.
 
+An immutable lane kernel must give the same answer for identical
+inputs and bindings. Within a packed fold, several occurrences can
+consume a single successful invocation under the
+[typed result reuse rules](layout-classes.md#74-host-lane-kernels).
+The invocation count of a speculative kernel is an implementation detail.
+Charge every logical occurrence. The rule does not extend to stable
+or volatile kernels.
+
 A call node is eligible when:
 
 1. its function was registered with a **batch kernel** and is **not `volatile`**, and no earlier

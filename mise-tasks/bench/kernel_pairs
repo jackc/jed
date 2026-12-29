@@ -144,6 +144,24 @@ lanes["ratio_group_stats"] = ratios.map do |r|
 end
 lanes["strided_group_stats"] = lanes.fetch("group_stats")
 lanes["strided_ratio_group"] = lanes.fetch("ratio_group")
+# All three shapes use the same inputs. Distinguish a second denominator
+# from another use of the first, including different strict NULL holes.
+float_setup = [
+  "CREATE TABLE s(id i32 PRIMARY KEY, k i32, x f32, y f64, z f64)",
+  "INSERT INTO s SELECT g,g%64,CASE WHEN g%7<>0 THEN (g-2048)::f32 END, " \
+  "CASE WHEN g%11<>0 THEN (1+g%2)::f64 END, CASE WHEN g%13<>0 THEN 4::f64 END " \
+  "FROM generate_series(1,4096) g"
+]
+different = ratios.zip(["x::f64/z", "lane_ratio(x,z)"])
+lanes["float_independent"] = different.map do |a, b|
+  "sum(#{a})::i64,sum(#{b})::i64 FROM s WHERE k<47"
+end
+lanes["float_interleaved"] = different.map do |a, b|
+  "count(#{a}),count(#{b}),sum(#{a})::i64,sum(#{b})::i64 FROM s WHERE k<47"
+end
+lanes["float_composed"] = ratios.map do |r|
+  "k,count(#{r}),sum((#{r})*y+x::f64)::i64,max(#{r})::i64 FROM s GROUP BY k"
+end
 layout_queries = layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } }
 groups = families.merge(callbacks).merge(layout_queries).merge(lanes)
 cases = groups.flat_map do |family, variants|
@@ -151,6 +169,8 @@ cases = groups.flat_map do |family, variants|
     layout_setup
   elsif family.start_with?("strided_")
     strided_setup
+  elsif family.start_with?("float_")
+    float_setup
   elsif lanes.key?(family)
     lane_setup
   else

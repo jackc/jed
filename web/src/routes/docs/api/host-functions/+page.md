@@ -259,8 +259,14 @@ variable-width types as one byte slice with the offset where each row ends. `int
 and `jsonb` have no lane form: registering a lane kernel over one is `22023`.
 
 To fail, a lane kernel names the row (`&jed.LaneError{Row: i, Err: err}` in Go): the rows before it
-stand, and the statement fails at that row, exactly as with a batch kernel. Everything else — when jed
-calls it once per chunk, strictness, cost, error order — is the batch kernel's behavior above.
+stand, and the statement fails at that row, exactly as with a batch kernel. Strictness, cost and
+error order follow the batch rules above.
+
+Write an `immutable` lane kernel so that its result depends only on its inputs. The number of
+invocations can vary. For example, in `SELECT sum(ratio(x,y)), avg(ratio(x,y)) FROM readings`,
+jed can compute a floating-point result once per chunk for both aggregates. Each occurrence
+still pays its declared cost. This reuse requires a complete successful result and excludes
+`stable` and `volatile` functions.
 
 <CodeTabs topic="host-function-lanes" />
 

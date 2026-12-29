@@ -2,6 +2,7 @@ package jed
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 )
@@ -168,6 +169,115 @@ func TestHostPackedLaneGather(t *testing.T) {
 			batch.take(a.node)
 			if v, ok, _, err := batch.take(z.node); !ok || err != nil || v.num != rows[1][1].num {
 				t.Fatal("the two calls did not retain independent row maps and results")
+			}
+		}
+	})
+
+	t.Run("repeated float result", func(t *testing.T) {
+		// Alternate two different sources. Even if the host mutates an
+		// input and returns the same output storage, each answered prefix
+		// must survive the next invocation, including ordinary replay.
+		var calls int
+		var foreign [n]float64
+		f := &hostFuncEntry{volatility: VolatilityImmutable, strict: true, cost: 3, result: types[4]}
+		f.laneArgs, f.laneResult, _ = resolveLaneForms("copy", types[4:5], f.result)
+		f.laneKernel = func(_ *HostContext, in []Lane, out *LaneOut) error {
+			calls++
+			copy(foreign[:], in[0].Float64)
+			clear(in[0].Float64)
+			out.Float64 = foreign[:]
+			return nil
+		}
+		operand := func(c int) *rExpr {
+			return &rExpr{kind: reHostFunc, hostFn: f, hostArgs: types[4:5], result: scalarFloat64, sargs: args[c : c+1]}
+		}
+		specs := []aggSpec{
+			{plan: planCount, operand: operand(3)},
+			{plan: planCount, operand: operand(4)},
+			{plan: planMax, operand: operand(3)},
+			{plan: planMax, operand: operand(4)},
+		}
+		var lifetime int64
+		m := &costMeter{Limit: 10000, lifetimeTotal: &lifetime, lifetimeLimit: 20000}
+		b := newFoldBatch(nil, specs, nil, cols, env)
+		for start := range 2 {
+			b.reset()
+			b.setInput(start, nil, node, n, env, m)
+			clear(foreign[:])
+			if calls != 2*(start+1) {
+				t.Fatalf("got %d physical invocations", calls)
+			}
+			for i, spec := range specs {
+				v, ok, _, err := b.take(spec.operand)
+				if err != nil || !ok || v.asF64() != rows[start][3+i%2].asF64() {
+					t.Fatalf("result %d: got %v, used %t, err %v", i, v, ok, err)
+				}
+				if i >= 2 && len(b.slots[i].lanes.args) != 0 {
+					t.Fatal("a repeated result should not need its own input buffers")
+				}
+			}
+		}
+
+		// One comparison pass may feed two independent histories. Keep
+		// the prior zero's sign on a tie and let NaN beat the prior max.
+		calls = 0
+		f.laneKernel = func(_ *HostContext, _ []Lane, out *LaneOut) error {
+			calls++
+			clear(out.Float64)
+			out.Float64[1] = math.NaN()
+			return nil
+		}
+		extrema := []aggSpec{{plan: planMin, operand: operand(4)}, {plan: planMax, operand: operand(4)}}
+		b = newFoldBatch(nil, extrema, nil, cols, env)
+		accs := []*acc{
+			{plan: planMin, cur: Float64Value(math.Copysign(0, -1)), hasCur: true},
+			{plan: planMax, cur: Float64Value(2), hasCur: true},
+		}
+		var live int64
+		if _, ok, err := b.reduceWindow(node, 0, n, accs, env, m, b.foldBound(extrema, cols, nil, false), &live); !ok || err != nil ||
+			calls != 1 || live != n*2*f.cost || lifetime != live ||
+			!math.Signbit(accs[0].cur.asF64()) || !math.IsNaN(accs[1].cur.asF64()) {
+			t.Fatalf("extrema: used=%t err=%v calls=%d cost=%d results=%v %v", ok, err, calls, live, accs[0].cur, accs[1].cur)
+		}
+
+		// Different bindings and incomplete speculative attempts must
+		// retain their own calls. The second call needs pristine inputs.
+		pair := []aggSpec{specs[1], specs[3]}
+		for _, reason := range []string{"stable", "size", "prepared", "collation", "partial", "abandoned"} {
+			calls = 0
+			f.volatility, f.perByte = VolatilityImmutable, 0
+			pair[1].operand.hostInfo, pair[1].operand.hostColl = nil, nil
+			switch reason {
+			case "stable":
+				f.volatility = VolatilityStable
+			case "size":
+				f.perByte = 1
+			case "prepared":
+				pair[1].operand.hostInfo = &hostCallInfo{prep: &hostPrepared{}}
+			case "collation":
+				pair[1].operand.hostColl = &hostInputColl{name: "C"}
+			}
+			f.laneKernel = func(ctx *HostContext, in []Lane, out *LaneOut) error {
+				calls++
+				if in[0].Float64[0] != rows[0][4].asF64() {
+					t.Fatalf("%s: mutated input", reason)
+				}
+				copy(out.Float64, in[0].Float64)
+				clear(in[0].Float64)
+				if calls == 1 {
+					switch reason {
+					case "partial":
+						return &LaneError{Row: 1, Err: newError(DataException, "first prefix")}
+					case "abandoned":
+						return ctx.Charge(1)
+					}
+				}
+				return nil
+			}
+			b := newFoldBatch(nil, pair, nil, cols, env)
+			b.setInput(0, nil, node, n, env, m)
+			if calls != 2 || b.slots[1].valid != n || b.slots[1].err != nil || b.slots[1].disabled {
+				t.Fatalf("%s: calls=%d valid=%d", reason, calls, b.slots[1].valid)
 			}
 		}
 	})

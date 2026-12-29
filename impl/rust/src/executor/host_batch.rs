@@ -72,6 +72,11 @@ struct Slot {
     /// packed gather in this same refill is eligible to lend its lanes.
     input_owner: Option<usize>,
     gathered: Cell<usize>,
+    /// A stronger proof than input sharing. Only an unmodified call
+    /// to the very same registered function can reuse a result.
+    plain_call: bool,
+    result_owner: Option<usize>,
+    copied: Cell<bool>,
     /// The chunk row the kernel reported failing, with its error. Taken on replay.
     error: RefCell<Option<(usize, EngineError)>>,
     /// The argument columns and result storage handed to the kernel, reused from chunk to chunk
@@ -243,6 +248,9 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
         RExpr::HostFunc {
             id,
             args,
+            op,
+            cast,
+            call_sigs,
             strict,
             coll,
             generic,
@@ -280,6 +288,13 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                     typed_rows: Cell::new(None),
                     input_owner: None,
                     gathered: Cell::new(0),
+                    plain_call: !*cast
+                        && op.is_none()
+                        && generic.is_none()
+                        && call_sigs.is_none()
+                        && info.is_none(),
+                    result_owner: None,
+                    copied: Cell::new(false),
                     error: RefCell::new(None),
                     cols: RefCell::new(args.iter().map(|_| Vec::new()).collect()),
                     members: RefCell::new(Vec::new()),
@@ -344,6 +359,7 @@ impl HostBatch {
             // Bind once, even for nonadjacent occurrences. Equal size
             // rates permit reuse of the input sizes, never their debit.
             let mut owners = std::collections::HashMap::new();
+            let mut results = std::collections::HashMap::new();
             for (i, slot) in batch.slots.iter_mut().enumerate() {
                 let hf = slot
                     .def
@@ -362,6 +378,22 @@ impl HostBatch {
                 let first = *owners.entry(key).or_insert(i);
                 if first != i {
                     slot.input_owner = Some(first);
+                }
+                // Lane registrations have concrete signatures. The
+                // bound entry fixes the result type and the input key
+                // above fixes the argument types, order and strictness.
+                // Exclude call-specific bindings and dynamic prices.
+                if slot.plain_call
+                    && hf.volatility == crate::Volatility::Immutable
+                    && hf.prepare.is_none()
+                    && hf.per_byte == 0
+                    && sig.reusable_float()
+                {
+                    let key = (first, slot.id, std::ptr::from_ref(hf), &slot.coll);
+                    let owner = *results.entry(key).or_insert(i);
+                    if owner != i {
+                        slot.result_owner = Some(owner);
+                    }
                 }
             }
         }
@@ -464,8 +496,7 @@ impl HostBatch {
             }
             let base = slot.base.get();
             if i < base || i >= base + slot.valid.get() {
-                let owner = slot.input_owner.map(|j| &self.slots[j]);
-                prefetch(slot, owner, i, source, end, env, meter);
+                prefetch(slot, &self.slots, i, source, end, env, meter);
             }
         }
     }
@@ -590,7 +621,7 @@ impl HostBatch {
 /// context otherwise disables the slot (`Slot::disabled`).
 fn prefetch(
     slot: &Slot,
-    owner: Option<&Slot>,
+    slots: &[Slot],
     start: usize,
     source: BatchSource,
     end: usize,
@@ -613,10 +644,42 @@ fn prefetch(
     slot.base.set(start);
     slot.valid.set(n);
     slot.error.replace(None);
+    slot.copied.set(false);
+    // Earlier slots have either filled from this exact range and
+    // selection or cleared their gather marker. A complete immutable
+    // result can seed another slot, including after a different
+    // function borrowed the same arguments. Never copy an error,
+    // an abandoned invocation or stale scratch from an empty gather.
+    if let Some(id) = slot.result_owner {
+        let s = &slots[id];
+        if n != 0
+            && s.gathered.get() == n
+            && s.valid.get() == n
+            && s.error.borrow().is_none()
+            && meter.poll().is_ok()
+        {
+            let count = s.typed_rows.get().expect("complete packed gather");
+            if count > 0 {
+                slot.lanes.borrow_mut().copy_float_result(
+                    hf.lane.as_ref().expect("floating-point result"),
+                    &s.lanes.borrow(),
+                );
+            }
+            slot.typed_rows.set(Some(count));
+            slot.positions
+                .borrow_mut()
+                .clone_from(&s.positions.borrow());
+            slot.copied.set(true);
+            return;
+        }
+    }
     // Different declared costs can cap otherwise identical refills at
     // different lengths. The full input remains valid even if the
     // owner's kernel answered only a prefix.
-    let shared = owner.filter(|s| n != 0 && s.gathered.get() == n);
+    let shared = slot
+        .input_owner
+        .map(|j| &slots[j])
+        .filter(|s| n != 0 && s.gathered.get() == n);
     let direct = if let Some(s) = shared {
         if hf.per_byte > 0 {
             slot.sizes.borrow_mut().clone_from(&s.sizes.borrow());
@@ -641,13 +704,14 @@ fn prefetch(
                 }
                 BatchSource::Held(_) => false,
             };
-        if packed {
-            slot.gathered.set(n);
-        } else {
+        if !packed {
             gather_values(slot, source, start, n, env, hf.per_byte, &mut members);
         }
         packed
     };
+    if direct {
+        slot.gathered.set(n);
+    }
     let members = shared.unwrap_or(slot).members.borrow();
     slot.typed_rows.set(direct.then_some(members.len()));
     let mut positions = slot.positions.borrow_mut();
@@ -1325,6 +1389,148 @@ fn packed_lane_inputs_reach_the_kernel() {
         assert_eq!(rows, vec![vec![Value::Int(n), Value::Int(1)]]);
         assert_eq!(SHARED_ROWS.get(), n as usize);
     }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
+}
+
+#[test]
+fn packed_float_results_are_shared_only_after_success() {
+    use crate::{Database, Environment, HostFunction, LaneError, OpenOptions, Volatility};
+    thread_local! {
+        static SUBMITTED: Cell<usize> = const { Cell::new(0) };
+    }
+    let path = std::env::temp_dir().join(format!("{}-jed-float-reuse.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut db = Database::create(&path, Default::default())
+            .unwrap()
+            .session(Default::default());
+        db.execute(
+            "CREATE TABLE t(id i32 PRIMARY KEY, k i32, a i32, b i32)",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO t SELECT g,g%5,CASE WHEN g%3<>0 THEN g END,
+                    CASE WHEN g%2<>0 THEN g END FROM generate_series(1,600) g",
+            &[],
+        )
+        .unwrap();
+    }
+    let mut builder = Environment::builder();
+    for name in [
+        "wide", "narrower", "negated", "steady", "priced", "prepared", "charging", "stopped",
+    ] {
+        let single = name == "narrower";
+        let mut f = HostFunction::lanes(
+            name,
+            vec!["i32"],
+            if single { "f32" } else { "f64" },
+            Box::new(move |ctx, args, out| {
+                let ids = args[0].as_i32();
+                SUBMITTED.set(SUBMITTED.get() + ids.len());
+                if name == "charging" {
+                    ctx.charge(2).map_err(|e| LaneError::new(0, e))?;
+                }
+                for (i, &id) in ids.iter().enumerate() {
+                    if name == "stopped" && id == 11 {
+                        return Err(LaneError::new(
+                            i,
+                            EngineError::new(SqlState::CostLimitExceeded, "prefix"),
+                        ));
+                    }
+                    if single {
+                        out.as_f32()[i] = id as f32;
+                    } else {
+                        out.as_f64()[i] = f64::from(if name == "negated" { -id } else { id });
+                    }
+                }
+                Ok(())
+            }),
+        )
+        .cost(7)
+        .volatility(if name == "steady" {
+            Volatility::Stable
+        } else {
+            Volatility::Immutable
+        });
+        f = match name {
+            "priced" => f.size_cost(1),
+            "prepared" => f.prepare(Box::new(|_| Ok(None))),
+            _ => f,
+        };
+        builder = builder.register_function(f).unwrap();
+    }
+    let mut db = Database::open_with_options(
+        &path,
+        OpenOptions {
+            environment: builder.build(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .session(crate::SessionOptions {
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        ..Default::default()
+    });
+    // Over several refills, 160 strict survivors of a and 120 of b.
+    // The negative function takes the same inputs but has its own
+    // consumer pair. The stable control must pay exactly the same.
+    for group in ["", " GROUP BY k ORDER BY k"] {
+        let mut control = None;
+        for (name, repeats) in [("steady", 2), ("wide", 1), ("narrower", 1)] {
+            SUBMITTED.set(0);
+            let sql = format!(
+                "SELECT count({name}(a)),min(negated(a)),sum({name}(b))::i64,max({name}(a))::i64,
+                 max(negated(a)),count({name}(b)) FROM t WHERE k<2{group}"
+            );
+            let mut q = db.query(&sql, &[]).unwrap();
+            let rows = q.by_ref().collect::<Result<Vec<_>>>().unwrap();
+            let result = (rows, q.stats().actual_cost);
+            assert_eq!(
+                SUBMITTED.get(),
+                repeats * (160 + 120) + 160,
+                "{name} {group}"
+            );
+            if let Some(previous) = &control {
+                assert_eq!(previous, &result);
+            } else {
+                control = Some(result);
+            }
+        }
+    }
+    // A size-scaled price or prepare hook excludes sharing. A context
+    // charge abandons both speculative calls and runs both scalarly.
+    for name in ["priced", "prepared", "charging"] {
+        SUBMITTED.set(0);
+        let sql = format!("SELECT count({name}(a)),max({name}(a)) FROM t WHERE k<2");
+        let rows = db
+            .query(&sql, &[])
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows, vec![vec![Value::Int(160), Value::Float64(596.0)]]);
+        if name == "charging" {
+            assert!(SUBMITTED.get() > 320);
+        } else {
+            assert_eq!(SUBMITTED.get(), 320, "{name}");
+        }
+    }
+    // A failed prefix is not a reusable answer. Both sites execute
+    // independently and ordinary replay raises the first error.
+    SUBMITTED.set(0);
+    SHARED_ROWS.set(0);
+    let Err(e) = db.query_outcome(
+        "SELECT count(stopped(a)),max(stopped(a)) FROM t WHERE k<2",
+        &[],
+    ) else {
+        panic!("expected prefix failure");
+    };
+    assert_eq!(e.message, "prefix");
+    assert!(SHARED_ROWS.get() >= 4);
+    assert_eq!(SUBMITTED.get(), 2 * SHARED_ROWS.get());
+    drop(db);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
 }

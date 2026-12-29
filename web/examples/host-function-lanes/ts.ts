@@ -20,7 +20,7 @@ export function configure(builder: EnvironmentBuilder): void {
     name: 'line_total',
     argTypes: ['i64', 'i32'],
     result: 'i64',
-    volatility: 'immutable', // not volatile, so jed calls it once per chunk
+    volatility: 'immutable', // jed can batch calls, so avoid relying on invocation counts
     laneKernel: (_ctx, args, out) => {
       const prices = args[0] as BigInt64Array;
       const qtys = args[1] as Int32Array;

@@ -669,9 +669,104 @@ test("whole folds consume compact answers without visiting individual results", 
   db.close();
 });
 
+test("identical immutable float lanes share only successful private results", (t) => {
+  const b = Environment.builder();
+  const copy = t.mock.method(HostLaneScratch.prototype, "copyPacked");
+  const calls = new Map<string, number>();
+  let exposed: Float32Array | undefined;
+  let charged = 0,
+    failed = 0;
+  b.registerFunction({
+    name: "float_charge",
+    argTypes: ["f32"],
+    result: "f64",
+    cost: 3n,
+    volatility: "immutable",
+    laneKernel: (ctx, args, out) => {
+      ctx.charge(1n);
+      const x = args[0] as Float32Array;
+      charged += x.length;
+      (out as Float64Array).set(x);
+    },
+  });
+  b.registerFunction({
+    name: "float_fail",
+    argTypes: ["f32"],
+    result: "f64",
+    cost: 3n,
+    volatility: "immutable",
+    laneKernel: () => {
+      failed++;
+      throw new HostLaneError(1, new EngineError("cost_limit_exceeded", "stop"));
+    },
+  });
+  for (const name of ["float_once", "float_stable", "float_other"]) {
+    b.registerFunction({
+      name,
+      argTypes: ["f32"],
+      result: "f32",
+      cost: 3n,
+      volatility: name === "float_stable" ? "stable" : "immutable",
+      laneKernel: (_ctx, args, out) => {
+        const x = args[0] as Float32Array,
+          dst = out as Float32Array;
+        calls.set(name, (calls.get(name) ?? 0) + x.length);
+        if (name === "float_once") exposed = dst;
+        // Even an intervening kernel misusing a previous writable
+        // output cannot change the value pending for another consumer.
+        if (name === "float_other") exposed?.fill(-999);
+        for (let i = 0; i < x.length; i++) dst[i] = x[i]! + (name === "float_other" ? 1 : 0);
+        x.fill(-99);
+      },
+    });
+  }
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY, k i32, x f32)");
+    s.execute(
+      "INSERT INTO t SELECT g,g%4,CASE WHEN g%5<>0 THEN g::f32 END FROM generate_series(1,513) g",
+    );
+    for (const group of ["", " GROUP BY k ORDER BY k"]) {
+      const run = (name: string) => {
+        calls.clear();
+        copy.mock.resetCalls();
+        exposed = undefined;
+        const x = name + "(x)";
+        const q = s.query(
+          `SELECT sum(${x}),min(float_other(x)),avg(${x}),count(${x}),max(${x}) FROM t WHERE k<3${group}`,
+          [],
+        );
+        const values = [...q];
+        q.close();
+        assert.ok(q.stats.paths.some((p) => p.path.endsWith("/typed") && p.rows === 513n));
+        assert.equal(calls.get("float_other"), 308);
+        return { values, cost: q.cost };
+      };
+      const expected = run("float_stable");
+      assert.equal(calls.get("float_stable"), 4 * 308);
+      const copies = copy.mock.calls.length;
+      assert.deepEqual(run("float_once"), expected);
+      assert.equal(calls.get("float_once"), 308);
+      assert.equal(copy.mock.calls.length * 4, copies);
+    }
+    // Context use abandons speculation. Each occurrence must perform
+    // its own charged work. Failed prefixes likewise remain independent.
+    oneVal(s, "SELECT sum(float_charge(x)) + avg(float_charge(x)) FROM t WHERE k<3");
+    assert.equal(charged, 2 * 308);
+    const failedSql = "SELECT sum(float_fail(x)) + avg(float_fail(x)) FROM t";
+    assert.equal(errOf(() => oneVal(s, failedSql))?.code(), "54P01");
+    assert.equal(failed, 2);
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
 test("floating folds consume ordered compact lanes without boxing extrema or composed operands", (t) => {
   const take = t.mock.method(HostBatch.prototype, "takeFold");
   const builder = Environment.builder();
+  let evaluations = 0;
   builder.registerFunction({
     name: "host_ratio",
     argTypes: ["f32", "f64"],
@@ -681,6 +776,7 @@ test("floating folds consume ordered compact lanes without boxing extrema or com
     laneKernel: (_ctx, args, out) => {
       const x = args[0] as Float32Array,
         y = args[1] as Float64Array;
+      evaluations += x.length;
       for (let i = 0; i < x.length; i++) (out as Float64Array)[i] = x[i]! / y[i]!;
     },
   });
@@ -706,7 +802,13 @@ test("floating folds consume ordered compact lanes without boxing extrema or com
         return { values, paths: rows.stats.paths };
       };
       const expected = run("x::f64/y");
+      evaluations = 0;
       const result = run("host_ratio(x,y)");
+      if (sql.includes("GROUP BY")) {
+        // 513 - 73 multiples of seven - 171 multiples of three
+        // + 24 multiples of both + 3 explicit special values.
+        assert.equal(evaluations, 296);
+      }
       assert.deepEqual(result.values, expected.values, sql);
       for (const { paths } of [expected, result]) {
         const path = paths.find((p) => /^(aggregate|group)\/(typed|packed)$/.test(p.path));

@@ -234,8 +234,8 @@ func TestHostFoldGroupedWindow(t *testing.T) {
 }
 
 // A typed expression may give back a prefetched suffix to the spill
-// consumer. Each aggregate call must still see each selected argument
-// exactly once, including when the values have different widths.
+// consumer. Each aggregate must still charge and consume every selected
+// argument even when several expressions use one physical result.
 func TestHostFoldFloatWindow(t *testing.T) {
 	t.Parallel()
 	open := func(f *HostFunction) *Session {
@@ -281,8 +281,8 @@ func TestHostFoldFloatWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := drainOutcome(rows)
-		// Each call sees 440 selected positions minus 87 strict NULLs.
-		if err != nil || got.Cost != want.Cost || !reflect.DeepEqual(got.Rows, want.Rows) || submitted != 2*353 {
+		// One kernel sees 440 selected positions minus 87 strict NULLs.
+		if err != nil || got.Cost != want.Cost || !reflect.DeepEqual(got.Rows, want.Rows) || submitted != 353 {
 			t.Fatalf("%s: got %+v, want %+v, error %v, submitted %d", tc.sql, got, want, err, submitted)
 		}
 		if !slices.ContainsFunc(rows.Stats().Paths, func(p ExecutionPath) bool {

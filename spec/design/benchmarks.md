@@ -140,6 +140,13 @@ per resident group. Compare `group_stats` and `ratio_group` with their
 the same 64 groups, visit order, arguments and NULL positions. This
 distinguishes repeated group lookup costs from additional transitions.
 
+Use `float_independent` to measure two distinct floating-point calls
+with different NULL maps. Compare `float_interleaved`, which revisits
+each call, and `float_composed`, which consumes one call directly and
+inside grouped arithmetic. Keep `ratio`, `ratio_count` and `ratio_chain`
+as single-use controls. Compare the repeated cases with `ratio_stats`,
+`ratio_group` and `ratio_group_stats` on the original inputs.
+
 The `selected_4`, `selected_32` and `selected_60` families send 4, 32
 and 60 of every 64 rows to the same sum. Compare the direct operand
 with `filtered`, where arithmetic consumes the callback result, and

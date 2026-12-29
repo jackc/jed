@@ -19,9 +19,19 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) {
 		text         string
 		other        *rExpr
 	}
+	type result struct {
+		input      int
+		fn         *hostFuncEntry
+		typ        scalarType
+		cast, op   bool
+		operator   *hostOperatorEntry
+		collatable bool
+		coll       hostInputColl
+	}
 	ids := make(map[source]int)
-	next := make(map[int]*hostBatchSlot)
-	for i := len(slots) - 1; i >= 0; i-- {
+	last := make(map[int]*hostBatchSlot)
+	results := make(map[result]*hostBatchSlot)
+	for i := range slots {
 		slot := &slots[i]
 		call := slot.node
 		hf := call.hostEntry(ext)
@@ -58,9 +68,48 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) {
 				ids[key] = id
 			}
 		}
-		slot.nextInput = next[id]
-		slot.needSizes = hf.perByte > 0 || slot.nextInput != nil && slot.nextInput.needSizes
-		next[id] = slot
+		// Only concrete calls with the registration's own signature
+		// and no site-specific state can use a checked result. Skip
+		// their input copies. On a miss they gather for themselves.
+		if slot.typed != nil && (hf.laneResult.class == layoutFloat32 || hf.laneResult.class == layoutFloat64) &&
+			hf.volatility == VolatilityImmutable && hf.perByte == 0 && hf.prepare == nil &&
+			call.hostInfo == hf.static && call.hostCallSigs == nil && call.hostRes == nil {
+			key := result{input: id, fn: hf, typ: call.result, cast: call.hostCast, op: call.hostOp, operator: call.hostOperator}
+			if call.hostColl != nil {
+				key.collatable, key.coll = true, *call.hostColl
+			}
+			if src := results[key]; src != nil {
+				slot.repeated = src
+				continue
+			}
+			results[key] = slot
+		}
+		if prev := last[id]; prev != nil {
+			prev.nextInput = slot
+		}
+		slot.needSizes = hf.perByte > 0
+		last[id] = slot
+	}
+	for i := len(slots) - 1; i >= 0; i-- {
+		if next := slots[i].nextInput; next != nil && next.needSizes {
+			slots[i].needSizes = true
+		}
+	}
+}
+
+// The source's replacement output, if any, has already been checked and
+// copied into engine storage. Keep independent positions and an owned
+// prefix so either consumer can refill its writable buffers on fallback.
+func (s *hostBatchSlot) copyPackedResult(src *hostBatchSlot) {
+	s.origin = src
+	s.valid, s.answered, s.strictPacked = src.valid, src.answered, src.strictPacked
+	s.err = nil
+	s.member = append(s.member[:0], src.member...)
+	dst, from := &s.lanes.out, &src.lanes.out
+	if s.typed.laneResult.class == layoutFloat64 {
+		dst.Float64 = append(dst.Float64[:0], from.Float64[:s.answered]...)
+	} else {
+		dst.Float32 = append(dst.Float32[:0], from.Float32[:s.answered]...)
 	}
 }
 
