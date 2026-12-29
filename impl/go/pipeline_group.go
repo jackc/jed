@@ -184,7 +184,7 @@ func (g *pipelineGroups) foldRow() error {
 	}
 	if g.bounded && (rejected || g.resident > int64(db.session.workMem)) {
 		g.charge.releaseAll()
-		spill, err := db.laneGroupHandover(g.table, g.own)
+		spill, err := db.laneGroupHandover(g.table, nil, g.own)
 		if err != nil {
 			return err
 		}
@@ -384,7 +384,7 @@ func (c *batchColumn) groupWords(n int, words *[typedBatchRows]uint64) {
 }
 
 func (g *pipelineGroups) finish() (groupOutput, error) {
-	return finishGroups(g.plan, g.inputTypes, g.table, g.fold, g.env, g.meter, g.bounded)
+	return finishGroups(g.plan, g.inputTypes, g.table, g.fold, nil, g.env, g.meter, g.bounded)
 }
 
 // Decimal GROUP BY uses the ordinary scan and filter schedule. Only

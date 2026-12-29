@@ -737,7 +737,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		registerGroup := func(gi int) {
 			g := &groups[gi]
 			index.insert(g.keys(), gi)
-			if g.accs == nil {
+			if index.compact != nil {
+				index.compact.add(gi)
+			} else if g.accs == nil {
 				g.accs = newAccsForSpecs(plan.aggSpecs, zone)
 			}
 		}
@@ -779,12 +781,16 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			run.bound = 0
 			charge.releaseAll()
-			sp, err := db.laneGroupHandover(groups, own)
+			sp, err := db.laneGroupHandover(groups, index.compact, own)
 			if err != nil {
 				return err
 			}
 			spilled = sp
 			groupedFold = nil
+			if index.compact != nil {
+				// The leaf closure can outlive the in-memory group table.
+				*index.compact = hostWindowGroups{}
+			}
 			groups, index = nil, laneGroupIndex{}
 			return nil
 		}
@@ -1167,19 +1173,20 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			var window *hostFoldWindow
 			label := "aggregate/typed"
 			if !reduce && !spillable && run.bound != 0 {
-				window = batch.bindWindow(gset.keyCols, store.colTypes, env)
+				window = batch.bindWindow(gset.keyCols, store.colTypes, plan.aggSpecs, env)
 				if window != nil && grouped {
 					label = "group/typed"
-					window.group.groups = &groups
-					window.group.lookup = func(v Value) (int, error) {
+					index.compact = window.group
+					index.compact.lookup = func(v Value) (int, bool, error) {
 						key := []Value{v}
 						if gi, found := index.lookup(key); found {
-							return gi, nil
+							return gi, true, nil
 						}
-						return admitGroup(key)
+						gi, err := admitGroup(key)
+						return gi, !bounded || resizeGroup(0), err
 					}
 					if bounded {
-						window.group.resize = resizeGroup
+						index.compact.resize = resizeGroup
 					}
 				}
 			}
@@ -1366,6 +1373,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 			}
 			a := groups[gi].accs
+			if index.compact != nil {
+				a = index.compact.restore(gi)
+			}
 			for s := range opRead {
 				if !variable[s] {
 					if e := foldOperand(a[s], n, i, s); e != nil {
@@ -1378,6 +1388,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return e
 				}
 				resizeGroup(accVariableBytes(a[s]) - before)
+			}
+			if index.compact != nil {
+				index.compact.save(gi)
 			}
 			foldLive += meter.Accrued - foldStart
 			// Past work_mem, or once the account turns a reservation away, the table hands over like
@@ -1447,7 +1460,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		return groupOutput{spool: out}, true, nil
 	}
 	if grouped {
-		out, err := finishGroups(plan, store.colTypes, groups, groupedFold, env, meter, bounded)
+		out, err := finishGroups(plan, store.colTypes, groups, groupedFold, index.compact, env, meter, bounded)
 		if err != nil {
 			return groupOutput{}, false, err
 		}
@@ -1794,13 +1807,14 @@ func (r aggregateReuse) finalizeRow(keys []Value, accs []*acc) (storedRow, error
 	return srow, nil
 }
 
-// Keep original key values on the groups. Index only the equality
-// representation, using the ordinary row key for tuples and decimals.
+// Keep original key values on the groups. The equality index assigns
+// the same ordinals to record visits and compact typed transitions.
 type laneGroupIndex struct {
-	words  map[int64]int
-	text   map[string]int
-	tuples *keyMap[int]
-	null   int
+	compact *hostWindowGroups // optional typed states addressed by these ordinals
+	words   map[int64]int
+	text    map[string]int
+	tuples  *keyMap[int]
+	null    int
 }
 
 func newLaneGroupIndex() laneGroupIndex {
@@ -2436,14 +2450,18 @@ func (g *laneGroup) payload() int64 {
 // laneGroupHandover moves the lane's in-memory groups (in creation order) into the spill structures —
 // exactly what blockingAggregate would hold after folding the same rows: each group's state is put in
 // the map, then its key row is pushed to the key spool (memory.md §6.6.1).
-func (db *engine) laneGroupHandover(groups []laneGroup, own *blockingOwner) (*laneGroupSpill, error) {
+func (db *engine) laneGroupHandover(groups []laneGroup, host *hostWindowGroups, own *blockingOwner) (*laneGroupSpill, error) {
 	db.laneTools().handovers++
 	spill := &laneGroupSpill{groups: own.stateMap(), keys: own.spool()}
 	for ordinal := range groups {
 		g := &groups[ordinal]
-		state := make(storedRow, 0, 1+len(g.accs))
+		accs := g.accs
+		if host != nil {
+			accs = host.restore(ordinal)
+		}
+		state := make(storedRow, 0, 1+len(accs))
 		state = append(state, IntValue(int64(ordinal)))
-		for _, a := range g.accs {
+		for _, a := range accs {
 			state = append(state, CompositeValue(blockingAccRow(a)))
 		}
 		if err := spill.groups.put(g.keys(), state); err != nil {

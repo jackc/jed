@@ -134,6 +134,12 @@ compaction map. Use `shared_group` for a grouped expression with several
 consumers. Compare the same SQL before and after, and keep single calls
 and independent input tuples as controls.
 
+Use `group_stats` and `ratio_group_stats` to measure several transitions
+per resident group. Compare `group_stats` and `ratio_group` with their
+`strided_` counterparts. Change only the stored key values, keeping
+the same 64 groups, visit order, arguments and NULL positions. This
+distinguishes repeated group lookup costs from additional transitions.
+
 The `selected_4`, `selected_32` and `selected_60` families send 4, 32
 and 60 of every 64 rows to the same sum. Compare the direct operand
 with `filtered`, where arithmetic consumes the callback result, and

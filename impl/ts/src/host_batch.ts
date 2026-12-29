@@ -34,6 +34,7 @@ import { HostContext } from "./host_context.ts";
 import { HostLaneScratch, laneResultValue } from "./host_lane.ts";
 import type { HostSig } from "./host_type.ts";
 import { integerColumn, numberOp, NULL_INTEGER } from "./integer_pipeline.ts";
+import { decodeWindow } from "./integer_selection.ts";
 import { floatProjection, type FloatBind, type FloatRead } from "./pipeline_float.ts";
 import type { PackedLeaf } from "./pmap.ts";
 import type { FoldSelection } from "./span_filter.ts";
@@ -90,6 +91,9 @@ export type FoldLane = NonNullable<HostLaneScratch["numeric"]>;
 // we may no longer decline and retry a calculation in another representation.
 type IntegerRead = (m: Meter, at: ColumnAt, leaf?: PackedLeaf) => bigint | null;
 type WindowRead = (offset: number) => bigint | number | null;
+// Direct results need no expression reader. Their compact positions
+// remain specific to that call even when it shared its input gather.
+export type OrderedInput = WindowRead | { lane: FoldLane; member: number[]; price: number };
 
 function integerValue(v: Value): bigint | null {
   if (v.kind === "null") return null;
@@ -243,6 +247,8 @@ export function bindOrderedFold(
 ) {
   let leaf: PackedLeaf;
   let first = 0;
+  let keys: Float64Array | undefined;
+  let keyOffset = 0;
   const columns = new Map<number, WindowRead>();
   const binders: ((leaf: PackedLeaf) => boolean)[] = [];
   const column = (c: number): WindowRead => {
@@ -255,7 +261,7 @@ export function bindOrderedFold(
     });
     const get = (offset: number) => {
       const i = first + offset;
-      const n = read ? read(i) : leaf.numSlot(i, c);
+      const n = c === key && keys ? keys[keyOffset + offset]! : read ? read(i) : leaf.numSlot(i, c);
       if (!Number.isNaN(n)) return n === NULL_INTEGER ? null : n;
       const x = integerValue(leaf.col(i, c));
       return x === null ? null : exactNumber(x);
@@ -381,9 +387,16 @@ export function bindOrderedFold(
       }
     }
   };
-  const reads: WindowRead[] = [];
+  const reads: OrderedInput[] = [];
   for (const spec of specs) {
     if (!spec.operand || (!callbacks && !integerAccumulator(spec))) return;
+    if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
+    if (callbacks && spec.operand.kind === "hostFunc") {
+      const slot = callbacks.slots[next++];
+      if (!slot || slot.node !== spec.operand) return;
+      reads.push({ lane: slot.lanes.numeric!, member: slot.member, price: slot.foldPrice });
+      continue;
+    }
     const projection = callbacks?.floats?.get(spec.operand);
     if (projection) {
       next += projection.slots;
@@ -399,7 +412,6 @@ export function bindOrderedFold(
     const read = bind(spec.operand);
     if (!read) return;
     reads.push(read);
-    if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
   }
   // The callback admission proof already includes all fixed call prices.
   // Without callbacks only operators, filter and accumulator work remain.
@@ -407,6 +419,20 @@ export function bindOrderedFold(
   if (limit > BigInt(Number.MAX_SAFE_INTEGER)) return;
   const charges = callbacks?.charges ?? new FoldCharges(limit, filter);
   const group = key === undefined ? undefined : column(key);
+  let scratch: Float64Array | undefined;
+  // Decode the key once, including when another operand uses it. A wide
+  // integer outside the safe range leaves the exact reader in charge.
+  const decodeKeys = (size: number, selected: FoldSelection | null, meter: Meter) => {
+    if (selected?.keys) {
+      keys = selected.keys;
+      keyOffset = first - selected.first;
+    } else {
+      scratch ??= new Float64Array(FOLD_BATCH_ROWS);
+      keys = decodeWindow(leaf, key!, first, first + size, scratch, meter) ? scratch : undefined;
+      keyOffset = 0;
+    }
+    return keys;
+  };
   let ready = false;
   const start = (p: PackedLeaf, row: number) => {
     first = row;
@@ -417,7 +443,7 @@ export function bindOrderedFold(
     ready = true;
     return true;
   };
-  return { kind: "ordered" as const, start, reads, group, charges, fill: undefined };
+  return { kind: "ordered" as const, start, reads, group, decodeKeys, charges, fill: undefined };
 }
 
 // Whether `e` is free and cannot raise, so a prefetch may evaluate it without a meter: a column or

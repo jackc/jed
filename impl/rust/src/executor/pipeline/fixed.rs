@@ -440,10 +440,48 @@ impl IntegerSum {
         Ok(self.0.charge)
     }
 
+    /// Resident groups may spill after any input. Keep the group's
+    /// own numerator current, including on cancellation back to zero.
+    #[inline]
+    pub fn add_grouped(sum: &mut Decimal, value: i64, units: &mut i64) -> i64 {
+        let (before, after) = sum.add_integer_input(value);
+        let old = coefficient_groups(before);
+        let operand = coefficient_groups(i128::from(value));
+        *units += i64::from(old.max(operand).saturating_sub(1)) * COSTS.decimal_work;
+        (i64::from(coefficient_groups(after)) - i64::from(old)) * MEMORY_DECIMAL_GROUP
+    }
+
     pub fn finish(self) -> Result<Value> {
         Ok(self
             .0
             .finish(Self::INPUT, false)?
             .map_or(Value::Null, Value::Decimal))
+    }
+}
+
+#[test]
+fn grouped_integer_prefixes_match_ordered_cost_and_residency() {
+    let mut expected = IntegerSum::default();
+    let mut sum = Decimal::from_i64(0);
+    for x in [
+        0,
+        9_999,
+        1,
+        -10_000,
+        -99_999_999,
+        -1,
+        100_000_000,
+        i64::MAX,
+        i64::MAX,
+        i64::MIN,
+        i64::MIN,
+        2,
+        0,
+    ] {
+        let mut units = 0;
+        let delta = IntegerSum::add_grouped(&mut sum, x, &mut units);
+        assert_eq!(expected.add(x).unwrap(), units);
+        assert_eq!(expected.payload_change(), delta);
+        assert_eq!(expected.decimal(), sum);
     }
 }

@@ -923,6 +923,25 @@ impl Decimal {
         Decimal::from_small(u < 0, scale, u.unsigned_abs() as u128)
     }
 
+    /// Update a scale-zero aggregate numerator in place. At most i64::MAX
+    /// signed i64 inputs fit in i128. Return both coefficients so the
+    /// caller can account for the work and the change in storage.
+    #[inline]
+    pub(crate) fn add_integer_input(&mut self, input: i64) -> (i128, i128) {
+        debug_assert_eq!(self.scale, 0);
+        let Mag::Small(lo, hi) = &mut self.mag else {
+            unreachable!("integer numerator fits the inline coefficient")
+        };
+        let mag = i128::from(*hi) << 64 | i128::from(*lo);
+        let before = if self.neg { -mag } else { mag };
+        let after = before + i128::from(input);
+        self.neg = after < 0;
+        let bits = after.unsigned_abs();
+        *lo = bits as u64;
+        *hi = (bits >> 64) as u64;
+        (before, after)
+    }
+
     /// A fixed-width `numeric(p,s)` slot's integer (spec/fileformat/format.md "Fixed-width column
     /// slot"): the value's unscaled integer `self × 10^scale` for a column scale that may be
     /// negative. `None` when the value is not already at that scale's rounding — more than

@@ -1,4 +1,4 @@
-//! Pure integer inputs to the same ordered window as typed callbacks.
+//! Bounded integer expressions over columns and typed callback outputs.
 //! Operations run over selected rows, ahead of any accumulator changes.
 //! A checked fault leaves the entire window to the ordered SQL evaluator.
 use super::*;
@@ -10,6 +10,7 @@ pub(super) const SLOTS: usize = 64;
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Column(usize, ScalarType),
+    Call(usize),
     Constant(Option<i64>),
     Cast(usize, ScalarType),
     Binary(ArithOp, usize, usize, ScalarType),
@@ -27,6 +28,7 @@ pub(in crate::executor::exec_scan) struct Program {
     ops: Vec<Op>,
     slots: Vec<Vec<Option<i64>>>,
     outputs: Vec<Output>,
+    group_units: Option<i64>,
     pub(super) selected: usize,
     pub(in crate::executor::exec_scan) bound: i64,
 }
@@ -37,6 +39,7 @@ struct Binder<'a> {
     remaining: usize,
     units: i64,
     ops: Vec<Op>,
+    calls: Option<(&'a HostBatch, &'a Engine)>,
 }
 
 impl Binder<'_> {
@@ -53,6 +56,16 @@ impl Binder<'_> {
     fn bind(&mut self, e: &RExpr) -> Option<usize> {
         self.remaining = self.remaining.checked_sub(1)?;
         let op = match e {
+            RExpr::HostFunc { .. } => {
+                let (batch, db) = self.calls?;
+                let (id, ty) = batch.numeric_input(e, db, &mut self.units)?;
+                if !ty.is_integer() {
+                    return None;
+                }
+                // The call site, not its argument list, identifies
+                // this input even when another call shares the gather.
+                Op::Call(id)
+            }
             RExpr::Arith {
                 op,
                 lhs,
@@ -60,13 +73,13 @@ impl Binder<'_> {
                 result,
                 ..
             } if result.is_integer() => {
-                self.units += operator_cost(op.op_name());
+                self.units = self.units.checked_add(operator_cost(op.op_name()))?;
                 Op::Binary(*op, self.bind(lhs)?, self.bind(rhs)?, *result)
             }
             RExpr::Neg {
                 operand, result, ..
             } if result.is_integer() => {
-                self.units += operator_cost("neg");
+                self.units = self.units.checked_add(operator_cost("neg"))?;
                 Op::Binary(
                     ArithOp::Sub,
                     self.intern(Op::Constant(Some(0))),
@@ -80,7 +93,7 @@ impl Binder<'_> {
                 to_entry: None,
                 ..
             } if target.is_integer() => {
-                self.units += COSTS.operator_eval;
+                self.units = self.units.checked_add(COSTS.operator_eval)?;
                 let source = self.bind(inner)?;
                 if let Op::Constant(value) = self.ops[source] {
                     if value.is_some_and(|n| !target.in_range(n)) {
@@ -126,7 +139,7 @@ impl Binder<'_> {
             let otherwise = Some((x, self.units - units));
             return Some(Output {
                 slot,
-                units: units + COSTS.operator_eval,
+                units: units.checked_add(COSTS.operator_eval)?,
                 otherwise,
             });
         }
@@ -145,19 +158,21 @@ impl Program {
         types: &[ColType],
         params: &[Value],
         grouped: bool,
+        calls: Option<(&HostBatch, &Engine)>,
     ) -> Option<Self> {
         if specs.len() > SLOTS
-            || !specs.iter().any(|s| {
-                matches!(
-                    s.operand,
-                    Some(
-                        RExpr::Arith { .. }
-                            | RExpr::Neg { .. }
-                            | RExpr::Cast { .. }
-                            | RExpr::Coalesce { .. }
+            || calls.is_none()
+                && !specs.iter().any(|s| {
+                    matches!(
+                        s.operand,
+                        Some(
+                            RExpr::Arith { .. }
+                                | RExpr::Neg { .. }
+                                | RExpr::Cast { .. }
+                                | RExpr::Coalesce { .. }
+                        )
                     )
-                )
-            })
+                })
         {
             return None;
         }
@@ -167,14 +182,25 @@ impl Program {
             remaining: SLOTS,
             units: 0,
             ops: vec![],
+            calls,
         };
         let mut outputs = Vec::new();
         let mut bound = if grouped { COSTS.state_entry } else { 0 };
+        let mut group_units = grouped.then_some(0i64);
         for s in specs {
             let output = b.operand(s.operand.as_ref()?)?;
-            bound += output.units + output.otherwise.map_or(0, |x| x.1);
+            bound = bound
+                .checked_add(output.units)?
+                .checked_add(output.otherwise.map_or(0, |x| x.1))?;
             if matches!(s.plan, AggPlan::SumDecimal | AggPlan::Avg) {
-                bound += 9 * COSTS.decimal_work;
+                bound = bound.checked_add(9 * COSTS.decimal_work)?;
+            }
+            // A checked SUM may stop mid-row. Conditional alternatives
+            // also need the actual positions reached by that operand.
+            if matches!(s.plan, AggPlan::SumInt) || output.otherwise.is_some() {
+                group_units = None;
+            } else if let Some(total) = &mut group_units {
+                *total += output.units;
             }
             outputs.push(output);
         }
@@ -193,6 +219,7 @@ impl Program {
             ops: b.ops,
             slots,
             outputs,
+            group_units,
             selected: 0,
             bound,
         })
@@ -204,6 +231,7 @@ impl Program {
         span: std::ops::Range<usize>,
         keep: Option<&[bool]>,
         log: Option<&paths::PathLog>,
+        calls: Option<(&HostBatch, &Engine)>,
     ) -> std::result::Result<(), ()> {
         // Dense arithmetic over compact positions avoids evaluating rejected
         // expressions and revisiting the mask at every operation.
@@ -225,6 +253,10 @@ impl Program {
             let dst = &mut out[0][..n];
             match op {
                 Op::Constant(_) => (),
+                Op::Call(id) => {
+                    let (batch, db) = calls.ok_or(())?;
+                    batch.read_numeric(id, db, keep.map(|_| &rows[..n]), dst)?;
+                }
                 Op::Column(c, ty) => {
                     let pos = |i| if keep.is_some() { rows[i] as usize } else { i };
                     if let Some(p) = &node.packed
@@ -314,6 +346,20 @@ impl Program {
             }
         }
         Ok(work)
+    }
+
+    #[inline]
+    pub(super) fn group_values(
+        &self,
+        row: usize,
+        work: &mut i64,
+    ) -> Option<impl Iterator<Item = Option<i64>> + '_> {
+        *work += self.group_units?;
+        Some(
+            self.outputs
+                .iter()
+                .map(move |out| self.slots[out.slot][row]),
+        )
     }
 
     #[inline]

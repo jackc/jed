@@ -17,6 +17,8 @@ const BUCKETS: usize = 256;
 struct Keys {
     col: usize,
     ty: ScalarType,
+    words: Vec<i64>,
+    decoded: bool,
     recent: Box<[(i64, usize)]>,
     null: Option<usize>,
     scratch: Row,
@@ -29,6 +31,8 @@ impl Keys {
             [c] => Some(Self {
                 col: *c,
                 ty: pipeline::integer_slot(types.get(*c)?)?,
+                words: vec![0; expressions::ROWS],
+                decoded: false,
                 recent: vec![(0, usize::MAX); BUCKETS].into_boxed_slice(),
                 null: None,
                 scratch: Row::new(),
@@ -37,31 +41,64 @@ impl Keys {
         })
     }
 
+    fn decode(&mut self, node: &Node, span: std::ops::Range<usize>, table: &GroupTable) {
+        self.decoded = node.packed.as_ref().is_some_and(|packed| {
+            let len = span.len();
+            pipeline::selection::decode(
+                packed,
+                self.col,
+                span,
+                &mut self.words[..len],
+                table.db.paths.as_deref(),
+            )
+        });
+    }
+
     #[inline]
     fn group(
         &mut self,
         table: &mut GroupTable,
         node: &Node,
         i: usize,
+        offset: usize,
         meter: &mut Meter,
         rejected: &mut bool,
     ) -> Result<usize> {
-        let key = node.integer_at(i, self.col, self.ty);
+        let key = if self.decoded {
+            let x = self.words[offset];
+            (x != i64::MAX || self.ty.class_body_width() == 8 && !node.col_is_null(i, self.col))
+                .then_some(x)
+        } else {
+            node.integer_at(i, self.col, self.ty)
+        };
         if let Some(x) = key {
-            let (word, g) = self.recent[x as usize % BUCKETS];
+            let (word, g) = self.recent[pipeline::integer_bucket(x, BUCKETS)];
             if word == x && g != usize::MAX {
                 return Ok(g);
             }
         } else if let Some(g) = self.null {
             return Ok(g);
         }
+        self.lookup(table, node, i, key, meter, rejected)
+    }
+
+    #[inline(never)]
+    fn lookup(
+        &mut self,
+        table: &mut GroupTable,
+        node: &Node,
+        i: usize,
+        key: Option<i64>,
+        meter: &mut Meter,
+        rejected: &mut bool,
+    ) -> Result<usize> {
         // A stored integer key has zero hash payload. Only a miss
         // needs the original typed representative and the ordinary map.
         self.scratch.clear();
         self.scratch.push(node.col_at(i, self.col)?);
         let g = table.group(&mut self.scratch, meter, rejected)?;
         if let Some(x) = key {
-            self.recent[x as usize % BUCKETS] = (x, g);
+            self.recent[pipeline::integer_bucket(x, BUCKETS)] = (x, g);
         } else {
             self.null = Some(g);
         }
@@ -168,6 +205,12 @@ impl<'a> IntegerWindow<'a> {
         // next checkpoint. Resume lazily from the ordinary accumulator
         // on the first present value, including after a fallback row.
         self.whole_sums.resize_with(whole.len(), || None);
+        if let Some(groups) = table.as_deref() {
+            self.keys
+                .as_mut()
+                .unwrap()
+                .decode(node, span.clone(), groups);
+        }
         let read = |si, i, offset, meter: &mut Meter, work: &mut i64| {
             if let Some(program) = program {
                 Ok(program.read(si, offset, work))
@@ -180,8 +223,9 @@ impl<'a> IntegerWindow<'a> {
             if keep.is_some_and(|mask| !mask[offset]) {
                 continue;
             }
-            // Host slots retain original offsets. Pure SQL slots are compact.
-            let offset = if program.is_some() {
+            // Raw callback outcomes retain original offsets. Bound
+            // expression slots from either source are compact.
+            let input = if program.is_some() {
                 progress.kept
             } else {
                 offset
@@ -190,19 +234,34 @@ impl<'a> IntegerWindow<'a> {
             let work = &mut progress.work;
             if let Some(groups) = table.as_deref_mut() {
                 let mut rejected = false;
-                let g = self
-                    .keys
-                    .as_mut()
-                    .unwrap()
-                    .group(groups, node, i, meter, &mut rejected)?;
-                for si in 0..groups.plan.agg_specs.len() {
-                    let Some(x) = read(si, i, offset, meter, work)? else {
-                        continue;
-                    };
+                let g = self.keys.as_mut().unwrap().group(
+                    groups,
+                    node,
+                    i,
+                    offset,
+                    meter,
+                    &mut rejected,
+                )?;
+                let n = groups.plan.agg_specs.len();
+                let mut step = |si: usize, x, work: &mut i64| -> Result<()> {
                     let delta =
                         transition(&mut groups.groups[g].1[si], x, work, None, &self.tags, si)?;
                     if groups.bounded && delta != 0 {
                         groups.resize(delta, &mut rejected);
+                    }
+                    Ok(())
+                };
+                if let Some(values) = program.and_then(|p| p.group_values(input, work)) {
+                    for (si, value) in values.enumerate() {
+                        if let Some(x) = value {
+                            step(si, x, work)?;
+                        }
+                    }
+                } else {
+                    for si in 0..n {
+                        if let Some(x) = read(si, i, input, meter, work)? {
+                            step(si, x, work)?;
+                        }
                     }
                 }
                 if groups.bounded && (rejected || groups.resident > self.budget) {
@@ -211,7 +270,7 @@ impl<'a> IntegerWindow<'a> {
                 }
             } else {
                 for (si, acc) in whole.iter_mut().enumerate() {
-                    if let Some(x) = read(si, i, offset, meter, work)? {
+                    if let Some(x) = read(si, i, input, meter, work)? {
                         transition(acc, x, work, Some(&mut self.whole_sums[si]), &self.tags, si)?;
                     }
                 }
@@ -277,8 +336,5 @@ fn transition(
     }
     // A group can spill after any row. Update the resident state and
     // measure its growth before admitting another group.
-    let mut total = resume();
-    *work += total.add(x)?;
-    *sum = total.decimal();
-    Ok(total.payload_change())
+    Ok(IntegerSum::add_grouped(sum, x, work))
 }

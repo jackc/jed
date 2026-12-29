@@ -544,10 +544,12 @@ test("nonadjacent grouped consumers gather each argument tuple once and invoke e
   const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n, capturePaths: true });
   try {
     s.execute("CREATE TABLE t(id i32 PRIMARY KEY,k i32,v i64,w i32)");
+    // Strided keys share their low 16 bits. 0 and 65537 collide in
+    // the lookup cache and must still reach different accumulators.
     s.execute(
-      "INSERT INTO t SELECT g,g%5,CASE WHEN g%7<>0 THEN g END,CASE WHEN g%11<>0 THEN g%13 END FROM generate_series(1,513) g",
+      "INSERT INTO t SELECT g,CASE WHEN g%17=0 THEN 65537 ELSE (g%5-2)*65536 END,CASE WHEN g%7<>0 THEN g END,CASE WHEN g%11<>0 THEN g%13 END FROM generate_series(1,513) g",
     );
-    const tail = " FROM t WHERE k<3 GROUP BY k ORDER BY k";
+    const tail = " FROM t WHERE k<100000 GROUP BY k ORDER BY k";
     const expected = rowsOf(s, "SELECT k,count(v*w),min(v*k),sum(v*w+k),max(v*k),min(v*w)" + tail);
     const rows = s.query(
       "SELECT k,count(probe_mul(v,w)),min(probe_mul(v,k)),sum(probe_other(v,w)+k),max(probe_other(v,k)),min(probe_mul(v,w))" +
@@ -559,6 +561,8 @@ test("nonadjacent grouped consumers gather each argument tuple once and invoke e
     const typed = rows.stats.paths.find((p) => p.path === "group/typed");
     assert.equal(typed?.rows, 513n);
     assert.equal(typed.materializedRows, 0n);
+    // The predicate, group lookup and +k share a single key window.
+    assert.equal(rows.stats.paths.find((p) => p.path === "decode/integer")?.rows, 513n);
     const active = gather.mock.calls.filter((c) => c.result).length;
     assert.ok(active > 2);
     assert.equal(copy.mock.calls.length, (3 * active) / 2);

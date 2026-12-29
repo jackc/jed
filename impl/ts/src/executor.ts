@@ -268,7 +268,7 @@ import {
   typeHasComposite,
 } from "./domain.ts";
 import { executionStopped, Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
-import { bindOrderedFold, type FoldCharges, type FoldLane, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
+import { bindOrderedFold, type FoldCharges, type FoldLane, type OrderedInput, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
 import {
   classInteger,
   classKeyWidth,
@@ -36867,39 +36867,51 @@ export class Engine {
           indexN = new Map();
           nullGi = -1;
         };
-        // Integer keys are exact numbers when possible, otherwise full
-        // bigints. Only the first representative needs a typed Value.
-        const groupAccs = (key: bigint | number | null) => {
+        // The cache owns no group state. Misses and exact wide keys use
+        // the same indexes as the individual record path.
+        const ordered = reduction?.kind === "ordered" ? reduction : undefined;
+        if (ordered?.group && selection && selection.column === key) selection.keys = new Float64Array(INTEGER_BATCH);
+        const recent = ordered?.group ? new Uint32Array(INTEGER_BATCH) : undefined;
+        const recentKeys = recent ? new Float64Array(recent.length) : undefined;
+        const lookup = (key: bigint | number | null) => {
           const kn = typeof key === "number" ? key : Number.NaN;
           const gi = typeof key === "number" ? indexN.get(key)
             : key === null ? nullGi : index.get(key);
-          if (gi !== undefined && gi >= 0) return groups[gi]!.accs;
+          if (gi !== undefined && gi >= 0) return gi;
           const value = key === null ? nullValue() : keyValue(BigInt(key));
-          return groups[insertGroup([value], kn, key)]!.accs;
+          return insertGroup([value], kn, key);
         };
+        const groupId = (x: number) => {
+          if (x === Infinity) return nullGi >= 0 ? nullGi : lookup(null);
+          // Mix high bits into the slot for keys with a power-of-two
+          // stride. Only a full safe-number comparison proves a hit.
+          const slot = (x ^ (x >>> 16)) & (INTEGER_BATCH - 1);
+          const id = recent![slot]! - 1;
+          if (id >= 0 && recentKeys![slot] === x) return id;
+          const found = lookup(x);
+          recent![slot] = found + 1;
+          recentKeys![slot] = x;
+          return found;
+        };
+        const apply = ordered && bindOrderedTransitions(
+          ordered.reads, plan.aggSpecs, meter, ordered.charges, bounded ? accountGrowth : undefined,
+        );
         // Arithmetic can fail and groups can spill. Consume these lanes
         // together in input order and keep the unread suffix on hand.
         const consumeOrdered = (
           window: Extract<typeof reduction, { kind: "ordered" }>, size: number,
           selected: typeof selection, offset: number, debit: FoldCharges,
         ) => {
+          const keys = window.group && window.decodeKeys(size, selected, meter);
+          const base = selected?.keys ? offset : 0;
           for (let j = 0; j < size; j++) {
             visited++;
             debit.pending += debit.filter;
             if (selected && !selected.keep[j + offset]) continue;
             nsurv++;
-            const accs = window.group ? groupAccs(window.group(j)) : whole;
-            for (let s = 0; s < accs.length; s++) {
-              const x = window.reads[s]!(j);
-              if (x === null) continue;
-              const a = accs[s]!;
-              const before = variable[s] ? accVariableBytes(a) : 0;
-              const work = typeof x === "number" && (a.plan === "sumDecimal" || a.plan === "avg")
-                ? foldSmallDecimal(a, x, 0) : -1;
-              if (work >= 0) debit.pending += work * debit.decimal;
-              else foldNumber(a, x, meter, plan.aggSpecs[s]!, debit);
-              if (variable[s]) accountGrowth(a, before);
-            }
+            const accs = keys ? groups[groupId(keys[base + j]!)]!.accs
+              : window.group ? groups[lookup(window.group(j))]!.accs : whole;
+            apply!(accs, j);
             if (bounded && (resident > budget || rejected)) {
               handover();
               return j + 1;
@@ -36984,7 +36996,7 @@ export class Engine {
             }
             if (selection && n.packed && i >= selectionEnd) {
               selectionEnd = Math.min(last + 1, i + INTEGER_BATCH);
-              selected = selection.select(n.packed, i, selectionEnd) ? selection : null;
+              selected = selection.select(n.packed, i, selectionEnd, meter) ? selection : null;
             }
             if (reduction && n.packed && i >= nextBatch && charges?.active && !charges.pending && (!span || selected)) {
               const end = Math.min(last + 1, i + 256 - (visited & 255), selected ? selectionEnd : last + 1);
@@ -58953,6 +58965,64 @@ function addFloatInput(a: Acc, n: number): void {
     const x = canonFloat(n);
     a.floatTotal = a.floatWidth === "f32" ? Math.fround(a.floatTotal + x) : a.floatTotal + x;
   }
+}
+
+// Bind the transition once per output. A complete direct lane has no
+// remaining call errors. Only SUM(i16/i32) can trap in its transition,
+// so the other direct folds can pay their fixed call prices together.
+// Expressions and checked sums retain left-to-right, reached charges.
+function bindOrderedTransitions(
+  inputs: OrderedInput[], specs: AggSpec[], meter: Meter, debit: FoldCharges,
+  grow?: (a: Acc, before: number) => void,
+) {
+  type Step = (accs: Acc[], j: number) => void;
+  const fixed = inputs.every((input, s) => typeof input !== "function" && specs[s]!.plan !== "sumInt");
+  let price = 0;
+  const steps = inputs.map((input, s): Step => {
+    const spec = specs[s]!;
+    if (fixed && typeof input !== "function") {
+      const { member, lane } = input;
+      price += input.price;
+      if (spec.plan === "count") return (accs, j) => {
+        if (member[j]! >= 0) accs[s]!.count += 1n;
+      };
+      if (spec.plan === "sumFloat" || spec.plan === "avgFloat") return (accs, j) => {
+        const pos = member[j]!;
+        if (pos >= 0) foldFloatInput(accs[s]!, lane.values![pos] as number);
+      };
+    }
+    const read = typeof input === "function" ? input : (j: number) => {
+      if (!fixed) debit.pending += input.price;
+      const pos = input.member[j]!;
+      return pos < 0 ? null : input.lane.values![pos]!;
+    };
+    // Only the scale-zero decimal numerators have variable size.
+    // Keep wide inputs exact when the compact coefficient cannot add them.
+    if (spec.plan === "sumDecimal" || spec.plan === "avg") return (accs, j) => {
+      const x = read(j);
+      if (x === null) return;
+      const a = accs[s]!;
+      const before = grow ? decimalSumBytes(a) : 0;
+      const n = Number(x);
+      const work = Number.isSafeInteger(n) ? foldSmallDecimal(a, n, 0) : -1;
+      if (work >= 0) debit.pending += work * debit.decimal;
+      else foldDecimalInput(a, BigInt(x), meter, debit);
+      if (grow) grow(a, before);
+    };
+    return (accs, j) => foldNumber(accs[s]!, read(j), meter, spec, debit);
+  });
+  if (steps.length === 1) {
+    const step = steps[0]!;
+    if (!price) return step;
+    return (accs: Acc[], j: number) => {
+      debit.pending += price;
+      step(accs, j);
+    };
+  }
+  return (accs: Acc[], j: number) => {
+    debit.pending += price;
+    for (let i = 0; i < steps.length; i++) steps[i]!(accs, j);
+  };
 }
 
 // Each lane contains its own non-NULL answers in input order. No result

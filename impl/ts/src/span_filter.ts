@@ -29,6 +29,7 @@ import {
 } from "./eval.ts";
 import { kregOf } from "./engine_kernel.ts";
 import { INTEGER_BATCH, integerColumn, integerPredicate, integerTest } from "./integer_pipeline.ts";
+import { decodeWindow } from "./integer_selection.ts";
 import { flipCompare } from "./operator_facts.ts";
 import {
   type AggSpec,
@@ -192,8 +193,11 @@ export type LaneFilter =
 export type FoldSelection = {
   first: number;
   keep: Uint8Array;
+  // Reuse a decoded key when WHERE and GROUP BY read the same column.
+  column?: number;
+  keys?: Float64Array;
   cost: bigint;
-  select(p: PackedLeaf, first: number, end: number): boolean;
+  select(p: PackedLeaf, first: number, end: number, meter: Meter): boolean;
 };
 
 export function bindFoldSelection(
@@ -232,9 +236,16 @@ export function bindFoldSelection(
   return {
     first: 0,
     keep: new Uint8Array(INTEGER_BATCH),
+    column: c,
     cost: cmp.cost,
-    select(p, first, end) {
+    select(p, first, end, meter) {
       this.first = first;
+      const keys = this.keys;
+      if (keys) {
+        if (!decodeWindow(p, c, first, end, keys, meter)) return false;
+        for (let j = 0; j < end - first; j++) this.keep[j] = Number(cmp.test(keys[j]!));
+        return true;
+      }
       const read = p.bindNumSlot(c);
       for (let i = first; i < end; i++) {
         const x = read ? read(i) : p.numSlot(i, c);

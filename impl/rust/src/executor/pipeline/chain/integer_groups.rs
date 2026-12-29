@@ -665,8 +665,10 @@ pub(super) fn ordinal(
     let high = x.wrapping_add(2048) >> 12;
     let bucket = if key.is_none() {
         NULL_SLOT
+    } else if high == 0 {
+        x as usize & (NULL_SLOT - 1)
     } else {
-        (x ^ (high.wrapping_mul(0x9e37_79b1) >> 4)) as usize & (NULL_SLOT - 1)
+        integer_bucket(x as i64, NULL_SLOT)
     };
     let hit = recent[bucket];
     if high == 0 && hit > 0 {

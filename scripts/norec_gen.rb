@@ -9570,7 +9570,7 @@ def gen_host_fold(seed)
   # Power-of-two divisors make each quotient and sum exact. Rejected
   # rows have a zero divisor. Surviving rows have independent NULLs
   # and one group that accepts no inputs at all.
-  stmt(out, "CREATE TABLE ratios(id i32 PRIMARY KEY, k i32, x f32, y f64, keep bool)")
+  stmt(out, "CREATE TABLE ratios(id i32 PRIMARY KEY, k i32, x f32, y f64, keep bool, spaced i64)")
   samples = Array.new(821) do |id|
     k = [nil, -1, 0, 1, 2].sample(random: rng)
     x = k == 2 || rng.rand(7).zero? ? nil : rng.rand(-64..64)
@@ -9578,12 +9578,18 @@ def gen_host_fold(seed)
     y = keep ? [nil, -8, -2, 1, 2, 4].sample(random: rng) : 0
     [id, k, x, y, keep]
   end
+  # Preserve the partition and sort order, including NULL, but put
+  # all key differences above the low 32 bits of a wide integer.
+  spaced = ->(k) { k && 9_007_199_254_740_993 + (k << 32) }
   samples.each_slice(128) do |chunk|
-    tuples = chunk.map { |row| "(#{row.map { |v| v.nil? ? 'NULL' : v }.join(',')})" }
+    tuples = chunk.map do |row|
+      "(#{(row + [spaced.call(row[1])]).map { |v| v.nil? ? 'NULL' : v }.join(',')})"
+    end
     stmt(out, "INSERT INTO ratios VALUES #{tuples.join(',')}")
   end
   kept = samples.select(&:last)
-  [false, true].each do |grouped|
+  [nil, "k", "spaced"].each do |key|
+    grouped = !key.nil?
     groups = kept.group_by { |r| r[1] if grouped }
     answers = groups.keys.sort_by { |k| [k.nil? ? 1 : 0, k] }.flat_map do |k|
       inputs = groups[k].select { |_, _, x, y, _| x && y }
@@ -9592,14 +9598,14 @@ def gen_host_fold(seed)
       total = inputs.empty? ? nil : inputs.sum { |r| 2 * r[2] }
       sum = ratios.empty? ? nil : ratios.sum
       values = [ratios.size, sum, sum&.fdiv(ratios.size), *ratios.minmax, total]
-      values.unshift(k) if grouped
+      values.unshift(key == "spaced" ? spaced.call(k) : k) if grouped
       values.map { |v| v.nil? ? "NULL" : v.to_s }
     end
     [["x::f64/y", ""], ["lane_ratio(x,y)", ""], ["x/y", " FILTER (WHERE TRUE)"]].each do |ratio, filter|
       aggs = %w[count sum avg min max].map { |op| "#{op}(#{ratio})#{filter}" }
       aggs << "sum((#{ratio})*y+x::f64)#{filter}"
-      sql = "SELECT #{grouped ? 'k,' : ''}#{aggs.join(',')} FROM ratios WHERE keep"
-      sql += " GROUP BY k ORDER BY k" if grouped
+      sql = "SELECT #{key + ',' if grouped}#{aggs.join(',')} FROM ratios WHERE keep"
+      sql += " GROUP BY #{key} ORDER BY #{key}" if grouped
       out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
       q(out, grouped ? "IIRRRRR" : "IRRRRR", sql, answers)
     end

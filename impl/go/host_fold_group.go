@@ -1,0 +1,235 @@
+package jed
+
+import (
+	"encoding/binary"
+	"math/bits"
+)
+
+// The regular group table owns the keys, first-seen ordinals and memory
+// admission. Keep only the required numeric state at each ordinal instead
+// of allocating a general-purpose accumulator per group and output.
+type hostWindowGroups struct {
+	key     *batchColumn
+	lookup  func(Value) (int, bool, error) // ordinal, still resident, error
+	resize  func(int64) bool
+	cache   [typedBatchRows + 1]hostGroupKey // last slot is NULL
+	ids     [typedBatchRows]int
+	units   int64
+	ops     []hostGroupOp
+	ordered []*hostGroupOp
+	fixed   []*hostGroupOp
+	scratch []*acc // one group for the record visitor, spill or finalization
+}
+
+type hostGroupKey struct {
+	word int64
+	id   int // ordinal + 1
+}
+
+// Exactly one vector per output is live. Even calls with the same
+// argument lanes have independent results and transition histories.
+type hostGroupOp struct {
+	input  *batchColumn
+	plan   aggPlan
+	prefix int64 // fixed work through this operand on a failed row
+	values denseVector[Value]
+	counts denseVector[int64]
+	totals denseVector[decimalTotal]
+	floats denseVector[floatSumAcc]
+}
+
+func (g *hostWindowGroups) bind(w *hostFoldWindow, outputs []hostFoldOutput, specs []aggSpec, zone zoneRef) {
+	g.scratch = newAccsForSpecs(specs, zone)
+	g.ops = make([]hostGroupOp, len(specs))
+	for i, root := range w.roots {
+		op := &g.ops[i]
+		g.units += outputs[i].units
+		op.plan, op.prefix = specs[i].plan, g.units
+		op.input = &w.batch.columns[root.slot]
+		switch op.plan {
+		case planSumDecimal, planAvg, planSumInt:
+			// Payload changes affect admission of the very next row.
+			// Narrow sums can trap at any intermediate prefix.
+			g.ordered = append(g.ordered, op)
+		default:
+			g.fixed = append(g.fixed, op)
+		}
+	}
+}
+
+func (g *hostWindowGroups) add(id int) {
+	for i := range g.ops {
+		op := &g.ops[i]
+		switch op.plan {
+		case planCount:
+			op.counts = op.counts.grow(id + 1)
+		case planSumDecimal, planAvg:
+			op.totals = op.totals.grow(id + 1)
+		case planSumFloat32, planAvgFloat32, planSumFloat64, planAvgFloat64:
+			op.floats = op.floats.grow(id + 1)
+			op.floats.at(id).is32 = op.plan == planSumFloat32 || op.plan == planAvgFloat32
+		default:
+			op.values = op.values.grow(id + 1)
+		}
+	}
+}
+
+// Restore one group's exact prefix for ordinary evaluation. A floating
+// accumulator can update the resident state directly until the next key.
+func (g *hostWindowGroups) restore(id int) []*acc {
+	for i, a := range g.scratch {
+		op := &g.ops[i]
+		switch op.plan {
+		case planSumDecimal, planAvg:
+			op.totals.at(id).restore(a)
+		case planSumFloat32, planAvgFloat32, planSumFloat64, planAvgFloat64:
+			a.floatSum = op.floats.at(id)
+		case planCount:
+			a.count = *op.counts.at(id)
+		case planSumInt:
+			v := op.values.at(id)
+			a.sumInt, a.seen = v.num, !v.IsNull()
+		case planMin, planMax:
+			a.cur = *op.values.at(id)
+			a.hasCur = !a.cur.IsNull()
+		}
+	}
+	return g.scratch
+}
+
+func (g *hostWindowGroups) save(id int) {
+	for i, a := range g.scratch {
+		op := &g.ops[i]
+		switch op.plan {
+		case planSumDecimal, planAvg:
+			op.totals.at(id).importAcc(a)
+		case planCount:
+			*op.counts.at(id) = a.count
+		case planSumInt:
+			if a.seen {
+				*op.values.at(id) = IntValue(a.sumInt)
+			}
+		case planMin, planMax:
+			*op.values.at(id) = a.cur
+		}
+	}
+}
+
+// Use the high bits of a multiplicative hash so a stride of 2^k
+// doesn't map every group to one slot. Always verify the whole word.
+func (g *hostWindowGroups) bucket(x int64) *hostGroupKey {
+	const shift = 64 - 8 // 256 slots
+	return &g.cache[(uint64(x)*0x9e3779b97f4a7c15)>>shift]
+}
+
+// Checked operand evaluation has finished. Resolve selected keys once,
+// applying only transitions that can affect errors or spill in row order.
+// Fixed states can then use independent columns over the consumed prefix.
+func (g *hostWindowGroups) fold(b *typedBatch, rows, selected int, filter *typedScan, filterCost int64, run *hostFoldRun) (read, kept int, err error) {
+	read = rows
+	key := g.key
+	for i := range rows {
+		if selected != rows && b.selected[i/64]&(1<<(63-i%64)) == 0 {
+			continue
+		}
+		kept++
+		entry := &g.cache[typedBatchRows]
+		var x int64
+		if !key.missing(i) {
+			x = key.integer(i)
+			entry = g.bucket(x)
+		}
+		id, resident := entry.id-1, true
+		if id < 0 || entry.word != x {
+			id, resident, err = g.lookup(key.value(i))
+			if err != nil {
+				read = i + 1
+				break
+			}
+			*entry = hostGroupKey{word: x, id: id + 1}
+		}
+		g.ids[i] = id
+		for _, op := range g.ordered {
+			if op.input.missing(i) {
+				continue
+			}
+			x := op.input.integer(i)
+			if op.plan == planSumInt {
+				v := op.values.at(id)
+				sum, overflow := checkedAddInt64(v.num, x)
+				if overflow {
+					run.fold += op.prefix
+					err = overflowErr(scalarInt64)
+					break
+				}
+				*v = IntValue(sum)
+				continue
+			}
+			t := op.totals.at(id)
+			work, before := t.sum.addInteger(x)
+			t.count++
+			run.fold += costs.DecimalWork * work
+			if g.resize != nil {
+				if delta := integerSumGroups(t.sum.mag) - before; delta != 0 {
+					resident = g.resize(memoryDecimalGroup * delta)
+				}
+			}
+		}
+		if !resident || err != nil {
+			read = i + 1
+			break
+		}
+	}
+	run.filter = filterCost
+	if filter != nil {
+		for _, units := range filter.charges[read:rows] {
+			run.filter -= units
+		}
+	}
+	if err != nil {
+		run.fold += int64(kept-1) * g.units
+		return read, kept, err
+	}
+	run.fold += int64(kept) * g.units
+	for _, op := range g.fixed {
+		op.scatter(&g.ids, &b.selected, read)
+	}
+	return read, kept, nil
+}
+
+func (op *hostGroupOp) scatter(ids *[typedBatchRows]int, selected *[4]uint64, rows int) {
+	c := op.input
+	for j := 0; j < rows; j += 64 {
+		present := selected[j/64] &^ binary.BigEndian.Uint64(c.nulls[j/8:])
+		// A spill can trim the last word of an otherwise full selection.
+		active := bits.Reverse64(present) & (^uint64(0) >> (64 - min(64, rows-j)))
+		switch op.plan {
+		case planCount:
+			for ; active != 0; active &= active - 1 {
+				*op.counts.at(ids[j+bits.TrailingZeros64(active)])++
+			}
+		case planMin, planMax:
+			for ; active != 0; active &= active - 1 {
+				i := j + bits.TrailingZeros64(active)
+				v := op.values.at(ids[i])
+				if v.IsNull() || op.better(c, i, v) {
+					*v = c.value(i)
+				}
+			}
+		default:
+			for ; active != 0; active &= active - 1 {
+				i := j + bits.TrailingZeros64(active)
+				op.floats.at(ids[i]).addNumber(c.number(i))
+			}
+		}
+	}
+}
+
+func (op *hostGroupOp) better(c *batchColumn, i int, v *Value) bool {
+	if c.class == layoutFloat32 || c.class == layoutFloat64 {
+		order := floatTotalCmp(c.number(i), v.asF64())
+		return op.plan == planMin && order < 0 || op.plan == planMax && order > 0
+	}
+	x := c.integer(i)
+	return op.plan == planMin && x < v.num || op.plan == planMax && x > v.num
+}

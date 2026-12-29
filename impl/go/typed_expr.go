@@ -371,6 +371,30 @@ func (p *typedExpressions) loadMeasured(l *paxLeaf, first, rows int, coverage *l
 	}
 }
 
+// A primary-key member can straddle the shared prefix. Decode the
+// invariant bytes once and read just the remaining bytes of each suffix.
+func loadKeyIntegers[T int16 | int32 | int64](l *paxLeaf, r *paxRegion, first int, out []T) {
+	at, width := int(r.keyAt), r.width
+	shared := min(max(len(l.keyPrefix)-at, 0), width)
+	var head uint64
+	if shared != 0 {
+		head = beUint(l.keyPrefix[at:at+shared]) << (8 * (width - shared))
+	}
+	sign := uint64(1) << (8*width - 1)
+	if shared == width {
+		for i := range out {
+			out[i] = T(head ^ sign)
+		}
+		return
+	}
+	start := max(0, at-len(l.keyPrefix))
+	end := start + width - shared
+	for i := range out {
+		tail := l.suffix(first + i)[start:end]
+		out[i] = T((head | beUint(tail)) ^ sign)
+	}
+}
+
 // Both owned projections and expression scratch consume the same
 // sign-flipped integer runs, including patched frame-of-reference offsets.
 func (c *batchColumn) loadFixed(l *paxLeaf, r *paxRegion, first, at, rows int) {
@@ -384,9 +408,7 @@ func (c *batchColumn) loadFixed(l *paxLeaf, r *paxRegion, first, at, rows int) {
 	case layoutInt16:
 		out := c.i16[at : at+rows]
 		if r.elided {
-			for i := range out {
-				out[i] = int16(l.fixedU64(r, first+i)) ^ math.MinInt16
-			}
+			loadKeyIntegers(l, r, first, out)
 			return
 		}
 		var raw [typedBatchRows]uint16
@@ -397,9 +419,7 @@ func (c *batchColumn) loadFixed(l *paxLeaf, r *paxRegion, first, at, rows int) {
 	case layoutInt32:
 		out := c.i32[at : at+rows]
 		if r.elided {
-			for i := range out {
-				out[i] = int32(l.fixedU64(r, first+i)) ^ math.MinInt32
-			}
+			loadKeyIntegers(l, r, first, out)
 			return
 		}
 		var raw [typedBatchRows]uint32
@@ -410,9 +430,7 @@ func (c *batchColumn) loadFixed(l *paxLeaf, r *paxRegion, first, at, rows int) {
 	case layoutInt64:
 		out := c.i64[at : at+rows]
 		if r.elided {
-			for i := range out {
-				out[i] = int64(l.fixedU64(r, first+i)) ^ math.MinInt64
-			}
+			loadKeyIntegers(l, r, first, out)
 			return
 		}
 		var raw [typedBatchRows]uint64

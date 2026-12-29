@@ -735,7 +735,10 @@ measuring all the surviving rows.
   cannot read in place ([leaf-structural.md](leaf-structural.md), format.md *Leaf node*): an elided
   key column (its slots come from the keys), a base-plus-offsets fixed-width region, a packed
   integer-array region, and keys split into a shared prefix and suffixes. A core can decode
-  individual slots in place or rebuild a dense region at page fault or on first use. A rebuilt
+  individual slots in place or rebuild a dense region at page fault or on first use.
+  For an elided integer, a typed window may read the shared part of the
+  member once and combine it with each row's remaining bytes. Apply the
+  sign bias to the complete member, including when the split falls inside it. A rebuilt
   leaf is larger than its page by the bytes the page saved. A dictionary region is read
   in place through one indirection. Lane choices, charges and logical sizes are unchanged: they are
   defined on the value, not on its stored form.

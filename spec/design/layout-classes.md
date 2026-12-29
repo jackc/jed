@@ -550,9 +550,23 @@ For a stored integer key with ordinary integer equality, use its exact
 carrier and a distinct NULL state to find resident groups. Preserve
 first-seen order, representatives, group admission, memory accounting
 and the spill decision. A bounded lookup cache may accelerate repeated
-keys. A miss must still find or create the same group. Stop a window
-before switching consumers, keeping any prefetched answers available
-to the remaining input. Never reevaluate an already consumed operand.
+keys. A miss must still find or create the same group. Check the full
+key on a hit, including when keys differ only in high bits. An ordinal
+may be reused across a row's outputs or across rows with the same key
+while the group remains resident. Keep any scratch bounded by the
+window, independent of key range and total number of groups.
+
+Bind transition operations once per output when possible. Independent
+transitions can run by column over known resident groups when they
+cannot change error order, admission or spill. Combining work must
+preserve each output's actual inputs, NULL positions, state and charges.
+Two calls with the same arguments still own separate results. A common
+argument or a matching value in one window does not establish that
+their accumulators have identical histories.
+
+Stop a window before switching consumers, keeping any prefetched
+answers available to the remaining input. Never reevaluate an already
+consumed operand.
 Record completed windows as `group/typed` or `aggregate/typed` with
 zero input rows materialized. Count each input once, including rejects.
 

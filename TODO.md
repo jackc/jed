@@ -616,6 +616,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Reuse decoded arguments across compatible typed callback consumers
     in a packed fold window. Keep writable inputs, results and charges independent.
     See [layout-classes.md §7.4](spec/design/layout-classes.md#74-host-lane-kernels).
+  - [x] Reuse resident group lookups and specialize repeated numeric
+    transitions in typed windows, including widely spaced integer keys.
+    See [layout-classes.md §7.4](spec/design/layout-classes.md#74-host-lane-kernels).
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
     `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments

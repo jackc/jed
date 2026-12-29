@@ -5980,22 +5980,32 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 		// STRICT (the default, and every registered cast): every argument is evaluated, then a NULL
 		// one yields NULL before the kernel runs (§4.2), exactly like the built-in scalar-function
 		// arm. A function declared non-strict receives its NULL arguments
-		// (builtin-registration.md §3.1 item 3). The arguments go to local storage first: a host
-		// call nested in an argument uses the evaluation's call storage while this call is still
-		// gathering.
-		var inline [hostInlineArgs]Value
-		args := inline[:0]
-		if len(e.sargs) > hostInlineArgs {
-			args = make([]Value, 0, len(e.sargs))
-		}
+		// (builtin-registration.md §3.1 item 3). Keep computed arguments in local storage.
+		// A nested host call can use the evaluation's shared call storage while the outer
+		// call is still gathering.
+		var args []Value
 		anyNull := false
-		for _, a := range e.sargs {
-			v, err := a.eval(row, env, m)
-			if err != nil {
-				return Value{}, err
+		if len(e.sargs) == 1 && e.sargs[0].kind == reColumn && row[e.sargs[0].index].kind != valUnfetched {
+			// A resolved column has no evaluation work after the call's
+			// checkpoint. callOneIn copies it before invoking host code.
+			i := e.sargs[0].index
+			args = row[i : i+1]
+			anyNull = args[0].IsNull()
+		} else {
+			var inline [hostInlineArgs]Value
+			if len(e.sargs) > hostInlineArgs {
+				args = make([]Value, len(e.sargs))
+			} else {
+				args = inline[:len(e.sargs)]
 			}
-			anyNull = anyNull || v.kind == ValNull
-			args = append(args, v)
+			for i, a := range e.sargs {
+				v, err := a.eval(row, env, m)
+				if err != nil {
+					return Value{}, err
+				}
+				anyNull = anyNull || v.IsNull()
+				args[i] = v
+			}
 		}
 		if anyNull && e.hostStrict(hf) {
 			return NullValue(), nil // NULL propagates

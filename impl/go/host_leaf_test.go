@@ -387,3 +387,68 @@ func TestHostFoldRun(t *testing.T) {
 		t.Fatalf("fold %d, statement %d, lifetime %d, want %d", foldLive, m.Accrued, lifetime, want)
 	}
 }
+
+// Pin the cache collision and the precise handoff between packed and
+// ordinary transitions. Equal inputs in a later window must not merge
+// previously different SUM and AVG histories.
+func TestHostFoldGroupState(t *testing.T) {
+	t.Parallel()
+	w := &hostFoldWindow{}
+	key := w.add(layoutInt64)
+	w.roots = []*typedExpr{w.add(layoutFloat64), w.add(layoutFloat64), w.add(layoutInt32), w.add(layoutInt64)}
+	g := &hostWindowGroups{key: &w.batch.columns[key.slot]}
+	specs := []aggSpec{{plan: planSumFloat64}, {plan: planAvgFloat64}, {plan: planSumInt}, {plan: planCount}}
+	g.bind(w, []hostFoldOutput{{units: 2}, {units: 3}, {units: 5}, {units: 7}}, specs, zoneRef{})
+	var collision int64
+	for i := int64(1); i <= 1024; i++ {
+		if g.bucket(0) == g.bucket(i<<16) {
+			collision = i << 16
+			break
+		}
+	}
+	if collision == 0 {
+		t.Fatal("expected a collision with zero")
+	}
+	index := newLaneGroupIndex()
+	groups := 0
+	g.lookup = func(v Value) (int, bool, error) {
+		k := []Value{v}
+		if id, ok := index.lookup(k); ok {
+			return id, true, nil
+		}
+		id := groups
+		groups++
+		g.add(id)
+		index.insert(k, id)
+		return id, !v.IsNull(), nil // hand over right after admitting NULL
+	}
+	copy(g.key.i64, []int64{0, collision, 0, 0, 0})
+	g.key.put(3, NullValue())
+	copy(g.ops[0].input.f64, []float64{1, 2, 3, 4, 5})
+	copy(g.ops[1].input.f64, []float64{7, 8, 3, 4, 5})
+	selectionWords(&w.batch.selected, nil, 5, false)
+	run := &hostFoldRun{}
+	read, kept, err := g.fold(&w.batch, 5, 5, nil, 0, run)
+	if err != nil || read != 4 || kept != 4 || run.fold != 4*17 || groups != 3 {
+		t.Fatalf("handoff read=%d kept=%d units=%d groups=%d error=%v", read, kept, run.fold, groups, err)
+	}
+	if g.restore(1)[0].floatSum.total != 2 || g.restore(2)[3].count != 1 {
+		t.Fatal("a collision or NULL reached the wrong group")
+	}
+	a := g.restore(0)
+	a[0].floatSum.addNumber(2)
+	a[1].floatSum.addNumber(1)
+	a[2].sumInt = 1<<63 - 1
+	g.save(0)
+	g.restore(1)
+	a = g.restore(0)
+	if a[0].floatSum.total != 6 || a[1].floatSum.total != 11 || a[3].count != 2 {
+		t.Fatal("independent group histories were lost")
+	}
+	g.ops[2].input.i32[0] = 1
+	run.fold = 0
+	read, kept, err = g.fold(&w.batch, 5, 5, nil, 0, run)
+	if err == nil || read != 1 || kept != 1 || run.fold != 2+3+5 {
+		t.Fatalf("overflow read=%d kept=%d units=%d error=%v", read, kept, run.fold, err)
+	}
+}

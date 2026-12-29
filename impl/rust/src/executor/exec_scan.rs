@@ -4429,7 +4429,7 @@ impl Engine {
             && plan.group_exprs.is_empty()
             && gset.key_cols.len() <= 1
         {
-            typed::Program::bind(&plan.agg_specs, col_types, env.params, grouped)
+            typed::Program::bind(&plan.agg_specs, col_types, env.params, grouped, None)
         } else {
             None
         };
@@ -4630,6 +4630,22 @@ impl Engine {
             } else {
                 None
             };
+            // With several grouped transitions, read each typed lane
+            // once and evaluate its arithmetic on compact positions.
+            // The ordinary ordered window remains available on a fault.
+            let mut grouped_calls = if grouped && integers.is_some() {
+                host.as_ref().and_then(|batch| {
+                    typed::Program::bind(
+                        &plan.agg_specs,
+                        col_types,
+                        env.params,
+                        true,
+                        Some((batch, self)),
+                    )
+                })
+            } else {
+                None
+            };
             let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if window.pending.is_some()
@@ -4713,13 +4729,13 @@ impl Engine {
                             batch.covers_window(visited, n)
                                 && (direct
                                     || if let Some(fold) = &mut floats {
-                                        fold.prepare(node, i, visited, keep, kept)
+                                        fold.prepare(node, i, keep, kept)
                                     } else {
                                         batch.integer_window(visited, env.exec.host_registry())
                                     })
                         } else {
                             program.as_mut().is_some_and(|p| {
-                                p.prepare(node, i..stop, keep, self.paths.as_deref())
+                                p.prepare(node, i..stop, keep, self.paths.as_deref(), None)
                                     .is_ok()
                             })
                         };
@@ -4741,9 +4757,21 @@ impl Engine {
                                     &mut p,
                                 )
                             } else {
-                                integers.as_mut().expect("bound integer window").fold(
+                                let compact = grouped_calls.as_mut().and_then(|inputs| {
+                                    inputs
+                                        .prepare(
+                                            node,
+                                            i..stop,
+                                            keep,
+                                            self.paths.as_deref(),
+                                            Some((host.as_ref()?, self)),
+                                        )
+                                        .ok()?;
+                                    Some(&*inputs)
+                                });
+                                let result = integers.as_mut().expect("bound integer window").fold(
                                     &window,
-                                    program.as_ref(),
+                                    program.as_ref().or(compact),
                                     node,
                                     i..stop,
                                     keep,
@@ -4751,7 +4779,12 @@ impl Engine {
                                     &mut whole,
                                     meter,
                                     &mut p,
-                                )
+                                );
+                                #[cfg(test)]
+                                if compact.is_some() {
+                                    host.as_ref().unwrap().consumed_integers(p.read);
+                                }
+                                result
                             };
                             // Settle even a partial run before handing its
                             // suffix to spill or propagating a SQL error.

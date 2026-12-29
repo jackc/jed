@@ -47,7 +47,8 @@ impl<'a> FloatWindow<'a> {
                 return None;
             }
             let expr = WordProjection::bind_with(s.operand.as_ref()?, types, |e| {
-                batch.float_input(e, db, &mut price)
+                let (id, ty) = batch.numeric_input(e, db, &mut price)?;
+                Some((id, Word::bind(&ColType::Scalar(ty))?))
             })?;
             if expr.ty == Word::Boolean || expr.nodes() > SLOTS {
                 return None;
@@ -80,7 +81,6 @@ impl<'a> FloatWindow<'a> {
         &mut self,
         node: &Node,
         start: usize,
-        first: usize,
         keep: Option<&[bool]>,
         kept: usize,
     ) -> bool {
@@ -101,7 +101,7 @@ impl<'a> FloatWindow<'a> {
                     start,
                     selected,
                     &mut input.values[..kept],
-                    |id, values| self.batch.read_floats(id, self.db, first, selected, values),
+                    |id, values| self.batch.read_numeric(id, self.db, selected, values),
                 )
                 .is_ok()
         })
@@ -120,33 +120,60 @@ impl<'a> FloatWindow<'a> {
     ) -> Result<()> {
         if let Some(groups) = table {
             let keys = self.keys.as_mut().expect("stored group key");
+            keys.decode(node, span.clone(), groups);
+            // All checked arithmetic is complete. Each transition here
+            // has fixed storage and cannot trap. Admit groups in order
+            // and stop at the same final resident input as a row fold.
+            let mut ids = [0; ROWS];
+            let mut spill = false;
             for (offset, i) in span.enumerate() {
                 progress.read += 1;
                 if keep.is_some_and(|bits| !bits[offset]) {
                     continue;
                 }
                 let mut rejected = false;
-                let g = keys.group(groups, node, i, meter, &mut rejected)?;
-                let j = progress.kept;
+                ids[progress.kept] = keys.group(groups, node, i, offset, meter, &mut rejected)?;
                 progress.kept += 1;
                 progress.work += self.price;
-                for (input, acc) in self.inputs.iter().zip(&mut groups.groups[g].1) {
-                    if let Some(bits) = input.values[j] {
-                        match acc {
-                            Acc::FloatFold { width, state, .. } => {
-                                state.add(*width, input.expr.ty.float(bits))
+                if groups.bounded && (rejected || groups.resident > self.budget) {
+                    spill = true;
+                    break;
+                }
+            }
+            // Share only the ordinals. Even equal argument lists have
+            // distinct results and independent scan-order totals.
+            for (si, input) in self.inputs.iter().enumerate() {
+                let rows = ids[..progress.kept].iter().zip(&*input.values);
+                let ty = input.expr.ty;
+                match groups.plan.agg_specs[si].plan {
+                    AggPlan::SumFloat(width) | AggPlan::AvgFloat(width) => {
+                        for (&g, &value) in rows {
+                            let Some(bits) = value else { continue };
+                            let Acc::FloatFold { state, .. } = &mut groups.groups[g].1[si] else {
+                                unreachable!("float total")
+                            };
+                            state.add(width, ty.float(bits));
+                        }
+                    }
+                    AggPlan::Count => {
+                        for (&g, value) in rows {
+                            let Acc::Count(n) = &mut groups.groups[g].1[si] else {
+                                unreachable!("float count")
+                            };
+                            *n += i64::from(value.is_some());
+                        }
+                    }
+                    _ => {
+                        for (&g, &value) in rows {
+                            if let Some(bits) = value {
+                                groups.groups[g].1[si].fold(ty.value(bits), meter)?;
                             }
-                            Acc::Count(n) => *n += 1,
-                            _ => acc.fold(input.expr.ty.value(bits), meter)?,
                         }
                     }
                 }
-                // Every state here has a fixed size. A new entry may be
-                // the last resident one. The suffix still owns its calls.
-                if groups.bounded && (rejected || groups.resident > self.budget) {
-                    groups.handover()?;
-                    break;
-                }
+            }
+            if spill {
+                groups.handover()?;
             }
         } else {
             progress.read = span.len();

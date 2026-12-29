@@ -157,6 +157,81 @@ SELECT count(lane_scale(v,k)) FROM debits WHERE k<0
 ----
 0
 
+# Two adjacent keys coincide if rounded to a double. Every group
+# crosses several windows. After the first 256 rows the two operands
+# give identical answers, but their running totals must stay separate.
+statement ok
+CREATE TABLE spaced(id i32 PRIMARY KEY, k i64, v i64, w i32, x f32, y f64)
+
+statement ok
+INSERT INTO spaced SELECT g,
+  CASE g%4 WHEN 0 THEN 9223372036854775807::i64 WHEN 1 THEN 9007199254740992::i64 WHEN 2 THEN 9007199254740993::i64 END,
+  CASE WHEN g%4<>0 THEN (g%4)::i64 END, CASE WHEN g<=256 THEN 2 ELSE 1 END,
+  (g%4)::f32, CASE WHEN g<=256 THEN 2::f64 ELSE 1::f64 END
+FROM generate_series(1,1028) g
+
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query IITIII nosort
+SELECT k,count(lane_scale(v,w)),sum(lane_scale(v,w)),avg(lane_scale(v,1))::i64,
+  min(lane_scale(v,w)),max(lane_scale(v,w)) FROM spaced GROUP BY k ORDER BY k
+----
+9007199254740992
+257
+321
+1
+1
+2
+9007199254740993
+257
+642
+2
+2
+4
+9223372036854775807
+0
+NULL
+NULL
+NULL
+NULL
+NULL
+257
+963
+3
+3
+6
+
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query IIRRRR nosort
+SELECT k,count(lane_ratio(x,y)),sum(lane_ratio(x,y)),avg(lane_ratio(x,1::f64)),
+  min(lane_ratio(x,y)),max(lane_ratio(x,y)) FROM spaced GROUP BY k ORDER BY k
+----
+9007199254740992
+257
+225
+1
+0.5
+1
+9007199254740993
+257
+450
+2
+1
+2
+9223372036854775807
+257
+0
+0
+0
+0
+NULL
+257
+675
+3
+1.5
+3
+
 # The first representative determines spelling. Class equality combines
 # opposite signed zeros, both NaNs and decimal values with different scales.
 statement ok

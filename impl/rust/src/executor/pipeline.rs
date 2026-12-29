@@ -537,6 +537,15 @@ pub(super) enum IntegerInput {
     Literal(i64),
 }
 
+// A power-of-two cache indexed by the top bits of a product can use
+// all 64 key bits, even for regularly strided IDs. Always verify the
+// original word before accepting a hit.
+#[inline]
+pub(super) fn integer_bucket(word: i64, buckets: usize) -> usize {
+    debug_assert!(buckets.is_power_of_two() && buckets > 1);
+    ((word as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - buckets.ilog2())) as usize
+}
+
 // Binding has already authorized the operation. Read an integer operand
 // at its stored width, which can differ from a kernel's result width.
 // A codec with a stored-range check must still use the validating reader.

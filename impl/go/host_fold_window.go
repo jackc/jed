@@ -13,18 +13,7 @@ type hostFoldWindow struct {
 	floatRun bool // ungrouped, with no ordering dependencies between accumulators
 }
 
-// The cache stores ordinals, never pointers into the growing group slice.
-// A collision consults the regular group table, as does the first lookup
-// after a leaf that ran through the record visitor. NULL has its own slot.
-type hostWindowGroups struct {
-	key    *typedExpr
-	groups *[]laneGroup
-	lookup func(Value) (int, error)
-	resize func(int64) bool // false when the completed row must hand over to spill
-	cache  [typedBatchRows + 1]int
-}
-
-func (b *hostBatch) bindWindow(keys []int, types []colType, env *evalEnv) *hostFoldWindow {
+func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env *evalEnv) *hostFoldWindow {
 	if len(keys) > 1 || len(keys) == 1 && !foldIntegerType(&types[keys[0]]) {
 		return nil
 	}
@@ -35,15 +24,15 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, env *evalEnv) *hostF
 		}
 	}
 	w := &hostFoldWindow{roots: make([]*typedExpr, len(b.outputs)), floatRun: len(keys) == 0}
+	var key *typedExpr
 	if len(keys) != 0 {
 		c := keys[0]
 		class, ok := typedValueLayout(&types[c])
 		if !ok {
 			return nil
 		}
-		key := w.input(c, class)
+		key = w.input(c, class)
 		w.batch.columns[key.slot].host = types[c].Host
-		w.group = &hostWindowGroups{key: key}
 	}
 	for i := range b.outputs {
 		out := &b.outputs[i]
@@ -57,6 +46,11 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, env *evalEnv) *hostF
 		}
 		c := w.batch.columns[w.roots[i].slot].class
 		w.floatRun = w.floatRun && (c == layoutFloat32 || c == layoutFloat64)
+	}
+	if key != nil {
+		// Bind column pointers only after the final scratch slot is added.
+		w.group = &hostWindowGroups{key: &w.batch.columns[key.slot]}
+		w.group.bind(w, b.outputs, specs, env.exec.session.timeZone)
 	}
 	return w
 }
@@ -134,26 +128,6 @@ func (s *hostBatchSlot) expandNumeric(c *batchColumn) {
 	}
 }
 
-func (g *hostWindowGroups) find(key *batchColumn, i int) ([]*acc, bool, error) {
-	groups := *g.groups
-	slot := typedBatchRows
-	if !key.missing(i) {
-		x := key.integer(i)
-		slot = int(uint64(x) & (typedBatchRows - 1))
-		if id := g.cache[slot] - 1; id >= 0 && groups[id].key.num == x {
-			return groups[id].accs, false, nil
-		}
-	} else if id := g.cache[slot] - 1; id >= 0 {
-		return groups[id].accs, false, nil
-	}
-	id, err := g.lookup(key.value(i))
-	if err != nil {
-		return nil, false, err
-	}
-	g.cache[slot] = id + 1
-	return (*g.groups)[id].accs, id == len(groups), nil
-}
-
 // The checked expressions are speculative until every operand succeeds.
 // On failure the visitor owns every prefetched answer and resolves the
 // first error in row and operand order. On spill it owns only the suffix.
@@ -187,6 +161,9 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 	if err := m.Poll(); err != nil {
 		return 0, 0, err
 	}
+	if w.group != nil {
+		return w.group.fold(&w.batch, rows, selected, b.filter, filterCost, run)
+	}
 	if w.floatRun {
 		// All fallible arithmetic is complete. Each independent
 		// accumulator can now fold a column in its own scan order.
@@ -209,7 +186,6 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 		}
 		return rows, selected, nil
 	}
-	g := w.group
 	for i := range rows {
 		if f := b.filter; f != nil {
 			run.filter += f.charges[i]
@@ -218,25 +194,13 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 			}
 		}
 		kept++
-		accs := whole
-		resident := true
-		if g != nil {
-			var added bool
-			accs, added, err = g.find(&w.batch.columns[g.key.slot], i)
-			if err != nil {
-				return i + 1, kept, err
-			}
-			if added && g.resize != nil {
-				resident = g.resize(0)
-			}
-		}
 		for j, root := range w.roots {
 			run.fold += b.outputs[j].units
 			c := &w.batch.columns[root.slot]
 			if c.missing(i) {
 				continue
 			}
-			a := accs[j]
+			a := whole[j]
 			switch a.plan {
 			case planCount:
 				a.count++
@@ -245,16 +209,9 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 					return i + 1, kept, err
 				}
 			case planSumDecimal, planAvg:
-				work, before := a.sumDec.addInteger(c.integer(i))
+				work, _ := a.sumDec.addInteger(c.integer(i))
 				a.markDecimal()
 				run.fold += costs.DecimalWork * work
-				// The integer transition already computed the old size.
-				// Preserve the exact growth and shrink order within a row.
-				if g != nil && g.resize != nil {
-					if delta := integerSumGroups(a.sumDec.mag) - before; delta != 0 {
-						resident = g.resize(memoryDecimalGroup * delta)
-					}
-				}
 			case planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
 				a.floatSum.addNumber(c.number(i))
 			case planMin, planMax:
@@ -267,9 +224,6 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 					a.cur, a.hasCur = c.value(i), true
 				}
 			}
-		}
-		if !resident {
-			return i + 1, kept, nil
 		}
 	}
 	return rows, kept, nil

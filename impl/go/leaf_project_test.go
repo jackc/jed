@@ -172,6 +172,34 @@ func TestLeafProjectBudgets(t *testing.T) {
 	laneSweepLifetime(t, s, "SELECT id, note, v FROM r WHERE k >= 10 AND (s <> '東京' OR k > 90)", 911)
 }
 
+// Compare each split of a composite key with the scalar reader, including
+// a whole member in the prefix and a member starting inside the suffix.
+func TestLeafTypedKeySplits(t *testing.T) {
+	for _, class := range []layoutClass{layoutInt16, layoutInt32, layoutInt64} {
+		width := int(layoutClasses[class].bodyWidth)
+		r := paxRegion{elided: true, keyAt: 1, width: width}
+		for split := 0; split <= width+1; split++ {
+			l := paxLeaf{n: 6, keyLen: width + 2}
+			for i := range l.n {
+				key := []byte{1, 0x79, 0x81, 3, 4, 5, 6, 7, 8, 0}
+				l.keyPrefix = key[:split]
+				for j := split; j < l.keyLen; j++ {
+					key[j] += byte(i * 43)
+				}
+				l.keyBlob = append(l.keyBlob, key[split:l.keyLen]...)
+			}
+			col := batchColumn{class: class, i16: make([]int16, 6), i32: make([]int32, 6), i64: make([]int64, 6)}
+			col.loadFixed(&l, &r, 1, 2, 4)
+			for i := range 4 {
+				want := int64(l.fixedU64(&r, i+1) - uint64(1)<<(8*width-1))
+				if got := col.integer(i + 2); got != want {
+					t.Fatalf("width %d split %d row %d: got %d, want %d", width, split, i, got, want)
+				}
+			}
+		}
+	}
+}
+
 // A composite key may repeat the leading word across a bitmap boundary.
 // Store the first two bytes in the prefix and the rest in each suffix.
 func TestLeafProjectLeadingKey(t *testing.T) {

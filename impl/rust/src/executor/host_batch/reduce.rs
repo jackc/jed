@@ -154,12 +154,12 @@ fn extreme(values: Lane<'_>, min: bool) -> usize {
 impl HostBatch {
     // Keep the call's identity even when another operand has identical
     // arguments. Its price is fixed but each invocation owns its position.
-    pub(in crate::executor) fn float_input(
+    pub(in crate::executor) fn numeric_input(
         &self,
         e: &RExpr,
         db: &Engine,
         units: &mut i64,
-    ) -> Option<(usize, pipeline::Word)> {
+    ) -> Option<(usize, ScalarType)> {
         let RExpr::HostFunc {
             result: SigType::Scalar(ty),
             generic: None,
@@ -168,10 +168,15 @@ impl HostBatch {
         else {
             return None;
         };
-        if !ty.is_float() {
+        if !ty.is_float() && !ty.is_integer() {
             return None;
         }
-        let slot = self.slot(e)?;
+        let addr = e as *const RExpr as usize;
+        let (i, slot) = self
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.node == addr)?;
         let hf = e.host_entry(db.host_registry());
         if hf.lane.is_none()
             || hf.per_byte != 0
@@ -180,24 +185,20 @@ impl HostBatch {
             return None;
         }
         *units = units.checked_add(hf.cost)?;
-        Some((
-            self.slots.iter().position(|s| std::ptr::eq(s, slot))?,
-            pipeline::Word::bind(&ColType::Scalar(*ty))?,
-        ))
+        Some((i, *ty))
     }
 
     // Only a complete typed gather can map a hole to a strict NULL.
     // Leave positions and kernel outcomes intact on a speculative read.
-    pub(in crate::executor) fn read_floats(
+    pub(in crate::executor) fn read_numeric(
         &self,
         id: usize,
         db: &Engine,
-        first: usize,
         selected: Option<&[u8]>,
         dst: &mut [Option<i64>],
     ) -> std::result::Result<(), ()> {
         let slot = &self.slots[id];
-        if slot.base.get() != first
+        if slot.base.get() != self.row.get()
             || slot.typed_rows.get().is_none()
             || slot.error.borrow().is_some()
         {
@@ -212,18 +213,49 @@ impl HostBatch {
             .reduction_lane(hf.lane.as_ref().ok_or(())?, false)
             .ok_or(())?;
         let positions = slot.positions.borrow();
-        for (i, v) in dst.iter_mut().enumerate() {
-            let j = positions[selected.map_or(i, |s| usize::from(s[i]))];
-            *v = if j == usize::MAX {
-                None
+        // This gather covers exactly the current selection. With no
+        // strict holes its existing compact order is already correct.
+        let dense = slot.typed_rows.get() == Some(dst.len());
+        #[inline]
+        fn copy(
+            dst: &mut [Option<i64>],
+            positions: &[usize],
+            selected: Option<&[u8]>,
+            dense: bool,
+            read: impl Fn(usize) -> i64,
+        ) {
+            if dense {
+                for (i, v) in dst.iter_mut().enumerate() {
+                    *v = Some(read(i));
+                }
             } else {
-                Some(match lane {
-                    Lane::F32(xs) => i64::from(xs[j].to_bits()),
-                    Lane::F64(xs) => xs[j].to_bits() as i64,
-                    _ => return Err(()),
-                })
-            };
+                for (i, v) in dst.iter_mut().enumerate() {
+                    let j = positions[selected.map_or(i, |s| usize::from(s[i]))];
+                    *v = (j != usize::MAX).then(|| read(j));
+                }
+            }
+        }
+        match lane {
+            Lane::F32(xs) => copy(dst, &positions, selected, dense, |j| {
+                i64::from(xs[j].to_bits())
+            }),
+            Lane::F64(xs) => copy(dst, &positions, selected, dense, |j| xs[j].to_bits() as i64),
+            Lane::I16(xs) => copy(dst, &positions, selected, dense, |j| i64::from(xs[j])),
+            Lane::I32(xs) => copy(dst, &positions, selected, dense, |j| i64::from(xs[j])),
+            Lane::I64(xs) => copy(dst, &positions, selected, dense, |j| xs[j]),
+            _ => return Err(()),
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::executor) fn consumed_integers(&self, read: usize) {
+        for slot in &self.slots {
+            let n = slot.positions.borrow()[..read]
+                .iter()
+                .filter(|&&j| j != usize::MAX)
+                .count();
+            FOLDED_ROWS.set(FOLDED_ROWS.get() + n);
+        }
     }
 }

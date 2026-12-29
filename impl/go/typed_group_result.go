@@ -248,7 +248,7 @@ func (dst *typedRelation) initGroupBlocks(d *denseGroups, n, keys int, reuse agg
 	return installed
 }
 
-func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *groupFold, env *evalEnv, m *costMeter, bounded bool) (groupOutput, error) {
+func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *groupFold, host *hostWindowGroups, env *evalEnv, m *costMeter, bounded bool) (groupOutput, error) {
 	n := len(groups)
 	var dense *denseGroups
 	var reuse aggregateReuse
@@ -319,6 +319,9 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 			}
 		}
 		accs := g.accs
+		if host != nil {
+			accs = host.restore(i)
+		}
 		var err error
 		if dense != nil {
 			accs, err = fold.finalAccs(i, g, zone, m)
