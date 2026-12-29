@@ -177,11 +177,30 @@ module NativeChangeNotificationTests
     end
   end
 
+  # A truncated table is reported only when it held rows, one CASCADE added included.
+  def truncate_reports_the_tables_that_held_rows
+    JedNative.memory do |db|
+      db.execute('CREATE TABLE t (id i64 PRIMARY KEY, v i64 UNIQUE)')
+      db.execute('CREATE TABLE u (id serial PRIMARY KEY, t_id i64 REFERENCES t)')
+      db.execute('CREATE TABLE empty (id i64 PRIMARY KEY, t_id i64 REFERENCES t)')
+      db.execute('INSERT INTO t VALUES (1, 1), (2, 2)')
+      db.execute('INSERT INTO u (t_id) VALUES (1)')
+      base = db.data_version('main')
+      log = record(db)
+      db.execute('TRUNCATE t CASCADE')
+      db.execute('TRUNCATE t, u, empty')
+      db.execute('INSERT INTO u (t_id) VALUES (NULL)')
+      db.execute('TRUNCATE u RESTART IDENTITY')
+      assert_equal(["main #{base + 1} t,u", "main #{base + 2} u", "main #{base + 3} u"], take(log), 'truncate events')
+    end
+  end
+
   def run
     %i[commits_report_their_tables sequence_ddl_changes_the_schema_and_its_counter_does_not
        a_block_reports_once_and_a_rollback_not_at_all main_and_an_attachment_commit_together
-       a_hook_may_commit_and_its_events_follow replacing_and_removing_the_hook compaction_is_not_reported].each { |name| send(name) }
-    puts 'ruby-native change notifications: 7 tests passed'
+       a_hook_may_commit_and_its_events_follow replacing_and_removing_the_hook compaction_is_not_reported
+       truncate_reports_the_tables_that_held_rows].each { |name| send(name) }
+    puts 'ruby-native change notifications: 8 tests passed'
   end
 end
 

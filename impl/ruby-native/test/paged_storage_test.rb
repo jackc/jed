@@ -305,6 +305,27 @@ module RubyPagedStorageTest
     end
   end
 
+  # A table without a primary key numbers on from its last stored row id (format.md).
+  def self.row_id_reconstruction
+    Dir.mktmpdir do |directory|
+      path = File.join(directory, 'rowids')
+      JedNative.create(path, page_size: 512, locking: :exclusive) do |database|
+        database.execute('CREATE TABLE t (v text)')
+        database.execute("INSERT INTO t SELECT repeat('x', 30) FROM generate_series(1, 200) g")
+      end
+      JedNative.open(path, locking: :exclusive) do |database|
+        writer = database.session
+        assert(writer.engine.tables['t'][:next_rowid] == 200, 'reopening lost the next row id')
+        writer.engine.tables['t'][:next_rowid] = (1 << 63) - 1
+        writer.execute("INSERT INTO t VALUES ('x')")
+        writer.close
+      end
+      JedNative.open(path, locking: :exclusive) { raise 'a row id without a successor opened' }
+    rescue JedNative::Error => error
+      assert(error.sqlstate == 'XX001', "a row id without a successor is #{error.sqlstate}")
+    end
+  end
+
   def self.run
     decoded_schema_identity
     direct_leaf_values
@@ -313,7 +334,8 @@ module RubyPagedStorageTest
     auxiliary_reopen
     shared_decoded_budget
     index_build_keeps_primary_pages
-    puts 'ruby-native pager: 7 tests passed (PAX codecs, C constraint keys, bounded schema identities, shared caches, pinned roots, streamed index builds and statistics)'
+    row_id_reconstruction
+    puts 'ruby-native pager: 8 tests passed (PAX codecs, C constraint keys, bounded schema identities, shared caches, pinned roots, streamed index builds, statistics and row ids)'
   end
 end
 

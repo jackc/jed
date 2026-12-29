@@ -43,6 +43,43 @@ module RubyTableWritesTest
     database&.close
   end
 
+  # Counts the storage and index keys an engine computes for rows.
+  module CountKeys
+    attr_accessor :computed_keys
+    def resident_storage_key(...) = (self.computed_keys = computed_keys.to_i + 1) && super
+    def secondary_index_entry(...) = (self.computed_keys = computed_keys.to_i + 1) && super
+    def gin_index_entries(...) = (self.computed_keys = computed_keys.to_i + 1) && super
+  end
+
+  # A statement on a memory table computes the keys of the rows it writes, not of every row.
+  def self.one_row_keys
+    JedNative.memory do |database|
+      database.execute('CREATE TABLE p (id i32 PRIMARY KEY)')
+      database.execute('INSERT INTO p SELECT g::i32 FROM generate_series(1,3000) g')
+      database.execute('CREATE TABLE t (id i32 PRIMARY KEY, v i32 UNIQUE, tags i32[], p i32 REFERENCES p, r i32range, EXCLUDE USING gist (r WITH &&))')
+      database.execute('INSERT INTO t SELECT g::i32, g::i32, ARRAY[(g%7)::i32], g::i32, i32range(g::i32*4, g::i32*4+2) FROM generate_series(1,2000) g')
+      database.execute('CREATE INDEX t_tags ON t USING gin(tags)')
+      session = database.session
+      session.engine.singleton_class.prepend(CountKeys)
+      ['UPDATE t SET v = v + 5000 WHERE id = 7', "INSERT INTO t VALUES (3000, 3000, '{1}', 9, '[1,3)')",
+       'INSERT INTO t VALUES (3000, 1, NULL, NULL, NULL) ON CONFLICT (id) DO UPDATE SET tags = NULL',
+       'UPDATE t SET id = 4000 WHERE id = 3000', 'DELETE FROM t WHERE id = 4000'].each do |sql|
+        session.engine.computed_keys = 0
+        raise "#{sql} wrote no row" unless session.execute(sql).rows_affected == 1
+        raise "#{sql} computed #{session.engine.computed_keys} keys" if session.engine.computed_keys > 40
+      end
+      { "INSERT INTO t VALUES (7, 1, NULL, NULL, NULL)" => '23505', "INSERT INTO t VALUES (3000, 5007, NULL, NULL, NULL)" => '23505',
+        "INSERT INTO t VALUES (3000, NULL, NULL, 3001, NULL)" => '23503', "INSERT INTO t VALUES (3000, NULL, NULL, NULL, '[5,6)')" => '23P01',
+        'DELETE FROM p WHERE id = 7' => '23503' }.each do |sql, code|
+        session.execute(sql)
+        raise "#{sql} succeeded"
+      rescue JedNative::Error => error
+        raise unless error.sqlstate == code
+      end
+      session.close
+    end
+  end
+
   # An index that loses its last entry has no tree, which differs from an index a statement left alone.
   def self.emptied_indexes(directory)
     path = File.join(directory, 'emptied')
@@ -79,11 +116,12 @@ module RubyTableWritesTest
   end
 
   def self.run
+    one_row_keys
     Dir.mktmpdir('jed-ruby-table-writes') do |directory|
       one_row_pages(directory)
       emptied_indexes(directory)
     end
-    puts 'ruby-native table writes: one-row edits read only their paths, and emptied indexes stay empty after reopen'
+    puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, and emptied indexes stay empty after reopen'
   end
 end
 
