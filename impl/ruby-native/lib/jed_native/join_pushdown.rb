@@ -107,7 +107,7 @@ module JedNative
           remaining = []
         end
         source.merge(native_pushed_filter: join_conjunctions(remaining),
-                     native_access_predicate: join_conjunctions(access[index]))
+                     native_access_predicate: rejoin_conjunctions(access[index], predicate))
       end
       if inputs.length == 1 && predicate
         positions = {}.compare_by_identity
@@ -120,7 +120,15 @@ module JedNative
           native_wide_outer: inputs.length > 2 && joins.any? { |edge| !%i[inner cross].include?(edge[:kind]) })
         item.merge(relation: source)
       end
-      [inputs.first(sources.length), rewritten, join_conjunctions(residual)]
+      [inputs.first(sources.length), rewritten, rejoin_conjunctions(residual, predicate)]
+    end
+
+    # A nested AND charges only for the rows that reach it, so a predicate that
+    # kept every term also keeps its written shape.
+    def rejoin_conjunctions(terms, predicate)
+      written = predicate ? ast_conjunctions(predicate) : []
+      return predicate if terms.length == written.length && terms.zip(written).all? { |term, original| term.equal?(original) }
+      join_conjunctions(terms)
     end
 
     def source_relation(source)

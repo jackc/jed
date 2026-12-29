@@ -139,7 +139,9 @@ module JedNative
         end
       end
       profile_checkpoint(:aggregate) if @explain_profile_frames
-      unless orderings.empty?
+      # A direct-column DISTINCT sorts its first occurrences alone.
+      projected = projected_distinct_keys(expressions, orderings.map(&:first), grouped, false) if statement[:distinct]
+      unless orderings.empty? || projected
         top_k = top_k_rows(limit, offset) unless grouped || statement[:distinct]
         rows = spill_order(rows, orderings, owners, order_units(top_k))
       end
@@ -159,6 +161,10 @@ module JedNative
         expressions = columns.each_with_index.map { |column, index| Expression.new(kind: :column, type: column[:type], value: index) }
       end
       profile_checkpoint(:distinct) if @explain_profile_frames
+      if projected
+        rows = spill_order(rows, projected.zip(orderings.map(&:last)), owners, OrderUnits::FULL_SORT)
+        profile_checkpoint(:sort) if @explain_profile_frames
+      end
       output = cursor_output(columns)
       output_owner = query_memory_owner if @query_memory && query_memory_collect_result?
       unless limit == 0
@@ -229,12 +235,14 @@ module JedNative
           unless found
             state = [key_rows.length] + aggregates.map { |aggregate| spill_accumulator(aggregate) }
             key_rows.push(key)
+            charge_state_entry
           end
         else
           state = entries[key]
           unless state
             state = [entries.length] + aggregates.map { |aggregate| spill_accumulator(aggregate) }
             entries[key] = state
+            charge_state_entry
             fresh = true
           end
         end

@@ -17,7 +17,7 @@ module JedNative
       elsif AggregateExecution::PAIRS.include?(name)
         name == 'regr_count' ? [0] : Array.new(6, 0.0)
       elsif %w[sum avg].include?(name) && %w[f32 f64].include?(expression.args.first.type)
-        [0.0, 0, false, false, false]
+        AggregateStates::FLOAT_SUM_START
       end
       state ? CompositeValue.new(state) : super
     end
@@ -97,16 +97,9 @@ module JedNative
         return CompositeValue.new([n, sx, sxx, sy, syy, sxy])
       elsif %w[sum avg].include?(name) && %w[f32 f64].include?(expression.args.first.type)
         return packed if value.nil?
-        total, count, nan, positive, negative = packed
-        value = value.to_f
-        if value.nan?
-          nan = true
-        elsif value.infinite?
-          value.positive? ? positive = true : negative = true
-        else
-          total = Types.binary('+', total, value, type: expression.type)
-        end
-        return CompositeValue.new([total, count + 1, nan, positive, negative])
+        state = packed.to_a.dup
+        float_sum_add(state, value.to_f, expression.type)
+        return CompositeValue.new(state)
       end
       super
     end
@@ -154,12 +147,7 @@ module JedNative
         when 'regr_r2' then sxx.zero? ? nil : syy.zero? ? 1.0 : sxy * sxy / (sxx * syy)
         end
       elsif %w[sum avg].include?(name) && %w[f32 f64].include?(expression.args.first.type)
-        total, count, nan, positive, negative = state
-        return nil if count.zero?
-        return Float::NAN if nan || positive && negative
-        return Float::INFINITY if positive
-        return -Float::INFINITY if negative
-        return name == 'sum' ? total : total / count
+        return float_sum_result(state, expression)
       end
       super
     end

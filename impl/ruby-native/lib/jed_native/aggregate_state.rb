@@ -43,6 +43,7 @@ module JedNative
 
     def sum_state(expression)
       type = expression.type
+      return float_sum_state(expression) if %w[f32 f64].include?(type)
       total = nil
       count = 0
       add = lambda do |values|
@@ -61,6 +62,36 @@ module JedNative
         sum_result(expression, total, count)
       end
       AggregateState.new(add, result)
+    end
+
+    FLOAT_SUM_START = [0.0, 0, false, false, false].freeze
+
+    def float_sum_state(expression)
+      state = FLOAT_SUM_START.dup
+      add = ->(values) { float_sum_add(state, values[0].to_f, expression.type) unless values[0].nil? }
+      AggregateState.new(add, -> { float_sum_result(state, expression) })
+    end
+
+    # +state+ is the finite total, the row count and whether NaN, Infinity and
+    # -Infinity were seen (float.md §7).
+    def float_sum_add(state, value, type)
+      state[1] += 1
+      if value.finite?
+        total = state[0] + value
+        state[0] = type == 'f32' ? [total].pack('e').unpack1('e') : total
+      else
+        state[value.nan? ? 2 : value.positive? ? 3 : 4] = true
+      end
+    end
+
+    # A special value decides the result before an overflow of the finite total.
+    def float_sum_result(state, expression)
+      total, count, nan, positive, negative = state
+      return if count.zero?
+      return Float::NAN if nan || positive && negative
+      return positive ? Float::INFINITY : -Float::INFINITY if positive || negative
+      raise Error.new('22003', 'float out of range') if total.infinite?
+      expression.value == 'sum' ? total : Types.binary('/', total, count.to_f, type: expression.type)
     end
 
     def extreme_state(name, &work)
