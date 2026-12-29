@@ -38,7 +38,11 @@ module JedNative
         # An element of a flat float ARRAY[…] is wrapped in an ordinary charged
         # cast, as a COALESCE arm is (array.md §1, cost.md).
         element = expression.type.delete_suffix('[]')
-        expression.args = expression.args.map { |arg| float_argument(arg, element) } if %w[f32 f64].include?(element)
+        expression.args = expression.args.map do |arg|
+          if arg.type.to_s.end_with?('[]') then convert_to_common(arg, expression.type)
+          else %w[f32 f64].include?(element) ? float_argument(arg, element) : arg
+          end
+        end
       when :cast
         arg = expression.args.first
         validate_explicit_cast(arg, expression.type)
