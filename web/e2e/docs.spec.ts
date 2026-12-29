@@ -1080,9 +1080,10 @@ test('the views page enforces WITH CHECK OPTION', async ({ page }) => {
 
 test('the queries API page wires up the idiomatic example for each language', async ({ page }) => {
   await page.goto('./docs/api/queries/');
-  // Default (Rust): the rusqlite-style run/query_row methods.
+  // Rust accepts SQL text and prepared statements through the same methods.
   await expect(page.getByTestId('code-rust')).toBeVisible();
-  await expect(page.getByTestId('code-rust')).toContainText('db.run');
+  await expect(page.getByTestId('code-rust')).toContainText('db.execute(insert, args)');
+  await expect(page.getByTestId('code-rust')).toContainText('session.execute(&replay');
   await expect(page.getByTestId('code-rust')).toContainText('query_row');
   await expect(page.getByTestId('code-rust')).toContainText('rows.stats()');
   await expect(page.getByTestId('code-rust')).toContainText('op.actual_cost');
