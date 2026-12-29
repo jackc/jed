@@ -434,7 +434,7 @@ module JedNative
           @engine.json_relation_columns(node, arguments)
         else
           type = expression(call, outer)
-          [{ name: node[:alias] || call[:name] || 'value', type: type.sub(/\[\]\z/, '') }]
+          [{ name: node[:alias] || call[:name] || 'value', type: call[:name] == 'unnest' ? type.sub(/\[\]\z/, '') : type }]
         end
       else []
       end
