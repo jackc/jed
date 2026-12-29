@@ -1,6 +1,6 @@
 // input-forms-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { EngineError, type EnvironmentBuilder, type HostContext } from 'jed-ts/browser/worker';
+import { EngineError, type EnvironmentBuilder, type HostContext } from 'jed-ts/extension';
 
 const I64_MIN = -(2n ** 63n);
 const I64_MAX = 2n ** 63n - 1n;
@@ -67,9 +67,9 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./input-forms-extension.ts', import.meta.url).href
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
-// await db.execute('CREATE TABLE issue_reminder (id i64 PRIMARY KEY REFERENCES issues(id), every ticks(60))');
+// await db.run('CREATE TABLE issue_reminder (id i64 PRIMARY KEY REFERENCES issues(id), every ticks(60))');
 // // A store of text reads it under the column's typmod; a ticks value takes typmod.apply.
-// await db.execute("INSERT INTO issue_reminder VALUES (1, '5'), (2, '125'::ticks)");
+// await db.run("INSERT INTO issue_reminder VALUES (1, '5'), (2, '125'::ticks)");
 // for (const r of await db.all('SELECT every::text AS every FROM issue_reminder ORDER BY id')) {
 //   console.log(r.every); // 300s, 120s
 // }
@@ -85,10 +85,10 @@ export function configure(builder: EnvironmentBuilder): void {
 // await session.close();
 //
 // // A STABLE input cannot back an index expression (42P17), as timestamptz's cannot.
-// await db.execute('CREATE TABLE ev (id i64 PRIMARY KEY REFERENCES issues(id), at stamp, t text)');
+// await db.run('CREATE TABLE ev (id i64 PRIMARY KEY REFERENCES issues(id), at stamp, t text)');
 // try {
-//   await db.execute('CREATE INDEX ev_t ON ev ((t::stamp))');
+//   await db.run('CREATE INDEX ev_t ON ev ((t::stamp))');
 // } catch (e) {
-//   if (!(e instanceof EngineError) || e.code() !== '42P17') throw e;
+//   if (!(e instanceof EngineError) || e.code !== '42P17') throw e;
 // }
 // await db.close();

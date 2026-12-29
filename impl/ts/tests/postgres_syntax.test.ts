@@ -13,7 +13,7 @@ function failure(sql: string): [string, number | undefined] {
   try {
     query(dbWith([]), sql);
   } catch (e) {
-    if (e instanceof EngineError) return [e.code(), e.position];
+    if (e instanceof EngineError) return [e.code, e.position];
     throw e;
   }
   throw new Error("expected an error: " + sql);
@@ -147,7 +147,7 @@ test("an arithmetic or bitwise operator over untyped operands hints at ambiguity
   ]) {
     assert.throws(
       () => query(dbWith([]), sql),
-      (e: EngineError) => e.code() === "42725" && e.hint === ambiguous,
+      (e: EngineError) => e.code === "42725" && e.hint === ambiguous,
       sql,
     );
   }
@@ -177,7 +177,7 @@ test("a bare parameter takes the type of its operator or window slot", () => {
   // The offset is an i32.
   assert.throws(
     () => run(`SELECT lag(a, $1) ${over}`, [intValue(1n << 40n)]),
-    (e: EngineError) => e.code() === "22003",
+    (e: EngineError) => e.code === "22003",
   );
 });
 
@@ -196,7 +196,7 @@ test("a DROP list needs the DDL capability of every name", () => {
     try {
       db.execute(sql);
     } catch (e) {
-      if (e instanceof EngineError) return e.code();
+      if (e instanceof EngineError) return e.code;
       throw e;
     }
     return "ok";

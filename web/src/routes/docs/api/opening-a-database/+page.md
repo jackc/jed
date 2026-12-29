@@ -86,7 +86,13 @@ TypeScript's public entry points are asynchronous: import from `jed-ts` on Node 
 session, prepared-statement, transaction, and async-row interfaces. The `typescript` backend is
 currently the only available backend. Browser paths name OPFS files; ordinary browser usage does
 not require cross-origin isolation. A handle owns one long-lived worker and `await db.close()`
-releases it, rolling back open transactions.
+releases it, rolling back open transactions. You can also declare `await using db` for automatic cleanup.
+
+Use `await db.attach("scratch")` for an empty memory database. On Node, pass
+`{ path: "archive.jed", readOnly: true }` as the second argument for an existing read-only file.
+Refer to its tables by the attachment name and release it with `await db.detach("scratch")`
+after closing readers. Use `await db.upgradeCollations()` to rebuild affected indexes after
+a collation version change.
 
 Browser applications that register [host functions](../host-functions/)
 can supply `workerFactory: () => new Worker(new URL('./database-worker.ts', import.meta.url),
@@ -217,7 +223,7 @@ that support it (Unix local files) and behaves like `exclusive` elsewhere (Windo
 `55006`. `none` skips coordination and is only for when an external coordinator provides the same
 safety. `file_lock_timeout_ms` / `FileLockTimeout` / `fileLockTimeoutMs` bounds how long an open
 waits to own the file or reach its owner (default 5 seconds); the separate session
-`lock_timeout_ms` / `LockTimeout` / `lockTimeoutMs` bounds writer waiting and reports `55P03`.
+`lock_timeout_ms` / `LockTimeout` / `lockTimeoutMs` bounds writer waiting and reports `55P03`. The TypeScript worker defaults to five seconds. Set `lockTimeoutMs: 0` to wait indefinitely.
 An attached file uses the page service too: the first process to attach (or open) it owns and serves
 it, and any other process that attaches it reads and commits through that owner, taking over when it
 leaves. A write transaction takes the writer lock of the main database and of every read-write

@@ -165,7 +165,7 @@ function stateOf(fn: () => unknown): string {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     return `?${String(e)}`;
   }
   return "";
@@ -1074,7 +1074,7 @@ test("host type version mismatch", () => {
       () => db.query("SELECT v FROM t"),
       (e: unknown) =>
         e instanceof EngineError &&
-        e.code() === "XX002" &&
+        e.code === "XX002" &&
         e.message.includes(
           'component "test/blob" version 1, but component "test/blob" version 2 is registered',
         ),
@@ -1273,7 +1273,7 @@ test("host_exclude_table.jed: enforces its constraint and checks clean", () => {
   try {
     assert.throws(
       () => db.execute("INSERT INTO t VALUES (8, '10.0.3.0/24')"),
-      (e: unknown) => e instanceof EngineError && e.code() === "23P01",
+      (e: unknown) => e instanceof EngineError && e.code === "23P01",
     );
     db.execute("INSERT INTO t VALUES (8, '10.2.0.0/16')");
     for (const level of ["quick", "full"] as const) {
@@ -1563,7 +1563,7 @@ test("host type layout mismatch", () => {
       () => db.query("SELECT v FROM t"),
       (e: unknown) =>
         e instanceof EngineError &&
-        e.code() === "XX002" &&
+        e.code === "XX002" &&
         e.message.includes("written with layout int32, but layout int64 is registered"),
     );
     assert.equal(run(db, "SELECT id FROM t"), "1");
@@ -1616,7 +1616,7 @@ test("host type key kinds", () => {
   ] as const) {
     assert.throws(
       () => Environment.builder().registerType(spec),
-      (e: unknown) => e instanceof EngineError && e.code() === "22023" && e.message.includes(want),
+      (e: unknown) => e instanceof EngineError && e.code === "22023" && e.message.includes(want),
       want,
     );
   }
@@ -1641,8 +1641,7 @@ test("host type key kinds", () => {
     try {
       assert.throws(
         () => db.query("SELECT v FROM t"),
-        (e: unknown) =>
-          e instanceof EngineError && e.code() === "XX002" && e.message.includes(want),
+        (e: unknown) => e instanceof EngineError && e.code === "XX002" && e.message.includes(want),
         want,
       );
       assert.equal(run(db, "SELECT id FROM t ORDER BY id"), "1; 2");
@@ -1924,7 +1923,7 @@ test("host type category and a built-in function's slot", () => {
       return null;
     })();
     assert.ok(
-      err instanceof EngineError && err.code() === "22023" && err.message.includes("category"),
+      err instanceof EngineError && err.code === "22023" && err.message.includes("category"),
       `category ${JSON.stringify(category)}: got ${String(err)}, want 22023`,
     );
   }
@@ -2044,7 +2043,7 @@ test("host type typmod", () => {
         }),
       (e: unknown) =>
         e instanceof EngineError &&
-        e.code() === "22023" &&
+        e.code === "22023" &&
         e.message.includes("typmod_in, typmod_out and typmod_apply are required together"),
     );
   }
@@ -2079,7 +2078,7 @@ test("host type typmod", () => {
     ] as const) {
       assert.throws(
         () => db.query(sql),
-        (e: unknown) => e instanceof EngineError && e.code() === "22023" && e.message.includes(msg),
+        (e: unknown) => e instanceof EngineError && e.code === "22023" && e.message.includes(msg),
         sql,
       );
     }
@@ -2132,7 +2131,7 @@ test("host type typmod", () => {
         () => db.query(sql),
         (e: unknown) =>
           e instanceof EngineError &&
-          e.code() === "XX002" &&
+          e.code === "XX002" &&
           e.message.includes(
             'type "lim" is not available: the database was written with a type modifier, but the registered type takes none',
           ),
@@ -2332,7 +2331,7 @@ test("the floats are preloaded types", () => {
       () => parseTypeInput(e, "x"),
       (err: unknown) =>
         err instanceof EngineError &&
-        err.code() === "22P02" &&
+        err.code === "22P02" &&
         err.message.endsWith(`invalid input syntax for type ${st}: "x"`),
       `${st}: input x`,
     );
@@ -2555,7 +2554,7 @@ test("the string types are preloaded types", () => {
         () => parseTypeInput(e, text),
         (err: unknown) =>
           err instanceof EngineError &&
-          err.code() === "22021" &&
+          err.code === "22021" &&
           err.message.endsWith(`invalid byte sequence for encoding "UTF8": ${detail}`),
         `${st}: input ${JSON.stringify(text)}`,
       );
@@ -2835,7 +2834,7 @@ test("decimal and interval are preloaded types", () => {
     () => parseTypeInput(DECIMAL_HOST, "x"),
     (err: unknown) =>
       err instanceof EngineError &&
-      err.code() === "22P02" &&
+      err.code === "22P02" &&
       err.message.endsWith('invalid input syntax for type numeric: "x"'),
     "decimal input x",
   );
@@ -2868,7 +2867,7 @@ test("decimal and interval are preloaded types", () => {
     () => parseTypeInput(INTERVAL_HOST, "x"),
     (err: unknown) =>
       err instanceof EngineError &&
-      err.code() === "22007" &&
+      err.code === "22007" &&
       err.message.endsWith('invalid input syntax for type interval: "x"'),
     "interval input x",
   );
@@ -3317,7 +3316,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     () => parseTypeInput(JSON_HOST, "{bad"),
     (err: unknown) =>
       err instanceof EngineError &&
-      err.code() === "22P02" &&
+      err.code === "22P02" &&
       err.message.endsWith("invalid input syntax for type json") &&
       err.detail === 'Token "bad" is invalid.',
     "json input {bad",
@@ -3337,7 +3336,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     () => parseTypeInput(JSONB_HOST, "{bad"),
     (err: unknown) =>
       err instanceof EngineError &&
-      err.code() === "22P02" &&
+      err.code === "22P02" &&
       err.message.endsWith("invalid input syntax for type json"),
     "jsonb input {bad",
   );
@@ -3373,7 +3372,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     () => parseTypeInput(JSONPATH_HOST, "$.a ? ("),
     (err: unknown) =>
       err instanceof EngineError &&
-      err.code() === "42601" &&
+      err.code === "42601" &&
       err.message.endsWith("invalid jsonpath: unexpected end of input"),
     "jsonpath input $.a ? (",
   );
@@ -3381,7 +3380,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     () => parseTypeInput(JSONPATH_HOST, ""),
     (err: unknown) =>
       err instanceof EngineError &&
-      err.code() === "22P02" &&
+      err.code === "22P02" &&
       err.message.endsWith('invalid input syntax for type jsonpath: ""'),
     "jsonpath input empty",
   );
@@ -4030,7 +4029,7 @@ test("host type class rule", () => {
   ] as const) {
     assert.throws(
       () => Environment.builder().registerType(spec as never),
-      (e: unknown) => e instanceof EngineError && e.code() === "22023" && e.message.includes(want),
+      (e: unknown) => e instanceof EngineError && e.code === "22023" && e.message.includes(want),
       want,
     );
   }
@@ -4045,7 +4044,7 @@ test("host type class rule", () => {
       }),
     (e: unknown) =>
       e instanceof EngineError &&
-      e.code() === "22023" &&
+      e.code === "22023" &&
       e.message.includes("a type with a class rule takes no GiST operator class"),
   );
 
@@ -4063,7 +4062,7 @@ test("host type class rule", () => {
     ] as const) {
       assert.throws(
         () => db.execute(sql),
-        (e: unknown) => e instanceof EngineError && e.code() === "22023" && e.message.includes(msg),
+        (e: unknown) => e instanceof EngineError && e.code === "22023" && e.message.includes(msg),
         sql,
       );
     }
@@ -4075,7 +4074,7 @@ test("host type class rule", () => {
         () => db.execute(sql),
         (e: unknown) =>
           e instanceof EngineError &&
-          e.code() === "22000" &&
+          e.code === "22000" &&
           e.message.includes("a value of host type cr must be 3 bytes"),
         sql,
       );
@@ -4103,7 +4102,7 @@ test("host type class rule", () => {
     try {
       assert.throws(
         () => db.query("SELECT v FROM t"),
-        (e: unknown) => e instanceof EngineError && e.code() === "XX002" && e.message.includes(msg),
+        (e: unknown) => e instanceof EngineError && e.code === "XX002" && e.message.includes(msg),
         msg,
       );
       assert.equal(run(db, "SELECT id FROM t"), "1");

@@ -33,7 +33,7 @@ function rowCount(db: Handle, sql: string): number {
 function assertAborts(db: Handle, sql: string): void {
   assert.throws(
     () => db.execute(sql),
-    (e: unknown) => e instanceof EngineError && e.code() === "54P01",
+    (e: unknown) => e instanceof EngineError && e.code === "54P01",
     `expected a 54P01 cost-limit abort from: ${sql}`,
   );
 }

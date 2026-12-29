@@ -20,7 +20,7 @@ const bundle = () => new Uint8Array(readFileSync(specPath("tz/fixtures/tzdata.jt
 const TZ_ENV = Environment.builder().loadTimeZoneData(bundle()).build();
 const run = (db: Engine, sql: string) => execute(db, sql);
 const code = (f: () => unknown, expected: string) =>
-  assert.throws(f, (e: unknown) => e instanceof EngineError && e.code() === expected);
+  assert.throws(f, (e: unknown) => e instanceof EngineError && e.code === expected);
 const indexSQL =
   "CREATE UNIQUE INDEX zone_idx ON t (account) WHERE (ts AT TIME ZONE 'America/New_York')::date >= DATE '2024-01-01'";
 function build(): Engine {

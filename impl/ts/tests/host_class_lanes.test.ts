@@ -32,7 +32,7 @@ function stateOf(fn: () => unknown): string {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   return "";
@@ -145,7 +145,7 @@ test("class lanes: registration errors", () => {
       err = e;
     }
     assert.ok(err instanceof EngineError, `${JSON.stringify(spec)}: no error`);
-    assert.equal(err.code(), "22023", msg);
+    assert.equal(err.code, "22023", msg);
     assert.ok(err.message.includes(msg), `${err.message} lacks ${msg}`);
   }
   // An integer-class type takes a stored range.

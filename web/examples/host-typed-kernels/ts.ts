@@ -7,7 +7,7 @@ import {
   type EnvironmentBuilder,
   type HostContext,
   type Value
-} from 'jed-ts/browser/worker';
+} from 'jed-ts/extension';
 
 export function configure(builder: EnvironmentBuilder): void {
   // type_of(anyelement) -> text: the kernel reads the type the call bound, an enum's labels

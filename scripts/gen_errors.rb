@@ -223,12 +223,14 @@ def ts_file(es)
     export type SqlState =
     #{members}
 
-    const CODES: Record<SqlState, string> = {
+    const CODES = {
     #{codes}
-    };
+    } as const satisfies Record<SqlState, string>;
+
+    export type SqlStateCode = (typeof CODES)[SqlState];
 
     // sqlStateCode returns the canonical SQLSTATE string for a state.
-    export function sqlStateCode(state: SqlState): string {
+    export function sqlStateCode(state: SqlState): SqlStateCode {
       return CODES[state];
     }
 

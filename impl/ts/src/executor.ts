@@ -3003,7 +3003,7 @@ function locateLit(iv: InsertValue, e: unknown): unknown {
   const positioned =
     e.state === "datatype_mismatch" ||
     (iv.lit.kind === "text" &&
-      e.code().startsWith("22") &&
+      e.code.startsWith("22") &&
       e.state !== "string_data_right_truncation");
   if (positioned) e.withPosition(iv.loc);
   return e;
@@ -56470,7 +56470,7 @@ function scalarlessEntry(t: Type): HostTypeEntry | null {
 // catches: a data exception (class `22`). Resource / cost aborts (class `53`/`54`) propagate
 // unconditionally. Port of impl/rust/src/executor.rs `is_sqljson_error`.
 export function isSqljsonError(e: unknown): e is EngineError {
-  return e instanceof EngineError && e.code().startsWith("22");
+  return e instanceof EngineError && e.code.startsWith("22");
 }
 
 // JsonDefaults: the `DEFAULT expr` expressions of a SQL/JSON query function's ON EMPTY / ON ERROR
@@ -56916,7 +56916,7 @@ export function* expandJtNestedSteps(
 function jtAssignmentError(e: unknown): e is EngineError {
   return (
     e instanceof EngineError &&
-    (e.code().startsWith("22") || e.code() === "23502" || e.code() === "23514")
+    (e.code.startsWith("22") || e.code === "23502" || e.code === "23514")
   );
 }
 
@@ -62557,7 +62557,7 @@ export function validateWindowClause(
     try {
       resolveWindowDef(scope, wd, sub, [], params);
     } catch (err) {
-      if (err instanceof EngineError && err.code() === "22013") continue;
+      if (err instanceof EngineError && err.code === "22013") continue;
       throw err;
     }
   }

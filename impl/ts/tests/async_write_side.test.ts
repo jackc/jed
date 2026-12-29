@@ -4,7 +4,7 @@
 // Host-API/byte-level coverage the corpus cannot express (CLAUDE.md §10).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AsyncDatabase, RuntimeConnection } from "../src/async/client.ts";
+import { Database as WorkerDatabase, RuntimeConnection } from "../src/async/client.ts";
 import type { RuntimeReply, RuntimeTransport } from "../src/async/protocol.ts";
 import { RuntimeServer } from "../src/async/server.ts";
 import { Environment } from "../src/environment.ts";
@@ -351,12 +351,12 @@ test("async write side: the worker runtime commits and closes through the async 
   };
   const connection = new RuntimeConnection(transport, {}, true);
   await connection.call("open", { mode: "open", limits: connection.limits });
-  const db = new AsyncDatabase(connection);
+  const db = new WorkerDatabase(connection);
   const session = await db.session();
-  const tx = await session.begin(true);
-  await tx.execute("INSERT INTO t VALUES (700, 'x', 'y')");
+  const tx = await session.begin();
+  await tx.run("INSERT INTO t VALUES (700, 'x', 'y')");
   await tx.commit();
-  await session.execute("UPDATE t SET b = 'z' WHERE id = 700");
+  await session.run("UPDATE t SET b = 'z' WHERE id = 700");
   await session.close();
   const writes = device.ops.write;
   await db.close(); // the relaxed batch's flush is an awaited barrier

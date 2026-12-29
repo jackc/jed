@@ -114,7 +114,7 @@ test("host operand conversion", () => {
         got = [...db.query(c.sql)].map((r) => r.map(show).join("|")).join(";");
       } catch (err) {
         if (!(err instanceof EngineError)) throw err;
-        state = err.code();
+        state = err.code;
       }
       if (c.state !== undefined) {
         assert.equal(state, c.state, c.sql);

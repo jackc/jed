@@ -28,7 +28,7 @@ function codeOf(db: Handle, sql: string): string {
     db.execute(sql);
     return "ok";
   } catch (e) {
-    return e instanceof EngineError ? e.code() : `non-engine:${e}`;
+    return e instanceof EngineError ? e.code : `non-engine:${e}`;
   }
 }
 
@@ -59,7 +59,7 @@ test("the exact boundary is MAX_EXPR_DEPTH", () => {
   assert.throws(
     () => parseSQL(depthChain(MAX_EXPR_DEPTH)),
     // A program limit is not a mistake at a place: no Position (spec/design/error-fields.md §10.2).
-    (e: unknown) => e instanceof EngineError && e.code() === "54001" && e.position === undefined,
+    (e: unknown) => e instanceof EngineError && e.code === "54001" && e.position === undefined,
   );
 });
 

@@ -115,7 +115,7 @@ test("a $N with no type context anywhere is 42P18", () => {
   try {
     db.execute("SELECT id FROM a WHERE k = (SELECT $1 FROM b LIMIT 1)", [intValue(10n)]);
   } catch (e) {
-    if (e instanceof EngineError) code = e.code();
+    if (e instanceof EngineError) code = e.code;
     else throw e;
   }
   assert.strictEqual(code, "42P18");

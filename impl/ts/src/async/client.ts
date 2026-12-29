@@ -3,26 +3,26 @@ import { unknownRows } from "../actual_rows.ts";
 import type { ExecutionStats } from "../api.ts";
 import { noPaths } from "../execution_paths.ts";
 import type { Value } from "../value.ts";
-import { hostOutput } from "../host_type.ts";
-import type { JsonNode } from "../json.ts";
-import { toValue, valueToJs, type JsParam, type Row, type RunResult } from "../ergonomic.ts";
-import type {
-  CommitDurability,
-  SessionOptions as CoreSessionOptions,
-  TxStatus,
-} from "../snapshot.ts";
+import { encodeParams, objectRow, type Param, type Row } from "./values.ts";
+import type { RunResult } from "../ergonomic.ts";
+import type { CommitHook, CommitEvent } from "../notify.ts";
+import { EngineError } from "../errors.ts";
+import { PrivilegeSet, type Privilege } from "../privileges.ts";
+import { normalizeLimits, type Limits } from "./options.ts";
+import type { SessionOptions as CoreSessionOptions } from "../snapshot.ts";
 import type { Argon2Params, Credential } from "../crypto.ts";
 import type { ScriptSummary } from "../split.ts";
 import type { IntegrityCheckOptions, IntegrityReport } from "../integrity.ts";
 import type { BackupForm } from "../shared.ts";
 import { decodeError, TransportError } from "./errors.ts";
-import { encodeValues, measureValues, WireBudget } from "./wire.ts";
+import { WireBudget } from "./wire.ts";
 import { decodePackedRows } from "./packed.ts";
 import {
   RUNTIME_VERSION,
   type FetchReply,
   type QueryReply,
   type RuntimeLimits,
+  type RuntimeOptions,
   type RuntimeReply,
   type RuntimeRequest,
   type RuntimeTransport,
@@ -30,26 +30,51 @@ import {
   runtimeLimits,
 } from "./protocol.ts";
 
-export type OperationOptions = { signal?: AbortSignal };
+export type OperationOptions = {
+  /** Cancel the statement, including fetches, with SQLSTATE 57014. */
+  signal?: AbortSignal;
+};
+export type TransactionOptions = OperationOptions & {
+  /** Pin a snapshot and forbid writes. The default takes the writer. */
+  readOnly?: boolean;
+};
+export type TxStatus = "idle" | "open" | "failed";
 export type SessionBinding = { readonly id: string; readonly data: unknown };
-export type SessionOptions = Omit<CoreSessionOptions, "bindings"> & {
+export type SessionOptions = Limits<Omit<CoreSessionOptions, "bindings" | "defaultPrivileges">> & {
+  /** Table privileges granted on every table. Omit for all, or pass [] for none. */
+  defaultPrivileges?: readonly Privilege[];
   /** Plain inputs for the extension decoders registered inside the worker. */
   bindings?: readonly SessionBinding[];
 };
-export type SessionSettings = {
-  maxCost?: bigint;
-  lifetimeMaxCost?: bigint;
-  maxSqlLength?: number;
-  maxScalarBytes?: bigint;
-  maxQueryMemoryBytes?: bigint;
-  workMem?: number;
-  timeZone?: string;
-  /** Whether the session's commits wait until they are durable (spec/design/api.md §2.11). */
-  commitDurability?: CommitDurability;
+export type SessionSettings = Pick<
+  SessionOptions,
+  | "maxCost"
+  | "lifetimeMaxCost"
+  | "maxSqlLength"
+  | "maxScalarBytes"
+  | "maxQueryMemoryBytes"
+  | "workMem"
+  | "timeZone"
+  | "lockTimeoutMs"
+  | "commitDurability"
+>;
+export type AttachOptions = {
+  /** Node file to open. Omit for a fresh memory database. */
+  path?: string;
+  /** Reject writes to this attachment. */
+  readOnly?: boolean;
+  /** Node file locking mode. */
+  locking?: "auto" | "exclusive" | "none";
+  /** Milliseconds to wait for the file lock. */
+  fileLockTimeoutMs?: number | bigint;
+  /** Limit committed storage. Non-positive means unlimited. */
+  maxStorageBytes?: number | bigint;
+  /** Unlock an encrypted file. */
+  credential?: Credential;
 };
 
 let workerCount = 0;
-export function acquireWorker(options: Partial<RuntimeLimits> = {}): () => void {
+export function acquireWorker(options: RuntimeOptions = {}): () => void {
   const limits = runtimeLimits(options);
   if (workerCount >= limits.maxWorkers)
     throw new TransportError("WORKER_LIMIT", "worker limit reached");
@@ -66,6 +91,7 @@ export function acquireWorker(options: Partial<RuntimeLimits> = {}): () => void 
 type Pending = {
   resolve(value: unknown): void;
   reject(error: unknown): void;
+  signal?: AbortSignal;
   cleanup(): void;
   bytes: number;
   control: boolean;
@@ -136,30 +162,6 @@ function requestBytes(
   seen.delete(value);
 }
 
-function bindParams(params: JsParam[], maxBytes: number): Value[] {
-  const budget = new WireBudget(maxBytes);
-  const parents = new Set<readonly JsParam[]>();
-  const measure = (param: JsParam, depth: number): void => {
-    if (depth > 256) throw new TransportError("PROTOCOL", "parameter nesting exceeds 256");
-    if (Array.isArray(param)) {
-      // toValue recursively maps native arrays. Admit their complete shape before mapping
-      // any of them, so an oversized/cyclic input cannot allocate a partial engine tree.
-      budget.reserve(128 + param.length * 8);
-      if (parents.has(param)) throw new TransportError("PROTOCOL", "cyclic bind parameter");
-      parents.add(param);
-      for (const element of param) measure(element, depth + 1);
-      parents.delete(param);
-    } else {
-      // Scalar conversion builds only a small wrapper; bytes/Decimal/Value objects are
-      // borrowed, then the typed preflight validates every recursive payload without copying.
-      measureValues([toValue(param)], budget);
-    }
-  };
-  budget.reserve(32 + params.length * 8);
-  for (const param of params) measure(param, 0);
-  return params.map(toValue);
-}
-
 export class RuntimeConnection {
   readonly limits: RuntimeLimits;
   private readonly transport: RuntimeTransport;
@@ -175,10 +177,11 @@ export class RuntimeConnection {
   private closing?: Promise<void>;
   private termination?: Promise<void>;
   private failure?: TransportError;
+  hook: CommitHook | null = null;
 
   constructor(
     transport: RuntimeTransport,
-    limits: Partial<RuntimeLimits> = {},
+    limits: RuntimeOptions = {},
     sharedCancellation = false,
     onClosed: () => void = () => {},
   ) {
@@ -260,7 +263,7 @@ export class RuntimeConnection {
         }
       };
       const cleanup = () => signal?.removeEventListener("abort", abort);
-      this.pending.set(id, { resolve, reject, cleanup, bytes, control });
+      this.pending.set(id, { resolve, reject, cleanup, bytes, control, signal });
       if (control) this.controlCount++;
       else {
         this.queuedCount++;
@@ -319,6 +322,11 @@ export class RuntimeConnection {
       ) {
         throw new Error("invalid runtime protocol response");
       }
+      if (reply.id === 0 && reply.ok) {
+        const hook = this.hook;
+        if (hook) queueMicrotask(() => hook(reply.result as CommitEvent));
+        return;
+      }
       if (!this.pending.has(reply.id)) return;
       // Decode before removing admission state: a malformed response must reject its own
       // request together with the others, rather than leaving that promise orphaned.
@@ -328,6 +336,8 @@ export class RuntimeConnection {
         return;
       }
       const pending = this.remove(reply.id)!;
+      if (error instanceof EngineError && error.code === "57014" && pending.signal?.aborted)
+        error.cause = pending.signal.reason;
       if (reply.ok) pending.resolve(reply.result);
       else pending.reject(error);
     } catch (error) {
@@ -359,6 +369,7 @@ export class RuntimeConnection {
     return this.termination;
   }
 
+  /** Release the handle. Repeated calls are safe. */
   close(): Promise<void> {
     if (this.closing) return this.closing;
     if (this.state === "closed") return this.termination ?? Promise.resolve();
@@ -379,9 +390,13 @@ export class RuntimeConnection {
   }
 }
 
-export class AsyncRows implements AsyncIterableIterator<Value[]> {
-  readonly columnNames: string[];
-  readonly columnTypes: string[];
+export type Column = { readonly name: string; readonly type: string };
+export class Rows<T = Row> implements AsyncIterableIterator<T> {
+  /** Result columns in SQL order, including duplicate names. */
+  readonly columns: readonly Column[];
+  private readonly names: string[];
+  private readonly objects: boolean;
+  private readonly collectBudget?: WireBudget;
   readonly rowsAffected: number | null;
   cost: bigint;
   private delivered = 0;
@@ -391,6 +406,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
   private finalPlan?: ExecutionStats["plan"];
   private finalPaths: ExecutionStats["paths"] = noPaths;
 
+  /** Snapshot of delivered rows, cost, and any captured diagnostics. */
   get stats(): ExecutionStats {
     return {
       actualRows: this.delivered,
@@ -422,25 +438,30 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
     session?: number,
     transaction?: number,
     options: OperationOptions = {},
+    objects = false,
+    collectBudget?: WireBudget,
   ) {
     this.connection = connection;
     this.cursor = result.cursor;
     this.session = session;
     this.transaction = transaction;
     this.options = options;
-    this.columnNames = result.columnNames;
-    this.columnTypes = result.columnTypes;
+    this.names = result.columnNames;
+    this.columns = result.columnNames.map((name, i) => ({ name, type: result.columnTypes[i] }));
+    this.objects = objects;
+    this.collectBudget = collectBudget;
     this.rowsAffected = result.rowsAffected;
     this.cost = result.cost;
     this.planChoices = Object.freeze(result.planChoices ?? []);
     if (result.plan) this.plan = result.plan;
   }
 
-  [Symbol.asyncIterator](): AsyncIterableIterator<Value[]> {
+  [Symbol.asyncIterator](): AsyncIterableIterator<T> {
     return this;
   }
 
-  next(): Promise<IteratorResult<Value[]>> {
+  /** Pull a row, fetching the next batch only when needed. */
+  next(): Promise<IteratorResult<T>> {
     if (this.pendingPulls >= this.connection.limits.maxQueuedRequests) {
       return Promise.reject(new TransportError("QUEUE_FULL", "too many pending cursor reads"));
     }
@@ -455,7 +476,15 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
         return Promise.resolve({ done: true, value: undefined });
       }
       if (this.index < this.batch.length && (!this.options.signal?.aborted || this.done)) {
-        return Promise.resolve(this.takeRow());
+        try {
+          return Promise.resolve(this.takeRow());
+        } catch (error) {
+          return this.close()
+            .catch(() => {})
+            .then(() => {
+              throw error;
+            });
+        }
       }
     }
     this.pendingPulls++;
@@ -475,14 +504,21 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
     this.release = undefined;
   }
 
-  private takeRow(): IteratorYieldResult<Value[]> {
+  private takeRow(): IteratorYieldResult<T> {
     const row = this.batch[this.index++]!;
+    const value = this.objects
+      ? objectRow(
+          this.names,
+          row,
+          this.collectBudget ?? new WireBudget(this.connection.limits.maxResultBytes),
+        )
+      : row;
     this.delivered++;
     if (this.index === this.batch.length) this.clearBatch();
-    return { done: false, value: row };
+    return { done: false, value: value as T };
   }
 
-  private async pull(): Promise<IteratorResult<Value[]>> {
+  private async pull(): Promise<IteratorResult<T>> {
     if (this.closed) return { done: true, value: undefined };
     try {
       if (this.options.signal?.aborted && !this.done) this.clearBatch();
@@ -579,6 +615,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
     }
   }
 
+  /** Release the handle. Repeated calls are safe. */
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closing = this.tail.then(async () => {
@@ -597,26 +634,74 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
     return this.closing;
   }
 
-  async return(): Promise<IteratorResult<Value[]>> {
+  /** Release remaining rows on early iteration exit. */
+  async return(): Promise<IteratorResult<T>> {
     await this.close();
     return { done: true, value: undefined };
   }
+  /** Release this handle and its resources. */
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 }
 
-type StatementInput = { sql: string; params?: Value[] };
+export type StatementInput = { sql: string; params?: readonly Param[] };
 
-class AsyncHandle {
+/** Shared SQL surface of databases, sessions and transactions. T asserts the row shape without runtime validation. */
+export interface Queryable {
+  /** Execute and drain the statement, returning its command tag. */
+  run(sql: string, params?: readonly Param[], options?: OperationOptions): Promise<RunResult>;
+  /** Read the first row or undefined. */
+  get<T = Row>(
+    sql: string,
+    params?: readonly Param[],
+    options?: OperationOptions,
+  ): Promise<T | undefined>;
+  /** Collect object rows up to runtime.maxCollectBytes. */
+  all<T = Row>(sql: string, params?: readonly Param[], options?: OperationOptions): Promise<T[]>;
+  /** Stream object rows. The last duplicate column name wins. */
+  query<T = Row>(
+    sql: string,
+    params?: readonly Param[],
+    options?: OperationOptions,
+  ): Promise<Rows<T>>;
+  /** Stream exact tagged values in column order. */
+  queryValues(
+    sql: string,
+    params?: readonly Param[],
+    options?: OperationOptions,
+  ): Promise<Rows<Value[]>>;
+  /** Prepare a reusable statement on this handle. */
+  prepare(sql: string): Promise<PreparedStatement>;
+  /** Execute in order, stopping on the first failure. Adds no transaction. */
+  batch(statements: readonly StatementInput[], options?: OperationOptions): Promise<RunResult[]>;
+  /** Execute a SQL script atomically. */
+  executeScript(sql: string, options?: OperationOptions): Promise<ScriptSummary>;
+}
+
+type Target = { sql: string } | { statement: number };
+class Handle {
   protected readonly connection: RuntimeConnection;
   protected readonly sessionId?: number;
   protected readonly transactionId?: number;
+  protected readonly signal?: AbortSignal;
   protected closed = false;
-  constructor(connection: RuntimeConnection, session?: number, transaction?: number) {
+  constructor(
+    connection: RuntimeConnection,
+    session?: number,
+    transaction?: number,
+    signal?: AbortSignal,
+  ) {
     this.connection = connection;
     this.sessionId = session;
     this.transactionId = transaction;
+    this.signal = signal;
+  }
+  private operation(options: OperationOptions): OperationOptions {
+    if (!this.signal || options.signal === this.signal) return options;
+    return {
+      signal: options.signal ? AbortSignal.any([this.signal, options.signal]) : this.signal,
+    };
   }
   protected call(
     op: string,
@@ -624,314 +709,168 @@ class AsyncHandle {
     options: OperationOptions = {},
   ): Promise<unknown> {
     if (this.closed) return Promise.reject(new TransportError("CLOSED", "handle is closed"));
-    return this.connection.call(op, args, this.sessionId, this.transactionId, options);
+    return this.connection.call(
+      op,
+      args,
+      this.sessionId,
+      this.transactionId,
+      isControlOperation(op) && op !== "commit" ? {} : this.operation(options),
+    );
   }
-  private encoded(params: Value[]): ReturnType<typeof encodeValues> {
-    return encodeValues(params, new WireBudget(this.connection.limits.maxQueuedBytes));
-  }
-  async query(
-    sql: string,
-    params: Value[] = [],
-    options: OperationOptions = {},
-  ): Promise<AsyncRows> {
+  protected async openRows<T>(
+    target: Target,
+    params: readonly Param[],
+    options: OperationOptions,
+    objects: boolean,
+    collect = false,
+  ): Promise<Rows<T>> {
+    const limits = this.connection.limits;
+    const operation = this.operation(options);
     const result = (await this.call(
       "query",
-      { sql, params: this.encoded(params) },
-      options,
+      { ...target, params: encodeParams(params, new WireBudget(limits.maxQueuedBytes)) },
+      operation,
     )) as QueryReply;
-    return new AsyncRows(this.connection, result, this.sessionId, this.transactionId, options);
+    return new Rows<T>(
+      this.connection,
+      result,
+      this.sessionId,
+      this.transactionId,
+      operation,
+      objects,
+      collect ? new WireBudget(limits.maxCollectBytes) : undefined,
+    );
   }
-  async execute(
-    sql: string,
-    params: Value[] = [],
-    options: OperationOptions = {},
+  protected async command(
+    target: Target,
+    params: readonly Param[],
+    options: OperationOptions,
   ): Promise<RunResult> {
     return (await this.call(
       "execute",
-      { sql, params: this.encoded(params) },
+      {
+        ...target,
+        params: encodeParams(params, new WireBudget(this.connection.limits.maxQueuedBytes)),
+      },
       options,
     )) as RunResult;
   }
-  async prepare(sql: string): Promise<AsyncPreparedStatement> {
+  protected async commands(
+    inputs: readonly (Target & { params?: readonly Param[] })[],
+    options: OperationOptions,
+  ): Promise<RunResult[]> {
+    const budget = new WireBudget(this.connection.limits.maxQueuedBytes);
+    budget.reserve(32 + inputs.length * 8);
+    const statements = inputs.map((input) => {
+      const target = "sql" in input ? { sql: input.sql } : { statement: input.statement };
+      budget.reserve(64 + ("sql" in input ? input.sql.length * 2 : 0));
+      return { ...target, params: encodeParams(input.params ?? [], budget) };
+    });
+    return (await this.call("batch", { statements }, options)) as RunResult[];
+  }
+}
+
+async function first<T>(cursor: Promise<Rows<T>>): Promise<T | undefined> {
+  const rows = await cursor;
+  try {
+    const row = await rows.next();
+    return row.done ? undefined : row.value;
+  } finally {
+    await rows.close();
+  }
+}
+
+async function collectRows<T>(cursor: Promise<Rows<T>>): Promise<T[]> {
+  const result: T[] = [];
+  for await (const row of await cursor) result.push(row);
+  return result;
+}
+
+class QueryHandle extends Handle implements Queryable {
+  /** Execute and drain the statement, returning its command tag. */
+  run(sql: string, params: readonly Param[] = [], options: OperationOptions = {}) {
+    return this.command({ sql }, params, options);
+  }
+  /** Stream object rows. T is an unchecked assertion. */
+  query<T = Row>(sql: string, params: readonly Param[] = [], options: OperationOptions = {}) {
+    return this.openRows<T>({ sql }, params, options, true);
+  }
+  /** Stream exact tagged values in column order. */
+  queryValues(sql: string, params: readonly Param[] = [], options: OperationOptions = {}) {
+    return this.openRows<Value[]>({ sql }, params, options, false);
+  }
+  /** Read the first row or undefined. T is an unchecked assertion. */
+  get<T = Row>(sql: string, params: readonly Param[] = [], options: OperationOptions = {}) {
+    return first(this.query<T>(sql, params, options));
+  }
+  /** Collect object rows up to runtime.maxCollectBytes. T is an unchecked assertion. */
+  all<T = Row>(sql: string, params: readonly Param[] = [], options: OperationOptions = {}) {
+    return collectRows(this.openRows<T>({ sql }, params, options, true, true));
+  }
+  /** Prepare a reusable statement on this handle. */
+  async prepare(sql: string): Promise<PreparedStatement> {
     const { statement } = (await this.call("prepare", { sql })) as { statement: number };
-    return new AsyncPreparedStatement(
+    return new PreparedStatement(
       this.connection,
       statement,
       this.sessionId,
       this.transactionId,
+      this.signal,
     );
   }
-  async batch(statements: StatementInput[], options: OperationOptions = {}): Promise<RunResult[]> {
-    const budget = new WireBudget(this.connection.limits.maxQueuedBytes);
-    budget.reserve(32 + statements.length * 8);
-    const encoded = statements.map(({ sql, params = [] }) => {
-      budget.reserve(sql.length * 2 + 64);
-      return { sql, params: encodeValues(params, budget) };
-    });
-    return (await this.call("batch", { statements: encoded }, options)) as RunResult[];
+  /** Execute in order, stopping on the first failure. Adds no transaction. */
+  batch(statements: readonly StatementInput[], options: OperationOptions = {}) {
+    return this.commands(statements, options);
   }
+  /** Execute a SQL script atomically. */
   async executeScript(sql: string, options: OperationOptions = {}): Promise<ScriptSummary> {
     return (await this.call("script", { sql }, options)) as ScriptSummary;
   }
-  async run(sql: string, ...params: JsParam[]): Promise<RunResult> {
-    return this.execute(sql, bindParams(params, this.connection.limits.maxQueuedBytes));
-  }
-  async get(sql: string, ...params: JsParam[]): Promise<Row | undefined> {
-    const rows = await this.query(sql, bindParams(params, this.connection.limits.maxQueuedBytes));
-    try {
-      const row = await rows.next();
-      return row.done
-        ? undefined
-        : objectRow(
-            rows.columnNames,
-            row.value,
-            new WireBudget(this.connection.limits.maxResultBytes),
-          );
-    } finally {
-      await rows.close();
-    }
-  }
-  async all(sql: string, ...params: JsParam[]): Promise<Row[]> {
-    const rows = await this.query(sql, bindParams(params, this.connection.limits.maxQueuedBytes));
-    const result: Row[] = [];
-    const budget = new WireBudget(this.connection.limits.maxResultBytes);
-    try {
-      for await (const row of rows) {
-        measureValues(row, budget);
-        result.push(objectRow(rows.columnNames, row, budget));
-      }
-    } finally {
-      await rows.close();
-    }
-    return result;
-  }
 }
 
-function renderedChars(value: Value, limit: number): number {
-  const checked = (chars: number): number => {
-    if (!Number.isSafeInteger(chars) || chars > limit) {
-      throw new TransportError("RESULT_TOO_LARGE", "rendered result exceeds its byte limit");
-    }
-    return chars;
-  };
-  switch (value.kind) {
-    case "null":
-      return checked(4);
-    case "int":
-      return checked(20);
-    case "bool":
-      return checked(5);
-    case "f32":
-    case "f64":
-      return checked(32);
-    case "text":
-    case "bpchar":
-    case "json":
-    case "jsonpath":
-      return checked(value.text.length);
-    case "enum":
-      return checked(value.e.label.length);
-    case "host":
-      return checked(hostOutput(value).length);
-    case "bytea":
-      return checked(2 + value.bytes.length * 2);
-    case "uuid":
-      return checked(36);
-    case "date":
-    case "time":
-      return checked(64);
-    case "timestamp":
-    case "timestamptz":
-    case "interval":
-      return checked(128);
-    case "decimal":
-      return checked(Math.max(value.dec.limbs.length * 4, value.dec.scale + 1) + 2);
-    case "jsonb":
-      return jsonRenderedChars(value.node, limit);
-    case "composite":
-    case "array": {
-      const children = value.kind === "composite" ? value.fields : value.elements;
-      let chars = checked(value.kind === "array" ? 2 + value.dims.length * 64 : 2);
-      for (const child of children) {
-        // Delimiters, optional quotes, and doubled quote/backslash escapes at every nesting
-        // level. Multiplication is checked before materializing the recursively escaped text.
-        chars = checked(chars + 3 + (value.kind === "array" ? value.dims.length * 2 : 0));
-        chars = checked(chars + 2 * renderedChars(child, Math.floor((limit - chars) / 2)));
-      }
-      return chars;
-    }
-    case "range": {
-      let chars = checked(5);
-      for (const bound of [value.lower, value.upper]) {
-        if (bound !== null) {
-          chars = checked(chars + 2);
-          chars = checked(chars + 2 * renderedChars(bound, Math.floor((limit - chars) / 2)));
-        }
-      }
-      return chars;
-    }
-    case "unfetched":
-      throw new TransportError("PROTOCOL", "unresolved result value");
-  }
-}
-
-function jsonRenderedChars(value: JsonNode, limit: number): number {
-  const checked = (chars: number): number => {
-    if (!Number.isSafeInteger(chars) || chars > limit) {
-      throw new TransportError("RESULT_TOO_LARGE", "rendered JSON result exceeds its byte limit");
-    }
-    return chars;
-  };
-  switch (value.kind) {
-    case "null":
-      return checked(4);
-    case "bool":
-      return checked(5);
-    case "number":
-      return renderedChars({ kind: "decimal", dec: value.dec }, limit);
-    case "string":
-      return checked(2 + 6 * value.value.length);
-    case "array": {
-      let chars = checked(2);
-      for (const child of value.elements) {
-        chars = checked(chars + 2);
-        chars = checked(chars + jsonRenderedChars(child, limit - chars));
-      }
-      return chars;
-    }
-    case "object": {
-      let chars = checked(2);
-      for (const member of value.members) {
-        chars = checked(chars + 6 + 6 * member.key.length);
-        chars = checked(chars + jsonRenderedChars(member.value, limit - chars));
-      }
-      return chars;
-    }
-  }
-}
-
-function objectRow(names: string[], values: Value[], budget: WireBudget): Row {
-  // Ergonomic results render open types to text. Their output can dwarf wire bytes (a zero
-  // Decimal at scale 16383, or nested quoting), so preflight the expansion before render().
-  budget.reserve(32 + names.length * 16);
-  for (let i = 0; i < names.length; i++) {
-    budget.reserve(names[i].length * 2);
-    const value = values[i];
-    switch (value.kind) {
-      case "null":
-      case "bool":
-      case "int":
-      case "f32":
-      case "f64":
-        budget.reserve(8);
-        break;
-      case "text":
-      case "bpchar":
-        budget.reserve(value.text.length * 2);
-        break;
-      case "bytea":
-        budget.reserve(value.bytes.byteLength);
-        break;
-      default:
-        budget.reserve(2 * renderedChars(value, Math.floor(budget.remaining / 2)));
-    }
-  }
-  const row: Row = {};
-  for (let i = 0; i < names.length; i++)
-    Object.defineProperty(row, names[i], {
-      value: valueToJs(values[i]),
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
-  return row;
-}
-
-export class AsyncPreparedStatement {
-  readonly id: number;
-  private readonly connection: RuntimeConnection;
-  private readonly sessionId?: number;
-  private readonly transactionId?: number;
-  private closed = false;
+export class PreparedStatement extends Handle {
+  private readonly id: number;
   private closing?: Promise<void>;
-  constructor(connection: RuntimeConnection, id: number, session?: number, transaction?: number) {
-    this.connection = connection;
-    this.sessionId = session;
-    this.transactionId = transaction;
+  constructor(
+    connection: RuntimeConnection,
+    id: number,
+    session?: number,
+    transaction?: number,
+    signal?: AbortSignal,
+  ) {
+    super(connection, session, transaction, signal);
     this.id = id;
   }
-  private call(
-    op: string,
-    args: Record<string, unknown>,
-    options: OperationOptions = {},
-  ): Promise<unknown> {
-    if (this.closed)
-      return Promise.reject(new TransportError("CLOSED", "prepared statement is closed"));
-    return this.connection.call(op, args, this.sessionId, this.transactionId, options);
+  /** Execute and drain the statement, returning its command tag. */
+  run(params: readonly Param[] = [], options: OperationOptions = {}) {
+    return this.command({ statement: this.id }, params, options);
   }
-  // Prepared methods deliberately bind only values: the parsed SQL remains worker-owned.
-  async query(params: Value[] = [], options: OperationOptions = {}): Promise<AsyncRows> {
-    const result = (await this.call(
-      "query",
-      {
-        statement: this.id,
-        params: encodeValues(params, new WireBudget(this.connection.limits.maxQueuedBytes)),
-      },
+  /** Stream object rows. T is an unchecked assertion. */
+  query<T = Row>(params: readonly Param[] = [], options: OperationOptions = {}) {
+    return this.openRows<T>({ statement: this.id }, params, options, true);
+  }
+  /** Stream exact tagged values in column order. */
+  queryValues(params: readonly Param[] = [], options: OperationOptions = {}) {
+    return this.openRows<Value[]>({ statement: this.id }, params, options, false);
+  }
+  /** Read the first row or undefined. T is an unchecked assertion. */
+  get<T = Row>(params: readonly Param[] = [], options: OperationOptions = {}) {
+    return first(this.query<T>(params, options));
+  }
+  /** Collect object rows up to runtime.maxCollectBytes. T is an unchecked assertion. */
+  all<T = Row>(params: readonly Param[] = [], options: OperationOptions = {}) {
+    return collectRows(this.openRows<T>({ statement: this.id }, params, options, true, true));
+  }
+  /** Run one statement per binding, in order. Adds no transaction. */
+  async batch(bindings: readonly (readonly Param[])[], options: OperationOptions = {}) {
+    if (bindings.length * 8 > this.connection.limits.maxQueuedBytes)
+      throw new TransportError("RESULT_TOO_LARGE", "batch bindings exceed the request limit");
+    return this.commands(
+      bindings.map((params) => ({ statement: this.id, params })),
       options,
-    )) as QueryReply;
-    return new AsyncRows(this.connection, result, this.sessionId, this.transactionId, options);
+    );
   }
-  async execute(params: Value[] = [], options: OperationOptions = {}): Promise<RunResult> {
-    return (await this.call(
-      "execute",
-      {
-        statement: this.id,
-        params: encodeValues(params, new WireBudget(this.connection.limits.maxQueuedBytes)),
-      },
-      options,
-    )) as RunResult;
-  }
-  async batch(bindings: Value[][], options: OperationOptions = {}): Promise<RunResult[]> {
-    const budget = new WireBudget(this.connection.limits.maxQueuedBytes);
-    budget.reserve(32 + bindings.length * 8);
-    const statements = bindings.map((params) => ({
-      statement: this.id,
-      params: encodeValues(params, budget),
-    }));
-    return (await this.call("batch", { statements }, options)) as RunResult[];
-  }
-  async run(...params: JsParam[]): Promise<RunResult> {
-    return this.execute(bindParams(params, this.connection.limits.maxQueuedBytes));
-  }
-  async get(...params: JsParam[]): Promise<Row | undefined> {
-    const rows = await this.query(bindParams(params, this.connection.limits.maxQueuedBytes));
-    try {
-      const row = await rows.next();
-      return row.done
-        ? undefined
-        : objectRow(
-            rows.columnNames,
-            row.value,
-            new WireBudget(this.connection.limits.maxResultBytes),
-          );
-    } finally {
-      await rows.close();
-    }
-  }
-  async all(...params: JsParam[]): Promise<Row[]> {
-    const rows = await this.query(bindParams(params, this.connection.limits.maxQueuedBytes));
-    const result: Row[] = [];
-    const budget = new WireBudget(this.connection.limits.maxResultBytes);
-    try {
-      for await (const row of rows) {
-        measureValues(row, budget);
-        result.push(objectRow(rows.columnNames, row, budget));
-      }
-    } finally {
-      await rows.close();
-    }
-    return result;
-  }
+  /** Release the handle. Repeated calls are safe. */
   close(): Promise<void> {
     if (this.closing) return this.closing;
     const closing = this.call("statement.close", { statement: this.id })
@@ -946,32 +885,39 @@ export class AsyncPreparedStatement {
     this.closing = closing;
     return closing;
   }
+  /** Release this handle and its resources. */
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 }
 
-export class AsyncSession extends AsyncHandle {
+export class Session extends QueryHandle {
   private closing?: Promise<void>;
 
   /** Prepare a SELECT with strict diagnostic access and join choices. */
-  async prepareWithPlan(sql: string, request: readonly string[]): Promise<AsyncPreparedStatement> {
+  async prepareWithPlan(sql: string, request: readonly string[]): Promise<PreparedStatement> {
     const { statement } = (await this.call("prepareWithPlan", { sql, request })) as {
       statement: number;
     };
-    return new AsyncPreparedStatement(this.connection, statement, this.sessionId);
+    return new PreparedStatement(this.connection, statement, this.sessionId);
   }
 
-  async begin(writable = true): Promise<AsyncTransaction> {
-    const { transaction } = (await this.call("begin", { writable })) as { transaction: number };
-    return new AsyncTransaction(this.connection, this.sessionId!, transaction);
+  /** Start a transaction and reserve this session until it ends. */
+  async begin({ readOnly = false, signal }: TransactionOptions = {}): Promise<Transaction> {
+    const { transaction } = (await this.call("begin", { writable: !readOnly }, { signal })) as {
+      transaction: number;
+    };
+    return new Transaction(this.connection, this.sessionId!, transaction, signal);
   }
+  /** Commit the current transaction. */
   async commit(): Promise<void> {
     await this.call("commit");
   }
+  /** Discard the current transaction. */
   async rollback(): Promise<void> {
     await this.call("rollback");
   }
+  /** Read transaction state and cumulative session cost. */
   async status(): Promise<{ status: TxStatus; inTransaction: boolean; lifetimeCost: bigint }> {
     return (await this.call("status")) as {
       status: TxStatus;
@@ -979,23 +925,20 @@ export class AsyncSession extends AsyncHandle {
       lifetimeCost: bigint;
     };
   }
+  /** Total cost charged to this session. */
   async lifetimeCost(): Promise<bigint> {
     return (await this.status()).lifetimeCost;
   }
+  /** Change session settings for subsequent statements. */
   async configure(settings: SessionSettings): Promise<void> {
-    await this.call("configure", settings);
+    await this.call("configure", normalizeLimits(settings));
   }
-  async update<R>(fn: (tx: AsyncTransaction) => R | Promise<R>): Promise<R> {
-    return this.withTransaction(true, fn);
-  }
-  async view<R>(fn: (tx: AsyncTransaction) => R | Promise<R>): Promise<R> {
-    return this.withTransaction(false, fn);
-  }
-  private async withTransaction<R>(
-    writable: boolean,
-    fn: (tx: AsyncTransaction) => R | Promise<R>,
+  /** Commit on success and roll back on error. Use tx for all work in the callback. */
+  async transaction<R>(
+    fn: (tx: Transaction) => R | Promise<R>,
+    options: TransactionOptions = {},
   ): Promise<R> {
-    const tx = await this.begin(writable);
+    const tx = await this.begin(options);
     try {
       const result = await fn(tx);
       await tx.commit();
@@ -1009,6 +952,7 @@ export class AsyncSession extends AsyncHandle {
       throw error;
     }
   }
+  /** Release the handle. Repeated calls are safe. */
   close(): Promise<void> {
     if (this.closing) return this.closing;
     const closing = this.call("session.close")
@@ -1022,12 +966,14 @@ export class AsyncSession extends AsyncHandle {
     this.closing = closing;
     return closing;
   }
+  /** Release this handle and its resources. */
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 }
 
-export class AsyncTransaction extends AsyncHandle {
+export class Transaction extends QueryHandle {
+  /** Commit the current transaction. */
   async commit(): Promise<void> {
     if (this.closed) return;
     // Retain the proxy on failure so a callback can still roll back when admission was
@@ -1035,52 +981,73 @@ export class AsyncTransaction extends AsyncHandle {
     await this.call("commit");
     this.closed = true;
   }
+  /** Discard the current transaction. */
   async rollback(): Promise<void> {
     if (this.closed) return;
     await this.call("rollback");
     this.closed = true;
   }
+  /** Roll back if still open. */
   async close(): Promise<void> {
     await this.rollback();
   }
+  /** Release this handle and its resources. */
   async [Symbol.asyncDispose](): Promise<void> {
     await this.rollback();
   }
 }
 
-export class AsyncDatabase extends AsyncHandle {
-  async session(options: SessionOptions = {}): Promise<AsyncSession> {
+export class Database extends QueryHandle {
+  /** Open a session retaining settings, temporary tables and transaction state. */
+  async session(options: SessionOptions = {}): Promise<Session> {
     const { session } = (await this.call("session.open", { options: sessionOptions(options) })) as {
       session: number;
     };
-    return new AsyncSession(this.connection, session);
+    return new Session(this.connection, session);
   }
-  async readSession(options: SessionOptions = {}): Promise<AsyncSession> {
+  /** Pin a read-only snapshot until the session closes. */
+  async readSession(options: SessionOptions = {}): Promise<Session> {
     const { session } = (await this.call("session.open", {
       options: sessionOptions(options),
       mode: "read",
     })) as { session: number };
-    return new AsyncSession(this.connection, session);
+    return new Session(this.connection, session);
   }
-  async update<R>(fn: (tx: AsyncTransaction) => R | Promise<R>): Promise<R> {
+  /** Run a transaction on a fresh session. Use tx for all work in the callback. */
+  async transaction<R>(
+    fn: (tx: Transaction) => R | Promise<R>,
+    options: TransactionOptions = {},
+  ): Promise<R> {
     const session = await this.session();
     try {
-      return await session.update(fn);
+      return await session.transaction(fn, options);
     } finally {
       await session.close();
     }
   }
-  async view<R>(fn: (tx: AsyncTransaction) => R | Promise<R>): Promise<R> {
-    const session = await this.session();
-    try {
-      return await session.view(fn);
-    } finally {
-      await session.close();
-    }
+  /** Attach a fresh memory database or an existing Node file under an exact name. */
+  async attach(name: string, options: AttachOptions = {}): Promise<void> {
+    await this.call("attach", { name, options: normalizeLimits(options) });
+  }
+  /** Remove an attachment when no readers pin its snapshot. */
+  async detach(name: string): Promise<void> {
+    await this.call("detach", { name });
+  }
+  /** Rebuild indexes affected by collation version changes. Returns the count of upgraded collations. */
+  async upgradeCollations(): Promise<number> {
+    return (await this.call("upgradeCollations")) as number;
+  }
+  /** Replace the post-commit listener, or remove it with null. Listener promises are not awaited. */
+  async setCommitHook(hook: CommitHook | null): Promise<void> {
+    await this.call("setCommitHook", { enabled: hook !== null });
+    this.connection.hook = hook;
   }
   /** Set a handle-wide committed-storage limit for main or an attachment; non-positive is unlimited. */
-  async setMaxStorageBytes(name: string, bytes: bigint): Promise<void> {
-    await this.call("setMaxStorageBytes", { name, bytes });
+  async setMaxStorageBytes(name: string, bytes: bigint | number): Promise<void> {
+    await this.call("setMaxStorageBytes", {
+      name,
+      bytes: normalizeLimits({ maxStorageBytes: bytes }).maxStorageBytes,
+    });
   }
   /** Committed storage in bytes (memory page high-water or file live pages), excluding pending writes. */
   async storageBytes(name: string): Promise<bigint> {
@@ -1199,21 +1166,22 @@ export class AsyncDatabase extends AsyncHandle {
   async rekey(name: string, credential: Credential | null, kdf?: Argon2Params): Promise<void> {
     await this.call("rekey", { name, credential, kdf });
   }
+  /** Release the handle. Repeated calls are safe. */
   close(): Promise<void> {
     this.closed = true;
     return this.connection.close();
   }
+  /** Release this handle and its resources. */
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 }
 
 function sessionOptions(options: SessionOptions): Record<string, unknown> {
+  const { defaultPrivileges, ...settings } = options;
+  const privileges = defaultPrivileges?.reduce((set, p) => set.with(p), PrivilegeSet.empty());
   return {
-    ...options,
-    defaultPrivileges:
-      options.defaultPrivileges === undefined
-        ? undefined
-        : { bits: options.defaultPrivileges.bits },
+    ...normalizeLimits(settings),
+    defaultPrivileges: privileges ? { bits: privileges.bits } : undefined,
   };
 }

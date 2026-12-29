@@ -57,6 +57,7 @@ def ci_steps
     step("lint"),
     step("lint:rust"),
     step("typecheck:ts"),
+    step("ts:package"),
     step("web:check"),
     step("web:examples"),
     *test_steps(checked: true),

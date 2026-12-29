@@ -1364,7 +1364,7 @@ export class ReadAhead {
         } catch (e) {
           // Cancellation unwinds the active continuation immediately; it is not a speculative
           // storage fault to replay after rows already held by the read-ahead window.
-          if (e instanceof EngineError && e.code() === "57014") throw e;
+          if (e instanceof EngineError && e.code === "57014") throw e;
           this.deferred = e;
           this.hasDeferred = true;
           break;

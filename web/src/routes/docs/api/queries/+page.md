@@ -19,7 +19,7 @@ every language. Rust and Go use familiar embedded-SQL interfaces; TypeScript kee
   `Exec`, `Query`, `QueryRow` taking `...any` args, with `Scan(&dest)` and struct mapping.
 - **TypeScript** — `await db.prepare(sql)` returns a worker-owned statement. Its `run`, `get`,
   and `all` methods return promises, with object rows for `get` and `all`. Use
-  `for await (const row of await statement.query())` for bounded batches of typed values.
+  `for await (const row of await statement.query())` for bounded batches of objects.
 
 Start with a [fresh copy of `tracker.jed`](../opening-a-database/). The example passes the
 same issue ID, title and priority to [`EXPLAIN`](../../sql/explain/) and the `INSERT`.
@@ -65,9 +65,18 @@ contexts, such as using the same placeholder as both an integer and text, report
 
 A note on integers, because it is the one place the type systems differ. jed integers are 64-bit and
 **exact**. In Rust and Go that is the natural integer type. In TypeScript a `number` is a float, so
-jed uses **`bigint`** for integer values — an integer-valued `number` like `1` still binds as an
-integer (you write `run(1)`, not `run(1n)`), but values _read back_ come as `bigint` so a large
-`i64` never loses precision.
+jed reads integers as **`bigint`**. Safe integer numbers bind as integers. Other numbers bind as
+`f64`, including large values like `1e300`. Use a `bigint` for large `i64` values.
+
+TypeScript takes a single array of parameters followed by optional settings, as in
+`await db.get("SELECT title FROM issues WHERE id = $1", [101], { signal })`.
+A `Date` binds an instant to `timestamptz`. Dates and times read back as text to preserve microseconds.
+A `decimal` reads as a `Decimal`. Pass it back directly or construct one with `Decimal.parse("12.50")`.
+Its `toString()` and `toJSON()` preserve the scale as text.
+
+Use `json(value)` for a JSON parameter, including an array or JSON null. Both `json` and `jsonb`
+read as JavaScript values. Numbers that would change on a decimal round trip through `number`
+read as `Decimal`. Use `queryValues` for the original spacing and duplicate keys of a `json` document.
 
 An exact `decimal` binds from the engine's own `Decimal` type, which keeps its written scale; in Go,
 `jed.ParseDecimal("12.50")` builds one from text. An integer or a `Decimal` also binds to a `f32`/`f64`
@@ -92,7 +101,7 @@ binds the array of `id`'s type, which is how you pass a list:
   A bare `Vec` is a list of separate parameters, and `Vec<u8>` binds as `bytea`.
 - **Go** — pass a slice: `session.Query(ctx, "… WHERE id = ANY($1)", []int64{1, 3})`. A nil slice
   binds `NULL`; `[]byte` stays `bytea`.
-- **TypeScript** — pass a JS array: `await db.all("… WHERE id = ANY($1)", [1, 3])`.
+- **TypeScript** — pass a JS array: `await db.all("… WHERE id = ANY($1)", [[1, 3]])`.
 
 On a primary key or an indexed column, `id = ANY($1)` looks up each element of the list, like
 `id IN (1, 3)` ([EXPLAIN](../../sql/explain/) shows it as an interval set). On a composite primary key,
@@ -112,8 +121,11 @@ How a row arrives depends on the idiom:
   name with `RowToStructByName`. `QueryRow(...).Scan(...)` returns `jed.ErrNoRows` on an empty result.
   Integer scan destinations reject out-of-range values; `*int` uses the host's native integer width.
 - **TypeScript** returns each row as an **object keyed by output column name** — `get` gives the first
-  (or `undefined`) and `all` gives an array, both through promises. `query` yields positional
-  typed values through async iteration with bounded batch fetching.
+  (or `undefined`), `all` collects an array, and `query` streams objects in bounded batches.
+  The last duplicate column name wins. The optional type argument on `get<T>`, `all<T>` or
+  `query<T>` is an **unchecked assertion**. Use `rows.columns` for names and types in SQL order
+  and `queryValues` for tagged positional rows. SQL arrays read as nested JavaScript arrays.
+  Only the tagged form keeps non-default lower bounds.
 
 ### Execution statistics
 
@@ -217,7 +229,7 @@ be read into one of these.
 
 ## Handling constraint errors
 
-A failed statement raises an **`EngineError`** carrying a stable 5-char SQLSTATE (`.code()`) — never
+A failed statement raises an **`EngineError`** carrying a stable 5-char SQLSTATE (`.code` in TypeScript) — never
 match on the message text, which is informational. When the failure is a constraint or type
 violation, the error also carries **structured diagnostic fields** (modeled on pgx's `PgError`) so you
 can tell _which_ constraint fired without parsing the message: `constraint_name`, `table_name`,
@@ -255,9 +267,9 @@ if errors.As(err, &ee) && ee.Code() == "23505" {
 ```ts
 // TypeScript — fields are optional string properties on EngineError
 try {
-  await session.run("INSERT INTO issues (id) VALUES ($1)", 1);
+  await session.run("INSERT INTO issues (id) VALUES ($1)", [1]);
 } catch (e) {
-  if (e instanceof EngineError && e.code() === "23505") {
+  if (e instanceof EngineError && e.code === "23505") {
     console.log("duplicate on", e.constraintName); // issues_pkey
     console.log(e.detail); // Key (id)=(1) already exists.
   }
@@ -323,7 +335,7 @@ identity column, and a `DROP` that other objects depend on:
 // TypeScript: underline the offending character. Positions count code points, so index
 // Array.from(sql), not the UTF-16 string.
 try {
-  await session.execute(sql);
+  await session.run(sql);
 } catch (e) {
   if (e instanceof EngineError && e.position !== undefined) {
     const chars = Array.from(sql);
@@ -345,8 +357,8 @@ The rendered error message is unchanged — these fields are additive metadata a
 ## The raw `Value` path is still there
 
 These ergonomic methods are **additive** — a thin, idiomatic layer over the lower-level path that
-speaks jed `Value`s directly. Rust and TypeScript expose that path as dedicated methods: `execute` /
-`query` taking `&[Value]` in Rust and `Value[]` in TypeScript. Go needs no separate method — a raw
+speaks jed `Value`s directly. Rust takes `&[Value]` in `execute` and `query`. TypeScript accepts
+tagged values alongside native parameters and streams `Value[]` through `queryValues`. Go needs no separate method — a raw
 `jed.Value` passes straight through the same variadic `Query` / `Exec` / `QueryRow` args (mixed freely
 with native Go values), `Rows.Value(i)` reads a column back as its engine `Value`, and `Value.Scan`
 converts one the way `Rows.Scan` does (plus `*jed.ArrayVal`, `*jed.RangeVal`, `*jed.JSONNode`, and
@@ -374,8 +386,7 @@ or transaction that prepared them; explicitly close them when finished.
   `ExecPrepared` / `QueryRowPrepared` (also on `Database` and `Transaction`; the statement is safe
   to share across goroutines, each running it on its own session).
 - **TypeScript** — `await session.prepare(sql)` → `await stmt.query(params)` or
-  `await stmt.execute(params)` for typed parameters. `stmt.get`, `stmt.all`, and `stmt.run` accept
-  native JavaScript parameters. `await stmt.batch(bindings)` amortizes messaging across repeated
+  `await stmt.run(params)`. Every method accepts an array of native or tagged parameters. `await stmt.batch(bindings)` amortizes messaging across repeated
   executions without changing the surrounding transaction boundary. Finish with `await stmt.close()`.
 
 The cache is transparent and always correct: a schema change (`CREATE`/`DROP`/`ALTER`) invalidates
@@ -421,7 +432,7 @@ Rust's `query_cancelable` and `execute_cancelable` accept a clonable `Cancellati
 thread can call `cancel()` while the query runs. A Rust `Rows` cursor yields each row as a `Result`,
 so an execution error (including `57014`) arrives as an `Err` item while you iterate.
 
-TypeScript's `query` and `execute` accept `{ signal }` after their typed parameter array, including
+TypeScript's `run`, `get`, `all`, `query` and `queryValues` accept `{ signal }` after the parameter array, including
 on prepared statements. Keep the signal alive while consuming rows: it also applies to later
 batch fetches. For example, with an open `db` and the application's query in `sql`:
 
@@ -436,8 +447,8 @@ try {
     console.log(row);
   }
 } catch (e) {
-  if (!(e instanceof EngineError) || e.code() !== '57014') throw e;
-  console.log('query canceled');
+  if (!(e instanceof EngineError) || e.code !== '57014') throw e;
+  console.log('query canceled', e.cause);
 } finally {
   clearTimeout(timer);
 }

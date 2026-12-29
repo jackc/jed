@@ -35,7 +35,7 @@ export class MigrationError extends Error {
   // sqlState returns the underlying engine SQLSTATE, or undefined when the cause is not an
   // EngineError — a convenience so callers need not unwrap `cause` by hand.
   sqlState(): string | undefined {
-    return this.cause instanceof EngineError ? this.cause.code() : undefined;
+    return this.cause instanceof EngineError ? this.cause.code : undefined;
   }
 }
 

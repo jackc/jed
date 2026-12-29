@@ -6,8 +6,7 @@ import { memDb } from "./mem_db.ts";
 
 const limits = { maxCost: 100_000n, lifetimeMaxCost: 1_000_000n };
 const profiled = { ...limits, capturePlan: true };
-const code = (state: string) => (err: unknown) =>
-  err instanceof EngineError && err.code() === state;
+const code = (state: string) => (err: unknown) => err instanceof EngineError && err.code === state;
 
 test("replay snapshots requests and preserves profiles, prepared reuse and cost ceilings", () => {
   const db = memDb();

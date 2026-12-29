@@ -310,7 +310,7 @@ test("streaming mid-drain cost abort throws during iteration", () => {
     }
     cursor.close();
     assert.ok(caught instanceof EngineError, "a mid-drain cost abort must throw");
-    assert.equal((caught as EngineError).code(), "54P01", "the abort is a cost-limit error");
+    assert.equal((caught as EngineError).code, "54P01", "the abort is a cost-limit error");
   } finally {
     s.close();
   }
@@ -541,7 +541,7 @@ test("buffered mid-drain cost abort throws during iteration", () => {
     }
     cursor.close();
     assert.ok(caught instanceof EngineError, "a mid-drain cost abort must throw");
-    assert.equal((caught as EngineError).code(), "54P01", "the abort is a cost-limit error");
+    assert.equal((caught as EngineError).code, "54P01", "the abort is a cost-limit error");
   } finally {
     s.close();
   }
@@ -842,7 +842,7 @@ test("deferred mid-drain cost abort throws during iteration", () => {
     }
     cursor.close();
     assert.ok(caught instanceof EngineError, "a mid-drain cost abort must throw");
-    assert.equal((caught as EngineError).code(), "54P01", "the abort is a cost-limit error");
+    assert.equal((caught as EngineError).code, "54P01", "the abort is a cost-limit error");
   } finally {
     s.close();
   }
@@ -995,7 +995,7 @@ test("prepared query mid-drain cost abort surfaces", () => {
       if (++n > 10000) throw new Error("the cost ceiling should have aborted the drain");
     }
   } catch (e) {
-    if (e instanceof EngineError) code = e.code();
+    if (e instanceof EngineError) code = e.code;
     else throw e;
   }
   cursor.close();
@@ -1035,7 +1035,7 @@ test("terminal windows stop and charge at each pull", () => {
     assert.deepEqual(it.next().value, [intValue(2000000001n)]);
     assert.throws(
       () => it.next(),
-      (e) => e instanceof EngineError && e.code() === "22003",
+      (e) => e instanceof EngineError && e.code === "22003",
     );
   } finally {
     rows.close();
@@ -1058,7 +1058,7 @@ test("terminal windows resume on the first unpaid position under either ceiling"
       assert.equal(rows.cost, 11n);
       assert.throws(
         () => it.next(),
-        (e) => e instanceof EngineError && e.code() === (lifetime ? "54P02" : "54P01"),
+        (e) => e instanceof EngineError && e.code === (lifetime ? "54P02" : "54P01"),
       );
     } finally {
       rows.close();
@@ -1085,7 +1085,7 @@ test("terminal windows own text across a declined pull", () => {
     assert.equal(rows.cost, 6n);
     assert.throws(
       () => it.next(),
-      (e) => e instanceof EngineError && e.code() === "54P01",
+      (e) => e instanceof EngineError && e.code === "54P01",
     );
     assert.deepEqual(first, [
       { kind: "text", text: "東京" },
@@ -1128,7 +1128,7 @@ test("terminal windows retry decimal work at the current pull", () => {
         assert.equal(rows.cost, prefix);
         assert.throws(
           () => it.next(),
-          (e) => e instanceof EngineError && e.code() === (lifetime ? "54P02" : "54P01"),
+          (e) => e instanceof EngineError && e.code === (lifetime ? "54P02" : "54P01"),
         );
         assert.deepEqual(
           first.map((v: Value) => v.kind === "decimal" && v.dec.render()),

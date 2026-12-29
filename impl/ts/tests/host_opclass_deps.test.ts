@@ -137,7 +137,7 @@ function codeOf(db: Database, sql: string): string | null {
     queryOutcome(db, sql);
     return null;
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
 }
@@ -266,7 +266,7 @@ test("GiST predicate registration checks the function and each key position", ()
   b.component("other", (c) => c.registerFunction({ ...fn, name: "other_has" }));
   const add = (...predicateBounds: HostGistPredicate[]) =>
     b.registerNamedGistOpclass("band", { ...equalityClass(), predicateBounds });
-  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;
+  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code === code;
   assert.throws(() => add({ ...pred, args: ["band", "f64"] }), state("42883"));
   assert.throws(() => add({ ...pred, name: "other_has" }), state("42501"));
   for (const name of ["band_stable", "band_loose", "band_value"]) {
@@ -375,7 +375,7 @@ test("GiST distance ordering validates the exact overload and prepares the conve
       union: () => Uint8Array.of(0),
       ordering,
     });
-  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;
+  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code === code;
   assert.throws(() => add({ ...order, right: "i64" }), state("42883"));
   assert.throws(() => add({ ...order, symbol: "<%>" }), state("42501"));
   assert.throws(() => add({ ...order, symbol: "<#>" }), state("22023"));
@@ -435,7 +435,7 @@ test("GiST distance ordering validates the exact overload and prepares the conve
 });
 
 test("named GiST classes require an owned default and unique names", () => {
-  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;
+  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code === code;
   const b = Environment.builder().registerType({
     name: "band",
     componentId: BAND_COMPONENT,

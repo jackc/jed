@@ -305,7 +305,7 @@ function sleepMs(ms: number): void {
 }
 
 function isCode(error: unknown, code: string): boolean {
-  return error instanceof EngineError && error.code() === code;
+  return error instanceof EngineError && error.code === code;
 }
 
 function errStaleRole(): Error {
@@ -3485,7 +3485,7 @@ export class Database {
     try {
       engine = loadEngine(bytes, options.environment ?? new Environment());
     } catch (error) {
-      if (error instanceof EngineError && error.code() === "28P02") {
+      if (error instanceof EngineError && error.code === "28P02") {
         throw engineError(
           "object_not_in_prerequisite_state",
           "an in-memory database cannot be encrypted",

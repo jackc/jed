@@ -23,7 +23,7 @@ import {
 
 const PAGE = 8192n;
 
-const is = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;
+const is = (code: string) => (e: unknown) => e instanceof EngineError && e.code === code;
 
 function batch(lo: number, n: number): string {
   return `INSERT INTO t SELECT g, lpad(g::text, 1000, 'x') FROM generate_series(${lo}, ${lo + n - 1}) g`;

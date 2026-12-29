@@ -1,6 +1,6 @@
 // window-functions.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { intValue, nullValue, type EnvironmentBuilder, type Value } from 'jed-ts/browser/worker';
+import { intValue, nullValue, type EnvironmentBuilder, type Value } from 'jed-ts/extension';
 
 const intOf = (v: Value): bigint => (v.kind === 'int' ? v.int : 0n);
 

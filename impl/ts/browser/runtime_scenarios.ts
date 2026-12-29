@@ -12,7 +12,7 @@ export async function typedScenario() {
       "SELECT $1::i64 AS huge, $2::decimal AS exact, $3::bytea AS bytes, NULL::text AS missing, ARRAY[1,2] AS items, ROW(1, 'x') AS pair, '[1,5)'::i32range AS span",
     );
     try {
-      const rows = await statement.query([
+      const rows = await statement.queryValues([
         intValue(9007199254740993n),
         decimalValue(Decimal.fromDigitsScale(false, "12345678901234567890123456789", 9)),
         byteaValue(new Uint8Array([0, 127, 255])),
@@ -27,7 +27,7 @@ export async function typedScenario() {
             item.value[1]?.kind === "decimal" && item.value[1].dec instanceof Decimal,
           bytesRestored:
             item.value[2]?.kind === "bytea" && item.value[2].bytes instanceof Uint8Array,
-          types: rows.columnTypes,
+          types: rows.columns.map((c) => c.type),
         };
       } finally {
         await rows.close();
@@ -43,20 +43,20 @@ export async function typedScenario() {
 export async function lifecycleScenario(name: string) {
   const db = await createDatabase(name, { runtime: { maxBatchRows: 1, maxCursors: 1 } });
   try {
-    await db.execute("CREATE TABLE t (k i32 PRIMARY KEY)");
+    await db.run("CREATE TABLE t (k i32 PRIMARY KEY)");
     const a = await db.session();
     const b = await db.session();
     const first = await a.begin();
-    await first.execute("INSERT INTO t VALUES (1)");
+    await first.run("INSERT INTO t VALUES (1)");
     const waiting = b.begin();
     const visible = await db.get("SELECT count(*) AS n FROM t");
     await first.commit();
     const second = await waiting;
-    await second.execute("INSERT INTO t VALUES (2), (3)");
+    await second.run("INSERT INTO t VALUES (2), (3)");
     await second.commit();
     await a.close();
     await b.close();
-    const cursor = await db.query("SELECT k FROM t ORDER BY k");
+    const cursor = await db.queryValues("SELECT k FROM t ORDER BY k");
     let early = "";
     for await (const row of cursor) {
       early = render(row[0]!);
@@ -64,8 +64,8 @@ export async function lifecycleScenario(name: string) {
     }
     const afterBreak = await db.get("SELECT count(*) AS n FROM t");
     const pending = await db.session();
-    await pending.execute("BEGIN");
-    await pending.execute("INSERT INTO t VALUES (4)");
+    await pending.run("BEGIN");
+    await pending.run("INSERT INTO t VALUES (4)");
     // Graceful database close must discard open transactions and release OPFS.
     await Promise.all([db.close(), db.close()]);
     const reopened = await openDatabase(name);
@@ -88,23 +88,23 @@ export async function lifecycleScenario(name: string) {
 export async function errorScenario() {
   const db = await createMemoryDatabase({ runtime: { maxQueuedRequests: 1, maxBatchBytes: 1024 } });
   try {
-    const first = db.execute("SELECT 1");
+    const first = db.run("SELECT 1");
     let queue = "";
     try {
-      await db.execute("SELECT 2");
+      await db.run("SELECT 2");
     } catch (error) {
       queue = error instanceof TransportError ? error.code : String(error);
     }
     await first;
-    await db.execute("CREATE TABLE t (k i32 PRIMARY KEY)");
-    await db.execute("INSERT INTO t VALUES (1)");
+    await db.run("CREATE TABLE t (k i32 PRIMARY KEY)");
+    await db.run("INSERT INTO t VALUES (1)");
     let sql = "";
     let table = "";
     try {
-      await db.execute("INSERT INTO t VALUES (1)");
+      await db.run("INSERT INTO t VALUES (1)");
     } catch (error) {
       if (!(error instanceof EngineError)) throw error;
-      sql = error.code();
+      sql = error.code;
       table = error.tableName ?? "";
     }
     let result = "";
@@ -138,7 +138,7 @@ export async function failureScenario() {
     },
   });
   try {
-    const pending = db.execute("SELECT 1");
+    const pending = db.run("SELECT 1");
     created!.dispatchEvent(
       new ErrorEvent("error", { message: "injected worker failure", cancelable: true }),
     );
@@ -157,17 +157,17 @@ export async function failureScenario() {
 export async function cancellationScenario() {
   const db = await createMemoryDatabase({ runtime: { maxBatchRows: 1 } });
   try {
-    await db.execute("CREATE TABLE t (k i32 PRIMARY KEY)");
-    await db.execute("INSERT INTO t SELECT generate_series FROM generate_series(1, 20)");
+    await db.run("CREATE TABLE t (k i32 PRIMARY KEY)");
+    await db.run("INSERT INTO t SELECT generate_series FROM generate_series(1, 20)");
     const signal = new AbortController();
-    const rows = await db.query("SELECT k FROM t ORDER BY k", [], { signal: signal.signal });
+    const rows = await db.queryValues("SELECT k FROM t ORDER BY k", [], { signal: signal.signal });
     const first = await rows.next();
     signal.abort();
     let code = "";
     try {
       await rows.next();
     } catch (error) {
-      code = error instanceof EngineError ? error.code() : String(error);
+      code = error instanceof EngineError ? error.code : String(error);
     }
     await rows.close();
 
@@ -175,9 +175,9 @@ export async function cancellationScenario() {
     already.abort();
     let admission = "";
     try {
-      await db.execute("INSERT INTO t VALUES (21)", [], { signal: already.signal });
+      await db.run("INSERT INTO t VALUES (21)", [], { signal: already.signal });
     } catch (error) {
-      admission = error instanceof EngineError ? error.code() : String(error);
+      admission = error instanceof EngineError ? error.code : String(error);
     }
     const count = await db.get("SELECT count(*) AS n FROM t");
     let ticks = 0;
@@ -185,7 +185,7 @@ export async function cancellationScenario() {
       ticks++;
     }, 0);
     try {
-      await db.execute("SELECT sum(generate_series) FROM generate_series(1, 200000)");
+      await db.run("SELECT sum(generate_series) FROM generate_series(1, 200000)");
     } finally {
       clearInterval(timer);
     }
@@ -205,13 +205,13 @@ export async function cancellationScenario() {
 export async function cooperativeCancellationScenario() {
   const db = await createMemoryDatabase();
   try {
-    await db.execute("CREATE TABLE t (k i32)");
-    await db.execute("INSERT INTO t SELECT g FROM generate_series(1, 200000) g");
+    await db.run("CREATE TABLE t (k i32)");
+    await db.run("INSERT INTO t SELECT g FROM generate_series(1, 200000) g");
     const session = await db.session();
-    await session.execute("BEGIN READ ONLY");
+    await session.run("BEGIN READ ONLY");
     const tx = session;
     const controller = new AbortController();
-    const rows = await tx.query("SELECT k FROM t WHERE k % 2 = -1", [], {
+    const rows = await tx.queryValues("SELECT k FROM t WHERE k % 2 = -1", [], {
       signal: controller.signal,
     });
     const before = (await tx.status()).lifetimeCost;
@@ -223,7 +223,7 @@ export async function cooperativeCancellationScenario() {
     try {
       await next;
     } catch (error) {
-      code = error instanceof EngineError ? error.code() : String(error);
+      code = error instanceof EngineError ? error.code : String(error);
     } finally {
       clearTimeout(timer);
       await rows.close();
@@ -247,18 +247,18 @@ export async function cooperativeCancellationScenario() {
 export async function hostControlsScenario(path?: string) {
   const db = path === undefined ? await createMemoryDatabase() : await createDatabase(path);
   try {
-    await db.execute("CREATE TABLE t (id i32 PRIMARY KEY, body text)");
+    await db.run("CREATE TABLE t (id i32 PRIMARY KEY, body text)");
     const before = await db.storageBytes("main");
     await db.setMaxStorageBytes("main", 1n);
     let limit = "";
     try {
-      await db.execute("INSERT INTO t VALUES (1, repeat('x', 100000))");
+      await db.run("INSERT INTO t VALUES (1, repeat('x', 100000))");
     } catch (error) {
       if (!(error instanceof EngineError)) throw error;
-      limit = error.code();
+      limit = error.code;
     }
     await db.setMaxStorageBytes("main", 0n);
-    await db.execute("INSERT INTO t VALUES (1, repeat('x', 100000))");
+    await db.run("INSERT INTO t VALUES (1, repeat('x', 100000))");
     return { limit, grew: (await db.storageBytes("main")) > before };
   } finally {
     await db.close();

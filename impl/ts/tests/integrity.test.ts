@@ -109,7 +109,7 @@ function copyOf(source: string): string {
 function sqlstate(code: string): (error: unknown) => boolean {
   return (error) => {
     assert.ok(error instanceof EngineError, String(error));
-    assert.equal(error.code(), code);
+    assert.equal(error.code, code);
     return true;
   };
 }

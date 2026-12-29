@@ -221,7 +221,7 @@ test("async serialize and deserializeDatabase cross the worker boundary", async 
     assert.deepEqual(Database.deserialize(bytes).serialize("main"), bytes);
     await assert.rejects(db.serialize("nope"), (error: unknown) => {
       assert.ok(error instanceof EngineError, String(error));
-      assert.equal(error.code(), "42704");
+      assert.equal(error.code, "42704");
       return true;
     });
 
@@ -229,7 +229,7 @@ test("async serialize and deserializeDatabase cross the worker boundary", async 
     try {
       const row = await copy.get("SELECT count(*) AS n FROM t");
       assert.equal(row!.n, 300n);
-      await copy.execute("DELETE FROM t WHERE id > 10");
+      await copy.run("DELETE FROM t WHERE id > 10");
       assert.equal((await db.get("SELECT count(*) AS n FROM t"))!.n, 300n);
     } finally {
       await copy.close();
@@ -241,8 +241,8 @@ test("async serialize and deserializeDatabase cross the worker boundary", async 
       runtime: { maxResultBytes: 256 * 1024, maxBatchBytes: 4096 },
     });
     try {
-      await small.execute("CREATE TABLE big (id i64 PRIMARY KEY, pad text)");
-      await small.execute(
+      await small.run("CREATE TABLE big (id i64 PRIMARY KEY, pad text)");
+      await small.run(
         "INSERT INTO big SELECT g, lpad(g::text, 500, 'x') FROM generate_series(1, 1000) g",
       );
       await assert.rejects(small.serialize("main"), (error: unknown) => {
@@ -258,7 +258,7 @@ test("async serialize and deserializeDatabase cross the worker boundary", async 
   }
   await assert.rejects(deserializeDatabase(new Uint8Array(10)), (error: unknown) => {
     assert.ok(error instanceof EngineError, String(error));
-    assert.equal(error.code(), "XX001");
+    assert.equal(error.code, "XX001");
     return true;
   });
 });

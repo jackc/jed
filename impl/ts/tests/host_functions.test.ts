@@ -79,7 +79,7 @@ function errCodeOf(fn: () => void): string {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error("expected an EngineError");
@@ -707,7 +707,7 @@ function runQ(s: Session, sql: string): { rows: Value[][]; cost: bigint } | stri
     if (o.kind !== "query") throw new Error(`expected a query result for ${sql}`);
     return { rows: o.rows, cost: o.cost };
   } catch (e) {
-    if (e instanceof EngineError) return `${e.code()} ${e.message}`;
+    if (e instanceof EngineError) return `${e.code} ${e.message}`;
     throw e;
   }
 }
@@ -1049,7 +1049,7 @@ function runVia(
     if (o.kind !== "query") throw new Error(`expected a query result for ${q}`);
     return { rows: o.rows, cost: o.cost };
   } catch (e) {
-    if (e instanceof EngineError) return `${e.code()} ${e.message}`;
+    if (e instanceof EngineError) return `${e.code} ${e.message}`;
     throw e;
   }
 }

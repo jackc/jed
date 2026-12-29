@@ -1,73 +1,34 @@
 // Node entry point: application code never imports the engine or Node storage host.
 import { Worker } from "node:worker_threads";
-import type { CreateOptions, MemoryOptions, OpenOptions } from "../file.ts";
-import { acquireWorker, AsyncDatabase, RuntimeConnection } from "./client.ts";
-import type { RuntimeLimits, RuntimeTransport } from "./protocol.ts";
+import type {
+  CreateOptions as CoreCreateOptions,
+  MemoryOptions as CoreMemoryOptions,
+  OpenOptions as CoreOpenOptions,
+} from "../file.ts";
+import { acquireWorker, Database, RuntimeConnection } from "./client.ts";
+import type { RuntimeOptions, RuntimeTransport } from "./protocol.ts";
 import { TransportError } from "./errors.ts";
 
-export {
-  AsyncDatabase as Database,
-  AsyncDatabase,
-  AsyncPreparedStatement,
-  AsyncRows,
-  AsyncSession,
-  AsyncTransaction,
-} from "./client.ts";
-export type { OperationOptions, SessionSettings } from "./client.ts";
-export type { BackupForm } from "../shared.ts";
-export type { CommitDurability } from "../snapshot.ts";
-export type { RuntimeLimits } from "./protocol.ts";
-export { TransportError } from "./errors.ts";
-export { EngineError } from "../errors.ts";
-export { Decimal } from "../decimal.ts";
-export * from "../value.ts";
-export {
-  hostBoolValue,
-  hostDecimal,
-  hostDecimalValue,
-  hostFloat,
-  hostFloatValue,
-  hostIntValue,
-  hostInterval,
-  hostIntervalValue,
-  hostJsonb,
-  hostJsonbValue,
-  hostValue,
-} from "../host_type.ts";
-export type { Interval } from "../interval.ts";
-export type { JsonNode } from "../json.ts";
-export { engineKernels } from "../engine_kernel.ts";
-export { engineCodecs } from "../engine_codec.ts";
-export type { EngineKernelInfo, EngineKernelSlot } from "../engine_kernel.ts";
-export { splitStatements } from "../split.ts";
-export { DEFAULT_FLUSH_INTERVAL_MS } from "../idle_flush.ts";
-export { PrivilegeSet } from "../privileges.ts";
-export type { JsParam, Row, RunResult } from "../ergonomic.ts";
-export type { SessionBinding, SessionOptions } from "./client.ts";
-export type { Argon2Params, Credential } from "../crypto.ts";
-export { IntegrityKind, IntegritySkipReason } from "../integrity_kinds.ts";
-export type {
-  IntegrityCheckOptions,
-  IntegrityFinding,
-  IntegrityKindName,
-  IntegrityLevel,
-  IntegrityReport,
-  IntegritySkip,
-  IntegritySkipReasonName,
-} from "../integrity.ts";
-
+export * from "./public.ts";
+import { normalizeLimits, type Limits } from "./options.ts";
 type WorkerOptions = {
+  /** Default writer wait in milliseconds, 5000 when omitted. Zero disables the timeout. */
+  lockTimeoutMs?: number | bigint;
+  /** Select the TypeScript execution worker. */
   backend?: "typescript";
-  runtime?: Partial<RuntimeLimits>;
+  /** Worker admission, result and handle limits. */
+  runtime?: RuntimeOptions;
+  /** Unicode bundle to load in the worker. */
   unicodeData?: Uint8Array;
+  /** Time zone bundle to load in the worker. */
   timeZoneData?: Uint8Array;
   /** Trusted host module URL exporting configure(EnvironmentBuilder); runs only in the worker. */
   extensionModule?: string;
 };
-export type AsyncCreateOptions = Omit<CreateOptions, "environment"> & WorkerOptions;
-export type AsyncMemoryOptions = Omit<MemoryOptions, "environment"> & WorkerOptions;
-export type AsyncOpenOptions = Omit<OpenOptions, "environment"> & WorkerOptions;
-export type AsyncDeserializeOptions = { maxStorageBytes?: bigint } & WorkerOptions;
+export type CreateOptions = Limits<Omit<CoreCreateOptions, "environment">> & WorkerOptions;
+export type MemoryOptions = Limits<Omit<CoreMemoryOptions, "environment">> & WorkerOptions;
+export type OpenOptions = Limits<Omit<CoreOpenOptions, "environment">> & WorkerOptions;
+export type DeserializeOptions = { maxStorageBytes?: number | bigint } & WorkerOptions;
 
 function nodeTransport(worker: Worker): RuntimeTransport {
   return {
@@ -89,12 +50,12 @@ function nodeTransport(worker: Worker): RuntimeTransport {
 async function connect(
   mode: "create" | "memory" | "open" | "remote" | "deserialize",
   options:
-    | AsyncMemoryOptions
-    | (AsyncCreateOptions & { path: string })
-    | (AsyncDeserializeOptions & { image: Uint8Array })
-    | (AsyncOpenOptions & { path: string })
-    | (AsyncOpenOptions & { command: string[]; name: string }),
-): Promise<AsyncDatabase> {
+    | MemoryOptions
+    | (CreateOptions & { path: string })
+    | (DeserializeOptions & { image: Uint8Array })
+    | (OpenOptions & { path: string })
+    | (OpenOptions & { command: string[]; name: string }),
+): Promise<Database> {
   if (options.backend !== undefined && options.backend !== "typescript") {
     throw new TransportError("UNSUPPORTED", "this package provides the typescript backend");
   }
@@ -113,8 +74,12 @@ async function connect(
   const connection = new RuntimeConnection(nodeTransport(worker), options.runtime, true, release);
   try {
     const { runtime: _runtime, ...settings } = options;
-    await connection.call("open", { mode, options: settings, limits: connection.limits });
-    return new AsyncDatabase(connection);
+    await connection.call("open", {
+      mode,
+      options: normalizeLimits(settings),
+      limits: connection.limits,
+    });
+    return new Database(connection);
   } catch (error) {
     try {
       await connection.close();
@@ -129,17 +94,15 @@ async function connect(
  * Create a new database file at `path` (spec/design/api.md §2.1): `58P02` if it exists, `22023` for
  * an empty path or `readOnly`. The open settings configure the handle exactly as `openDatabase`'s do.
  */
-export function createDatabase(
-  path: string,
-  options: AsyncCreateOptions = {},
-): Promise<AsyncDatabase> {
+export function createDatabase(path: string, options: CreateOptions = {}): Promise<Database> {
   return connect("create", { ...options, path });
 }
 /** Create a new in-memory database (spec/design/api.md §2.1); it never touches the filesystem. */
-export function createMemoryDatabase(options: AsyncMemoryOptions = {}): Promise<AsyncDatabase> {
+export function createMemoryDatabase(options: MemoryOptions = {}): Promise<Database> {
   return connect("memory", options);
 }
-export function openDatabase(path: string, options: AsyncOpenOptions = {}): Promise<AsyncDatabase> {
+/** Open an existing database file in a dedicated Node worker. */
+export function openDatabase(path: string, options: OpenOptions = {}): Promise<Database> {
   return connect("open", { ...options, path });
 }
 
@@ -151,8 +114,8 @@ export function openDatabase(path: string, options: AsyncOpenOptions = {}): Prom
  */
 export function deserializeDatabase(
   image: Uint8Array,
-  options: AsyncDeserializeOptions = {},
-): Promise<AsyncDatabase> {
+  options: DeserializeOptions = {},
+): Promise<Database> {
   return connect("deserialize", { ...options, image });
 }
 
@@ -169,10 +132,7 @@ export function deserializeDatabase(
 export function openRemoteDatabase(
   command: string[],
   name: string,
-  options: AsyncOpenOptions = {},
-): Promise<AsyncDatabase> {
+  options: OpenOptions = {},
+): Promise<Database> {
   return connect("remote", { ...options, command: [...command], name });
 }
-
-export type { ExecutionPath, ExecutionStats } from "../api.ts";
-export type { PlanNode } from "../executor.ts";

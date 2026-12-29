@@ -54,7 +54,7 @@ test("bound nonzero decimals cannot silently underflow float columns", () => {
           `INSERT INTO float_bound (${column}) VALUES ($1)`,
           Decimal.fromDigitsScale(false, "1", scale),
         ),
-      (error: unknown) => error instanceof EngineError && error.code() === "22003",
+      (error: unknown) => error instanceof EngineError && error.code === "22003",
     );
   }
   assert.deepStrictEqual(db.get("SELECT count(*) AS n FROM float_bound"), { n: 0n });
@@ -198,7 +198,7 @@ test("get, all, and iterate release their reader pin", () => {
   const open = s.query("SELECT id FROM aux.a", []);
   assert.throws(
     () => db.detach("aux"),
-    (e: unknown) => e instanceof EngineError && e.code() === "55006",
+    (e: unknown) => e instanceof EngineError && e.code === "55006",
     "an unclosed cursor blocks detach",
   );
   open.close();
@@ -231,7 +231,7 @@ test("get, all, and iterate release their reader pin", () => {
   const trap = s.prepare("SELECT 1 / (id - 2) AS q FROM aux.a");
   assert.throws(
     () => trap.all(),
-    (e: unknown) => e instanceof EngineError && e.code() === "22012",
+    (e: unknown) => e instanceof EngineError && e.code === "22012",
   );
   unpinned();
 

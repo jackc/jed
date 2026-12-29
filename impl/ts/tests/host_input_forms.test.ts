@@ -143,7 +143,7 @@ test("input forms: registration errors and accepted forms", () => {
   for (const [spec, want] of cases) {
     const err = registerError(spec as HostTypeSpec);
     assert.ok(
-      err !== null && err.code() === "22023" && err.message.includes(want),
+      err !== null && err.code === "22023" && err.message.includes(want),
       `${want}: got ${err}`,
     );
   }
@@ -239,7 +239,7 @@ function codeOf(fn: () => unknown): [string, string] {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return [e.code(), e.message];
+    if (e instanceof EngineError) return [e.code, e.message];
     throw e;
   }
   return ["", ""];

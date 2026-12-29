@@ -121,11 +121,7 @@ test("storage steps: canceled and failed reads leave existing cache entries inta
   await assert.rejects(
     runAsync(pending, { check: () => canceled }),
     (error: unknown) =>
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      typeof error.code === "function" &&
-      error.code() === "57014",
+      typeof error === "object" && error !== null && "code" in error && error.code === "57014",
   );
   assert.equal(
     pool.getOrLoad(1, () => assert.fail("cached entry was evicted")),

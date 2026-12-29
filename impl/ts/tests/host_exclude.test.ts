@@ -125,7 +125,7 @@ function codeOf(db: Database, sql: string): string | null {
     queryOutcome(db, sql);
     return null;
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
 }
@@ -197,7 +197,7 @@ test("= in a host GiST opclass is the type's own equality", () => {
         union: () => new Uint8Array(0),
         consistent: () => true,
       }),
-    (e: unknown) => e instanceof EngineError && e.code() === "42883",
+    (e: unknown) => e instanceof EngineError && e.code === "42883",
   );
 });
 

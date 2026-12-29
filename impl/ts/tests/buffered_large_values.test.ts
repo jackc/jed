@@ -155,7 +155,7 @@ test("buffered: large values resolve when read", () => {
           }
           if (c.ok === null) {
             assert.ok(
-              err instanceof EngineError && err.code() === "XX001",
+              err instanceof EngineError && err.code === "XX001",
               `${c.sql}: want XX001, got ${String(err)}`,
             );
             continue;

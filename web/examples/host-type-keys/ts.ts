@@ -1,6 +1,6 @@
 // email-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { EngineError, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { EngineError, type EnvironmentBuilder } from 'jed-ts/extension';
 
 const utf8 = new TextEncoder();
 const text = new TextDecoder();
@@ -33,11 +33,11 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./email-extension.ts', import.meta.url).href
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
-// await db.execute('CREATE TABLE person_email (id i64 PRIMARY KEY REFERENCES people(id), address email UNIQUE)');
-// await db.execute("INSERT INTO person_email VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')");
+// await db.run('CREATE TABLE person_email (id i64 PRIMARY KEY REFERENCES people(id), address email UNIQUE)');
+// await db.run("INSERT INTO person_email VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')");
 // // The unique index compares keys, so a second spelling of the same address is a duplicate.
 // try {
-//   await db.execute("INSERT INTO person_email VALUES (3, 'ada@example.COM')");
+//   await db.run("INSERT INTO person_email VALUES (3, 'ada@example.COM')");
 // } catch (e) {
 //   if (!(e instanceof EngineError)) throw e;
 //   console.log(e.message); // 23505: duplicate key value violates unique constraint …

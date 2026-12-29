@@ -65,11 +65,13 @@ type RowsMetadata = {
   readonly cost: bigint;
 };
 type DirectRows = RowsMetadata & Iterable<Value[]> & { close(): void };
-type WorkerRows = RowsMetadata & AsyncIterable<Value[]> & { close(): Promise<void> };
+type WorkerRows = Pick<RowsMetadata, "rowsAffected" | "cost"> & {
+  columns: readonly { name: string; type: string }[];
+} & AsyncIterable<Value[]> & { close(): Promise<void> };
 export type SyncSession = { query(sql: string): DirectRows; execute(sql: string): unknown };
 export type AsyncSession = {
-  query(sql: string): Promise<WorkerRows>;
-  execute(sql: string): Promise<unknown>;
+  queryValues(sql: string): Promise<WorkerRows>;
+  run(sql: string): Promise<unknown>;
 };
 export type DrainResult = {
   rows: number;
@@ -164,11 +166,16 @@ export function runDirectQuery(session: SyncSession, sql: string): DrainResult {
 }
 
 export async function runWorkerQuery(session: AsyncSession, sql: string): Promise<DrainResult> {
-  const rows = await session.query(sql);
+  const rows = await session.queryValues(sql);
   const fingerprint = new Fingerprint();
   try {
     for await (const row of rows) fingerprint.row(row);
-    return fingerprint.result(rows);
+    return fingerprint.result({
+      columnNames: rows.columns.map((c) => c.name),
+      columnTypes: rows.columns.map((c) => c.type),
+      rowsAffected: rows.rowsAffected,
+      cost: rows.cost,
+    });
   } finally {
     await rows.close();
   }
@@ -329,7 +336,7 @@ export async function runHeavySuite(options: {
     options.onProgress?.(`${workload.id}: setup and validation`);
     for (const sql of workload.setup) {
       direct.execute(sql);
-      await worker.execute(sql);
+      await worker.run(sql);
     }
     const run = {
       direct: () => runDirectQuery(direct, workload.sql),

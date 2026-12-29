@@ -30,7 +30,7 @@ export function outcome(s: Session, sql: string): Result {
     if (!sql.includes("ORDER BY")) rows.sort();
     return { rows: rows.join("\n"), cost: o.cost };
   } catch (e) {
-    if (e instanceof EngineError) return { error: e.code() };
+    if (e instanceof EngineError) return { error: e.code };
     throw e;
   }
 }

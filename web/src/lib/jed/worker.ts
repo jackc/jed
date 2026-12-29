@@ -96,7 +96,7 @@ addEventListener('message', (event: MessageEvent<FileRequest>) => {
         rid: req.rid,
         ok: false,
         error: {
-          code: error instanceof EngineError ? error.code() : 'XX000',
+          code: error instanceof EngineError ? error.code : 'XX000',
           message: error instanceof Error ? error.message : String(error)
         }
       };

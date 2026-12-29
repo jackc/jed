@@ -52,7 +52,8 @@ import {
   STATUS_LOST,
   STATUS_PAUSED,
 } from "./client_status.ts";
-import type { ClientAnswer, ClientRequest } from "./client_worker.ts";
+import type { ClientRequest } from "./client_worker.ts";
+import type { ClientAnswer } from "./net.ts";
 import type { ClientLink, StreamTransport } from "./net.ts";
 import {
   decodeFrame,
@@ -473,7 +474,7 @@ export class PageClient implements PageClientHandle {
       this.link.disconnect();
       const e = error as EngineError;
       // A full owner (53300) is retried by a re-election; the election decides.
-      return { ok: false, retry: e.code() === "08006" || e.code() === "53300", error: e };
+      return { ok: false, retry: e.code === "08006" || e.code === "53300", error: e };
     }
     if (reply.kind !== "hello_ok" || !pageSizeValid(reply.pageSize)) {
       this.link.disconnect();
@@ -730,7 +731,7 @@ export class PageClient implements PageClientHandle {
       } catch (e) {
         if (
           e instanceof EngineError &&
-          e.code() === "25P03" &&
+          e.code === "25P03" &&
           this.gateHeld &&
           newest === this.writeTxid
         ) {
@@ -832,7 +833,7 @@ export class PageClient implements PageClientHandle {
     try {
       reply = this.awaitReply(id);
     } catch (error) {
-      if (error instanceof EngineError && error.code() === "08006" && !this.unsent) {
+      if (error instanceof EngineError && error.code === "08006" && !this.unsent) {
         throw new CommitLost(m.txid, digest, error);
       }
       throw new NotCommitted(error);
@@ -1015,7 +1016,7 @@ export function openPageClient(
   try {
     db = loadEnginePaged(paging, environment);
   } catch (error) {
-    if (held !== null && error instanceof EngineError && error.code() === "XX001") {
+    if (held !== null && error instanceof EngineError && error.code === "XX001") {
       let authenticates = true;
       try {
         authenticates = metaAuthenticates(paging);

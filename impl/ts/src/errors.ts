@@ -3,7 +3,7 @@
 // generated (the codegen "middle path", CLAUDE.md §5 — see sqlstate.ts /
 // spec/design/codegen.md); this file is the hand-written EngineError scaffolding that
 // consumes them. Errors are thrown as EngineError (the TS idiom); the harness reads
-// `.code()` to match `statement error <code>`.
+// `.code` to match `statement error <code>`.
 
 import { type SqlState, sqlStateCode } from "./sqlstate.ts";
 
@@ -57,7 +57,7 @@ export class EngineError extends Error {
   }
 
   // code returns the error's SQLSTATE string.
-  code(): string {
+  get code(): ReturnType<typeof sqlStateCode> {
     return sqlStateCode(this.state);
   }
 

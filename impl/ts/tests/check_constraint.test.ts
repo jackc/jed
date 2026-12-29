@@ -18,7 +18,7 @@ function errInfo(fn: () => void): { code: string; message: string } {
     if (e instanceof EngineError) {
       // EngineError.message carries the "CODE: " display prefix; strip it so the
       // assertions mirror the Rust/Go message text.
-      return { code: e.code(), message: e.message.replace(`${e.code()}: `, "") };
+      return { code: e.code, message: e.message.replace(`${e.code}: `, "") };
     }
     throw e;
   }

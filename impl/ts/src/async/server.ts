@@ -9,7 +9,7 @@ import type { SessionOptions } from "../executor.ts";
 import type { CommitDurability } from "../snapshot.ts";
 import type { IntegrityCheckOptions } from "../integrity.ts";
 import { PrivilegeSet } from "../privileges.ts";
-import type { BackupForm, Database, Session } from "../shared.ts";
+import type { AttachSource, BackupForm, Database, Session } from "../shared.ts";
 import type { Value } from "../value.ts";
 import { encodeError, TransportError } from "./errors.ts";
 import {
@@ -122,6 +122,7 @@ export class RuntimeServer {
   private readonly scheduleTask: (callback: () => void) => void;
   private limits: RuntimeLimits;
   private database: Database | null = null;
+  private lockTimeoutMs = 5000;
   private sessions = new Map<number, SessionHandle>();
   private statements = new Map<number, StatementHandle>();
   private cursors = new Map<number, CursorHandle>();
@@ -278,6 +279,8 @@ export class RuntimeServer {
             const configured = runtimeLimits(
               job.request.args.limits as Partial<RuntimeLimits> | undefined,
             );
+            this.lockTimeoutMs =
+              (job.request.args.options as SessionOptions | undefined)?.lockTimeoutMs ?? 5000;
             this.database = await this.openDatabase(job.request.args);
             this.limits = configured;
             this.finish(job, undefined, null);
@@ -308,7 +311,7 @@ export class RuntimeServer {
           progressed = true;
           break; // round-robin task turns; a batch is one statement per turn
         } catch (error) {
-          if (error instanceof EngineError && error.code() === "57014") {
+          if (error instanceof EngineError && error.code === "57014") {
             this.cancelStatement(job);
           }
           // A failed public commit closes its transaction proxy. Release the matching worker
@@ -371,7 +374,10 @@ export class RuntimeServer {
   private owner(job: Job): SessionHandle {
     if (job.owner !== undefined) return job.owner;
     const id = job.request.session ?? 0;
-    const owner = id === 0 ? { session: this.requireDatabase().session() } : this.sessions.get(id);
+    const owner =
+      id === 0
+        ? { session: this.requireDatabase().session({ lockTimeoutMs: this.lockTimeoutMs }) }
+        : this.sessions.get(id);
     if (owner === undefined) throw new TransportError("CLOSED", "session is closed");
     if (owner.transaction !== job.request.transaction) {
       throw new TransportError("BUSY", "operation does not own the active transaction");
@@ -415,12 +421,17 @@ export class RuntimeServer {
     if (timeout > 0) {
       const remaining = timeout - (Date.now() - job.waitStarted);
       if (remaining <= 0)
-        throw engineError("lock_not_available", "timed out waiting for the writer");
+        throw engineError("lock_not_available", "timed out waiting for the writer").withHint(
+          "Inside a transaction callback, use tx for writes instead of the database handle.",
+        );
       if (job.waitTimer === undefined) {
-        job.waitTimer = setTimeout(() => {
-          job.waitTimer = undefined;
-          this.schedule();
-        }, remaining);
+        job.waitTimer = setTimeout(
+          () => {
+            job.waitTimer = undefined;
+            this.schedule();
+          },
+          Math.min(remaining, 2147483647),
+        );
       }
     }
     return true;
@@ -438,6 +449,7 @@ export class RuntimeServer {
       if (this.sessions.size >= this.limits.maxSessions)
         throw new TransportError("QUEUE_FULL", "session limit reached");
       const options = { ...(args.options ?? {}) } as SessionOptions;
+      options.lockTimeoutMs ??= this.lockTimeoutMs;
       if (options.bindings !== undefined) {
         options.bindings = db.environment().decodeSessionBindings(options.bindings);
       }
@@ -517,6 +529,33 @@ export class RuntimeServer {
         throw new TransportError("PROTOCOL", "a transaction ID must be a bigint");
       return yield* db.waitDurableSteps(name, args.txid);
     }
+    if (
+      op === "attach" ||
+      op === "detach" ||
+      op === "upgradeCollations" ||
+      op === "setCommitHook"
+    ) {
+      if (sessionId !== 0 || job.request.transaction !== undefined)
+        throw new TransportError("PROTOCOL", "operation requires the database handle");
+      if (op === "setCommitHook") {
+        if (typeof args.enabled !== "boolean")
+          throw new TransportError("PROTOCOL", "invalid hook request");
+        // Zero is reserved for ordered notifications, never an admitted request id.
+        db.setCommitHook(args.enabled ? (event) => this.reply(0, event) : null);
+        return null;
+      }
+      if (op === "upgradeCollations") return db.upgradeCollations();
+      if (typeof args.name !== "string")
+        throw new TransportError("PROTOCOL", "a database name is text");
+      if (op === "detach") db.detach(args.name);
+      else {
+        const { readOnly, ...source } = args.options as AttachSource & { readOnly?: boolean };
+        if (source.path !== undefined && typeof source.path !== "string")
+          throw new TransportError("PROTOCOL", "an attachment path is text");
+        db.attach(args.name, { ...source, file: source.path !== undefined }, readOnly);
+      }
+      return null;
+    }
     if (op === "serialize") {
       if (sessionId !== 0)
         throw new TransportError("PROTOCOL", "database maintenance belongs to the database handle");
@@ -584,7 +623,7 @@ export class RuntimeServer {
       }
       case "status":
         return {
-          status: session.status(),
+          status: session.status().toLowerCase(),
           inTransaction: session.inTransaction(),
           lifetimeCost: session.lifetimeCost(),
         };
@@ -637,7 +676,7 @@ export class RuntimeServer {
           const plan = stats?.plan;
           if (plan?.length) {
             const remaining = this.limits.maxBatchBytes - metadataBytes;
-            const planBytes = messageBytes({ plan }, remaining);
+            const planBytes = messageBytes({ plan }, Math.min(remaining, 2147483647));
             if (planBytes <= remaining) {
               reply.plan = plan;
               const planChoices = stats!.planChoices;

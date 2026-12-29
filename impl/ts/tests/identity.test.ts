@@ -30,7 +30,7 @@ function errCode(db: Handle, sql: string): string {
   try {
     db.execute(sql);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error(`expected an EngineError from ${sql}`);

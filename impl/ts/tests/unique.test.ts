@@ -33,7 +33,7 @@ function errInfo(fn: () => unknown): { code: string; message: string } {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return { code: e.code(), message: e.message };
+    if (e instanceof EngineError) return { code: e.code, message: e.message };
     throw e;
   }
   throw new Error("expected an error");

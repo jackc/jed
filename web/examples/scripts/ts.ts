@@ -19,7 +19,7 @@ try {
   // These calls each run under autocommit; use a session for explicit SQL BEGIN.
   const sql = 'SELECT count(*) FROM watchers; SELECT issue_id FROM watchers ORDER BY issue_id';
   for (const stmt of splitStatements(sql)) {
-    for await (const row of await db.query(stmt.text)) console.log(row.map(render));
+    for await (const row of await db.queryValues(stmt.text)) console.log(row.map(render));
   }
 } finally {
   await db.close();

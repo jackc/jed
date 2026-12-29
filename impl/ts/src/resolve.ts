@@ -5975,11 +5975,7 @@ export function resolveJsonBehavior(
   try {
     rejectDefaultStructure(expr, hostRegistryOf(scope));
   } catch (e) {
-    if (
-      e instanceof EngineError &&
-      e.code() === "0A000" &&
-      e.message.includes("column reference")
-    ) {
+    if (e instanceof EngineError && e.code === "0A000" && e.message.includes("column reference")) {
       throw engineError(
         "datatype_mismatch",
         "DEFAULT expression must not contain column references",
@@ -6010,7 +6006,7 @@ export function resolveJsonBehavior(
     );
     return { behavior: "default", default: cast.node };
   } catch (e) {
-    if (e instanceof EngineError && (e.code() === "42804" || e.code() === "0A000")) {
+    if (e instanceof EngineError && (e.code === "42804" || e.code === "0A000")) {
       throw engineError(
         "cannot_coerce",
         `cannot cast behavior expression of type ${rtName(ty)} to ${typeCanonicalName(returning)}`,

@@ -73,25 +73,25 @@ export function directDriver<Prepared>(
 export function workerDriver(
   session: AsyncSession & {
     prepare(sql: string): Promise<{
-      execute(params: Value[]): Promise<Command>;
-      query(params: Value[]): ReturnType<AsyncSession["query"]>;
+      run(params: Value[]): Promise<Command>;
+      queryValues(params: Value[]): ReturnType<AsyncSession["queryValues"]>;
       close(): Promise<void>;
     }>;
   },
 ): ComparisonDriver {
   return {
     mode: "worker",
-    execute: (sql) => session.execute(sql),
+    execute: (sql) => session.run(sql),
     query: (sql) => runWorkerQuery(session, sql),
     async prepare(sql, params) {
       const statement = await session.prepare(sql);
       return {
-        execute: () => statement.execute(params),
+        execute: () => statement.run(params),
         query: () =>
           runWorkerQuery(
             {
-              query: () => statement.query(params),
-              execute: async () => undefined,
+              queryValues: () => statement.queryValues(params),
+              run: async () => undefined,
             },
             sql,
           ),

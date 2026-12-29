@@ -1199,6 +1199,12 @@ the values unknown.
 
 ## 6. Idiomatic mapping
 
+The TS column below describes the synchronous core used by the harness. Applications import the
+[async API](ts-api.md#4-the-surface) from `jed-ts` or `jed-ts/browser`. Both expose `Database`,
+`Session` and `Transaction` as `Queryable` handles, with `PreparedStatement` and `Rows<T>`
+owned by their originating handle. The [worker contract](ts-runtime.md#10-implemented-async-host-contract)
+specifies lifetimes, limits and delivery.
+
 | Concept / op | Rust | Go | TS |
 |---|---|---|---|
 | create file | `Database::create(path, CreateOptions) -> Result<Database>` | `Create(path, CreateOptions) (*Database, error)` | `createDatabase(path, opts?): Database` |
@@ -1291,7 +1297,7 @@ reach the core do so through each language's in-package/in-crate/internal-barrel
 ## 7. Errors
 
 `EngineError` carries a `SqlState` (the 5-char SQLSTATE, [../errors/registry.toml](../errors/registry.toml))
-and a message; `.code()` returns the SQLSTATE. Idiomatic surfacing: Rust `Result<T,
+and a message. TypeScript reads the SQLSTATE from `error.code`. Idiomatic surfacing: Rust `Result<T,
 EngineError>`, Go `(T, error)` with a `*EngineError`, TS `throw EngineError`. SQL errors keep
 their existing codes; the API adds the host-filesystem class-58 codes (`58P01`/`58P02`/
 `58030`, §2.1), the parameter code `42P18` (§5), the transaction-state class-25 codes
@@ -1306,7 +1312,7 @@ transaction state, `42` syntax/access, `57` operator intervention, `58` system, 
 identify *which* constraint fired without parsing the (non-contractual) message text. They are set
 on the integrity violations (23505/23514/23503/23P01 → constraint + table; 23502 → table + column)
 and the type errors (22003/22001 → data type). Absent fields are `None`/`""`/`undefined`. Additive:
-`.code()` and the rendered message format are unchanged. **`database_name`** (Go `DatabaseName`, TS
+The rendered message format is unchanged. **`database_name`** (Go `DatabaseName`, TS
 `databaseName?`), jed's analog of PostgreSQL's `SchemaName`, is set whenever `table_name` is: the
 database holding the table — `main`, `temp`, or a host attachment's name ([error-fields.md](error-fields.md)
 §12).
@@ -1737,7 +1743,14 @@ late abort after durable work begins. The internal `executeCancelable`/`queryCan
 retains its operation-entry behavior (`cancellation.test.ts`). No bounded cancellation latency is
 claimed for every long scalar kernel or for ordinary-browser blocking execution.
 
-**Landed (TS, ergonomic — `impl/ts/src/ergonomic.ts`, better-sqlite3-style):** the better-sqlite3
+**TypeScript application API.** All five statement methods accept one readonly array mixing
+native parameters and tagged values, then optional `{signal}`. `run` drains the statement. `get<T>`,
+`all<T>` and `query<T>` return object rows with an unchecked type assertion. `queryValues`
+retains tagged positional results. Decimal, JSON, SQL array and time conversions are specified in
+[ts-api.md §4](ts-api.md#values). The worker's default writer timeout is 5 s. Configure the
+collector separately from the streaming limit. See [ts-runtime.md §10](ts-runtime.md#10-implemented-async-host-contract).
+
+**Internal synchronous TS helpers ( `impl/ts/src/ergonomic.ts`, better-sqlite3-style):** the better-sqlite3
 idiom, **additive** — the raw `Value[]` `execute`/`query` are unchanged. `db.prepare(sql)` (on
 **`Database`, `Session`, *and* `Transaction`**) returns a **`Statement`** with `run(...params)` (→ a
 `RunResult` `{changes, cost}`), `get(...params)` (→ the first row as an object, or `undefined`),

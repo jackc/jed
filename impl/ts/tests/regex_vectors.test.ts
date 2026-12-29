@@ -170,7 +170,7 @@ test("regex SIMILAR vectors match spec/regex/similar_vectors.toml", () => {
     try {
       f();
     } catch (e) {
-      return (e as { code(): string }).code();
+      return (e as { code: string }).code;
     }
     return "";
   };

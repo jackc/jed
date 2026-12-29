@@ -134,14 +134,14 @@ test("a read-only open rejects writes (25006)", () => {
       assert.equal(countDB(db), 1n);
       assert.throws(
         () => db.execute("INSERT INTO t VALUES (2)"),
-        (e: unknown) => e instanceof EngineError && e.code() === "25006",
+        (e: unknown) => e instanceof EngineError && e.code === "25006",
       );
       // A read/write session minted from a read-only core also rejects writes.
       const w = db.writeSession();
       try {
         assert.throws(
           () => w.execute("INSERT INTO t VALUES (3)"),
-          (e: unknown) => e instanceof EngineError && e.code() === "25006",
+          (e: unknown) => e instanceof EngineError && e.code === "25006",
         );
       } finally {
         w.close();

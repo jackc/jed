@@ -94,7 +94,7 @@ test("execution stats observe ordinary prepared cursors and their meters", () =>
   const failed = s.query("SELECT sum(v) FROM t", []);
   assert.throws(
     () => [...failed],
-    (e: unknown) => e instanceof EngineError && e.code() === "54P01",
+    (e: unknown) => e instanceof EngineError && e.code === "54P01",
   );
   assert.equal(failed.stats.complete, false);
   assert.equal(failed.stats.actualRows, 0);

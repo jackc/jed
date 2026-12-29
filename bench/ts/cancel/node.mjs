@@ -9,7 +9,7 @@ const output = resolve(process.argv[2]);
 const hashes = sourceHashes(root);
 const timeoutMs = Number(process.env.JED_CANCEL_RUN_TIMEOUT_MS ?? 600000);
 if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new Error("invalid run timeout");
-const { AsyncDatabase, RuntimeConnection } = await import(
+const { Database, RuntimeConnection } = await import(
   pathToFileURL(`${root}/impl/ts/src/async/client.ts`)
 );
 const { heavyConfigFrom, heavyCases, runWorkerQuery } = await import(
@@ -41,11 +41,11 @@ const watchdog = setTimeout(() => {
 }, timeoutMs);
 try {
   await connection.call("open", {
-    mode: "create",
+    mode: "memory",
     options: { pageSize: 8192 },
     limits: connection.limits,
   });
-  db = new AsyncDatabase(connection);
+  db = new Database(connection);
   const result = await runCancellationSuite({
     db,
     control,

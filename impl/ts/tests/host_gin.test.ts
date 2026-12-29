@@ -120,7 +120,7 @@ function codeOfThrown(f: () => unknown): string | null {
     f();
     return null;
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
 }

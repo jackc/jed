@@ -118,14 +118,14 @@ export async function createSuite(core, endpoint, heavy, settings) {
   const directDb = core.buildInMemory(8192);
   const direct = directDb.session();
   await endpoint.connection.call("open", { limits: LIMITS });
-  const workerDb = new core.AsyncDatabase(endpoint.connection);
+  const workerDb = new core.Database(endpoint.connection);
   const worker = await workerDb.session();
   const prepared = new Map();
   const equal = (actual, expected) => {
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Result/cost mismatch");
   };
   function metadata(rows, count) {
-    return { rows: count, columnNames: [...rows.columnNames], columnTypes: [...rows.columnTypes],
+    return { rows: count, columnNames: rows.columns?.map(c=>c.name)??rows.columnNames, columnTypes: rows.columns?.map(c=>c.type)??rows.columnTypes,
       rowsAffected: rows.rowsAffected, cost: rows.cost.toString() };
   }
   function directDrain(sql, consumer) {
@@ -152,7 +152,7 @@ export async function createSuite(core, endpoint, heavy, settings) {
   }
   async function workerDrain(sql, consumer) {
     const start = performance.now();
-    const rows = await worker.query(sql);
+    const rows = await worker.queryValues(sql);
     const opened = performance.now();
     const first = await rows.next();
     const firstAt = performance.now();
@@ -177,7 +177,7 @@ export async function createSuite(core, endpoint, heavy, settings) {
       const workload = cases.find((c) => c.id === id);
       if (!workload) throw new Error(`Unknown case ${id}`);
       if (!prepared.has(id)) {
-        for (const sql of workload.setup) { direct.execute(sql); await worker.execute(sql); }
+        for (const sql of workload.setup) { direct.execute(sql); await worker.run(sql); }
         const expected = heavy.runDirectQuery(direct, workload.sql);
         equal(await heavy.runWorkerQuery(worker, workload.sql), expected);
         if (expected.rows !== workload.expectedRows) throw new Error("Unexpected result rows");

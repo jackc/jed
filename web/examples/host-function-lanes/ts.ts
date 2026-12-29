@@ -5,7 +5,7 @@ import {
   HostLaneError,
   type EnvironmentBuilder,
   type VarLane
-} from 'jed-ts/browser/worker';
+} from 'jed-ts/extension';
 
 const I64_MIN = -(2n ** 63n);
 const I64_MAX = 2n ** 63n - 1n;
@@ -71,8 +71,8 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./line-total.ts', import.meta.url).href
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
-// await db.execute("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price_cents i64, qty i32)");
-// await db.execute("INSERT INTO issue_expense VALUES (1, 'review', 1250, 2), (2, 'audit', 400, 5), (3, 'scan', 150, NULL)");
+// await db.run("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price_cents i64, qty i32)");
+// await db.run("INSERT INTO issue_expense VALUES (1, 'review', 1250, 2), (2, 'audit', 400, 5), (3, 'scan', 150, NULL)");
 // console.log(await db.all('SELECT shout(item) AS item, line_total(price_cents, qty) AS total FROM issue_expense ORDER BY id'));
 // // [{ item: 'REVIEW', total: 2500n }, { item: 'AUDIT', total: 2000n }, { item: 'SCAN', total: null }]
 // await db.close();

@@ -22,24 +22,21 @@ existing file), and the same async database/session/transaction/prepared/cursor 
 ```ts
 import { createDatabase } from "jed-ts"; // "jed-ts/browser" in a browser bundle
 
-const db = await createDatabase("app.jed");
-try {
-  await db.execute("CREATE TABLE items (id i64 PRIMARY KEY, title text)");
-  await db.update(async (tx) => {
-    const insert = await tx.prepare("INSERT INTO items VALUES ($1, $2)");
-    try { await insert.run(1n, "first"); }
-    finally { await insert.close(); }
-  });
-  const rows = await db.query("SELECT * FROM items ORDER BY id");
-  for await (const row of rows) console.log(row); // lossless Value[]; early exit closes
-} finally {
-  await db.close();
-}
+await using db = await createDatabase("app.jed");
+await db.run("CREATE TABLE items (id i64 PRIMARY KEY, title text)");
+await db.transaction(async (tx) => {
+  await using insert = await tx.prepare("INSERT INTO items VALUES ($1, $2)");
+  await insert.run([1n, "first"]);
+});
+const rows = await db.query<{ id: bigint; title: string }>("SELECT * FROM items ORDER BY id");
+for await (const row of rows) console.log(row.id, row.title);
 ```
 
-`query` yields typed values, including rehydrated decimals, exact integers, bytes and recursive
-containers. `get`/`all` return the existing ergonomic JS object mapping. A prepared statement's
-`query(params)`/`execute(params)` use `Value[]`; `run/get/all(...params)` accept native JS values.
+`get`, `all` and `query` return objects. The optional type argument asserts their shape without
+checking it. `queryValues` yields tagged values in column order. Pass parameters as one array
+on every method, including prepared statements. Use `Decimal.parse("1.50")` for decimals,
+`json(value)` for JSON and a nested array for one SQL array parameter. See the
+[application API](../../spec/design/ts-api.md) for conversion and transaction details.
 `batch` amortizes messaging without adding a transaction; `executeScript` is atomic.
 Database convenience calls use fresh sessions; use `await db.session()` to keep variables,
 temporary tables and explicit SQL transaction state. Close every session and prepared statement.
@@ -51,7 +48,7 @@ large results with async iteration. SQL errors remain `EngineError` with SQLSTAT
 `WORKER_FAILED` with `outcome: "unknown"` means a lost response may follow a committed write;
 requests are never automatically replayed.
 
-Pass `{signal}` to `query`/`execute` for cancellation. Node and cross-origin-isolated browsers
+Pass `{signal}` after the parameter array for cancellation. Node and cross-origin-isolated browsers
 poll shared flags during metered work. All hosts also yield at logical page boundaries and
 common execution loops, including warm scans, so browsers without shared memory can cancel
 mid-query. Cancellation is best effort: sorting, parsing/planning and long scalar functions
@@ -68,7 +65,8 @@ For browser host functions, bundle a worker that calls the public startup helper
 
 ```ts
 // database-worker.ts
-import { startDatabaseWorker, intValue } from "jed-ts/browser/worker";
+import { startDatabaseWorker } from "jed-ts/browser/worker";
+import { intValue } from "jed-ts/extension";
 
 startDatabaseWorker({
   configure(builder) {
@@ -104,7 +102,7 @@ await reopened.close();
 Call `startDatabaseWorker` once, synchronously at the top level of the worker module. The helper
 installs its message listener immediately and awaits `configure(builder)` before building the
 environment or opening storage. Configuration may load data asynchronously; SQL kernels remain
-synchronous. The public worker entry point exports registration types (`EnvironmentBuilder`,
+synchronous. The `jed-ts/extension` entry point exports registration types (`EnvironmentBuilder`,
 `HostFunctionSpec`, `HostKernel`, `HostBatchKernel`, `HostLaneKernel`, `Lane`, `LaneOut`,
 `HostLaneError`), `Value`, `intValue`, and `Decimal`.
 A shared `configure` module can import these and serve Node's `extensionModule` too when its
@@ -114,6 +112,10 @@ The factory runs in the application thread and must return a fresh dedicated wor
 Jed owns the worker and terminates it on close or initialization failure; reusing one fails
 `PROTOCOL`. Pass changing application values as SQL parameters: functions run in the worker's
 own heap, with no callback RPC to the application thread.
+
+`mise run ts:package` checks an isolated installation on Node and bundles a browser client.
+`mise run ts:package /tmp/jed-ts.tgz` saves a local build containing JavaScript, declarations
+and the current platform's lock addon. The package excludes `jed-ts/internal`.
 
 The repository's synchronous core (`src/lib.ts`, also `jed-ts/internal`) remains available for
 conformance and existing host tooling. It does not offload work; application code uses the async

@@ -5,8 +5,8 @@ import { render } from "../value.ts";
 import {
   createDatabase,
   openDatabase,
-  type AsyncDatabase,
-  type AsyncSession,
+  type Database,
+  type Session,
   type BrowserCreateOptions,
   type BrowserOpenOptions,
 } from "./async.ts";
@@ -27,16 +27,16 @@ async function legacyError<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation();
   } catch (error) {
-    if (error instanceof EngineError) throw new OpfsError(error.code(), error.message);
+    if (error instanceof EngineError) throw new OpfsError(error.code, error.message);
     throw error;
   }
 }
 
 export class OpfsDatabase {
-  private readonly database: AsyncDatabase;
-  private readonly session: AsyncSession;
+  private readonly database: Database;
+  private readonly session: Session;
 
-  private constructor(database: AsyncDatabase, session: AsyncSession) {
+  private constructor(database: Database, session: Session) {
     this.database = database;
     this.session = session;
   }
@@ -67,17 +67,21 @@ export class OpfsDatabase {
 
   query(sql: string): Promise<QueryResult> {
     return legacyError(async () => {
-      const result = await this.session.query(sql);
+      const result = await this.session.queryValues(sql);
       try {
         const rows: string[][] = [];
         for await (const row of result) rows.push(row.map(render));
-        if (result.columnNames.length === 0) {
+        if (result.columns.length === 0) {
           throw new OpfsError(
             "XX000",
             "query() called on a statement that produces no rows; use execute",
           );
         }
-        return { columnNames: result.columnNames, rows, cost: result.cost.toString() };
+        return {
+          columnNames: result.columns.map((c) => c.name),
+          rows,
+          cost: result.cost.toString(),
+        };
       } finally {
         await result.close();
       }
@@ -86,12 +90,12 @@ export class OpfsDatabase {
 
   execute(sql: string): Promise<StatementResult> {
     return legacyError(async () => {
-      const result = await this.session.query(sql);
+      const result = await this.session.queryValues(sql);
       try {
         for await (const _row of result) {
           /* Drain before reading the final cost. */
         }
-        if (result.columnNames.length !== 0) {
+        if (result.columns.length !== 0) {
           throw new OpfsError("XX000", "execute() called on a query; use query");
         }
         return { rowsAffected: result.rowsAffected, cost: result.cost.toString() };
@@ -103,13 +107,13 @@ export class OpfsDatabase {
 
   commit(): Promise<void> {
     return legacyError(async () => {
-      await this.session.execute("COMMIT");
+      await this.session.run("COMMIT");
     });
   }
 
   rollback(): Promise<void> {
     return legacyError(async () => {
-      await this.session.execute("ROLLBACK");
+      await this.session.run("ROLLBACK");
     });
   }
 

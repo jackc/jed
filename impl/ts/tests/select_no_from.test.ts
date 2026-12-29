@@ -100,7 +100,7 @@ test("SELECT * with no tables is 42601 with PostgreSQL's message", () => {
     assert.fail("SELECT *: expected an error");
   } catch (e) {
     assert.ok(e instanceof EngineError);
-    assert.equal(e.code(), "42601");
+    assert.equal(e.code, "42601");
     // The TS EngineError prefixes Error.message with the SQLSTATE.
     assert.equal(e.message, "42601: SELECT * with no tables specified is not valid");
   }

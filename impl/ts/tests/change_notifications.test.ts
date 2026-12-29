@@ -43,7 +43,7 @@ function code(fn: () => unknown): string {
     fn();
   } catch (error) {
     assert.ok(error instanceof EngineError);
-    return error.code();
+    return error.code;
   }
   assert.fail("expected an error");
 }

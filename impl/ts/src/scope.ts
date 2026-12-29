@@ -996,7 +996,7 @@ export class Scope {
     loc: number | undefined,
   ): unknown {
     if (!(e instanceof EngineError) || e.position !== undefined) return e;
-    const code = e.code();
+    const code = e.code;
     if (
       code !== "42703" &&
       code !== "42702" &&

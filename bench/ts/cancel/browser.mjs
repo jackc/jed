@@ -1,4 +1,4 @@
-import { AsyncDatabase, RuntimeConnection } from "@jed/impl/ts/src/async/client.ts";
+import { Database, RuntimeConnection } from "@jed/impl/ts/src/async/client.ts";
 import { heavyConfigFrom, heavyCases, runWorkerQuery } from "@jed/bench/ts/src/async-heavy.ts";
 import { controlChannel, FIXED_LIMITS, runCancellationSuite } from "./shared.mjs";
 window.runCancellationProbe = async (settings) => {
@@ -25,11 +25,11 @@ window.runCancellationProbe = async (settings) => {
   let db;
   try {
     await connection.call("open", {
-      mode: "create",
+      mode: "memory",
       options: { pageSize: 8192 },
       limits: connection.limits,
     });
-    db = new AsyncDatabase(connection);
+    db = new Database(connection);
     const result = await runCancellationSuite({
       db,
       control,

@@ -122,7 +122,7 @@ test("bytea hex error messages are PostgreSQL's", () => {
       assert.throws(
         () => db.execute(sql!),
         (e: unknown) =>
-          e instanceof EngineError && e.code() === code && e.message === `${code}: ${want}`,
+          e instanceof EngineError && e.code === code && e.message === `${code}: ${want}`,
         sql,
       );
     }

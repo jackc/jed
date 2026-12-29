@@ -79,7 +79,7 @@ export async function runCancellationSuite({
   let token = 0;
   try {
     for (const workload of workloads) {
-      for (const sql of workload.setup) await session.execute(sql);
+      for (const sql of workload.setup) await session.run(sql);
       const validated = await validateQuery(session, workload.sql);
       if (validated.rows !== workload.expectedRows)
         throw new Error("unexpected validation row count");
@@ -113,14 +113,14 @@ export async function runCancellationSuite({
           controller.abort();
         }, config.watchdogMs);
         try {
-          rows = await session.query(workload.sql, [], { signal: controller.signal });
+          rows = await session.queryValues(workload.sql, [], { signal: controller.signal });
           for await (const _row of rows) consumedRows++;
           settledAtMs = performance.now();
           state =
             cancelIssuedAtMs === undefined ? "completed-before-abort" : "completed-after-abort";
         } catch (error) {
           settledAtMs = performance.now();
-          code = typeof error.code === "function" ? error.code() : error.code;
+          code = error.code;
           state = code === "57014" ? "canceled" : "failed";
           if (state === "failed") throw error;
         } finally {

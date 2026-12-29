@@ -1,6 +1,6 @@
 // money-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { EngineError, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { EngineError, type EnvironmentBuilder } from 'jed-ts/extension';
 
 export function configure(builder: EnvironmentBuilder): void {
   // money is an amount written "$12.34", held as its cents. It claims the int64 layout class, so
@@ -48,7 +48,8 @@ export function configure(builder: EnvironmentBuilder): void {
 
 // In a separate Node application module:
 // import { readFile } from 'node:fs/promises';
-// import { createMemoryDatabase, engineKernels } from 'jed-ts';
+// import { createMemoryDatabase } from 'jed-ts';
+// import { engineKernels } from 'jed-ts/extension';
 //
 // // The kernels a function may name, with their contracts.
 // const add = engineKernels().find((k) => k.name === 'int64_add')!;
@@ -59,8 +60,8 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./money-extension.ts', import.meta.url).href
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
-// await db.execute('CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price money, tax money)');
-// await db.execute("INSERT INTO issue_expense VALUES (1, 'review', '$12.50', '$1.00'), (2, 'scan', '$1.50', NULL)");
+// await db.run('CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price money, tax money)');
+// await db.run("INSERT INTO issue_expense VALUES (1, 'review', '$12.50', '$1.00'), (2, 'scan', '$1.50', NULL)");
 // for (const r of await db.all('SELECT shout(item) AS item, price + tax AS total FROM issue_expense ORDER BY id')) {
 //   console.log(r.item, r.total); // REVIEW $13.50, then SCAN null
 // }

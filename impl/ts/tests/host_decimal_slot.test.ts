@@ -180,7 +180,7 @@ test("host decimal slot: the directory's flags bit 7", () => {
       () => ld.readType(buf, { pos: 0 }),
       (e: unknown) =>
         e instanceof EngineError &&
-        e.code() === "XX001" &&
+        e.code === "XX001" &&
         e.message.includes("invalid type modifier"),
       `typmod ${tm}`,
     );
@@ -232,7 +232,7 @@ test("host decimal slot: reopen with, without and under a changed registration",
           assert.throws(
             () => run(db, sql),
             (e: unknown) =>
-              e instanceof EngineError && e.code() === "XX002" && e.message.includes(reason),
+              e instanceof EngineError && e.code === "XX002" && e.message.includes(reason),
             reason,
           );
           continue;

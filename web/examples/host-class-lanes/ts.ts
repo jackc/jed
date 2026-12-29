@@ -1,6 +1,6 @@
 // units-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { EngineError, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { EngineError, type EnvironmentBuilder } from 'jed-ts/extension';
 
 export function configure(builder: EnvironmentBuilder): void {
   // celsius is a float64-class type with its own text form: '21.5C' or '21.5'. It is stored, keyed,
@@ -36,15 +36,15 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./units-extension.ts', import.meta.url).href
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
-// await db.execute('CREATE TABLE issue_conditions (issue_id i64 REFERENCES issues(id), temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))');
-// await db.execute('CREATE INDEX reading_price ON issue_conditions (price)');
-// await db.execute(
+// await db.run('CREATE TABLE issue_conditions (issue_id i64 REFERENCES issues(id), temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))');
+// await db.run('CREATE INDEX reading_price ON issue_conditions (price)');
+// await db.run(
 //   "INSERT INTO issue_conditions VALUES (1, '21.5C', '19.994', '1 hour 2.37 seconds'), (2, '-40', '3', '90 seconds')"
 // );
 //
 // // A parameter bound as a host value: the number is the class's form. A raw row keeps the host
 // // values: hostFloat() reads a celsius back as a number, render() gives any value's text.
-// const rows = await db.query(
+// const rows = await db.queryValues(
 //   'SELECT temp, price, took FROM issue_conditions WHERE temp > $1 ORDER BY temp',
 //   [hostFloatValue('celsius', -50)]
 // );

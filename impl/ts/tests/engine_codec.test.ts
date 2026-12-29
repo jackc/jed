@@ -42,7 +42,7 @@ function stateOf(f: () => unknown): string {
     f();
     return "";
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
 }

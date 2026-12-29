@@ -285,7 +285,7 @@ for (const mode of ["memory", "file"] as const) {
 }
 
 function hasState(state: string): (error: unknown) => boolean {
-  return (error) => error instanceof EngineError && error.code() === state;
+  return (error) => error instanceof EngineError && error.code === state;
 }
 
 test("message-only cancellation interrupts generated work and releases its cursor pin", async () => {

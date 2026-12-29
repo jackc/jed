@@ -116,7 +116,7 @@ test("cancellation unwinds its planning frames while nested sync work shares the
           });
         },
       }),
-      (error) => error instanceof EngineError && error.code() === "57014",
+      (error) => error instanceof EngineError && error.code === "57014",
     );
     assert.equal(cleaned, true);
     assert.equal(turns, 2);

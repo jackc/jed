@@ -95,7 +95,7 @@ export class RemoteLockHost implements LockHost {
   // openError words a failed open: an election that timed out without a connection reports the
   // transport's own complaint (08006).
   openError(error: unknown): unknown {
-    if (!(error instanceof EngineError) || !["55006", "08006"].includes(error.code())) return error;
+    if (!(error instanceof EngineError) || !["55006", "08006"].includes(error.code)) return error;
     const detail = this.stream.lastFailure.trim();
     const shown = this.stream.command.join(" ");
     return engineError(

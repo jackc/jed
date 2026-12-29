@@ -99,7 +99,7 @@ test("typed kernel registration errors", () => {
   ];
   for (const [spec, code, message] of cases) {
     const e = errOf(() => new EnvironmentBuilder().registerFunction(spec));
-    assert.equal(e.code(), code, `${spec.name}(${spec.argTypes}): ${e.message}`);
+    assert.equal(e.code, code, `${spec.name}(${spec.argTypes}): ${e.message}`);
     assert.ok(e.message.includes(message), `${e.message} lacks ${message}`);
   }
   // "any" is a pseudo-type's name, which no host type may take.
@@ -111,7 +111,7 @@ test("typed kernel registration errors", () => {
       output: (b) => new TextDecoder().decode(b),
     }),
   );
-  assert.equal(t.code(), "42710");
+  assert.equal(t.code, "42710");
   // A registered cast's function runs per value with no call to prepare.
   const b = new EnvironmentBuilder();
   b.registerType({
@@ -125,7 +125,7 @@ test("typed kernel registration errors", () => {
   const c = errOf(() =>
     b.registerCast({ source: "money", target: "text", function: "to_text", context: "explicit" }),
   );
-  assert.equal(c.code(), "0A000");
+  assert.equal(c.code, "0A000");
 });
 
 // The TypeInfo surface: kinds, names, containers and component identities, as a kernel reads them.
@@ -203,7 +203,7 @@ test('VARIADIC "any" kernel arguments', () => {
   }
   // A typed bind parameter keeps its type; an untyped one stays undetermined.
   assert.equal(oneVal(s, "SELECT va(1, $1::i32)", intValue(4n)), "i64,i32->text");
-  assert.equal(errOf(() => rowsOf(s, "SELECT va(1, $1)", intValue(4n))).code(), "42P18");
+  assert.equal(errOf(() => rowsOf(s, "SELECT va(1, $1)", intValue(4n))).code, "42P18");
   // same_as_input returns a non-variadic "any" argument's own type.
   const s2 = dbExt(envWith(fn("echo", ["any"], "same_as_input", {}, (_ctx, a) => a[0]!)));
   assert.equal(oneVal(s2, "SELECT echo(ARRAY[2, 3])"), "{2,3}");
@@ -273,10 +273,10 @@ test("a prepare hook's charge and error", () => {
   const base = costOf(s, "SELECT pn('k', id) FROM t");
   assert.equal(costOf(s, "SELECT pc('k', id) FROM t"), base + 50n);
   assert.ok(costOf(s, "SELECT pc('bad', id) FROM t WHERE id > 5") < base + 50n);
-  assert.equal(errOf(() => queryOutcome(s, "SELECT pc('bad', id) FROM t")).code(), "22023");
+  assert.equal(errOf(() => queryOutcome(s, "SELECT pc('bad', id) FROM t")).code, "22023");
   // The charge trips the statement's ceiling where it reaches the statement.
   const limited = db.session({ maxCost: 20n });
-  assert.equal(errOf(() => queryOutcome(limited, "SELECT pc('k', id) FROM t")).code(), "54P01");
+  assert.equal(errOf(() => queryOutcome(limited, "SELECT pc('k', id) FROM t")).code, "54P01");
 });
 
 // A prepare hook reads types, constants, the collation and the time zone; reserving memory, reading
@@ -302,7 +302,7 @@ test("a prepare hook's refused context methods", () => {
         fn("rf", ["i64"], "boolean", { volatility: "volatile", prepare }, () => boolValue(true)),
       ),
     );
-    assert.equal(errOf(() => queryOutcome(s, "SELECT rf(1)")).code(), "0A000", name);
+    assert.equal(errOf(() => queryOutcome(s, "SELECT rf(1)")).code, "0A000", name);
   }
 });
 

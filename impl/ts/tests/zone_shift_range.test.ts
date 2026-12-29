@@ -45,7 +45,7 @@ function traps(db: ReturnType<typeof dbWith>, zone: string, expr: string, id: nu
     got = at(db, expr, id);
   } catch (e) {
     if (!(e instanceof EngineError)) throw e;
-    assert.equal(e.code(), "22008", `${zone} ${expr} (row ${id})`);
+    assert.equal(e.code, "22008", `${zone} ${expr} (row ${id})`);
     return;
   }
   assert.fail(

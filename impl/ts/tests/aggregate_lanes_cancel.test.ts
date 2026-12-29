@@ -90,7 +90,7 @@ async function asyncRows(s: Session, sql: string, poll?: () => boolean): Promise
       schedule: (resume) => setImmediate(resume),
     });
   } catch (e) {
-    if (e instanceof EngineError) return `error ${e.code()}`;
+    if (e instanceof EngineError) return `error ${e.code}`;
     throw e;
   }
 }
@@ -101,7 +101,7 @@ function checkedOutcome(s: Session, sql: string, check: () => boolean): Result {
   try {
     return withCancellation(check, () => outcome(s, sql));
   } catch (e) {
-    if (e instanceof EngineError) return { error: e.code() };
+    if (e instanceof EngineError) return { error: e.code };
     throw e;
   }
 }

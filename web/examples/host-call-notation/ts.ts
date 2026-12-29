@@ -1,6 +1,6 @@
 // call-notation.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { textValue, type EnvironmentBuilder, type Value } from 'jed-ts/browser/worker';
+import { textValue, type EnvironmentBuilder, type Value } from 'jed-ts/extension';
 
 function str(v: Value): string {
   switch (v.kind) {

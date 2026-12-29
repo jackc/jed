@@ -57,7 +57,7 @@ function errCodeOf(fn: () => unknown): string {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   return "";
@@ -75,7 +75,7 @@ function batchRun(s: Session, sql: string): string {
     if (o.kind === "statement") return `affected ${o.rowsAffected} cost ${o.cost}`;
     return `rows ${JSON.stringify(o.rows.map((r) => r.map(show)))} cost ${o.cost}`;
   } catch (e) {
-    if (e instanceof EngineError) return `error ${e.code()} ${e.message}`;
+    if (e instanceof EngineError) return `error ${e.code} ${e.message}`;
     throw e;
   }
 }

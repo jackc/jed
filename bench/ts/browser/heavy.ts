@@ -1,6 +1,6 @@
 import { buildInMemory } from "../../../impl/ts/src/shared.ts";
 import { DEFAULT_PAGE_SIZE } from "../../../impl/ts/src/executor.ts";
-import { createMemoryDatabase, type AsyncDatabase } from "../../../impl/ts/src/browser/async.ts";
+import { createMemoryDatabase, type Database } from "../../../impl/ts/src/browser/async.ts";
 import { observeBrowser } from "./observe.ts";
 import { runtimeLimits } from "../../../impl/ts/src/async/protocol.ts";
 import { heavyConfigFrom, heavyRuntimeFrom, runHeavySuite } from "../src/async-heavy.ts";
@@ -12,7 +12,7 @@ async function runHeavyBenchmark(settings: Record<string, string | undefined>) {
   const directDatabase = buildInMemory(DEFAULT_PAGE_SIZE);
   const directStartupMs = performance.now() - directStarted;
   const direct = directDatabase.session();
-  let workerDatabase: AsyncDatabase | undefined;
+  let workerDatabase: Database | undefined;
   try {
     const workerStarted = performance.now();
     workerDatabase = await createMemoryDatabase({ runtime: limits });

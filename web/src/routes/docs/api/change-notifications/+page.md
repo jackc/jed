@@ -41,5 +41,7 @@ issue 1 tells the hook that the `issues` table changed.
 
 <CodeTabs topic="change-notifications" />
 
-In TypeScript the synchronous core has `db.setCommitHook(fn)` and `db.dataVersion("main")`. The async
-runtime has `await db.dataVersion("main")` and does not expose the hook yet.
+In TypeScript, use `await db.dataVersion("main")` to read the latest visible commit ID as a
+`bigint`. Install a listener with `await db.setCommitHook(fn)`. The database worker forwards
+events in order to the application thread. The listener receives `database`, `txid`, `tables`
+and `schemaChanged`. Its return value does not delay the commit. Pass `null` to remove it.

@@ -35,7 +35,7 @@ export type ElectOptions = {
 };
 
 function isCode(error: unknown, code: string): boolean {
-  return error instanceof EngineError && error.code() === code;
+  return error instanceof EngineError && error.code === code;
 }
 
 // electService runs the election for the database at path (already canonical). It retries until the

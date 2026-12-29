@@ -4,8 +4,8 @@ import {
   createDatabase,
   createMemoryDatabase,
   openDatabase,
-  type AsyncDatabase,
-  type AsyncSession
+  type Database,
+  type Session
 } from '$jed/browser/async.ts';
 import { EngineError } from '$jed/errors.ts';
 import { render } from '$jed/value.ts';
@@ -38,7 +38,7 @@ async function displayed<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation();
   } catch (error) {
-    if (error instanceof EngineError) throw new JedError(error.code(), error.message);
+    if (error instanceof EngineError) throw new JedError(error.code, error.message);
     throw error;
   }
 }
@@ -112,8 +112,8 @@ export class JedDb {
   private closed = false;
 
   constructor(
-    private database: AsyncDatabase,
-    private session: AsyncSession,
+    private database: Database,
+    private session: Session,
     readonly mode: DbMode,
     private settings: Settings,
     private readonly name?: string
@@ -131,16 +131,16 @@ export class JedDb {
       // A script keeps the editor's existing autocommit policy: each statement
       // commits separately unless SQL explicitly opens a transaction.
       for (const statement of splitSql(sql)) {
-        const cursor = await this.session.query(statement.sql);
+        const cursor = await this.session.queryValues(statement.sql);
         try {
           const rows: string[][] = [];
           for await (const row of cursor) rows.push(row.map(render));
           results.push(
-            cursor.columnNames.length > 0
+            cursor.columns.length > 0
               ? {
                   kind: 'query',
-                  columnNames: cursor.columnNames,
-                  columnTypes: cursor.columnTypes,
+                  columnNames: cursor.columns.map((c) => c.name),
+                  columnTypes: cursor.columns.map((c) => c.type),
                   rows,
                   rowCount: rows.length,
                   cost: cursor.cost.toString()
@@ -167,7 +167,7 @@ export class JedDb {
         'SELECT table_name, name, type, not_null, pk_ordinal FROM jed_columns ORDER BY table_name, ordinal'
       );
       const indexes: { table: string; name: string; columns: string[]; unique: boolean }[] = [];
-      const indexRows = await this.session.query(
+      const indexRows = await this.session.queryValues(
         'SELECT table_name, name, columns, is_unique FROM jed_indexes ORDER BY table_name, name'
       );
       try {
@@ -240,11 +240,11 @@ export class JedDb {
   }
 
   async commit(): Promise<void> {
-    await displayed(() => this.session.execute('COMMIT'));
+    await displayed(() => this.session.run('COMMIT'));
   }
 
   async rollback(): Promise<void> {
-    await displayed(() => this.session.execute('ROLLBACK'));
+    await displayed(() => this.session.run('ROLLBACK'));
   }
 
   async close(): Promise<void> {
@@ -259,7 +259,7 @@ export class JedDb {
 }
 
 async function wrap(
-  database: AsyncDatabase,
+  database: Database,
   mode: DbMode,
   settings: Settings,
   name?: string

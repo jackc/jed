@@ -53,7 +53,7 @@ test("the jsonb decoder rejects an over-deep body XX001 before recursing, in bot
         decode,
         (e: unknown) =>
           e instanceof EngineError &&
-          e.code() === "XX001" &&
+          e.code === "XX001" &&
           e.message === "XX001: jsonb nesting depth exceeds the maximum of 256",
         `depth ${depth}, ${mode} mode`,
       );

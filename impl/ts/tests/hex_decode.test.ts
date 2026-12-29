@@ -41,7 +41,7 @@ test("hex string decoding preserves the byte kernel for arbitrary host UTF-16", 
           () => decodeText(input, "hex"),
           (error: unknown) =>
             error instanceof EngineError &&
-            error.code() === "22023" &&
+            error.code === "22023" &&
             error.message === `22023: ${expected.error}`,
           JSON.stringify(input),
         );

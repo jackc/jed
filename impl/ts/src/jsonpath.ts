@@ -1681,7 +1681,7 @@ export function evalPathSilent(
 // isSoft is a SQL/JSON (class 22) error: the kind silent mode and filter operands suppress. A cost,
 // budget, or cancellation error is never suppressed (§7).
 function isSoft(e: unknown): boolean {
-  return e instanceof EngineError && e.code().startsWith("22");
+  return e instanceof EngineError && e.code.startsWith("22");
 }
 
 function evalItems(path: JsonPath, ctx: JsonNode, opts: EvalOpts, m: Meter, out: Item[]): void {

@@ -146,7 +146,7 @@ test("sort-key exhaustion is 54000", () => {
       added++;
     } catch (e) {
       assert.ok(e instanceof EngineError);
-      assert.equal(e.code(), "54000");
+      assert.equal(e.code, "54000");
       break;
     }
     assert.ok(added < 5000, "the sort key never ran out");
@@ -169,7 +169,7 @@ test("repeated insertion keeps keys ordered until the bound", () => {
       n++;
     } catch (e) {
       assert.ok(e instanceof EngineError);
-      assert.equal(e.code(), "54000");
+      assert.equal(e.code, "54000");
       break;
     }
   }

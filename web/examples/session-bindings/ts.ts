@@ -1,7 +1,7 @@
 // Run this file in Node. The database worker loads it again to call configure.
 import { isMainThread } from 'node:worker_threads';
 import { openDatabase } from 'jed-ts';
-import { intValue, nullValue, SessionKey, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { intValue, nullValue, SessionKey, type EnvironmentBuilder } from 'jed-ts/extension';
 
 const project = 'com.example/project';
 const days = 'com.example/retention-days';

@@ -8,7 +8,7 @@ import { EngineError, engineError } from "../src/errors.ts";
 import { lex } from "../src/lexer.ts";
 
 function canceled(error: unknown): boolean {
-  return error instanceof EngineError && error.code() === "57014";
+  return error instanceof EngineError && error.code === "57014";
 }
 
 test("cancellation scopes preserve costs, cover scratch meters, and restore after exceptions", () => {
@@ -157,7 +157,7 @@ test("commit storage failure wins over an abort after persistence began", () => 
         () => aborted,
         () => engine.execute("INSERT INTO t VALUES (1)"),
       ),
-    (error) => error instanceof EngineError && error.code() === "08006",
+    (error) => error instanceof EngineError && error.code === "08006",
   );
   engine.persistHook = null;
   const result = engine.executeStmt(engine.parse("SELECT n FROM t"));

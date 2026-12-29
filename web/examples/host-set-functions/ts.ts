@@ -6,7 +6,7 @@ import {
   type EnvironmentBuilder,
   type HostRows,
   type Value
-} from 'jed-ts/browser/worker';
+} from 'jed-ts/extension';
 
 const intOf = (v: Value): bigint => (v.kind === 'int' ? v.int : 0n);
 

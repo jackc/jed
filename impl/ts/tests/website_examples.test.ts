@@ -246,7 +246,7 @@ try {
   assert.deepEqual(await db.all("SELECT id FROM team_route WHERE gateway = '10.1.0.1'::inet"), [{ id: 2n }]);
   assert.deepEqual(await db.all("SELECT id FROM team_route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"), [{ id: 2n }]);
   assert.deepEqual(await db.all("SELECT id FROM team_route WHERE masklen(net) = 24"), [{ id: 3n }]);
-  const routes = await db.all("SELECT net, gateway FROM team_route WHERE net >>= $1 ORDER BY masklen(net) DESC", "10.1.2.77");
+  const routes = await db.all("SELECT net, gateway FROM team_route WHERE net >>= $1 ORDER BY masklen(net) DESC", ["10.1.2.77"]);
   assert.deepEqual(routes.map((r) => \`\${r.net} via \${r.gateway}\`), [
     "10.1.2.0/24 via 10.1.2.1", "10.1.0.0/16 via 10.1.0.1", "10.0.0.0/8 via 10.0.0.1", "0.0.0.0/0 via 192.168.0.1",
   ]);
@@ -262,11 +262,11 @@ import { createMemoryDatabase, EngineError, hostBoolValue, hostIntValue, render 
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE issue_price (issue_id i64 REFERENCES issues(id), sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)");
-  await db.execute("CREATE INDEX price_amount ON issue_price (amount)");
-  await db.execute("INSERT INTO issue_price VALUES (1, 'triage', '$4.50', 'yes'), (2, 'review', '$12.00', 'yes'), (3, 'test', $1, $2)",
+  await db.run("CREATE TABLE issue_price (issue_id i64 REFERENCES issues(id), sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)");
+  await db.run("CREATE INDEX price_amount ON issue_price (amount)");
+  await db.run("INSERT INTO issue_price VALUES (1, 'triage', '$4.50', 'yes'), (2, 'review', '$12.00', 'yes'), (3, 'test', $1, $2)",
     [hostIntValue("cents", 375n), hostBoolValue("yesno", false)]);
-  const rows = await db.query("SELECT sku, amount, taxed FROM issue_price WHERE amount < '$10.00' ORDER BY amount");
+  const rows = await db.queryValues("SELECT sku, amount, taxed FROM issue_price WHERE amount < '$10.00' ORDER BY amount");
   const got = [];
   for await (const [sku, amount, taxed] of rows) {
     const n = amount.kind === "host" ? amount.int : undefined;
@@ -274,12 +274,12 @@ try {
     got.push(\`\${render(sku)} \${render(amount)} (\${n}) \${render(taxed)} (\${b})\`);
   }
   assert.deepEqual(got, ["test $3.75 (375) no (false)", "triage $4.50 (450) yes (true)"]);
-  await assert.rejects(db.query("SELECT count(*) FROM issue_price WHERE taxed"),
-    (e) => e instanceof EngineError && e.code() === "42804");
+  await assert.rejects(db.queryValues("SELECT count(*) FROM issue_price WHERE taxed"),
+    (e) => e instanceof EngineError && e.code === "42804");
   const { n } = await db.get("SELECT count(*) AS n FROM issue_price WHERE taxed = 'yes'");
   assert.equal(n, 2n);
-  await assert.rejects(db.execute("INSERT INTO issue_price VALUES (4, 'audit', '$1.00', 'maybe')"),
-    (e) => e instanceof EngineError && e.code() === "22P02");
+  await assert.rejects(db.run("INSERT INTO issue_price VALUES (4, 'audit', '$1.00', 'maybe')"),
+    (e) => e instanceof EngineError && e.code === "22P02");
   console.log("host type classes verified");
 } finally {
   await db.close();
@@ -292,12 +292,12 @@ import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE person_email (id i64 PRIMARY KEY REFERENCES people(id), address email UNIQUE)");
-  await db.execute("INSERT INTO person_email VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')");
-  await assert.rejects(db.execute("INSERT INTO person_email VALUES (3, 'ada@example.COM')"),
-    (e) => e instanceof EngineError && e.code() === "23505");
-  await assert.rejects(db.execute("INSERT INTO person_email VALUES (4, 'nobody')"),
-    (e) => e instanceof EngineError && e.code() === "22P02");
+  await db.run("CREATE TABLE person_email (id i64 PRIMARY KEY REFERENCES people(id), address email UNIQUE)");
+  await db.run("INSERT INTO person_email VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')");
+  await assert.rejects(db.run("INSERT INTO person_email VALUES (3, 'ada@example.COM')"),
+    (e) => e instanceof EngineError && e.code === "23505");
+  await assert.rejects(db.run("INSERT INTO person_email VALUES (4, 'nobody')"),
+    (e) => e instanceof EngineError && e.code === "22P02");
   const rows = await db.all("SELECT id, address FROM person_email WHERE address = 'ADA@EXAMPLE.COM'");
   assert.deepEqual(rows.map((r) => \`\${r.id} \${r.address}\`), ["1 Ada@Example.com"]);
   console.log("host type keys verified");
@@ -312,10 +312,10 @@ import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE project_page (id i64 PRIMARY KEY REFERENCES projects(id), slug slug, title text NOT NULL)");
-  await db.execute("INSERT INTO project_page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')");
-  await assert.rejects(db.execute("INSERT INTO project_page VALUES (3, 'Not A Slug', 'x')"),
-    (e) => e instanceof EngineError && e.code() === "22P02");
+  await db.run("CREATE TABLE project_page (id i64 PRIMARY KEY REFERENCES projects(id), slug slug, title text NOT NULL)");
+  await db.run("INSERT INTO project_page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')");
+  await assert.rejects(db.run("INSERT INTO project_page VALUES (3, 'Not A Slug', 'x')"),
+    (e) => e instanceof EngineError && e.code === "22P02");
   const rows = await db.all("SELECT COALESCE(slug, title) AS name, length(slug) AS n FROM project_page ORDER BY id");
   assert.deepEqual(rows.map((r) => \`\${r.name} \${r.n}\`), ["getting-started 15", "Drafts null"]);
   console.log("host type categories verified");
@@ -330,15 +330,15 @@ import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])");
-  await db.execute("INSERT INTO issue_tags VALUES (1, '{sql,embedded}')");
-  await assert.rejects(db.execute("INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')"),
-    (e) => e instanceof EngineError && e.code() === "22001");
+  await db.run("CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])");
+  await db.run("INSERT INTO issue_tags VALUES (1, '{sql,embedded}')");
+  await assert.rejects(db.run("INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')"),
+    (e) => e instanceof EngineError && e.code === "22001");
   const r = await db.get(\`SELECT 'a-much-too-long-tag'::tag(6) AS cut, octets(pair,1,quad) 'abcdefgh'::text AS prefix,
     (SELECT type FROM jed_columns WHERE table_name = 'issue_tags' AND name = 'tags') AS type\`);
   assert.equal(\`\${r.cut} \${r.type}\`, "a-much tag(12)[]");
   assert.equal(r.prefix, "\\\\x61626364656667");
-  await db.execute("CREATE TABLE packet (header octets(pair,1,quad))");
+  await db.run("CREATE TABLE packet (header octets(pair,1,quad))");
   const col = await db.get("SELECT type FROM jed_columns WHERE table_name = 'packet' AND name = 'header'");
   assert.equal(col.type, "octets(7)");
   console.log("host type typmods verified");
@@ -353,14 +353,14 @@ import { createMemoryDatabase, EngineError, hostFloat, hostFloatValue, render } 
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE issue_conditions (issue_id i64 REFERENCES issues(id), temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))");
-  await db.execute("CREATE INDEX reading_price ON issue_conditions (price)");
-  await db.execute("INSERT INTO issue_conditions VALUES (1, '21.5C', '19.994', '1 hour 2.37 seconds'), (2, '-40', '3', '90 seconds')");
-  const rows = await db.query("SELECT temp, price, took FROM issue_conditions WHERE temp > $1 ORDER BY temp",
+  await db.run("CREATE TABLE issue_conditions (issue_id i64 REFERENCES issues(id), temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))");
+  await db.run("CREATE INDEX reading_price ON issue_conditions (price)");
+  await db.run("INSERT INTO issue_conditions VALUES (1, '21.5C', '19.994', '1 hour 2.37 seconds'), (2, '-40', '3', '90 seconds')");
+  const rows = await db.queryValues("SELECT temp, price, took FROM issue_conditions WHERE temp > $1 ORDER BY temp",
     [hostFloatValue("celsius", -50)]);
   for await (const [temp, price, took] of rows) console.log(hostFloat(temp), render(price), render(took));
-  await assert.rejects(db.query("SELECT temp + temp FROM issue_conditions"),
-    (e) => e instanceof EngineError && e.code() === "42883");
+  await assert.rejects(db.queryValues("SELECT temp + temp FROM issue_conditions"),
+    (e) => e instanceof EngineError && e.code === "42883");
   console.log("host class lanes verified");
 } finally {
   await db.close();
@@ -373,8 +373,8 @@ import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE issue_reminder (id i64 PRIMARY KEY REFERENCES issues(id), every ticks(60))");
-  await db.execute("INSERT INTO issue_reminder VALUES (1, '5'), (2, '125'::ticks)");
+  await db.run("CREATE TABLE issue_reminder (id i64 PRIMARY KEY REFERENCES issues(id), every ticks(60))");
+  await db.run("INSERT INTO issue_reminder VALUES (1, '5'), (2, '125'::ticks)");
   for (const r of await db.all("SELECT every::text AS every FROM issue_reminder ORDER BY id")) console.log(r.every);
   const session = await db.session();
   const stmt = await session.prepare("SELECT '0 local'::stamp::text AS at");
@@ -384,9 +384,9 @@ try {
   }
   await stmt.close();
   await session.close();
-  await db.execute("CREATE TABLE ev (id i64 PRIMARY KEY REFERENCES issues(id), at stamp, t text)");
-  await assert.rejects(db.execute("CREATE INDEX ev_t ON ev ((t::stamp))"),
-    (e) => e instanceof EngineError && e.code() === "42P17");
+  await db.run("CREATE TABLE ev (id i64 PRIMARY KEY REFERENCES issues(id), at stamp, t text)");
+  await assert.rejects(db.run("CREATE INDEX ev_t ON ev ((t::stamp))"),
+    (e) => e instanceof EngineError && e.code === "42P17");
   console.log("host input forms verified");
 } finally {
   await db.close();
@@ -395,18 +395,19 @@ try {
                       : topic === "host-engine-kernels"
                         ? `import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { createMemoryDatabase, EngineError, engineKernels } from "jed-ts";
+import { createMemoryDatabase, EngineError } from "jed-ts";
+import {engineKernels} from "jed-ts/extension";
 const add = engineKernels().find((k) => k.name === "int64_add");
 assert.deepEqual([add.args[0].classes, add.args[0].types, add.cost], [["int16", "int32", "int64"], ["i16", "i32", "i64"], 1n]);
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price money, tax money)");
-  await db.execute("INSERT INTO issue_expense VALUES (1, 'review', '$12.50', '$1.00'), (2, 'scan', '$1.50', NULL)");
+  await db.run("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price money, tax money)");
+  await db.run("INSERT INTO issue_expense VALUES (1, 'review', '$12.50', '$1.00'), (2, 'scan', '$1.50', NULL)");
   const rows = await db.all("SELECT shout(item) AS item, price + tax AS total FROM issue_expense ORDER BY id");
   assert.deepEqual(rows.map((r) => \`\${r.item} \${r.total}\`), ["REVIEW $13.50", "SCAN null"]);
   await assert.rejects(db.get("SELECT money_add('$92233720368547758.07', '$0.01')"),
-    (e) => e instanceof EngineError && e.code() === "22003" && e.message.includes("type money"));
+    (e) => e instanceof EngineError && e.code === "22003" && e.message.includes("type money"));
   console.log("host engine kernels verified");
 } finally {
   await db.close();
@@ -497,9 +498,9 @@ try {
   assert.deepEqual(await db.get("SELECT discount(1250, 15) AS sale, with_tax(1250) AS taxed, discount(NULL::i64, 15) AS missing"),
     { sale: 1063n, taxed: 1350n, missing: null });
   assert.deepEqual(await db.get("SELECT shout('review') AS item"), { item: "REVIEW" });
-  await db.execute("CREATE TABLE issue_service (id i64 PRIMARY KEY REFERENCES issues(id), price_cents i64)");
-  await db.execute("INSERT INTO issue_service VALUES (1, 1250), (2, 400)");
-  await db.execute("CREATE INDEX sale_price ON issue_service (discount(price_cents, 10))");
+  await db.run("CREATE TABLE issue_service (id i64 PRIMARY KEY REFERENCES issues(id), price_cents i64)");
+  await db.run("INSERT INTO issue_service VALUES (1, 1250), (2, 400)");
+  await db.run("CREATE INDEX sale_price ON issue_service (discount(price_cents, 10))");
   assert.deepEqual(await db.get("SELECT id FROM issue_service WHERE discount(price_cents, 10) = 360"), { id: 2n });
   console.log("host functions verified");
 } finally {
@@ -513,13 +514,13 @@ import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price_cents i64, qty i32)");
-  await db.execute("INSERT INTO issue_expense VALUES (1, 'review', 1250, 2), (2, 'audit', 400, 5), (3, 'scan', 150, NULL)");
+  await db.run("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price_cents i64, qty i32)");
+  await db.run("INSERT INTO issue_expense VALUES (1, 'review', 1250, 2), (2, 'audit', 400, 5), (3, 'scan', 150, NULL)");
   assert.deepEqual(await db.all("SELECT shout(item) AS item, line_total(price_cents, qty) AS total FROM issue_expense ORDER BY id"), [
     { item: "REVIEW", total: 2500n }, { item: "AUDIT", total: 2000n }, { item: "SCAN", total: null },
   ]);
   await assert.rejects(db.get("SELECT line_total(9223372036854775807, 2)"),
-    (e) => e instanceof EngineError && e.code() === "22003");
+    (e) => e instanceof EngineError && e.code === "22003");
   console.log("host function lanes verified");
 } finally {
   await db.close();
@@ -548,8 +549,8 @@ import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   await db.executeScript(readFileSync("issue-tracker.sql", "utf8"));
-  await db.execute("CREATE TABLE issue_estimate (id i64 PRIMARY KEY REFERENCES issues(id), v i64)");
-  await db.execute("INSERT INTO issue_estimate VALUES (1, 5), (2, NULL), (3, 7), (4, 1)");
+  await db.run("CREATE TABLE issue_estimate (id i64 PRIMARY KEY REFERENCES issues(id), v i64)");
+  await db.run("INSERT INTO issue_estimate VALUES (1, 5), (2, NULL), (3, 7), (4, 1)");
   const rows = await db.all("SELECT id, msum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s, missing(v) OVER () AS m, rows(*) OVER () AS n FROM issue_estimate ORDER BY id");
   for (const r of rows) console.log(\`\${r.id} \${r.s} \${r.m} \${r.n}\`);
   assert.deepEqual(rows.map((r) => r.s), [5n, 5n, 7n, 8n]);

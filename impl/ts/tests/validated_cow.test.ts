@@ -19,7 +19,7 @@ test("complete manifest with self-freeing dependencies is corrupt", () => {
   );
   assert.throws(
     () => loadEngine(image),
-    (error: unknown) => error instanceof EngineError && error.code() === "XX001",
+    (error: unknown) => error instanceof EngineError && error.code === "XX001",
   );
 });
 
@@ -317,7 +317,7 @@ test("serialization errors leave local and recovered writers usable without stor
     const long = "x".repeat(70_000);
     assert.throws(
       () => execute(db, `CREATE TABLE wide (c text CHECK (c <> '${long}'))`),
-      (error: unknown) => error instanceof EngineError && error.code() === "0A000",
+      (error: unknown) => error instanceof EngineError && error.code === "0A000",
     );
     assert.deepEqual(store.events, []);
     assert.deepEqual(store.image(), before);

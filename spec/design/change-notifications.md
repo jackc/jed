@@ -1,7 +1,6 @@
 # Change notifications — design
 
-> Status: ✅ landed in Rust, Go and the TS synchronous core. The TS async runtime does not expose it
-> yet (§8).
+> Status: ✅ landed in Rust, Go and TypeScript.
 
 A host that caches query results, or mirrors a table into a UI, needs to know when the database
 changed. jed gives it two things, both on the `Database` handle ([api.md](api.md) §1):
@@ -16,6 +15,8 @@ Both cover commits made by other processes through the page service
 ([page-service.md](page-service.md)) as well as this handle's own. Neither is SQL: PostgreSQL's
 `LISTEN`/`NOTIFY` is a server feature with no counterpart in an embedded library, and an untrusted SQL
 session must not be able to observe or schedule host code ([session.md](session.md)).
+
+The [TS async runtime](ts-api.md#7-implementation-details) forwards commit events to the application thread and exposes `dataVersion` as a worker request.
 
 ## 1. `data_version`
 
@@ -240,5 +241,3 @@ process's events under faults (simulation-testing.md §8.3).
 - **Watching attached databases.** An attachment served by another process is still reported by
   observation (§2.2). Watching it means its inner connection forwards notices to the handle's
   notifier under the attachment's name, and re-watches when it reconnects.
-- The TS async runtime ([ts-runtime.md](ts-runtime.md)): `dataVersion` as a worker request, and
-  events forwarded from the worker to a main-thread hook.

@@ -580,7 +580,7 @@ test("the storage precheck ignores the deadline", () => {
           s.commit();
         } catch (e) {
           if (!(e instanceof EngineError)) throw e;
-          code = e.code();
+          code = e.code;
         } finally {
           s.close();
         }

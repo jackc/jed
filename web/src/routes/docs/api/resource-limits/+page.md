@@ -152,7 +152,7 @@ and, without `ORDER BY` or `LIMIT`, a select list that computes a value and call
 A cursor keeps its statement's budget until it closes.
 
 TypeScript's public async `all()` gathers its result objects on the application thread. That
-collection has a separate `runtime.maxResultBytes` limit (default **2 MiB**) and rejects oversized
+collection has a separate `runtime.maxCollectBytes` limit (default **64 MiB**) and rejects oversized
 results with `TransportError` code `RESULT_TOO_LARGE`. The session's `maxQueryMemoryBytes` still
 bounds query execution inside the worker. Use `query()` with async iteration to consume bounded
 batches instead of collecting the whole result; values your application keeps after iteration
@@ -188,7 +188,7 @@ A commit that would grow the database past the limit fails with **`54P06`** and 
 commit that only deletes rows or drops objects always succeeds, so a full database can always be
 cleaned up. The Rust `storage_bytes(name)`, Go `StorageBytes(name)`, and TypeScript
 `await db.storageBytes(name)` gauges report the committed bytes the limit checks, excluding pending
-writes. TypeScript accepts and returns `bigint` bytes. The measure depends on where the database lives.
+writes. TypeScript accepts safe integer numbers or `bigint` limits and returns `bigint` bytes. The measure depends on where the database lives.
 
 **In-memory databases** count their pages: the page high-water times the page size. Each commit
 frees the pages it replaces, and the next commit reuses them. A commit writes its new pages before

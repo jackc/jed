@@ -1,6 +1,6 @@
 // slug-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { EngineError, textValue, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { EngineError, textValue, type EnvironmentBuilder } from 'jed-ts/extension';
 
 const utf8 = new TextEncoder();
 const text = new TextDecoder();
@@ -47,8 +47,8 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./slug-extension.ts', import.meta.url).href
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
-// await db.execute('CREATE TABLE project_page (id i64 PRIMARY KEY REFERENCES projects(id), slug slug, title text NOT NULL)');
-// await db.execute("INSERT INTO project_page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')");
+// await db.run('CREATE TABLE project_page (id i64 PRIMARY KEY REFERENCES projects(id), slug slug, title text NOT NULL)');
+// await db.run("INSERT INTO project_page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')");
 //
 // // COALESCE(slug, title) is text: slug is not its category's preferred type and casts implicitly
 // // to text, as varchar does in PostgreSQL. length(slug) reads the slug through the same cast.

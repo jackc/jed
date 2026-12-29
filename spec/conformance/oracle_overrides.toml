@@ -1,3 +1,5 @@
+# Host-only divergence (no SQL record): the TS worker defaults lockTimeoutMs to 5000
+# to bound accidental self-waits. PostgreSQL and the core default to 0. See ts-api.md D3.
 # Oracle-import override sidecar (CLAUDE.md §1/§7/§8; scripts/oracle_import.rb).
 #
 # PostgreSQL is jed's behavioral DEFAULT, not a compatibility target: jed deliberately diverges

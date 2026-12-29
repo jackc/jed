@@ -65,7 +65,7 @@ function run(s: Session, sql: string): string {
     if (o.kind !== "query") throw new Error(`expected a query result for ${sql}`);
     return `rows ${JSON.stringify(o.rows.map((r) => r.map(show)))} cost ${o.cost}`;
   } catch (e) {
-    if (e instanceof EngineError) return `error ${e.code()}`;
+    if (e instanceof EngineError) return `error ${e.code}`;
     throw e;
   }
 }
@@ -184,7 +184,7 @@ test("a host aggregate's argument may be a family slot", () => {
     });
   }
   assert.equal(
-    errOf(() => b.registerAggregate(ka("bad", ["family:float"], "decimal", "integer_avg"))).code(),
+    errOf(() => b.registerAggregate(ka("bad", ["family:float"], "decimal", "integer_avg"))).code,
     "22023",
   );
   const s = createMemoryDatabase({ environment: b.build() }).session();
@@ -235,7 +235,7 @@ test("an aggregate naming an engine kernel: the registration's errors", () => {
   ];
   for (const [spec, code, msg] of cases) {
     const err = errOf(() => kernelTypesBuilder().registerAggregate(spec));
-    assert.equal(err.code(), code, `${spec.engineKernel}: ${err.message}`);
+    assert.equal(err.code, code, `${spec.engineKernel}: ${err.message}`);
     assert.ok(
       err.message.includes(msg),
       `${spec.engineKernel}: message ${err.message} lacks ${msg}`,
@@ -250,7 +250,7 @@ test("an aggregate naming an engine kernel: the registration's errors", () => {
         result: "i64",
         step: (_ctx, st) => st,
       }),
-    ).code(),
+    ).code,
     "22023",
   );
   // A function, a cast or a function definition naming an aggregate kernel.
@@ -263,7 +263,7 @@ test("an aggregate naming an engine kernel: the registration's errors", () => {
         result: "i64",
         engineKernel: "int32_sum",
       }),
-    ).code(),
+    ).code,
     "22023",
   );
   assert.equal(
@@ -274,14 +274,13 @@ test("an aggregate naming an engine kernel: the registration's errors", () => {
         engineKernel: "int64_sum",
         context: "explicit",
       }),
-    ).code(),
+    ).code,
     "22023",
   );
   const s = createMemoryDatabase().session();
   assert.equal(
-    errOf(() =>
-      s.execute("CREATE FUNCTION f(i32) RETURNS i64 LANGUAGE internal AS 'int32_sum'"),
-    ).code(),
+    errOf(() => s.execute("CREATE FUNCTION f(i32) RETURNS i64 LANGUAGE internal AS 'int32_sum'"))
+      .code,
     "42883",
   );
 });
@@ -323,8 +322,8 @@ test("CREATE AGGREGATE naming a kernel matches the registration", () => {
   for (const [sql, spec, code] of cases) {
     const apiErr = errOf(() => kernelTypesBuilder().registerAggregate(spec));
     const sqlErr = errOf(() => s.execute(sql));
-    assert.equal(apiErr.code(), code, `${sql}: ${apiErr.message}`);
-    assert.equal(sqlErr.code(), code, `${sql}: ${sqlErr.message}`);
+    assert.equal(apiErr.code, code, `${sql}: ${apiErr.message}`);
+    assert.equal(sqlErr.code, code, `${sql}: ${sqlErr.message}`);
     assert.equal(sqlErr.message, apiErr.message.replace("host aggregate a", "aggregate a"), sql);
   }
   // The registration and the definition compute the same aggregate over a host type of the kernel's

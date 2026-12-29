@@ -314,11 +314,7 @@ test("cancellation after an awaited overflow page prevents later page reads", as
   if (value.kind !== "unfetched") throw new Error("expected deferred fixture");
   await assert.rejects(
     runAsync(resolveUnfetchedSelfSteps(value.ref), { check: () => canceled }),
-    (error: unknown) =>
-      error instanceof Error &&
-      "code" in error &&
-      typeof error.code === "function" &&
-      error.code() === "57014",
+    (error: unknown) => error instanceof Error && "code" in error && error.code === "57014",
   );
   assert.deepEqual(reads, [7]);
 });

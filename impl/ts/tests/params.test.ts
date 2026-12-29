@@ -21,7 +21,7 @@ function paramErrCode(db: Handle, sql: string, params: Value[]): string {
   try {
     db.execute(sql, params);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error(`expected an EngineError for ${sql}`);

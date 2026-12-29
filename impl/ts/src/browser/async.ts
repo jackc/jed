@@ -1,66 +1,46 @@
 // Browser adapter for the shared async runtime. SQL executes in a dedicated worker;
 // the application thread only admits requests and consumes bounded typed batches.
-import { acquireWorker, AsyncDatabase, RuntimeConnection } from "../async/client.ts";
+import { acquireWorker, Database, RuntimeConnection } from "../async/client.ts";
 import { TransportError } from "../async/errors.ts";
-import { runtimeLimits, type RuntimeLimits, type RuntimeTransport } from "../async/protocol.ts";
+import { runtimeLimits, type RuntimeOptions, type RuntimeTransport } from "../async/protocol.ts";
 
-export {
-  AsyncDatabase as Database,
-  AsyncDatabase,
-  AsyncPreparedStatement,
-  AsyncRows,
-  AsyncSession,
-  AsyncTransaction,
-} from "../async/client.ts";
-export type { OperationOptions, SessionSettings } from "../async/client.ts";
-export type { BackupForm } from "../shared.ts";
-export type { CommitDurability } from "../snapshot.ts";
-export type { RuntimeLimits } from "../async/protocol.ts";
-export { TransportError } from "../async/errors.ts";
-export { EngineError } from "../errors.ts";
-export { Decimal } from "../decimal.ts";
-export * from "../value.ts";
-export type { JsParam, Row, RunResult } from "../ergonomic.ts";
-export type { Argon2Params, Credential } from "../crypto.ts";
-export { IntegrityKind, IntegritySkipReason } from "../integrity_kinds.ts";
-export type {
-  IntegrityCheckOptions,
-  IntegrityFinding,
-  IntegrityKindName,
-  IntegrityLevel,
-  IntegrityReport,
-  IntegritySkip,
-  IntegritySkipReasonName,
-} from "../integrity.ts";
+export * from "../async/public.ts";
+import { normalizeLimits } from "../async/options.ts";
 import type { Argon2Params, Credential } from "../crypto.ts";
-export type { SessionBinding, SessionOptions } from "../async/client.ts";
-export { PrivilegeSet } from "../privileges.ts";
-export { splitStatements } from "../split.ts";
-export { DEFAULT_FLUSH_INTERVAL_MS } from "../idle_flush.ts";
 
 /** The worker host settings every browser constructor takes. */
 export type BrowserHostOptions = {
+  /** Default writer wait in milliseconds, 5000 when omitted. Zero disables the timeout. */
+  lockTimeoutMs?: number | bigint;
+  /** Select the TypeScript execution worker. */
   backend?: "typescript";
+  /** Unicode bundle to load in the worker. */
   unicodeData?: Uint8Array;
+  /** Time zone bundle to load in the worker. */
   timeZoneData?: Uint8Array;
-  runtime?: Partial<RuntimeLimits>;
+  /** Worker admission, result and handle limits. */
+  runtime?: RuntimeOptions;
   /** Creates a fresh dedicated worker running startDatabaseWorker. Jed owns its lifetime. */
   workerFactory?: () => Worker;
 };
 
 /** The handle settings of an OPFS open (and of a create, which takes every one but readOnly). */
 export type BrowserOpenOptions = BrowserHostOptions & {
+  /** Open for reading only. */
   readOnly?: boolean;
-  cacheBytes?: number;
+  /** Page cache budget in bytes. */
+  cacheBytes?: number | bigint;
   /** The default work-memory budget of every session on the handle; 0 or unset ⇒ 256 MiB. */
-  workMem?: number;
+  workMem?: number | bigint;
+  /** Commit durability mode. Defaults to on. */
   synchronous?: "on" | "off";
   /**
    * How long a synchronous "off" batch may stay pending, in milliseconds, before it is flushed
    * (spec/design/validated-cow.md §4.1). 0 turns the time-based flush off; default 1000.
    */
-  flushIntervalMs?: number;
-  maxStorageBytes?: bigint;
+  flushIntervalMs?: number | bigint;
+  /** Committed storage ceiling in bytes. Non-positive means unlimited. */
+  maxStorageBytes?: number | bigint;
   /**
    * Creates or opens the file encrypted (a passphrase or a 32-byte key; spec/fileformat/encrypted.md).
    * Pages are sealed and opened through WebCrypto in the worker. Needs a pageSize of at least 1024.
@@ -73,6 +53,7 @@ export type BrowserOpenOptions = BrowserHostOptions & {
  * settings. readOnly is 22023 on a create.
  */
 export type BrowserCreateOptions = BrowserOpenOptions & {
+  /** Page size in bytes for a new database. */
   pageSize?: number;
   /** Argon2id parameters a passphrase credential is stretched with at create. */
   kdf?: Argon2Params;
@@ -80,11 +61,13 @@ export type BrowserCreateOptions = BrowserOpenOptions & {
 
 /** A new in-memory database's settings (spec/design/api.md §2.1). */
 export type BrowserMemoryOptions = BrowserHostOptions & {
+  /** Page size in bytes for a new database. */
   pageSize?: number;
-  maxStorageBytes?: bigint;
+  /** Committed storage ceiling in bytes. Non-positive means unlimited. */
+  maxStorageBytes?: number | bigint;
 };
 
-export type BrowserDeserializeOptions = BrowserHostOptions & { maxStorageBytes?: bigint };
+export type BrowserDeserializeOptions = BrowserHostOptions & { maxStorageBytes?: number | bigint };
 
 // A worker cannot serve two connections or be restarted after a database closes.
 // Weak ownership tracking does not retain workers after application references disappear.
@@ -120,7 +103,7 @@ async function connect(
     | (BrowserCreateOptions & { path: string })
     | (BrowserOpenOptions & { path: string })
     | (BrowserDeserializeOptions & { image: Uint8Array }),
-): Promise<AsyncDatabase> {
+): Promise<Database> {
   if (options.backend !== undefined && options.backend !== "typescript") {
     throw new TransportError("UNSUPPORTED", "this package provides the typescript backend");
   }
@@ -168,8 +151,12 @@ async function connect(
   }
   try {
     const { runtime: _runtime, workerFactory: _workerFactory, ...settings } = options;
-    await connection.call("open", { mode, options: settings, limits: connection.limits });
-    return new AsyncDatabase(connection);
+    await connection.call("open", {
+      mode,
+      options: normalizeLimits(settings),
+      limits: connection.limits,
+    });
+    return new Database(connection);
   } catch (error) {
     try {
       await connection.close();
@@ -187,20 +174,17 @@ async function connect(
 export function createDatabase(
   path: string,
   options: BrowserCreateOptions = {},
-): Promise<AsyncDatabase> {
+): Promise<Database> {
   return connect("create", { ...options, path });
 }
 
 /** Create a new worker-owned in-memory database (spec/design/api.md §2.1). */
-export function createMemoryDatabase(options: BrowserMemoryOptions = {}): Promise<AsyncDatabase> {
+export function createMemoryDatabase(options: BrowserMemoryOptions = {}): Promise<Database> {
   return connect("memory", options);
 }
 
 /** Open an existing OPFS file. A handle owns its exclusive access until close resolves. */
-export function openDatabase(
-  path: string,
-  options: BrowserOpenOptions = {},
-): Promise<AsyncDatabase> {
+export function openDatabase(path: string, options: BrowserOpenOptions = {}): Promise<Database> {
   return connect("open", { ...options, path });
 }
 
@@ -213,9 +197,6 @@ export function openDatabase(
 export function deserializeDatabase(
   image: Uint8Array,
   options: BrowserDeserializeOptions = {},
-): Promise<AsyncDatabase> {
+): Promise<Database> {
   return connect("deserialize", { ...options, image });
 }
-
-export type { ExecutionPath, ExecutionStats } from "../api.ts";
-export type { PlanNode } from "../executor.ts";

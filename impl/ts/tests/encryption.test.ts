@@ -102,7 +102,7 @@ function tryRows(db: Database, sql: string): Value[][] | string {
   try {
     return rows(db, sql);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
 }
@@ -114,7 +114,7 @@ function tryOpenRows(path: string, sql: string): Value[][] | string {
   try {
     db = open(path, KEY);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   try {
@@ -247,7 +247,7 @@ test("a passphrase unlocks and the credential reaches no error message", () => {
     assert.fail("a wrong passphrase must not open the database");
   } catch (e) {
     assert.ok(e instanceof EngineError);
-    assert.equal(e.code(), "28P01");
+    assert.equal(e.code, "28P01");
     assert.ok(!e.message.includes("wrong"), e.message);
   }
   assert.equal(
@@ -854,7 +854,7 @@ test("a rekey the target cannot store leaves the file untouched", () => {
     db.rekey("main", KEY);
   } catch (e) {
     assert.ok(e instanceof EngineError);
-    code = e.code();
+    code = e.code;
   }
   assert.ok(code !== "" && code !== "XX001", `the key must not fit the encrypted layout: ${code}`);
   assert.deepEqual(new Uint8Array(readFileSync(path)), before);

@@ -1,6 +1,6 @@
 // inet-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { arrayValue, float64Value, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { arrayValue, float64Value, type EnvironmentBuilder } from 'jed-ts/extension';
 import { INET_COMPONENT_ID, registerInet } from 'jed-ts/hostext/inet';
 
 // This illustrative distance counts mismatched bytes in the encoded addresses.
@@ -155,7 +155,7 @@ export function configure(builder: EnvironmentBuilder): void {
 // // Longest-prefix match: the routes whose network contains the address, most specific first.
 // // `net >>= $1` is a host operator; the index bounds the scan. A host value reads as its text.
 // const routes = await db.all(
-//   'SELECT net, gateway FROM team_route WHERE net >>= $1 ORDER BY masklen(net) DESC', '10.1.2.77');
+//   'SELECT net, gateway FROM team_route WHERE net >>= $1 ORDER BY masklen(net) DESC', ['10.1.2.77']);
 // for (const r of routes) console.log(`${r.net} via ${r.gateway}`);
 // // 10.1.2.0/24 via 10.1.2.1, 10.1.0.0/16 via 10.1.0.1, 10.0.0.0/8 via 10.0.0.1,
 // // 0.0.0.0/0 via 192.168.0.1

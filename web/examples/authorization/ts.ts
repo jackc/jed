@@ -1,4 +1,4 @@
-import { openDatabase, EngineError, PrivilegeSet } from 'jed-ts';
+import { openDatabase, EngineError } from 'jed-ts';
 
 const db = await openDatabase('tracker.jed');
 try {
@@ -7,15 +7,15 @@ try {
   // shares its committed state. The engine enforces the envelope at name resolution — any write or
   // schema change resolves to 42501, with no in-database role catalog.
   const untrusted = await db.session({
-    defaultPrivileges: PrivilegeSet.empty().with('select'),
+    defaultPrivileges: ['select'],
     allowDdl: false
   });
   try {
-    await untrusted.execute('SELECT title FROM issues'); // ok
+    await untrusted.run('SELECT title FROM issues'); // ok
     try {
-      await untrusted.execute('DELETE FROM issues');
+      await untrusted.run('DELETE FROM issues');
     } catch (e) {
-      if (!(e instanceof EngineError) || e.code() !== '42501') throw e;
+      if (!(e instanceof EngineError) || e.code !== '42501') throw e;
       console.log('denied'); // 42501 permission denied for table issues
     }
   } finally {

@@ -255,7 +255,7 @@ test("a registration must meet the kernel's contract (22023); an unknown kernel 
   for (const [args, result, kernel, code, message] of cases) {
     const b = kernelTypesBuilder();
     const err = errOf(() => b.registerFunction(kf("f", args, result, kernel)));
-    assert.equal(err.code(), code, `${args} → ${result}`);
+    assert.equal(err.code, code, `${args} → ${result}`);
     assert.ok(err.message.includes(message), `${err.message} should contain ${message}`);
   }
   // Each width's class contract: an int16 kernel takes an int16-class host type and i16, not i64;
@@ -266,7 +266,7 @@ test("a registration must meet the kernel's contract (22023); an unknown kernel 
   b.registerFunction(kf("m_from", ["i64", "money"], "cents", "int64_add"));
   b.registerFunction(kf("sub3", ["text", "i16", "i64"], "text", "text_substr"));
   assert.equal(
-    errOf(() => b.registerFunction(kf("s_add", ["i64", "i64"], "i64", "int16_add"))).code(),
+    errOf(() => b.registerFunction(kf("s_add", ["i64", "i64"], "i64", "int16_add"))).code,
     "22023",
   );
   // A callback and a kernel name together are not exactly one kernel.
@@ -275,7 +275,7 @@ test("a registration must meet the kernel's contract (22023); an unknown kernel 
       b.registerFunction(
         kf("both", ["money", "money"], "money", "int64_add", { kernel: (_ctx, a) => a[0]! }),
       ),
-    ).code(),
+    ).code,
     "22023",
   );
 });
@@ -292,7 +292,7 @@ test("an unoffered kernel is 0A000 wherever a registration names it", () => {
   const err = errOf(() =>
     b.registerFunction(kf("pick", ["text", "text"], "text", "text_substring_regex")),
   );
-  assert.equal(err.code(), "0A000");
+  assert.equal(err.code, "0A000");
   assert.ok(
     err.message.includes("engine kernel text_substring_regex is not offered to a registration"),
     err.message,
@@ -305,7 +305,7 @@ test("an unoffered kernel is 0A000 wherever a registration names it", () => {
         engineKernel: "text_regex_match",
         context: "explicit",
       }),
-    ).code(),
+    ).code,
     "0A000",
   );
   const s = createMemoryDatabase().session();
@@ -314,7 +314,7 @@ test("an unoffered kernel is 0A000 wherever a registration names it", () => {
       s.execute(
         "CREATE FUNCTION pick(text, text) RETURNS text LANGUAGE internal AS 'text_substring_regex'",
       ),
-    ).code(),
+    ).code,
     "0A000",
   );
   assert.equal(
@@ -322,7 +322,7 @@ test("an unoffered kernel is 0A000 wherever a registration names it", () => {
       s.execute(
         "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_root'",
       ),
-    ).code(),
+    ).code,
     "42883",
   );
 });
@@ -393,7 +393,7 @@ test("a declared fact must equal the kernel's; a different one or a cost is 2202
   for (const [spec, message] of cases) {
     const b = kernelTypesBuilder();
     const err = errOf(() => b.registerFunction(spec));
-    assert.equal(err.code(), "22023");
+    assert.equal(err.code, "22023");
     assert.ok(err.message.includes(message), `${err.message} should contain ${message}`);
   }
   // Restating the kernel's own facts is accepted, and the call is the built-in's: it folds and backs
@@ -487,7 +487,7 @@ test("overflow over a host result is the result type's own 22003; over a built-i
     ["SELECT i_add(q, q) FROM t WHERE id = 1", "value out of range for type i16"],
   ] as const) {
     const err = errOf(() => rowsOf(s, sql));
-    assert.equal(err.code(), "22003", sql);
+    assert.equal(err.code, "22003", sql);
     assert.ok(err.message.endsWith(message), `${sql}: ${err.message}, want ${message}`);
   }
   for (const [sql, want] of [
@@ -538,7 +538,7 @@ test("kernel casts: a function naming a kernel, and a kernel named directly", ()
     ["SELECT CAST(40000::i32 AS small)", "value out of range for type small"],
   ] as const) {
     const err = errOf(() => rowsOf(s, sql));
-    assert.equal(err.code(), "22003", sql);
+    assert.equal(err.code, "22003", sql);
     assert.ok(err.message.endsWith(message), `${sql}: ${err.message}, want ${message}`);
   }
   // The kernel cast's entry is no SQL-callable function.
@@ -615,7 +615,7 @@ test("registerCast's errors and their order", () => {
       "22023",
     ],
   ] as const) {
-    assert.equal(errOf(() => b.registerCast(c)).code(), want, JSON.stringify(c));
+    assert.equal(errOf(() => b.registerCast(c)).code, want, JSON.stringify(c));
   }
   // A refused kernel cast leaves no function entry behind.
   const functions = (b as unknown as { contents: { functions: unknown[] } }).contents.functions;

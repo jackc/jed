@@ -1,25 +1,19 @@
 # An idiomatic TypeScript API
 
-Status — **decided, not built** (2026-12-29). This covers the application API
-that `jed-ts` and `jed-ts/browser` export. The worker runtime ([ts-runtime.md](ts-runtime.md)), SQL
-behavior, cost and file bytes do not change. [api.md](api.md) §6 and §11 describe the API as built,
-and each delivery step updates them.
+Status — **implemented** (2026-12-29). This covers the application API
+that `jed-ts` and `jed-ts/browser` export. The [worker protocol](ts-runtime.md#10-implemented-async-host-contract) carries the additional
+operations and commit notifications. SQL behavior, cost and file bytes are unchanged.
 
 ## 1. Summary
 
-The async design is sound. A worker owns the database, results arrive through async iteration with
-backpressure, `AbortSignal` cancels, and every handle supports `await using`. The layer a caller
-touches is not yet idiomatic. It has two sets of methods with different parameter rules, no typed
-rows, error codes read by calling a method, internal names in its exports, and a package that Node
-cannot load once installed.
-
-The design is one set of methods that take native values and options, typed object rows, plain
-error properties, a small export list and a compiled package. It lands in five steps (§7). §6 records
-the four main choices.
+A worker owns the database. The application uses one set of methods with native parameters,
+object rows, and optional cancellation. `queryValues` preserves exact positional results.
+Every handle supports `await using`. Sections 2 and 3 record the original motivation and
+§4 specifies the public API.
 
 ## 2. What it looks like
 
-Today:
+Before the change:
 
 ```ts
 import { EngineError, openDatabase } from "jed-ts";
@@ -41,7 +35,7 @@ try {
 }
 ```
 
-Decided:
+Application API:
 
 ```ts
 import { EngineError, openDatabase } from "jed-ts";
@@ -64,7 +58,7 @@ try {
 }
 ```
 
-## 3. Findings
+## 3. Findings before implementation
 
 Checked on Node 24.16 with TypeScript 5.9, using runtime probes, a strict consumer program and a copy
 of the package installed under `node_modules`. The browser entry point was read, not run.
@@ -136,9 +130,9 @@ methods without `sql`.
 
 | SQL type | Read as | Bind from |
 |---|---|---|
-| integers | `bigint` | `bigint`, integer-valued `number` |
+| integers | `bigint` | `bigint`, safe integer `number` |
 | `f32`, `f64` | `number` | `number` |
-| `decimal` | `Decimal` | `Decimal`, `bigint`, integer-valued `number` |
+| `decimal` | `Decimal` | `Decimal`, `bigint`, safe integer `number` |
 | `timestamptz` | text | text, `Date` |
 | other date and time types, `uuid` | text | text |
 | `json`, `jsonb` | JavaScript value | `json(value)`, JSON text |
@@ -211,32 +205,34 @@ sets `cause` to `signal.reason`, matching how Go unwraps to the context's error.
 | D3 | How should F5 end? | **Default the async API's lock timeout to 5 seconds**, the same as `fileLockTimeoutMs`. It then fails `55P03`, with a hint about using `tx`. | Differs from PostgreSQL and the other cores, where the default waits forever. A legitimate wait over 5 seconds needs a setting. |
 | D4 | How much may `all()` collect? | **64 MiB by default**, configurable. | More application memory by default. The figure is a judgment, not a measurement. |
 
-## 7. Delivery
+## 7. Implementation details
 
-Each step passes `mise run ci` and updates [api.md](api.md), the website pages and `web/examples` in
-the same change. Backward compatibility is not a constraint yet (CLAUDE.md §10), so old forms are
-replaced rather than kept as aliases.
-
-1. **Calls, rows, errors, exports** (F6–F10, F12, F13). The largest breaking change. `.code()` has
-   366 uses in 148 files, mostly tests, and the change is mechanical. *Done when* the consumer sample
-   in §5 is a checked-in type test and the export lists are pinned.
-2. **Values** (F2–F4, F11). *Done when* every type in the §4 table has a read-and-bind-back test, and
-   the edge cases above are covered.
-3. **Transactions and options** (F5, F14–F16, F18). *Done when* a nested write fails with a hint
-   instead of hanging.
-4. **Package** (F1, F17). *Done when* CI packs the tarball, installs it, then type-checks and runs a
-   file-backed program on Node, and bundles a browser one. Publishing still waits for the native lock
-   prebuilds in [TODO.md](../../TODO.md).
-5. **Missing operations** (F19): `attach`, `detach`, `upgradeCollations`, `dataVersion` and commit
-   events.
-
-Steps 1 and 2 both change what a row contains, so they should ship in the same release. Step 4 does
-not depend on the others and can start at any time.
+- The async handle sets a default `lockTimeoutMs` of 5000 for both transient and explicit
+  sessions. Set it on open or on one session, with zero for unlimited waits. This only changes
+  the TypeScript application default. The shared engine and SQL corpus retain their defaults.
+- A transaction signal applies to begin, operations through the transaction (including prepared
+  statements and cursor fetches), and commit. Rollback and close remain available after abort.
+  Cancellation cannot interrupt application code or undo an already published commit.
+- `maxCollectBytes` bounds each `all` call. Streaming converts one row at a time within the
+  result allowance. Both paths account for expanded values. SQL arrays must be rectangular.
+  JSON numbers use a decimal comparison with the number's shortest decimal representation.
+  `Decimal.toJSON()` returns text. The explicit `json` binder writes decimals as numeric tokens.
+- `db.attach(name, {path, readOnly, ...})` without a path creates a memory attachment.
+  File attachments require the Node file host. `detach(name)`, `upgradeCollations()` and
+  `dataVersion(name)` use the existing engine operations. Await `setCommitHook(fn)` to register
+  one application callback or pass null to remove it. Ordered worker messages deliver events
+  separately from replies, so another process's commit can arrive while the handle is idle.
+  Listener return values do not delay the worker or affect a commit.
+- Development runs source directly. The package test stages an installable tarball with the
+  local lock addon. Distribution still needs native prebuilds.
 
 ## 8. Risks
 
-- **Row cost.** `query` will build an object per row where it now yields an array. Step 1 reports
-  before-and-after numbers from `bench/ts`; `queryValues` keeps the current path for hot loops.
+- **Row cost.** The Node `bench:ts_async` probe over 4,096 mixed rows on this x86-64 host
+  measured a median of 8.18 ms before and 8.56 ms after for tagged results (+4.7%, within the
+  benchmark noise threshold). Object rows took 8.54 ms. These are warm in-memory medians over
+  35 samples after 20 warmups. The probe checks the checksum, count and cost against the direct
+  core on each run.
 - **Drift from Rust and Go.** Names will differ more. [api.md](api.md) §11 already intends each core
   to follow its own language, and the conformance corpus does not cover this layer.
 - **The native Node package.** The Rust-backed prototype in `impl/node` still needs a full API

@@ -1,4 +1,4 @@
-import { openDatabase, render } from 'jed-ts';
+import { openDatabase } from 'jed-ts';
 
 const db = await openDatabase('tracker.jed');
 try {
@@ -7,13 +7,16 @@ try {
       (id, title, priority, project_id, author_id, milestone_id, status, created, updated)
     VALUES ($1, $2, $3, 1, 3, 1, 1, 20454, 20454)`;
   const args = [101, 'Fix export', 2];
-  const plan = await db.get(`EXPLAIN ${insert}`, ...args);
+  const plan = await db.get(`EXPLAIN ${insert}`, args);
   console.log(plan?.node); // Insert issues
 
-  const { changes } = await db.run(insert, ...args);
+  const { changes } = await db.run(insert, args);
   console.log(`inserted ${changes} row`);
 
-  const row = await db.get('SELECT priority FROM issues WHERE id = $1', 101);
+  const row = await db.get<{ priority: bigint }>(
+    'SELECT priority FROM issues WHERE id = $1',
+    [101]
+  );
   console.log(`priority = ${row?.priority}`);
 
   // LIMIT can stop a single-reader scan while the filter stays outside.
@@ -44,7 +47,7 @@ try {
 FROM (VALUES ($1::i64), ($2::i64)) AS requested(id)
 LEFT JOIN issues AS i ON i.id = requested.id
 WHERE i.id IS NULL`;
-  const counts = await db.get(unmatched, 101, 102);
+  const counts = await db.get(unmatched, [101, 102]);
   console.log(`missing issues = ${counts?.missing}`);
 
   // Count issues once, even if they have several comments.
@@ -68,15 +71,15 @@ ORDER BY i.id LIMIT 1`);
   console.log(`open issues: ${ids?.ids}`);
 
   // Preparation lives in the worker. get/all/run accept native JS parameters;
-  // query accepts typed Value[] and yields typed rows through async iteration.
+  // query streams objects. The type argument asserts the row shape without checking it.
   const session = await db.session({ maxCost: 100000n, capturePlan: true, capturePaths: true });
   try {
     const sql = 'SELECT id, title FROM issues ORDER BY id';
     const stmt = await session.prepare(sql);
     try {
-      const rows = await stmt.query();
+      const rows = await stmt.query<{ id: bigint; title: string }>();
       for await (const issue of rows) {
-        console.log(`${render(issue[0])}: ${render(issue[1])}`);
+        console.log(`${issue.id}: ${issue.title}`);
       }
       const { plan, planChoices, paths, complete } = rows.stats;
       if (complete) {

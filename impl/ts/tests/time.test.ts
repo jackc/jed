@@ -31,7 +31,7 @@ test("time parse_error vectors", () => {
     try {
       parseTime(c.fields.input!);
     } catch (e) {
-      if (e instanceof EngineError) code = e.code();
+      if (e instanceof EngineError) code = e.code;
       else throw e;
     }
     assert.equal(code, c.fields.error, `parse ${JSON.stringify(c.fields.input)} error`);

@@ -27,7 +27,7 @@ function failure(f: () => unknown): { code: string; message: string } {
   try {
     f();
   } catch (e) {
-    if (e instanceof EngineError) return { code: e.code(), message: e.message };
+    if (e instanceof EngineError) return { code: e.code, message: e.message };
     throw e;
   }
   assert.fail("expected an EngineError");
@@ -37,7 +37,7 @@ async function asyncFailure(p: Promise<unknown>): Promise<{ code: string; messag
   try {
     await p;
   } catch (e) {
-    if (e instanceof EngineError) return { code: e.code(), message: e.message };
+    if (e instanceof EngineError) return { code: e.code, message: e.message };
     throw e;
   }
   assert.fail("expected an EngineError");
@@ -204,8 +204,8 @@ test("async createDatabase and createMemoryDatabase follow the same rules", asyn
 
     const db = await createAsync(path, { pageSize: 1024, cacheBytes: 64 * 1024 });
     try {
-      await db.execute("CREATE TABLE t (k i32 PRIMARY KEY)");
-      await db.execute("INSERT INTO t VALUES (1), (2), (3)");
+      await db.run("CREATE TABLE t (k i32 PRIMARY KEY)");
+      await db.run("INSERT INTO t VALUES (1), (2), (3)");
     } finally {
       await db.close();
     }
@@ -219,8 +219,8 @@ test("async createDatabase and createMemoryDatabase follow the same rules", asyn
 
     const memory = await createMemoryAsync({ pageSize: 512 });
     try {
-      await memory.execute("CREATE TABLE m (k i32 PRIMARY KEY)");
-      await memory.execute("INSERT INTO m VALUES (7)");
+      await memory.run("CREATE TABLE m (k i32 PRIMARY KEY)");
+      await memory.run("INSERT INTO m VALUES (7)");
       assert.equal((await memory.get("SELECT k FROM m"))!.k, 7n);
       assert.equal((await memory.serialize("main")).length % 512, 0);
     } finally {

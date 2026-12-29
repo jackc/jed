@@ -12,7 +12,7 @@ import { type Database, EngineError } from "../src/tooling.ts";
 import { memDb } from "./mem_db.ts";
 
 function isCanceled(e: unknown): e is EngineError {
-  return e instanceof EngineError && e.code() === "57014";
+  return e instanceof EngineError && e.code === "57014";
 }
 
 function rowCount(db: Database, sql: string): number {

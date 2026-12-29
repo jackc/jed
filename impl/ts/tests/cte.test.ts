@@ -52,7 +52,7 @@ test("WITH RECURSIVE unbounded recursion aborts at the cost ceiling", () => {
   assert.throws(
     () =>
       db.execute("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c"),
-    (e: unknown) => e instanceof EngineError && e.code() === "54P01",
+    (e: unknown) => e instanceof EngineError && e.code === "54P01",
     "an unbounded recursion must abort 54P01, not loop forever",
   );
 });

@@ -14,7 +14,7 @@ function code(fn: () => unknown): string {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error("expected an error, got none");
@@ -91,7 +91,7 @@ test("TRUNCATE needs DELETE on every table it empties", () => {
       () => db.execute(sql),
       (e: unknown) =>
         e instanceof EngineError &&
-        e.code() === "42501" &&
+        e.code === "42501" &&
         e.message.includes("permission denied for table g"),
       sql,
     );

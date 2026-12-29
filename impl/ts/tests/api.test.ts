@@ -60,7 +60,7 @@ test("open missing file is 58P01", () => {
     try {
       open(join(dir, "nope.jed"));
     } catch (e) {
-      if (e instanceof EngineError) code = e.code();
+      if (e instanceof EngineError) code = e.code;
     }
     assert.equal(code, "58P01");
   } finally {
@@ -77,7 +77,7 @@ test("create over existing file is 58P02", () => {
     try {
       create(path);
     } catch (e) {
-      if (e instanceof EngineError) code = e.code();
+      if (e instanceof EngineError) code = e.code;
     }
     assert.equal(code, "58P02");
   } finally {
@@ -190,7 +190,7 @@ test("errors surface with SQLSTATE", () => {
   try {
     prepare(db, "SELCT 1");
   } catch (e) {
-    if (e instanceof EngineError) code = e.code();
+    if (e instanceof EngineError) code = e.code;
   }
   assert.equal(code, "42601");
 });
@@ -251,7 +251,7 @@ test("open read-only blocks writes and never touches the file", () => {
         fn();
       } catch (e) {
         if (e instanceof EngineError) {
-          assert.equal(e.code(), code);
+          assert.equal(e.code, code);
           return;
         }
         throw e;

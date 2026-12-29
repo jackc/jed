@@ -569,7 +569,7 @@ export function parseSQL(sql: string): Statement {
     p.expectEof();
     return stmt;
   } catch (e) {
-    if (e instanceof EngineError && !e.code().startsWith("54")) e.withPosition(p.furthestLoc());
+    if (e instanceof EngineError && !e.code.startsWith("54")) e.withPosition(p.furthestLoc());
     throw e;
   }
 }

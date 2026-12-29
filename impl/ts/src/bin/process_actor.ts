@@ -354,7 +354,7 @@ function replyOK(value: string): void {
 
 function replyError(error: unknown): void {
   if (error instanceof EngineError) {
-    console.log(`ERR\t${error.code()}\t${Buffer.from(error.message).toString("hex")}`);
+    console.log(`ERR\t${error.code}\t${Buffer.from(error.message).toString("hex")}`);
   } else {
     const message = error instanceof Error ? error.message : String(error);
     console.log(`ERR\tXXXXX\t${Buffer.from(message).toString("hex")}`);

@@ -89,7 +89,7 @@ test("registration defaults: strict, no size cost", () => {
       sizeCost: -1n,
     }),
   );
-  assert.equal(e.code(), "22023");
+  assert.equal(e.code, "22023");
 });
 
 test("a call reuses its context: no per-call object", () => {
@@ -197,7 +197,7 @@ test("the context gates session inputs by volatility", () => {
     "SELECT imm_zone(1)",
   ]) {
     const e = errOf(() => queryOutcome(s, sql));
-    assert.equal(e.code(), "38004", sql);
+    assert.equal(e.code, "38004", sql);
     assert.match(e.message, /may read/, sql);
   }
   assert.equal(
@@ -266,9 +266,9 @@ test("a context failure the kernel ignores still fails the call", () => {
     ["CREATE TABLE t (id i64 PRIMARY KEY)", "INSERT INTO t VALUES (1000)"],
   );
   s.setMaxCost(100n);
-  assert.equal(errOf(() => queryOutcome(s, "SELECT ignore(id) FROM t")).code(), "54P01");
-  assert.equal(errOf(() => queryOutcome(s, "SELECT negative(id) FROM t")).code(), "22023");
-  assert.equal(errOf(() => queryOutcome(s, "SELECT ignore_zone(id) FROM t")).code(), "38004");
+  assert.equal(errOf(() => queryOutcome(s, "SELECT ignore(id) FROM t")).code, "54P01");
+  assert.equal(errOf(() => queryOutcome(s, "SELECT negative(id) FROM t")).code, "22023");
+  assert.equal(errOf(() => queryOutcome(s, "SELECT ignore_zone(id) FROM t")).code, "38004");
 });
 
 // A table t(id i64 PRIMARY KEY, a i64) of n rows (g, g), with a NULL where g % 10 = 0.
@@ -427,7 +427,7 @@ function batchRun(s: Session, sql: string): string {
     if (o.kind === "statement") return `affected ${o.rowsAffected} cost ${o.cost}`;
     return `rows ${renderRows(o.rows)} cost ${o.cost}`;
   } catch (e) {
-    if (e instanceof EngineError) return `error ${e.code()} ${e.message}`;
+    if (e instanceof EngineError) return `error ${e.code} ${e.message}`;
     throw e;
   }
 }

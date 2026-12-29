@@ -73,7 +73,7 @@ test("corrupting any body page is caught or inert, never silent", () => {
         assert.deepEqual(rows, want, `corrupting dead page ${i} must not change results`);
       } catch (e) {
         if (!(e instanceof EngineError)) throw e;
-        assert.equal(e.code(), "XX001", `corrupting live page ${i} must be data_corrupted`);
+        assert.equal(e.code, "XX001", `corrupting live page ${i} must be data_corrupted`);
         detected++;
       }
     }

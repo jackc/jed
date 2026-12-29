@@ -119,7 +119,7 @@ test("SQL diagnostics and transport uncertainty survive the worker boundary", ()
   assert.equal("located" in wire, false);
   const decoded = decodeError(wire);
   assert.ok(decoded instanceof EngineError);
-  assert.equal(decoded.code(), "23505");
+  assert.equal(decoded.code, "23505");
   assert.equal(decoded.message, original.message);
   for (const key of [
     "constraintName",

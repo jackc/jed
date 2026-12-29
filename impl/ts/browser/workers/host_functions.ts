@@ -4,7 +4,7 @@ import {
   type EnvironmentBuilder,
   type HostFunctionSpec,
   SessionKey,
-} from "jed-ts/browser/worker";
+} from "jed-ts/extension";
 
 export async function configure(builder: EnvironmentBuilder): Promise<void> {
   // Registration genuinely suspends. Opening must await this before building the environment.

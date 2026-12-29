@@ -103,8 +103,7 @@ test("remote: a failing transport reports its standard error", () => {
         "remote:nowhere",
         { fileLockTimeoutMs: 300 },
       ),
-    (error: EngineError) =>
-      error.code() === "08006" && error.message.includes("Connection refused"),
+    (error: EngineError) => error.code === "08006" && error.message.includes("Connection refused"),
   );
 });
 
@@ -115,8 +114,7 @@ test("remote: a transport that cannot run fails the open naming it", () => {
         fileLockTimeoutMs: 300,
       }),
     (error: EngineError) =>
-      error.code() === "08006" &&
-      error.message.includes("could not run /nonexistent/jed-transport"),
+      error.code === "08006" && error.message.includes("could not run /nonexistent/jed-transport"),
   );
 });
 

@@ -142,7 +142,7 @@ test("an existence join releases its own scratch on cursor close and interrupted
     f.db.setMaxCost(100n);
     assert.throws(
       () => queryOutcome(f.db, sql),
-      (error: unknown) => error instanceof EngineError && error.code() === "54P01",
+      (error: unknown) => error instanceof EngineError && error.code === "54P01",
     );
     assert.ok(f.sink.created > before);
     assert.equal(f.sink.live, 0);
@@ -162,25 +162,25 @@ test("early cursor close, evaluator/cost failures, and scratch write failure rel
     assert.equal(f.sink.live, 0);
     assert.throws(
       () => queryOutcome(f.db, "SELECT k, sum(1 / (id - 60)) FROM t GROUP BY k"),
-      (error: unknown) => error instanceof EngineError && error.code() === "22012",
+      (error: unknown) => error instanceof EngineError && error.code === "22012",
     );
     assert.equal(f.sink.live, 0);
     assert.throws(
       () => queryOutcome(f.db, "SELECT id FROM t WHERE 1 / (id - 60) <= 0 ORDER BY s"),
-      (error: unknown) => error instanceof EngineError && error.code() === "22012",
+      (error: unknown) => error instanceof EngineError && error.code === "22012",
     );
     assert.equal(f.sink.live, 0);
     f.db.setMaxCost(150n);
     assert.throws(
       () => queryOutcome(f.db, "SELECT k, sum(id + 1) FROM t GROUP BY k"),
-      (error: unknown) => error instanceof EngineError && error.code() === "54P01",
+      (error: unknown) => error instanceof EngineError && error.code === "54P01",
     );
     assert.equal(f.sink.live, 0);
     f.db.setMaxCost(0n);
     f.sink.failAfter = f.sink.written + 64;
     assert.throws(
       () => queryOutcome(f.db, "SELECT DISTINCT s FROM t"),
-      (error: unknown) => error instanceof EngineError && error.code() === "58030",
+      (error: unknown) => error instanceof EngineError && error.code === "58030",
     );
     assert.equal(f.sink.live, 0);
   } finally {

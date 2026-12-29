@@ -28,7 +28,7 @@ function codeOf(f: () => unknown): string {
   try {
     f();
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   return "";

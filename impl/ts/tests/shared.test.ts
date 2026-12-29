@@ -45,7 +45,7 @@ test("a read handle rejects writes (25006) without poisoning", () => {
   try {
     assert.throws(
       () => r.execute("INSERT INTO t VALUES (2)"),
-      (e: unknown) => e instanceof EngineError && e.code() === "25006",
+      (e: unknown) => e instanceof EngineError && e.code === "25006",
     );
     assert.equal(count(r), 1n); // still usable, still the pinned snapshot
   } finally {
@@ -92,7 +92,7 @@ test("a second writer while one is open is rejected (25001)", () => {
   try {
     assert.throws(
       () => db.writeSession(),
-      (e: unknown) => e instanceof EngineError && e.code() === "25001",
+      (e: unknown) => e instanceof EngineError && e.code === "25001",
     );
   } finally {
     w.rollback(); // release the writer flag

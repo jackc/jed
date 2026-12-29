@@ -69,7 +69,7 @@ export function encodeError(error: unknown): WireError {
     const out: WireError = {
       kind: "engine",
       state: error.state,
-      code: error.code(),
+      code: error.code,
       message: "",
     };
     // Preserve bounded SQL identifier fields before spending the control envelope on prose.

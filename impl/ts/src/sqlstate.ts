@@ -128,7 +128,7 @@ export type SqlState =
   | "collation_version_mismatch" // XX002 — collation version mismatch: {detail}
   | "unparsable_stored_definition"; // XX003 — stored definition does not parse in this version of jed: {detail}
 
-const CODES: Record<SqlState, string> = {
+const CODES = {
   connection_failure: "08006",
   transaction_resolution_unknown: "08007",
   protocol_violation: "08P01",
@@ -246,10 +246,12 @@ const CODES: Record<SqlState, string> = {
   data_corrupted: "XX001",
   collation_version_mismatch: "XX002",
   unparsable_stored_definition: "XX003",
-};
+} as const satisfies Record<SqlState, string>;
+
+export type SqlStateCode = (typeof CODES)[SqlState];
 
 // sqlStateCode returns the canonical SQLSTATE string for a state.
-export function sqlStateCode(state: SqlState): string {
+export function sqlStateCode(state: SqlState): SqlStateCode {
   return CODES[state];
 }
 

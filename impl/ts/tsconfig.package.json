@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["esnext", "dom"],
+    "noEmit": false,
+    "declaration": true,
+    "rewriteRelativeImportExtensions": true,
+    "rootDir": "src"
+  },
+  "include": ["src/async/node.ts", "src/async/node-worker.ts", "src/pageservice/*_worker.ts", "src/async/extension.ts", "src/browser/async.ts", "src/browser/worker.ts", "src/hostext/*.ts"],
+  "exclude": []
+}

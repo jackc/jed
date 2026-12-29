@@ -1,5 +1,5 @@
 // Dependency-free boundary benchmark: the synchronous TS core and the same core behind the
-// production AsyncDatabase/RuntimeConnection proxies in a real Node execution worker.
+// production Database/RuntimeConnection proxies in a real Node execution worker.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { cpus, platform, release, arch } from "node:os";
@@ -8,8 +8,8 @@ import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
 import type { Rows } from "../../../impl/ts/src/api.ts";
 import {
-  AsyncDatabase,
-  type AsyncRows,
+  Database,
+  type Rows as WorkerRows,
   RuntimeConnection,
 } from "../../../impl/ts/src/async/client.ts";
 import { createMemoryDatabase as createAsync } from "../../../impl/ts/src/async/node.ts";
@@ -68,7 +68,7 @@ function emptyCounts(): TransportCounts {
 }
 let counts = emptyCounts();
 
-async function measuredWorker(): Promise<AsyncDatabase> {
+async function measuredWorker(): Promise<Database> {
   const worker = new Worker(new URL("../../../impl/ts/src/async/node-worker.ts", import.meta.url));
   const transport: RuntimeTransport = {
     postMessage(request) {
@@ -103,8 +103,8 @@ async function measuredWorker(): Promise<AsyncDatabase> {
   };
   const connection = new RuntimeConnection(transport, config.limits, true);
   try {
-    await connection.call("open", { mode: "create", options: {}, limits: connection.limits });
-    return new AsyncDatabase(connection);
+    await connection.call("open", { mode: "memory", options: {}, limits: connection.limits });
+    return new Database(connection);
   } catch (error) {
     await connection.close();
     throw error;
@@ -135,7 +135,7 @@ function drainDirect(rows: Rows): Drained {
     rows.close();
   }
 }
-async function drainAsync(rows: AsyncRows): Promise<Drained> {
+async function drainAsync(rows: WorkerRows<Value[]>): Promise<Drained> {
   let count = 0;
   let checksum = 0n;
   try {
@@ -264,7 +264,7 @@ try {
   await probe(
     "cheap-query",
     () => drainDirect(direct.query("SELECT 1")),
-    async () => drainAsync(await worker.query("SELECT 1")),
+    async () => drainAsync(await worker.queryValues("SELECT 1")),
   );
   const preparedDirect = direct.prepareStatement("SELECT $1::i64 + 1");
   const preparedWorker = await worker.prepare("SELECT $1::i64 + 1");
@@ -272,7 +272,7 @@ try {
   await probe(
     "prepared-execute",
     () => direct.executePrepared(preparedDirect, params),
-    () => preparedWorker.execute(params),
+    () => preparedWorker.run(params),
   );
   await preparedWorker.close();
   const batch = Array.from({ length: config.batchSize }, () => ({ sql: "SELECT 1" }));
@@ -287,16 +287,41 @@ try {
   await probe(
     "large-typed-result",
     () => drainDirect(direct.query(large)),
-    async () => drainAsync(await worker.query(large)),
+    async () => drainAsync(await worker.queryValues(large)),
+    config.largeSamples,
+    config.rows,
+  );
+  await probe(
+    "large-object-result",
+    () => drainDirect(direct.query(large)),
+    async () => {
+      const rows = await worker.query<{
+        id: bigint;
+        exact: { toString(): string };
+        bytes: Uint8Array;
+        pair: bigint[];
+      }>(large);
+      let count = 0,
+        checksum = 0n;
+      for await (const row of rows) {
+        count++;
+        checksum +=
+          row.id +
+          BigInt(row.exact.toString().length + row.bytes.length) +
+          row.pair[0] +
+          row.pair[1];
+      }
+      return { rows: count, checksum, cost: rows.cost };
+    },
     config.largeSamples,
     config.rows,
   );
   const heavy = `SELECT sum(g::decimal) FROM generate_series(1,${config.heartbeatRows}) g`;
   // Warm each heavy path before observing timer delivery.
-  assert.deepEqual(await worker.execute(heavy), direct.execute(heavy));
+  assert.deepEqual(await worker.run(heavy), direct.execute(heavy));
   heartbeats = {
     direct: await heartbeat(() => direct.execute(heavy)),
-    worker: await heartbeat(() => worker.execute(heavy)),
+    worker: await heartbeat(() => worker.run(heavy)),
   };
 } finally {
   direct.close();
@@ -338,7 +363,7 @@ Measured ${results.measuredAt}, base revision ${results.revision} (${results.wor
 
 ${results.workingTree === "modified" ? "The measurements include uncommitted working-tree changes; the revision identifies their base commit.\n\n" : ""}Run with \`mise run bench:ts_async\`. This standalone harness adds no dependencies. Settings are in results.json; JED_ASYNC_SAMPLES, JED_ASYNC_WARMUP, JED_ASYNC_BATCH_SAMPLES, JED_ASYNC_LARGE_SAMPLES, JED_ASYNC_STARTUP_SAMPLES, JED_ASYNC_ROWS and JED_ASYNC_HEARTBEAT_ROWS override them. JED_ASYNC_RESULTS chooses the output directory.
 
-The direct path uses the synchronous internal TS core. The worker path uses the same production AsyncDatabase and RuntimeConnection proxies over a real Node execution worker; its transport wrapper only counts requests and returned rows. Startup uses the public createDatabase factory. Both use in-memory storage and persistent sessions. Samples alternate direct/worker order, follow ${config.warmup} warmups, and check values, command tags and logical costs for equality outside the timed region. Cheap-query and large-result times include complete typed iteration and cursor close. Prepared-execute drains/discards results in the worker. Batch-100 is 100 autocommit SELECT statements in one request; its latency is for the whole batch.
+The direct path uses the synchronous internal TS core. The worker path uses the same production Database and RuntimeConnection proxies over a real Node execution worker; its transport wrapper only counts requests and returned rows. Startup uses the public createMemoryDatabase factory. Both use in-memory storage and persistent sessions. Samples alternate direct/worker order, follow ${config.warmup} warmups, and check values, command tags and logical costs for equality outside the timed region. Cheap-query and large-result times include complete typed iteration and cursor close. Prepared-execute drains/discards results in the worker. Batch-100 is 100 autocommit SELECT statements in one request; its latency is for the whole batch.
 
 ## Caller-observed latency
 

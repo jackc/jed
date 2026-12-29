@@ -63,7 +63,7 @@ test("cursor paths stay private until exhaustion and independent across prepared
   const failed = s.query("SELECT sum(id) FROM t", []);
   assert.throws(
     () => [...failed],
-    (e: unknown) => e instanceof EngineError && e.code() === "54P01",
+    (e: unknown) => e instanceof EngineError && e.code === "54P01",
   );
   failed.close();
   assert.deepEqual(failed.stats.paths, []);

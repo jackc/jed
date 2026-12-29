@@ -11,7 +11,7 @@ import { QueryAccount, queryMemoryUnderflows } from "../src/cost.ts";
 import { EngineError, createDatabase, queryMemoryPeak, queryOutcome } from "../src/tooling.ts";
 import { memDb } from "./mem_db.ts";
 
-const is54P05 = (e: unknown): boolean => e instanceof EngineError && e.code() === "54P05";
+const is54P05 = (e: unknown): boolean => e instanceof EngineError && e.code === "54P05";
 
 test("query memory setting defaults to unlimited", () => {
   const db = memDb();
@@ -68,7 +68,7 @@ test("a collector 54P05 inside an open block aborts the block", () => {
     s.setMaxQueryMemoryBytes(0n);
     assert.throws(
       () => s.all("SELECT id FROM t"),
-      (e: unknown) => e instanceof EngineError && e.code() === "25P02",
+      (e: unknown) => e instanceof EngineError && e.code === "25P02",
     );
     s.execute("ROLLBACK");
   } finally {
@@ -140,7 +140,7 @@ test("a release never dips into the pending-write floor", () => {
 test("a rejected collector admission reports a reached cost ceiling", () => {
   const db = memDb();
   const s = db.session();
-  const is = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;
+  const is = (code: string) => (e: unknown) => e instanceof EngineError && e.code === code;
   try {
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
     s.execute("INSERT INTO t SELECT g FROM generate_series(1, 100) g");

@@ -2,7 +2,9 @@
 // 0 below low / count+1 at-or-above high, and the reversed (low > high) range. The bucket is an EXACT
 // truncated decimal quotient (all-positive in range, so trunc == floor). Returns the raw index (the
 // caller range-checks it to int4). count > 0 is checked by the caller.
-import { Decimal, EXP_LIMIT, decimalFromParts } from "./decimal.ts";
+import { Decimal, parseDecimalLiteral } from "./decimal.ts";
+export { parseDecimalLiteral };
+import { isPgSpace, radixPrefix } from "./numeric_input.ts";
 import { float32FromText } from "./float_input.ts";
 import {
   type Engine,
@@ -1378,22 +1380,6 @@ export function coerceStringToComposite(
   };
 }
 
-// isPgSpace reports whether c is PostgreSQL's isspace in the C locale — space, tab, LF, VT, FF, CR —
-// the whitespace pg_strtoint* and numeric_in skip around a number.
-function isPgSpace(c: string | undefined): boolean {
-  return c === " " || c === "\t" || c === "\n" || c === "\v" || c === "\f" || c === "\r";
-}
-
-// radixPrefix is the radix a 0x/0o/0b prefix at s[p..] names (16 / 8 / 2), or 10 when none does.
-function radixPrefix(s: string, p: number): number {
-  if (s[p] !== "0") return 10;
-  const c = s[p + 1];
-  if (c === "x" || c === "X") return 16;
-  if (c === "o" || c === "O") return 8;
-  if (c === "b" || c === "B") return 2;
-  return 10;
-}
-
 // parseIntLiteral parses a string's content as a signed integer of type ty — the text→integer
 // coercion for INTEGER '42' / CAST('42' AS int) and every other integer input (grammar.md §36).
 // Exactly PostgreSQL's pg_strtoint16/32/64: surrounding whitespace skipped, an optional +/-, then
@@ -1446,104 +1432,6 @@ export function parseIntLiteral(s: string, ty: ScalarType): bigint {
 
 // The preloaded integers' input is parseIntLiteral (layout-classes.md §13.7 7b).
 setIntInputHook(parseIntLiteral);
-
-// parseDecimalLiteral parses a string's content as a decimal — the text→decimal coercion for
-// NUMERIC '1.5' / CAST('1.5' AS numeric) and every other decimal input (grammar.md §36).
-// PostgreSQL's numeric_in: surrounding whitespace skipped, an optional sign, then either a
-// 0x/0o/0b radix integer (numeric '0x10' is 16) or ASCII digits with at most one "." (a digit
-// after a leading "."), optional scientific e-notation (numeric '1.5e3' → 1500), and single "_"
-// separators between digits (1_000.000_1; not next to the ".", leading, trailing, or doubled). The
-// decimal form builds the SAME (digits, scale) the lexer feeds Decimal.fromDigitsScale (via the
-// shared decimalFromParts), so NUMERIC 'x' is byte-identical to writing x. NO NaN / Infinity
-// (22P02 — jed's decimal is always finite, a documented PG divergence). Caller applies typmod /
-// cap-check.
-export function parseDecimalLiteral(s: string): Decimal {
-  const invalid = (): Error =>
-    engineError("invalid_text_representation", `invalid input syntax for type numeric: "${s}"`);
-  const isDig = (c: string | undefined): boolean => c !== undefined && c >= "0" && c <= "9";
-  let p = 0;
-  while (p < s.length && isPgSpace(s[p])) p++;
-  const neg = s[p] === "-";
-  if (neg || s[p] === "+") p++;
-  // Every finite numeric starts with a digit or a "." (anything else is PostgreSQL's NaN /
-  // Infinity, which jed's decimal does not have).
-  if (!isDig(s[p]) && s[p] !== ".") throw invalid();
-  let value: Decimal;
-  const base = radixPrefix(s, p);
-  if (base !== 10) {
-    p += 2;
-    const first = p;
-    let digits = "";
-    for (;;) {
-      if (radixDigitValue(s[p], base) >= 0) {
-        digits += s[p];
-        p++;
-      } else if (s[p] === "_") {
-        p++;
-        if (radixDigitValue(s[p], base) < 0) throw invalid();
-      } else {
-        break;
-      }
-    }
-    if (p === first) throw invalid();
-    value = Decimal.fromRadixDigits(neg, digits, base);
-  } else {
-    let intPart = "";
-    let frac = "";
-    let haveDp = false;
-    if (s[p] === ".") {
-      haveDp = true;
-      p++;
-    }
-    if (!isDig(s[p])) throw invalid();
-    for (;;) {
-      const c = s[p];
-      if (isDig(c)) {
-        if (haveDp) frac += c;
-        else intPart += c;
-        p++;
-      } else if (c === ".") {
-        // A second ".", or a "_" right after the ".", is malformed.
-        if (haveDp || s[p + 1] === "_") throw invalid();
-        haveDp = true;
-        p++;
-      } else if (c === "_") {
-        p++;
-        if (!isDig(s[p])) throw invalid();
-      } else {
-        break;
-      }
-    }
-    let exp: number | null = null;
-    if (s[p] === "e" || s[p] === "E") {
-      p++;
-      const eneg = s[p] === "-";
-      if (eneg || s[p] === "+") p++;
-      if (!isDig(s[p])) throw invalid();
-      // Clamp the magnitude to EXP_LIMIT while accumulating (bounds the coefficient the shared
-      // builder may materialize).
-      let v = 0;
-      for (;;) {
-        const c = s[p];
-        if (isDig(c)) {
-          if (v < EXP_LIMIT) v = Math.min(v * 10 + (s.charCodeAt(p) - 48), EXP_LIMIT);
-          p++;
-        } else if (c === "_") {
-          p++;
-          if (!isDig(s[p])) throw invalid();
-        } else {
-          break;
-        }
-      }
-      exp = eneg ? -v : v;
-    }
-    const [digits, scale] = decimalFromParts(intPart, frac, exp);
-    value = Decimal.fromDigitsScale(neg, digits, scale);
-  }
-  while (p < s.length && isPgSpace(s[p])) p++;
-  if (p !== s.length) throw invalid();
-  return value;
-}
 
 // parseBoolLiteral parses a string literal's content as a boolean — the text→boolean coercion for
 // BOOLEAN 'true' / CAST('t' AS boolean) (grammar.md §36). Matches PostgreSQL's boolin: trimmed

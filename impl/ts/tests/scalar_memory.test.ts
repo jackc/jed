@@ -18,7 +18,7 @@ test("scalar budget stays with its cursor across other statements and setting ch
     queryOutcome(s, "SELECT repeat('y', 9)");
     assert.throws(
       () => it.next(),
-      (e: unknown) => e instanceof EngineError && e.code() === "54P04",
+      (e: unknown) => e instanceof EngineError && e.code === "54P04",
     );
     s.setMaxScalarBytes(0n);
     assert.equal(s.maxScalarBytes, 67108864n);
@@ -39,7 +39,7 @@ test("saturation preserves the first crossed ceiling", () => {
   assert.equal(life.total, max - 1n);
   assert.throws(
     () => m.guard(),
-    (e: unknown) => e instanceof EngineError && e.code() === "54P02",
+    (e: unknown) => e instanceof EngineError && e.code === "54P02",
   );
   m.charge(10n);
   assert.equal(m.accrued, 1n);

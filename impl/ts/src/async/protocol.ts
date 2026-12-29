@@ -1,21 +1,34 @@
-// Worker transport v2. This is a host contract, separate from SQL cost and file bytes.
+// Worker transport v3. This is a host contract, separate from SQL cost and file bytes.
 import type { ExecutionStats } from "../api.ts";
 import type { WireError } from "./errors.ts";
 import type { PackedRows } from "./packed.ts";
 
-export const RUNTIME_VERSION = 2;
+export const RUNTIME_VERSION = 3;
 
 export type RuntimeLimits = {
+  /** Outstanding requests per worker. */
   maxQueuedRequests: number;
+  /** Total outstanding request bytes. */
   maxQueuedBytes: number;
+  /** Maximum rows in a fetch. */
   maxBatchRows: number;
+  /** Maximum bytes in a result batch. */
   maxBatchBytes: number;
+  /** Total outstanding batch bytes, also the size limit for one exported image. */
   maxResultBytes: number;
+  /** Limit for each all() collection, independent of streaming batch credits. */
+  maxCollectBytes: number;
+  /** Open explicit sessions per database. */
   maxSessions: number;
+  /** Open prepared statements per database. */
   maxStatements: number;
+  /** Open cursors per database. */
   maxCursors: number;
+  /** Concurrent database workers per application isolate. */
   maxWorkers: number;
 };
+
+export type RuntimeOptions = { [K in keyof RuntimeLimits]?: number | bigint };
 
 export const DEFAULT_RUNTIME_LIMITS: Readonly<RuntimeLimits> = Object.freeze({
   maxQueuedRequests: 128,
@@ -23,15 +36,20 @@ export const DEFAULT_RUNTIME_LIMITS: Readonly<RuntimeLimits> = Object.freeze({
   maxBatchRows: 512,
   maxBatchBytes: 256 * 1024,
   maxResultBytes: 2 * 1024 * 1024,
+  maxCollectBytes: 64 * 1024 * 1024,
   maxSessions: 64,
   maxStatements: 256,
   maxCursors: 64,
   maxWorkers: 32,
 });
 
-export function runtimeLimits(options: Partial<RuntimeLimits> = {}): RuntimeLimits {
-  const limits = { ...DEFAULT_RUNTIME_LIMITS, ...options };
-  for (const [key, value] of Object.entries(limits)) {
+export function runtimeLimits(options: RuntimeOptions = {}): RuntimeLimits {
+  const limits = { ...DEFAULT_RUNTIME_LIMITS };
+  for (const key of Object.keys(limits) as (keyof RuntimeLimits)[]) {
+    const raw = options[key];
+    if (raw === undefined) continue;
+    const value = typeof raw === "bigint" ? Number(raw) : raw;
+    limits[key] = value;
     if (!Number.isSafeInteger(value) || value <= 0) {
       throw new RangeError(`${key} must be a positive safe integer`);
     }

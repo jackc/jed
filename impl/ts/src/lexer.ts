@@ -1,3 +1,5 @@
+import { radixDigitValue } from "./numeric_input.ts";
+export { radixDigitValue };
 import { cancellationCheckpoint } from "./cancel.ts";
 // Hand-written lexer (CLAUDE.md §5: parsers are per-language, not codegen'd). Produces
 // tokens terminated by an "eof" token. Integer literals may carry a leading '-' and are
@@ -51,17 +53,6 @@ function numIdentLen(sql: string, p: number): number {
     q++;
   }
   return q - p;
-}
-
-// radixDigitValue is c's value as a digit of radix base (2, 8, 10, or 16), or -1.
-export function radixDigitValue(c: string | undefined, base: number): number {
-  if (c === undefined) return -1;
-  const code = c.charCodeAt(0);
-  let v = -1;
-  if (code >= 48 && code <= 57) v = code - 48;
-  else if (code >= 97 && code <= 102) v = code - 87;
-  else if (code >= 65 && code <= 70) v = code - 55;
-  return v < base ? v : -1;
 }
 
 // digitRunEnd is the end of the radix-base digit run (_? digit)* starting at sql[p] — a "_" counts

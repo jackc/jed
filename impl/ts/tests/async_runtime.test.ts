@@ -22,7 +22,7 @@ test("Node worker returns typed values and reuses prepared parameters", async ()
   try {
     const statement = await db.prepare("SELECT $1::i64 AS n, $2::decimal AS d, $3::bytea AS b");
     try {
-      const rows = await statement.query([
+      const rows = await statement.queryValues([
         intValue(9223372036854775807n),
         { kind: "decimal", dec: Decimal.fromDigitsScale(false, "12300", 4) },
         { kind: "bytea", bytes: new Uint8Array([0, 255]) },
@@ -37,7 +37,8 @@ test("Node worker returns typed values and reuses prepared parameters", async ()
       assert.deepEqual(values[0][2], { kind: "bytea", bytes: new Uint8Array([0, 255]) });
       assert.ok(rows.cost > 0n);
       assert.equal(
-        (await statement.get(7n, Decimal.fromDigitsScale(false, "250", 2), new Uint8Array([1])))?.n,
+        (await statement.get([7n, Decimal.fromDigitsScale(false, "250", 2), new Uint8Array([1])]))
+          ?.n,
         7n,
       );
     } finally {
@@ -62,17 +63,17 @@ test("application event loop cancels resident SQL in the execution worker", {
     }, 5);
     try {
       await assert.rejects(
-        tx.execute(
+        tx.run(
           "WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x+1 FROM n WHERE x<10000000) SELECT sum(x) FROM n",
           [],
           { signal: controller.signal },
         ),
-        (error: unknown) => error instanceof EngineError && error.code() === "57014",
+        (error: unknown) => error instanceof EngineError && error.code === "57014",
       );
       assert.ok(heartbeats >= 5, "main thread stayed responsive while SQL ran");
       await assert.rejects(
-        tx.execute("SELECT 1"),
-        (error: unknown) => error instanceof EngineError && error.code() === "25P02",
+        tx.run("SELECT 1"),
+        (error: unknown) => error instanceof EngineError && error.code === "25P02",
       );
     } finally {
       clearInterval(timer);
@@ -95,11 +96,11 @@ test("file worker close rolls back uncommitted changes and releases ownership", 
     );
     const session = await db.session();
     const tx = await session.begin();
-    await tx.execute("INSERT INTO t VALUES (2, 'pending')");
+    await tx.run("INSERT INTO t VALUES (2, 'pending')");
     await db.close();
     await db.close();
     await assert.rejects(
-      session.query("SELECT 1"),
+      session.queryValues("SELECT 1"),
       (error: unknown) => error instanceof TransportError && error.code === "CLOSED",
     );
     const reopened = await openDatabase(path);
@@ -121,7 +122,7 @@ test("failed open releases worker admission and preserves SQLSTATE", async () =>
     for (let n = 0; n < 2; n++) {
       await assert.rejects(
         openDatabase(join(directory, "missing.jed"), { runtime: { maxWorkers: 1 } }),
-        (error: unknown) => error instanceof EngineError && error.code() === "58P01",
+        (error: unknown) => error instanceof EngineError && error.code === "58P01",
       );
     }
     const db = await createMemoryDatabase({ runtime: { maxWorkers: 1 } });
@@ -143,23 +144,23 @@ test("SQL structured diagnostics and bounded transport errors remain distinct", 
     runtime: { maxBatchBytes: 1024, maxResultBytes: 1024, maxBatchRows: 1, maxQueuedRequests: 1 },
   });
   try {
-    await db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
-    await db.execute("INSERT INTO t VALUES (1)");
-    await assert.rejects(db.execute("INSERT INTO t VALUES (1)"), (error: unknown) => {
+    await db.run("CREATE TABLE t (id i32 PRIMARY KEY)");
+    await db.run("INSERT INTO t VALUES (1)");
+    await assert.rejects(db.run("INSERT INTO t VALUES (1)"), (error: unknown) => {
       assert.ok(error instanceof EngineError);
-      assert.equal(error.code(), "23505");
+      assert.equal(error.code, "23505");
       assert.equal(error.tableName, "t");
       assert.ok(error.constraintName);
       assert.ok(error.detail);
       return true;
     });
-    const first = db.execute("SELECT 1");
+    const first = db.run("SELECT 1");
     await assert.rejects(
-      db.execute("SELECT 2"),
+      db.run("SELECT 2"),
       (error: unknown) => error instanceof TransportError && error.code === "QUEUE_FULL",
     );
     await first;
-    const rows = await db.query("SELECT repeat('x', 2000)");
+    const rows = await db.queryValues("SELECT repeat('x', 2000)");
     await assert.rejects(
       rows.next(),
       (error: unknown) => error instanceof TransportError && error.code === "RESULT_TOO_LARGE",
@@ -176,7 +177,7 @@ test("Node can reuse registration code importing the public browser worker entry
   });
   try {
     assert.equal(
-      (await db.get("SELECT app_add($1::i64) AS n", 9007199254740993n))?.n,
+      (await db.get("SELECT app_add($1::i64) AS n", [9007199254740993n]))?.n,
       9007199254741034n,
     );
     assert.equal((await db.get("SELECT app_next() AS n"))?.n, 1n);
@@ -204,14 +205,14 @@ test("trusted extensions register in the execution worker, including worker deat
       const row = await db.get("SELECT host_thread() AS id");
       assert.ok(typeof row?.id === "bigint" && row.id > 0n);
       await assert.rejects(
-        db.execute("SELECT host_exit()"),
+        db.run("SELECT host_exit()"),
         (error: unknown) =>
           error instanceof TransportError &&
           error.code === "WORKER_FAILED" &&
           error.outcome === "unknown",
       );
       await assert.rejects(
-        db.query("SELECT 1"),
+        db.queryValues("SELECT 1"),
         (error: unknown) => error instanceof TransportError && error.code === "WORKER_FAILED",
       );
     } finally {
@@ -229,35 +230,33 @@ for (const file of [false, true]) {
       ? await createDatabase(join(directory, "test.jed"))
       : await createMemoryDatabase();
     try {
-      await db.execute("CREATE TABLE t (id i64 PRIMARY KEY, body text)");
+      await db.run("CREATE TABLE t (id i64 PRIMARY KEY, body text)");
       const before = await db.storageBytes("main");
       assert.equal(typeof before, "bigint");
       assert.ok(before > 0n);
       const session = await db.session();
       const tx = await session.begin();
-      await tx.execute("INSERT INTO t VALUES (1, repeat('x', 100000))");
+      await tx.run("INSERT INTO t VALUES (1, repeat('x', 100000))");
       assert.equal(await db.storageBytes("main"), before, "pending writes are excluded");
       await db.setMaxStorageBytes("main", 1n);
       await assert.rejects(
         tx.commit(),
-        (e: unknown) => e instanceof EngineError && e.code() === "54P06",
+        (e: unknown) => e instanceof EngineError && e.code === "54P06",
       );
       assert.equal(await db.storageBytes("main"), before);
       assert.equal((await db.get("SELECT count(*) AS n FROM t"))?.n, 0n);
       for (const unlimited of [0n, -1n, 9007199254740993n]) {
         await db.setMaxStorageBytes("main", unlimited);
-        await session.execute("INSERT INTO t VALUES ($1, repeat('x', 100000))", [
-          intValue(unlimited),
-        ]);
+        await session.run("INSERT INTO t VALUES ($1, repeat('x', 100000))", [intValue(unlimited)]);
       }
       assert.ok((await db.storageBytes("main")) > before);
       await assert.rejects(
         db.storageBytes("MAIN"),
-        (e: unknown) => e instanceof EngineError && e.code() === "42704",
+        (e: unknown) => e instanceof EngineError && e.code === "42704",
       );
       await assert.rejects(
         db.setMaxStorageBytes("missing", 1n),
-        (e: unknown) => e instanceof EngineError && e.code() === "42704",
+        (e: unknown) => e instanceof EngineError && e.code === "42704",
       );
       await session.close();
     } finally {
@@ -279,7 +278,7 @@ test("worker sessions decode explicit and lazy bindings per caller", async () =>
   const tenant = { id: "app/tenant", data: 42n };
   const query = "SELECT app_tenant() AS id, app_requests() AS n";
   try {
-    const bad = (e: unknown) => e instanceof EngineError && e.code() === "22023";
+    const bad = (e: unknown) => e instanceof EngineError && e.code === "22023";
     for (const bindings of [
       [{ id: "unknown", data: 42n }],
       [tenant, tenant],

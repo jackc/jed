@@ -235,7 +235,7 @@ test("OPFS host: create rejects an invalid page size before touching the handle 
   try {
     createOpfsWithHandle(handle, { pageSize: 1000 }); // in range but not a power of two
   } catch (e) {
-    if (e instanceof EngineError) code = e.code();
+    if (e instanceof EngineError) code = e.code;
   }
   assert.equal(code, "0A000", "non-power-of-two page size is feature_not_supported");
   assert.equal(

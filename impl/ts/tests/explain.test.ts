@@ -22,7 +22,7 @@ function code(db: Session, sql: string): string {
   try {
     db.execute(sql);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   return "";

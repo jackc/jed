@@ -12,10 +12,10 @@ const heavy = await import(pathToFileURL(`${root}/bench/ts/src/async-heavy.ts`))
 const out = resolve(process.argv[2]);
 mkdirSync(out, { recursive: true });
 const { buildInMemory } = await import(pathToFileURL(`${root}/impl/ts/src/shared.ts`));
-const { AsyncDatabase, RuntimeConnection } = await import(pathToFileURL(`${root}/impl/ts/src/async/client.ts`));
+const { Database, RuntimeConnection } = await import(pathToFileURL(`${root}/impl/ts/src/async/client.ts`));
 const stages = await import(pathToFileURL(`${root}/impl/ts/src/__profile.mjs`));
 const worker = new Worker(new URL("./node-worker.mjs", import.meta.url), { workerData: { root } });
-const core = { buildInMemory, AsyncDatabase, RuntimeConnection, stages };
+const core = { buildInMemory, Database, RuntimeConnection, stages };
 const endpoint = profileClient({
   postMessage: (request) => worker.postMessage(request),
   onMessage: (receive) => worker.on("message", receive),

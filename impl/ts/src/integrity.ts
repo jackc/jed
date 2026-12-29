@@ -223,7 +223,7 @@ class Reach {
 // decode errors are findings.
 function fatal(e: unknown): boolean {
   if (!(e instanceof EngineError)) return true;
-  return e.code() !== "XX001" && !e.code().startsWith("22");
+  return e.code !== "XX001" && !e.code.startsWith("22");
 }
 
 function message(e: unknown): string {
@@ -1472,7 +1472,7 @@ class Checker {
           } catch (e) {
             if (evalFatal(e)) throw e;
             const err = e as EngineError;
-            if (err.code() === "23502" || err.code() === "23514")
+            if (err.code === "23502" || err.code === "23514")
               this.add(
                 "domain_violation",
                 table.name,
@@ -1486,7 +1486,7 @@ class Checker {
                 table.name,
                 null,
                 key,
-                `column ${col.name}: ${err.code()}: ${err.message}`,
+                `column ${col.name}: ${err.code}: ${err.message}`,
               );
           }
         }
@@ -1691,7 +1691,7 @@ class Checker {
       chk = engine.newExclusionCheck(table, exc, def, resolved, engine.indexMaintenanceEnv());
     } catch (e) {
       // A host operator now missing or stale: the constraint cannot be checked (§7 step 7d).
-      if (e instanceof EngineError && e.code() !== "57014") {
+      if (e instanceof EngineError && e.code !== "57014") {
         this.skipped.push({ object: exc.name, reason: "missing_host_function" });
         return;
       }
@@ -1870,7 +1870,7 @@ function treeRef(n: { page: number; tag?: Uint8Array } | null): TreeRef {
 // the check.
 function resolveSkip(e: unknown): IntegritySkipReasonName {
   if (e instanceof EngineError) {
-    switch (e.code()) {
+    switch (e.code) {
       case "XX003":
         return "unparsable_definition";
       case "42883":
@@ -2066,7 +2066,7 @@ function valueTypmodHolds(
 // is not an engine error (a bug). An evaluation that raises is a finding.
 function evalFatal(e: unknown): boolean {
   if (!(e instanceof EngineError)) return true;
-  const code = e.code();
+  const code = e.code;
   return code === "57014" || code.startsWith("58") || code.startsWith("08");
 }
 

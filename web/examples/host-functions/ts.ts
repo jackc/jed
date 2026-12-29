@@ -1,6 +1,6 @@
 // discount.ts — shared registration code, imported inside the database worker.
-// The public worker entry point is browser-safe and can also be imported on Node.
-import { intValue, textValue, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+// The extension entry point is browser-safe and can also be imported on Node.
+import { intValue, textValue, type EnvironmentBuilder } from 'jed-ts/extension';
 
 export function configure(builder: EnvironmentBuilder): void {
   // discount(cents, pct) -> the price after a whole-percent discount. STRICT — a NULL argument
@@ -71,9 +71,9 @@ export function configure(builder: EnvironmentBuilder): void {
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
 // console.log(await db.get('SELECT discount(1250, 15) AS sale')); // { sale: 1063n }
-// await db.execute('CREATE TABLE issue_service (id i64 PRIMARY KEY REFERENCES issues(id), price_cents i64)');
-// await db.execute('INSERT INTO issue_service VALUES (1, 1250), (2, 400)');
-// await db.execute('CREATE INDEX sale_price ON issue_service (discount(price_cents, 10))');
+// await db.run('CREATE TABLE issue_service (id i64 PRIMARY KEY REFERENCES issues(id), price_cents i64)');
+// await db.run('INSERT INTO issue_service VALUES (1, 1250), (2, 400)');
+// await db.run('CREATE INDEX sale_price ON issue_service (discount(price_cents, 10))');
 // console.log(await db.get('SELECT id FROM issue_service WHERE discount(price_cents, 10) = 360')); // { id: 2n }
 // await db.close();
 //

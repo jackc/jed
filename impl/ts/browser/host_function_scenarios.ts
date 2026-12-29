@@ -22,7 +22,7 @@ export async function isolatedFunctionsScenario() {
   const a = await createMemoryDatabase({ workerFactory: customWorker });
   const b = await createMemoryDatabase({ workerFactory: customWorker });
   try {
-    const exact = await a.get("SELECT app_add($1::i64) AS n", 9007199254740993n);
+    const exact = await a.get("SELECT app_add($1::i64) AS n", [9007199254740993n]);
     const first = await a.get("SELECT app_next() AS n");
     const second = await a.get("SELECT app_next() AS n");
     const independent = await b.get("SELECT app_next() AS n");
@@ -46,8 +46,8 @@ export async function isolatedFunctionsScenario() {
 export async function persistentFunctionsScenario(name: string) {
   const db = await createDatabase(name, { workerFactory: customWorker });
   try {
-    await db.execute("CREATE TABLE t (n i64)");
-    await db.execute("INSERT INTO t VALUES (app_add(1::i64))");
+    await db.run("CREATE TABLE t (n i64)");
+    await db.run("INSERT INTO t VALUES (app_add(1::i64))");
   } finally {
     await db.close();
   }
@@ -63,8 +63,8 @@ export async function persistentFunctionsScenario(name: string) {
 export async function failedConfigurationScenario(name: string) {
   const seed = await createDatabase(name);
   try {
-    await seed.execute("CREATE TABLE t (n i64)");
-    await seed.execute("INSERT INTO t VALUES (7)");
+    await seed.run("CREATE TABLE t (n i64)");
+    await seed.run("INSERT INTO t VALUES (7)");
   } finally {
     await seed.close();
   }

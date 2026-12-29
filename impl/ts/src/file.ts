@@ -138,7 +138,9 @@ export { DEFAULT_FLUSH_INTERVAL_MS };
 // openDatabase would. A credential creates the file ENCRYPTED (spec/design/encryption.md; it needs a
 // pageSize of at least 1024, 0A000 otherwise). readOnly contradicts creating a file: set, it is 22023.
 export type CreateOptions = OpenOptions & {
+  /** Page size in bytes for a new database. */
   pageSize?: number;
+  /** Passphrase derivation settings at creation. */
   kdf?: Argon2Params;
 };
 
@@ -149,8 +151,10 @@ export type CreateOptions = OpenOptions & {
 // high-water (pageCount × pageSize, spec/design/memory.md §8.2): a commit past it fails 54P06; zero,
 // negative, or absent is unlimited.
 export type MemoryOptions = {
+  /** Page size in bytes for a new database. */
   pageSize?: number;
   environment?: Environment;
+  /** Committed storage ceiling in bytes. Non-positive means unlimited. */
   maxStorageBytes?: bigint;
 };
 
@@ -268,23 +272,32 @@ function writeFullImage(
 // ONLY: the data survives a process crash (the OS page cache still flushes) but NOT an OS crash / power
 // loss. Never changes what a query observes or the on-disk bytes; default false.
 export type OpenOptions = {
+  /** Page cache budget in bytes. */
   cacheBytes?: number;
+  /** Open for reading only. */
   readOnly?: boolean;
+  /** Work memory in bytes before spilling, where supported. */
   workMem?: number;
+  /** Skip durability barriers. For disposable test files only. */
   skipFsync?: boolean;
   // synchronous is the durability mode (Synchronous above; transactions.md §9). Default "on".
+  /** Commit durability mode. Defaults to on. */
   synchronous?: Synchronous;
   // flushIntervalMs is how long a synchronous = "off" batch may stay pending, in milliseconds, before it
   // is flushed (spec/design/validated-cow.md §4.1), measured on the environment's clock source. 0 turns
   // the time-based flush off. Ignored under synchronous = "on"; the handle's file attachments follow it.
   // Default DEFAULT_FLUSH_INTERVAL_MS.
+  /** Maximum delay before flushing relaxed commits, in milliseconds. */
   flushIntervalMs?: number;
+  /** File coordination mode. Defaults to auto. */
   locking?: Locking;
+  /** File lock wait in milliseconds. */
   fileLockTimeoutMs?: number;
   // idleInTransactionTimeoutMs is a page-service owner's idle-in-transaction timeout for client write
   // transactions (spec/design/page-service.md §11.1): a client holding the writer gate that sends
   // nothing for this long is revoked (25P03 at its next request). Absent is the 60 s default; 0
   // disables it. Only the page service (`locking = "auto"`) reads it.
+  /** Idle timeout for a page client holding the writer, in milliseconds. */
   idleInTransactionTimeoutMs?: number;
   // idleSessionTimeoutMs closes a page-service connection idle between transactions for this long
   // (page-service.md §11.1); absent or 0 never does. yieldGraceMs and shutdownGraceMs are how long
@@ -292,15 +305,20 @@ export type OpenOptions = {
   // maxConnections bounds an owner's connections (53300 beyond it); absent or 0 is unlimited. Only
   // the page service (`locking = "auto"`) reads them, as an owner's limits; a client keeps them for
   // the day it becomes owner.
+  /** Idle timeout between page client transactions, in milliseconds. */
   idleSessionTimeoutMs?: number;
+  /** Grace period when yielding ownership, in milliseconds. */
   yieldGraceMs?: number;
+  /** Grace period for active clients on shutdown, in milliseconds. */
   shutdownGraceMs?: number;
+  /** Maximum page service connections. Zero means unlimited. */
   maxConnections?: number;
   // ownership is the opener's ownership preference under the page service (page-service.md §8.2):
   // "prefer" (the default) becomes owner when the database is free and asks a yielding owner to
   // yield; "yield" hands ownership to a prefer requester (for tools); "never" never owns (an open with
   // no owner fails 55006, and a client never promotes). Only the page service (`locking = "auto"`)
   // reads it.
+  /** Page service ownership preference. */
   ownership?: Ownership;
   // The handle's Environment (spec/design/environment.md): the file's referenced collations, zones,
   // and host functions resolve against it at open, and it supplies the random + clock sources. A
@@ -310,13 +328,16 @@ export type OpenOptions = {
   // commit that would grow livePages × pageSize past it fails 54P06. Zero, negative, or absent is
   // unlimited (the default). A handle setting, not stored in the file; Database.setMaxStorageBytes
   // changes it.
+  /** Committed storage ceiling in bytes. Non-positive means unlimited. */
   maxStorageBytes?: bigint;
   // credential unlocks an encrypted file (spec/design/encryption.md §5): required for one (28P02
   // without it, 28P01 when it does not unwrap the key), refused for a plaintext file (28P03). A handle
   // argument only — never stored, never shown.
+  /** Credential for an encrypted file. */
   credential?: Credential;
   // scratchEncryption is whether the handle seals its scratch files (ScratchEncryption above): "auto"
   // (the default) seals them when the database is encrypted.
+  /** Encryption policy for scratch files. */
   scratchEncryption?: ScratchEncryption;
 };
 
@@ -357,7 +378,7 @@ export function openVia(
 }
 
 function isXX001(e: unknown): boolean {
-  return e instanceof EngineError && e.code() === "XX001";
+  return e instanceof EngineError && e.code === "XX001";
 }
 
 // staleKey is 28P04: the owner rekeyed the database, so the held data key no longer opens it.

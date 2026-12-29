@@ -1658,17 +1658,23 @@ export type SessionOptions = {
   capturePaths?: boolean;
   // Typed extension values fixed for this session (session.md §6.1).
   bindings?: readonly SessionBinding[];
+  /** Limit in bytes for a single scalar. */
   maxScalarBytes?: bigint;
   // The live logical query-memory budget per statement (spec/design/memory.md §2); absent or
   // non-positive ⇒ unlimited (the default). Over-budget fails 54P05.
+  /** Logical memory ceiling in bytes for each query. */
   maxQueryMemoryBytes?: bigint;
+  /** Cost ceiling for each statement. Zero disables the limit. */
   maxCost?: bigint;
   // The per-session cumulative cost budget (spec/design/session.md §5.4); absent ⇒ unlimited (the
   // default). Bounds the whole session: when a checkpoint finds the session's running total at the limit, the
   // in-flight statement aborts 54P02 (and once spent, every further statement is rejected at
   // admission). Sibling to maxCost, which bounds one statement.
+  /** Cumulative session cost ceiling. Zero disables the limit. */
   lifetimeMaxCost?: bigint;
+  /** Maximum SQL length in bytes. */
   maxSqlLength?: number;
+  /** Writer wait in milliseconds. The async default is 5000. Zero waits indefinitely. */
   lockTimeoutMs?: number;
   // Whether the session's commits wait until they are durable in their own file (spec/design/api.md
   // §2.11); absent ⇒ "visible".
@@ -1677,6 +1683,7 @@ export type SessionOptions = {
   // the default: the handle's OpenOptions.workMem for a session minted from a Database (256 MiB unless
   // set) — use setWorkMem(0) for the 0 ⇒ unlimited (never-spill) form.
   // Unlike maxCost/lifetimeMaxCost, whose default genuinely is 0 ⇒ unlimited (api.md §2.1).
+  /** Work memory in bytes before spilling, where supported. */
   workMem?: number;
   // The table-privilege set granted to every table — the GRANT … ON ALL TABLES default
   // (spec/design/session.md §5.3). Absent ⇒ all four (the default), so a fresh session is
@@ -1685,28 +1692,34 @@ export type SessionOptions = {
   // Whether PERSISTENT DDL (CREATE/DROP/ALTER of persistent relations) is permitted; a denied schema
   // change is 42501 (§5.3). Absent ⇒ on. Its scope narrows with temporary tables (temp-tables.md §5):
   // allowTempDdl is the temp-scoped sibling gate.
+  /** Allow persistent schema changes. */
   allowDdl?: boolean;
   // Whether SESSION-LOCAL temporary-table DDL is permitted (spec/design/temp-tables.md §5); a denied
   // temp DDL is 42501. Absent ⇒ INHERIT allowDdl's value (back-compat: one gate governs all DDL). The
   // untrusted-scratch pattern is allowDdl=false + allowTempDdl=true — private scratch tables only.
+  /** Allow temporary schema changes. Defaults to allowDdl. */
   allowTempDdl?: boolean;
   // Whether CREATE FUNCTION … LANGUAGE internal may bind a host kernel (one registered with
   // EnvironmentBuilder.registerKernel, named component.name); binding one of jed's own kernels needs
   // allowDdl alone (42501 when denied). Absent ⇒ allowDdl's value.
+  /** Allow SQL functions to bind registered host kernels. Defaults to allowDdl. */
   allowHostKernels?: boolean;
   // The per-session RESIDENT budget for session-local temp tables, in BYTES (spec/design/temp-tables.md
   // §6); 0 ⇒ never spill; absent ⇒ the engine default (DEFAULT_TEMP_BUFFERS). Past it a host with a
   // spill sink moves the temp domain to a scratch file with a page cache this size.
+  /** Resident budget for temporary tables, in bytes. */
   tempBuffers?: number;
   // The per-session storage CEILING for session-local temp tables, in BYTES (spec/design/temp-tables.md
   // §7); 0 ⇒ unlimited; absent ⇒ the engine default (DEFAULT_MAX_TEMP_STORAGE_BYTES). Bounds the
   // RETAINED temp storage neither cost ceiling covers — an over-ceiling temp write aborts 54P03, whether
   // the domain is resident or spilled.
+  /** Storage ceiling for temporary tables, in bytes. */
   maxTempStorageBytes?: number;
   // The session time zone (spec/design/session.md §6.2, timezones.md §9.4): the zone a timestamptz is
   // decomposed in by date_trunc / EXTRACT / the cross-family casts. Absent ⇒ UTC. Accepts UTC, a fixed
   // ±HH:MM offset, or a named IANA zone a loaded JTZ bundle provides; an invalid value falls back to
   // UTC at construction (the validated setter is Session.setTimeZone — 22023).
+  /** Session time zone. Defaults to UTC. */
   timeZone?: string;
 };
 

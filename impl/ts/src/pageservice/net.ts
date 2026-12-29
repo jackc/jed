@@ -7,9 +7,17 @@
 
 import type { Credential } from "../crypto.ts";
 import type { Engine } from "../executor.ts";
-import type { ClientAnswer } from "./client_worker.ts";
 import type { PsCommitSummary } from "./codec.ts";
 import type { ServiceState } from "./shared_state.ts";
+
+// The worker's answers: connected (or a reply-less frame written), a reply frame (notices: how many
+// commit notices the connection posted before it arrived, counted over the link's life), or the
+// connection is gone (unsent: it was already gone before the frame could be written; failure: a stream
+// transport's standard error tail, or why it could not run, for a failed open's message).
+export type ClientAnswer =
+  | { ok: true }
+  | { frame: Uint8Array; notices?: number }
+  | { lost: string; unsent?: boolean; failure?: string };
 
 // ClientLink is one page client's connection as its engine thread drives it: the socket worker's
 // requests (connect, send a frame, wait for the next answer, skip to the next frame, drop the

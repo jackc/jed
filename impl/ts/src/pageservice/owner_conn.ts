@@ -1264,7 +1264,7 @@ export class Connection {
       sqlstate = error.sqlstate;
       fatal = error.fatal;
     } else if (error instanceof EngineError) {
-      sqlstate = error.code();
+      sqlstate = error.code;
     }
     if (error instanceof EngineError) message = message.replace(/^[0-9A-Z]{5}: /, "");
     if (this.dead) return;

@@ -1059,3 +1059,9 @@ arg "<candidate>"
 arg "<baseline>"
 '''
 run = 'ruby bench/workloads/compare.rb "$usage_candidate" "$usage_baseline"'
+
+[tasks."ts:package"]
+description = "Compile and pack jed-ts, then test an isolated install or save the tarball"
+depends = ["ts:lock_build"]
+usage = 'arg "[output]" help="Save the tarball at this path instead of testing it"'
+run = 'ruby scripts/ts_package.rb ${usage_output:+"$usage_output"}'

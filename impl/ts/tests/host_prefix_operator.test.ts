@@ -20,7 +20,7 @@ function stateOf(fn: () => unknown): string {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     return `?${String(e)}`;
   }
   return "";

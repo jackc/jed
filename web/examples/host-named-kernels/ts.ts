@@ -6,7 +6,7 @@ import {
   render,
   textValue,
   type EnvironmentBuilder
-} from 'jed-ts/browser/worker';
+} from 'jed-ts/extension';
 
 export function configure(builder: EnvironmentBuilder): void {
   // myapp.status_label: a kernel over an enum with exactly these labels. SQL binds it to a

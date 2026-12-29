@@ -65,7 +65,7 @@ function errOf(s: Session, sql: string, params: Value[] = []): EngineError | nul
 function wantErr(s: Session, sql: string, code: string, params: Value[] = []): EngineError {
   const e = errOf(s, sql, params);
   assert.ok(e !== null, `${sql}: no error, want ${code}`);
-  assert.equal(e.code(), code, `${sql}: ${e.message}`);
+  assert.equal(e.code, code, `${sql}: ${e.message}`);
   return e;
 }
 

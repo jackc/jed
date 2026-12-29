@@ -47,7 +47,7 @@ for (const mode of ["deserialize", "attach"]) {
         const insert = `INSERT INTO ${name} VALUES (2, '[10,20)')`;
         assert.throws(
           () => s.execute(insert),
-          (e: unknown) => e instanceof EngineError && e.code() === "54P05",
+          (e: unknown) => e instanceof EngineError && e.code === "54P05",
         );
         // One active GiST leaf and one visited entry, with no inherited balance.
         s.setMaxQueryMemoryBytes(8176n + 36n);

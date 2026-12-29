@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  AsyncPreparedStatement,
-  AsyncRows,
-  AsyncSession,
-  AsyncTransaction,
+  PreparedStatement,
+  Rows,
+  Session,
+  Transaction,
   RuntimeConnection,
   acquireWorker,
 } from "../src/async/client.ts";
@@ -69,15 +69,15 @@ test("transaction cleanup and handle close remain retryable after rejected admis
       transport.reject(request);
     } else transport.reply(request, null);
   };
-  const transaction = new AsyncTransaction(connection, 1, 2);
+  const transaction = new Transaction(connection, 1, 2);
   await assert.rejects(transaction.commit(), queueFull);
   await assert.rejects(transaction.rollback(), queueFull);
   await transaction.rollback();
   assert.equal(transport.requests.filter((request) => request.op === "rollback").length, 2);
-  const session = new AsyncSession(connection, 1);
+  const session = new Session(connection, 1);
   await assert.rejects(session.close(), queueFull);
   await session.close();
-  const statement = new AsyncPreparedStatement(connection, 3, 1);
+  const statement = new PreparedStatement(connection, 3, 1);
   await assert.rejects(statement.close(), queueFull);
   await statement.close();
 });
@@ -139,7 +139,7 @@ test("concurrent row reads serialize and close releases the batch reservation", 
       cost: 42n,
       done: true,
     });
-  const rows = new AsyncRows(connection, {
+  const rows = new Rows<Value[]>(connection, {
     cursor: 1,
     columnNames: ["n"],
     columnTypes: ["i64"],
@@ -184,7 +184,7 @@ test("resident reads preserve order across a queued fetch and close", async () =
     if (fetched === 1) reply();
     else releaseFetch = reply;
   };
-  const rows = new AsyncRows(connection, {
+  const rows = new Rows<Value[]>(connection, {
     cursor: 1,
     columnNames: ["n"],
     columnTypes: ["i64"],
@@ -228,7 +228,7 @@ test("a close queued ahead of a resident read discards the remaining batch", asy
           }
         : null,
     );
-  const rows = new AsyncRows(connection, {
+  const rows = new Rows<Value[]>(connection, {
     cursor: 1,
     columnNames: ["n"],
     columnTypes: ["i64"],
@@ -269,7 +269,7 @@ test("abort discards resident rows and reaches a live worker cursor", async () =
       });
     }
   };
-  const rows = new AsyncRows(
+  const rows = new Rows<Value[]>(
     connection,
     { cursor: 1, columnNames: ["n"], columnTypes: ["i64"], rowsAffected: null, cost: 0n },
     undefined,
@@ -280,7 +280,7 @@ test("abort discards resident rows and reaches a live worker cursor", async () =
   controller.abort();
   await assert.rejects(
     rows.next(),
-    (error) => error instanceof EngineError && error.code() === "57014",
+    (error) => error instanceof EngineError && error.code === "57014",
   );
   assert.equal((await rows.next()).done, true);
   connection.reserveResult()();
@@ -306,7 +306,7 @@ test("a malformed later value rejects the complete batch before its first row", 
           }
         : null,
     );
-  const rows = new AsyncRows(connection, {
+  const rows = new Rows<Value[]>(connection, {
     cursor: 1,
     columnNames: ["n"],
     columnTypes: ["i64"],
@@ -333,7 +333,7 @@ test("a fetched batch owns decoded values before later pulls", async () => {
     [{ kind: "bytea", bytes: new Uint8Array([2]) }],
   ]);
   transport.handle = (request) => transport.reply(request, { rows: wire, done: true, cost: 2n });
-  const rows = new AsyncRows(connection, {
+  const rows = new Rows<Value[]>(connection, {
     cursor: 1,
     columnNames: ["n"],
     columnTypes: ["bytea"],
@@ -355,7 +355,7 @@ test("a malformed empty batch closes its worker cursor and releases its reservat
       request,
       request.op === "fetch" ? { rows: packedRows([]), done: false, cost: 0n } : null,
     );
-  const rows = new AsyncRows(connection, {
+  const rows = new Rows<Value[]>(connection, {
     cursor: 1,
     columnNames: [],
     columnTypes: [],
@@ -376,7 +376,7 @@ test("a malformed empty batch closes its worker cursor and releases its reservat
 test("ergonomic binding preflights nested arrays before conversion and rejects huge option integers", async () => {
   const transport = new FakeTransport();
   const connection = new RuntimeConnection(transport, { maxQueuedBytes: 1024 });
-  const session = new AsyncSession(connection, 1);
+  const session = new Session(connection, 1);
   const large = new Array<JsParam>(1000).fill(null);
   large.map = () => {
     throw new Error("mapping must follow admission");
@@ -387,18 +387,18 @@ test("ergonomic binding preflights nested arrays before conversion and rejects h
     session.all.bind(session),
   ]) {
     await assert.rejects(
-      operation("SELECT $1", large),
+      operation("SELECT $1", [large]),
       (error) => error instanceof TransportError && error.code === "RESULT_TOO_LARGE",
     );
   }
   const cycle: JsParam[] = [];
   cycle.push(cycle);
-  await assert.rejects(session.run("SELECT $1", cycle), TransportError);
+  await assert.rejects(session.run("SELECT $1", [cycle]), TransportError);
   await assert.rejects(session.configure({ maxCost: 1n << 100_000n }), TransportError);
   assert.equal(transport.requests.length, 0);
 });
 
-test("ergonomic results bound decimal rendering before allocating its large text", async () => {
+test("native decimal results avoid expanding large display scales", async () => {
   const transport = new FakeTransport();
   const connection = new RuntimeConnection(transport, { maxBatchBytes: 512, maxResultBytes: 512 });
   transport.handle = (request) =>
@@ -414,11 +414,8 @@ test("ergonomic results bound decimal rendering before allocating its large text
             }
           : null,
     );
-  const session = new AsyncSession(connection, 1);
-  await assert.rejects(
-    session.get("SELECT 0::numeric(1000,1000)"),
-    (error) => error instanceof TransportError && error.code === "RESULT_TOO_LARGE",
-  );
+  const session = new Session(connection, 1);
+  assert.deepEqual(await session.get("SELECT 0::numeric(1000,1000)"), { n: Decimal.zero(16383) });
   connection.reserveResult()();
 });
 

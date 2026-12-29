@@ -5,7 +5,7 @@ import {
   intValue,
   nullValue,
   type EnvironmentBuilder
-} from 'jed-ts/browser/worker';
+} from 'jed-ts/extension';
 
 export function configure(builder: EnvironmentBuilder): void {
   // last_item(anyarray) -> anyelement: the last element of an array of any type, returned as that

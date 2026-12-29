@@ -72,7 +72,7 @@ test("ordinary browsers cancel resident scans before their first result batch", 
     isolated: false,
     code: "57014",
     progressed: true,
-    status: "Failed",
+    status: "failed",
     recovered: "7",
   });
 });

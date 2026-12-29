@@ -1,6 +1,6 @@
 // issue-aggregates.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { intValue, textValue, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { intValue, textValue, type EnvironmentBuilder } from 'jed-ts/extension';
 
 export function configure(builder: EnvironmentBuilder): void {
   // sum_sq(i64) -> the sum of squares. The state is an ordinary SQL value (here an i64) that starts

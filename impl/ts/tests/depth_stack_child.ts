@@ -155,7 +155,7 @@ function runAll(stmts: string[]): string {
       db.execute(sql);
     } catch (e) {
       if (e instanceof RangeError) return "overflow";
-      if (e instanceof EngineError) return e.code();
+      if (e instanceof EngineError) return e.code;
       return `non-engine: ${e}`;
     }
   }
@@ -171,7 +171,7 @@ function deepestAccepted(sh: Shape): number {
         parseSQL(sql);
         return false;
       } catch (e) {
-        if (e instanceof EngineError && e.code() === "54001") return true;
+        if (e instanceof EngineError && e.code === "54001") return true;
         throw e;
       }
     });
@@ -202,7 +202,7 @@ function viewChain(): { name: string; depth: number; deepest: string; past: stri
         last++;
       } catch (e) {
         if (!(e instanceof EngineError)) throw e;
-        past = e.code();
+        past = e.code;
         break;
       }
     }
@@ -237,7 +237,7 @@ function longInList(): void {
       db.execute(sql);
     } catch (e) {
       if (e instanceof RangeError) code = "overflow";
-      else if (e instanceof EngineError) code = e.code();
+      else if (e instanceof EngineError) code = e.code;
       else throw e;
     }
     const used = process.cpuUsage(started);

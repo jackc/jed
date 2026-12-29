@@ -12,15 +12,18 @@
 jed has a **single writer**: at most one write transaction at a time, with readers never blocked
 except during the brief commit. A transaction's changes apply all-or-nothing.
 
-The `update` helper runs a read-write transaction that commits on success and rolls back if your code
-signals an error — the safest default; there's a read-only `view` helper too. Rust and TypeScript
-spell them `update` and `view`; Go has one `BeginFunc` that takes `TxOptions` choosing read-write
-(the default) or read-only. Each is available on the `Database` handle (where each call mints a
-fresh session) or on a session you've minted. For finer control, the explicit `begin` / `commit` /
-`rollback` form lives on a **session** — mint one with `db.session(...)` and drive the block across
-calls; Go's `Begin` also works on the `Database`. In TypeScript, await each operation: `await db.update(async (tx) => { ... })`,
-`await db.session(...)`, and `await session.begin()`. Use the transaction proxy returned by
-`begin()` throughout the block; it retains ownership across application awaits.
+Transaction callbacks commit on success and roll back on error. Rust offers `update` and
+`view`. Go uses `BeginFunc` with `TxOptions`. TypeScript uses `await db.transaction(fn)`
+for writes and `await db.transaction(fn, { readOnly: true })` for a read-only snapshot.
+A database creates a fresh session for the callback. You can also call these helpers on a session.
+
+For explicit control, begin on a session and commit or roll back the transaction. Go also
+supports `Begin` on the database. TypeScript's `await session.begin({ readOnly, signal })`
+returns a transaction that owns the session until it ends. Use `tx` for every statement
+inside a callback. A competing write through `db` waits for the writer, then fails with
+`55P03` after five seconds by default. Set `lockTimeoutMs` on open or on the session
+to change the wait. Zero waits indefinitely. A transaction's `signal` applies to its
+statements, fetches and commit. Rollback remains available after cancellation.
 
 The closure owns the transaction's lifetime: issuing `COMMIT` or `ROLLBACK` from inside it (as SQL,
 or by calling `tx.commit()` / `tx.rollback()`) is refused with `2D000`, and the SQL form fails the

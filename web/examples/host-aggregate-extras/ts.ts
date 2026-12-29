@@ -1,6 +1,6 @@
 // estimate-aggregates.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { intValue, type EnvironmentBuilder, type Value } from 'jed-ts/browser/worker';
+import { intValue, type EnvironmentBuilder, type Value } from 'jed-ts/extension';
 
 const intOf = (v: Value): bigint => (v.kind === 'int' ? v.int : 0n);
 
@@ -50,8 +50,8 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./estimate-aggregates.ts', import.meta.url).href
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
-// await db.execute('CREATE TABLE issue_estimate (id i64 PRIMARY KEY REFERENCES issues(id), v i64)');
-// await db.execute('INSERT INTO issue_estimate VALUES (1, 5), (2, NULL), (3, 7), (4, 1)');
+// await db.run('CREATE TABLE issue_estimate (id i64 PRIMARY KEY REFERENCES issues(id), v i64)');
+// await db.run('INSERT INTO issue_estimate VALUES (1, 5), (2, NULL), (3, 7), (4, 1)');
 // console.log(await db.all(`SELECT id, msum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s,
 //   missing(v) OVER () AS m, rows(*) OVER () AS n FROM issue_estimate ORDER BY id`));
 // // [{ id: 1n, s: 5n, m: 1n, n: 4n }, { id: 2n, s: 5n, m: 1n, n: 4n },

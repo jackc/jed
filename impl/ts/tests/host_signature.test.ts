@@ -46,7 +46,7 @@ function oneVal(s: Session, sql: string, ...params: Value[]): string {
 }
 
 function errCode(s: Session, sql: string, ...params: Value[]): string {
-  return errOf(() => queryOutcome(s, sql, params)).code();
+  return errOf(() => queryOutcome(s, sql, params)).code;
 }
 
 test("operator registration binds the function's fixed array slots", () => {
@@ -57,16 +57,16 @@ test("operator registration binds the function's fixed array slots", () => {
     b.registerOperator({ symbol: "%%", function: "arr", right, prefix: true });
   prefix("integer[][]");
   prefix("text[]");
-  assert.equal(errOf(() => prefix("i32[]")).code(), "42723");
-  assert.equal(errOf(() => prefix("i64[]")).code(), "42883");
-  assert.equal(errOf(() => prefix("absent[]")).code(), "42704");
+  assert.equal(errOf(() => prefix("i32[]")).code, "42723");
+  assert.equal(errOf(() => prefix("i64[]")).code, "42883");
+  assert.equal(errOf(() => prefix("absent[]")).code, "42704");
   b.registerFunction(fn("poly", ["anyarray"], "anyarray"));
   b.registerFunction(fn("derived", ["text[]"], "same_as_input"));
   for (const name of ["poly", "derived"]) {
     assert.equal(
       errOf(() =>
         b.registerOperator({ symbol: "!!", function: name, right: "text[]", prefix: true }),
-      ).code(),
+      ).code,
       "42883",
     );
   }
@@ -101,7 +101,7 @@ test("reserved array operators cannot be shadowed, including over registered ele
   ]) {
     b.registerFunction(fn("reserved", [left, right], "boolean"));
     assert.equal(
-      errOf(() => b.registerOperator({ symbol, function: "reserved", left, right })).code(),
+      errOf(() => b.registerOperator({ symbol, function: "reserved", left, right })).code,
       "42723",
       `${left} ${symbol} ${right}`,
     );
@@ -133,7 +133,7 @@ test("generic signature registration errors", () => {
   ];
   for (const [args, result, code, message] of cases) {
     const e = errOf(() => Environment.builder().registerFunction(fn("f", args, result)));
-    assert.equal(e.code(), code, `${args} → ${result}`);
+    assert.equal(e.code, code, `${args} → ${result}`);
     assert.ok(e.message.includes(message), `${args} → ${result}: ${e.message}`);
   }
   // The signatures PostgreSQL's CREATE FUNCTION accepts are accepted.
@@ -153,12 +153,12 @@ test("generic signature registration errors", () => {
   }
   // One signature per name: a one-member family is its type, and T[][] is T[].
   assert.equal(
-    errOf(() => b.registerFunction(fn("ok", ["anyelement"], "anyelement"))).code(),
+    errOf(() => b.registerFunction(fn("ok", ["anyelement"], "anyelement"))).code,
     "42723",
   );
-  assert.equal(errOf(() => b.registerFunction(fn("ok", ["i32[]"], "i64"))).code(), "42723");
+  assert.equal(errOf(() => b.registerFunction(fn("ok", ["i32[]"], "i64"))).code, "42723");
   b.registerFunction(fn("one", ["text"], "text"));
-  assert.equal(errOf(() => b.registerFunction(fn("one", ["family:text"], "text"))).code(), "42723");
+  assert.equal(errOf(() => b.registerFunction(fn("one", ["family:text"], "text"))).code, "42723");
   // A lane kernel and an engine kernel take concrete scalar types only.
   const lane: HostLaneKernel = () => {};
   const laneFn = (argTypes: string[], result: string): HostFunctionSpec => ({
@@ -167,8 +167,8 @@ test("generic signature registration errors", () => {
     result,
     laneKernel: lane,
   });
-  assert.equal(errOf(() => b.registerFunction(laneFn(["family:integer"], "i64"))).code(), "22023");
-  assert.equal(errOf(() => b.registerFunction(laneFn(["i64"], "i64[]"))).code(), "22023");
+  assert.equal(errOf(() => b.registerFunction(laneFn(["family:integer"], "i64"))).code, "22023");
+  assert.equal(errOf(() => b.registerFunction(laneFn(["i64"], "i64[]"))).code, "22023");
   assert.equal(
     errOf(() =>
       b.registerFunction({
@@ -177,7 +177,7 @@ test("generic signature registration errors", () => {
         result: "anyelement",
         engineKernel: "int64_add",
       }),
-    ).code(),
+    ).code,
     "22023",
   );
   // A polymorphic pseudo-type name is no host type's.
@@ -190,15 +190,14 @@ test("generic signature registration errors", () => {
         input: (t: string) => BigInt(t),
         output: (v: bigint) => String(v),
       }),
-    ).code(),
+    ).code,
     "42710",
   );
   // A cast or operator binds a concrete function only.
   b.registerFunction(fn("to_text", ["anyelement"], "text"));
   assert.equal(
-    errOf(() =>
-      b.registerOperator({ symbol: "+", function: "ok", left: "i32", right: "i32" }),
-    ).code(),
+    errOf(() => b.registerOperator({ symbol: "+", function: "ok", left: "i32", right: "i32" }))
+      .code,
     "42883",
   );
 });

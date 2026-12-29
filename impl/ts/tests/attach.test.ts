@@ -72,7 +72,7 @@ function errCode(s: Session, sql: string): string {
   try {
     s.execute(sql);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error(`${sql}: expected an error, got none`);
@@ -83,7 +83,7 @@ function attachErrCode(db: Database, name: string): string {
   try {
     db.attach(name, attachMemory(), false);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error(`attach ${name}: expected an error, got none`);
@@ -94,7 +94,7 @@ function detachErrCode(db: Database, name: string): string {
   try {
     db.detach(name);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error(`detach ${name}: expected an error, got none`);
@@ -366,7 +366,7 @@ test("file attach: one durable writer per transaction (0A000)", () => {
     s.execute("INSERT INTO extra.e VALUES (1)"); // a SECOND durable (file) database dirtied
     assert.throws(
       () => s.commit(),
-      (e: unknown) => e instanceof EngineError && e.code() === "0A000",
+      (e: unknown) => e instanceof EngineError && e.code === "0A000",
     );
     // Nothing was committed — both files are still empty of the attempted rows.
     assert.deepEqual(intCol(s, "SELECT count(*) FROM m"), [0n]);
@@ -468,7 +468,7 @@ test("file attach: missing file is 58P01, leaves the name free", () => {
     const db = memDb();
     assert.throws(
       () => db.attach("x", attachFile(join(dir, "nope.jed")), true),
-      (e: unknown) => e instanceof EngineError && e.code() === "58P01",
+      (e: unknown) => e instanceof EngineError && e.code === "58P01",
     );
     // The name is free after the failed attach.
     db.attach("x", attachMemory(), false);

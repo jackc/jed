@@ -1,6 +1,6 @@
 // tag-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { EngineError, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { EngineError, type EnvironmentBuilder } from 'jed-ts/extension';
 
 const utf8 = new TextEncoder();
 const text = new TextDecoder();
@@ -73,14 +73,14 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./tag-extension.ts', import.meta.url).href
 // });
 // await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
-// await db.execute('CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])');
-// await db.execute("INSERT INTO issue_tags VALUES (1, '{sql,embedded}')");
+// await db.run('CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])');
+// await db.run("INSERT INTO issue_tags VALUES (1, '{sql,embedded}')");
 //
 // // A store checks every element against tag(12).
 // try {
-//   await db.execute("INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')");
+//   await db.run("INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')");
 // } catch (e) {
-//   if (!(e instanceof EngineError) || e.code() !== '22001') throw e;
+//   if (!(e instanceof EngineError) || e.code !== '22001') throw e;
 // }
 // // An explicit cast cuts instead, and jed_columns names the type with its modifier.
 // const r = await db.get(

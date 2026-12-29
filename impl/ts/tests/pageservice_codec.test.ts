@@ -150,7 +150,7 @@ function buildMessage(name: string, row: TomlRow, pageSize: number): PsMessage {
 function assertViolation(fn: () => unknown, label: string): void {
   assert.throws(
     fn,
-    (e: unknown) => e instanceof EngineError && e.code() === "08P01",
+    (e: unknown) => e instanceof EngineError && e.code === "08P01",
     `${label}: expected 08P01`,
   );
 }

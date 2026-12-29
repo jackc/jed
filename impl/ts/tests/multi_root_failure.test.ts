@@ -74,7 +74,7 @@ function armFault(storage: Engine, fault: CommitFault): void {
 }
 
 function assertCode(f: () => void, code: string): void {
-  assert.throws(f, (e: unknown) => e instanceof EngineError && e.code() === code);
+  assert.throws(f, (e: unknown) => e instanceof EngineError && e.code === code);
 }
 
 test("failed main persist leaves an in-memory attachment intact", () => {

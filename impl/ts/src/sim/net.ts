@@ -20,7 +20,7 @@ import type { RandomSource } from "../seam.ts";
 import type { BlockStore } from "../blockstore.ts";
 import type { Engine } from "../executor.ts";
 import type { FileHost } from "../filehost.ts";
-import type { ClientAnswer } from "../pageservice/client_worker.ts";
+import type { ClientAnswer } from "../pageservice/net.ts";
 import {
   PS_CODE_COMMIT_NOTICE,
   PS_CODE_NOTICE,

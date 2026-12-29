@@ -29,7 +29,7 @@ function errCode(db: Handle, sql: string): string {
   try {
     db.execute(sql);
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error(`expected an EngineError from ${sql}`);
@@ -351,7 +351,7 @@ test("the read-only message names the main statement", () => {
       () => db.execute(sql),
       (e) =>
         e instanceof EngineError &&
-        e.code() === "25006" &&
+        e.code === "25006" &&
         e.message.includes(`cannot execute ${kind} in a read-only transaction`),
       sql,
     );

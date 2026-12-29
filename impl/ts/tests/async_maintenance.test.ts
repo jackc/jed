@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import {
   type Argon2Params,
-  type AsyncDatabase,
+  type Database,
   createDatabase,
   createMemoryDatabase,
   type Credential,
@@ -29,17 +29,17 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 function sqlstate(code: string): (error: unknown) => boolean {
   return (error) => {
     assert.ok(error instanceof EngineError, String(error));
-    assert.equal(error.code(), code);
+    assert.equal(error.code, code);
     return true;
   };
 }
 
-async function count(db: AsyncDatabase): Promise<bigint> {
+async function count(db: Database): Promise<bigint> {
   const row = await db.get("SELECT count(*) AS n FROM t");
   return row!.n as bigint;
 }
 
-async function populate(db: AsyncDatabase): Promise<void> {
+async function populate(db: Database): Promise<void> {
   await db.executeScript(
     "CREATE TABLE t (id i64 PRIMARY KEY, note text);" +
       "INSERT INTO t SELECT g, 'secret-' || g FROM generate_series(1, 2000) g",
@@ -51,16 +51,16 @@ test("compact returns dead pages and never waits for a session", async () => {
   const db = await createDatabase(path, { pageSize: PAGE, skipFsync: true });
   try {
     await populate(db);
-    await db.execute("DELETE FROM t WHERE id > 100");
+    await db.run("DELETE FROM t WHERE id > 100");
     const before = statSync(path).size;
 
     // A write transaction or an open cursor on another session is 55006, as on the sync API.
     const session = await db.session();
     const tx = await session.begin();
-    await tx.execute("INSERT INTO t VALUES (5000, 'pending')");
+    await tx.run("INSERT INTO t VALUES (5000, 'pending')");
     await assert.rejects(db.compact("main"), sqlstate("55006"));
     await tx.rollback();
-    const rows = await db.query("SELECT id FROM t");
+    const rows = await db.queryValues("SELECT id FROM t");
     await assert.rejects(db.compact("main"), sqlstate("55006"));
     await rows.close();
     await session.close();
@@ -74,7 +74,7 @@ test("compact returns dead pages and never waits for a session", async () => {
     await db.compact("main");
     assert.ok(statSync(path).size < before, `${statSync(path).size} >= ${before}`);
     assert.equal(await count(db), 100n);
-    await db.execute("INSERT INTO t VALUES (6000, 'after')");
+    await db.run("INSERT INTO t VALUES (6000, 'after')");
   } finally {
     await db.close();
   }
@@ -273,7 +273,7 @@ test("an in-memory database compacts but has no credential", async () => {
   const db = await createMemoryDatabase();
   try {
     await populate(db);
-    await db.execute("DELETE FROM t WHERE id > 10");
+    await db.run("DELETE FROM t WHERE id > 10");
     await db.compact("main");
     assert.equal(await count(db), 10n);
     await assert.rejects(db.changeCredential("main", KEY), sqlstate("55000"));
@@ -310,7 +310,7 @@ test("changeCredential rewraps the key so only the new credential opens the file
 
     await db.changeCredential("main", pass, SMALL_KDF);
     // The handle keeps its data key: it reads and writes on.
-    await db.execute("INSERT INTO t VALUES (5000, 'after')");
+    await db.run("INSERT INTO t VALUES (5000, 'after')");
   } finally {
     await db.close();
   }
@@ -342,7 +342,7 @@ test("rekey encrypts, rotates and decrypts through the worker", async () => {
 
   db = await openDatabase(path, { skipFsync: true, scratchEncryption: "on" });
   try {
-    const rows = await db.query("SELECT id FROM t");
+    const rows = await db.queryValues("SELECT id FROM t");
     await assert.rejects(db.rekey("main", KEY), sqlstate("55006"));
     await rows.close();
     await db.rekey("main", KEY);
@@ -356,7 +356,7 @@ test("rekey encrypts, rotates and decrypts through the worker", async () => {
   db = await openDatabase(path, { skipFsync: true, credential: KEY });
   try {
     await db.rekey("main", pass, SMALL_KDF);
-    await db.execute("INSERT INTO t VALUES (5000, 'after')");
+    await db.run("INSERT INTO t VALUES (5000, 'after')");
   } finally {
     await db.close();
   }

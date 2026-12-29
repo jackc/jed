@@ -382,31 +382,32 @@ application interface would still need a concrete use case and evidence.
 
 `jed-ts` exports the Node worker API; `jed-ts/browser` exports the browser worker API.
 Both expose `createDatabase(path, options)`, `createMemoryDatabase(options)` and
-`openDatabase(path, options)` returning an `AsyncDatabase` ([api.md](api.md) §2.1). `backend`
+`openDatabase(path, options)` returning a `Database` ([api.md](api.md) §2.1). `backend`
 is fixed to `typescript` (the default); another value fails with `UNSUPPORTED`. A path names a
 Node file or an OPFS name; `createMemoryDatabase` selects the page-backed in-memory host. The
 async option types layer the host fields (backend, runtime, Unicode/time-zone data, extension
-module; in the browser also `workerFactory`) over the core ones: Node `AsyncCreateOptions` /
-`AsyncMemoryOptions` / `AsyncOpenOptions`; browser `BrowserHostOptions`, `BrowserOpenOptions`,
+module; in the browser also `workerFactory`) over the core ones: Node `CreateOptions` /
+`MemoryOptions` / `OpenOptions`; browser `BrowserHostOptions`, `BrowserOpenOptions`,
 `BrowserCreateOptions = BrowserOpenOptions & { pageSize, kdf }`, `BrowserMemoryOptions`. An empty
-path or `readOnly` on a create fails in the worker as the core does (`22023`). `jed-ts/internal` and repository-relative
+path or `readOnly` on a create fails in the worker as the core does (`22023`). In development, `jed-ts/internal` and repository-relative
 core modules retain synchronous entry points for conformance and existing host tooling;
 they are not the application entry point. Rust and Go APIs are unchanged. `jed-ts` also exports
 `openRemoteDatabase(command, name, options)`, a page client over the stream transport run inside the
 execution worker ([api.md](api.md) §2.1, [spec/pageservice/README.md](../pageservice/README.md) §5.3).
 
-The database offers async `session`, `readSession`, `query`, `execute`, `prepare`,
-`batch`, `executeScript`, `view`, `update`, and `close`. Database conveniences use a fresh
-session per operation; a batch uses one transient session. Explicit sessions retain temp
-tables, SQL transaction state, settings and host bindings. `begin(writable)` returns a
-transaction proxy with its own worker handle token: unrelated calls on its parent session
-fail `BUSY` until that transaction ends. A transaction callback awaits application work
-without surrendering ownership. `view`/`update` roll back on exceptions and commit on
-success. Do not await a competing writer from inside the callback that holds the writer.
+The [application API](ts-api.md#4-the-surface) exposes `run`, `get`, `all`, `query`,
+`queryValues`, `prepare`, `batch` and `executeScript` through `Queryable`. The database creates
+a fresh session per operation, including one for the entire batch. Explicit sessions retain
+temporary tables, SQL transaction state, settings and host bindings. `session.begin({ readOnly })`
+returns a transaction with a worker token. Unrelated calls on its parent session fail `BUSY`
+until it ends. `transaction(fn, {readOnly, signal})` on a database or session commits on success
+and rolls back on exceptions. The signal applies through commit, including cursors and prepared
+statements. Use the supplied transaction for writes. The default writer wait is five seconds
+(`55P03` with a hint), configurable on open and on each session. Zero waits indefinitely.
 
 Session limit setters use `await session.configure({...})`. Database storage controls use
-`await db.setMaxStorageBytes(name, bytes)` and `await db.storageBytes(name)`, with bigint
-bytes and the existing committed-storage semantics (api.md, memory.md §8). Names match
+`await db.setMaxStorageBytes(name, bytes)` and `await db.storageBytes(name)`, with safe integer or bigint
+inputs and bigint results and the existing committed-storage semantics (api.md, memory.md §8). Names match
 `main` or an attachment exactly; an unknown name is `42704`. Limits are shared by the
 handle's sessions, apply at subsequent commits, are not transactional or persisted, and
 non-positive values restore unlimited storage. The gauge excludes pending writes.
@@ -438,18 +439,23 @@ OPFS they write the image to a journal file and copy it over the database (hosts
 message each way: the import counts against `maxQueuedBytes`, and an export over `maxResultBytes`
 fails `RESULT_TOO_LARGE`; its buffer is transferred.
 
-`query(sql, Value[], {signal})` and prepared `query(Value[], {signal})` return async,
-single-pass rows. Column names/types and command count are returned at open; cost is final
-after drain. `next()` fetches only on demand, `return()`/early loop exit and `close()` release
-the cursor, and `Symbol.asyncDispose` supports explicit resource management. `execute`
-drains/discards results and retains the command tag. `run/get/all` accept the existing JS
-parameter mapping and object rows; `all` is a bounded collector. Prepared statements are
+`query` streams object rows and `queryValues` streams positional tagged rows. Both take a
+readonly parameter array followed by optional operation settings. Prepared methods omit the SQL.
+`columns` gives the name and type of each column at open. Cost is final after drain. `next()`
+fetches on demand and early loop exit, `close()` or async disposal release the cursor. `run`
+drains results and returns the command tag. `get` reads the first object and `all` collects
+objects up to `maxCollectBytes`. Prepared statements are
 worker-owned, reusable on their originating handle, and have async `close`/disposal.
 `batch` executes statements or prepared bindings in order, stopping on the first error.
 It introduces no transaction: preceding autocommits stay committed, while statements in
 an explicit block share that block. `executeScript` retains the existing atomic script rule.
 
-Requests carry protocol version 2, strictly increasing request IDs, a session ID, an
+The database also accepts `attach`, `detach`, `upgradeCollations`, `dataVersion` and
+`setCommitHook` ([ts-api.md §7](ts-api.md#7-implementation-details)). The worker sends commit
+events as successful messages with reserved id zero, in delivery order. Registering or removing
+a listener is acknowledged before subsequent events use the new listener.
+
+Requests carry protocol version 3, strictly increasing request IDs, a session ID, an
 optional transaction ID and operation-specific data. Values carry their own version 1
 tag and an explicit recursive kind. Structured clone carries exact bigints; floats use IEEE
 bit payloads (preserving NaN payloads, infinities and negative zero). Dedicated byte arrays
@@ -508,7 +514,8 @@ Runtime limits are host budgets, never SQL cost units or heap-size guarantees. D
 | outstanding request payload | 8 MiB |
 | rows per fetch | 512 |
 | bytes per result batch, including overhead | 256 KiB |
-| client-held result batches / `all` collector | 2 MiB |
+| client-held result batches | 2 MiB |
+| `all` collector per call | 64 MiB |
 | explicit sessions / cursors | 64 each |
 | prepared statements | 256 |
 | execution workers per application isolate | 32 |
@@ -597,7 +604,7 @@ The public `jed-ts/browser/worker` entry point exports
 worker module. It installs the message listener synchronously. On opening the database, it
 loads the data bundles and calls `configure(builder)` once, awaiting a returned promise before
 building the environment or acquiring storage. A configuration failure rejects the opening
-request and the client releases the worker. The entry point also exports `EnvironmentBuilder`, `SessionKey`,
+request and the client releases the worker. The separate `jed-ts/extension` entry point exports `EnvironmentBuilder`, `SessionKey`,
 the `HostFunctionSpec`, `HostKernel`, `HostBatchKernel` and `Value` types, and the `intValue`
 and `Decimal` value helpers. This lets registration modules use a public, browser-safe import;
 Node's `extensionModule` may reuse the same `configure` export when its other imports support

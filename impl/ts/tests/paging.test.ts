@@ -164,7 +164,7 @@ test("page-size hardening: create rejects an oversized page size", () => {
       create(join(dir, "huge.jed"), { pageSize: 1 << 20 });
     } catch (e) {
       if (e instanceof EngineError) {
-        code = e.code();
+        code = e.code;
         message = e.message;
       }
     }
@@ -187,7 +187,7 @@ test("page-size hardening: load rejects an oversized page_size", () => {
   try {
     loadEngine(image);
   } catch (e) {
-    if (e instanceof EngineError) code = e.code();
+    if (e instanceof EngineError) code = e.code;
   }
   assert.equal(code, "XX001", "an out-of-range page size is data_corrupted");
 });
@@ -208,7 +208,7 @@ test("createMemoryDatabase rejects an invalid page size", () => {
       createMemoryDatabase({ pageSize }).close();
     } catch (e) {
       if (e instanceof EngineError) {
-        code = e.code();
+        code = e.code;
         message = e.message;
       }
     }
@@ -229,7 +229,7 @@ test("page-size hardening: rejects a non-power-of-two page size", () => {
       create(join(dir, "pow2.jed"), { pageSize: 1000 }); // in [256, 65536] but not a power of two
     } catch (e) {
       if (e instanceof EngineError) {
-        code = e.code();
+        code = e.code;
         message = e.message;
       }
     }
@@ -244,7 +244,7 @@ test("page-size hardening: rejects a non-power-of-two page size", () => {
     try {
       loadEngine(image);
     } catch (e) {
-      if (e instanceof EngineError) readCode = e.code();
+      if (e instanceof EngineError) readCode = e.code;
     }
     assert.equal(readCode, "XX001", "a non-power-of-two page size is data_corrupted");
   } finally {
@@ -263,7 +263,7 @@ test("page-size hardening: rejects a page size below the 256 floor", () => {
       create(join(dir, "tiny.jed"), { pageSize: 128 });
     } catch (e) {
       if (e instanceof EngineError) {
-        code = e.code();
+        code = e.code;
         message = e.message;
       }
     }

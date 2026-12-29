@@ -11,7 +11,7 @@ import {
 } from "../src/lib.ts";
 
 function state(code: string) {
-  return (e: unknown) => e instanceof EngineError && e.code() === code;
+  return (e: unknown) => e instanceof EngineError && e.code === code;
 }
 
 test("bindings use key identity and distinguish absent, zero and null values", () => {

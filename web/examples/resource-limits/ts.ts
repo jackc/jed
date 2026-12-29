@@ -17,25 +17,25 @@ try {
   });
   try {
     // The inner and outer SELECT each produce one row. Both meters count two units.
-    await untrusted.execute('SELECT v FROM (SELECT 1 AS v) d');
+    await untrusted.run('SELECT v FROM (SELECT 1 AS v) d');
     console.log('spent:', await untrusted.lifetimeCost()); // 2n
 
     // The next statement reaches the budget and aborts with 54P02. Its
     // partial cost still counts, so the session is now spent.
     try {
-      await untrusted.execute('SELECT DISTINCT event_name FROM activity ORDER BY event_name');
+      await untrusted.run('SELECT DISTINCT event_name FROM activity ORDER BY event_name');
     } catch (e) {
-      if (!(e instanceof EngineError) || e.code() !== '54P02') throw e;
-      console.log('denied:', e.code()); // 54P02
+      if (!(e instanceof EngineError) || e.code !== '54P02') throw e;
+      console.log('denied:', e.code); // 54P02
     }
     console.log('spent:', await untrusted.lifetimeCost()); // 3n — the budget
 
     // Once spent, every further statement is rejected at admission — the session is done.
     try {
-      await untrusted.execute('SELECT 1');
+      await untrusted.run('SELECT 1');
     } catch (e) {
-      if (!(e instanceof EngineError) || e.code() !== '54P02') throw e;
-      console.log('admission:', e.code()); // 54P02
+      if (!(e instanceof EngineError) || e.code !== '54P02') throw e;
+      console.log('admission:', e.code); // 54P02
     }
   } finally {
     await untrusted.close();

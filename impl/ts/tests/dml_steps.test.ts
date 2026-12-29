@@ -214,7 +214,7 @@ test("DML steps preserve values and cost with asynchronous page reads only", asy
           await assert.rejects(
             asyncReadsOnly(collect(session, probe.sql)),
             (e: unknown) =>
-              e instanceof EngineError && e.code() === probe.state && e.detail !== undefined,
+              e instanceof EngineError && e.code === probe.state && e.detail !== undefined,
           );
         } finally {
           session.rollback();
@@ -258,7 +258,7 @@ test("cancellation after partial DML writes rolls back the implicit statement an
             });
           },
         }),
-        (e: unknown) => e instanceof EngineError && e.code() === "57014",
+        (e: unknown) => e instanceof EngineError && e.code === "57014",
       );
     } finally {
       PMap.prototype.deleteSteps = remove;

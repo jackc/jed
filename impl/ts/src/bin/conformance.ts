@@ -366,7 +366,7 @@ function takeSQLUntilSeparator(lines: string[], c: Cursor): string {
 }
 
 function codeOf(err: unknown): string {
-  return err instanceof EngineError ? err.code() : "?";
+  return err instanceof EngineError ? err.code : "?";
 }
 
 function msgOf(err: unknown): string {
@@ -1095,7 +1095,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
           try {
             opened = openFixture(env, fx.path);
           } catch (e) {
-            if (e instanceof EngineError && e.code() === fx.wantCode) return; // failed as required
+            if (e instanceof EngineError && e.code === fx.wantCode) return; // failed as required
             throw new Error(
               `fixture ${fx.path}: expected open error ${fx.wantCode}, got ${String(e)}`,
             );

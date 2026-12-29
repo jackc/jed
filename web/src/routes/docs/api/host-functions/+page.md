@@ -91,7 +91,7 @@ awaits `configure(builder)` before building the environment and opening storage.
 can load data asynchronously; scalar and batch SQL kernels remain synchronous. A configuration
 error rejects `createDatabase`, `createMemoryDatabase` or `openDatabase` and releases the worker.
 
-The `jed-ts/browser/worker` entry point exports `EnvironmentBuilder`, `SessionKey`, `HostFunctionSpec`,
+The `jed-ts/extension` entry point exports `EnvironmentBuilder`, `SessionKey`, `HostFunctionSpec`,
 `HostKernel`, `HostBatchKernel`, `Value`, `intValue`, and `Decimal` for registration code. A module
 using these imports can also serve Node's `extensionModule`, provided its other imports support
 both hosts. Importing the entry point alone does not start a worker.

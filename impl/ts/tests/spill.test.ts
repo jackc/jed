@@ -191,7 +191,7 @@ test("an unavailable spill target aborts with 58030", () => {
     s.setWorkMem(64);
     assert.throws(
       () => runQuery(s, "SELECT id FROM t ORDER BY k, id"),
-      (e: unknown) => e instanceof EngineError && e.code() === "58030",
+      (e: unknown) => e instanceof EngineError && e.code === "58030",
     );
     s.close();
     db.close();

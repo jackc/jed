@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  AsyncDatabase,
-  type AsyncSession,
-  type AsyncTransaction,
+  Database as WorkerDatabase,
+  type Session,
+  type Transaction,
   RuntimeConnection,
 } from "../src/async/client.ts";
 import { TransportError } from "../src/async/errors.ts";
@@ -25,7 +25,6 @@ import { newQueryAccount } from "../src/cost.ts";
 import { Cursor } from "../src/cursor.ts";
 import { ioSteps, type Steps } from "../src/execution.ts";
 import { createDatabase, createMemoryDatabase } from "../src/file.ts";
-import { PrivilegeSet } from "../src/privileges.ts";
 import { type Database, setAfterPersistHook } from "../src/shared.ts";
 import { render } from "../src/value.ts";
 
@@ -61,7 +60,7 @@ function harness(
     terminate: () => {},
   };
   const connection = new RuntimeConnection(transport, limits, sharedCancellation);
-  return { server, connection, db: new AsyncDatabase(connection), transferredBatches };
+  return { server, connection, db: new WorkerDatabase(connection), transferredBatches };
 }
 
 const suites = new URL("../../../spec/conformance/suites/concurrency/", import.meta.url);
@@ -85,14 +84,14 @@ async function schedule(text: string, core: Database): Promise<void> {
   const { connection, db } = harness(core, { maxBatchRows: 3 });
   await connection.call("open", { mode: "create", limits: connection.limits });
   type Handle = {
-    session: AsyncSession;
-    handle: AsyncSession | AsyncTransaction;
+    session: Session;
+    handle: Session | Transaction;
     mode: "read" | "write" | "autocommit";
   };
   const sessions = new Map<string, Handle>();
   const writerHeld = () => [...sessions.values()].some((s) => s.mode === "write");
   let blocked:
-    | { name: string; session: AsyncSession; promise: Promise<AsyncTransaction>; settled: boolean }
+    | { name: string; session: Session; promise: Promise<Transaction>; settled: boolean }
     | undefined;
   const lines = text.split("\n");
   try {
@@ -168,7 +167,7 @@ async function schedule(text: string, core: Database): Promise<void> {
               expected.push(lines[index++].trim());
           } else while (index < lines.length && !boundary(lines[index])) sql.push(lines[index++]);
           const run = async (): Promise<string[]> => {
-            const rows = await handle.query(sql.join("\n"));
+            const rows = await handle.queryValues(sql.join("\n"));
             const values: string[][] = [];
             try {
               for await (const row of rows) values.push(row.map(render));
@@ -186,7 +185,7 @@ async function schedule(text: string, core: Database): Promise<void> {
           if (fields[2] === "statement" && fields[3] === "error") {
             await assert.rejects(
               run,
-              (error: unknown) => error instanceof EngineError && error.code() === fields[4],
+              (error: unknown) => error instanceof EngineError && error.code === fields[4],
               sql.join("\n"),
             );
           } else {
@@ -271,7 +270,7 @@ test("runtime close during asynchronous open releases the opened database", {
       if (replies.length === 2) bothReplied();
     },
   });
-  const req = (id: number, op: string): RuntimeRequest => ({ version: 2, id, op, args: {} });
+  const req = (id: number, op: string): RuntimeRequest => ({ version: 3, id, op, args: {} });
   server.receive(req(1, "open"));
   await new Promise((resolve) => setTimeout(resolve, 5));
   server.receive(req(2, "close"));
@@ -305,9 +304,9 @@ test("runtime rejects duplicate operation ids without executing SQL twice", {
     if (outcomes.length === 2) bothReplied();
   });
   await connection.call("open");
-  await db.execute("CREATE TABLE t (id i32)");
+  await db.run("CREATE TABLE t (id i32)");
   const request: RuntimeRequest = {
-    version: 2,
+    version: 3,
     id: 100,
     op: "execute",
     args: { sql: "INSERT INTO t VALUES (1)", params: [] },
@@ -318,24 +317,24 @@ test("runtime rejects duplicate operation ids without executing SQL twice", {
   assert.deepEqual(outcomes.toSorted(), [false, true]);
   assert.equal(core.get("SELECT count(*) AS n FROM t")!.n, 1n);
   // The direct high id intentionally makes the connection unusable; close via the protocol.
-  server.receive({ version: 2, id: 101, op: "close", args: {} });
+  server.receive({ version: 3, id: 101, op: "close", args: {} });
 });
 
 test("read sessions preserve resource limits and reconstructed privileges", async () => {
   const { db, connection } = harness(createMemoryDatabase());
   await connection.call("open");
   try {
-    await db.execute("CREATE TABLE t (id i32)");
-    const denied = await db.readSession({ defaultPrivileges: PrivilegeSet.empty() });
+    await db.run("CREATE TABLE t (id i32)");
+    const denied = await db.readSession({ defaultPrivileges: [] });
     await assert.rejects(
-      denied.execute("SELECT * FROM t"),
-      (error: unknown) => error instanceof EngineError && error.code() === "42501",
+      denied.run("SELECT * FROM t"),
+      (error: unknown) => error instanceof EngineError && error.code === "42501",
     );
     await denied.close();
     const limited = await db.readSession({ maxCost: 1n });
     await assert.rejects(
-      limited.execute("SELECT 1 + 2"),
-      (error: unknown) => error instanceof EngineError && error.code() === "54P01",
+      limited.run("SELECT 1 + 2"),
+      (error: unknown) => error instanceof EngineError && error.code === "54P01",
     );
     await limited.close();
   } finally {
@@ -350,7 +349,7 @@ test("oversized result row releases its cursor capacity", async () => {
   });
   await connection.call("open", { limits: connection.limits });
   try {
-    const rows = await db.query("SELECT repeat('x', 1000)");
+    const rows = await db.queryValues("SELECT repeat('x', 1000)");
     await assert.rejects(
       async () => {
         for await (const _row of rows) {
@@ -411,7 +410,7 @@ test("fetch row limits bound evaluation before early cursor close", async (t) =>
       });
       await connection.call("open", { limits: connection.limits });
       try {
-        const rows = await db.query("SELECT 1");
+        const rows = await db.queryValues("SELECT 1");
         assert.equal(pulled, 0, "opening a cursor does not fetch its first batch");
         assert.deepEqual((await rows.next()).value, [{ kind: "int", int: 1n }]);
         assert.equal(pulled, expected);
@@ -447,7 +446,7 @@ test("packed transfers retain the byte boundary and pending row across fetches",
   });
   await connection.call("open", { limits: connection.limits });
   try {
-    const rows = await db.query(sql);
+    const rows = await db.queryValues(sql);
     const actual = [];
     for await (const row of rows) actual.push(row);
     assert.deepEqual(actual, expected);
@@ -487,7 +486,7 @@ test("message cancellation interrupts a larger fetch before queued work and rele
               // The source has no checkpoints: the fetch loop must cooperate before 512 rows.
               cancelTimer = setTimeout(() => {
                 events.push("cancel sent");
-                queued = db.execute("SELECT 2");
+                queued = db.run("SELECT 2");
                 controller.abort();
               }, 0);
             }
@@ -514,10 +513,10 @@ test("message cancellation interrupts a larger fetch before queued work and rele
   );
   await connection.call("open", { limits: connection.limits });
   try {
-    const rows = await db.query("SELECT 1", [], { signal: controller.signal });
+    const rows = await db.queryValues("SELECT 1", [], { signal: controller.signal });
     await assert.rejects(
       rows.next(),
-      (error: unknown) => error instanceof EngineError && error.code() === "57014",
+      (error: unknown) => error instanceof EngineError && error.code === "57014",
     );
     assert.ok(pulled > 128 && pulled < 512, `canceled after ${pulled} row pulls`);
     assert.ok(queued);
@@ -526,7 +525,7 @@ test("message cancellation interrupts a larger fetch before queued work and rele
     assert.deepEqual(transferredBatches, [], "a canceled batch never exposes a partial result");
     assert.equal((await rows.next()).done, true);
     connection.reserveResult()();
-    const replacement = await db.query("SELECT 3");
+    const replacement = await db.queryValues("SELECT 3");
     await replacement.close();
   } finally {
     clearTimeout(cancelTimer);
@@ -541,8 +540,8 @@ test("oversized RETURNING transport preserves committed writes and uncertain out
   });
   await connection.call("open", { limits: connection.limits });
   try {
-    await db.execute("CREATE TABLE t (v text)");
-    const rows = await db.query("INSERT INTO t VALUES (repeat('x',1000)) RETURNING v");
+    await db.run("CREATE TABLE t (v text)");
+    const rows = await db.queryValues("INSERT INTO t VALUES (repeat('x',1000)) RETURNING v");
     await assert.rejects(
       rows.next(),
       (error: unknown) =>
@@ -572,18 +571,18 @@ test("cancellation before commit releases the transaction owned by its closed pr
     );
     await assert.rejects(
       connection.call("commit", {}, session, transaction, { signal: AbortSignal.abort() }),
-      (error: unknown) => error instanceof EngineError && error.code() === "57014",
+      (error: unknown) => error instanceof EngineError && error.code === "57014",
     );
     const status = (await connection.call("status", {}, session)) as {
       status: string;
       inTransaction: boolean;
     };
-    assert.equal(status.status, "Idle");
+    assert.equal(status.status, "idle");
     assert.equal(status.inTransaction, false);
-    await db.execute("CREATE TABLE after_cancel (id i32)");
+    await db.run("CREATE TABLE after_cancel (id i32)");
     await assert.rejects(
-      db.execute("SELECT * FROM discarded"),
-      (error: unknown) => error instanceof EngineError && error.code() === "42P01",
+      db.run("SELECT * FROM discarded"),
+      (error: unknown) => error instanceof EngineError && error.code === "42P01",
     );
   } finally {
     await db.close();
@@ -595,17 +594,17 @@ test("canceling a queued cursor fetch closes it and preserves failed transaction
   await connection.call("open", { limits: connection.limits });
   try {
     const session = await db.session();
-    const tx = await session.begin(false);
+    const tx = await session.begin({ readOnly: true });
     const controller = new AbortController();
-    const rows = await tx.query("SELECT 1", [], { signal: controller.signal });
+    const rows = await tx.queryValues("SELECT 1", [], { signal: controller.signal });
     controller.abort();
     await assert.rejects(
       rows.next(),
-      (error: unknown) => error instanceof EngineError && error.code() === "57014",
+      (error: unknown) => error instanceof EngineError && error.code === "57014",
     );
     await assert.rejects(
-      tx.execute("SELECT 2"),
-      (error: unknown) => error instanceof EngineError && error.code() === "25P02",
+      tx.run("SELECT 2"),
+      (error: unknown) => error instanceof EngineError && error.code === "25P02",
     );
     await tx.rollback();
     assert.deepEqual(await session.all("SELECT 3 AS n"), [{ n: 3n }]);
@@ -682,14 +681,14 @@ test("message cancellation unwinds suspended fetch before queued SQL runs", asyn
   const { db, connection, started, release, events } = suspendedHarness();
   await connection.call("open");
   const controller = new AbortController();
-  const rows = await db.query("SELECT 1", [], { signal: controller.signal });
+  const rows = await db.queryValues("SELECT 1", [], { signal: controller.signal });
   const fetching = rows.next();
   const rejected = assert.rejects(
     fetching,
-    (error: unknown) => error instanceof EngineError && error.code() === "57014",
+    (error: unknown) => error instanceof EngineError && error.code === "57014",
   );
   await started;
-  const queued = db.execute("SELECT 2");
+  const queued = db.run("SELECT 2");
   controller.abort();
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.deepEqual(events, ["row started"]);
@@ -703,10 +702,10 @@ test("message cancellation unwinds suspended fetch before queued SQL runs", asyn
 test("close waits for suspended fetch cleanup before releasing its session", async () => {
   const { db, connection, started, release, events } = suspendedHarness();
   await connection.call("open");
-  const rows = await db.query("SELECT 1");
+  const rows = await db.queryValues("SELECT 1");
   const rejected = assert.rejects(
     rows.next(),
-    (error: unknown) => error instanceof EngineError && error.code() === "57014",
+    (error: unknown) => error instanceof EngineError && error.code === "57014",
   );
   await started;
   let closed = false;
@@ -729,9 +728,9 @@ test("resident filtered scans accept message cancellation before producing a row
   const { db, connection } = harness(core, {}, false);
   await connection.call("open");
   const session = await db.session();
-  const tx = await session.begin(false);
+  const tx = await session.begin({ readOnly: true });
   const controller = new AbortController();
-  const rows = await tx.query("SELECT id FROM t WHERE id % 2 = -1", [], {
+  const rows = await tx.queryValues("SELECT id FROM t WHERE id % 2 = -1", [], {
     signal: controller.signal,
   });
   const fetching = rows.next();
@@ -739,11 +738,11 @@ test("resident filtered scans accept message cancellation before producing a row
   try {
     await assert.rejects(
       fetching,
-      (error: unknown) => error instanceof EngineError && error.code() === "57014",
+      (error: unknown) => error instanceof EngineError && error.code === "57014",
     );
     await assert.rejects(
-      tx.execute("SELECT 1"),
-      (error: unknown) => error instanceof EngineError && error.code() === "25P02",
+      tx.run("SELECT 1"),
+      (error: unknown) => error instanceof EngineError && error.code === "25P02",
     );
     await tx.rollback();
     assert.deepEqual(await session.all("SELECT 1 AS n"), [{ n: 1n }]);
@@ -768,9 +767,9 @@ test("canceled suspended scripts discard earlier writes and release the writer",
   );
   const rejected = assert.rejects(
     script,
-    (error: unknown) => error instanceof EngineError && error.code() === "57014",
+    (error: unknown) => error instanceof EngineError && error.code === "57014",
   );
-  const after = db.execute("INSERT INTO target VALUES (2)");
+  const after = db.run("INSERT INTO target VALUES (2)");
   void after.catch(() => {});
   const cancel = setTimeout(() => controller.abort(), 0);
   try {
@@ -801,7 +800,7 @@ test("abort after durable commit reports success while discarding RETURNING rows
   try {
     // The hook flips the SAB and delivers a control request while publication is masked. The
     // committed statement must finish its buffered discard without another cancellation point.
-    const result = await db.execute(
+    const result = await db.run(
       "INSERT INTO t SELECT g FROM generate_series(1, 2000) g RETURNING id",
       [],
       { signal: controller.signal },
@@ -859,11 +858,11 @@ test("storage controls address attachments and reject malformed worker requests"
     assert.equal(await db.storageBytes("aux"), core.storageBytes("aux"));
     await db.setMaxStorageBytes("aux", 1n);
     await assert.rejects(
-      db.execute("CREATE TABLE aux.t (id i32)"),
-      (e: unknown) => e instanceof EngineError && e.code() === "54P06",
+      db.run("CREATE TABLE aux.t (id i32)"),
+      (e: unknown) => e instanceof EngineError && e.code === "54P06",
     );
     await db.setMaxStorageBytes("aux", 0n);
-    await db.execute("CREATE TABLE aux.t (id i32)");
+    await db.run("CREATE TABLE aux.t (id i32)");
     assert.equal(await db.storageBytes("aux"), core.storageBytes("aux"));
     const { session } = (await connection.call("session.open", {})) as { session: number };
     for (const [op, args, sid] of [
@@ -886,7 +885,7 @@ test("worker stats count deliveries independently of batch prefetch", async () =
   await connection.call("open");
   try {
     const s = await db.session({ capturePlan: true, maxCost: 100000n });
-    const cursor = await s.query("SELECT 1 UNION ALL SELECT 2");
+    const cursor = await s.queryValues("SELECT 1 UNION ALL SELECT 2");
     assert.equal(cursor.stats.plan.length, 0);
     await cursor.next();
     assert.equal(cursor.stats.actualRows, 1);
@@ -896,7 +895,7 @@ test("worker stats count deliveries independently of batch prefetch", async () =
     await cursor.close();
     assert.equal(cursor.stats.complete, false);
     assert.equal(cursor.stats.plan[0]!.actualRows, -1n);
-    const full = await s.query("SELECT 1");
+    const full = await s.queryValues("SELECT 1");
     assert.ok(full.stats.plan.length > 0);
     for await (const _row of full) {
     }
@@ -904,7 +903,7 @@ test("worker stats count deliveries independently of batch prefetch", async () =
     assert.equal(full.stats.actualCost, full.cost);
     assert.equal(full.stats.plan[0]!.actualCost, full.cost);
     assert.equal(full.stats.plan[0]!.actualRows, 1n);
-    const deferred = await s.query("SELECT 1 UNION ALL SELECT 2");
+    const deferred = await s.queryValues("SELECT 1 UNION ALL SELECT 2");
     for await (const _row of deferred) {
     }
     assert.equal(deferred.stats.plan[0]!.actualCost, deferred.cost);
@@ -920,7 +919,7 @@ test("worker stats count deliveries independently of batch prefetch", async () =
       deferred.stats.plan.slice(1).map((p) => p.actualCost),
       [1n, 1n],
     );
-    const many = await s.query("SELECT i FROM generate_series(1,1500) i WHERE i>3");
+    const many = await s.queryValues("SELECT i FROM generate_series(1,1500) i WHERE i>3");
     for await (const _row of many) {
       assert.equal(many.stats.plan[0]!.actualRows, -1n);
     }
@@ -945,7 +944,7 @@ test("a small worker transport budget drops optional plan metadata without losin
   await connection.call("open", { limits: connection.limits });
   try {
     const s = await db.session({ capturePlan: true, maxCost: 100000n });
-    const cursor = await s.query("SELECT 1 UNION ALL SELECT 2");
+    const cursor = await s.queryValues("SELECT 1 UNION ALL SELECT 2");
     const values = [];
     for await (const row of cursor) values.push(render(row[0]!));
     assert.deepEqual(values, ["1", "2"]);
@@ -962,17 +961,17 @@ test("worker replay sends root choices with cursor metadata and enforces edited 
   await connection.call("open");
   try {
     const s = await db.session({ capturePlan: true, maxCost: 100000n, lifetimeMaxCost: 1000000n });
-    await s.execute("CREATE TABLE t (id bigint PRIMARY KEY)");
-    await s.execute("INSERT INTO t VALUES (1),(2)");
+    await s.run("CREATE TABLE t (id bigint PRIMARY KEY)");
+    await s.run("INSERT INTO t VALUES (1),(2)");
     const sql = "SELECT id FROM t WHERE id = 1";
     const stmt = await s.prepareWithPlan(sql, ["v1", "1 scan full"]);
-    const rows = await stmt.query();
+    const rows = await stmt.queryValues();
     assert.deepEqual(rows.stats.planChoices, ["v1", "1 scan full"]);
     assert.equal((await rows.next()).done, false);
     assert.equal((await rows.next()).done, true);
     await stmt.close();
     const invalid = await s.prepareWithPlan(sql, ["v1", "2 scan full"]);
-    await assert.rejects(invalid.query(), /22023/);
+    await assert.rejects(invalid.queryValues(), /22023/);
     await invalid.close();
     await s.close();
   } finally {
@@ -985,9 +984,9 @@ test("worker path diagnostics become visible after host EOF even with prefetched
   await connection.call("open");
   try {
     const s = await db.session({ capturePaths: true, maxCost: 10000n, lifetimeMaxCost: 100000n });
-    await s.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
-    await s.execute("INSERT INTO t VALUES (1),(2)");
-    const cursor = await s.query("SELECT id FROM t LIMIT 2");
+    await s.run("CREATE TABLE t (id i32 PRIMARY KEY)");
+    await s.run("INSERT INTO t VALUES (1),(2)");
+    const cursor = await s.queryValues("SELECT id FROM t LIMIT 2");
     await cursor.next();
     assert.equal(cursor.stats.paths.length, 0);
     await cursor.next();

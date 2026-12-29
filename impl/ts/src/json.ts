@@ -360,8 +360,13 @@ export function validateJson(input: string): void {
 // duplicates preserved) — the on-demand structural parse a `json` operator needs
 // (spec/design/json.md §4). Strings are de-escaped, so a `\u0000` (22P05) or an unpaired surrogate
 // (22P02) anywhere in the document raises (PG's need_escapes parse, json.md §4.2).
-export function parsePreservingJson(input: string): JsonNode {
-  return new JsonParser(UTF8.encode(input), false, true).parseDocument();
+export function parsePreservingJson(
+  input: string,
+  reserveNumber?: (bytes: number) => void,
+): JsonNode {
+  const parser = new JsonParser(UTF8.encode(input), false, true);
+  parser.reserveNumber = reserveNumber;
+  return parser.parseDocument();
 }
 
 // parseShapeJson is the node SHAPE of JSON text, for a consumer that never reads string contents
@@ -466,6 +471,8 @@ function isJsonAlnum(c: number): boolean {
 // PostgreSQL's (error-fields.md §9.9.3). The current token is lexed when the previous one is
 // consumed. It iterates over UTF-8 bytes.
 class JsonParser {
+  // Optional host conversion budget. A short exponent can expand to many limbs.
+  reserveNumber?: (bytes: number) => void;
   private buf: Uint8Array;
   // pos is the lexer's cursor: the end of the current token.
   private pos = 0;
@@ -880,6 +887,7 @@ class JsonParser {
       exp = esign * mag;
     }
     const [digits, scale] = decimalFromParts(intPart, frac, exp);
+    this.reserveNumber?.(40 + 2 * digits.length);
     const d = Decimal.fromDigitsScale(neg, digits, scale).checkCap();
     return { kind: "number", dec: d };
   }

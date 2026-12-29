@@ -144,7 +144,7 @@ Historical records: [durable-commit-experiments.md](durable-commit-experiments.m
   operators and casts registered through the public API, so a built-in differs from a host
   registration only in being registered automatically; audit, gaps, decisions, delivery order.
 - [ts-runtime.md](ts-runtime.md) — the async TypeScript runtime for browsers and Node.
-- [ts-api.md](ts-api.md) — **decided, not built**: an idiomatic TypeScript application API.
+- [ts-api.md](ts-api.md) — an idiomatic TypeScript application API.
 - [cli.md](cli.md) — the `jed` CLI.
 - [ruby.md](ruby.md) — the Ruby gem.
 

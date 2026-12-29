@@ -115,7 +115,7 @@ test("call notation registration errors", () => {
   ];
   for (const [spec, code, message] of cases) {
     const e = errOf(() => Environment.builder().registerFunction(spec));
-    assert.equal(e.code(), code, `${spec.name}${spec.argTypes}: ${e.message}`);
+    assert.equal(e.code, code, `${spec.name}${spec.argTypes}: ${e.message}`);
     assert.ok(e.message.includes(message), `${spec.name}${spec.argTypes}: ${e.message}`);
   }
   // What PostgreSQL accepts is accepted: unnamed parameters among named ones, a NULL default, an
@@ -131,7 +131,7 @@ test("call notation registration errors", () => {
     b.registerFunction(spec);
   }
   // VARIADIC is no part of a signature's identity, as in PostgreSQL: f(i64[]) is f(VARIADIC i64[]).
-  assert.equal(errOf(() => b.registerFunction(fn("ok", ["i64[]"], "text"))).code(), "42723");
+  assert.equal(errOf(() => b.registerFunction(fn("ok", ["i64[]"], "text"))).code, "42723");
 });
 
 // Named and mixed notation place each argument at its parameter, the omitted ones taking their
@@ -185,7 +185,7 @@ test("named arguments and defaults", () => {
     ["SELECT amb(a => 1)", "42883", 'has no parameter named "a"'],
   ]) {
     const e = errAt(s, sql!);
-    assert.equal(e.code(), code, `${sql}: ${e.message}`);
+    assert.equal(e.code, code, `${sql}: ${e.message}`);
     assert.ok(e.message.includes(message!), `${sql}: ${e.message}`);
   }
 });
@@ -245,7 +245,7 @@ test("variadic arguments", () => {
     // The VARIADIC keyword reaches only a variadic function.
     ["SELECT vm(VARIADIC 1)", "42883"],
   ]) {
-    assert.equal(errAt(s, sql!).code(), code, sql);
+    assert.equal(errAt(s, sql!).code, code, sql);
   }
 });
 
@@ -271,7 +271,7 @@ test("literal into a container slot", () => {
   assert.equal(oneVal(s, "SELECT alen('{a,b,c}')"), "3");
   assert.equal(oneVal(s, "SELECT rshow('[1,5)')"), "[1,5)");
   assert.equal(oneVal(s, "SELECT alen($1)", arrayValue([textValue("x")])), "1");
-  assert.equal(errAt(s, "SELECT alen('{a,b')").code(), "22P02");
+  assert.equal(errAt(s, "SELECT alen('{a,b')").code, "22P02");
   assert.equal(oneVal(s, `SELECT jp('{"a":1}', '$.a', silent => true)`), '{"a": 1}|$."a"|{}|true');
 });
 

@@ -105,7 +105,7 @@ async function encryptedScenario(name: string): Promise<Record<string, unknown>>
       await operation();
       return "<no error>";
     } catch (e) {
-      return e instanceof EngineError ? e.code() : `<${String(e)}>`;
+      return e instanceof EngineError ? e.code : `<${String(e)}>`;
     }
   };
   const passphrase = { passphrase: "changed in the browser" };
@@ -161,11 +161,9 @@ async function opfsSize(name: string): Promise<number | null> {
 async function compactScenario(name: string): Promise<Record<string, unknown>> {
   const db = await createDatabase(name);
   try {
-    await db.execute("CREATE TABLE t (k i32 PRIMARY KEY, v text)");
-    await db.execute(
-      "INSERT INTO t SELECT g, rpad(g::text, 300, 'x') FROM generate_series(1, 3000) g",
-    );
-    await db.execute("DELETE FROM t WHERE k > 3");
+    await db.run("CREATE TABLE t (k i32 PRIMARY KEY, v text)");
+    await db.run("INSERT INTO t SELECT g, rpad(g::text, 300, 'x') FROM generate_series(1, 3000) g");
+    await db.run("DELETE FROM t WHERE k > 3");
   } finally {
     await db.close();
   }

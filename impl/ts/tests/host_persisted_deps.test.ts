@@ -68,7 +68,7 @@ function codeOf(q: Session | Database, sql: string): string | null {
     queryOutcome(q, sql);
     return null;
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
 }

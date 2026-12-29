@@ -54,14 +54,7 @@ export type ClientRequest =
   | { op: "disconnect"; conn: number }
   | { op: "forget"; conn: number };
 
-// The worker's answers: connected (or a reply-less frame written), a reply frame (notices: how many
-// commit notices the connection posted before it arrived, counted over the link's life), or the
-// connection is gone (unsent: it was already gone before the frame could be written; failure: a stream
-// transport's standard error tail, or why it could not run, for a failed open's message).
-export type ClientAnswer =
-  | { ok: true }
-  | { frame: Uint8Array; notices?: number }
-  | { lost: string; unsent?: boolean; failure?: string };
+import type { ClientAnswer } from "./net.ts";
 
 // STDERR_TAIL is how much of a stream transport's standard error a failed open reports.
 const STDERR_TAIL = 2048;

@@ -57,7 +57,7 @@ test("grouped fold in place matches load and put", () => {
         return { rows, cost: out.cost, error: "", peak: queryMemoryPeak.value };
       } catch (error) {
         if (!(error instanceof EngineError)) throw error;
-        return { rows: "", cost: 0n, error: error.code(), peak: queryMemoryPeak.value };
+        return { rows: "", cost: 0n, error: error.code, peak: queryMemoryPeak.value };
       } finally {
         setLoadAndPutForTest(false);
       }

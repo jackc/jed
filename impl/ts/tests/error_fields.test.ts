@@ -34,7 +34,7 @@ function efErr(db: Handle, sql: string): EngineError {
 test("error fields: unique violation (primary key)", () => {
   const db = dbWith(["CREATE TABLE t (id i32 PRIMARY KEY)", "INSERT INTO t VALUES (1)"]);
   const e = efErr(db, "INSERT INTO t VALUES (1)");
-  assert.equal(e.code(), "23505");
+  assert.equal(e.code, "23505");
   assert.equal(e.constraintName, "t_pkey");
   assert.equal(e.tableName, "t");
   assert.equal(e.columnName, undefined);
@@ -49,7 +49,7 @@ test("error fields: unique violation (secondary index)", () => {
     "INSERT INTO t VALUES (1, 'a')",
   ]);
   const e = efErr(db, "INSERT INTO t VALUES (2, 'a')");
-  assert.equal(e.code(), "23505");
+  assert.equal(e.code, "23505");
   assert.equal(e.constraintName, "t_email_key");
   assert.equal(e.tableName, "t");
 });
@@ -58,7 +58,7 @@ test("error fields: unique violation (secondary index)", () => {
 test("error fields: check violation", () => {
   const db = dbWith(["CREATE TABLE t (id i32 PRIMARY KEY, n i32 CONSTRAINT n_pos CHECK (n > 0))"]);
   const e = efErr(db, "INSERT INTO t VALUES (1, -1)");
-  assert.equal(e.code(), "23514");
+  assert.equal(e.code, "23514");
   assert.equal(e.constraintName, "n_pos");
   assert.equal(e.tableName, "t");
 });
@@ -70,7 +70,7 @@ test("error fields: foreign key violation (insert)", () => {
     "CREATE TABLE c (id i32 PRIMARY KEY, pid i32 CONSTRAINT c_pid_fk REFERENCES p)",
   ]);
   const e = efErr(db, "INSERT INTO c VALUES (1, 99)");
-  assert.equal(e.code(), "23503");
+  assert.equal(e.code, "23503");
   assert.equal(e.constraintName, "c_pid_fk");
   assert.equal(e.tableName, "c");
 });
@@ -84,7 +84,7 @@ test("error fields: foreign key violation (delete)", () => {
     "INSERT INTO c VALUES (1, 1)",
   ]);
   const e = efErr(db, "DELETE FROM p WHERE id = 1");
-  assert.equal(e.code(), "23503");
+  assert.equal(e.code, "23503");
   assert.equal(e.constraintName, "c_pid_fk");
   assert.equal(e.tableName, "p");
 });
@@ -96,7 +96,7 @@ test("error fields: exclusion violation", () => {
     "INSERT INTO t VALUES (1, '[1,5)')",
   ]);
   const e = efErr(db, "INSERT INTO t VALUES (2, '[3,8)')");
-  assert.equal(e.code(), "23P01");
+  assert.equal(e.code, "23P01");
   assert.equal(e.constraintName, "t_r_excl");
   assert.equal(e.tableName, "t");
 });
@@ -106,7 +106,7 @@ test("error fields: exclusion violation", () => {
 test("error fields: not-null violation", () => {
   const db = dbWith(["CREATE TABLE t (id i32 PRIMARY KEY, n i32 NOT NULL)"]);
   const e = efErr(db, "INSERT INTO t VALUES (1, NULL)");
-  assert.equal(e.code(), "23502");
+  assert.equal(e.code, "23502");
   assert.equal(e.columnName, "n");
   assert.equal(e.tableName, "t");
   assert.equal(e.constraintName, undefined);
@@ -116,7 +116,7 @@ test("error fields: not-null violation", () => {
 test("error fields: numeric value out of range", () => {
   const db = dbWith(["CREATE TABLE t (id i32 PRIMARY KEY, n i16)"]);
   const e = efErr(db, "INSERT INTO t VALUES (1, 99999)");
-  assert.equal(e.code(), "22003");
+  assert.equal(e.code, "22003");
   assert.equal(e.dataTypeName, "i16");
   assert.equal(e.tableName, "t");
 });
@@ -125,7 +125,7 @@ test("error fields: numeric value out of range", () => {
 test("error fields: string data right truncation", () => {
   const db = dbWith(["CREATE TABLE t (id i32 PRIMARY KEY, s varchar(3))"]);
   const e = efErr(db, "INSERT INTO t VALUES (1, 'abcd')");
-  assert.equal(e.code(), "22001");
+  assert.equal(e.code, "22001");
   assert.equal(e.dataTypeName, "varchar(3)");
   assert.equal(e.columnName, "s");
   assert.equal(e.tableName, "t");
@@ -232,9 +232,9 @@ test("error fields: detail shared cases", () => {
           `${c.name}: message ${JSON.stringify(e.message)}, want ${JSON.stringify(c.message)}`,
         );
       }
-      if (e.code() !== c.code || e.detail !== c.detail) {
+      if (e.code !== c.code || e.detail !== c.detail) {
         failures.push(
-          `${c.name}: got ${e.code()} ${JSON.stringify(e.detail)} (${e.message}), ` +
+          `${c.name}: got ${e.code} ${JSON.stringify(e.detail)} (${e.message}), ` +
             `want ${c.code} ${JSON.stringify(c.detail)}`,
         );
       }
@@ -331,14 +331,14 @@ test("error fields: position and hint shared cases", () => {
     } catch (e) {
       if (!(e instanceof EngineError)) throw e;
       if (
-        e.code() !== c.code ||
+        e.code !== c.code ||
         e.position !== c.position ||
         e.hint !== c.hint ||
         e.detail !== c.detail ||
         e.databaseName !== c.database
       ) {
         failures.push(
-          `${c.name}: got ${e.code()} ${e.position} ${JSON.stringify(e.hint)} ` +
+          `${c.name}: got ${e.code} ${e.position} ${JSON.stringify(e.hint)} ` +
             `${JSON.stringify(e.detail)} ${JSON.stringify(e.databaseName)} (${e.message}), ` +
             `want ${c.code} ${c.position} ${JSON.stringify(c.hint)} ` +
             `${JSON.stringify(c.detail)} ${JSON.stringify(c.database)}`,
@@ -394,7 +394,7 @@ test("error fields: float overflow data types", () => {
     const db = createMemoryDatabase();
     try {
       const e = efErr(db, sql);
-      assert.equal(e.code(), "22003", name);
+      assert.equal(e.code, "22003", name);
       assert.equal(e.dataTypeName, dataType, name);
     } finally {
       db.close();

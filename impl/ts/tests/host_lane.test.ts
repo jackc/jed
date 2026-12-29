@@ -70,7 +70,7 @@ function batchRun(s: Session, sql: string): string {
     if (o.kind === "statement") return `affected ${o.rowsAffected} cost ${o.cost}`;
     return `rows ${JSON.stringify(o.rows.map((r) => r.map(show)))} cost ${o.cost}`;
   } catch (e) {
-    if (e instanceof EngineError) return `error ${e.code()} ${e.message}`;
+    if (e instanceof EngineError) return `error ${e.code} ${e.message}`;
     throw e;
   }
 }
@@ -264,7 +264,7 @@ test("a plain throw from a lane kernel raises at the batch's first row", () => {
   }
   // A lone call (no prefetch) raises the plain error as it is.
   const e = errOf(() => queryOutcome(batchDb(plain, 5), "SELECT host_twice(57)"));
-  assert.equal(e?.code(), "22023");
+  assert.equal(e?.code, "22023");
 });
 
 test("a lane kernel's out-of-range row is 22000", () => {
@@ -285,7 +285,7 @@ test("a lane kernel's out-of-range row is 22000", () => {
       "SELECT host_bad(3)",
     ]) {
       const e = errOf(() => queryOutcome(batchDb(bad, 20), sql));
-      assert.equal(e?.code(), "22000", sql);
+      assert.equal(e?.code, "22000", sql);
       assert.match(
         e!.message,
         /^22000: host function host_bad reported a failure at row -?\d+ of a batch of \d+ rows$/,
@@ -317,7 +317,7 @@ test("a lane kernel's out-of-range row is 22000", () => {
     volatility: "immutable",
   };
   const se = errOf(() => queryOutcome(batchDb(short, 5), "SELECT host_short(a) FROM t"));
-  assert.equal(se?.code(), "22000");
+  assert.equal(se?.code, "22000");
   assert.equal(
     se?.message,
     "22000: host function host_short replaced its output lane with a shorter one",
@@ -333,7 +333,7 @@ test("a lane kernel's out-of-range row is 22000", () => {
     volatility: "immutable",
   };
   assert.equal(
-    errOf(() => queryOutcome(batchDb(empty, 5), "SELECT host_empty(a) FROM t"))?.code(),
+    errOf(() => queryOutcome(batchDb(empty, 5), "SELECT host_empty(a) FROM t"))?.code,
     "22000",
   );
 });
@@ -354,7 +354,7 @@ test("lane kernel registration refuses types without a lane", () => {
         laneKernel: noop,
       }),
     );
-    assert.equal(e?.code(), "22023", JSON.stringify(c));
+    assert.equal(e?.code, "22023", JSON.stringify(c));
     assert.equal(e?.message, `22023: host function f: a lane kernel cannot take type ${c.bad}`);
   }
   // An unknown type name is still 42704, before the lane check.
@@ -366,7 +366,7 @@ test("lane kernel registration refuses types without a lane", () => {
       laneKernel: noop,
     }),
   );
-  assert.equal(e?.code(), "42704");
+  assert.equal(e?.code, "42704");
   // Exactly one kernel shape.
   for (const spec of [
     { kernel: () => intValue(1n), laneKernel: noop },
@@ -376,7 +376,7 @@ test("lane kernel registration refuses types without a lane", () => {
     const e2 = errOf(() =>
       Environment.builder().registerFunction({ name: "f", argTypes: [], result: "i64", ...spec }),
     );
-    assert.equal(e2?.code(), "22023");
+    assert.equal(e2?.code, "22023");
     assert.equal(
       e2?.message,
       "22023: host function f: exactly one of kernel, batchKernel, laneKernel, setKernel, windowKernel or engineKernel must be given",
@@ -595,7 +595,7 @@ test("a fold settles multiple rows at once and flushes through a failing callbac
     513 + 257 * 6,
   );
   debits.length = 0;
-  assert.equal(errOf(() => count(0))?.code(), "22023");
+  assert.equal(errOf(() => count(0))?.code, "22023");
   assert.equal(
     debits.reduce((a, b) => a + b),
     300 + 150 * 6,
@@ -643,7 +643,7 @@ test("whole folds consume compact answers without visiting individual results", 
   // A terminal failure prevents the enclosing SQL attempt from retrying.
   // Consume the failed lane's prefix without repeating host work.
   calls.length = 0;
-  assert.equal(errOf(() => oneVal(s, "SELECT sum(host_twice(id)) FROM t"))?.code(), "54P01");
+  assert.equal(errOf(() => oneVal(s, "SELECT sum(host_twice(id)) FROM t"))?.code, "54P01");
   assert.ok(take.mock.calls.length > 0);
   assert.ok(calls.reduce((a, b) => a + b) <= 512);
   // The middle call fails after forwarding pristine inputs. The prefix
@@ -651,7 +651,7 @@ test("whole folds consume compact answers without visiting individual results", 
   // whole window, independent of the failing call's shortened prefix.
   calls.length = 0;
   const failed = "SELECT sum(before_failure(id)+host_twice(id)+after_failure(id)) FROM t";
-  assert.equal(errOf(() => oneVal(s, failed))?.code(), "54P01");
+  assert.equal(errOf(() => oneVal(s, failed))?.code, "54P01");
   assert.deepEqual(before, calls);
   assert.deepEqual(after, calls);
   assert.ok(calls.reduce((a, b) => a + b) <= 512);
@@ -848,7 +848,7 @@ test("identical immutable float lanes share only successful private results", (t
     oneVal(s, "SELECT sum(float_charge(x)) + avg(float_charge(x)) FROM t WHERE k<3");
     assert.equal(charged, 2 * 308);
     const failedSql = "SELECT sum(float_fail(x)) + avg(float_fail(x)) FROM t";
-    assert.equal(errOf(() => oneVal(s, failedSql))?.code(), "54P01");
+    assert.equal(errOf(() => oneVal(s, failedSql))?.code, "54P01");
     assert.equal(failed, 2);
   } finally {
     s.close();
@@ -916,7 +916,7 @@ test("floating folds consume ordered compact lanes without boxing extrema or com
     s.execute("INSERT INTO trap VALUES(1,NULL,1)");
     for (const lhs of ["host_ratio(x,y)", "x::f64/y"]) {
       const sql = `SELECT count(${lhs}+y/(y-y)) FROM trap`;
-      assert.equal(errOf(() => oneVal(s, sql))?.code(), "22012");
+      assert.equal(errOf(() => oneVal(s, sql))?.code, "22012");
     }
     // Revisit ordinals 0 and 256 in alternating positions. They must
     // flush each other's scratch slot without changing either history.
@@ -1030,7 +1030,7 @@ test("ordered reductions keep compact positions across groups and spill handover
     assert.deepEqual(observe(), resident);
     assert.ok(take.mock.calls.length > 0);
     s.setMaxCost(500n);
-    assert.equal(errOf(() => rowsOf(s, sql))?.code(), "54P01");
+    assert.equal(errOf(() => rowsOf(s, sql))?.code, "54P01");
   } finally {
     s.close();
     db.close();
@@ -1148,7 +1148,7 @@ test("direct folds consume primitive results and submit only surviving positions
     fold.mock.resetCalls();
     const before = s.lifetimeCost();
     const sql = `SELECT sum(picked(id,v)/k + ${rhs}) FROM t WHERE keep`;
-    assert.equal(errOf(() => oneVal(s, sql))?.code(), "22012");
+    assert.equal(errOf(() => oneVal(s, sql))?.code, "22012");
     // The all-typed tree fails in the window. The mixed tree fails
     // through the individual fold, with the same reached debit.
     assert.equal(fold.mock.calls.length, rhs === "1" ? 0 : 1);

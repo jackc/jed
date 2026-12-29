@@ -116,11 +116,7 @@ function fixture() {
 }
 
 function state(code: string): (error: unknown) => boolean {
-  return (error) =>
-    error instanceof Error &&
-    "code" in error &&
-    typeof error.code === "function" &&
-    error.code() === code;
+  return (error) => error instanceof Error && "code" in error && error.code === code;
 }
 
 test("resident expressions, filters and projections return immediate values with original cost", () => {

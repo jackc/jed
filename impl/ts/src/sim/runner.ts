@@ -394,7 +394,7 @@ function isEngineError(e: unknown): e is EngineError {
 // into a violation.
 function errCode(e: unknown): string {
   // A checker's error wraps the engine error behind it (Go's simCode reads through %w).
-  for (let c: unknown = e; c instanceof Error; c = c.cause) if (isEngineError(c)) return c.code();
+  for (let c: unknown = e; c instanceof Error; c = c.cause) if (isEngineError(c)) return c.code;
   return "non-engine error: " + (e instanceof Error ? e.message : String(e));
 }
 
@@ -1084,7 +1084,7 @@ export class SimRunner {
       if (
         held !== null &&
         isEngineError(err) &&
-        err.code() === "XX001" &&
+        err.code === "XX001" &&
         runSync(heldKeyStaleSteps(pager, held))
       ) {
         throw engineError(
@@ -1564,7 +1564,7 @@ export class SimRunner {
       if (!isEngineError(e)) throw e;
       this.digestErr = e;
       if (!this.staleKeyError()) throw e;
-      this.emit(`{"i":${i},"op":"open","sid":${goQuote(st.sid)},"error":${goQuote(e.code())}}`);
+      this.emit(`{"i":${i},"op":"open","sid":${goQuote(st.sid)},"error":${goQuote(e.code)}}`);
       this.reopenStale();
       return;
     }

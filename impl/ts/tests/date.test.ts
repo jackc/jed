@@ -21,7 +21,7 @@ test("date vectors (parse/render byte-identical to Rust/Go)", () => {
       try {
         parseDate(c.fields.input!);
       } catch (e) {
-        if (e instanceof EngineError) code = e.code();
+        if (e instanceof EngineError) code = e.code;
         else throw e;
       }
       assert.equal(code, c.fields.error, `parse ${JSON.stringify(c.fields.input)} error`);

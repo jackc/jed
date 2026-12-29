@@ -141,7 +141,7 @@ test("spilling does not move the 54P03 point", () => {
           try {
             queryOutcome(sess, `INSERT INTO lt VALUES (${i}, 'r${i}-${pad}')`);
           } catch (e) {
-            if (!(e instanceof EngineError) || e.code() !== "54P03") throw e;
+            if (!(e instanceof EngineError) || e.code !== "54P03") throw e;
             return { at: i, spilled: tempStorageOf(sess).spilled };
           }
         }

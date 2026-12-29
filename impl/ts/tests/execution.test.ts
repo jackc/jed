@@ -17,7 +17,7 @@ import {
 } from "../src/execution.ts";
 
 const schedule = (callback: () => void) => setImmediate(callback);
-const isCanceled = (error: unknown) => error instanceof EngineError && error.code() === "57014";
+const isCanceled = (error: unknown) => error instanceof EngineError && error.code === "57014";
 
 test("sync and async drivers resume one traversal without replay", async () => {
   const calls: string[] = [];

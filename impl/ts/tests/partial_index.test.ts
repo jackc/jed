@@ -31,7 +31,7 @@ function errCode(fn: () => void): string {
   try {
     fn();
   } catch (e) {
-    if (e instanceof EngineError) return e.code();
+    if (e instanceof EngineError) return e.code;
     throw e;
   }
   throw new Error("expected an EngineError");
