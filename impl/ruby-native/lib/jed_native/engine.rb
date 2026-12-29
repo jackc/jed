@@ -383,8 +383,7 @@ module JedNative
         raise Error.new('22023', 'length for type char cannot exceed 10485760') if precision > 10_485_760
       when 'timestamp', 'timestamptz', 'time', 'interval'
         raise Error.new('22023', 'invalid temporal precision') if precision && !precision.between?(0, 6)
-      when 'uuid' then raise Error.new('0A000', "a type modifier is not supported for type #{type}") # layout-classes.md §13.1
-      else raise Error.new('42601', "#{type} does not accept a type modifier")
+      else raise Error.new('0A000', "a type modifier is not supported for type #{type}") # layout-classes.md §13.1
       end
     end
 
@@ -1556,6 +1555,7 @@ module JedNative
       fold_constants(expression)
     end
 
+    UNMODIFIABLE_TYPES = %w[i16 i32 i64 f32 f64 boolean bytea uuid date json jsonb jsonpath].freeze
     BOOLEAN_TESTS = ['is true', 'is not true', 'is false', 'is not false', 'is unknown', 'is not unknown'].freeze
 
     # A bare string is text here: it never becomes boolean (types.md §5).
@@ -1593,7 +1593,9 @@ module JedNative
         i = matches.first
         Expression.new(kind: :column, type: columns[i][:type], value: i)
       when :cast
-        Expression.new(kind: kind, type: Types.normalize(node[:type]), args: [compile(node[:expr], columns)], extra: node)
+        type = Types.normalize(node[:type])
+        validate_type(type, node[:type_mod]) if node[:type_mod] && (UNMODIFIABLE_TYPES.include?(type.delete_suffix('[]')) || Types::RANGES.key?(type))
+        Expression.new(kind: kind, type: type, args: [compile(node[:expr], columns)], extra: node)
       when :unary
         arg = compile(node[:expr] || node[:operand], columns)
         op = node[:op].to_s.downcase

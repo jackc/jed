@@ -44,7 +44,8 @@ module JedNative
       if type == 'decimal'
         options[:typmod] = {
           in: lambda do |mods|
-            Types.check_decimal_typmod(*[mods[0], mods[1]])
+            raise Error.new('42601', 'a numeric type takes at most a precision and a scale') if mods.length > 2
+            Types.check_decimal_typmod(mods[0], mods[1])
             TypeDirectory.pack_typmod(type, precision: mods[0], scale: mods[1])
           end,
           out: ->(m) { '(%d,%d)' % TypeDirectory.unpack_typmod(type, m).values_at(:precision, :scale) },

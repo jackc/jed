@@ -1290,7 +1290,7 @@ module JedNative
       modifier = nil
       if accept('(')
         modifier = modifier_list(name)
-        syntax('bpchar takes one type modifier') if name == 'bpchar' && modifier[:scale]
+        syntax("#{name} takes exactly one type modifier (a length)") if modifier[:scale] && ['bpchar', 'varchar', 'character varying'].include?(name)
       end
       # bare char / character / nchar means length 1 in every type position (bpchar.md §1)
       modifier = { precision: 1, scale: nil } if bare_char && modifier.nil?
