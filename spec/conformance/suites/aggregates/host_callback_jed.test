@@ -128,11 +128,26 @@ SELECT count(lane_scale(v,k)),sum(lane_scale(v,k)+v) FROM debits WHERE k<3
 384
 767
 
+# Carry two exact numerators across both scan checkpoints. Of 385
+# survivors, 384 have a value. Scaling by 384 makes the mean integral.
+# max_cost: 20000
+query TI nosort
+SELECT sum(lane_scale(v,k)+v),avg((lane_scale(v,k)+v)*384)::i64 FROM debits WHERE k<3
+----
+767
+767
+
 # The first checkpoint fits. The second has to include callback and
 # selection work. Scanning and counting the survivors alone would fit.
 # max_cost: 2000
 statement error 54P01
 SELECT count(lane_scale(v,k)),sum(lane_scale(v,k)+v) FROM debits WHERE k<3
+
+# The grouped form must include the same selection and operand work
+# even after all three groups have been admitted.
+# max_cost: 2000
+statement error 54P01
+SELECT k,count(lane_scale(v,k)),sum(lane_scale(v,k)+v) FROM debits WHERE k<3 GROUP BY k
 
 # With no selected rows there are still predicate charges to settle.
 # max_cost: 20000
@@ -263,6 +278,30 @@ SELECT sum(lane_scale(id,w)),sum(lane_ratio(x,x)) FROM slots WHERE id<516
 ----
 133895
 514
+
+# A NULL key can have a non-NULL first result. The second result
+# has different holes, and the last two rows revisit the first group.
+# max_cost: 50000
+# max_query_memory_bytes: 1048576
+query IITI nosort
+SELECT w,count(lane_scale(v,1)),sum(lane_scale(v,w)+w),avg(lane_scale(1,w)+w)::i64 FROM slots GROUP BY w ORDER BY w
+----
+1
+514
+4611686018427388930
+2
+2
+1
+-18014398509481984
+4
+3
+0
+NULL
+6
+NULL
+1
+NULL
+NULL
 
 # max_cost: 50000
 query II nosort
@@ -452,6 +491,12 @@ SELECT sum(lane_scale(v,k)+lane_scale(w,k)) FROM branches
 # max_cost: 500
 statement error 22012 division by zero
 SELECT count(lane_scale(w,1)/(2-k)+lane_scale(w,k)) FROM branches
+
+# The first operand fails on the second row, before the second
+# operand's prefetched overflow. Grouping cannot reverse the faults.
+# max_cost: 500
+statement error 22012 division by zero
+SELECT k,count(lane_scale(w,1)/(2-k)),sum(lane_scale(w,k)+1) FROM branches GROUP BY k
 
 # max_cost: 500
 statement error 22003 lane_scale out of range

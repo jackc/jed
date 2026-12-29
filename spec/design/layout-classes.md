@@ -473,6 +473,25 @@ whole expression can decline before its first charge or consumption.
 Use the same rules for whole-table and resident grouped accumulators.
 Keep checked materialization where required for spill.
 
+**Grouped and composed windows.** A bounded consumer may combine the
+selection, typed calls, integer arithmetic and accumulator transitions
+without visiting the general expression evaluator. Bind the operator
+and width once. A compact result belongs to its original input position,
+even when two operands omit different strict NULLs. Keep the input
+order of transitions within each group, including decimal work on
+intermediate sums. If a calculation can fail, preserve row and operand
+order and charge the reached prefix as above.
+
+For a stored integer key with ordinary integer equality, use its exact
+carrier and a distinct NULL state to find resident groups. Preserve
+first-seen order, representatives, group admission, memory accounting
+and the spill decision. A bounded lookup cache may accelerate repeated
+keys. A miss must still find or create the same group. Stop a window
+before switching consumers, keeping any prefetched answers available
+to the remaining input. Never reevaluate an already consumed operand.
+Record completed windows as `group/typed` or `aggregate/typed` with
+zero input rows materialized. Count each input once, including rejects.
+
 ### 7.5 Aggregates
 
 A host aggregate ([extensibility.md §4.2.3](extensibility.md), step 6b) needs a typed accumulator

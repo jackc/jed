@@ -161,6 +161,13 @@ have matching SQL controls. Check that the typed variants and
 `meter_count` attribute all 4,096 inputs to `aggregate/typed` with
 zero materialized rows, including inputs rejected by the predicate.
 
+Compare the same windows with stored integer grouping keys.
+`group_mixed` combines a direct count and a composed sum after a
+filter. `group_nullable` adds the key to a strict two-argument result
+with independent NULLs. Verify full typed coverage for these cases
+and their existing grouped and arithmetic counterparts. Measure the
+original suite separately so that new cases do not change the baseline.
+
 Grouped queries use order-independent checksums. All cases run with both cost budgets and
 the query memory limit. Use `--time-ms` to change the 100 ms target or
 `--resume` to finish a saved run.

@@ -748,6 +748,46 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			registerGroup(gi)
 			return gi
 		}
+		// Resident callback windows and the record visitor share the same
+		// group ordinals, admission rules and handover point.
+		admitGroup := func(key []Value) (int, error) {
+			if bounded {
+				if !charge.tryReserveDirect(groupBase + keyPayload(key)) {
+					rejected = true
+				}
+			} else if charge.active() {
+				if err := charge.reserve(meter, memEntryBytes(key)); err != nil {
+					return 0, err
+				}
+			}
+			return addGroup(newLaneGroup(key)), nil
+		}
+		resizeGroup := func(delta int64) bool {
+			resident += delta
+			if delta > 0 {
+				if !charge.tryReserveDirect(delta) {
+					rejected = true
+				}
+			} else if delta < 0 {
+				charge.release(-delta)
+			}
+			return resident <= budget && !rejected
+		}
+		handover := func() error {
+			if run.end != 0 {
+				run.settle(meter, &foldLive)
+			}
+			run.bound = 0
+			charge.releaseAll()
+			sp, err := db.laneGroupHandover(groups, own)
+			if err != nil {
+				return err
+			}
+			spilled = sp
+			groupedFold = nil
+			groups, index = nil, laneGroupIndex{}
+			return nil
+		}
 		var leaf leafFold
 		// Decimal keys need both coefficient words. The older expression
 		// scratch and the index seeded from a row prefix use single words.
@@ -1124,6 +1164,25 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			for i := range outputs {
 				reduce = reduce && outputs[i].direct != nil
 			}
+			var window *hostFoldWindow
+			label := "aggregate/typed"
+			if !reduce && !spillable && run.bound != 0 {
+				window = batch.bindWindow(gset.keyCols, store.colTypes, env)
+				if window != nil && grouped {
+					label = "group/typed"
+					window.group.groups = &groups
+					window.group.lookup = func(v Value) (int, error) {
+						key := []Value{v}
+						if gi, found := index.lookup(key); found {
+							return gi, nil
+						}
+						return admitGroup(key)
+					}
+					if bounded {
+						window.group.resize = resizeGroup
+					}
+				}
+			}
 			// The record visitor can take over any unconsumed suffix,
 			// including a window with a prefetched error.
 			leaf = func(n *pnode, first, last int) (int, error) {
@@ -1136,7 +1195,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					selected.node, selected.first, selected.left = n, first, 0
 					selected.bound = selected.acceptsLeaf(n)
 				}
-				if !reduce || run.bound == 0 || selected != nil && !selected.bound {
+				if !reduce && window == nil || run.bound == 0 || selected != nil && !selected.bound {
 					return 0, nil
 				}
 				for i := first; i < last; {
@@ -1146,6 +1205,21 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						}
 					}
 					end := min(last, i+typedBatchRows-visited%typedBatchRows)
+					if window != nil {
+						read, kept, err := window.fold(batch, n, i, end, accs, env, meter, &run)
+						run.settle(meter, &foldLive)
+						visited += read
+						nsurv += kept
+						if read == 0 || err != nil {
+							return i + read - first, err
+						}
+						i += read
+						if bounded && (resident > budget || rejected) {
+							return i - first, handover()
+						}
+						batch.reset()
+						continue
+					}
 					kept, ok, err := batch.reduceWindow(n, i, end, accs, env, meter, run.bound, &foldLive)
 					if !ok {
 						return i - first, nil
@@ -1159,8 +1233,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				return last - first, nil
 			}
-			if reduce {
-				leaf = coverage.measure(leaf, "aggregate/typed")
+			if reduce || window != nil {
+				leaf = coverage.measure(leaf, label)
 			}
 			env.hostBatch = batch
 		}
@@ -1285,17 +1359,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			gi, found := index.lookup(keys)
 			if !found {
-				if bounded {
-					// The bounded table reserves what it measures (memory.md §6.6.1).
-					if !charge.tryReserveDirect(groupBase + keyPayload(keys)) {
-						rejected = true
-					}
-				} else if charge.active() {
-					if err := charge.reserve(meter, memEntryBytes(keys)); err != nil {
-						return err
-					}
+				var err error
+				gi, err = admitGroup(keys)
+				if err != nil {
+					return err
 				}
-				gi = addGroup(newLaneGroup(keys))
 			}
 			a := groups[gi].accs
 			for s := range opRead {
@@ -1309,32 +1377,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				if e := foldOperand(a[s], n, i, s); e != nil {
 					return e
 				}
-				delta := accVariableBytes(a[s]) - before
-				resident += delta
-				if delta > 0 {
-					if !charge.tryReserveDirect(delta) {
-						rejected = true
-					}
-				} else if delta < 0 {
-					charge.release(-delta)
-				}
+				resizeGroup(accVariableBytes(a[s]) - before)
 			}
 			foldLive += meter.Accrued - foldStart
 			// Past work_mem, or once the account turns a reservation away, the table hands over like
 			// any spill structure: its whole charge is returned first.
 			if bounded && (resident > budget || rejected) {
-				if run.end != 0 {
-					run.settle(meter, &foldLive)
-				}
-				run.bound = 0
-				charge.releaseAll()
-				sp, e := db.laneGroupHandover(groups, own)
-				if e != nil {
-					return e
-				}
-				spilled = sp
-				groupedFold = nil
-				groups, index = nil, laneGroupIndex{}
+				return handover()
 			}
 			return nil
 		})

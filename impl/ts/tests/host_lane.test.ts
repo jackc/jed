@@ -6,11 +6,15 @@
 // impl/go/host_lane_test.go.
 
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { Meter } from "../src/cost.ts";
 import { FoldCharges, HostBatch } from "../src/host_batch.ts";
 import { HostLaneScratch } from "../src/host_lane.ts";
 import {
+  createDatabase,
   createMemoryDatabase,
   EngineError,
   Environment,
@@ -529,9 +533,9 @@ test("a fold settles multiple rows at once and flushes through a failing callbac
   s.execute("INSERT INTO gaps VALUES (1,1),(2,NULL),(3,3),(4,4)");
   debits.length = 0;
   assert.equal(show(oneVal(s, "SELECT count(host_twice(v)+1) FROM gaps")), "3");
-  // A missing input to a composed expression takes the ordinary checks.
-  // The suffix still batches its call and addition.
-  assert.deepEqual(debits, [6, 12]);
+  // A strict NULL still owes the call and addition. It need not split a
+  // fully gathered window into two runs.
+  assert.deepEqual(debits, [24]);
   s.close();
   db.close();
 });
@@ -579,6 +583,73 @@ test("whole folds consume compact answers without visiting individual results", 
   assert.equal(window.rows + suffix.rows, 513n);
   s.close();
   db.close();
+});
+
+test("ordered reductions keep compact positions across groups and spill handover", (t) => {
+  const calls: number[] = [];
+  const builder = Environment.builder();
+  builder.registerFunction(twiceLane(calls, null));
+  const dir = mkdtempSync(join(tmpdir(), "jed-lane-groups-"));
+  const db = createDatabase(join(dir, "test.jed"), {
+    environment: builder.build(),
+    skipFsync: true,
+    locking: "none",
+  });
+  const s = db.session({
+    maxCost: 100_000n,
+    lifetimeMaxCost: 1_000_000n,
+    maxQueryMemoryBytes: 1_048_576n,
+    capturePlan: true,
+    capturePaths: true,
+  });
+  try {
+    s.execute("CREATE TABLE t(id i64 PRIMARY KEY, k i64, v i64, keep bool)");
+    s.execute(
+      "INSERT INTO t SELECT g, CASE WHEN g%3<>0 THEN 9007199254740992::i64+g%2 END, CASE WHEN g%5<>0 THEN g END, g%4<>0 FROM generate_series(1,513) g",
+    );
+    const take = t.mock.method(HostBatch.prototype, "takeFold");
+    const sql =
+      "SELECT k,count(host_twice(id)),sum(host_twice(v)-host_twice(id)+v) FROM t WHERE keep GROUP BY k ORDER BY k";
+    const observe = () => {
+      calls.length = 0;
+      take.mock.resetCalls();
+      const rows = s.query(sql, []);
+      const values = [...rows].map((row) => row.map(show));
+      rows.close();
+      const typed = rows.stats.paths.find((p) => p.path === "group/typed");
+      const suffix = rows.stats.paths.find((p) => p.path === "group/column");
+      assert.equal(typed?.materializedRows, 0n);
+      assert.equal(typed!.rows + (suffix?.rows ?? 0n), 513n);
+      // Every kept row invokes two calls on id. A strict NULL removes
+      // only the call on v, including after the table hands over.
+      assert.equal(
+        calls.reduce((a, b) => a + b),
+        3 * 385 - 77,
+      );
+      return { values, cost: rows.cost, plan: rows.stats.plan };
+    };
+    const resident = observe();
+    assert.deepEqual(
+      resident.values.map((r) => r[0]),
+      ["9007199254740992", "9007199254740993", "NULL"],
+    );
+    assert.equal(take.mock.calls.length, 0);
+    // Both ceilings admit the first window. At the tighter lifetime
+    // balance a suffix must continue in the ordinary record visitor.
+    s.setLifetimeMaxCost(s.lifetimeCost() + 11_000n);
+    assert.deepEqual(observe(), resident);
+    assert.ok(take.mock.calls.length > 0);
+    s.setLifetimeMaxCost(1_000_000n);
+    s.setWorkMem(1);
+    assert.deepEqual(observe(), resident);
+    assert.ok(take.mock.calls.length > 0);
+    s.setMaxCost(500n);
+    assert.equal(errOf(() => rowsOf(s, sql))?.code(), "54P01");
+  } finally {
+    s.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("direct folds consume primitive results and submit only surviving positions", (t) => {
@@ -657,7 +728,7 @@ test("direct folds consume primitive results and submit only surviving positions
     const sum = oneVal(s, `SELECT sum(picked(id,v)) FROM t WHERE ${pred} GROUP BY k`);
     assert.equal(show(sum), String(300n * 9007199254740993n));
     assert.deepEqual(submitted, ids);
-    assert.equal(take.mock.calls.filter((c) => typeof c.result === "bigint").length, ids.length);
+    assert.equal(take.mock.calls.length, 0);
     assert.equal(plain.mock.calls.length, 0);
     oneVal(s, `SELECT sum(picked_batch(id)+1) FROM t WHERE ${pred}`);
     assert.deepEqual(boxed, ids);
@@ -692,8 +763,10 @@ test("direct folds consume primitive results and submit only surviving positions
     const before = s.lifetimeCost();
     const sql = `SELECT sum(picked(id,v)/k + ${rhs}) FROM t WHERE keep`;
     assert.equal(errOf(() => oneVal(s, sql))?.code(), "22012");
-    assert.equal(fold.mock.calls.length, 1);
-    assert.ok(fold.mock.calls[0]?.error instanceof EngineError);
+    // The all-typed tree fails in the window. The mixed tree fails
+    // through the individual fold, with the same reached debit.
+    assert.equal(fold.mock.calls.length, rhs === "1" ? 0 : 1);
+    if (rhs !== "1") assert.ok(fold.mock.calls[0]?.error instanceof EngineError);
     const charged = s.lifetimeCost() - before;
     prefixCost ??= charged;
     assert.equal(charged, prefixCost);
@@ -719,7 +792,7 @@ test("direct folds consume primitive results and submit only surviving positions
   plain.mock.resetCalls();
   const high = oneVal(s, "SELECT max(tag_add(tag_id(id),tag_id(id))) FROM t");
   assert.equal(show(high), "#18014398509481986");
-  assert.equal(fold.mock.calls.filter((c) => typeof c.result === "bigint").length, 900);
+  assert.equal(fold.mock.calls.length, 0);
   assert.equal(plain.mock.calls.length, 0);
   s.close();
   db.close();

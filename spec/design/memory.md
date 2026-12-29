@@ -409,8 +409,12 @@ contract, because it decides what a statement reserves:
   and typed result lanes are bounded scratch for the current window
   ([layout-classes.md §7.4](layout-classes.md#74-host-lane-kernels)).
   Bind at most 64 expression nodes per composed integer operand, counting
-  each call as a leaf. Reuse the existing call windows and keep intermediate
-  integers local to the current row. Larger trees use ordinary evaluation.
+  each call as a leaf. Reuse the existing call windows. Intermediate
+  integers can stay local to one row or use bounded batch scratch
+  (at most 64 slots of 256 inputs across the window). A fixed-size
+  lookup cache for integer keys may hold recent group ordinals. The
+  ordinary group table owns the representatives and all charged state.
+  Larger trees use ordinary evaluation.
   A group or spill entry never borrows that scratch. Inline producers retain
   their existing eligibility and exclude callbacks in aggregate operands.
   A registration naming an engine kernel uses the kernel's operation and

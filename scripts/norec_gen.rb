@@ -9458,6 +9458,24 @@ def gen_host_fold(seed)
   # Stop on either side of a scan checkpoint. Compare a combined debit
   # over non-null inputs to a separate aggregate FILTER and plain SQL.
   stop = [255, 256, 257, 511, 512, 513, 819].sample(random: rng)
+  # Revisit small signed keys and sparse wide keys, including NULL.
+  # The two lanes compact differently. An empty sum still makes a group.
+  %w[k v].each_with_index do |key, j|
+    groups = rows.take(stop).group_by { |r| r[j + 1] }
+    expected = groups.keys.sort_by { |x| [x.nil? ? 1 : 0, x] }.flat_map do |x|
+      members = groups.fetch(x)
+      count = members.count { |_, _, v, *| v }
+      terms = members.filter_map { |id, k, v, *| v * k + id if v && k }
+      [x.nil? ? "NULL" : x.to_s, count.to_s, terms.empty? ? "NULL" : terms.sum.to_s]
+    end
+    [["lane_scale(v,2)", "lane_scale(v,k)", ""],
+     ["lane_scale(v,2)", "lane_scale(v,k)", " FILTER (WHERE TRUE)"],
+     ["v*2", "v*k", ""]].each do |first, second, filter|
+      out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+      q(out, "IIT", "SELECT #{key},count(#{first})#{filter},sum(#{second}+id)#{filter} " \
+        "FROM t WHERE id<#{stop} GROUP BY #{key} ORDER BY #{key}", expected)
+    end
+  end
   sum = stop.times.sum { |i| i * 2 + 1 }
   [["lane_scale(2::i64,id)", false], ["lane_scale(2::i64,id)", true], ["id::i64*2", false]].each do |x, filtered|
     filter = filtered ? " FILTER (WHERE id<#{stop})" : ""
@@ -9482,9 +9500,10 @@ def gen_host_fold(seed)
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "ITT", sql, [products.size.to_s, *totals])
   end
-  # A numeric group key keeps the first representative, but both
-  # floating widths must agree on the partition, including signed zero.
-  stmt(out, "CREATE TABLE readings(id i32 PRIMARY KEY, c celsius, k kelvin, bucket i32)")
+  # Both floating widths must agree on the partition, including signed
+  # zero. Give each bucket a unique binary key with embedded zeros and
+  # high bytes. Reversing its bytes must preserve the same partition.
+  stmt(out, "CREATE TABLE readings(id i32 PRIMARY KEY, c celsius, k kelvin, bucket i32, h hex8)")
   domain = [nil, "-0", "0", "12.5", "-1.5", "0.5", "42"]
   readings = Array.new(256) do |i|
     value = domain.sample(random: rng)
@@ -9493,12 +9512,13 @@ def gen_host_fold(seed)
   readings.each_slice(128) do |batch|
     tuples = batch.map do |i, value, bucket|
       v = value ? "'#{value}'" : "NULL"
-      "(#{i},#{v},#{v},#{bucket})"
+      h = value ? format("'ff00%08x0080'", bucket) : "NULL"
+      "(#{i},#{v},#{v},#{bucket},#{h})"
     end
     stmt(out, "INSERT INTO readings VALUES #{tuples.join(',')}")
   end
   sums = readings.group_by(&:last).values.map { |group| group.sum(&:first) }.sort.map(&:to_s)
-  %w[c k bucket].each do |key|
+  %w[c k bucket h lane_flip(h)].each do |key|
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "I", "SELECT sum(id) FROM readings GROUP BY #{key} ORDER BY sum(id)", sums)
   end

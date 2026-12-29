@@ -6,7 +6,7 @@ use super::*;
 use crate::extension::LaneScalar;
 
 #[inline]
-fn add_integer(sum: &mut i64, seen: &mut bool, n: i64) -> Result<()> {
+pub(super) fn add_integer(sum: &mut i64, seen: &mut bool, n: i64) -> Result<()> {
     *sum = sum
         .checked_add(n)
         .ok_or_else(|| overflow(ScalarType::Int64))?;

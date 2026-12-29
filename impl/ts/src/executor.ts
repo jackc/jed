@@ -36749,8 +36749,9 @@ export class Engine {
         const charges = callbacks && (!span || selection) &&
           (!grouped || (gset.keyCols.length === 1 && integerColumn(keyType) && !plan.groupExprs.length))
           ? callbacks.bindCharges(plan.aggSpecs, selection?.cost ?? 0n, grouped) : undefined;
-        const direct = !grouped && !spillable && charges
-          ? callbacks!.bindReduction(plan.aggSpecs, colTypes) : undefined;
+        const reduction = !spillable && charges
+          ? callbacks!.bindReduction(plan.aggSpecs, colTypes, params, grouped ? keyCol : undefined)
+          : undefined;
         const foldEnv = callbacks ? { ...env, hostBatch: callbacks } : env;
         // A prefetched call already gathered every argument. Keep ordinary
         // scratch reads for unsupported expressions, misses and context users.
@@ -36806,6 +36807,77 @@ export class Engine {
         };
         let batchRows = 0;
         let visited = 0;
+        // Both group consumers use the same table, insertion order and
+        // memory admission. The record that exceeds the budget is folded
+        // before handing the table to the spill structures.
+        const insertGroup = (
+          keys: Value[], kn: number, ki: ReturnType<typeof laneGroupKey>, measured?: number,
+        ) => {
+          const size = measured ?? keyBytes(keys);
+          const entry = groupBase + size;
+          if (bounded) {
+            if (!charge.tryReserveDirect(entry)) rejected = true;
+          } else if (charge.active()) {
+            charge.reserve(meter, MEMORY_ENTRY + size);
+          }
+          const gi = groups.length;
+          if (!Number.isNaN(kn)) indexN.set(kn, gi);
+          else if (ki !== null) index.set(ki, gi);
+          else nullGi = gi;
+          meter.charge(COSTS.stateEntry);
+          groups.push({ keys, accs: fresh() });
+          resident += entry;
+          return gi;
+        };
+        const handover = () => {
+          charges?.flush(meter);
+          charge.releaseAll();
+          spilled = this.laneGroupHandover(groups, resources);
+          groups = [];
+          index = new Map();
+          indexN = new Map();
+          nullGi = -1;
+        };
+        // Integer keys are exact numbers when possible, otherwise full
+        // bigints. Only the first representative needs a typed Value.
+        const groupAccs = (key: bigint | number | null) => {
+          const kn = typeof key === "number" ? key : Number.NaN;
+          const gi = typeof key === "number" ? indexN.get(key)
+            : key === null ? nullGi : index.get(key);
+          if (gi !== undefined && gi >= 0) return groups[gi]!.accs;
+          const value = key === null ? nullValue() : keyValue(BigInt(key));
+          return groups[insertGroup([value], kn, key)]!.accs;
+        };
+        // Arithmetic can fail and groups can spill. Consume these lanes
+        // together in input order and keep the unread suffix on hand.
+        const consumeOrdered = (
+          window: Extract<typeof reduction, { kind: "ordered" }>, size: number,
+          selected: typeof selection, offset: number, debit: FoldCharges,
+        ) => {
+          for (let j = 0; j < size; j++) {
+            visited++;
+            debit.pending += debit.filter;
+            if (selected && !selected.keep[j + offset]) continue;
+            nsurv++;
+            const accs = window.group ? groupAccs(window.group(j)) : whole;
+            for (let s = 0; s < accs.length; s++) {
+              const x = window.reads[s]!(j);
+              if (x === null) continue;
+              const a = accs[s]!;
+              const before = variable[s] ? accVariableBytes(a) : 0;
+              const work = typeof x === "number" && (a.plan === "sumDecimal" || a.plan === "avg")
+                ? foldSmallDecimal(a, x, 0) : -1;
+              if (work >= 0) debit.pending += work * debit.decimal;
+              else foldNumber(a, x, meter, plan.aggSpecs[s]!, debit);
+              if (variable[s]) accountGrowth(a, before);
+            }
+            if (bounded && (resident > budget || rejected)) {
+              handover();
+              return j + 1;
+            }
+          }
+          return size;
+        };
         // One loop per leaf (packed-leaf.md §11 Track A5): a record whose filter and operands need
         // no page read builds no continuation of its own.
         const visitLeaf = function* (
@@ -36885,33 +36957,41 @@ export class Engine {
               selectionEnd = Math.min(last + 1, i + INTEGER_BATCH);
               selected = selection.select(n.packed, i, selectionEnd) ? selection : null;
             }
-            if (direct && n.packed && i >= nextBatch && charges?.active && !charges.pending && (!span || selected)) {
+            if (reduction && n.packed && i >= nextBatch && charges?.active && !charges.pending && (!span || selected)) {
               const end = Math.min(last + 1, i + 256 - (visited & 255), selected ? selectionEnd : last + 1);
               nextBatch = end;
               const size = end - i;
-              if (safeLaneSums(whole, size) && direct.fill(i, end, at!, env, meter, n.packed, selected)) {
-                let kept = size;
-                if (selected) {
-                  kept = 0;
-                  for (let j = i; j < end; j++) kept += selected.keep[j - selected.first]!;
-                  if (this.explainActualProfile) filterCost += selected.cost * BigInt(size);
+              if ((reduction.kind === "ordered" || safeLaneSums(whole, size)) &&
+                  reduction.fill(i, end, at!, env, meter, n.packed, selected)) {
+                const before = nsurv;
+                let used = size;
+                if (reduction.kind === "ordered") {
+                  reduction.start(n.packed, i);
+                  used = consumeOrdered(reduction, size, selected, selected ? i - selected.first : 0, charges);
+                } else {
+                  let kept = size;
+                  if (selected) {
+                    kept = 0;
+                    for (let j = i; j < end; j++) kept += selected.keep[j - selected.first]!;
+                  }
+                  visited += size;
+                  nsurv += kept;
+                  // A strict NULL still pays the call's declared price, but
+                  // only the compact answered prefix updates this accumulator.
+                  charges.pending += size * charges.filter + kept * reduction.price;
+                  for (let s = 0; s < whole.length; s++) {
+                    foldNumberLane(whole[s]!, reduction.lanes[s]!, meter, plan.aggSpecs[s]!, charges);
+                  }
                 }
-                visited += size;
-                nsurv += kept;
-                // A strict NULL still pays the call's declared price, but
-                // only the compact answered prefix updates this accumulator.
-                charges.pending += size * charges.filter + kept * direct.price;
-                for (let s = 0; s < whole.length; s++) {
-                  foldNumberLane(whole[s]!, direct.lanes[s]!, meter, plan.aggSpecs[s]!, charges);
-                }
+                if (selected && this.explainActualProfile) filterCost += selected.cost * BigInt(used);
                 if (meter.paths) {
-                  meter.paths.record("aggregate/typed", size, 0);
-                  batchRows += size;
+                  meter.paths.record(grouped ? "group/typed" : "aggregate/typed", used, 0);
+                  batchRows += used;
                 }
                 charges.flush(meter);
                 cancellationCheckpoint();
-                if (shouldCooperate(kept * whole.length)) yield COOPERATE;
-                i = end - 1;
+                if (shouldCooperate((nsurv - before) * plan.aggSpecs.length)) yield COOPERATE;
+                i += used - 1;
                 continue;
               }
             }
@@ -37141,23 +37221,7 @@ export class Engine {
             let gi = !Number.isNaN(kn)
               ? (indexN.get(kn) ?? -1)
               : ki === null ? nullGi : (index.get(ki) ?? -1);
-            if (gi < 0) {
-              const keys = tuple ?? [kv ?? keyValue(BigInt(kn))];
-              const size = measured ?? keyBytes(keys);
-              const entry = groupBase + size;
-              if (bounded) {
-                if (!charge.tryReserveDirect(entry)) rejected = true;
-              } else if (charge.active()) {
-                charge.reserve(meter, MEMORY_ENTRY + size);
-              }
-              gi = groups.length;
-              if (!Number.isNaN(kn)) indexN.set(kn, gi);
-              else if (ki !== null) index.set(ki, gi);
-              else nullGi = gi;
-              meter.charge(COSTS.stateEntry);
-              groups.push({ keys, accs: fresh() });
-              resident += entry;
-            }
+            if (gi < 0) gi = insertGroup(tuple ?? [kv ?? keyValue(BigInt(kn))], kn, ki, measured);
             const accs = groups[gi]!.accs;
             for (let s = 0; s < plan.aggSpecs.length; s++) {
               if (shouldCooperate()) {
@@ -37225,15 +37289,7 @@ export class Engine {
             if (settle && meter.accrued !== foldStart) foldLive += meter.accrued - foldStart;
             // Past work_mem, or once the account turns a reservation away, the table hands over
             // like any spill structure: its whole charge is returned first.
-            if (bounded && (resident > budget || rejected)) {
-              charges?.flush(meter);
-              charge.releaseAll();
-              spilled = this.laneGroupHandover(groups, resources);
-              groups = [];
-              index = new Map<bigint | number | string, number>();
-              indexN = new Map<number, number>();
-              nullGi = -1;
-            }
+            if (bounded && (resident > budget || rejected)) handover();
           }
           charges?.flush(meter);
         }.bind(this);
@@ -66398,6 +66454,9 @@ export function laneGroupKey(v: Value): bigint | number | string | null {
     case "host":
       // Preserve the winning value, including its nominal type, float
       // zero sign and decimal display scale. Equality uses its carrier.
+      // A single key has one declared type. Its bytes are unambiguous
+      // without the hex encoding and framing needed for tuples.
+      if (v.body !== undefined) return byteKey(hostKeyBytes(v) ?? v.body);
       return v.int ?? distinctValueKey(v);
     case "date":
       return v.days;

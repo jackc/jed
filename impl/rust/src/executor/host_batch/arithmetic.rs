@@ -71,6 +71,31 @@ impl<'a> FoldWindow<'a> {
             })
     }
 
+    // The whole window has a single admission. Each expression consumes
+    // its own position, preserving both eager evaluation and trap order.
+    #[inline]
+    pub(in crate::executor) fn integer(
+        &self,
+        si: usize,
+        arithmetic: &[Option<ArithmeticFold<'_>>],
+        node: &crate::pmap::Node,
+        i: usize,
+        offset: usize,
+        meter: &mut Meter,
+        work: &mut i64,
+    ) -> Result<Option<i64>> {
+        if let Some(Some(expr)) = arithmetic.get(si) {
+            let n = expr
+                .root
+                .eval::<true, true>(node, i, offset, expr.registry, meter)?;
+            *work += expr.units.expect("fixed expression");
+            return Ok(n);
+        }
+        let (slot, hf) = self.direct[si].expect("bound direct call");
+        *work += hf.cost;
+        Ok(slot.window_integer(hf, offset))
+    }
+
     #[inline]
     pub(in crate::executor) fn finish(&mut self, meter: &mut Meter) {
         if let Some(cost) = self.pending.take() {
@@ -78,6 +103,46 @@ impl<'a> FoldWindow<'a> {
             #[cfg(test)]
             FOLD_DEBITS.set(FOLD_DEBITS.get() + 1);
         }
+    }
+}
+
+impl HostBatch {
+    // Only a complete packed gather proves that a missing position on
+    // a selected row is a strict NULL, never an unavailable argument.
+    pub(in crate::executor) fn integer_window(
+        &self,
+        first: usize,
+        registry: &ExtensionRegistry,
+    ) -> bool {
+        use crate::extension::Lane;
+        self.slots.iter().all(|s| {
+            if s.base.get() != first || !s.typed.get() || s.error.borrow().is_some() {
+                return false;
+            }
+            let hf = s.def.as_deref().unwrap_or_else(|| registry.function(s.id));
+            let sig = hf.lane.as_ref().expect("typed slot");
+            matches!(
+                s.lanes.borrow().reduction_lane(sig, false),
+                Some(Lane::I16(_) | Lane::I32(_) | Lane::I64(_))
+            )
+        })
+    }
+}
+
+impl Slot {
+    #[inline]
+    fn window_integer(&self, hf: &HostFunction, offset: usize) -> Option<i64> {
+        let j = self.positions.borrow()[offset];
+        if j == usize::MAX {
+            return None;
+        }
+        #[cfg(test)]
+        FOLDED_ROWS.set(FOLDED_ROWS.get() + 1);
+        let Some(LaneScalar::Integer(n)) = self.lanes.borrow().scalar(hf.lane.as_ref().unwrap(), j)
+        else {
+            unreachable!("validated integer lane")
+        };
+        Some(n)
     }
 }
 
@@ -271,7 +336,9 @@ impl<'a> ArithmeticFold<'a> {
             .filter(|&u| window.pending.is_some() || !meter.pending_trips(u))
         {
             meter.poll()?;
-            let value = self.root.eval::<true>(node, i, row, self.registry, meter)?;
+            let value = self
+                .root
+                .eval::<true, false>(node, i, row, self.registry, meter)?;
             if let Some(pending) = &mut window.pending {
                 *pending += units;
             } else {
@@ -281,7 +348,7 @@ impl<'a> ArithmeticFold<'a> {
         } else {
             // Keep typed execution for dynamic costs and near a ceiling.
             self.root
-                .eval::<false>(node, i, row, self.registry, meter)?
+                .eval::<false, false>(node, i, row, self.registry, meter)?
         };
         if let Some(n) = value {
             if acc.accepts_scalar() {
@@ -302,7 +369,7 @@ impl<'a> ArithmeticFold<'a> {
 }
 
 impl IntegerExpr<'_> {
-    fn eval<const FIXED: bool>(
+    fn eval<const FIXED: bool, const WINDOW: bool>(
         &self,
         node: &crate::pmap::Node,
         i: usize,
@@ -312,6 +379,9 @@ impl IntegerExpr<'_> {
     ) -> Result<Option<i64>> {
         match self {
             Self::Call(slot, hf, prefix) => {
+                if WINDOW {
+                    return Ok(slot.window_integer(hf, row));
+                }
                 let at = row - slot.base.get();
                 let j = std::mem::replace(&mut slot.positions.borrow_mut()[at], usize::MAX);
                 if !FIXED {
@@ -348,8 +418,8 @@ impl IntegerExpr<'_> {
                 if !FIXED {
                     meter.charge_guard(*cost)?;
                 }
-                let left = args[0].eval::<FIXED>(node, i, row, registry, meter)?;
-                let right = args[1].eval::<FIXED>(node, i, row, registry, meter)?;
+                let left = args[0].eval::<FIXED, WINDOW>(node, i, row, registry, meter)?;
+                let right = args[1].eval::<FIXED, WINDOW>(node, i, row, registry, meter)?;
                 let (Some(x), Some(y)) = (left, right) else {
                     return Ok(None);
                 };

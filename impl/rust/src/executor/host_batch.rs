@@ -1331,6 +1331,46 @@ fn selected_rows_reach_fold_callbacks() {
         );
         assert!(!stats.paths.iter().any(|p| p.path == "aggregate/column"));
 
+        // Groups share the parent's scan selection, but use different
+        // compact positions for each operand. A strict hole on the
+        // left never changes the row read from the integer column.
+        for (group, path) in [
+            ("", "aggregate/typed"),
+            (" GROUP BY k ORDER BY k", "group/typed"),
+        ] {
+            FOLDED_ROWS.set(0);
+            let sql = format!(
+                "SELECT count(lane_probe(id,v,false)),sum(lane_wide(v)-k)
+                 FROM t WHERE {predicate}{group}"
+            );
+            let mut q = db.query(&sql, &[]).unwrap();
+            let rows = q.by_ref().collect::<Result<Vec<_>>>().unwrap();
+            let m = i128::from(i64::MAX);
+            let row = |count, sum| {
+                vec![
+                    Value::Int(count),
+                    Value::Decimal(Decimal::from_unscaled_i128(sum, 0)),
+                ]
+            };
+            let expected = if group.is_empty() {
+                vec![row(240, 160 * m - 80)]
+            } else {
+                vec![row(120, 80 * m), row(120, 80 * m - 80)]
+            };
+            assert_eq!(rows, expected);
+            assert_eq!(FOLDED_ROWS.get(), 240 + 160);
+            let stats = q.stats();
+            assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+            assert!(
+                stats
+                    .paths
+                    .iter()
+                    .any(|p| p.path == path && p.rows == 600 && p.materialized_rows == 0),
+                "{:?}",
+                stats.paths
+            );
+        }
+
         arithmetic::FOLD_DEBITS.set(0);
         PACKED_ROWS.set(0);
         FOLDED_ROWS.set(0);

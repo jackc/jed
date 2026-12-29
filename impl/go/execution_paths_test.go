@@ -2,6 +2,8 @@ package jed
 
 import (
 	"context"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -170,6 +172,64 @@ func TestHostFoldWindowPaths(t *testing.T) {
 	// the conservative bound of a later window.
 	if got, typed, column := run(cost + 1); got != cost || typed == 0 || column == 0 || typed+column != 513 {
 		t.Fatalf("cost %d, want %d, typed %d, column %d", got, cost, typed, column)
+	}
+}
+
+// The keys share all low cache bits. Only a matching signed word or the
+// separate NULL slot may reuse a group. Independently compacted lanes
+// must still reach the same group without resubmitting any argument.
+func TestHostFoldGroupedWindow(t *testing.T) {
+	t.Parallel()
+	open := func(f *HostFunction) *Session {
+		path, env := filepath.Join(t.TempDir(), "groups.jed"), envWith(t, f)
+		createGeoFile(t, path, env,
+			"CREATE TABLE t(id i64 PRIMARY KEY, a i64, k i64, keep bool)",
+			"INSERT INTO t SELECT g,CASE WHEN g%5<>0 THEN g END,CASE WHEN g%7<>0 THEN ((g%3)-1)*256 END,g%4<>0 FROM generate_series(1,1024) g")
+		db := openGeoFile(t, path, env)
+		t.Cleanup(func() { db.Close() })
+		s := mustSession(db, SessionOptions{})
+		s.setMaxCostRaw(100_000)
+		s.setLifetimeMaxCostRaw(200_000)
+		return s
+	}
+	calls := &hostCalls{}
+	s := open(twiceLane(calls, -1))
+	s.engine.session.capturePlan = true
+	s.engine.session.capturePaths = true
+	const sql = "SELECT k,count(host_twice(id)),sum((host_twice(a)-id)*2) FROM t WHERE keep GROUP BY k ORDER BY k"
+	want, err := queryOutcome(open(twiceRow(&hostCalls{}, -1)), sql, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One byte forces handover after the first group, leaving the
+	// prefetched suffix for the spill consumer.
+	for _, tc := range []struct {
+		workMem int
+		typed   int64
+	}{{defaultWorkMem, 1024}, {1, 1}} {
+		s.setWorkMemRaw(tc.workMem)
+		before := len(calls.get())
+		rows, err := s.Query(context.Background(), sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := drainOutcome(rows)
+		if err != nil || got.Cost != want.Cost || !reflect.DeepEqual(got.Rows, want.Rows) {
+			t.Fatalf("got %v cost %d, want %v cost %d, error %v", got.Rows, got.Cost, want.Rows, want.Cost, err)
+		}
+		if !slices.ContainsFunc(rows.Stats().Paths, func(p ExecutionPath) bool {
+			return p.Path == "group/typed" && p.Rows == tc.typed && p.MaterializedRows == 0
+		}) {
+			t.Fatalf("work_mem %d: unexpected execution paths: %+v", tc.workMem, rows.Stats().Paths)
+		}
+		var submitted int
+		for _, n := range calls.get()[before:] {
+			submitted += n
+		}
+		// 768 selected, of which 153 have NULL in a.
+		if submitted != 768+615 {
+			t.Fatalf("work_mem %d: submitted %d arguments", tc.workMem, submitted)
+		}
 	}
 }
 

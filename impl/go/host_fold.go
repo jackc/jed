@@ -82,37 +82,47 @@ func (r *hostFoldRun) settle(m *costMeter, foldLive *int64) {
 	r.end, r.fold, r.filter = 0, 0, 0
 }
 
-// A whole-table fold can pass each compact result to its reduction
-// directly. Admit every operand before changing any accumulator. A miss
-// leaves the selection and all prefetched prefixes for the record visitor,
+// Admit every operand before changing any accumulator. A miss leaves
+// the selection and all prefetched prefixes for the record visitor,
 // which resolves errors in row and expression order.
-func (b *hostBatch) reduceWindow(n *pnode, first, end int, accs []*acc, env *evalEnv, m *costMeter, bound int64, foldLive *int64) (kept int, ok bool, err error) {
+func (b *hostBatch) prepareWindow(n *pnode, first, end int, env *evalEnv, m *costMeter, bound int64) (kept int, filterCost int64, ok bool) {
 	rows := end - first
-	if m.pendingTrips(int64(rows)*bound) || !narrowSumsFit(int64(rows), accs) {
-		return 0, false, nil
+	if m.pendingTrips(int64(rows) * bound) {
+		return 0, 0, false
 	}
 	kept = rows
-	var filterCost int64
 	if s := b.filter; s != nil {
 		if !s.prepare(first, rows, false, 0) {
 			s.bound = false
-			return 0, false, nil
+			return 0, 0, false
 		}
 		kept = selectedCount(&s.batch.selected)
 		for _, units := range s.charges[:rows] {
 			filterCost += units
 		}
 		if kept == 0 {
-			m.Charge(filterCost)
-			return 0, true, nil
+			return 0, filterCost, true
 		}
 	}
 	b.setInput(first, nil, n, end, env, m)
-	for i := range b.outputs {
-		s := b.outputs[i].direct
+	for i := range b.slots {
+		s := &b.slots[i]
 		if s.disabled || s.err != nil || s.valid != rows || s.answered != kept && !s.strictNulls(n.packed) {
-			return 0, false, nil
+			return 0, 0, false
 		}
+	}
+	return kept, filterCost, true
+}
+
+// A whole-table fold can pass each compact result to its reduction directly.
+func (b *hostBatch) reduceWindow(n *pnode, first, end int, accs []*acc, env *evalEnv, m *costMeter, bound int64, foldLive *int64) (kept int, ok bool, err error) {
+	if !narrowSumsFit(int64(end-first), accs) {
+		return 0, false, nil
+	}
+	kept, filterCost, ok := b.prepareWindow(n, first, end, env, m, bound)
+	if !ok || kept == 0 {
+		m.Charge(filterCost)
+		return 0, ok, nil
 	}
 	var fold int64
 	for i := range b.outputs {

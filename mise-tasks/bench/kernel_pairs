@@ -57,6 +57,9 @@ callbacks["meter_chain"] = mix.map { |x| "count((((#{x})+v)*3-v)/2+v) FROM s WHE
 # Isolate the per-row debit, then combine two consumers and a filter.
 callbacks["meter_count"] = mix.map { |x| "count(#{x})" }
 callbacks["meter_multi"] = mix.map { |x| "count(#{x}),sum((#{x})+v)::i64 FROM s WHERE k<47" }
+callbacks["group_mixed"] = mix.zip(mix_id).map do |x, y|
+  "k,count(#{x}),sum((#{y})+v)::i64 FROM s WHERE k<47 GROUP BY k"
+end
 # Compare a single extremum with several independent output lanes.
 callbacks["lane_extrema"] = mix.map { |x| "min(#{x}) FROM s WHERE k<32" }
 callbacks["lane_stats"] = mix.zip(mix_id).map do |x, y|
@@ -87,6 +90,7 @@ lanes = {
   "scale" => ["sum(v*w)::i64", "sum(lane_scale(v,w))::i64"],
   "lane_nullable" => ["count(v*w) FROM s WHERE k<47", "count(lane_scale(v,w)) FROM s WHERE k<47"],
   "composed_nullable" => ["sum(v*w+k)::i64", "sum(lane_scale(v,w)+k)::i64"],
+  "group_nullable" => ["v*w", "lane_scale(v,w)"].map { |x| "k,sum(#{x}+k)::i64 FROM s WHERE k<47 GROUP BY k" },
   "constant" => ["sum(v*3)::i64", "sum(lane_scale(v,3))::i64"],
   "narrow" => ["sum(-k)", "sum(lane_ord(short_key))"],
   "non_strict" => ["sum(coalesce(v,0::i64))::i64", "ksum(ord_or_zero(o))::i64"],
@@ -117,6 +121,7 @@ cases = groups.flat_map do |family, variants|
     count = case family
     when "boolean" then 2
     when "selected_group" then 4
+    when "group_mixed", "group_nullable" then 47
     else sql.include?("GROUP BY") ? 64 : 1
     end
     {"name" => "kernel_#{family}_#{i}", "kind" => "query", "dataset" => "scratch",
@@ -162,6 +167,10 @@ BenchRun.lock do
         abort "#{name} estimates or costs differ within #{family}"
       end
       sql = cases.find { |c| c["name"] == name }.fetch("sql")
+      kind = sql.include?("GROUP BY") ? "group" : "aggregate"
+      # Computed group keys are separate from typed aggregate operands.
+      typed_operand = (callbacks.key?(family) && i == 3 && family != "computed") ||
+                      (lanes.key?(family) && i == 1 && family != "label")
       rows.select { |r| r["bench"] == name }.each do |r|
         checksum ||= r["checksum"]
         abort "#{name} answer mismatch" unless r["checksum"] == checksum
@@ -170,18 +179,16 @@ BenchRun.lock do
         labels = events.map(&:first)
         # Both an empty output lane and a compact lane still account
         # for every input. A label alone would miss a partial fallback.
-        if (i == 3 && %w[meter_count lane_extrema lane_stats].include?(family)) ||
-            (i == 1 && family == "lane_nullable")
-          typed = events.find { |event| event.first == "aggregate/typed" }
-          unless typed && typed[2, 2] == [4096, 0] && !labels.include?("aggregate/column")
-            abort "#{name} lost the typed aggregate window on #{r["lang"]}"
+        if typed_operand
+          typed = events.find { |event| event.first == "#{kind}/typed" }
+          unless typed && typed[2, 2] == [4096, 0] && !labels.include?("#{kind}/column")
+            abort "#{name} lost the typed #{kind} window on #{r["lang"]}"
           end
         end
         if families.key?(family) && labels.sort != samples.fetch(control).first.last.map(&:first).sort
           abort "#{name} paths differ from #{control} on #{r["lang"]}"
         end
         unless families.key?(family)
-          kind = sql.include?("GROUP BY") ? "group" : "aggregate"
           unless labels.any? { |label| label.start_with?("#{kind}/") } && !labels.include?("#{kind}/row")
             abort "#{name} lost the direct fold on #{r["lang"]}"
           end

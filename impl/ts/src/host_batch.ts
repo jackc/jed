@@ -32,7 +32,7 @@ import {
 } from "./extension.ts";
 import { HostContext } from "./host_context.ts";
 import { HostLaneScratch, laneResultValue } from "./host_lane.ts";
-import { integerColumn } from "./integer_pipeline.ts";
+import { integerColumn, integerOp, NULL_INTEGER } from "./integer_pipeline.ts";
 import type { PackedLeaf } from "./pmap.ts";
 import type { FoldSelection } from "./span_filter.ts";
 import type { Row } from "./storage.ts";
@@ -86,11 +86,19 @@ export type FoldLane = NonNullable<HostLaneScratch["numeric"]>;
 // Exact integers (including SQL NULL). Once an operand consumes a call
 // we may no longer decline and retry a calculation in another representation.
 type IntegerRead = (m: Meter, at: ColumnAt, leaf?: PackedLeaf) => bigint | null;
+type WindowRead = (offset: number) => bigint | number | null;
 
 function integerValue(v: Value): bigint | null {
   if (v.kind === "null") return null;
   if (v.kind === "int" || (v.kind === "host" && v.int !== undefined)) return v.int!;
   throw new Error("expected an integer fold operand");
+}
+
+// Preserve a wide integer until its consumer. Safe integers can use
+// the same checked arithmetic as the packed SQL pipeline.
+function exactNumber(v: bigint | number): bigint | number {
+  const n = Number(v);
+  return Number.isSafeInteger(n) ? n : v;
 }
 
 // One eligible call node's prefetched outcomes over the site's current chunk.
@@ -330,25 +338,18 @@ export class HostBatch {
     return this.charges;
   }
 
-  // Bind one complete typed lane per aggregate. Only a successful packed
+  // Bind complete typed lanes for the aggregate operands. Only a successful packed
   // gather proves that a missing position is a rejection or a strict NULL.
   // On any decline, keep all prefetched outcomes live for the row reader.
-  bindReduction(specs: AggSpec[], types: ColType[]) {
-    if (!this.charges || specs.length !== this.slots.length) return;
-    const lanes: FoldLane[] = [];
-    let price = 0;
-    for (const [i, slot] of this.slots.entries()) {
-      const spec = specs[i]!;
-      if (spec.operand !== slot.node || !slot.lanes.numeric) return;
-      // SUM's bounded prefix check assumes at most 32 input bits.
-      if (spec.plan === "sumInt" && slot.node.fn.laneForms!.result.cls === "int64") return;
+  bindReduction(specs: AggSpec[], types: ColType[], params: Value[], key?: number) {
+    if (!this.charges || specs.some((spec) => !spec.operand)) return;
+    for (const slot of this.slots) {
+      if (!slot.lanes.numeric) return;
       for (const arg of slot.node.args) {
         if (arg.kind !== "column") continue;
         const t = types[arg.index];
         if (t?.kind !== "scalar" || t.host?.storedValid) return;
       }
-      price += slot.foldPrice;
-      lanes.push(slot.lanes.numeric);
     }
     const fill = (
       first: number,
@@ -376,7 +377,116 @@ export class HostBatch {
       }
       return true;
     };
-    return { lanes, price, fill };
+    if (key !== undefined || this.composed) {
+      return { ...this.bindOrdered(specs, params, this.charges, key), fill };
+    }
+    if (specs.length !== this.slots.length) return;
+    const lanes: FoldLane[] = [];
+    let price = 0;
+    for (const [i, slot] of this.slots.entries()) {
+      const spec = specs[i]!;
+      if (spec.operand !== slot.node) return;
+      // SUM's bounded prefix check assumes at most 32 input bits.
+      if (spec.plan === "sumInt" && slot.node.fn.laneForms!.result.cls === "int64") return;
+      price += slot.foldPrice;
+      lanes.push(slot.lanes.numeric!);
+    }
+    return { kind: "direct" as const, lanes, price, fill };
+  }
+
+  // bindCharges has already proved that every operand is a direct lane
+  // or a checked integer tree. Here each input is a position in a fully
+  // gathered window. Charge on entry so an arithmetic error leaves the
+  // exact reached prefix, even with a sibling in another compact lane.
+  private bindOrdered(specs: AggSpec[], params: Value[], charges: FoldCharges, key?: number) {
+    let leaf: PackedLeaf;
+    let first = 0;
+    const columns = new Map<number, WindowRead>();
+    const binders: ((leaf: PackedLeaf) => void)[] = [];
+    const column = (c: number): WindowRead => {
+      const cached = columns.get(c);
+      if (cached) return cached;
+      let read: ((row: number) => number) | undefined;
+      binders.push((p) => {
+        read = p.bindNumSlot(c);
+      });
+      const get = (offset: number) => {
+        const i = first + offset;
+        const n = read ? read(i) : leaf.numSlot(i, c);
+        if (!Number.isNaN(n)) return n === NULL_INTEGER ? null : n;
+        const x = integerValue(leaf.col(i, c));
+        return x === null ? null : exactNumber(x);
+      };
+      columns.set(c, get);
+      return get;
+    };
+    let next = 0;
+    const bind = (e: RExpr): WindowRead => {
+      switch (e.kind) {
+        case "hostFunc": {
+          const slot = this.slots[next++]!;
+          const lane = slot.lanes.numeric!;
+          return (offset) => {
+            charges.pending += slot.foldPrice;
+            const pos = slot.member[offset]!;
+            return pos < 0 ? null : exactNumber(lane.values![pos]!);
+          };
+        }
+        case "column":
+          return column(e.index);
+        case "arith": {
+          const price = Number(operatorCost(e.op));
+          const apply = integerOp(e)?.apply;
+          const left = bind(e.lhs);
+          const right = bind(e.rhs);
+          return (offset) => {
+            charges.pending += price;
+            const x = left(offset);
+            const y = right(offset);
+            if (x === null || y === null) return null;
+            if (apply && typeof x === "number" && typeof y === "number") {
+              const n = apply(x, y);
+              if (!Number.isNaN(n)) return n;
+            }
+            // Use the original operands for wide arithmetic and the
+            // declared result type's overflow and division errors.
+            return checkedIntegerArith(e, BigInt(x), BigInt(y));
+          };
+        }
+        case "neg": {
+          const price = Number(operatorCost("neg"));
+          const child = bind(e.operand);
+          return (offset) => {
+            charges.pending += price;
+            const x = child(offset);
+            return x === null ? null : checkedIntegerNeg(e, BigInt(x));
+          };
+        }
+        case "constNull":
+          return () => null;
+        case "constInt":
+        case "constHost":
+        case "param": {
+          const x =
+            e.kind === "constInt"
+              ? e.value
+              : integerValue(e.kind === "param" ? params[e.index]! : e.value);
+          const v = x === null ? null : exactNumber(x);
+          return () => v;
+        }
+        default:
+          throw new Error("unexpected integer fold operand");
+      }
+    };
+    const reads = specs.map((spec) => bind(spec.operand!));
+    const group = key === undefined ? undefined : column(key);
+    const start = (p: PackedLeaf, row: number) => {
+      first = row;
+      if (leaf === p) return;
+      leaf = p;
+      for (const bind of binders) bind(p);
+    };
+    return { kind: "ordered" as const, start, reads, group };
   }
 
   // Make row `i` of the site current. When a slot's chunk does not settle it, prefetch a new chunk

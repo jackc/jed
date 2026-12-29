@@ -4,6 +4,7 @@
 
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
+mod typed;
 mod whole;
 
 /// Replace each untouched slot (`!mask[i]`) with NULL, so a row entering sort or spill state holds
@@ -4589,9 +4590,21 @@ impl Engine {
             } else {
                 None
             };
-            let reduce = host
-                .as_ref()
-                .filter(|_| !spillable && window.can_reduce(&whole));
+            let direct = !spillable && window.can_reduce(&whole);
+            let mut integers = if !spillable && !direct {
+                arithmetic.as_deref().and_then(|ops| {
+                    typed::IntegerWindow::bind(
+                        plan,
+                        &gset.key_cols,
+                        col_types,
+                        ops,
+                        self.session.work_mem,
+                    )
+                })
+            } else {
+                None
+            };
+            let reduce = host.as_ref().filter(|_| direct || integers.is_some());
             let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if window.pending.is_some()
@@ -4657,6 +4670,7 @@ impl Engine {
                 if visited >= retry_at
                     && let Some(host) = reduce
                     && node.packed.is_some()
+                    && table.as_ref().is_none_or(|t| t.spilled.is_none())
                     && (span.is_none() || keep.is_some())
                     && window.admits(stop - i, filter_units, meter)
                 {
@@ -4666,7 +4680,35 @@ impl Engine {
                         Some(0)
                     } else {
                         host.set_leaf_row(visited, node, i..stop, keep, env, meter);
-                        if host.covers_window(visited, n) {
+                        if !host.covers_window(visited, n) {
+                            None
+                        } else if let Some(fold) = &mut integers
+                            && host.integer_window(visited, env.exec.host_registry())
+                        {
+                            let mut p = typed::Progress::default();
+                            let result = fold.fold(
+                                &window,
+                                node,
+                                i..stop,
+                                keep,
+                                table.as_mut(),
+                                &mut whole,
+                                meter,
+                                &mut p,
+                            );
+                            // Settle even a partial run before handing its
+                            // suffix to spill or propagating a SQL error.
+                            window.pending = Some(p.work + p.read as i64 * filter_units);
+                            window.finish(meter);
+                            retry_at = visited + n;
+                            fold_live += p.work;
+                            typed_rows += p.read;
+                            visited += p.read;
+                            nsurv += p.kept;
+                            result?;
+                            meter.poll()?;
+                            return Ok(p.read);
+                        } else if direct {
                             window.reduce(&mut whole, kept, meter)?
                         } else {
                             None
@@ -4918,7 +4960,16 @@ impl Engine {
                 log.record("aggregate/packed", packed_rows as i64, 0, -1);
             }
             if typed_rows > 0 {
-                log.record("aggregate/typed", typed_rows as i64, 0, -1);
+                log.record(
+                    if grouped {
+                        "group/typed"
+                    } else {
+                        "aggregate/typed"
+                    },
+                    typed_rows as i64,
+                    0,
+                    -1,
+                );
             }
             if packed_rows + typed_rows < row_count || row_count == 0 {
                 let count = (row_count - packed_rows - typed_rows) as i64;
@@ -5010,6 +5061,55 @@ impl<'a> GroupTable<'a> {
             spilled: None,
         }
     }
+    fn group(&mut self, keys: &mut Row, meter: &mut Meter, rejected: &mut bool) -> Result<usize> {
+        let plan = self.plan;
+        let zone = &self.db.session.time_zone;
+        Ok(match self.index.get(keys, &self.groups) {
+            Ok(g) => g,
+            Err(key) => {
+                let entry = self.base + keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
+                if self.bounded {
+                    // The bounded table reserves what it measures (memory.md §6.6).
+                    *rejected |= !self.charge.try_reserve_direct(entry);
+                } else if self.charge.active() {
+                    self.charge
+                        .reserve(meter, crate::memsize::entry_bytes(keys))?;
+                }
+                let g = self.groups.len();
+                self.index.insert(key, g);
+                self.groups.push((
+                    std::mem::take(keys),
+                    plan.agg_specs
+                        .iter()
+                        .map(|s| Acc::from_spec(s, zone))
+                        .collect(),
+                ));
+                self.resident += entry;
+                g
+            }
+        })
+    }
+
+    #[inline]
+    fn resize(&mut self, delta: i64, rejected: &mut bool) {
+        self.resident += delta;
+        if delta > 0 {
+            *rejected |= !self.charge.try_reserve_direct(delta);
+        } else if delta < 0 {
+            self.charge.release(-delta);
+        }
+    }
+
+    fn handover(&mut self) -> Result<()> {
+        self.charge.release_all();
+        self.spilled = Some(
+            self.db
+                .lane_group_handover(std::mem::take(&mut self.groups))?,
+        );
+        self.index = LaneGroupIndex::default();
+        Ok(())
+    }
+
     pub(crate) fn fold(
         &mut self,
         keys: &mut Row,
@@ -5040,35 +5140,12 @@ impl<'a> GroupTable<'a> {
 
             return spill.put(&refs, state);
         }
-        let gi = match hit
-            .map(Ok)
-            .unwrap_or_else(|| self.index.get(keys, &self.groups))
-        {
-            Ok(g) => g,
-            Err(key) => {
-                let entry = self.base + keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
-                if self.bounded {
-                    // The bounded table reserves what it measures (memory.md §6.6).
-                    rejected |= !self.charge.try_reserve_direct(entry);
-                } else if self.charge.active() {
-                    self.charge
-                        .reserve(meter, crate::memsize::entry_bytes(keys))?;
-                }
-                let g = self.groups.len();
-                self.index.insert(key, g);
-                self.groups.push((
-                    std::mem::take(keys),
-                    plan.agg_specs
-                        .iter()
-                        .map(|s| Acc::from_spec(s, zone))
-                        .collect(),
-                ));
-                self.resident += entry;
-                g
-            }
+        let gi = match hit {
+            Some(g) => g,
+            None => self.group(keys, meter, &mut rejected)?,
         };
-        let accs = &mut self.groups[gi].1;
         for si in 0..plan.agg_specs.len() {
+            let accs = &mut self.groups[gi].1;
             let before = (self.bounded
                 && super::blocking_spill::acc_is_variable(&plan.agg_specs[si]))
             .then(|| super::blocking_spill::acc_variable_bytes(&accs[si]));
@@ -5078,24 +5155,14 @@ impl<'a> GroupTable<'a> {
             }
             if let Some(before) = before {
                 let delta = super::blocking_spill::acc_variable_bytes(&accs[si]) - before;
-                self.resident += delta;
-                if delta > 0 {
-                    rejected |= !self.charge.try_reserve_direct(delta);
-                } else if delta < 0 {
-                    self.charge.release(-delta);
-                }
+                self.resize(delta, &mut rejected);
             }
         }
 
         // Past `work_mem`, or once the account turns a reservation away, the table hands
         // over like any spill structure: its whole charge is returned first.
         if self.bounded && (self.resident > budget || rejected) {
-            self.charge.release_all();
-            self.spilled = Some(
-                self.db
-                    .lane_group_handover(std::mem::take(&mut self.groups))?,
-            );
-            self.index = LaneGroupIndex::default();
+            self.handover()?;
         }
 
         Ok(())
