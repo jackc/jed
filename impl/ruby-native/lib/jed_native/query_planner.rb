@@ -39,7 +39,6 @@ module JedNative
       @common_tables = {}.compare_by_identity
       @plan_tables = {}.compare_by_identity
       @existence_joins = {}.compare_by_identity
-      @outer_reads = {}.compare_by_identity
       @subqueries = {}
     end
 

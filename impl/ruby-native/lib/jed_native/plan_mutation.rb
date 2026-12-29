@@ -5,7 +5,7 @@ module JedNative
   # estimator.md §9.4).
   module PlanMutations
     def plan_statement(statement)
-      return plan_with(statement) unless statement[:with].to_a.empty?
+      return plan_with(statement, top_level: true) unless statement[:with].to_a.empty?
 
       case statement[:kind]
       when :insert, :update, :delete then plan_mutation(statement)

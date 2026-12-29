@@ -136,7 +136,8 @@ module JedNative
         relation = plan_relation(source, scope, right_side: %i[right full].include?(kind), first: index.zero?)
         relation.offset = scope.length
         relation.nullable = %i[left full].include?(kind) || chain.drop(index + 1).any? { |_, later, _| %i[right full].include?(later) }
-        relation.columns = relation.columns.map { |column| column.merge(whole_nullable: true) } if relation.nullable
+        relation.columns = null_extended(relation.columns) if %i[left full].include?(kind)
+        scope = null_extended(scope) if %i[right full].include?(kind)
         plan.relations << relation
         hidden = relation.columns.map { |column| column[:qualified_only] || column[:star_hidden] }
         shown = relation.range.reject.with_index { |_, ordinal| hidden[ordinal] }
@@ -164,6 +165,8 @@ module JedNative
       end
       [scope, star + segment_star]
     end
+
+    def null_extended(columns) = columns.map { |column| column.merge(whole_nullable: true) }
 
     def using_names(join, scope, segment_star, relation)
       return join[:using] if join[:using]
@@ -196,7 +199,8 @@ module JedNative
     # `scope` is the columns of the relations before it.
     def plan_relation(source, scope, right_side:, first:)
       common = source[:kind] == :table && !source[:database] ? @engine.planning_ctes[source[:name]] : nil
-      columns = relation_columns(source, scope)
+      joined = source[:kind] == :join_group && !source[:alias]
+      columns = joined ? [] : relation_columns(source, scope)
       name = source[:name]
       base = { source: source, name: name, label: source[:alias] || name, columns: columns, offset: 0, lateral: false }
       case source[:kind]
@@ -213,21 +217,27 @@ module JedNative
       when :subquery, :derived, :join_group
         query = source[:query] || join_group_query(source)
         query = query.merge(native_relation: true) if query[:kind] == :values && %i[order_by limit offset].all? { |clause| [nil, []].include?(query[clause]) }
-        lateral = !first && !right_side && lateral_source?(source, scope)
-        outer = @engine.planning_outer
-        outer += [[scope.dup, []]] if lateral
-        Relation.new(**base, kind: :derived, name: source[:alias], lateral: lateral, **plan_body(query, ctes: @engine.planning_ctes, outer: outer))
+        body = plan_lateral_body(query, source, scope) if !first && !right_side && lateral_item?(source)
+        relation = Relation.new(**base, kind: :derived, name: source[:alias], lateral: !body.nil?,
+                                        **(body || plan_body(query, ctes: @engine.planning_ctes, outer: @engine.planning_outer)))
+        relation.columns = relation.body.group_columns if joined
+        relation
       else plan_function(source, scope, base, lateral: !first && !right_side)
       end
     end
 
-    # A lateral item is read again for each row before it when it reads any outer
-    # row, that of an enclosing query included.
-    def lateral_source?(source, scope)
-      return true if @engine.send(:lateral_source_dependency?, source, scope)
+    def lateral_item?(source)
+      return source[:lateral] || source[:kind] == :function unless source[:kind] == :join_group
 
-      enclosing = source[:kind] == :join_group ? [] : outer_columns
-      !enclosing.empty? && @engine.send(:lateral_source_dependency?, source, enclosing)
+      (source[:from] + source[:joins].map { |join| join[:relation] }).any? { |item| lateral_item?(item) }
+    end
+
+    # The body of an item read again for each row before it, or nil when it
+    # reads no outer row. The rows of an enclosing query count too, except for a
+    # parenthesized join.
+    def plan_lateral_body(query, source, scope)
+      planned = plan_body(query, ctes: @engine.planning_ctes, outer: @engine.planning_outer + [[scope.dup, []]])
+      planned if reads_outer?(planned[:body], exact: source[:kind] == :join_group)
     end
 
     def relation_columns(source, scope)
@@ -239,7 +249,7 @@ module JedNative
     # A parenthesized join is the SELECT * of its chain, plus the columns only
     # a qualified name reaches.
     def join_group_query(source)
-      { kind: :select, from: source[:from], joins: source[:joins], columns: [{ expr: { kind: :star } }], native_join_group: true }
+      { kind: :select, from: source[:from], joins: source[:joins], columns: [{ expr: { kind: :star } }], native_join_group: !source[:alias] }
     end
 
     # A body is planned for its outputs first; plan_bodies plans it again with
@@ -251,7 +261,6 @@ module JedNative
 
     def plan_function(source, scope, base, lateral:)
       call = source[:expr] || source[:call] || source
-      lateral &&= lateral_source?(source, scope)
       outer = lateral ? @engine.planning_outer + [[scope, []]] : @engine.planning_outer
       arguments, signature = @engine.planning_scope(outer: outer) do
         nodes = call[:kind] == :json_table ? [call[:context], *(call[:passing] || []).map { |binding| binding[:expr] }] : call[:args] || []
@@ -259,6 +268,7 @@ module JedNative
         candidates = @engine.send(:set_candidates, call) if call[:name]
         [compiled, candidates && @engine.send(:bind_host_signature, call, compiled, candidates)&.first]
       end
+      lateral &&= arguments.any? { |argument| expression_reads_outer?(argument, 0, false) }
       name = call[:kind] == :json_table ? 'json_table' : call[:name]
       # A function of rows is known by its alias, one of values by its name.
       row = base[:columns].length > 1 || name == 'json_table' || name.match?(/\Ajsonb?_(?:to|populate)_record/) || record_arguments?(name, arguments)
@@ -282,11 +292,11 @@ module JedNative
       relation
     end
 
-    def plan_with(statement)
+    def plan_with(statement, top_level: false)
       engine = @engine
       main = statement.reject { |key, _| %i[with recursive].include?(key) }
       engine.planning_scope(ctes: engine.planning_ctes.dup) do
-        tables = plan_common_tables(statement, main)
+        tables = plan_common_tables(statement, main, top_level)
         body = plan_statement(main)
         settle_common_modes(tables)
         WithPlan.new(statement: statement, tables: tables, body: body)
@@ -304,18 +314,18 @@ module JedNative
       end
     end
 
-    def plan_common_tables(statement, main)
+    def plan_common_tables(statement, main, top_level)
       items = @engine.cte_planning_order(statement)
       items.each_with_index.map do |item, index|
         references = @engine.send(:cte_reference_count, main, item[:name]) +
                      items.drop(index + 1).sum { |later| @engine.send(:cte_reference_count, later[:query], item[:name]) }
         table = CommonTable.new(name: item[:name], query: item[:query], hint: item[:materialized], references: references)
-        plan_common_table(table, item, statement, main, items.length)
+        plan_common_table(table, item, statement, main, items.length, top_level)
         table
       end
     end
 
-    def plan_common_table(table, item, statement, main, count)
+    def plan_common_table(table, item, statement, main, count, top_level)
       ctes = @engine.planning_ctes
       visible = ctes.dup
       if %i[insert update delete merge].include?(table.query[:kind])
@@ -328,8 +338,9 @@ module JedNative
         metadata = @engine.send(:query_metadata, table.query, outer_columns)
         candidate = table.references == 1 && table.hint != true && !metadata[:correlated]
         table.plan = candidate ? without_expansion { plan_query(table.query) } : plan_query(table.query)
-        pull = !statement[:recursive] && count == 1 && table.hint == true && !metadata[:correlated] && single_reader_limit?(main, table)
-        table.at_reference = candidate || pull
+        table.at_reference = candidate
+        table.demanded = top_level && !@planning_shape && !statement[:recursive] && count == 1 && table.hint == true &&
+                         !metadata[:correlated] && single_reader_limit?(main, table)
         table.columns = common_columns(table, item, metadata[:columns])
       end
       table.binding ||= CTEs::CTEBinding.new(columns: table.columns, rows: [], query: table.query, ctes: visible, outer: @engine.planning_outer)
@@ -395,6 +406,7 @@ module JedNative
       plan.order.each { |slot| slot.slot = plan.order_base + slot.slot - ORDER_EXPRESSION if slot.slot >= ORDER_EXPRESSION }
       plan.limit, plan.offset = row_counts(statement)
       plan.join_group = !!statement[:native_join_group]
+      plan.group_columns = group_slots(scope, star).map { |slot| scope[slot] } if plan.join_group
       prune_dependent_keys(plan, frame[:explicit_keys])
       plan.touched = touched_columns(plan)
       rewrite_plan_filters(plan)
@@ -423,11 +435,15 @@ module JedNative
         next [item] unless node[:kind] == :star && !node[:table]
         raise Error.new('42601', 'SELECT * requires a FROM relation') if scope.empty?
 
-        slots = star
-        slots += scope.each_index.select { |slot| scope[slot][:qualified_only] && !scope[slot][:star_hidden] } - star if statement[:native_join_group]
+        slots = statement[:native_join_group] ? group_slots(scope, star) : star
         slots.map { |slot| { expr: slot_node(slot), alias: scope[slot][:name] } }
       end
       @engine.send(:expand_stars, items, scope).map { |item| { name: item[:alias] || @engine.send(:expression_name, item[:expr]), expr: item[:expr] } }
+    end
+
+    # The outputs of a parenthesized join: its star, then the merged keys it hides.
+    def group_slots(scope, star)
+      star + (scope.each_index.select { |slot| scope[slot][:qualified_only] && !scope[slot][:star_hidden] } - star)
     end
 
     def plan_grouping(plan, frame)
@@ -478,7 +494,7 @@ module JedNative
       compiled = frame[:aliases].map { |item| compile(item[:expr], scope) }
       plan.projections = compiled.map { |expression| lift(expression, plan, frame) }
       plan.columns = frame[:aliases].each_with_index.map { |item, index| { name: item[:name], type: compiled[index].type } }
-      plan.having = statement[:having] && lift(compile_filter(statement[:having], scope), plan, frame)
+      plan.having = statement[:having] && order_conjuncts(lift(compile(statement[:having], scope), plan, frame))
     end
 
     # An expression of the select list as its own row holds it: grouping keys,
@@ -743,19 +759,35 @@ module JedNative
     end
 
     def touch_plan(plan, depth, touched, width)
-      plan_expressions(plan).each { |expression| touch_outer(expression, depth, touched, width) }
+      plan_expressions(plan).each { |expression, levels| touch_outer(expression, depth + levels, touched, width) }
       child_plans(plan).each { |child, levels| touch_plan(child, depth + levels, touched, width) }
     end
 
-    # Every expression a plan evaluates itself.
+    # The plan reads the row directly around it, or (unless `exact`) any further out.
+    def reads_outer?(plan, depth = 0, exact: false)
+      plan_expressions(plan).any? { |expression, levels| expression_reads_outer?(expression, depth + levels, exact) } ||
+        child_plans(plan).any? { |child, levels| reads_outer?(child, depth + levels, exact: exact) }
+    end
+
+    def expression_reads_outer?(expression, depth, exact)
+      @engine.send(:expression_nodes, expression).any? do |node|
+        next true if node.kind == :outer && (exact ? node.value[0] == depth : node.value[0] >= depth)
+
+        body = node.extra.is_a?(Hash) && node.extra[:native_subplan]
+        body && reads_outer?(body, depth + 1, exact: exact)
+      end
+    end
+
+    # Every expression a plan evaluates itself, with the outer levels its place adds.
     def plan_expressions(plan)
       case plan
       when SelectPlan
         [plan.filter, plan.having, *plan.joins.map(&:on), *plan.group_expressions, *plan.projections, *plan.order_expressions,
          *plan.window_keys, *plan.windows.flat_map { |window| [*window.arguments, window.filter] },
-         *plan.aggregates.flat_map { |call| [*call.args, call.extra[:filter_expr], *(call.extra[:aggregate_order] || []).map(&:first)] },
-         *plan.relations.flat_map { |relation| relation.function&.arguments || [] }].grep(Expression)
-      when ValuesPlan then plan.rows.flatten
+         *plan.aggregates.flat_map { |call| [*call.args, call.extra[:filter_expr], *(call.extra[:aggregate_order] || []).map(&:first)] }]
+          .grep(Expression).map { |expression| [expression, 0] } +
+          plan.relations.select(&:function).flat_map { |relation| relation.function.arguments.map { |argument| [argument, relation.lateral ? 1 : 0] } }
+      when ValuesPlan then plan.rows.flatten.map { |expression| [expression, 0] }
       else []
       end
     end
@@ -765,7 +797,7 @@ module JedNative
       case plan
       when SelectPlan then plan.relations.filter_map { |relation| [relation.body, relation.lateral ? 1 : 0] if relation.body }
       when SetPlan then [[plan.left, 0], [plan.right, 0]]
-      when WithPlan then plan.tables.filter_map { |table| [table.plan, 0] if table.plan } + [[plan.body, 0]]
+      when WithPlan then plan.tables.flat_map { |table| [table.plan, table.recursive] }.compact.map { |body| [body, 0] } + [[plan.body, 0]]
       else []
       end
     end

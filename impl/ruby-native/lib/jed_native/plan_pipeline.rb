@@ -28,20 +28,11 @@ module JedNative
             estimate.add_units(join.estimate(invocations))
             next
           end
-          count = node.kind != :initplan && reads_outer?(body) ? invocations : 1
+          count = node.extra[:correlated] ? invocations : 1
           estimate.add_units(estimate_query(body).root.repeat(count))
         end
       end
       estimate
-    end
-
-    # The body reads the row of the query directly around it.
-    def reads_outer?(body)
-      @outer_reads.fetch(body) do
-        touched = []
-        touch_plan(body, 0, touched, Float::INFINITY)
-        @outer_reads[body] = !touched.empty?
-      end
     end
 
     # LIMIT ---------------------------------------------------------------
@@ -232,7 +223,10 @@ module JedNative
       # A registered one keeps its keys as arguments, and the direct ones apart.
       return [arguments, call.extra[:direct_args]] if call.extra[:direct_args].is_a?(Array)
 
-      call.extra[:within_group] ? [[], arguments] : [arguments, []]
+      return [arguments, []] unless call.extra[:within_group]
+
+      # The arguments of a hypothetical-set aggregate are not estimated.
+      [[], AggregateExecution::HYPOTHETICAL.include?(call.value) ? [] : arguments]
     end
 
     def estimate_aggregate(plan, tree)
