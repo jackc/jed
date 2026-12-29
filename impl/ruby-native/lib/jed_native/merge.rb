@@ -712,23 +712,21 @@ module JedNative
         end
       end
       changes = actions.map { |_, old_row, new_row, _| [old_row, new_row] }
-      result = if return_exprs
+      result = project_mutation(statement, t, :merge, changes, nil, nil, nil) do
+        next Result.new(rows_affected: actions.length) unless return_exprs
         width = t[:columns].length
         null_target, null_source = Array.new(width), Array.new(source_width)
         memory_owner = query_memory_owner if @query_memory
         output = actions.map do |kind, old_row, new_row, source_row|
           current = kind == :delete ? old_row : new_row
           context = MutationFrame.new([source_row || null_source, current, old_row || null_target, new_row || null_target, [kind.to_s.upcase]])
+          charge
           values = return_exprs.map { |expression| evaluate(expression, context) }
-          charge_checked
           query_memory_add_row(memory_owner, values, return_columns) if @query_memory
           values
         end
         Result.new(columns: return_columns.map { |c| c[:name] }, column_types: return_columns.map { |c| c[:type] }, rows: output, rows_affected: actions.length)
-      else
-        Result.new(rows_affected: actions.length)
       end
-      project_mutation(statement, t, :merge, changes, nil, nil, nil)
       unless actions.empty?
         @tables[t[:name]] = t.merge(rows: rows, rowids: rowids, next_rowid: next_id)
         enforce_references(t, actions.select { |kind, *| kind == :delete }.map { |_, old_row, *| [old_row, nil] }, :delete)

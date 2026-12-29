@@ -103,15 +103,13 @@ module JedNative
       Types.storage_value(type, value, storage_type_registry)
     end
 
-    def storage_record_plan(table, key, row, codec, capacity, meter: false)
+    def storage_record_plan(table, key, row, codec, capacity)
       values = table[:columns].each_index.map do |index|
         reference = row.storage_reference(index) if row.respond_to?(:storage_reference)
         reference || statistics_value(table[:columns][index][:type], row[index])
       end
       units = 0
-      forms, compressed, size = codec.plan_record(table, key, values, capacity,
-        compression_units: meter ? ->(count) { units += count } : nil)
-      charge_checked(units) if meter && units.positive?
+      forms, compressed, size = codec.plan_record(table, key, values, capacity, compression_units: ->(count) { units += count })
       changed = false
       values.each_with_index do |value, index|
         next unless value.is_a?(StoredValue) && forms[index] != value.form
@@ -120,7 +118,7 @@ module JedNative
         changed = true
       end
       forms, compressed, size = codec.plan_record(table, key, values, capacity) if changed
-      [values, forms, compressed, size]
+      [values, forms, compressed, size, units]
     end
 
     def statistics_codec

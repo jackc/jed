@@ -89,6 +89,9 @@ module JedNative
       rowids = paged ? rows.rowids : t[:rowids].dup
       next_id = t[:next_rowid]
       changes, affected = [], {}
+      # A batch pays each row's write as the row is validated; a single VALUES
+      # row and ON CONFLICT pay after every check (cost.md §2 "Calibration").
+      per_row_write = !conflict && (source || candidates.length > 1)
       candidates.each do |candidate|
         # Defaults retain their per-candidate schedule: sequence defaults in an
         # ON CONFLICT update interleave with the next candidate's defaults.
@@ -128,10 +131,11 @@ module JedNative
           end
           next_id += 1
           changes << [nil, candidate]
+          charge_checked(CostSchedule::ROW_WRITE) if per_row_write
         end
       end
       validate_rows(t.merge(constraints: t[:constraints].reject { |c| c[:kind] == :check }), rows)
-      result = project_mutation(stmt, t, :insert, changes, return_scope, return_exprs, return_columns)
+      result = project_mutation(stmt, t, :insert, changes, return_scope, return_exprs, return_columns, rows_paid: per_row_write)
       unless changes.empty?
         @tables[t[:name]] = t.merge(rows: rows, rowids: rowids, next_rowid: next_id)
         enforce_references(t, changes.select(&:first), :update)
@@ -343,7 +347,9 @@ module JedNative
       [scope, expressions, columns]
     end
 
+    # MERGE projects RETURNING itself, as the block.
     def project_mutation(stmt, t, operation, changes, scope, expressions, columns)
+      return yield if block_given?
       return Result.new(rows_affected: changes.length) unless expressions
       null_row = Array.new(t[:columns].length)
       memory_owner = query_memory_owner if @query_memory
@@ -354,8 +360,8 @@ module JedNative
           segments << ((group.first[:row_version] == :old ? before : after) || null_row)
         end
         context = MutationFrame.new(segments)
+        charge
         values = expressions.map { |expression| evaluate(expression, context) }
-        charge_checked
         query_memory_add_row(memory_owner, values, columns) if @query_memory
         values
       end

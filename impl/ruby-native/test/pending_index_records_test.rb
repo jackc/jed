@@ -5,7 +5,7 @@ require_relative '../lib/jed_native'
 
 module RubyPendingIndexRecordsTest
   module SizingScope
-    def query_memory_stage_changes(table, changes)
+    def query_memory_written_records(table, changes)
       previous = Thread.current[:jed_pending_index_allowed_pages]
       if Thread.current[:jed_pending_index_test]
         Thread.current[:jed_pending_index_allowed_pages] = changes.filter_map do |before, _|

@@ -94,10 +94,22 @@ module JedNative
       @query_memory_materialize = previous
     end
 
-    def project_mutation(statement, table, operation, changes, scope, expressions, columns)
-      result = super
-      query_memory_stage_changes(table, changes)
+    # Every write pays row_write and its compression attempts at one point
+    # (cost.md §2 "Calibration"): after validation and before RETURNING, except
+    # that a DELETE projects RETURNING first.
+    def project_mutation(statement, table, operation, changes, scope, expressions, columns, rows_paid: false, &returning)
+      written = query_memory_written_records(table, changes)
+      charge_row_writes(changes, written, rows_paid: rows_paid) unless operation == :delete
+      result = super(statement, table, operation, changes, scope, expressions, columns, &returning)
+      charge_row_writes(changes, written) if operation == :delete
+      query_memory_stage_changes(table, written)
       result
+    end
+
+    def charge_row_writes(changes, written, rows_paid: false)
+      rows = rows_paid ? 0 : changes.length
+      debit(rows * CostSchedule::ROW_WRITE + written.sum { |write| write.compress_units } * CostSchedule::VALUE_COMPRESS)
+      guard
     end
 
     def create_table(statement)
@@ -105,7 +117,11 @@ module JedNative
       result = super
       stored = @tables[statement[:name]]
       if !existed && stored && !stored[:rows].empty?
-        query_memory_stage_changes(stored.merge(rows: [], rowids: [], next_rowid: 1), stored[:rows].map { |row| [nil, row] })
+        empty = stored.merge(rows: [], rowids: [], next_rowid: 1)
+        changes = stored[:rows].map { |row| [nil, row] }
+        written = query_memory_written_records(empty, changes)
+        charge_row_writes(changes, written)
+        query_memory_stage_changes(empty, written)
       end
       result
     end
@@ -128,10 +144,11 @@ module JedNative
         codec = statistics_codec
         original[:rows].each_with_index do |row, index|
           next if stored[:temporary]
-          query_memory_replace_records(original[:name], query_memory_storage_records(original, row, original[:rowids][index], codec), {})
+          query_memory_replace_records(original[:name], query_memory_storage_records(original, row, original[:rowids][index], codec).first, {})
         end
         stored[:rows].each_with_index do |row, index|
-          records = query_memory_storage_records(stored, row, stored[:rowids][index], codec, meter: true)
+          records, units = query_memory_storage_records(stored, row, stored[:rowids][index], codec)
+          charge_checked(units * CostSchedule::VALUE_COMPRESS) if units.positive?
           query_memory_replace_records(name, {}, records) unless stored[:temporary]
         end
       else
@@ -433,19 +450,18 @@ module JedNative
       end
     end
 
-    def query_memory_stage_changes(table, changes)
-      return if changes.empty?
+    WrittenRow = Struct.new(:before, :after, :rowid, :removed, :added, :compress_units)
+
+    # The storage records each change of a statement removes and adds, and the
+    # compression attempts of the row it writes.
+    def query_memory_written_records(table, changes)
+      return [] if changes.empty?
       codec = statistics_codec
       paged = table[:rows].is_a?(PagedRows) || table[:rows].is_a?(PendingRows)
       primary = table[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
-      positions = table[:rows].each_with_index.to_h { |row, index| [row.object_id, index] } unless paged
+      positions = table[:rows].each_with_index.to_h { |row, index| [row.object_id, index] } unless paged || changes.none?(&:first)
       next_id = table[:next_rowid]
-      # Edit before charging the new pending version. Resident and paged
-      # stores use the same DML order and statement-private roots.
-      gist = (table[:native_auxiliary_indexes] || {}).values.select { |index| index[:kind] == 'gist' }
-      edits = [] unless gist.empty?
-      removed, added = {}, {}
-      changes.each do |before, after|
+      changes.map do |before, after|
         rowid = if !before
           next_id
         elsif table[:rows].is_a?(PendingRows)
@@ -456,21 +472,35 @@ module JedNative
           table[:rowids][positions.fetch(before.object_id)]
         end
         next_id += 1 unless before
-        if edits
-          old_key = before && query_memory_storage_key(table, before, rowid, codec)
-          new_key = after && query_memory_storage_key(table, after, rowid, codec)
-          edits << [before, after, old_key, new_key]
-        end
-        previous = before && !@query_memory_versions.empty? ? query_memory_storage_records(table, before, rowid, codec) : {}
-        current = after ? query_memory_storage_records(table, after, rowid, codec, meter: true) : {}
-        removed.merge!(previous)
-        added.merge!(current)
+        removed = before && !@query_memory_versions.empty? ? query_memory_storage_records(table, before, rowid, codec).first : {}
+        added, units = after ? query_memory_storage_records(table, after, rowid, codec) : [{}, 0]
+        WrittenRow.new(before, after, rowid, removed, added, units)
       end
-      gist.each do |metadata|
-        previous = @staged_gist.fetch(metadata, metadata)
-        @staged_gist[metadata] = pending_gist_tree(table, metadata.merge(tree: previous[:tree]), edits, codec)
+    end
+
+    def query_memory_stage_changes(table, written)
+      return if written.empty?
+      # Edit before charging the new pending version. Resident and paged
+      # stores use the same DML order and statement-private roots.
+      gist = (table[:native_auxiliary_indexes] || {}).values.select { |index| index[:kind] == 'gist' }
+      unless gist.empty?
+        codec = statistics_codec
+        edits = written.map do |write|
+          old_key = write.before && query_memory_storage_key(table, write.before, write.rowid, codec)
+          new_key = write.after && query_memory_storage_key(table, write.after, write.rowid, codec)
+          [write.before, write.after, old_key, new_key]
+        end
+        gist.each do |metadata|
+          previous = @staged_gist.fetch(metadata, metadata)
+          @staged_gist[metadata] = pending_gist_tree(table, metadata.merge(tree: previous[:tree]), edits, codec)
+        end
       end
       return if table[:temporary]
+      removed, added = {}, {}
+      written.each do |write|
+        removed.merge!(write.removed)
+        added.merge!(write.added)
+      end
       query_memory_replace_records(table[:name], removed, added)
       query_memory_check_pending
     end
@@ -535,9 +565,10 @@ module JedNative
       statistics_storage_rows(table.merge(rows: [row], rowids: [rowid]), codec).first.first
     end
 
-    def query_memory_storage_records(table, row, rowid, codec, meter: false)
+    # The records one stored row makes, with the compression attempts of its plan.
+    def query_memory_storage_records(table, row, rowid, codec)
       key = query_memory_storage_key(table, row, rowid, codec)
-      values, forms, compressed, bytes = storage_record_plan(table, key, row, codec, storage_capacity(table), meter: meter)
+      values, forms, compressed, bytes, units = storage_record_plan(table, key, row, codec, storage_capacity(table))
       forms.each_with_index do |form, index|
         if form == :external
           value = values[index]
@@ -547,7 +578,7 @@ module JedNative
       end
       records = { [:primary, key] => bytes }
       records.merge!(query_memory_index_records(table.merge(rows: [row], rowids: [rowid]), codec)) if table[:indexes].any? || table[:constraints].any? { |constraint| %i[unique exclude].include?(constraint[:kind]) }
-      records
+      [records, units]
     end
 
     def query_memory_index_records(table, codec, definitions = nil)

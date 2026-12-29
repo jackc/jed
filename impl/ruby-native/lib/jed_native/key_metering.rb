@@ -25,14 +25,19 @@ module JedNative
     # The key values of a row a grouping, dedup, or partition table receives.
     def charge_hash_keys(values)
       values.each do |value|
-        units = LogicalMemory.payload(value)
-        charge_checked(units) if units.positive?
+        next if value.is_a?(Integer) || value.nil?
+        charge_hash_key(value)
       end
     end
 
     def charge_hash_key(value)
       units = LogicalMemory.payload(value)
-      charge_checked(units) if units.positive?
+      charge_checked(hash_work(units)) if units.positive?
+    end
+
+    # Short payloads keep their setup price; later bytes cost a word at a time.
+    def hash_work(bytes)
+      bytes <= 8 ? bytes : 8 + (bytes - 1) / 8
     end
   end
   Engine.include(KeyMetering)

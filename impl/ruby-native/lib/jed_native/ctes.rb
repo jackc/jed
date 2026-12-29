@@ -523,7 +523,7 @@ module JedNative
       [anchor.map { |node| compile(node, columns) }, step.map { |node| compile(node, scope) }, filter]
     end
 
-    def project_mutation(statement, table, operation, changes, scope, expressions, columns)
+    def project_mutation(statement, table, operation, changes, scope, expressions, columns, **options)
       if @cte_mutation && !@cte_mutation[:merged]
         @cte_mutation[:changes] = changes
         @cte_mutation[:name] = table[:name]
