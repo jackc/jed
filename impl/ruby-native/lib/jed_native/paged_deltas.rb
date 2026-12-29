@@ -26,7 +26,8 @@ module JedNative
       raw = PagedRows.new(base[:rows].pool, 0, codec.leaf_table_cols(table), pending.length, tree: staged.primary)
       rows = raw.converted { |type, value| from_storage_value(type, value) }
       indexes = table[:indexes].map do |index|
-        edited = staged.indexes[index[:name]] or next index
+        next index unless staged.indexes.key?(index[:name])
+        edited = staged.indexes[index[:name]]
         metadata = base[:native_secondary_metadata]&.[](index[:name]) || base[:native_auxiliary_indexes].fetch(index[:name])
         next index.merge(storage_gist_profile: edited) if metadata[:kind] == 'gist'
         tree = PagedRows.new(metadata[:paged_rows].pool, 0, codec.index_leaf_columns(metadata[:kind]), nil, tree: edited)
