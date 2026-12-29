@@ -124,7 +124,12 @@ module JedNative
         filter_start = @cost if plan[:filter_profile]
         if block_given?
           rows.each do |candidate|
-            yield candidate if !plan[:filter] || evaluate(plan[:filter], candidate) == true
+            next unless !plan[:filter] || evaluate(plan[:filter], candidate) == true
+            mark = @cost
+            yield candidate
+            # The caller's work on a pair is not the scan's.
+            filter_start += @cost - mark if filter_start
+            scan_start += @cost - mark if scan_start
           end
         elsif plan[:filter]
           rows = rows.select { |candidate| evaluate(plan[:filter], candidate) == true }
