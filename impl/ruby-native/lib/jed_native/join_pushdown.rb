@@ -224,7 +224,7 @@ module JedNative
         signatures = FunctionCatalog::SAFE_FUNCTIONS[expression.value] || []
         signatures.any? { |families| families.length == args.length && families.zip(args).all? { |family, arg| family == arg.type || family == Functions.family(arg.type) || family == 'anyrange' && Types::RANGES.key?(arg.type) } } && args.all? { |arg| pushdown_safe?(arg) }
       when :unary
-        %w[not is\ null is\ not\ null is\ true is\ false is\ unknown is\ not\ true is\ not\ false is\ not\ unknown].include?(expression.value) && args.all? { |arg| pushdown_safe?(arg) }
+        %w[not is\ null is\ not\ null].include?(expression.value) && args.all? { |arg| pushdown_safe?(arg) }
       when :binary
         if %w[like ilike not\ like not\ ilike].include?(expression.value)
           pattern = plan_constant(args.last)

@@ -281,7 +281,7 @@ module JedNative
                   else [[node]]
                   end
         raise Error.new('54001', 'too many grouping sets') if result.length * choices.length > 4096
-        result = result.flat_map { |prefix| choices.map { |suffix| (prefix + suffix).uniq } }
+        result = result.flat_map { |prefix| choices.map { |suffix| prefix + suffix } }
       end
       result
     end

@@ -551,7 +551,7 @@ module JedNative
         end
         "(#{plan_expression(args[0])} #{expression.value} #{plan_expression(args[1])})"
       when :unary
-        %w[is\ null is\ not\ null is\ true is\ false is\ unknown].include?(expression.value) ? "(#{plan_expression(args[0])} #{expression.value})" : "(#{expression.value} #{plan_expression(args[0])})"
+        expression.value.start_with?('is ') ? "(#{plan_expression(args[0])} #{expression.value})" : "(#{expression.value} #{plan_expression(args[0])})"
       when :cast then "cast(#{plan_expression(args[0])} as #{expression.type})"
       when :call, :jsonpath_function
         name = { 'substring' => 'substr', 'position' => 'strpos' }.fetch(expression.value, expression.value)
