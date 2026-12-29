@@ -47,7 +47,7 @@ module JedNative
       end
       raise Error.new('42701', 'duplicate column') unless columns.map { |column| column[:name] }.uniq.length == columns.length
       raise Error.new('42P16', 'anonymous record columns cannot be stored') if columns.any? { |column| %w[record record[]].include?(column[:type]) }
-      relation = select(query) unless statement[:with_no_data]
+      relation = collected_source(query) unless statement[:with_no_data]
       @tables = @cte_working_tables if @cte_working_tables
       super(statement.merge(query: nil, columns: columns))
       if relation

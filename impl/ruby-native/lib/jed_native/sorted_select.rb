@@ -18,9 +18,6 @@ module JedNative
       return super unless access[:order] == :blocking
       orders = statement[:order_by]
       keys = sorted_order_keys(orders, expressions, columns, projections, scope)
-      # A computed key is appended to its buffered row before any row is dropped
-      # (memory.md §5.1), so a resident host sorts it in the buffering executor.
-      return super if @query_memory && !spill_available? && keys.any? { |expression| expression.kind != :column }
       keys.each { |expression| ensure_comparable_type(expression.type) }
       kernels = native_compiled_kernels(resolved, predicate, expressions, keys, orders: orders)
       predicate_kernel, projection_kernel, key_kernel = kernels&.predicate, kernels&.projection, kernels&.keys
@@ -36,6 +33,9 @@ module JedNative
       @native_scan_columns = scan_column_inventory(statement)
       nearest = gist_nearest_path(stored, access, orders, keys, predicate, limit, offset)
       return gist_nearest_select(stored, nearest, resolved, limit, offset) if nearest
+      # A computed key is appended to its buffered row before any row is dropped
+      # (memory.md §5.1), so a resident host sorts it in the buffering executor.
+      return super if @query_memory && !spill_available? && keys.any? { |expression| computed_sort_key?(expression) }
       scan_start = @cost if @explain_profile_frames
       input = execute_scan_access(stored, predicate, access)
       unless input
@@ -163,6 +163,12 @@ module JedNative
     end
 
     private
+
+    # A column under an explicit COLLATE is still read from its slot.
+    def computed_sort_key?(key)
+      key = key.args.first while key.kind == :collate
+      key.kind != :column
+    end
 
     def sorted_order_keys(orders, expressions, columns, projections, scope)
       orders.map do |order|

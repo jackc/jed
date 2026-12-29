@@ -92,6 +92,15 @@ module JedNative
       @query_memory_materialize = previous
     end
 
+    # A query whose rows a write stores is collected before the write begins.
+    def collected_source(query)
+      previous = @query_memory_materialize
+      @query_memory_materialize = true if @query_memory
+      nested_execution { select(query) }
+    ensure
+      @query_memory_materialize = previous
+    end
+
     # Every write pays row_write and its compression attempts at one point
     # (cost.md §2 "Calibration"): after validation and before RETURNING, except
     # that a DELETE projects RETURNING first.

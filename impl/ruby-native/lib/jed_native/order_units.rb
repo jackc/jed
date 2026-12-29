@@ -83,7 +83,7 @@ module JedNative
     def sort_contexts(contexts, keys, orders, units:, dedup_width: nil, key_owner: nil, keep: nil, source: nil)
       charge_order_work(contexts.length, units)
       owner = query_memory_owner if @query_memory
-      computed = keys.each_index.reject { |i| keys[i].kind == :column }
+      computed = keys.each_index.select { |i| computed_sort_key?(keys[i]) }
       entries = contexts.map do |context|
         row, group = context
         values = keys.map { |key| evaluate(key, row, group) }

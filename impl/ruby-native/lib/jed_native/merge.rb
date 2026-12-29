@@ -504,7 +504,7 @@ module JedNative
       @native_scan_columns = (@native_scan_columns || {}).merge(t[:name] => prepared[:touched])
       @native_scan_statement = statement
       start = @cost
-      source_rows = select(profile ? profile[:query] : prepared[:query]).rows.to_a
+      source_rows = collected_source(profile ? profile[:query] : prepared[:query]).rows.to_a
       loop_cost = @cost - start
       probe_cost = 0
       actions, affected, matched = [], {}, {}
