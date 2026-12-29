@@ -67,7 +67,7 @@ module JedNative
 
     def refresh_matview(statement)
       name = statement[:name]
-      view = @views[name]
+      view = bound_view(name)
       unless view&.dig(:materialized)
         raise Error.new('0A000', "\"#{name}\" is not a materialized view") if @tables.key?(name)
         raise Error.new('42809', "\"#{name}\" is not a materialized view") if relation_name_taken?(name) || introspection_relation?(name)
@@ -147,7 +147,7 @@ module JedNative
     private
 
     def plain_view(name)
-      view = @views[name]
+      view = bound_view(name)
       view unless view.nil? || view[:materialized]
     end
 

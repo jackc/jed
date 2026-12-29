@@ -337,7 +337,7 @@ module JedNative
     def view_expansion_metrics(name, cache, active)
       return cache[name] if cache.key?(name)
       raise Error.new('42P17', 'recursive view definition') if active.include?(name)
-      query = @views.fetch(name)[:query]
+      query = bound_view(name)[:query]
       depth, count = [query[:native_depth] || 1, 1].max, 1
       base = query[:native_query_base] || 0
       view_references(query).each do |source|
@@ -370,7 +370,7 @@ module JedNative
     end
 
     def rewrite_view_mutation(statement, operation)
-      view = @views[statement[:table]]
+      view = bound_view(statement[:table])
       plan = view_write_plan(view, operation)
       label = statement[:alias] || statement[:table]
       aliases = { old: 'old', new: 'new' }.merge(statement[:returning_aliases] || {})
@@ -478,7 +478,7 @@ module JedNative
       query = view[:query]
       source = query[:from].first
       raise Error.new('55000', 'view is not automatically updatable') if matview?(source[:name])
-      if (inner = @views[source[:name]])
+      if (inner = bound_view(source[:name]))
         child = view_write_plan(inner, operation, seen + [view[:name]])
         input_names = view_schema(inner).map { |column| column[:name] }
       else
@@ -900,8 +900,23 @@ module JedNative
       query.transform_values { |child| rewrite_bound_view_column(child, relation, old_name, new_name) }
     end
 
-    # File open keeps stored views parse-only. Binding is needed only when a DDL
-    # edit must distinguish catalog relations from CTEs with the same spelling.
+    # File open keeps stored views parse-only. One that reads a relation's field
+    # as `(t).a` is bound when it is first used, so that it reads the column.
+    def bound_view(name)
+      view = @views[name]
+      return view unless view && view[:storage_view]
+      @bound_views ||= {}.compare_by_identity
+      return @bound_views[view] if @bound_views.key?(view)
+      @bound_views.shift if @bound_views.length >= 64
+      @bound_views[view] = if view[:query] == view[:storage_query] && RelationFields.candidate?(view[:query])
+                             query = freeze_view_query(view[:query], {}, [], {})
+                             view.merge(query: query, storage_query: query)
+                           else view
+                           end
+    end
+
+    # Binding is also needed when a DDL edit must distinguish catalog relations
+    # from CTEs with the same spelling.
     def bind_imported_view_dependents(relation)
       @views.transform_values! do |view|
         next view unless view[:storage_view] && view_dependencies(view).key?(relation)

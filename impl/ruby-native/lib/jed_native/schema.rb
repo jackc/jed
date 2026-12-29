@@ -26,20 +26,23 @@ module JedNative
       rekey = false
       case stmt[:action]
       when :rename
-        raise Error.new('42P07', 'relation already exists') if relation_exists?(stmt[:new_name])
+        new_name = t[:database] ? domain_key(t[:database], stmt[:new_name]) : stmt[:new_name]
+        raise Error.new('42P07', 'relation already exists') if relation_exists?(new_name)
         @tables.delete(t[:name])
         @sequences.transform_values! do |sequence|
-          sequence[:owned_by]&.first == t[:name] ? sequence.merge(owned_by: [stmt[:new_name], sequence[:owned_by].last]) : sequence
+          sequence[:owned_by]&.first == t[:name] ? sequence.merge(owned_by: [new_name, sequence[:owned_by].last]) : sequence
         end
         @tables.transform_values! do |other|
           constraints = other[:constraints].map do |constraint|
-            constraint[:kind] == :foreign_key && constraint[:table] == t[:name] ? constraint.merge(table: stmt[:new_name]) : constraint
+            constraint[:kind] == :foreign_key && constraint[:table] == t[:name] ? constraint.merge(table: new_name) : constraint
           end
           other.merge(constraints: constraints)
         end
-        t[:constraints].each { |constraint| constraint[:table] = stmt[:new_name] if constraint[:kind] == :foreign_key && constraint[:table] == t[:name] }
-        rename_table_qualifiers(t, stmt[:new_name])
-        t[:name] = stmt[:new_name]
+        t[:constraints].each { |constraint| constraint[:table] = new_name if constraint[:kind] == :foreign_key && constraint[:table] == t[:name] }
+        rename_table_qualifiers(t, new_name)
+        t[:name] = new_name
+        t[:local_name] = stmt[:new_name]
+        t.delete(:shadowed_main)
       when :rename_column
         index = t[:columns].index { |c| c[:name] == stmt[:column] }
         raise Error.new('42703', 'column does not exist') unless index

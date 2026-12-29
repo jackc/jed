@@ -496,15 +496,19 @@ module JedNative
           imported[:default][:detail] = "default of column #{column[:name].inspect} of table #{stored[:name].inspect}" if opaque_definition?(imported[:default])
           imported
         end
+        # A table's own expressions may read its fields as `(t).c` (grammar.md §15).
+        names = columns.map { |column| column[:name] }
+        columns.each { |column| column[:generated] &&= RelationFields.bind_table(column[:generated], stored[:name], names) }
         constraints = []
         unless stored[:pk].empty?
           constraints << { kind: :primary_key, name: object_name(stored[:name], '', 'pkey'),
                            columns: stored[:pk].map { |index| columns[index][:name] } }
         end
         stored[:checks].each do |check|
+          expression = parse_stored_expression(check[:expr], "check constraint #{check[:name].inspect} of table #{stored[:name].inspect}")
           constraints << { kind: :check, name: check[:name], storage_check: check,
                            host_deps: check[:host_deps] || [],
-                           expr: parse_stored_expression(check[:expr], "check constraint #{check[:name].inspect} of table #{stored[:name].inspect}") }
+                           expr: RelationFields.bind_table(expression, stored[:name], names) }
         end
         stored[:fks].each do |fk|
           parent = state[:tables].find { |candidate| candidate[:name] == fk[:ref_table] }
