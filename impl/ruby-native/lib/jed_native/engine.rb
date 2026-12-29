@@ -531,6 +531,7 @@ module JedNative
         raise Error.new('42601', 'SELECT * with no tables specified is not valid') if from.empty? && (stmt[:columns] || []).any? { |item| item.dig(:expr, :kind) == :star }
         rel = Relation.new(columns: [], rows: [[]])
         predicate = nil
+        unresolved = true
         where_node = stmt[:where]
         if where_node
           analyzer = ParameterBindings.new(self, nil)
@@ -628,6 +629,7 @@ module JedNative
         order_exprs = (stmt[:order_by] || []).map { |order| select_order_key(order, projections, columns, rel.columns) }
         order_exprs.each { |kind, expression, _| ensure_comparable_type(kind == :output ? columns[expression][:type] : expression.type) }
         dedup_width = distinct_on_order(distinct_on, order_exprs, projections, compiled, columns, rel.columns) if distinct_on
+        unresolved = false
         orders = order_exprs.map(&:last)
         keys = order_exprs.map { |kind, expression, _| kind == :output ? compiled[expression] : expression }
         projected_keys = projected_distinct_keys(compiled, keys, grouped, windowed) if plain_distinct
@@ -671,10 +673,30 @@ module JedNative
         result = Relation.new(columns: columns, rows: output)
         query_memory_attach(result, output_owner) if output_owner
         result
+      rescue Error => error
+        resolve_select_clauses(stmt) if unresolved && !error.sqlstate.start_with?('42')
+        raise
       ensure
         @ctes = old_ctes
         @window_values = old_windows
       end
+    end
+
+    # A statement resolves whole before it runs, so a clause that does not resolve
+    # reports ahead of the error that stopped the scan, the filter or a group.
+    def resolve_select_clauses(stmt)
+      outer_scope = @outer.flat_map(&:first)
+      scope = query_input_columns(stmt, @ctes.transform_values(&:columns), outer_scope, ParameterBindings.new(self, nil))
+      scope = scope.take(scope.length - outer_scope.length)
+      projections = expand_stars(stmt[:columns] || stmt[:projections], scope)
+      compiled = projections.map { |item| compile(item[:expr], scope) }
+      keys = resolve_group_nodes(stmt, scope)
+      grouped = !keys.empty? || !!stmt[:having] || compiled.any? { |expression| aggregate_expr?(expression) }
+      validate_aggregate_scope(stmt, scope, grouped)
+      compile_filter(stmt[:having], scope)
+      columns = projections.zip(compiled).map { |item, expression| { name: item[:alias] || expression_name(item[:expr]), type: expression.type } }
+      (stmt[:order_by] || []).each { |order| select_order_key(order, projections, columns, scope) }
+      prepare_window_values(stmt, scope, []) if contains_window?(stmt[:columns]) || contains_window?(stmt[:order_by])
     end
 
     # Resolves DISTINCT ON keys like ORDER BY keys, checks that they lead the
