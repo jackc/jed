@@ -404,7 +404,7 @@ module RubyStorageTest
   end
 
   def self.run
-    tests = %i[golden_decode golden_encode stored_jsonpath durable_recovery locking storage_limit_and_serialization io_failure sql_reopen unique_ownership_reopen view_query_reopen view_catalog_reopen exclusion_reopen statistics_reopen temporal_containers_reopen collation_upgrade incremental_reclamation]
+    tests = %i[golden_decode golden_encode stored_jsonpath durable_recovery locking storage_limit_and_serialization io_failure sql_reopen unique_ownership_reopen view_query_reopen view_catalog_reopen exclusion_reopen statistics_reopen temporal_containers_reopen collation_upgrade incremental_reclamation preallocation]
     tests.each do |name|
       public_send(name)
       puts "ruby-native storage: #{name} passed"
@@ -488,6 +488,28 @@ module RubyStorageTest
       assert(db.query('select id from t order by name').rows == [[1], [3], [4], [5], [2]])
       db.close
       database.close
+    end
+  end
+
+  # pager.md §7: a file grows by its own length, between 16 KiB and 1 MiB a step, and the slack is zeros.
+  def self.preallocation
+    [:on, :off].each do |synchronous|
+      Dir.mktmpdir('ruby-native-growth') do |directory|
+        path = File.join(directory, 'grow.jed')
+        database = JedNative.create(path, synchronous: synchronous)
+        db = database.session
+        db.execute('create table t (id i32 primary key, v text)')
+        sizes = 200.times.map do |id|
+          db.execute('insert into t values ($1, $2)', id, 'v' * 400)
+          File.size(path)
+        end
+        assert(sizes.uniq.each_cons(2).all? { |before, after| after == before + before.clamp(16_384, 1_048_576) }, "growth steps #{sizes.uniq}")
+        used = db.engine.instance_variable_get(:@storage).meta[:page_count] * File.binread(path, 4, 8).unpack1('N')
+        assert(File.binread(path, nil, used).to_s.count("\0") == sizes.last - used, 'the slack is not zeros')
+        db.close
+        database.close
+        JedNative.open(path) { |reopened| assert(reopened.session.query('select count(*) from t').rows == [[200]]) }
+      end
     end
   end
 

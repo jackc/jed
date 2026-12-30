@@ -74,8 +74,28 @@ module NativeHostTypeTests
     end
   end
 
+  # The integer class of band64 is the class of i64, so the retyped column's bytes do not change.
+  def retyped_exclusion_in_a_file
+    env = JedNative::HostExt.load('layouts', JedNative::Environment.new)
+    Dir.mktmpdir('ruby-native-host') do |directory|
+      path = File.join(directory, 'retype.jed')
+      JedNative.create(path, environment: env) do |database|
+        db = database.session
+        db.execute('CREATE TABLE x (id i32 PRIMARY KEY, v i64)')
+        db.execute('ALTER TABLE x ALTER COLUMN v TYPE band64 USING band64(v), ADD EXCLUDE USING gist (v band_eq_ops WITH =)')
+        db.execute('INSERT INTO x SELECT i, band64(i) FROM generate_series(1, 300) s(i)')
+      end
+      JedNative.open(path, environment: env) do |database|
+        db = database.session
+        error('23P01') { db.execute("INSERT INTO x VALUES (301, '#12')") }
+        assert(db.query('SELECT count(*) FROM x').rows == [[300]], 'rows of a retyped column')
+      end
+    end
+  end
+
   def run
     registration_errors
+    retyped_exclusion_in_a_file
     aggregate_registration_errors
     host_values_through_api
     puts 'ruby-native host types: registration errors, aggregates, host values through the API passed'

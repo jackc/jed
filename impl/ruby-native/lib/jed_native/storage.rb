@@ -247,13 +247,24 @@ module JedNative
             durable_sync(@file) if @sync
             @needs_stabilization = false
           end
-          size = @file.size
           body = pages.pages.keys.select { |page| page >= 2 }.sort
+          high = [pages.page_count, body.last.to_i + 1].max
+          allocated = @file.size / @page_size
+          target = growth_target(allocated, high)
+          grows = target > allocated
+          # A relaxed batch allocates its extension first; its flush is a later barrier (pager.md §7).
+          if grows && @synchronous == :off
+            write_zeros(allocated, target)
+            @file.fsync if @sync
+          end
           body.slice_when { |page, following| following != page + 1 }.each do |run|
             write_at(@file, run.map { |page| pages.pages.fetch(page) }.join, run.first * @page_size)
           end
+          if grows && @synchronous == :on
+            write_zeros(high, target)
+            @grown = true
+          end
           write_at(@file, pages.pages.fetch(slot), slot * @page_size)
-          @grown = true if @file.size != size
           if @sync && @synchronous == :on
             # A file whose length is already durable needs only its data flushed.
             @grown ? durable_sync(@file) : sync_data(@file)
@@ -383,13 +394,24 @@ module JedNative
       @idle_flusher = nil
     end
 
-    # A durable shrink leaves one shared geometric growth step (pager.md §7).
-    # Failure is harmless slack after the already completed commit barrier.
+    # The pages one allocation step adds to a file of `pages` (pager.md §7).
+    def growth_step(pages) = pages.clamp([16_384 / @page_size, 1].max, [1_048_576 / @page_size, 1].max)
+
+    # The length, in pages, a file of `allocated` pages grows to so that it holds `needed`.
+    def growth_target(allocated, needed)
+      allocated = [allocated + growth_step(allocated), 0xFFFF_FFFF].min while allocated < needed
+      allocated
+    end
+
+    def write_zeros(from, to)
+      write_at(@file, "\0".b * ((to - from) * @page_size), from * @page_size) if to > from
+    end
+
+    # A durable shrink leaves one growth step. Failure is harmless slack after the already completed
+    # commit barrier.
     def trim_slack(page_count)
       @shrink_pending = false
-      floor = [16_384 / @page_size, 1].max
-      cap = [1_048_576 / @page_size, 1].max
-      target = [page_count + page_count.clamp(floor, cap), 0xFFFF_FFFF].min * @page_size
+      target = [page_count + growth_step(page_count), 0xFFFF_FFFF].min * @page_size
       return unless @file.size > target
       @file.truncate(target)
       @grown = true
@@ -420,7 +442,7 @@ module JedNative
       tables = plan.table_catalog.map do |entry|
         old, table = previous[entry[:name]], exported.fetch(entry[:name])
         tree = table[:physical_tree]
-        known = old && old[:columns] == entry[:columns] && old[:rows].is_a?(PagedRows)
+        known = old && same_columns?(old[:columns], entry[:columns]) && old[:rows].is_a?(PagedRows)
         entry = entry.merge(columns: old[:columns]) if known
         rows = if known && old[:rows].tree.equal?(tree)
                  old[:rows]
@@ -454,6 +476,12 @@ module JedNative
       end
       catalog = PagedRows.new(LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), plan.root, FileFormat::CATALOG_COLS, nil).tree
       snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: LivePages.new(tables, catalog), catalog_tree: catalog, catalog_entries: plan.catalog_entries, foreign_commit: false)
+    end
+
+    # A host type's stand-in equals the built-in type of its class, so the descriptors are compared too.
+    def same_columns?(old, new)
+      descriptor = ->(column) { column[:type].host if column[:type].is_a?(HostStandIn) }
+      old == new && old.map(&descriptor) == new.map(&descriptor)
     end
 
     # A tree over the pages the commit gave its new nodes. The subtrees it kept stay as they are.
