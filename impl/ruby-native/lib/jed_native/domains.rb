@@ -16,7 +16,8 @@ module JedNative
       name = String(name)
       raise Error.new('55000', 'database is closed') if @closed
       raise Error.new('42710', 'attachment name is reserved or already attached') if %w[main temp].include?(name) || @attachments.key?(name)
-      raise Error.new('22023', 'attachment name is empty or contains NUL') if name.empty? || name.include?("\0")
+      raise Error.new('42710', 'attachment name must not be empty') if name.empty?
+      raise Error.new('22023', 'attachment name contains NUL') if name.include?("\0")
       raise Error.new('25001', 'cannot attach during a transaction') if @transaction
       mode = options.delete(:mode) || mode
       raise Error.new('22023', 'invalid attachment mode') unless %i[read_only read_write].include?(mode)

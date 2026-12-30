@@ -88,6 +88,7 @@ module NativeDomainTests
       error('42710') { db.attach('Refs') }
       error('42710') { db.attach('main') }
       error('42710') { db.attach('temp') }
+      error('42710') { db.attach('') }
       error('42P01') { db.query('SELECT * FROM refs.t') }
       db.execute('CREATE TABLE "Refs".t (id i32 PRIMARY KEY)')
       prepared = db.prepare('SELECT id FROM "Refs".t ORDER BY id')
