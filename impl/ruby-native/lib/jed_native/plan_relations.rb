@@ -70,11 +70,11 @@ module JedNative
       return input if relation.offset.zero? && plan.physical.relation_order.nil? && !@spilling
       width = joined_width(plan, relation)
       if plan.relations.length == 2 && !@spilling
-        placed = input.map { |row| place_row(Array.new(width), relation.offset, row) }
+        placed = input.map { |row| place_row(joined_slots(width, row), relation.offset, row) }
         return RowBuffer.adopt(self, placed, input.owner)
       end
       rows = input_buffer(plan)
-      input.each { |row| rows << place_row(Array.new(width), relation.offset, row) }
+      input.each { |row| rows << place_row(joined_slots(width, row), relation.offset, row) }
       input.close if @spilling
       rows
     end
@@ -86,9 +86,18 @@ module JedNative
       plan.physical.relation_order || @spilling ? plan.input_width : relation.offset + relation.width
     end
 
-    def place_row(joined, offset, row)
-      row.length.times { |column| joined[offset + column] = row[column] }
+    # `columns` are the ones read of a row straight from its table.
+    def place_row(joined, offset, row, columns = nil)
+      if row.is_a?(DeferredRow) then row.copy_to(joined, offset)
+      elsif columns then columns.each { |column| joined[offset + column] = row[column] }
+      else row.length.times { |column| joined[offset + column] = row[column] }
+      end
       joined
+    end
+
+    # An empty joined row that can hold what `left` and `right` do.
+    def joined_slots(width, left, right = nil)
+      left.is_a?(DeferredRow) || right.is_a?(DeferredRow) ? DeferredRow.new(width) : Array.new(width)
     end
 
     JoinShape = Struct.new(:kind, :predicates, :hash_keys, :tests)
@@ -125,7 +134,7 @@ module JedNative
           matched&.add(position) if position
         end
       end
-      input.rows.each_with_index { |right, position| output << place_row(Array.new(width), relation.offset, right) unless matched.include?(position) } if matched
+      input.rows.each_with_index { |right, position| output << place_row(joined_slots(width, right), relation.offset, right) unless matched.include?(position) } if matched
       profile&.output(:join, output.length, step)
       left_rows.close
       table&.close
@@ -193,9 +202,7 @@ module JedNative
     end
 
     def join_rows(width, left, offset, right)
-      joined = Array.new(width)
-      left.length.times { |slot| joined[slot] = left[slot] }
-      place_row(joined, offset, right)
+      place_row(place_row(joined_slots(width, left, right), 0, left), offset, right)
     end
 
     def join_key_body(codec, type, value) = codec.key_body(type, statistics_value(type, value))
@@ -377,11 +384,12 @@ module JedNative
     def pulled_driver(plan, index)
       relation = plan.relations[index]
       range = ScanBounds::KeyBound.new
-      charge_primary_range(relation.stored, range, touched_ordinals(plan, index))
+      columns = touched_ordinals(plan, index)
+      charge_primary_range(relation.stored, range, columns)
       Enumerator.new do |rows|
         each_primary_row(relation.stored, range, false, path: 'scan/stream') do |row|
           charge
-          rows << place_row(Array.new(plan.input_width), relation.offset, row)
+          rows << place_row(Array.new(plan.input_width), relation.offset, row, columns)
         end
       end
     end
@@ -408,14 +416,39 @@ module JedNative
       test = left ? PlanKernels::RowValue.new(filter) : row_test(filter) if filter
       probe = plan.physical.probes[index]
       reverse = plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
+      # A join reads a buffered row many times and copies it whole.
+      if plan.relations.length > 1 && !@spilling
+        columns = touched_ordinals(plan, index)
+        deferrable = left ? [] : (block_facts(plan).deferrable ||= deferrable_columns(plan))[index]
+      end
       read = 0
       each_base_row(plan, index, left: probe && left, filtered: !filter.nil?, eager: true, reverse: reverse) do |row|
         read += 1
-        rows << row if test.nil? || test.call(self, row, @params) == true
+        next unless test.nil? || test.call(self, row, @params) == true
+        rows << (columns && row.is_a?(PagedRow) ? row.selected(columns, deferrable) : row)
       end
       @plan_run.profile&.scan(index, read, rows.length)
       @paths&.filter(read) if test
       gathered ? stage_rows(plan.touched[index]).take(rows) : rows
+    end
+
+    # By relation, the columns whose large values a buffer of a join may keep as
+    # references: none that a join or the WHERE reads, and none at all when a
+    # nested query may read them into its bounds (large-values.md §16.1).
+    def deferrable_columns(plan)
+      expressions = [plan.filter, plan.having, *plan.joins.map(&:on), *plan.group_expressions, *plan.projections, *plan.order_expressions,
+                     *plan.window_keys, *plan.windows.flat_map { |window| [*window.arguments, window.filter] }, *plan.aggregates].compact
+      nested = plan.relations.any?(&:lateral) || expressions.any? do |expression|
+        expression_nodes(expression).any? { |node| node.extra.is_a?(Hash) && (node.extra[:native_subplan] || node.extra[:scope] || node.extra[:query]) }
+      end
+      return Array.new(plan.relations.length, []) if nested
+      keys = [plan.filter, *plan.joins.map(&:on)].compact.flat_map { |expression| expression_nodes(expression).filter_map { |node| node.value if node.kind == :column } }
+      plan.relations.map do |relation|
+        next [] unless relation.base?
+        relation.columns.each_index.select do |column|
+          PagedRow::DEFERRED_TYPES.include?(relation.columns[column][:type]) && !keys.include?(relation.offset + column)
+        end
+      end
     end
 
     # Whether a scan's rows go to scratch as they are read. An index gathers its

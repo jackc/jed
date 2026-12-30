@@ -378,6 +378,7 @@ require_relative 'jed_native/integrity'
 
 require_relative 'jed_native/host_batches'
 require_relative 'jed_native/storage_operations'
+require_relative 'jed_native/stored_metadata'
 require_relative 'jed_native/fast_evaluation'
 require_relative 'jed_native/statement_cache'
 require_relative 'jed_native/compiled_expression'

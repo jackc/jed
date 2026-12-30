@@ -103,7 +103,9 @@ module JedNative
       return source.value if source.kind == :literal
       return left[source.value[1]] if source.kind == :outer && source.extra.is_a?(Hash) && source.extra[:native_sibling]
       unmetered_storage_scope { evaluate(source, EMPTY_BOUND_ROW) }
-    rescue Error
+    rescue Error => error
+      # A stored value that cannot be read is not a bound that cannot be computed.
+      raise if error.sqlstate == 'XX001'
       :unknown
     end
     EMPTY_BOUND_ROW = [].freeze

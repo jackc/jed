@@ -50,6 +50,11 @@ module JedNative
           value = operator == '-' ? -value : ~value
           return Types.check_integer(value, expression.type)
         end
+        if (operator == 'is null' || operator == 'is not null') && expression.args[0].kind == :column && row.is_a?(LoadedOnDemand) &&
+           !composite_type?(expression.args[0].type)
+          charge_checked
+          return stored_null?(expression.args[0], row) == (operator == 'is null')
+        end
       when :call
         # Binding/compilation already resolved this builtin's signature. Its
         # integer overload has no collation, allocation meter, or extension
@@ -90,6 +95,10 @@ module JedNative
             result = value if result.nil? || (name == 'greatest' ? value > result : value < result)
           end
           return result
+        end
+        if expression.args.length == 1 && !(length = stored_length(name, expression.args[0], row)).equal?(StoredMetadata::NOT_STORED)
+          charge_checked
+          return length
         end
       when :binary
         if expression.extra&.dig(:integer_kernel) && !@native_evaluation_depth &&

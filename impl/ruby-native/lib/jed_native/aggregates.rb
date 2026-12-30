@@ -543,10 +543,12 @@ module JedNative
       retained = aggregate_retention(expression) if owner && !ordered
       keeps_null = distinct && distinct_keeps_null?(expression)
       argument_kernel = native_compiled_aggregate_arguments(expression)
+      # A plain count needs only whether its argument is present.
+      counted = expression.args[0] if name == 'count' && !distinct && !ordered && expression.args.length == 1 && expression.args[0].kind == :column
       lambda do |row|
         next if filter && evaluate(filter, row) != true
         charge_checked if charged
-        values = argument_kernel ? argument_kernel.call(self, row, @params) : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }
+        values = argument_kernel ? argument_kernel.call(self, row, @params) : counted ? [stored_null?(counted, row) ? nil : true] : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }
         charge_checked if extra_charge
         if ordered
           keys = orderings.map { |compiled, _| evaluate(compiled, row) }

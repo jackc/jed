@@ -386,6 +386,13 @@ module JedNative
         raise Unsupported
       end
       charge_checked
+      if argument.kind == :column && ['is null', 'is not null'].include?(operator)
+        raise Unsupported if @node_count >= MAX_NODES
+        @node_count += 1
+        line("#{output} = row.is_a?(::JedNative::LoadedOnDemand) ? row.null_at?(#{argument.value}) : row[#{argument.value}].nil?")
+        line("#{output} = !#{output}") if operator == 'is not null'
+        return
+      end
       value = child(argument, depth)
       case operator
       when '-', '~'

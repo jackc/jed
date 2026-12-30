@@ -140,7 +140,7 @@ module JedNative
     # evaluates an expression or runs under a ceiling, an error discards what it
     # did: the answer is nil, and the ordinary stages report their own error.
     def columnar_groups(plan, code)
-      return finished_groups(plan, folded_columns(plan), code) unless fold_attempt?(plan) && (cost_limited? || @query_memory)
+      return finished_groups(plan, folded_columns(plan), code) unless fold_attempt?(plan) && (cost_limited? || @query_memory || @spilling)
       attempt, opened = meter_mark, @scratch.keys
       profile = @plan_run.profile
       recorded = profile&.snapshot
@@ -170,11 +170,10 @@ module JedNative
       end
       filter = plan.residual_filter
       free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
-      if cost_limited? && !free || @spilling && (free || @query_memory)
+      if cost_limited? && !free || @spilling
         query_memory_release(group)
         return cost_limited? && !free ? limited_columnar_groups(plan, whole) : scanned_groups(plan)
       end
-      return grouped_rows(plan, filtered_rows(plan)) if @spilling
       rows = scanned_rows(plan, filter && row_test(filter))
       query_memory_release(group)
       grouped_rows(plan, RowBuffer.adopt(self, rows, nil), columnar: true)

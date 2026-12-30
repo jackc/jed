@@ -134,6 +134,19 @@ module JedNative
       raise Error.new('XX001', error.message)
     end
 
+    # The long strings of the row that was read last, shared by everything that
+    # reads it (large-values.md §19).
+    def long_value(row, column)
+      owner, values = @long_values
+      values[column] if owner.equal?(row)
+    end
+
+    def keep_long_value(row, column, value)
+      owner, values = @long_values
+      @long_values = [row, values = {}] unless owner.equal?(row)
+      values[column] = value
+    end
+
     def decoded_cache = @fallback_cache || @image.decoded_leaf_cache
     def cached_leaves = decoded_cache.size
   end
@@ -159,6 +172,8 @@ module JedNative
     # A committed page has no measure to hand to the leaf that replaces it.
     def take_measure = nil
     def data = @pool.leaf(@page, @columns, @cache_key)
+    def long_value(row, column) = @pool.long_value(row, column)
+    def keep_long_value(row, column, value) = @pool.keep_long_value(row, column, value)
     def count
       raw = @pool.page(@page)
       raise Error.new('XX001', 'expected a B-tree leaf') unless raw[:type] == FileFormat::PAGE_LEAF
@@ -256,10 +271,35 @@ module JedNative
     def null_at?(slot, column)
       region = data[:regions].fetch(column)
       if region[:width]
-        value(slot, column).nil?
+        region[:bitmap].getbyte(slot / 8).anybits?(0x80 >> (slot % 8))
       else
         region[:ends][slot] == (slot.zero? ? 0 : region[:ends][slot - 1])
       end
+    end
+
+    # Whether a value of a string column stands compressed or outside its leaf.
+    def large?(slot, column)
+      region = data[:regions].fetch(column)
+      return false if region[:width]
+      low = slot.zero? ? 0 : region[:ends][slot - 1]
+      region[:ends][slot] > low && region[:body].getbyte(low) != FileFormat::TAG_INLINE_BARE
+    end
+
+    # The bytes of a present string value, from its record alone.
+    def payload_length(slot, column)
+      region = data[:regions].fetch(column)
+      low = slot.zero? ? 0 : region[:ends][slot - 1]
+      length = region[:ends][slot] - low
+      body = region[:body]
+      offset = case body.getbyte(low)
+               when FileFormat::TAG_INLINE_BARE then return length - 1
+               when FileFormat::TAG_EXTERNAL then 5
+               when FileFormat::TAG_INLINE_COMP then 1
+               when FileFormat::TAG_EXTERNAL_COMP then 9
+               else raise Error.new('XX001', 'invalid stored value form')
+               end
+      raise Error.new('XX001', 'short stored value span') if length < offset + 4
+      body.unpack1('N', offset: low + offset)
     end
   end
 
@@ -312,27 +352,8 @@ module JedNative
     def ==(other) = equal?(other) || to_a == other
   end
 
-  class PagedRow < Array
-    attr_reader :storage_leaf, :storage_slot
-    def initialize(leaf, slot, converter = nil)
-      super(leaf.columns.length)
-      @storage_leaf, @storage_slot, @converter = leaf, slot, converter
-      @loaded = 0
-    end
-    def [](index, count = nil)
-      return to_a[index, count] if count
-      return to_a[index] if index.is_a?(Range)
-      index += length if index.negative?
-      return nil unless index.between?(0, length - 1)
-      mask = 1 << index
-      if (@loaded & mask).zero?
-        value = @storage_leaf.value(@storage_slot, index)
-        value = @converter.call(@storage_leaf.columns[index][:type], value) if @converter
-        self[index] = value
-        @loaded |= mask
-      end
-      super(index)
-    end
+  # The readers of a row whose `[]` loads a value when it is first read.
+  module LoadedOnDemand
     def each
       return enum_for(:each) unless block_given?
       length.times { |index| yield self[index] }
@@ -347,13 +368,114 @@ module JedNative
     def to_a = each.to_a
     alias to_ary to_a
     def dup = to_a
-    def +(other) = to_a + other.to_a
     def zip(*others, &block) = to_a.zip(*others, &block)
     def values_at(*indices) = indices.map { |index| self[index] }
+    def ==(other) = to_a == other.to_a
+  end
+
+  class PagedRow < Array
+    include LoadedOnDemand
+
+    # A longer string stays out of the row, which a buffer may hold for a whole
+    # statement (large-values.md §16, §19).
+    RETAINED_BYTES = 4096
+    DEFERRED_TYPES = %w[text bytea json].freeze
+
+    attr_reader :storage_leaf, :storage_slot
+    def initialize(leaf, slot, converter = nil)
+      super(leaf.columns.length)
+      @storage_leaf, @storage_slot, @converter = leaf, slot, converter
+      @loaded = 0
+    end
+    def [](index, count = nil)
+      return to_a[index, count] if count
+      return to_a[index] if index.is_a?(Range)
+      index += length if index.negative?
+      return nil unless index.between?(0, length - 1)
+      mask = 1 << index
+      if (@loaded & mask).zero?
+        long = @storage_leaf.long_value(self, index)
+        return long if long
+        value = @storage_leaf.value(@storage_slot, index)
+        value = @converter.call(@storage_leaf.columns[index][:type], value) if @converter
+        return @storage_leaf.keep_long_value(self, index, value) if value.is_a?(String) && value.bytesize > RETAINED_BYTES
+        self[index] = value
+        @loaded |= mask
+      end
+      super(index)
+    end
+
+    # A longer row whose stored values still load on demand.
+    def +(other)
+      row = clone(freeze: false)
+      row.append_loaded(other)
+    end
+
+    # A plain row with the values of `columns` alone. A column nothing reads is
+    # never fetched (large-values.md §14), and a large value of a `deferrable`
+    # one stays a reference (§16).
+    def selected(columns, deferrable)
+      held = columns & deferrable
+      held = held.select { |column| @storage_leaf.large?(@storage_slot, column) } unless held.empty?
+      row = held.empty? ? Array.new(length) : DeferredRow.new(length)
+      columns.each { |column| row[column] = held.include?(column) ? StoredReference.new(self, column) : self[column] }
+      row
+    end
+
     def storage_key = @storage_leaf[:keys][@storage_slot]
     def storage_reference(column) = @storage_leaf.storage_reference(@storage_slot, column)
-    def null_at?(column) = @storage_leaf.null_at?(@storage_slot, column)
-    def ==(other) = to_a == other.to_a
+    def null_at?(column) = stored?(column) ? @storage_leaf.null_at?(@storage_slot, column) : self[column].nil?
+    # The bytes of a present value of a string column, or nil when only its
+    # value tells.
+    def payload_length(column) = (@storage_leaf.payload_length(@storage_slot, column) if stored?(column))
+    # The same for a value whose bytes may stay unread (large-values.md §16.1).
+    def large_bytes(column)
+      return unless stored?(column) && DEFERRED_TYPES.include?(@storage_leaf.columns[column][:type]) && @storage_leaf.large?(@storage_slot, column)
+      @storage_leaf.payload_length(@storage_slot, column)
+    end
+    # Whether the slot is one of the record, not one appended to it.
+    def stored?(column) = column < @storage_leaf.columns.length
+
+    protected
+
+    def append_loaded(values)
+      @loaded |= ((1 << values.length) - 1) << length
+      concat(values)
+    end
+  end
+
+  # A large value left in the row that stores it.
+  StoredReference = Struct.new(:row, :column) do
+    def value = row[column]
+    def bytes = row.payload_length(column)
+  end
+
+  # A buffered row some of whose large values are still references. Copying it
+  # copies them, and reading one reads the value (large-values.md §16).
+  class DeferredRow < Array
+    include LoadedOnDemand
+
+    def [](index, count = nil)
+      return to_a[index, count] if count || index.is_a?(Range)
+      value = super(index)
+      value.is_a?(StoredReference) ? value.value : value
+    end
+    def +(other)
+      row = DeferredRow.new(length + other.length)
+      copy_to(row, 0)
+      other.each_with_index { |value, index| row[length + index] = value }
+      row
+    end
+    def slot(index) = Array.instance_method(:[]).bind_call(self, index)
+    def copy_to(row, offset)
+      length.times { |index| row[offset + index] = slot(index) }
+    end
+    def null_at?(column) = slot(column).nil?
+    def payload_length(column) = large_bytes(column) || (self[column].bytesize if self[column].is_a?(String))
+    def large_bytes(column)
+      value = slot(column)
+      value.bytes if value.is_a?(StoredReference)
+    end
   end
 
   class PagedRows < PageSequence

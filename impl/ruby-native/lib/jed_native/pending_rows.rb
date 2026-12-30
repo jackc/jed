@@ -4,6 +4,8 @@ module JedNative
   # A copy of a stored row that a statement writes back. Its values load on demand, and a large value
   # nothing replaces keeps its stored form (large-values.md §15.2).
   class CarriedRow < Array
+    include LoadedOnDemand
+
     def initialize(source, excluded)
       super(source.length)
       @source = source
@@ -39,24 +41,9 @@ module JedNative
       @pending.delete_at(index)
       super
     end
-    def each
-      return enum_for(:each) unless block_given?
-      length.times { |index| yield self[index] }
-      self
-    end
-    def each_with_index
-      return enum_for(:each_with_index) unless block_given?
-      length.times { |index| yield self[index], index }
-      self
-    end
-    def map = block_given? ? each.map { |value| yield value } : enum_for(:map)
-    def to_a = each.to_a
-    alias to_ary to_a
-    def dup = to_a
     def +(other) = to_a + other.to_a
-    def zip(*others, &block) = to_a.zip(*others, &block)
-    def values_at(*indices) = indices.map { |index| self[index] }
-    def ==(other) = to_a == other.to_a
+    def payload_length(_column) = nil
+    def large_bytes(_column) = nil
     def storage_reference(column) = @references[column]
     def discard_storage_reference(column) = @references[column] = nil
     # By column. In place of a stored value, an array names a resident record and the column's place there.
@@ -208,7 +195,15 @@ module JedNative
       return value if value.is_a?(StoredValue)
       record.dig(:carried, column) || [record, column] if %i[external external_comp].include?(record[:forms][column])
     end
+    # A pending version holds its own values.
+    def long_value(_row, _column) = nil
+    def keep_long_value(_row, _column, value) = value
+    def large?(_slot, _column) = false
     def null_at?(slot, column) = @node[:recs][slot][:row][column].nil?
+    def payload_length(slot, column)
+      value = @node[:recs][slot][:row][column]
+      value.is_a?(StoredValue) ? value.payload_length : value.is_a?(String) ? value.bytesize : nil
+    end
     def units(slot, selected = nil)
       record = @node[:recs][slot]
       pages = slabs = 0
@@ -239,6 +234,8 @@ module JedNative
     def value(slot, column) = @resident.value(slot, column)
     def storage_reference(slot, column) = @resident.storage_reference(slot, column)
     def null_at?(slot, column) = @resident.null_at?(slot, column)
+    def payload_length(slot, column) = @resident.payload_length(slot, column)
+    def large?(slot, column) = @resident.large?(slot, column)
     def units(slot, selected = nil) = @resident.units(slot, selected)
   end
 end

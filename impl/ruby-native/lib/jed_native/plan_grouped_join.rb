@@ -138,7 +138,8 @@ module JedNative
       range = ScanBounds::KeyBound.new
       read = pending = 0
       profile&.at(:scan, driver)
-      charge_primary_range(relation.stored, range, touched_ordinals(plan, driver))
+      columns = touched_ordinals(plan, driver)
+      charge_primary_range(relation.stored, range, columns)
       each_primary_row(relation.stored, range, false, path: 'scan/stream') do |source|
         charge
         read += 1
@@ -148,7 +149,7 @@ module JedNative
           profile&.at(:scan, driver)
         end
         if capacity.zero?
-          place_row(state.row, relation.offset, source)
+          place_row(state.row, relation.offset, source, columns)
           probe_grouped_row(plan, state, 1, sums && add_conditional(sums, relation, source, {}))
           profile&.at(:scan, driver)
           next

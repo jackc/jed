@@ -13,7 +13,7 @@ module JedNative
     PlanRun = Struct.new(:common, :frames, :existence, :profile, :pending, :write, :source_calls)
 
     # What execution derives from a SelectPlan once.
-    BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, keyword_init: true)
+    BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, :deferrable, keyword_init: true)
 
     # A statement's plans, good while everything they were resolved against is
     # unchanged. Each serves the parameters its planner would read alike.

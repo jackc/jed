@@ -311,6 +311,13 @@ module JedNative
 
     def query_memory_row_bytes(row, columns = nil, mask = nil)
       bytes = MemorySchedule::ROW + row.length * MemorySchedule::VALUE
+      if row.is_a?(LoadedOnDemand)
+        row.length.times do |index|
+          next if mask && !mask[index]
+          bytes += row.large_bytes(index) || LogicalMemory.payload(row[index], columns && columns[index]&.dig(:type))
+        end
+        return bytes
+      end
       row.each_with_index do |value, index|
         bytes += LogicalMemory.payload(value, columns && columns[index]&.dig(:type)) if !mask || mask[index]
       end

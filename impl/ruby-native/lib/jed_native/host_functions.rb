@@ -327,7 +327,9 @@ module JedNative
       charge_checked(own.zero? ? function.cost : own)
       value = @host_batch_stack ? host_batch_outcome(expression, row) : HostBatches::MISSING_OUTCOME
       if value.equal?(HostBatches::MISSING_OUTCOME)
-        if expression.args.length == 1
+        length = own.zero? || function.builtin.host ? StoredMetadata::NOT_STORED : stored_length(function.builtin.name, expression.args[0], row)
+        if !length.equal?(StoredMetadata::NOT_STORED) then value = length
+        elsif expression.args.length == 1
           argument = evaluate(expression.args[0], row, group)
           return nil if function.strict && argument.nil?
           charge_checked(function.size_cost * LogicalMemory.payload(argument)) if function.size_cost.positive? && argument
