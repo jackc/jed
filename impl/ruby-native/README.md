@@ -222,7 +222,8 @@ with their estimates) and `plan_choices`, a request that
 unavailable request is refused as the specification says. The statement runs the
 requested plan, and at the end of the rows each `plan` node has the actual cost
 and counts that `EXPLAIN ANALYZE` reports. A captured read does not use the
-specialized point and scalar cursors.
+specialized point and scalar cursors. The `capture_paths` option of
+[api.md](../../spec/design/api.md) is not implemented.
 
 An immutable `Environment` can register Ruby scalar or batch functions with
 `register_function(name:, args:, returns:, ...)`. Pass it as `environment:` when
