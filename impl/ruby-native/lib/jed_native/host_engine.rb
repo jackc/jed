@@ -872,7 +872,11 @@ module JedNative
         next if state.nil?
         host_bind_lane(aggregate.result, aggregate.final ? aggregate.final.call(host_aggregate_copy(state)) : state)
       end
-      AggregateStates::AggregateState.new(add, result)
+      load = lambda do |packed|
+        state, started = packed
+        dead = started && state.nil?
+      end
+      AggregateStates::AggregateState.new(add, result, nil, -> { [host_aggregate_copy(state), started] }, load)
     end
 
     def host_aggregate_step(aggregate, state, values)

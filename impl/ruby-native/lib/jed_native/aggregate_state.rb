@@ -8,8 +8,10 @@ module JedNative
     # +add+ folds the argument values of one row. +result+ reads the value so
     # far and leaves the state ready for more rows. +remove+, where the aggregate
     # has an exact inverse, takes the oldest row back out and answers false when
-    # the frame must be folded again.
-    AggregateState = Struct.new(:add, :result, :remove)
+    # the frame must be folded again. +pack+ answers the running value as a list
+    # of values and +load+ takes one back; an aggregate that keeps its inputs
+    # has neither.
+    AggregateState = Struct.new(:add, :result, :remove, :pack, :load)
 
     def aggregate_state(expression, _group = [])
       name = expression.value
@@ -38,7 +40,8 @@ module JedNative
     def count_state
       count = 0
       AggregateState.new(->(values) { count += 1 unless values[0].nil? }, -> { count },
-                         ->(values) { count -= 1 unless values[0].nil?; true })
+                         ->(values) { count -= 1 unless values[0].nil?; true },
+                         -> { [count] }, ->(packed) { count = packed[0] })
     end
 
     def sum_state(expression)
@@ -61,7 +64,13 @@ module JedNative
         next expression.value == 'sum' ? total : total * (1.0 / count) if total.is_a?(IntervalValue)
         sum_result(expression, total, count)
       end
-      AggregateState.new(add, result)
+      average = expression.value == 'avg'
+      pack = -> { [total, average ? count : count.positive?] }
+      load = lambda do |packed|
+        total, count = packed
+        count = count ? 1 : 0 unless average
+      end
+      AggregateState.new(add, result, nil, pack, load)
     end
 
     FLOAT_SUM_START = [0.0, 0, false, false, false].freeze
@@ -69,7 +78,7 @@ module JedNative
     def float_sum_state(expression)
       state = FLOAT_SUM_START.dup
       add = ->(values) { float_sum_add(state, values[0].to_f, expression.type) unless values[0].nil? }
-      AggregateState.new(add, -> { float_sum_result(state, expression) })
+      AggregateState.new(add, -> { float_sum_result(state, expression) }, nil, -> { state.dup }, ->(packed) { state = packed.to_a.dup })
     end
 
     # +state+ is the finite total, the row count and whether NaN, Infinity and
@@ -105,7 +114,7 @@ module JedNative
         comparison = Types.compare(value, extreme)
         extreme = value if name == 'min' ? comparison.negative? : comparison.positive?
       end
-      AggregateState.new(add, -> { extreme })
+      AggregateState.new(add, -> { extreme }, nil, -> { [extreme] }, ->(packed) { extreme = packed[0] })
     end
 
     def reducing_state
@@ -114,7 +123,7 @@ module JedNative
         value = values[0]
         state = state.nil? ? value : yield(state, value) unless value.nil?
       end
-      AggregateState.new(add, -> { state })
+      AggregateState.new(add, -> { state }, nil, -> { [state] }, ->(packed) { state = packed[0] })
     end
 
     def array_state(expression)
@@ -222,7 +231,7 @@ module JedNative
         variance = numerator / (size * Decimal.new(sample ? count - 1 : count))
         name.start_with?('stddev') ? aggregate_decimal_sqrt(variance, variance.scale) : variance
       end
-      AggregateState.new(add, result)
+      AggregateState.new(add, result, nil, -> { [count, sum, square_sum] }, ->(packed) { count, sum, square_sum = packed })
     end
 
     # PostgreSQL's Youngs-Cramer transition (float.md §7).
@@ -252,7 +261,7 @@ module JedNative
         variance = squares / (sample ? n - 1 : n)
         name.start_with?('stddev') ? Math.sqrt(variance) : variance
       end
-      AggregateState.new(add, result)
+      AggregateState.new(add, result, nil, -> { [n, sum, squares] }, ->(packed) { n, sum, squares = packed })
     end
 
     def pair_moment_state(name)
@@ -306,7 +315,9 @@ module JedNative
         when 'regr_r2' then sxx.zero? ? nil : syy.zero? ? 1.0 : (sxy * sxy) / (sxx * syy)
         end
       end
-      AggregateState.new(add, result)
+      pack = -> { name == 'regr_count' ? [count] : [count, sx, sxx, sy, syy, sxy] }
+      load = ->(packed) { name == 'regr_count' ? count = packed[0] : (count, sx, sxx, sy, syy, sxy = packed) }
+      AggregateState.new(add, result, nil, pack, load)
     end
   end
   Engine.include(AggregateStates)

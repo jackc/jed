@@ -242,7 +242,7 @@ module JedNative
       counted = !labels && filter.nil? && !keep.nil? && keep.positive?
       columns = touched_ordinals(plan, 0)
       units = order_units(keep) * CostSchedule::ORDER_WORK
-      sorter = StreamedSort.new(self, facts, labels ? nil : keep)
+      sorter = labels || heap_fits?(plan) ? StreamedSort.new(self, facts, labels ? nil : keep) : scratch(SpooledSort, plan)
       primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|
         charge_primary_range(stored, range, counted ? [] : columns)
         each_primary_row(stored, range, false) do |row|
@@ -267,11 +267,52 @@ module JedNative
       stream_counts(plan, read, kept, 0) if profile
       profile&.at_root
       rows = labels ? sorter.labeled_rows(keep) : sorter.rows
-      rows = rows.drop(plan.offset) if plan.offset&.positive?
-      rows = rows.first(plan.limit) if plan.limit
-      host_batch_rows(rows, plan.projections, pulled: true).each { |row| output.project(row) }
+      host_batch_rows(row_window(plan, rows), plan.projections, pulled: true).each { |row| output.project(row) }
       sorter.close
       true
+    end
+
+    HEAP_ROW = 8
+    HEAP_VALUE = 40
+
+    # Whether the rows a LIMIT keeps stay within work_mem whatever they hold. A
+    # sort that keeps every row does only where nothing can spill (spill.md §4.1).
+    def heap_fits?(plan)
+      keep = plan.physical.top_k
+      return true if !spill_available? || keep&.zero?
+      return false unless keep
+      relation = plan.relations.first
+      decimals = 0
+      relation.columns.each_with_index do |column, index|
+        next unless plan.touched.first[index]
+        definition = relation.stored[:columns][index]
+        modifier = definition[:type_mod] if column[:type] == 'decimal'
+        if modifier&.fetch(:precision)
+          digits = modifier[:precision] + [0, -modifier[:scale].to_i].max
+          decimals += MemorySchedule::DECIMAL_GROUP * ((digits + 3) / 4)
+        elsif FileFormat::STORAGE_WIDTH[column[:type]].nil?
+          return false
+        end
+      end
+      keep <= work_mem / (HEAP_ROW + HEAP_VALUE * relation.width + decimals)
+    end
+
+    # A sort whose rows may move to scratch.
+    class SpooledSort
+      def initialize(engine, plan)
+        orders = engine.block_facts(plan).orders
+        @mask = plan.touched.first
+        @sorter = ExternalSorter.new(engine, measure: ->((row, _)) { LogicalMemory.row_bytes(row) }) do |left, right|
+          engine.compare_order_keys(left[1], right[1], orders)
+        end
+      end
+
+      def push(row, keys)
+        @sorter.push([Array.new(row.length) { |index| row[index] if @mask[index] }, keys])
+      end
+
+      def rows = @sorter.lazy.map(&:first)
+      def close = @sorter.close
     end
 
     # Entries are [row, keys, arrival].

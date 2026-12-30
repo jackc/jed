@@ -610,7 +610,8 @@ module JedNative
     # What one row of a group contributes to an aggregate: its filter, charges,
     # arguments, ORDER BY keys and DISTINCT test. +sink+ receives the argument
     # values, or [values, keys] for an ordered aggregate.
-    def aggregate_intake(expression, sink, charged: true)
+    # +seen+ holds the values a DISTINCT aggregate has taken.
+    def aggregate_intake(expression, sink, charged: true, seen: Set.new)
       extra = expression.extra
       orderings = extra[:aggregate_order] || []
       ordered = !orderings.empty?
@@ -620,7 +621,6 @@ module JedNative
       extra_charge = ROW_OPERANDS.include?(name)
       owner = @query_memory && @query_memory_aggregate_owner
       retained = aggregate_retention(expression) if owner && !ordered
-      seen = {} if distinct
       keeps_null = distinct && distinct_keeps_null?(expression)
       argument_kernel = native_compiled_aggregate_arguments(expression)
       lambda do |row|
@@ -639,9 +639,7 @@ module JedNative
           charge_hash_key(argument) unless argument.nil?
         end
         if distinct
-          key = grouping_key(values)
-          next if seen.key?(key)
-          seen[key] = true
+          next unless seen.add?(grouping_key(values))
           query_memory_add(owner, MemorySchedule::ENTRY + LogicalMemory.value_bytes(argument)) if owner
           charge_state_entry
         end
@@ -675,7 +673,7 @@ module JedNative
       end
     end
 
-    def within_group_intake(expression, rows)
+    def within_group_intake(expression, sink)
       orders = expression.extra[:aggregate_order]
       lambda do |row|
         next if expression.extra[:filter_expr] && evaluate(expression.extra[:filter_expr], row) != true
@@ -691,7 +689,7 @@ module JedNative
           query_memory_add(@query_memory_aggregate_owner, bytes)
           query_memory_add(@query_memory_aggregate_owner, query_memory_collation_bytes(values, @query_memory_aggregate_owner))
         end
-        rows << values
+        sink.call(values)
       end
     end
 
@@ -701,7 +699,7 @@ module JedNative
       @taken_aggregate_inputs = nil
       unless rows
         rows = []
-        take = within_group_intake(expression, rows)
+        take = within_group_intake(expression, rows.method(:<<))
         group.each { |row| take.call(row) }
       end
       rows.sort! { |left, right| compare_ordered_inputs(left, right, orders) }

@@ -3,6 +3,45 @@
 require 'tempfile'
 
 module JedNative
+  # An object that scratch values name but do not copy, such as a host type or a
+  # collation. The scratch file that holds the value holds the object.
+  module ScratchShared
+    TABLE = :jed_native_scratch_objects
+
+    class Table
+      def initialize
+        @objects, @positions = [], {}.compare_by_identity
+      end
+
+      def position(object)
+        @positions[object] ||= @objects.push(object).length - 1
+      end
+
+      def [](position) = @objects[position]
+
+      def dump(value) = active { Marshal.dump(value) }
+      def load(bytes) = active { Marshal.load(bytes) }
+
+      private
+
+      def active
+        enclosing, Thread.current[TABLE] = Thread.current[TABLE], self
+        yield
+      ensure
+        Thread.current[TABLE] = enclosing
+      end
+    end
+
+    module Loading
+      def _load(position) = Thread.current[TABLE][position.unpack1('L')]
+    end
+
+    def self.included(type) = type.extend(Loading)
+    def _dump(_level) = [Thread.current[TABLE].position(self)].pack('L')
+  end
+  CollationLabel.include(ScratchShared)
+  HostType.include(ScratchShared)
+
   # Scratch is private to one statement. Marshal is used only on bytes written by
   # this process to its exclusively created file, never on database or host input.
   class ScratchFile
@@ -13,12 +52,13 @@ module JedNative
       @file.binmode
       @file = SealedScratchIO.new(@file, sealed) if sealed
       @count = 0
+      @objects = ScratchShared::Table.new
     rescue SystemCallError, IOError => error
       raise Error.new('58030', error.message)
     end
 
     def append(value)
-      data = Marshal.dump(value)
+      data = @objects.dump(value)
       @file.seek(0, IO::SEEK_END)
       position = @file.pos
       @file.write([data.bytesize].pack('Q<'))
@@ -37,7 +77,7 @@ module JedNative
       length = header.unpack1('Q<')
       bytes = @file.read(length)
       raise Error.new('58030', 'truncated scratch row') unless bytes && bytes.bytesize == length
-      [Marshal.load(bytes), position + 8 + length]
+      [@objects.load(bytes), position + 8 + length]
     rescue SystemCallError, IOError => error
       raise Error.new('58030', error.message)
     end
@@ -59,25 +99,44 @@ module JedNative
 
   # Fixed partition metadata bounds lookup memory even for a single skewed key.
   # Forward links preserve insertion order; reverse links find the newest state.
+  # A record is its two links, its length and the room it has, then its bytes.
   class ScratchBuckets
     PARTITIONS = 4096
+    HEADER = 32
     def initialize(sealed: nil)
       @file = Tempfile.new(['jed-ruby-', '.buckets'])
       @file.binmode
       @file = SealedScratchIO.new(@file, sealed) if sealed
       @heads, @tails = Array.new(PARTITIONS), Array.new(PARTITIONS)
+      @objects = ScratchShared::Table.new
     rescue SystemCallError, IOError => error
       raise Error.new('58030', error.message)
     end
 
-    def append(key, value)
+    def append(key, value) = add(key, @objects.dump([key, value]), 0)
+
+    # Stores the one value of `key`. A replaced value keeps its place while it
+    # fits, so a state folded once per row does not grow the file.
+    def put(key, value)
+      data = @objects.dump([key, value])
+      position, room = locate(key)
+      return add(key, data, data.bytesize / 4) unless position && data.bytesize <= room
+      @file.seek(position + 16)
+      @file.write([data.bytesize].pack('Q<'))
+      @file.seek(position + HEADER)
+      @file.write(data)
+    rescue SystemCallError, IOError => error
+      raise Error.new('58030', error.message)
+    end
+
+    def add(key, data, spare)
       partition = key.hash % PARTITIONS
       previous = @tails[partition]
-      data = Marshal.dump([key, value])
       @file.seek(0, IO::SEEK_END)
       position = @file.pos
-      @file.write([previous ? previous + 1 : 0, 0, data.bytesize].pack('Q<3'))
+      @file.write([previous ? previous + 1 : 0, 0, data.bytesize, data.bytesize + spare].pack('Q<4'))
       @file.write(data)
+      @file.write("\0" * spare) if spare.positive?
       if previous
         @file.seek(previous + 8)
         @file.write([position + 1].pack('Q<'))
@@ -90,20 +149,25 @@ module JedNative
     end
 
     def get(key)
+      _, _, value = found = locate(key)
+      [!found.nil?, value]
+    end
+
+    # The newest record of `key`: its position, its room and its value.
+    def locate(key)
       position = @tails[key.hash % PARTITIONS]
       while position
-        previous, _, stored_key, value = read(position)
-        return [true, value] if stored_key.eql?(key)
+        previous, _, room, stored_key, value = read(position)
+        return [position, room, value] if stored_key.eql?(key)
         position = previous
       end
-      [false, nil]
     end
 
     def each(key)
       return enum_for(:each, key) unless block_given?
       position = @heads[key.hash % PARTITIONS]
       while position
-        _, following, stored_key, value = read(position)
+        _, following, _, stored_key, value = read(position)
         yield value if stored_key.eql?(key)
         position = following
       end
@@ -111,28 +175,32 @@ module JedNative
 
     def read(position)
       @file.seek(position)
-      header = @file.read(24)
-      raise Error.new('58030', 'truncated scratch chain') unless header && header.bytesize == 24
-      previous, following, length = header.unpack('Q<3')
+      header = @file.read(HEADER)
+      raise Error.new('58030', 'truncated scratch chain') unless header && header.bytesize == HEADER
+      previous, following, length, room = header.unpack('Q<4')
       data = @file.read(length)
       raise Error.new('58030', 'truncated scratch value') unless data && data.bytesize == length
-      key, value = Marshal.load(data)
-      [previous.zero? ? nil : previous - 1, following.zero? ? nil : following - 1, key, value]
+      key, value = @objects.load(data)
+      [previous.zero? ? nil : previous - 1, following.zero? ? nil : following - 1, room, key, value]
     rescue SystemCallError, IOError => error
       raise Error.new('58030', error.message)
     end
 
     def close
       @file&.close!
-      @file = @heads = @tails = nil
+      @file = @heads = @tails = @objects = nil
     end
   end
 
+  # Rows or keyed state measured as they are held (memory.md §6.6). Where the
+  # engine may spill, a refused reservation sends them to scratch; elsewhere it
+  # ends the statement.
   class SpillOwner
     attr_reader :resident_bytes
     def initialize(engine)
       @engine = engine
       @budget = engine.work_mem
+      @resident = !engine.spill_available?
       @account = engine.instance_variable_get(:@query_memory)
       @charged = @resident_bytes = 0
     end
@@ -145,8 +213,9 @@ module JedNative
         return true
       end
       accepted = !@account || @account.reserve(bytes)
+      @engine.query_memory_guard if @resident && !accepted
       @charged += bytes if accepted
-      accepted && (@budget.zero? || @resident_bytes <= @budget)
+      accepted && (@resident || @resident_bytes <= @budget)
     end
 
     def release
@@ -204,7 +273,7 @@ module JedNative
     end
     def get(key) = @disk ? @disk.get(key) : [@entries.key?(key), @entries[key]]
     def put(key, value)
-      return @disk.append(key, value) if @disk
+      return @disk.put(key, value) if @disk
       had = @entries.key?(key)
       old = @entries[key]
       delta = value.sum { |item| LogicalMemory.value_bytes(item) }
@@ -213,7 +282,7 @@ module JedNative
       @entries[key] = value
       unless reserve(delta)
         @disk = ScratchBuckets.new(sealed: scratch_seal)
-        @entries.each { |entry_key, entry_value| @disk.append(entry_key, entry_value) }
+        @entries.each { |entry_key, entry_value| @disk.put(entry_key, entry_value) }
         @entries = nil
         release
       end

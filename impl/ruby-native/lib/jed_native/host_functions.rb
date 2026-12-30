@@ -429,6 +429,7 @@ module JedNative
       (index[:elements] || []).each do |element|
         type, symbol = element.values_at(:host_type, :op)
         next if !type || symbol == '='
+        type = type.host[:name] if type.is_a?(HostStandIn)
         op = host_registry.operators_for(symbol).find { |entry| entry.left == type && entry.right == type }
         raise Error.new('42883', 'missing exclusion operator') unless op
         dependencies << op.function.dependency.merge(roles: [symbol])

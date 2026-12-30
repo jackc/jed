@@ -198,7 +198,7 @@ module JedNative
     def deferred_run(expression, group, charged)
       inputs = []
       own_order = expression.extra[:within_group] && !expression.extra[:host_aggregate]
-      take = own_order ? within_group_intake(expression, inputs) : aggregate_intake(expression, inputs.method(:<<), charged: charged)
+      take = own_order ? within_group_intake(expression, inputs.method(:<<)) : aggregate_intake(expression, inputs.method(:<<), charged: charged)
       finish = lambda do
         @taken_aggregate_inputs = inputs
         begin

@@ -7,6 +7,7 @@ module JedNative
   module PlanGroups
     def grouped_rows(plan, input, columnar: false)
       @plan_run.profile&.at(:aggregate)
+      return spooled_groups(plan, input) if input.is_a?(SpooledRows)
       input.extend_rows { |row| plan.group_expressions.map { |expression| evaluate(expression, row) } } unless plan.group_expressions.empty?
       output = RowBuffer.new(self)
       folded = []
@@ -24,13 +25,20 @@ module JedNative
       set.empty? ? AggregateExecution::EMPTY_GROUP_KEYS : ->(row, _) { set.map { |slot| row[slot] } }
     end
 
-    # Reduces each group to its row, in creation order. A columnar fold keeps
-    # its groups reserved until the last one is finished.
-    def finish_plan_groups(plan, set, groups, runs, owners, output, held: nil)
+    # Where each grouping key of the plan is in the keys of `set`, and the
+    # GROUPING masks of its rows.
+    def group_set_shape(plan, set)
       positions = plan.group_keys.map { |slot| set.index(slot) }
       masks = plan.groupings.map do |keys|
         keys.reduce(0) { |mask, key| (mask << 1) | (positions[key] ? 0 : 1) }
       end
+      [positions, masks]
+    end
+
+    # Reduces each group to its row, in creation order. A columnar fold keeps
+    # its groups reserved until the last one is finished.
+    def finish_plan_groups(plan, set, groups, runs, owners, output, held: nil)
+      positions, masks = group_set_shape(plan, set)
       groups.each do |values, group|
         keys = positions.map { |position| position && values[position] }
         results = with_group_row(keys) do
@@ -115,6 +123,7 @@ module JedNative
       end
       limited = limited_columnar_groups(plan, whole) if cost_limited?
       return limited if limited
+      return scanned_groups(plan) if @spilling
       grouped_rows(plan, RowBuffer.adopt(self, scanned_rows(plan, plan.residual_filter), nil), columnar: true)
     end
 
@@ -147,6 +156,16 @@ module JedNative
     end
 
     # Windows -------------------------------------------------------------
+
+    # The rows with their window results, in the order the block returns them.
+    # A window reads its whole input from memory.
+    def windowed_rows(plan, rows)
+      input = rows
+      rows = resident_rows(plan, input) if input.is_a?(SpooledRows)
+      append_windows(plan, rows)
+      rows.arrange(rows.rows.reverse) if plan.physical.primary_order == :reverse
+      input.equal?(rows) ? rows : scratch(SpooledRows).take(rows)
+    end
 
     # Computes the window calls over every row and appends their results.
     def append_windows(plan, rows)

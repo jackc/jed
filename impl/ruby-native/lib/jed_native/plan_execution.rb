@@ -380,7 +380,7 @@ module JedNative
       block_facts(plan)
       run_block_sources(plan)
       output = SelectOutput.new(self, plan, root)
-      with_existence_probes(plan) { execute_lane(plan, output) || execute_stages(plan, output) }
+      with_scratch(plan) { with_existence_probes(plan) { execute_lane(plan, output) || execute_stages(plan, output) } }
       output.relation
     end
 
@@ -455,7 +455,7 @@ module JedNative
     end
 
     # Rows of the input row's layout, reserved for the columns the plan reads.
-    def input_buffer(plan) = RowBuffer.new(self, mask: block_facts(plan).mask)
+    def input_buffer(plan) = stage_rows(block_facts(plan).mask)
 
     def execute_stages(plan, output)
       profile = @plan_run.profile
@@ -469,9 +469,8 @@ module JedNative
       end
       unless plan.windows.empty?
         profile&.at(:window)
-        append_windows(plan, rows)
+        rows = windowed_rows(plan, rows)
       end
-      rows.arrange(rows.rows.reverse) if plan.physical.primary_order == :reverse && !plan.windows.empty?
       return emit_distinct(plan, rows, output) if plan.distinct
       rows = sort_rows(plan, rows) if plan.sorted?
       keep_first_of_runs(plan, rows) if plan.distinct_on
@@ -485,7 +484,7 @@ module JedNative
       pipeline = open_pipeline(plan)
       return pipeline_groups(plan, pipeline) if pipeline
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
-        (columnar_groups(plan) if columnar_fold?(plan)) ||
+        (columnar_groups(plan) if columnar_fold?(plan)) || grouped_join(plan) ||
         grouped_rows(plan, filtered_rows(plan))
     end
 
@@ -501,9 +500,21 @@ module JedNative
 
     # The projection of the rows OFFSET and LIMIT leave.
     def emit_rows(plan, rows, output)
-      rows = rows.drop(plan.offset) if plan.offset&.positive?
-      rows = rows.first(plan.limit) if plan.limit
-      host_batch_rows(rows, plan.projections).each { |row| output.project(row) }
+      host_batch_rows(row_window(plan, rows), plan.projections).each { |row| output.project(row) }
+    end
+
+    # The rows OFFSET and LIMIT leave.
+    def row_window(plan, rows)
+      return rows unless plan.offset&.positive? || plan.limit
+      skip, last = plan.offset || 0, plan.limit && (plan.offset || 0) + plan.limit
+      return rows[skip...last] || [] if rows.is_a?(Array)
+      Enumerator.new do |window|
+        next if last == skip
+        rows.each_with_index do |row, index|
+          window << row if index >= skip
+          break if index + 1 == last
+        end
+      end
     end
 
     # Sorting --------------------------------------------------------------
@@ -512,6 +523,7 @@ module JedNative
     # LIMIT only the first rows are kept (cost.md §3).
     def sort_rows(plan, rows)
       @plan_run.profile&.at(:sort)
+      return sort_spooled(plan, rows) if rows.is_a?(SpooledRows)
       facts = block_facts(plan)
       keep = plan.physical.top_k
       charge_order_work(rows.length, row_number_sort?(plan) ? 0 : order_units(keep))
@@ -575,6 +587,7 @@ module JedNative
       rows.close
       kept = sort_projected(plan, kept, projected_order) if projected_order
       profile&.at_root
+      return row_window(plan, kept).each { |row| output.pass(row) } if kept.is_a?(SpooledRows)
       output.identity(kept, plan.offset || 0, plan.limit)
     end
 
@@ -588,6 +601,7 @@ module JedNative
     end
 
     def distinct_plan_rows(plan, rows, output)
+      return distinct_spooled(plan, rows) if rows.is_a?(SpooledRows)
       seen = {}
       owner = query_memory_owner if @query_memory
       types = plan.projections.map(&:type)
@@ -609,6 +623,7 @@ module JedNative
 
     def sort_projected(plan, rows, positions)
       @plan_run.profile&.at(:sort)
+      return sort_projected_spool(plan, rows, positions) if rows.is_a?(SpooledRows)
       charge_order_work(rows.length, OrderUnits::FULL_SORT)
       entries = rows.map do |row|
         keys = row.values_at(*positions)
@@ -632,7 +647,6 @@ module JedNative
     end
 
     def executable_select?(plan)
-      return false if spill_available? && !plan.physical.nearest && !streaming_block?(plan)
       return false unless plan.relations.all? { |relation| executable_relation?(relation) }
       expressions = [plan.filter, plan.having, *plan.joins.map(&:on), *plan.group_expressions, *plan.projections, *plan.order_expressions,
                      *plan.window_keys, *plan.windows.flat_map { |window| [*window.arguments, window.filter] }, *plan.aggregates]
@@ -667,6 +681,12 @@ module JedNative
     def project(row)
       @engine.charge_checked
       emit(@plan.projections.map { |expression| @engine.evaluate(expression, row) })
+    end
+
+    # Pays for one row of the result that needs no projection.
+    def pass(values)
+      @engine.charge_checked
+      emit(values)
     end
 
     def emit(values)

@@ -240,7 +240,9 @@ module JedNative
         state = call_transition(agg.inverse, [state, *values])
         !state.nil?
       end
-      AggregateStates::AggregateState.new(add, -> { finish_transition(expression, group, agg, state) }, agg.inverse && remove)
+      # A frame counts its rows; a packed state never gives one back.
+      load = ->(packed) { state, started = packed }
+      AggregateStates::AggregateState.new(add, -> { finish_transition(expression, group, agg, state) }, agg.inverse && remove, -> { [state, started] }, load)
     end
 
     def moving_transition_allowed?(expr)

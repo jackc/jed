@@ -80,12 +80,14 @@ module JedNative
   end
 
   # A stage's rows in a file database: within work_mem they stay resident, and
-  # past it, or past the statement's memory limit, they move to scratch.
+  # past it, or past the statement's memory limit, they move to scratch. The
+  # columns the plan never reads hold nothing.
   class SpooledRows
     include Enumerable
 
     def initialize(engine, mask: nil)
-      @engine, @mask = engine, mask
+      @engine = engine
+      @mask = mask unless mask.nil? || mask.all?
       @spool = RowSpool.new(engine)
     end
 
@@ -95,16 +97,27 @@ module JedNative
     end
     alias << push
 
+    def rows = self
     def length = @spool.length
     def empty? = @spool.empty?
     def each(&) = @spool.each(&)
 
+    # The rows the block accepts.
     def keep
       transform { |row, output| output.push(row) if yield row }
     end
 
+    # Appends each row's values to it.
     def extend_rows
       transform { |row, output| output.push(row + yield(row)) }
+    end
+
+    # Takes over the rows of a resident buffer, which gives up its reservation
+    # first.
+    def take(buffer)
+      buffer.close
+      buffer.each { |row| push(row) }
+      self
     end
 
     def close = @spool.close
@@ -122,7 +135,6 @@ module JedNative
       raise
     end
 
-    # A slot the plan never reads holds nothing.
     def pruned(row)
       return row.to_a unless @mask
       Array.new(row.length) { |index| row[index] if index >= @mask.length || @mask[index] }

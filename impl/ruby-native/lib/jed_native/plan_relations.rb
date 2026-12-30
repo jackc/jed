@@ -33,7 +33,7 @@ module JedNative
       relation = plan.relations[index]
       # A FROM-order loop starts from the relation's own buffer.
       return input if relation.offset.zero? && plan.physical.relation_order.nil?
-      if plan.relations.length == 2
+      if plan.relations.length == 2 && !@spilling
         placed = input.map { |row| place_row(Array.new(plan.input_width), relation.offset, row) }
         return RowBuffer.adopt(self, placed, input.owner)
       end
@@ -69,26 +69,31 @@ module JedNative
       output = input_buffer(plan)
       table = join_table(shape, relation, input)
       emit_left = %i[left full].include?(shape.kind)
-      matched = Array.new(input.length, false) if %i[right full].include?(shape.kind) && input
+      emit_right = %i[right full].include?(shape.kind) && input
+      matched = @spilling ? scratch(PlanSpill::SpilledPositions) : Set.new if emit_right
+      # The table holds a spooled build side's rows by itself.
+      input.close if table && @spilling && !emit_right
       left_rows.each do |left|
         found = false
         each_match(plan, step, index, shape, left, input, table) do |joined, position|
           output << joined
           found = true
-          matched[position] = true if matched
+          matched&.add(position)
         end
         output << join_rows(plan, left, 0, []) if emit_left && !found
       end
-      input.rows.each_with_index { |right, position| output << place_row(Array.new(plan.input_width), relation.offset, right) unless matched[position] } if matched
+      input.rows.each_with_index { |right, position| output << place_row(Array.new(plan.input_width), relation.offset, right) unless matched.include?(position) } if matched
       profile&.output(:join, output.length, step)
       left_rows.close
       table&.close
+      matched&.close if @spilling
       output
     end
 
     # The hash table of a step whose right side is read once.
     def join_table(shape, relation, input)
-      JoinTable.new(self, shape.hash_keys, relation.offset, input.rows) if shape.hash_keys && input
+      return unless shape.hash_keys && input
+      (@spilling ? scratch(SpilledJoinTable, shape.hash_keys, relation.offset) : JoinTable.new(self, shape.hash_keys, relation.offset)).build(input.rows)
     end
 
     # Yields each joined row that relation `index` gives `left`, and the
@@ -114,7 +119,8 @@ module JedNative
         yield joined, position if shape.predicates.all? { |predicate| evaluate(predicate, joined) == true }
       end
     ensure
-      fetched&.close
+      fetched && discard(fetched)
+      candidates.close if candidates.is_a?(RowSpool)
     end
 
     def join_rows(plan, left, offset, right)
@@ -128,25 +134,23 @@ module JedNative
     # The build side of a hash join. Its buckets keep input order, and the
     # canonical bytes of a key price both sides (cost.md §3 "hash JOIN").
     class JoinTable
-      def initialize(engine, keys, offset, rows)
-        @engine, @keys, @codec = engine, keys, engine.statistics_codec
-        @buckets = {}
-        @owner = engine.query_memory_owner if engine.accounts_memory?
+      def initialize(engine, keys, offset)
+        @engine, @keys, @offset, @codec = engine, keys, offset, engine.statistics_codec
+        open
+      end
+
+      def build(rows)
         rows.each do |row|
-          key = row_key(row, CostSchedule::HASH_BUILD) { |pair| pair.right - offset }
-          next unless key
-          reserve(row, offset) if @owner
-          (@buckets[key] ||= []) << row
+          key = row_key(row, CostSchedule::HASH_BUILD) { |pair| pair.right - @offset }
+          store(key, row) if key
         end
+        self
       end
 
       # The rows whose key equals the left row's, in the order they were built.
       def probe(left)
-        key = row_key(left, CostSchedule::HASH_PROBE, &:left)
-        rows = key && @buckets[key] or return []
-        work = CostSchedule::HASH_PROBE * @engine.hash_key_blocks(key.bytesize)
-        rows.each { @engine.charge(work) }
-        rows
+        key = row_key(left, CostSchedule::HASH_PROBE, &:left) or return []
+        matches(key, CostSchedule::HASH_PROBE * @engine.hash_key_blocks(key.bytesize))
       end
 
       def close
@@ -155,9 +159,23 @@ module JedNative
 
       private
 
-      def reserve(row, offset)
-        bytes = @keys.sum(MemorySchedule::ENTRY) { |pair| LogicalMemory.value_bytes(row[pair.right - offset], pair.type) }
-        @engine.query_memory_add(@owner, bytes)
+      def open
+        @buckets = {}
+        @owner = @engine.query_memory_owner if @engine.accounts_memory?
+      end
+
+      def store(key, row)
+        if @owner
+          bytes = @keys.sum(MemorySchedule::ENTRY) { |pair| LogicalMemory.value_bytes(row[pair.right - @offset], pair.type) }
+          @engine.query_memory_add(@owner, bytes)
+        end
+        (@buckets[key] ||= []) << row
+      end
+
+      # The rows under `key`, each paid for by `work`.
+      def matches(key, work)
+        rows = @buckets[key] or return []
+        rows.each { @engine.charge(work) }
       end
 
       # nil when a part is NULL, which joins nothing.
@@ -176,6 +194,32 @@ module JedNative
           end
         end
         parts if present
+      end
+    end
+
+    # A build side whose rows may move to scratch, and with them the matches of
+    # one probe.
+    class SpilledJoinTable < JoinTable
+      def close = @entries.close
+
+      private
+
+      def open
+        @entries = SpillHashRows.new(@engine)
+      end
+
+      def store(key, row) = @entries.push(key, [key, CompositeValue.new(row)])
+
+      def matches(key, work)
+        found = RowSpool.new(@engine)
+        @entries.each(key) do |_, row|
+          @engine.charge(work)
+          found.push(row)
+        end
+        found
+      rescue StandardError
+        found&.close
+        raise
       end
     end
 
@@ -215,7 +259,7 @@ module JedNative
         profile.at_root
       end
       table&.close
-      [left_rows, *inputs].each { |rows| rows.close if rows.is_a?(RowBuffer) }
+      [left_rows, *inputs].each { |rows| rows.close if rows.respond_to?(:close) }
       true
     end
 
@@ -282,7 +326,7 @@ module JedNative
     end
 
     def base_rows(plan, index, left, filter)
-      rows = RowBuffer.new(self, mask: plan.touched[index])
+      rows = stage_rows(plan.touched[index])
       probe = plan.physical.probes[index]
       reverse = plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
       read = 0
@@ -307,7 +351,7 @@ module JedNative
           charge(CostSchedule::CTE_SCAN_ROW)
           rows << row
         end
-        rows
+        @spilling ? stage_rows(mask).take(rows) : rows
       else function_rows(plan, index, left, mask)
       end
     end
@@ -316,7 +360,13 @@ module JedNative
     # again for the columns the reader touches.
     def body_rows(relation, body, left, mask)
       result = within(body_outer(relation, left)) { nested_execution { execute_plan(body) } }
+      stage_result(result, mask)
+    end
+
+    # The rows of a finished query as a stage's rows.
+    def stage_result(result, mask)
       rows = RowBuffer.adopt(self, result.rows, result.instance_variable_get(:@native_memory_owner), mask: mask)
+      return stage_rows(mask).take(rows) if @spilling
       rows.remeasure if @query_memory
       rows
     end
@@ -343,10 +393,7 @@ module JedNative
       relation = plan.relations[index]
       scope = plan.relations.first(index).flat_map(&:columns)
       result = relation.lateral ? correlated(scope, left) { source_relation(relation.source) } : source_relation(relation.source)
-      owner = result.instance_variable_get(:@native_memory_owner)
-      rows = RowBuffer.adopt(self, result.rows, owner, mask: mask)
-      rows.remeasure if @query_memory
-      rows
+      stage_result(result, mask)
     end
   end
   Engine.include(PlanRelations)

@@ -8,6 +8,7 @@ module NativeSpillTests
   module_function
   def run
     engine = JedNative::Engine.new(work_mem: 96)
+    engine.define_singleton_method(:spill_available?) { true }
     account = JedNative::QueryMemoryAccount.new(96)
     engine.instance_variable_set(:@query_memory, account)
     input = 513.times.map { |index| [index % 17, index] }
