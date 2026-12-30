@@ -33,7 +33,8 @@ names = [%w[i32 domain], %w[jsonb enum], %w[mood enum], %w[positive domain], %w[
   opened.execute('ALTER DOMAIN i32 DROP CONSTRAINT i32_check')
   opened.execute('ALTER DOMAIN positive RENAME TO boolean')
   check(opened.query('SELECT true::boolean').rows, [[true]])
-  opened.execute('DROP TYPE text, jsonb')
+  opened.execute('DROP TYPE text')
+  opened.execute('DROP TYPE jsonb')
   opened.execute('DROP DOMAIN i32, boolean')
   check(opened.query('SELECT name FROM jed_types').rows, [['mood']])
 end

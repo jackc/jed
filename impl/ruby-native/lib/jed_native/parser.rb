@@ -1494,7 +1494,7 @@ module JedNative
       modifier = nil
       if accept('(')
         modifier = modifier_list(name)
-        semantic('42601', "#{name} takes exactly one type modifier (a length)") if modifier[:scale] && ['bpchar', 'varchar', 'character varying'].include?(name)
+        semantic('42601', "#{name} takes exactly one type modifier (a length)") if modifier[:scale] && ['text', 'bpchar', 'varchar', 'character varying'].include?(name)
       end
       # bare char / character / nchar means length 1 in every type position (bpchar.md §1)
       modifier = { precision: 1, scale: nil } if bare_char && modifier.nil?
@@ -2119,6 +2119,7 @@ module JedNative
       skip = if_exists
       targets = separated do
         name, database = %w[index view matview].include?(object) ? qualified_name : identifier
+        syntax('DROP TYPE takes one name') if object == 'type' && at?(',')
         { name: name, database: database, object: object.to_sym }
       end
       cascade = accept('cascade')

@@ -308,6 +308,7 @@ module JedNative
 
     def plan_function(source, scope, base, lateral:)
       call = source[:expr] || source[:call] || source
+      raise Error.new('42883', 'function row does not exist', position: SourcePosition.of(call), hint: ErrorPositions::FUNCTION_HINT) if call[:kind] == :row
       outer = lateral ? @engine.planning_outer + [[scope, []]] : @engine.planning_outer
       arguments, signature = @engine.planning_scope(outer: outer) do
         nodes = call[:kind] == :json_table ? [call[:context], *(call[:passing] || []).map { |binding| binding[:expr] }] : call[:args] || []
