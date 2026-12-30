@@ -155,7 +155,7 @@ module JedNative
       unless changes.empty?
         @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids, next_rowid: next_id)
         enforce_references(t, changes.select(&:first), :update)
-        @dirty = true
+        rows_changed(t)
       end
       result
     end
@@ -180,7 +180,7 @@ module JedNative
       unless changes.empty?
         @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids)
         enforce_references(t, changes, :update)
-        @dirty = true
+        rows_changed(t)
       end
       result
     end
@@ -234,7 +234,7 @@ module JedNative
         changes.each { |row, _| rows.replace(row, nil) }
         @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids)
         enforce_references(t, changes, :delete)
-        @dirty = true
+        rows_changed(t)
       end
       result
     end

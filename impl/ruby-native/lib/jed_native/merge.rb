@@ -681,7 +681,7 @@ module JedNative
         @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids, next_rowid: next_id)
         enforce_references(t, actions.select { |kind, *| kind == :delete }.map { |_, old_row, *| [old_row, nil] }, :delete)
         enforce_references(t, actions.select { |kind, *| kind == :update }.map { |_, old_row, new_row, _| [old_row, new_row] }, :update)
-        @dirty = true
+        rows_changed(t)
       end
       result
     end

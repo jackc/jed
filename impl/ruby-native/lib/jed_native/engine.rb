@@ -231,6 +231,10 @@ module JedNative
       @changed_domains |= [relation && relation[:database]]
       @redefined_domains |= [relation && relation[:database]] if schema
     end
+
+    # A statement changed at least one row of `relation`. The commit happens also when later statements
+    # undo it and leave the row store as it was, as an emptied table does (transactions.md §2.1).
+    def rows_changed(relation) = catalog_changed(relation, schema: false)
     def close = (@closed = true)
 
     def table(name)

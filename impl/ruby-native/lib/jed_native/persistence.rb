@@ -9,14 +9,16 @@ module JedNative
   module Persistence
     # A table's row store in a storage signature. Trees are immutable and an edit that changes
     # nothing returns the same root, so two stores differ exactly when their roots are different
-    # objects (change-notifications.md §2.1). No comparison reads a row, unless a state has no tree.
+    # objects, or the row id counter of a table without a primary key moved (change-notifications.md
+    # §2.1, transactions.md §2.1). No comparison reads a row, unless a state has no tree.
     class RowStore
-      attr_reader :root, :rows, :keys
+      attr_reader :root, :rows, :keys, :next_rowid
       def initialize(table)
         @rooted, @root, @rows, @keys = table.key?(:physical_tree), table[:physical_tree], table[:rows], table[:storage_keys]
+        @next_rowid = table[:next_rowid]
       end
       def rooted? = @rooted
-      def ==(other) = other.is_a?(RowStore) && (@rooted && other.rooted? ? @root.equal?(other.root) : same_rows?(other))
+      def ==(other) = other.is_a?(RowStore) && @next_rowid == other.next_rowid && (@rooted && other.rooted? ? @root.equal?(other.root) : same_rows?(other))
       def same_rows?(other) = @rows.to_a == other.rows.to_a && @keys.to_a == other.keys.to_a
     end
 
@@ -246,7 +248,7 @@ module JedNative
     end
 
     def storage_table_signature(table)
-      storage_signature_form(table.except(:rows, :storage_keys, :encoding, :signature)).merge(row_store: RowStore.new(table))
+      storage_signature_form(table.except(:rows, :storage_keys, :next_rowid, :encoding, :signature)).merge(row_store: RowStore.new(table))
     end
 
     def storage_signature_form(value)
@@ -367,6 +369,7 @@ module JedNative
       result = { name: table_name, columns: columns, rows: rows, pk_order: pk_order,
                  checks: checks.sort_by { |check| check[:name].b }, indexes: indexes.sort_by { |index| index[:name].b },
                  fks: fks.sort_by { |fk| fk[:name].b }, exclusions: exclusions.sort_by { |exclusion| exclusion[:name].b } }
+      result[:next_rowid] = table[:next_rowid] if pk_order.empty?
       result[:physical_tree] = table[:native_primary_tree] if table.key?(:native_primary_tree)
       result[:indexes].each do |index|
         metadata = table[:native_secondary_metadata]&.[](index[:name]) || table[:native_auxiliary_indexes]&.[](index[:name])

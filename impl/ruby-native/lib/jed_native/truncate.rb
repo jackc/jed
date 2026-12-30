@@ -13,7 +13,7 @@ module JedNative
         unless stored[:rows].empty?
           @tables[name] = stored.merge(rows: [], rowids: [])
           mark_statistics_stale(name)
-          @dirty = true
+          rows_changed(stored)
         end
         restart_owned_sequences(name) if statement[:restart_identity]
       end
