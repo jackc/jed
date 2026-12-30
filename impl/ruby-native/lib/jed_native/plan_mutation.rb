@@ -26,24 +26,11 @@ module JedNative
       return plan_insert(statement, table, name) if statement[:kind] == :insert
 
       scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name])
-      target = mutation_target(statement, table, scope)
-      assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
-      QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target,
-                                  detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
-    end
-
-    # Where an UPDATE or DELETE of `stored` finds its rows, without the rest of
-    # the statement's plan.
-    def plan_target(statement, stored)
-      @engine.with_planner(self) do
-        mutation_target(statement, PlanTable.new(@engine, stored, 0), @engine.send(:table_columns, stored, statement[:alias] || stored[:name]))
-      end
-    end
-
-    def mutation_target(statement, table, scope)
       filter = statement[:where] && compile_filter(statement[:where], scope)
-      read = @engine.send(:scan_column_inventory, statement, mutation: true)[table.name] || []
-      target_scan(table, filter, read)
+      read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
+      assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
+      QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
+                                  detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
     end
 
     def plan_assignments(stored, assignments, scope) = @engine.send(:resolve_assignments, stored, assignments, scope)
@@ -54,13 +41,21 @@ module JedNative
     end
 
     # How a write reads its target. A partial index may serve an unbounded scan.
-    # Execution has run the filter's key-bound sources by now: the choice reads
-    # their values, and the proof of a contradiction does not (estimator.md §9.3).
     def target_scan(table, filter, read)
-      known = filter && with_source_values(filter)
-      access = cheapest(scan_inventory(access_paths(known, table, partial_scans: true), table, known).estimates).access
       touched = Array.new(table.columns.length) { |column| read.include?(column) }
-      QueryPlan::TargetScan.new(table: table, filter: filter, access: access, touched: touched, contradiction: contradiction?(conjuncts(filter)))
+      QueryPlan::TargetScan.new(table: table, filter: filter, access: target_access(table, filter), touched: touched, contradiction: contradiction?(conjuncts(filter)))
+    end
+
+    def target_access(table, filter)
+      @engine.planning_target { cheapest(scan_inventory(access_paths(filter, table, partial_scans: true), table, filter).estimates).access }
+    end
+
+    # The target once the filter's key-bound sources have run: the choice reads
+    # their values, and the proof of a contradiction does not (estimator.md §9.3).
+    def settle_target(target)
+      known = target.filter && with_source_values(target.filter)
+      return target if known.equal?(target.filter) || target.contradiction
+      target.dup.tap { |settled| settled.access = target_access(target.table, known) }
     end
 
     # The filter with each source that has run as `= ANY` over its values.
@@ -121,13 +116,8 @@ module JedNative
     def plan_merge_loop(merge)
       table = PlanTable.new(@engine, merge[:t], 0)
       target = @engine.send(:table_columns, merge[:t], merge[:label])
-      on = compile_filter(merge[:condition], target + merge[:source_scope])
-      probe = @engine.planning_scope(outer: @engine.planning_outer + [[merge[:source_scope], []]]) do
-        compile_filter(merge[:condition], target)
-      end
-      filter = merge[:view_filter] && compile_filter(merge[:view_filter], target)
-      plan = QueryPlan::MutationPlan.new(kind: :merge, source: plan_query(merge[:query]), on: on, target: target_scan(table, probe, merge[:touched]),
-                                         unmatched: merge[:by_source] ? target_scan(table, filter, merge[:touched]) : nil)
+      plan = QueryPlan::MutationPlan.new(kind: :merge, merge: merge, source: plan_query(merge[:query]), on: merge[:on], target: target_scan(table, merge[:probe], merge[:touched]),
+                                         unmatched: merge[:by_source] ? target_scan(table, merge[:filter], merge[:touched]) : nil)
       plan.hash_keys = merge_hash_keys(plan, target.length, merge[:source_scope]) if plan.target.access.full? && !plan.target.contradiction
       plan
     end

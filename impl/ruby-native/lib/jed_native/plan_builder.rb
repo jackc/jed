@@ -368,6 +368,7 @@ module JedNative
       visible = ctes.dup
       if %i[insert update delete merge].include?(table.query[:kind])
         table.modifying = true
+        raise Error.new('0A000', 'data-modifying CTE has no RETURNING clause') if table.references.positive? && !table.query[:returning]
         table.plan = plan_statement(table.query)
         table.columns = common_columns(table, item, query_columns(table.query))
       elsif statement[:recursive] && @engine.send(:cte_reference_count, table.query, table.name).positive?
@@ -404,7 +405,7 @@ module JedNative
       body = table.query
       table.plan = plan_query(body[:left])
       anchor = query_columns(body[:left])
-      @engine.planning_scope(ctes: visible.dup) { @engine.send(:resolve_recursive_cte, @engine.send(:adopt_recursive_literals, item), anchor) }
+      table.recursion = @engine.planning_scope(ctes: visible.dup) { @engine.send(:resolve_recursive_cte, @engine.send(:adopt_recursive_literals, item), anchor) }
       seed = common_columns(table, item, anchor)
       added = @engine.send(:cte_search_cycle_columns, item, seed)
       table.columns = seed + added

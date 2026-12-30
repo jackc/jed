@@ -119,8 +119,9 @@ module JedNative
     end
 
     # `mode` is :inline or :materialize. An inline CTE's plan hangs from its
-    # reference (`expanded`); `recursive` is the plan of its recursive term.
-    CommonTable = Struct.new(:name, :query, :columns, :binding, :plan, :mode, :recursive, :modifying, :at_reference,
+    # reference (`expanded`); `recursive` is the plan of its recursive term and
+    # `recursion` what the term's rows go through (CTEs#resolve_recursive_cte).
+    CommonTable = Struct.new(:name, :query, :columns, :binding, :plan, :mode, :recursive, :recursion, :modifying, :at_reference,
                              :expanded, :hint, :references, :rows, keyword_init: true)
 
     WithPlan = Struct.new(:statement, :tables, :body, keyword_init: true) do
@@ -136,13 +137,13 @@ module JedNative
     # is the target's own scan. For MERGE that scan runs once per source row
     # (an enclosing level of its filter), unless `hash_keys` joins the whole
     # target to the source on `on`; `unmatched` is the scan NOT MATCHED BY
-    # SOURCE needs.
+    # SOURCE needs, and `merge` its resolved clauses (Merge#merge_prepare).
     #
     # `assignments` holds an UPDATE's or an ON CONFLICT DO UPDATE's writes as
     # [column, expression] and `conflict_filter` the latter's WHERE, over the
     # target row, then EXCLUDED. `returning` reads the slots of
     # `returning_scope`: the current row, then the OLD and NEW rows it names.
     MutationPlan = Struct.new(:statement, :kind, :name, :detail, :source, :defaults, :target, :on, :hash_keys, :unmatched,
-                              :assignments, :conflict_filter, :returning, :returning_scope, :returning_columns, keyword_init: true)
+                              :assignments, :conflict_filter, :returning, :returning_scope, :returning_columns, :merge, keyword_init: true)
   end
 end

@@ -126,9 +126,10 @@ module JedNative
         groups[key] = []
         runs[key] = with_fold_owner(owners && owners[key]) { aggregates.map { |aggregate| aggregate_run(aggregate, groups[key], charged: false) } }
       end
+      profile = @plan_run&.profile
+      profile&.at(:aggregate)
       open.call([]) if whole
-      start = @cost
-      visited = folded = filter_units = 0
+      visited = folded = 0
       rows.each do |row|
         if (visited % CHECKPOINT_ROWS).zero?
           guard
@@ -137,9 +138,9 @@ module JedNative
         end
         visited += 1
         if predicate
-          before = @cost
+          profile&.at(:filter)
           kept = evaluate(predicate, row) == true
-          filter_units += @cost - before
+          profile&.at(:aggregate)
           next unless kept
         end
         folded += 1
@@ -151,10 +152,14 @@ module JedNative
         @query_memory_aggregate_owner = owners[key] if owners
         takes.each { |run| run.take.call(row) }
       end
+      profile&.at(:scan)
       debit(scan_units + visited)
-      profile_checkpoint(:scan, start + scan_units + visited)
-      profile_checkpoint(:filter, start + scan_units + visited + filter_units)
+      profile&.at(:aggregate)
       debit(folded * aggregates.length)
+      if profile
+        profile.scan(0, visited, visited)
+        profile.output(:filter, folded) if predicate
+      end
       [groups, runs]
     rescue Error => error
       raise if %w[54P01 54P02 57014].include?(error.sqlstate)

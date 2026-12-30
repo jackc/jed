@@ -16,6 +16,7 @@ module JedNative
       open_fold_entry([], owners) if owners
       runs = with_fold_owner(owners && owners[[]]) { plan.aggregates.map { |call| aggregate_run(call, [], charged: false) } }
       with_fold_owner(owners && owners[[]]) { yield runs }
+      @plan_run.profile&.at(:aggregate)
       folded_groups(plan, { [] => [] }, { [] => runs }, owners)
     end
 
@@ -32,11 +33,26 @@ module JedNative
     def index_groups(plan)
       stored = plan.relations.first.stored
       access = plan.physical.accesses.first
+      @plan_run.profile&.at(:scan)
       range = index_ranges(stored, access).first
-      return fold_whole(plan) { nil } unless range
+      unless range
+        index_counts(plan, 0, 0)
+        return fold_whole(plan) { nil }
+      end
       rows = access.count_only ? counted_entries(plan, stored, access, range) : fold_entries(plan, stored, access, range)
+      profile = @plan_run.profile
+      profile&.at(:scan)
       debit(secondary_page_count(stored, access.name, range.lower, range.upper))
+      profile&.at(:aggregate)
       rows
+    end
+
+    # The entries an index fold visited. One charge covers `paid` reads and the
+    # accumulators they feed.
+    def index_counts(plan, entries, paid)
+      profile = @plan_run.profile or return
+      stream_counts(plan, entries, entries, 0)
+      profile.move(paid * plan.aggregates.length, [:scan], [:aggregate])
     end
 
     def counted_entries(plan, stored, access, range)
@@ -47,6 +63,7 @@ module JedNative
           count += 1
           runs.each { |run| run.take.call([]) }
         end
+        index_counts(plan, count, (count + INDEX_ENTRY_BLOCK - 1) / INDEX_ENTRY_BLOCK)
       end
     end
 
@@ -60,12 +77,18 @@ module JedNative
              else
                secondary_walk_entries(stored, access.name, range.lower, range.upper, reverse: false).lazy.map(&:last)
              end
+      profile = @plan_run.profile
       fold_whole(plan) do |runs|
-        rows.each_with_index do |row, index|
-          guard if (index % INDEX_ENTRY_BLOCK).zero?
+        count = 0
+        rows.each do |row|
+          guard if (count % INDEX_ENTRY_BLOCK).zero?
+          count += 1
           debit(unit)
+          profile&.at(:aggregate)
           runs.each { |run| run.take.call(row) }
+          profile&.at(:scan)
         end
+        index_counts(plan, count, count)
       end
     end
 
@@ -99,21 +122,36 @@ module JedNative
       column = elements.function.arguments.first.value[1]
       columns = touched_ordinals(plan, 0)
       range = ScanBounds::KeyBound.new
+      profile = @plan_run.profile
+      profile&.at(:scan)
       charge_primary_range(stored, range, [])
       row = Array.new(plan.input_width)
+      visited = produced = 0
       fold_whole(plan) do |runs|
         each_primary_row(stored, range, false) do |source|
           charge
           large = primary_scan_units(stored, [source], columns).sum
           charge_checked(large) unless large.zero?
-          (source[column] || []).each_slice(ELEMENT_BLOCK) do |values|
+          items = source[column] || []
+          produced += items.length
+          profile&.at(:aggregate)
+          items.each_slice(ELEMENT_BLOCK) do |values|
             charge(values.length * (CostSchedule::GENERATED_ROW + CostSchedule::NESTED_PAIR + runs.length))
             values.each do |value|
               row[elements.offset] = value
               runs.each { |run| run.take.call(row) }
             end
           end
+          next unless profile
+          visited += 1
+          profile.at(:scan)
+          profile.scan(1, items.length, items.length)
         end
+        next unless profile
+        profile.scan(0, visited, visited)
+        profile.move(produced * CostSchedule::GENERATED_ROW, [:aggregate], [:scan, 1])
+        profile.move(produced * CostSchedule::NESTED_PAIR, [:aggregate], [:join])
+        profile.output(:join, produced)
       end
     end
   end

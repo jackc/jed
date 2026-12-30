@@ -9,7 +9,12 @@ module JedNative
       return input_buffer(plan) if plan.contradiction?
       return input_buffer(plan).push([]) if plan.relations.empty?
       order = plan.physical.relation_order || plan.relations.each_index.to_a
-      inputs = plan.relations.each_index.map { |index| relation_rows(plan, index) unless read_per_row?(plan, index) }
+      profile = @plan_run.profile
+      inputs = plan.relations.each_index.map do |index|
+        next if read_per_row?(plan, index)
+        profile&.at(:scan, index)
+        relation_rows(plan, index)
+      end
       return inputs.first if plan.relations.length == 1
       rows = placed_rows(plan, order.first, inputs[order.first])
       order.drop(1).each_with_index { |index, step| rows = join_step(plan, step, index, rows, inputs[index]) }
@@ -57,6 +62,8 @@ module JedNative
     end
 
     def join_step(plan, step, index, left_rows, input)
+      profile = @plan_run.profile
+      profile&.at(:join, step)
       relation = plan.relations[index]
       shape = join_shape(plan, step, index)
       output = input_buffer(plan)
@@ -65,7 +72,7 @@ module JedNative
       matched = Array.new(input.length, false) if %i[right full].include?(shape.kind) && input
       left_rows.each do |left|
         found = false
-        each_match(plan, index, shape, left, input, table) do |joined, position|
+        each_match(plan, step, index, shape, left, input, table) do |joined, position|
           output << joined
           found = true
           matched[position] = true if matched
@@ -73,6 +80,7 @@ module JedNative
         output << join_rows(plan, left, 0, []) if emit_left && !found
       end
       input.rows.each_with_index { |right, position| output << place_row(Array.new(plan.input_width), relation.offset, right) unless matched[position] } if matched
+      profile&.output(:join, output.length, step)
       left_rows.close
       table&.close
       output
@@ -85,9 +93,14 @@ module JedNative
 
     # Yields each joined row that relation `index` gives `left`, and the
     # position of its own row among the candidates.
-    def each_match(plan, index, shape, left, input, table)
+    def each_match(plan, step, index, shape, left, input, table)
       relation = plan.relations[index]
-      fetched = relation_rows(plan, index, left: left) unless input
+      unless input
+        profile = @plan_run.profile
+        profile&.at(:scan, index)
+        fetched = relation_rows(plan, index, left: left)
+        profile&.at(:join, step)
+      end
       candidates = fetched ? fetched.rows : table ? table.probe(left) : input.rows
       ordinary = table.nil? && plan.physical.probes[index].nil?
       candidates.each_with_index do |right, position|
@@ -174,37 +187,70 @@ module JedNative
       order = plan.physical.relation_order || plan.relations.each_index.to_a
       driver, last = order.first, order.last
       probe = QueryPlanner.new(self, @params).pulls_driver?(plan)
-      inputs = plan.relations.each_index.map { |index| relation_rows(plan, index) unless read_per_row?(plan, index) || probe && index == driver }
-      shape = join_shape(plan, order.length - 2, last)
+      profile = @plan_run.profile
+      inputs = plan.relations.each_index.map do |index|
+        next if read_per_row?(plan, index) || probe && index == driver
+        profile&.at(:scan, index)
+        relation_rows(plan, index)
+      end
+      step = order.length - 2
+      shape = join_shape(plan, step, last)
       if probe
+        profile&.at(:scan, driver)
         left_rows = pulled_driver(plan, driver)
       else
         left_rows = placed_rows(plan, driver, inputs[driver])
-        order[1...-1].each_with_index { |index, step| left_rows = join_step(plan, step, index, left_rows, inputs[index]) }
+        order[1...-1].each_with_index { |index, position| left_rows = join_step(plan, position, index, left_rows, inputs[index]) }
       end
       none = plan.limit&.zero?
+      profile&.at(:join, step)
       table = join_table(shape, plan.relations[last], inputs[last]) unless none && order.length == 2
-      stream_matches(plan, last, shape, left_rows, inputs[last], table, output) unless none
+      profile&.at(probe ? :scan : :join, probe ? driver : step)
+      probes, joined, passed = none ? [0, 0, 0] : stream_matches(plan, step, last, shape, left_rows, inputs[last], table, output, probe && driver)
+      if profile
+        profile.scan(driver, probes, probes) if probe
+        profile.output(:join, joined, step)
+        profile.probed(step, probes, !table.nil?) if shape.hash_keys
+        profile.output(:filter, passed) if plan.residual_filter
+        profile.at_root
+      end
       table&.close
       [left_rows, *inputs].each { |rows| rows.close if rows.is_a?(RowBuffer) }
       true
     end
 
-    def stream_matches(plan, index, shape, left_rows, input, table, output)
+    # Answers how many left rows it read, joined and kept. `pulled` is the
+    # relation the left rows are being read from, if that is still going on.
+    def stream_matches(plan, step, index, shape, left_rows, input, table, output, pulled)
       filter = plan.residual_filter
+      profile = @plan_run.profile
       skip, taken = plan.offset || 0, 0
+      probes = joined_rows = passed = 0
       left_rows.each do |left|
-        each_match(plan, index, shape, left, input, table) do |joined, _|
-          next if filter && evaluate(filter, joined) != true
+        probes += 1
+        profile&.at(:join, step)
+        each_match(plan, step, index, shape, left, input, table) do |joined, _|
+          joined_rows += 1
+          if filter
+            profile&.at(:filter)
+            kept = evaluate(filter, joined) == true
+            profile&.at(:join, step)
+            next unless kept
+          end
+          passed += 1
           if skip.positive?
             skip -= 1
             next
           end
+          profile&.at_root
           output.project(joined)
+          profile&.at(:join, step)
           taken += 1
-          return if taken == plan.limit
+          return [probes, joined_rows, passed] if taken == plan.limit
         end
+        profile&.at(:scan, pulled) if pulled
       end
+      [probes, joined_rows, passed]
     end
 
     # The driver of a join that finds each inner row by its whole primary key.
@@ -229,7 +275,9 @@ module JedNative
       filter = block_facts(plan).filters[index]
       return base_rows(plan, index, left, filter) if relation.base?
       rows = computed_rows(plan, index, left)
+      read = rows.length
       rows.keep { |row| evaluate(filter, row) == true } if filter
+      @plan_run.profile&.scan(index, read, rows.length)
       rows
     end
 
@@ -237,9 +285,12 @@ module JedNative
       rows = RowBuffer.new(self, mask: plan.touched[index])
       probe = plan.physical.probes[index]
       reverse = plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
+      read = 0
       each_base_row(plan, index, left: probe && left, filtered: !filter.nil?, eager: true, reverse: reverse) do |row|
+        read += 1
         rows << row if filter.nil? || evaluate(filter, row) == true
       end
+      @plan_run.profile&.scan(index, read, rows.length)
       rows
     end
 

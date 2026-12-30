@@ -6,6 +6,7 @@ module JedNative
   # keys and then its results to the row it reads.
   module PlanGroups
     def grouped_rows(plan, input, columnar: false)
+      @plan_run.profile&.at(:aggregate)
       input.extend_rows { |row| plan.group_expressions.map { |expression| evaluate(expression, row) } } unless plan.group_expressions.empty?
       output = RowBuffer.new(self)
       folded = []
@@ -114,16 +115,15 @@ module JedNative
       end
       limited = limited_columnar_groups(plan, whole) if cost_limited?
       return limited if limited
-      rows = []
-      filter = plan.residual_filter
-      each_base_row(plan, 0, filtered: !filter.nil?, eager: true) { |row| rows << row if filter.nil? || evaluate(filter, row) == true }
-      grouped_rows(plan, RowBuffer.adopt(self, rows, nil), columnar: true)
+      grouped_rows(plan, RowBuffer.adopt(self, scanned_rows(plan, plan.residual_filter), nil), columnar: true)
     end
 
     def limited_columnar_groups(plan, whole)
       filter = plan.residual_filter
       return if [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
       attempt = meter_mark
+      profile = @plan_run.profile
+      recorded = profile&.snapshot
       stored = plan.relations.first.stored
       width = plan.input_width
       keys = whole ? AggregateExecution::EMPTY_GROUP_KEYS : lambda do |row, _|
@@ -134,11 +134,15 @@ module JedNative
       rows = Enumerator.new { |output| ranges.each { |range| each_primary_row(stored, range, false) { |row| output << row } } }
       owners = {} if @query_memory
       groups, runs = fold_lane(rows, filter, keys, plan.aggregates, scan_units: units, whole: whole, owners: owners)
-      return unless groups
+      unless groups
+        profile&.restore(recorded)
+        return
+      end
       folded_groups(plan, groups, runs, owners)
     rescue Error => error
       raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
       meter_rewind(attempt)
+      profile&.restore(recorded)
       nil
     end
 

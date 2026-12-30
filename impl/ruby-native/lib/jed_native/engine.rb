@@ -106,19 +106,20 @@ module JedNative
       end
     end
 
+    # A write whose WITH runs first.
+    def with_mutation(stmt)
+      previous_ctes = @ctes
+      @ctes = @ctes.dup
+      materialize_ctes(stmt)
+      result = nested_execution { dispatch(stmt.reject { |key, _| key == :with }) }
+      guard_statement_total
+      result
+    ensure
+      @ctes = previous_ctes
+    end
+
     def dispatch(stmt)
-      if stmt[:with] && %i[insert update delete merge].include?(stmt[:kind])
-        previous_ctes = @ctes
-        begin
-          @ctes = @ctes.dup
-          materialize_ctes(stmt)
-          result = nested_execution { dispatch(stmt.reject { |key, _| key == :with }) }
-          guard_statement_total
-          return result
-        ensure
-          @ctes = previous_ctes
-        end
-      end
+      return with_mutation(stmt) if stmt[:with] && %i[insert update delete merge].include?(stmt[:kind])
       case stmt[:kind]
       when :select, :values, :set_operation, :setop, :with
         QueryPlanner.new(self, @params).plan(stmt) if stmt[:plan_request]

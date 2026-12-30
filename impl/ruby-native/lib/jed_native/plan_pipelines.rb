@@ -9,10 +9,11 @@ module JedNative
     # block was planned in.
     class PipelineStage
       attr_reader :plan, :outer
-      attr_accessor :skip, :left
+      attr_accessor :skip, :left, :read, :passed, :produced
 
       def initialize(plan, outer)
         @plan, @outer = plan, outer
+        @read = @passed = @produced = 0
         @skip = plan.offset || 0
         @left = plan.limit
       end
@@ -26,6 +27,7 @@ module JedNative
           return false
         end
         @left -= 1 if @left
+        @produced += 1
         true
       end
     end
@@ -37,7 +39,15 @@ module JedNative
       return if plan.aggregate || plan.limit.nil? || !plan.order.empty?
       pipeline = open_pipeline(plan) or return
       consumer = pipeline.stages.last
-      each_pipeline_row(pipeline) { |row| output.project(row) if consumer.take? } if pipeline.ranges
+      profile = @plan_run.profile
+      if pipeline.ranges
+        each_pipeline_row(pipeline) do |row|
+          next unless consumer.take?
+          profile&.at_root
+          output.project(row)
+        end
+      end
+      profile_pipeline(pipeline) if profile
       true
     end
 
@@ -59,8 +69,13 @@ module JedNative
       return unless pipeline_base?(base)
       access = base.physical.accesses.first || PlanAccess::FULL
       return Pipeline.new(stages) if !plan.aggregate && plan.limit.zero?
-      stages.drop(1).each { |stage| within(stage.outer) { block_facts(stage.plan); run_block_sources(stage.plan) } }
+      profile = @plan_run.profile
+      stages.drop(1).each do |stage|
+        profile&.focus(stage.plan)
+        within(stage.outer) { block_facts(stage.plan); run_block_sources(stage.plan) }
+      end
       stored = base.relations.first.stored
+      profile&.at(:scan)
       ranges = within(stages.last.outer) { primary_ranges(stored, access) }
       ranges.each { |range| charge_primary_range(stored, range, touched_ordinals(base, 0)) }
       Pipeline.new(stages.reverse, ranges)
@@ -104,18 +119,34 @@ module JedNative
       expression_nodes(expression).any? { |node| %i[host_call host_cast].include?(node.kind) }
     end
 
+    # Reports each block of a finished pipeline as if it had run alone.
+    def profile_pipeline(pipeline)
+      profile = @plan_run.profile
+      pipeline.stages.each_with_index do |stage, position|
+        profile.focus(stage.plan)
+        profile.nest(pipeline.stages[position - 1].plan, stage.plan) if position.positive?
+        profile.scan(0, stage.read, stage.read)
+        profile.output(:filter, stage.passed) if stage.plan.residual_filter
+        profile.output(:limit, stage.produced) if (stage.plan.limit || stage.plan.offset) && position < pipeline.stages.length - 1
+      end
+    end
+
     # Yields the consumer's rows that pass its WHERE.
     def each_pipeline_row(pipeline)
       stages = pipeline.stages
       base = stages.first.plan
       return if stages.any?(&:full?)
       stored = base.relations.first.stored
+      profile = @plan_run.profile
       pipeline.ranges.each do |range|
         each_primary_row(stored, range, base.physical.reverse?) do |row|
           charge
           row = pipeline_row(stages, row)
           yield row if row
           return if stages.any?(&:full?)
+          next unless profile
+          profile.focus(base)
+          profile.at(:scan)
         end
       end
     end
@@ -123,11 +154,17 @@ module JedNative
     # The base row as the consumer reads it, or nil when a block drops it.
     def pipeline_row(stages, row)
       last = stages.length - 1
+      profile = @plan_run.profile
       stages.each_with_index do |stage, position|
         plan = stage.plan
         row = within(stage.outer) do
           filter = plan.residual_filter
+          stage.read += 1
+          profile&.focus(plan)
+          profile&.at(:filter) if filter
           next if filter && evaluate(filter, row) != true
+          stage.passed += 1
+          profile&.at_root
           next row if position == last
           next unless stage.take?
           charge
@@ -152,6 +189,7 @@ module JedNative
       end
       open.call([]) if whole
       each_pipeline_row(pipeline) do |row|
+        @plan_run.profile&.at(:aggregate)
         guard
         key = []
         unless whole
@@ -162,6 +200,7 @@ module JedNative
         takes = runs[key] || open.call(key)
         with_fold_owner(owners && owners[key]) { takes.each { |run| run.take.call(row) } }
       end
+      profile_pipeline(pipeline) if @plan_run.profile
       folded_groups(plan, groups, runs, owners)
     end
 

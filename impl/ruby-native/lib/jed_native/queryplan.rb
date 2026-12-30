@@ -130,58 +130,64 @@ module JedNative
         @params = binding.bind(@params)
       end
       @native_binding_types, @native_binding_active = binding.types, true
-      @explain_options = statement
-      @explain_plans = {}
-      return explain_result(statement, planned_rows(statement, inner)) unless statement[:analyze]
-      before_cost, before_lifetime = @cost, @session_cost.total
-      root = build_query_plan(inner)
-      # Compilation is unmetered metadata work, including static validation.
-      @cost, @session_cost.total = before_cost, before_lifetime
-      analyzed = nil
-      if statement[:analyze]
-        @explain_runtime_plans = @explain_plans
-        start = @cost
-        @explain_profile_frames = [{ start: start, nodes: plan_nodes(root), plan: root }]
-        result = dispatch(inner)
-        @explain_profile_frames.pop
-        total = @cost - start
-        root.actual = total
-        count = result.rows.empty? ? result.rows_affected.to_i : result.rows.length
-        count ||= 0
-        analyzed = plan_node('Analyze', "cost=#{total} rows=#{count}", root.rows, root.cost, [root], :analyze)
-        analyzed.actual = total
-        analyzed.lane = root.lane
-        @cost = before_cost
-      end
-      adopt_plan_estimates(root, inner, statement)
-      analyzed.rows, analyzed.cost = root.rows, root.cost if analyzed
-      rows = []
-      render_plan(analyzed || root, 0, rows, statement)
-      explain_result(statement, rows)
-    ensure
-      @native_binding_types, @native_binding_active = old_types, old_active
-      @explain_options = @explain_plans = @explain_runtime_plans = @explain_profile_frames = nil
-    end
-
-    def planned_rows(statement, inner)
       planner = QueryPlanner.new(self, @params)
       plan, lines = planner.explain(inner, verbose: !!statement[:verbose])
       lane = planner.lane(inner, plan)
-      lines.map do |line|
-        row = [line.depth, line.node, line.detail]
-        row << line.estimate.rows << line.estimate.cost if statement[:costs]
-        row << lane if statement[:lane]
-        row
-      end
+      root = analyze_plan(inner, plan, lines) if statement[:analyze]
+      explain_result(statement, lines, lane, root)
+    ensure
+      @native_binding_types, @native_binding_active = old_types, old_active
     end
 
-    # The selected plan's estimates, when execution ran that plan.
-    def adopt_plan_estimates(root, inner, statement)
-      _, lines = QueryPlanner.new(self, @params).explain(inner, verbose: !!statement[:verbose])
-      ran = plan_nodes(root)
-      return unless ran.length == lines.length && ran.zip(lines).all? { |node, line| node.label == line.node && [node.detail, '-'].include?(line.detail) }
+    # Runs the statement of a rendered plan and measures the plan's lines with
+    # it. Answers the measurement of the row above them.
+    def analyze_plan(statement, plan, lines)
+      before = @cost
+      lifetime = @session_cost.total
+      profile = PlanProfile.new { @session_cost.total }
+      result = analyzed(plan, profile) { dispatch(statement) }
+      total = @session_cost.total - lifetime
+      # What the statement did not pay itself is EXPLAIN's own cost.
+      @cost = before
+      rows = result.rows.empty? ? result.rows_affected.to_i : result.rows.length
+      profile.measure(lines, total, rows).each_with_index { |measured, index| lines[index].measured = measured }
+      PlanProfile::Measurement.new(total, rows, rows, -1, 1, -1, -1)
+    end
 
-      ran.zip(lines) { |node, line| node.rows, node.cost = line.estimate.rows, line.estimate.cost }
+    def explain_result(statement, lines, lane, analyzed)
+      # Rendering is already complete. Its outcome meter records rows without
+      # another execution checkpoint; a ceiling is checked when work starts.
+      count = lines.length + (analyzed ? 1 : 0)
+      @cost = [MAX_ESTIMATE, @cost + count].min
+      @session_cost.total = [MAX_ESTIMATE, @session_cost.total + count].min
+      columns, types = explain_columns(statement)
+      rows = lines.map { |line| explain_row(statement, line.depth + (analyzed ? 1 : 0), line.node, line.detail, line.estimate, line.measured, lane) }
+      rows.unshift(explain_row(statement, 0, 'Analyze', "cost=#{analyzed.cost} rows=#{analyzed.actual_rows}", lines.first.estimate, analyzed, lane)) if analyzed
+      Result.new(columns: columns, column_types: types, rows: rows)
+    end
+
+    VERBOSE_COUNTS = %w[actual_rows input_rows rows_removed loops hash_build_rows hash_probe_rows].freeze
+
+    def explain_columns(options)
+      columns, types = %w[depth node detail], %w[i32 text text]
+      counts = []
+      counts.concat(%w[est_rows est_cost]) if options[:costs]
+      counts << 'actual_cost' if options[:analyze]
+      counts.concat(VERBOSE_COUNTS) if options[:analyze] && options[:verbose]
+      columns += counts
+      types += ['i64'] * counts.length
+      options[:lane] ? [columns << 'lane', types << 'text'] : [columns, types]
+    end
+
+    def explain_row(options, depth, node, detail, estimate, measured, lane)
+      row = [depth, node, detail]
+      row.push(estimate.rows, estimate.cost) if options[:costs]
+      if options[:analyze]
+        row << measured.cost
+        row.concat(measured.to_a.drop(1)) if options[:verbose]
+      end
+      row << lane if options[:lane]
+      row
     end
 
     def plan_node_tree(lines)
@@ -193,27 +199,6 @@ module JedNative
         open << node
       end
       open.first
-    end
-
-    def explain_result(statement, rows)
-      # Rendering is already complete. Its outcome meter records rows without
-      # another execution checkpoint; a ceiling is checked when work starts.
-      @cost = [MAX_ESTIMATE, @cost + rows.length].min
-      @session_cost.total = [MAX_ESTIMATE, @session_cost.total + rows.length].min
-      columns, types = %w[depth node detail], %w[i32 text text]
-      if statement[:costs]
-        columns += %w[est_rows est_cost]
-        types += %w[i64 i64]
-      end
-      if statement[:analyze]
-        columns << 'actual_cost'
-        types << 'i64'
-      end
-      if statement[:lane]
-        columns << 'lane'
-        types << 'text'
-      end
-      Result.new(columns: columns, column_types: types, rows: rows)
     end
 
     def plan_node(label, detail, rows, cost, children = [], phase = nil)

@@ -146,6 +146,13 @@ module JedNative
              else raise Error.new('42601', 'unknown set operation')
              end
       end
+      if @executing_set && (profile = @plan_run.profile)
+        profile.output(:combine, rows.length)
+        unless (stmt[:order_by] || []).empty?
+          profile.output(:sort, rows.length)
+          profile.at(:sort)
+        end
+      end
       relation = Relation.new(columns: columns, rows: rows)
       query_memory_attach(relation, memory_owner) if @query_memory
       apply_query_tail(stmt, relation, set_operation: true)

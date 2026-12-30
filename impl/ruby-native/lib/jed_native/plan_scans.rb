@@ -14,10 +14,24 @@ module JedNative
     # says that a predicate follows, whose first operand tests the ceiling. An
     # `eager` read pays every fetch of a key set before it visits a row.
     def each_base_row(plan, index, left: nil, filtered: false, eager: false, reverse: false, &block)
-      relation = plan.relations[index]
-      stored = relation.stored
       access = plan.physical.probes[index] || plan.physical.accesses[index] || PlanAccess::FULL
-      columns = touched_ordinals(plan, index)
+      each_access_row(plan.relations[index].stored, access, plan.touched[index], left: left, filtered: filtered, eager: eager, reverse: reverse, &block)
+    end
+
+    # The rows of a write's target, whole, with every page and fetch paid before
+    # the first is visited.
+    def each_target_row(stored, target, &block)
+      return if target.contradiction
+      if %i[secondary secondary_interval].include?(target.access.kind)
+        each_fetched_row(stored, target.access, index_ranges(stored, target.access), flagged_columns(target.touched), row_read(!target.filter.nil?), &block)
+      else
+        each_access_row(stored, target.access, target.touched, filtered: !target.filter.nil?, eager: true, &block)
+      end
+    end
+
+    # The rows of one table by an access. `touched` flags the columns read.
+    def each_access_row(stored, access, touched, left: nil, filtered: false, eager: false, reverse: false, &block)
+      columns = flagged_columns(touched)
       read = row_read(filtered)
       case access.kind
       when :full, :primary, :primary_interval
@@ -30,9 +44,9 @@ module JedNative
         end
       when :secondary, :secondary_interval
         if access.endpoint
-          each_endpoint_row(plan, index, access, left) { |row| read.call; block.call(row) }
+          each_endpoint_row(stored, access, touched, left) { |row| read.call; block.call(row) }
         else
-          each_index_row(plan, index, access, left, columns, filtered: filtered, eager: eager && access.interval_set?, reverse: reverse, &block)
+          each_index_row(stored, access, touched, left, columns, filtered: filtered, eager: eager && access.interval_set?, reverse: reverse, &block)
         end
       else
         each_opclass_row(stored, access, left, columns, eager: eager, reverse: reverse) { |row| read.call; block.call(row) }
@@ -42,10 +56,8 @@ module JedNative
     def row_read(filtered) = filtered ? method(:charge_checked) : method(:charge)
 
     # The columns of base relation `index` its plan reads.
-    def touched_ordinals(plan, index)
-      flags = plan.touched[index]
-      flags.each_index.select { |column| flags[column] }
-    end
+    def touched_ordinals(plan, index) = flagged_columns(plan.touched[index])
+    def flagged_columns(flags) = flags.each_index.select { |column| flags[column] }
 
     def charge_primary_range(stored, range, columns)
       debit(primary_range_units(stored, range, columns))
@@ -81,28 +93,18 @@ module JedNative
       (stored.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH + primary_scan_units(stored, [row], columns).sum
     end
 
-    def each_index_row(plan, index, access, left, columns, filtered:, eager:, reverse:)
-      stored = plan.relations[index].stored
+    def each_index_row(stored, access, touched, left, columns, filtered:, eager:, reverse:, &block)
       ranges = index_ranges(stored, access, left)
       ranges = ranges.reverse if reverse
-      cover = covering_parts(stored, access.name, plan.touched[index]) unless access.interval_set?
-      if eager
-        found = ranges.map do |range|
-          debit(secondary_page_count(stored, access.name, range.lower, range.upper))
-          secondary_walk_entries(stored, access.name, range.lower, range.upper, reverse: reverse).map(&:last)
-        end.flatten(1)
-        debit(found.sum { |row| point_fetch_units(stored, row, columns) })
-        read = row_read(filtered)
-        found.each { |row| read.call; yield row }
-        return
-      end
+      cover = covering_parts(stored, access.name, touched) unless access.interval_set?
+      return each_fetched_row(stored, access, ranges, columns, row_read(filtered), reverse: reverse, &block) if eager
       ranges.each do |range|
         debit(secondary_page_count(stored, access.name, range.lower, range.upper))
         if cover
           each_index_key(stored, access.name, range, reverse) do |key|
             charge(CostSchedule::INDEX_COVER + 1)
             guard if filtered
-            yield covered_row(key, cover, plan.touched[index].length)
+            yield covered_row(key, cover, touched.length)
           end
         else
           secondary_walk_entries(stored, access.name, range.lower, range.upper, reverse: reverse).each do |_, row|
@@ -114,21 +116,30 @@ module JedNative
       end
     end
 
+    # Finds every entry of the ranges, then pays for all their rows at once.
+    def each_fetched_row(stored, access, ranges, columns, read, reverse: false)
+      found = ranges.map do |range|
+        debit(secondary_page_count(stored, access.name, range.lower, range.upper))
+        secondary_walk_entries(stored, access.name, range.lower, range.upper, reverse: reverse).map(&:last)
+      end.flatten(1)
+      debit(found.sum { |row| point_fetch_units(stored, row, columns) })
+      found.each { |row| read.call; yield row }
+    end
+
     # The whole of an ordered index in its order, or against it by tie group.
     def each_ordered_index_row(plan, order, filtered:, &block)
       access = PlanAccess.new(:secondary, name: order.name)
-      each_index_row(plan, 0, access, nil, touched_ordinals(plan, 0), filtered: filtered, eager: false, reverse: order.reverse, &block)
+      each_index_row(plan.relations.first.stored, access, plan.touched.first, nil, touched_ordinals(plan, 0), filtered: filtered, eager: false, reverse: order.reverse, &block)
     end
 
     # MIN or MAX from one end of an index range: a single descent.
-    def each_endpoint_row(plan, index, access, left)
-      stored = plan.relations[index].stored
+    def each_endpoint_row(stored, access, touched, left)
       range = index_ranges(stored, access, left).first or return
       metadata = stored[:native_secondary_metadata][access.name]
       debit(metadata[:height] * CostSchedule::PAGE_READ)
       key = each_index_key(stored, access.name, range, access.endpoint == :reverse, ties: false).first or return
       debit(CostSchedule::INDEX_COVER)
-      yield covered_row(key, covering_parts(stored, access.name, plan.touched[index], primary: false), plan.touched[index].length)
+      yield covered_row(key, covering_parts(stored, access.name, touched, primary: false), touched.length)
     end
 
     # The keys of an index range in order. A backward walk keeps the entries

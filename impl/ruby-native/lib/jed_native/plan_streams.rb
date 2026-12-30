@@ -16,26 +16,42 @@ module JedNative
       filter = plan.residual_filter
       covered = covered_gin_rows?(plan)
       filter = nil if covered
+      profile = @plan_run.profile
+      profile&.at(:scan)
       if plan.limit&.zero?
         open_stream(plan)
+        stream_counts(plan, 0, 0, 0) if profile
         return true
       end
       source = Enumerator.new { |rows| each_stream_row(plan, filtered: !filter.nil?, covered: covered) { |row| rows << row } }
       seen = StreamedDistinct.new(self, plan) if plan.distinct
       run = PlanExecution::DistinctRun.new(self, plan) if plan.distinct_on
       skip = plan.offset || 0
-      taken = 0
+      read = kept = unique = taken = 0
       limit = plan.limit
       remaining = limit && -> { skip + limit - taken }
       host_batch_rows(source, [filter, *plan.projections], pulled: true, remaining: remaining).each do |row|
-        next if filter && evaluate(filter, row) != true
+        read += 1
+        if filter
+          profile&.at(:filter)
+          accepted = evaluate(filter, row) == true
+          profile&.at(:scan)
+          next unless accepted
+        end
+        kept += 1
         next if run && !run.first?(row)
-        values = nil
-        next if seen && !(values = seen.admit(row))
+        if seen
+          profile&.at(:distinct)
+          values = seen.admit(row)
+          profile&.at(:scan)
+          next unless values
+        end
+        unique += 1
         if skip.positive?
           skip -= 1
           next
         end
+        profile&.at_root
         if seen
           charge
           output.emit(values)
@@ -44,10 +60,22 @@ module JedNative
         end
         taken += 1
         break if taken == limit
+        profile&.at(:scan)
       end
+      stream_counts(plan, read, kept, unique) if profile
       true
     ensure
       seen&.close
+    end
+
+    # What a stream read from its one relation, kept by WHERE and found to be the
+    # first of its DISTINCT key.
+    def stream_counts(plan, read, kept, unique)
+      profile = @plan_run.profile
+      profile.scan(0, read, read)
+      profile.output(:filter, kept) if plan.residual_filter
+      profile.output(:distinct, unique) if plan.distinct
+      profile.output(:distinct_on, unique) if plan.distinct_on
     end
 
     def each_stream_row(plan, filtered:, covered:, &block)
@@ -91,8 +119,8 @@ module JedNative
 
     def project_columns(plan, output)
       filter = plan.residual_filter
-      rows = []
-      each_base_row(plan, 0, filtered: !filter.nil?, eager: true) { |row| rows << row if filter.nil? || evaluate(filter, row) == true }
+      rows = scanned_rows(plan, filter)
+      @plan_run.profile&.at_root
       if @query_memory
         gathered = query_memory_owner
         columns = plan.projections.map(&:value).uniq
@@ -101,6 +129,21 @@ module JedNative
       rows.each { |row| output.project(row) }
       query_memory_release(gathered) if gathered
       true
+    end
+
+    # The rows of a block's one base relation that pass its WHERE, unreserved.
+    def scanned_rows(plan, filter)
+      profile = @plan_run.profile
+      profile&.at(:scan)
+      read, rows = 0, []
+      each_base_row(plan, 0, filtered: !filter.nil?, eager: true) do |row|
+        read += 1
+        profile&.at(:filter) if filter
+        rows << row if filter.nil? || evaluate(filter, row) == true
+        profile&.at(:scan) if filter
+      end
+      stream_counts(plan, read, rows.length, 0) if profile
+      rows
     end
 
     def covered_gin_rows?(plan)
@@ -144,25 +187,36 @@ module JedNative
     end
 
     def stream_windows(plan, output)
+      profile = @plan_run.profile
+      profile&.at(:scan)
       stored = plan.relations.first.stored
       filter = plan.residual_filter
       ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
       ranges.each { |range| charge_primary_range(stored, range, touched_ordinals(plan, 0)) }
-      rows = input_buffer(plan)
+      read, rows = 0, input_buffer(plan)
       last = (plan.offset || 0) + plan.limit
       unless plan.limit.zero?
         catch(rows) do
           ranges.each do |range|
             each_primary_row(stored, range, plan.physical.reverse?) do |row|
               filter ? charge_checked : charge
-              next if filter && evaluate(filter, row) != true
+              read += 1
+              if filter
+                profile&.at(:filter)
+                accepted = evaluate(filter, row) == true
+                profile&.at(:scan)
+                next unless accepted
+              end
               rows << row
               throw(rows) if rows.length == last
             end
           end
         end
       end
+      stream_counts(plan, read, rows.length, 0) if profile
+      profile&.at(:window)
       append_windows(plan, rows)
+      profile&.at_root
       emit_rows(plan, rows.rows, output)
       true
     end
@@ -176,6 +230,9 @@ module JedNative
     end
 
     def stream_sort(plan, output)
+      profile = @plan_run.profile
+      profile&.at(:scan)
+      read = kept = 0
       stored = plan.relations.first.stored
       filter = plan.residual_filter
       facts = block_facts(plan)
@@ -191,13 +248,24 @@ module JedNative
         each_primary_row(stored, range, false) do |row|
           filter ? charge_checked : charge
           debit(primary_scan_units(stored, [row], columns).sum) if counted
-          next if filter && evaluate(filter, row) != true
+          read += 1
+          if filter
+            profile&.at(:filter)
+            accepted = evaluate(filter, row) == true
+            profile&.at(:scan)
+            next unless accepted
+          end
+          kept += 1
+          profile&.at(:sort)
           debit(units)
           keys = sort_keys(plan, facts, row)
           charge_sort_keys(keys)
           sorter.push(row, keys)
+          profile&.at(:scan)
         end
       end
+      stream_counts(plan, read, kept, 0) if profile
+      profile&.at_root
       rows = labels ? sorter.labeled_rows(keep) : sorter.rows
       rows = rows.drop(plan.offset) if plan.offset&.positive?
       rows = rows.first(plan.limit) if plan.limit

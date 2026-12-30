@@ -8,8 +8,9 @@ module JedNative
     # What one statement's plans share while they run: the rows of common
     # tables and the enclosing rows their WITH ran under, by CommonTable; the
     # EXISTS probes of the blocks being run, by expression; and the profile
-    # EXPLAIN ANALYZE reads.
-    PlanRun = Struct.new(:common, :frames, :existence, :profile)
+    # EXPLAIN ANALYZE reads. `pending` is the plan of the statement about to be
+    # dispatched, `write` that of the write being run.
+    PlanRun = Struct.new(:common, :frames, :existence, :profile, :pending, :write)
 
     # What execution derives from a SelectPlan once.
     BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, keyword_init: true)
@@ -24,25 +25,111 @@ module JedNative
     def accounts_memory? = !@query_memory.nil?
 
     def select(statement)
+      if (plan = @plan_run&.pending)
+        @plan_run.pending = nil
+        adopt_source_literals(plan, statement) if @plan_run.write
+        return with_read_tables { execute_plan(plan) }
+      end
       return super unless plan_driven?(statement)
       plan = execution_plan(statement)
       return super unless executable_plan?(plan)
-      run_plan(plan, root: root_output?)
+      with_read_tables { run_plan(plan, root: root_output?) }
+    end
+
+    # An INSERT reads the bare string literals of its source as values of the
+    # columns they are written to.
+    def adopt_source_literals(plan, statement)
+      plan = plan.body while plan.is_a?(QueryPlan::WithPlan)
+      return unless plan.is_a?(QueryPlan::SelectPlan) && statement[:columns]&.length == plan.projections.length
+      statement[:columns].zip(plan.statement[:columns]).each_with_index do |(item, planned), index|
+        next if item.equal?(planned) || item[:expr][:kind] != :literal
+        plan.projections[index] = compile(item[:expr], [])
+        plan.columns[index] = plan.columns[index].merge(type: item[:expr][:type])
+      end
+    end
+
+    # The parts of a writing WITH all read the tables as they were before it.
+    def with_read_tables
+      return yield unless @cte_read_tables
+      working, @tables = @tables, @cte_read_tables
+      begin
+        yield
+      ensure
+        @tables = working
+      end
+    end
+
+    def insert(statement) = @plan_run&.pending.is_a?(QueryPlan::MutationPlan) ? run_write { super } : super
+    def update(statement) = plan_write(statement) { super }
+    def delete(statement) = plan_write(statement) { super }
+
+    def plan_write(statement, &)
+      return run_write(&) if @plan_run&.pending.is_a?(QueryPlan::MutationPlan)
+      enclosing, plan = @plan_run, execution_plan(statement)
+      begin
+        @plan_run = new_plan_run(nil)
+        @plan_run.pending = plan
+        run_write(&)
+      ensure
+        @plan_run = enclosing
+      end
+    end
+
+    # Runs a write whose plan is chosen. Its source, which it reads before any
+    # other query, runs from that plan too.
+    def run_write
+      plan = @plan_run.pending
+      enclosing, before = @plan_run.write, @session_cost.total
+      @plan_run.write = plan
+      @plan_run.pending = (plan.source unless plan.source&.statement.equal?(plan.statement))
+      result = yield
+      @plan_run.profile&.record(plan, :mutation, @session_cost.total - before)
+      result
+    ensure
+      @plan_run.write, @plan_run.pending = enclosing, nil if plan
+    end
+
+    def with_mutation(statement)
+      return execute_pending(statement) if @plan_run&.pending
+      return super if @query_planner || !@outer.empty? || !@ctes.empty?
+      plan = execution_plan(statement)
+      return super unless executable_plan?(plan)
+      analyzed(plan, nil) { execute_pending(statement) }
+    end
+
+    def execute_pending(_statement)
+      plan, @plan_run.pending = @plan_run.pending, nil
+      execute_plan(plan)
+    end
+
+    # Runs a statement whose plan is chosen.
+    def analyzed(plan, profile)
+      raise Error.new('0A000', 'EXPLAIN ANALYZE of this plan is not supported') unless executable_plan?(plan)
+      enclosing = @plan_run
+      @plan_run = new_plan_run(profile)
+      @plan_run.pending = plan
+      yield
+    ensure
+      @plan_run = enclosing
+    end
+
+    def new_plan_run(profile)
+      PlanRun.new({}.compare_by_identity, {}.compare_by_identity, {}.compare_by_identity, profile)
     end
 
     # Runs a statement's plan. The rows of a root plan go to the host as they
     # are produced; any other plan's are collected.
     def run_plan(plan, root: false, profile: nil)
       enclosing = @plan_run
-      @plan_run = PlanRun.new({}.compare_by_identity, {}.compare_by_identity, {}.compare_by_identity, profile)
+      @plan_run = new_plan_run(profile)
       execute_plan(plan, root: root)
     ensure
       @plan_run = enclosing
     end
 
     def plan_driven?(statement)
-      return false if @query_planner || @explain_runtime_plans || @explain_profile_frames || @native_plans_disabled
-      return false unless @outer.empty? && @ctes.empty? && @cte_read_tables.nil?
+      return false if @query_planner || @native_plans_disabled || !@outer.empty? || !@ctes.empty?
+      return false if @cte_read_tables && (@cte_mutation || statement[:with].to_a.empty?)
       !(statement[:kind] == :select && cacheable_select?(statement) && !indexed_source?(statement))
     end
 
@@ -77,9 +164,26 @@ module JedNative
       left.length == right.length && left.all? { |name, object| object.equal?(right[name]) }
     end
 
+    # Runs one plan, under the profile only the first time.
+    def execute_plan(plan, root: false)
+      profile = @plan_run.profile or return execute_in_scope(plan, root)
+      return unprofiled { execute_in_scope(plan, root) } unless profile.enter(plan)
+      relation = execute_in_scope(plan, root)
+      profile.leave(relation.rows.length)
+      relation
+    end
+
+    # Runs work whose steps EXPLAIN does not show.
+    def unprofiled
+      profile, @plan_run.profile = @plan_run.profile, nil
+      yield
+    ensure
+      @plan_run.profile = profile
+    end
+
     # Runs one plan in a memory scope of its own. What it returns stays
     # reserved, by the scope around it; everything else is released.
-    def execute_plan(plan, root: false)
+    def execute_in_scope(plan, root)
       if @query_memory
         context = { statement: plan.statement, depth: @query_memory_contexts.length, owners: [] }
         @query_memory_contexts << context
@@ -145,18 +249,78 @@ module JedNative
     end
 
     def execute_with(plan)
+      names = @ctes
+      @ctes = names.dup if (writes = plan.body.is_a?(QueryPlan::MutationPlan) || plan.tables.any?(&:modifying))
       plan.tables.each { |table| @plan_run.frames[table] = @outer.dup }
-      plan.tables.each { |table| execute_common_table(table) if table.mode == :materialize && table.references.positive? }
-      relation = nested_execution { execute_plan(plan.body) }
+      plan.tables.each do |table|
+        before = @session_cost.total
+        execute_common_table(table) if table.modifying || table.mode == :materialize && table.references.positive?
+        rows = @plan_run.common[table]&.rows
+        @plan_run.profile&.record(table, :common_table, @session_cost.total - before, output: rows&.length)
+        bind_common_table(table, rows) if writes
+      end
+      result = nested_execution { writes && plan.body.is_a?(QueryPlan::MutationPlan) ? execute_body_write(plan) : execute_plan(plan.body) }
       guard_statement_total
-      relation
+      result
     ensure
+      @ctes = names
       plan.tables.each { |table| @plan_run.common.delete(table) }
     end
 
+    # The write a WITH applies to.
+    def execute_body_write(plan)
+      @plan_run.pending = plan.body
+      dispatch(plan.statement.reject { |key, _| %i[with recursive].include?(key) })
+    end
+
     def execute_common_table(table)
-      @plan_run.common[table] = nested_execution { execute_plan(table.plan) }
+      @plan_run.common[table] =
+        if table.modifying
+          @plan_run.pending = table.plan
+          Relation.new(columns: table.columns, rows: nested_execution { dispatch(table.query) }.rows)
+        elsif table.recursive then execute_recursive_table(table)
+        else nested_execution { execute_plan(table.plan) }
+        end
       guard_statement_total
+    end
+
+    # A write's own expressions still find common tables by name.
+    def bind_common_table(table, rows)
+      @ctes[table.name] = if rows
+                            CTEs::CTEBinding.new(columns: table.columns, rows: rows, side_effect: table.modifying && !table.query[:returning])
+                          else
+                            CTEs::CTEBinding.new(columns: table.columns, query: table.query, ctes: @ctes.dup, outer: @outer.dup,
+                                                 native_body_pushable: table.references == 1)
+                          end
+    end
+
+    # The recursive term reads the rows its last run added (recursive-cte.md §4).
+    def execute_recursive_table(table)
+      anchor = nested_execution { execute_plan(table.plan) }
+      guard_statement_total
+      term = recursive_term(table)
+      grow_recursive_table(table.query[:all], table.recursion, anchor) do |working|
+        @plan_run.common[table] = working
+        nested_execution { execute_plan(term) }
+      end
+    end
+
+    # The plan of a recursive term, with the SEARCH and CYCLE columns of the
+    # working row passed on after its own.
+    def recursive_term(table)
+      added = table.recursion[:added]
+      return table.recursive if added.empty?
+      term = table.recursive
+      term = term.body while term.is_a?(QueryPlan::WithPlan)
+      return table.recursive if term.columns.length > table.recursion[:columns].length
+      relation = term.relations.find { |source| source.cte.equal?(table) }
+      first = relation.width - added.length
+      added.each_with_index do |column, index|
+        term.projections << Expression.new(kind: :column, type: column[:type], value: relation.offset + first + index)
+        term.columns << column
+        term.touched[term.relations.index(relation)][first + index] = true
+      end
+      table.recursive
     end
 
     # Subqueries ----------------------------------------------------------
@@ -167,7 +331,7 @@ module JedNative
       return super(query) unless body && @plan_run
       entries = (@subquery_hoists[query] ||= {})
       scope = plan_scope(body)
-      entries[scope] ||= nested_execution { execute_plan(body) }
+      entries[scope] ||= nested_execution { unprofiled { execute_plan(body) } }
     end
 
     # The materialized common tables a plan reads from around it.
@@ -183,7 +347,7 @@ module JedNative
     # Runs the body of a subquery that reads the row around it.
     def correlated_query(expression)
       body = expression.extra[:native_subplan]
-      body && @plan_run ? execute_plan(body) : super
+      body && @plan_run ? unprofiled { execute_plan(body) } : super
     end
 
     # The rows of a membership source that has already run, or nil.
@@ -198,7 +362,11 @@ module JedNative
     # Key-bound sources run before the block reads a row (cost.md §3).
     def run_block_sources(plan)
       return if plan.contradiction?
-      [plan.filter, *plan.joins.map(&:on)].compact.each { |expression| run_key_bound_sources(expression) }
+      profile = @plan_run.profile
+      profile&.at(:filter) if plan.residual_filter
+      run_key_bound_sources(plan.filter) if plan.filter
+      profile&.at_root
+      plan.joins.each { |join| run_key_bound_sources(join.on) if join.on }
     end
 
     # Blocks --------------------------------------------------------------
@@ -285,17 +453,24 @@ module JedNative
     def input_buffer(plan) = RowBuffer.new(self, mask: block_facts(plan).mask)
 
     def execute_stages(plan, output)
+      profile = @plan_run.profile
       if plan.aggregate
         rows = aggregate_rows(plan)
+        profile&.at(:aggregate)
         rows.keep { |row| guard; evaluate(plan.having, row) == true } if plan.having
+        profile&.output(:aggregate, rows.length)
       else
         rows = filtered_rows(plan)
       end
-      append_windows(plan, rows) unless plan.windows.empty?
+      unless plan.windows.empty?
+        profile&.at(:window)
+        append_windows(plan, rows)
+      end
       rows.arrange(rows.rows.reverse) if plan.physical.primary_order == :reverse && !plan.windows.empty?
       return emit_distinct(plan, rows, output) if plan.distinct
       rows = sort_rows(plan, rows) if plan.sorted?
       keep_first_of_runs(plan, rows) if plan.distinct_on
+      profile&.at_root
       emit_rows(plan, rows.rows, output)
     end
 
@@ -311,8 +486,11 @@ module JedNative
 
     def filtered_rows(plan)
       rows = joined_rows(plan)
-      filter = plan.residual_filter
-      rows.keep { |row| evaluate(filter, row) == true } if filter && !plan.contradiction?
+      filter = plan.residual_filter or return rows
+      profile = @plan_run.profile
+      profile&.at(:filter)
+      rows.keep { |row| evaluate(filter, row) == true } unless plan.contradiction?
+      profile&.output(:filter, rows.length)
       rows
     end
 
@@ -328,6 +506,7 @@ module JedNative
     # Appends the sort expressions to each row and orders them. Under a plain
     # LIMIT only the first rows are kept (cost.md §3).
     def sort_rows(plan, rows)
+      @plan_run.profile&.at(:sort)
       facts = block_facts(plan)
       keep = plan.physical.top_k
       charge_order_work(rows.length, row_number_sort?(plan) ? 0 : order_units(keep))
@@ -359,6 +538,7 @@ module JedNative
     def keep_first_of_runs(plan, rows)
       run = DistinctRun.new(self, plan)
       rows.keep { |row| run.first?(row) }
+      @plan_run.profile&.output(:distinct_on, rows.length)
     end
 
     class DistinctRun
@@ -383,9 +563,13 @@ module JedNative
     def emit_distinct(plan, rows, output)
       projected_order = projected_order(plan)
       rows = sort_rows(plan, rows) if plan.sorted? && !projected_order
+      profile = @plan_run.profile
+      profile&.at(:distinct)
       kept = distinct_plan_rows(plan, rows.rows, output)
+      profile&.output(:distinct, kept.length)
       rows.close
       kept = sort_projected(plan, kept, projected_order) if projected_order
+      profile&.at_root
       output.identity(kept, plan.offset || 0, plan.limit)
     end
 
@@ -419,6 +603,7 @@ module JedNative
     end
 
     def sort_projected(plan, rows, positions)
+      @plan_run.profile&.at(:sort)
       charge_order_work(rows.length, OrderUnits::FULL_SORT)
       entries = rows.map do |row|
         keys = row.values_at(*positions)
@@ -434,7 +619,8 @@ module JedNative
       when QueryPlan::ValuesPlan then plan.rows.flatten.all? { |expression| executable_expressions?(expression) }
       when QueryPlan::SetPlan then executable_plan?(plan.left) && executable_plan?(plan.right)
       when QueryPlan::WithPlan
-        plan.tables.none? { |table| table.modifying || table.recursive } && plan.tables.all? { |table| executable_plan?(table.plan) } && executable_plan?(plan.body)
+        plan.tables.all? { |table| executable_plan?(table.plan) && (table.recursive.nil? || executable_plan?(table.recursive)) } && executable_plan?(plan.body)
+      when QueryPlan::MutationPlan then plan.source.nil? || plan.source.statement.equal?(plan.statement) || executable_plan?(plan.source)
       when QueryPlan::SelectPlan then executable_select?(plan)
       else false
       end

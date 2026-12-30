@@ -57,14 +57,12 @@ module JedNative
       positions = Array.new(t[:columns].length) { |ordinal| indices.index(ordinal) unless stmt[:default_values] }
       # Every VALUES slot is evaluated before a row is coerced to its columns.
       candidates = source ? inputs : inputs.each_with_index.map do |input, row_index|
-        values_start = @cost if @explain_profile_frames
         values = Array.new(input.length)
         positions.each_with_index do |position, ordinal|
           next unless position
           expression = prepared[row_index][position] || defaults[ordinal]
           values[position] = assignment_value(expression) if expression
         end
-        profile_accumulate(:values, @cost - values_start) if @explain_profile_frames
         values
       end
       conflict = stmt[:on_conflict]
@@ -138,32 +136,21 @@ module JedNative
 
     def update(stmt)
       t = table(stmt[:table])
-      scope = table_columns(t, stmt[:alias] || t[:name])
-      assignments = resolve_assignments(t, stmt[:assignments], scope)
-      predicate = compile_filter(stmt[:where], scope)
-      return_scope, return_exprs, return_columns = mutation_returning(stmt, t, :update)
+      plan = @plan_run.write
+      assignments = plan.assignments
       checks = mutation_checks(t)
       changes = []
-      candidates = target_rows(plan_write_target(stmt, t))
-      profile_checkpoint(:scan) if @explain_profile_frames
       rows = pending_rows(t)
-      candidates.each do |row|
-        predicate ? charge_checked : charge
-        profile_accumulate(:scan, 1) if @explain_profile_frames
-        filter_start = @cost if @explain_profile_frames
-        accepted = !predicate || evaluate(predicate, row) == true
-        profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
-        next unless accepted
+      each_matching_row(t, plan.target) do |row|
         replacement = apply_assignments(t, row, row, assignments, retain: true)
         validate_candidate(t, replacement, checks)
         changes << [row, replacement]
         rows.replace(row, replacement)
       end
-      profile_inherit(:filter, :scan) if @explain_profile_frames
       validate_rows(t.merge(constraints: t[:constraints].reject { |c| %i[check foreign_key].include?(c[:kind]) }), rows)
       changes.each { |_, replacement| validate_view_candidate(t, replacement) } if respond_to?(:validate_view_candidate, true)
       check_written_references(t, rows, changes)
-      result = project_mutation(stmt, t, :update, changes, return_scope, return_exprs, return_columns)
+      result = project_mutation(stmt, t, :update, changes, plan.returning_scope, plan.returning, plan.returning_columns)
       unless changes.empty?
         @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids)
         enforce_references(t, changes, :update)
@@ -172,24 +159,53 @@ module JedNative
       result
     end
 
+    # The rows of a write's target that its WHERE accepts.
+    def each_matching_row(stored, target)
+      filter = target.filter
+      profile = @plan_run.profile
+      profile&.enter(target)
+      if filter
+        mark_filter_conjunction(filter)
+        profile&.at(:filter)
+        target = settled_target(target)
+        profile&.at(:scan)
+      end
+      read = matched = 0
+      each_target_row(stored, target) do |row|
+        read += 1
+        profile&.at(:filter) if filter
+        accepted = filter.nil? || evaluate(filter, row) == true
+        profile&.at(accepted ? :change : :scan)
+        next unless accepted
+        matched += 1
+        yield row
+        profile&.at(:scan)
+      end
+      profile&.leave_target(read, matched)
+    end
+
+    # Runs the key-bound sources of a target's filter, whose values may change
+    # how its rows are found.
+    def settled_target(target)
+      return target if target.filter.nil? || target.contradiction
+      run_key_bound_sources(target.filter)
+      QueryPlanner.new(self, @params).settle_target(target)
+    end
+
+    # The rows of a key-bound source that this statement has run, or nil.
+    def source_rows(expression)
+      return unless @subquery_hoists && expression.kind == :query_membership && key_bound_source?(expression)
+      body = expression.extra[:native_subplan]
+      scope = body ? plan_scope(body) : subquery_cte_scope(expression.value)
+      @subquery_hoists[expression.value]&.[](scope)&.rows
+    end
+
     def delete(stmt)
       t = table(stmt[:table])
-      scope = table_columns(t, stmt[:alias] || t[:name])
-      predicate = compile_filter(stmt[:where], scope)
-      return_scope, return_exprs, return_columns = mutation_returning(stmt, t, :delete)
+      plan = @plan_run.write
       changes = []
-      candidates = target_rows(plan_write_target(stmt, t))
-      profile_checkpoint(:scan) if @explain_profile_frames
-      candidates.each do |row|
-        predicate ? charge_checked : charge
-        profile_accumulate(:scan, 1) if @explain_profile_frames
-        filter_start = @cost if @explain_profile_frames
-        accepted = !predicate || evaluate(predicate, row) == true
-        profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
-        changes << [row, nil] if accepted
-      end
-      profile_inherit(:filter, :scan) if @explain_profile_frames
-      result = project_mutation(stmt, t, :delete, changes, return_scope, return_exprs, return_columns)
+      each_matching_row(t, plan.target) { |row| changes << [row, nil] }
+      result = project_mutation(stmt, t, :delete, changes, plan.returning_scope, plan.returning, plan.returning_columns)
       unless changes.empty?
         rows = pending_rows(t)
         changes.each { |row, _| rows.replace(row, nil) }

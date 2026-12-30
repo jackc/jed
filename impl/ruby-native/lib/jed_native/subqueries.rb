@@ -199,7 +199,7 @@ module JedNative
         elsif expression.kind == :query_membership && expression.extra[:rows].nil? && key_bound_source?(expression)
           rows = hoisted_query(expression.value, expression.extra[:native_subplan]).rows
           # A plan outlives the run whose rows these are.
-          expression.extra = expression.extra.merge(rows: rows, native_unfolded: false) unless @plan_run
+          expression.extra = expression.extra.merge(rows: rows, native_unfolded: false) unless expression.extra[:native_subplan]
         end
       end
     end

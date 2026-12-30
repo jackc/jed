@@ -175,27 +175,9 @@ module JedNative
     def merge(statement)
       return with_cte_mutation(statement) { merge(statement) } if @cte_read_tables && !@cte_mutation
       before = statistics_row_snapshots
-      plan = @explain_runtime_plans && @explain_runtime_plans[statement.object_id]
-      previous_profile = @native_merge_profile
-      @native_merge_profile = plan&.instance_variable_get(:@native_merge_profile)
-      start = @cost
-      result = merge_rows(*merge_target_statement(statement))
-      plan.actual = @cost - start if plan
+      result = plan_write(statement) { merge_rows(*merge_target_statement(statement)) }
       mark_changed_statistics(before) if result.rows_affected.positive?
       result
-    ensure
-      @native_merge_profile = previous_profile
-    end
-
-    def build_query_plan(statement)
-      return super unless statement[:kind] == :merge && (statement[:with] || []).empty?
-      node = plan_merge(statement)
-      plan_nodes(node).each do |child|
-        child.instance_variable_set(:@native_plan_owner, statement.object_id) unless child.instance_variable_defined?(:@native_plan_owner)
-        child.actual ||= 0
-      end
-      @explain_plans[statement.object_id] = node
-      node
     end
 
     private
@@ -442,6 +424,7 @@ module JedNative
       both = target_scope + source_scope
       merge_expression_check(statement[:on])
       on = compile_filter(statement[:on], both)
+      probe = correlated(source_scope, nil) { compile_filter(statement[:on], target_scope) }
       clauses = statement[:clauses].map do |clause|
         scope = case clause[:match]
                 when :matched then both
@@ -464,7 +447,7 @@ module JedNative
       view_filter = view_context && view_context[:filter]
       filter = view_filter && compile_filter(view_filter, target_scope)
       { t: t, label: label, condition: statement[:on], view_filter: view_filter, source_scope: source_scope, query: query, width: width,
-        source_width: source_width, on: on, clauses: clauses, filter: filter,
+        source_width: source_width, on: on, probe: probe, clauses: clauses, filter: filter,
         touched: merge_touched(width, on, clauses, return_exprs, source_width, statement[:origin]), origin: statement[:origin],
         return_scope: return_scope, return_exprs: return_exprs, return_columns: return_columns,
         by_source: clauses.any? { |clause| clause[:match] == :by_source } }
@@ -489,15 +472,19 @@ module JedNative
 
     def merge_rows(statement, view_context)
       previous_columns, previous_statement = @native_scan_columns, @native_scan_statement
-      prepared = merge_prepare(statement, view_context)
-      profile = @native_merge_profile
-      t, on, clauses, filter = prepared.values_at(:t, :on, :clauses, :filter)
+      plan = @plan_run.write
+      profile = @plan_run.profile
+      prepared, on, filter = plan.merge, plan.on, plan.unmatched&.filter
+      [on, filter].compact.each { |predicate| mark_filter_conjunction(predicate) }
+      t, clauses = prepared.values_at(:t, :clauses)
       source_scope = prepared[:source_scope]
       checks = mutation_checks(t)
       @native_scan_columns = (@native_scan_columns || {}).merge(t[:name] => prepared[:touched])
       @native_scan_statement = statement
       start = @cost
-      source_rows = collected_source(profile ? profile[:query] : prepared[:query]).rows.to_a
+      source_rows = collected_source(prepared[:query]).rows.to_a
+      target = settled_target(plan.target)
+      unmatched = plan.unmatched && settled_target(plan.unmatched)
       loop_cost = @cost - start
       probe_cost = 0
       actions, affected, matched = [], {}, {}
@@ -530,33 +517,33 @@ module JedNative
         plan_action.call(choose.call(:matched, context), row, context, source_row)
         true
       end
-      loop_plan = plan_merge_targets(prepared)
-      # [target column, source column, type], or nil to probe per source row.
-      if (keys = loop_plan.hash_keys&.map { |key| [key.right, key.left, key.type] })
+      if target.access.full? && (keys = plan.hash_keys&.map { |key| [key.right, key.left, key.type] })
         mark = @cost
-        scanned = target_rows(loop_plan.target).map { |row| charge; row }
+        target_rows = []
+        each_access_row(t, target.access, target.touched, eager: true) { |row| target_rows << row }
         probe_cost = @cost - mark
-        table = merge_hash_build(t, scanned, keys)
+        table = merge_hash_build(t, target_rows, keys)
         loop_cost += @cost - mark
       end
       source_rows.each do |source_row|
         found = false
         if keys
           mark = @cost
-          candidates = hash_join_candidates(table, source_row).map { |index| scanned[index] }
+          candidates = hash_join_candidates(table, source_row).map { |index| target_rows[index] }
           loop_cost += @cost - mark
           candidates.each { |row| found = true if pair.call(row, source_row) }
         else
           mark = @cost
-          candidates = correlated(source_scope, source_row) { target_rows(loop_plan.target) }
+          correlated(source_scope, source_row) do
+            each_target_row(t, target) do |row|
+              probe_cost += @cost - mark
+              loop_cost += @cost - mark
+              found = true if within(@outer[0...-1]) { pair.call(row, source_row) }
+              mark = @cost
+            end
+          end
           probe_cost += @cost - mark
           loop_cost += @cost - mark
-          candidates.each do |row|
-            charge_checked
-            probe_cost += 1
-            loop_cost += 1
-            found = true if pair.call(row, source_row)
-          end
         end
         next if found
         clause = choose.call(:not_matched, source_row)
@@ -565,28 +552,30 @@ module JedNative
       end
       hash_join_release(table) if keys
       if profile
-        profile[:loop].actual += loop_cost
-        profile[:probe].actual += probe_cost
+        profile.record(plan, :join, loop_cost)
+        profile.record(plan.target, :scan, probe_cost)
       end
       if by_source
-        mark = @cost
-        unmatched = target_rows(loop_plan.unmatched)
-        scan_cost, filter_cost = @cost - mark, 0
-        unmatched.each do |row|
-          filter ? charge_checked : charge
-          scan_cost += 1
+        mark, filter_cost = @cost, 0
+        scan_cost = 0
+        each_target_row(t, unmatched) do |row|
+          scan_cost += @cost - mark
+          mark = @cost
           next if matched[merge_identity(row)]
           if filter
             mark = @cost
             accepted = evaluate(filter, row) == true
             filter_cost += @cost - mark
+            mark = @cost
             next unless accepted
           end
           plan_action.call(choose.call(:by_source, row), row, row, nil)
+          mark = @cost
         end
+        scan_cost += @cost - mark
         if profile
-          profile[:scan].actual += scan_cost
-          profile[:filter].actual += scan_cost + filter_cost if profile[:filter]
+          profile.record(plan.unmatched, :scan, scan_cost)
+          profile.record(plan.unmatched, :filter, scan_cost + filter_cost) if plan.unmatched.filter
         end
       end
       merge_apply(statement, prepared, actions, view_context)
@@ -691,22 +680,6 @@ module JedNative
         @dirty = true
       end
       result
-    end
-
-    # The plan tree EXPLAIN ANALYZE MERGE attributes its costs to.
-    def plan_merge(original)
-      planner = QueryPlanner.new(self, @params)
-      plan, lines = planner.explain(original, verbose: @explain_options[:verbose])
-      root = plan_node_tree(lines)
-      loop, tail = root.children
-      source = plan.source.statement
-      loop.children[0] = build_query_plan(source)
-      plan_nodes(root).each { |node| node.actual ||= 0 }
-      profile = { query: source, loop: loop, probe: loop.children[1] }
-      profile[:scan] = tail && (tail.children.first || tail)
-      profile[:filter] = tail if tail && !tail.children.empty?
-      root.instance_variable_set(:@native_merge_profile, profile)
-      root
     end
   end
   Engine.prepend(Merge)

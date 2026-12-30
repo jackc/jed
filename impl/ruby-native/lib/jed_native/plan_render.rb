@@ -8,7 +8,8 @@ module JedNative
     # the owner's object_id, a stage, and the relation (:scan) or join step
     # (:join) within the owner. The owner is the SelectPlan, SetPlan, ValuesPlan,
     # WithPlan or MutationPlan; a CommonTable's line and a TargetScan's own theirs.
-    Line = Struct.new(:depth, :node, :detail, :estimate, :site)
+    # `measured` is what a run of the plan counted there.
+    Line = Struct.new(:depth, :node, :detail, :estimate, :site, :measured)
 
     def explain(statement, verbose: false)
       @lines = []

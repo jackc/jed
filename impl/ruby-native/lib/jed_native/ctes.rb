@@ -407,16 +407,33 @@ module JedNative
       relation = nested_execution { select(body[:left]) }
       guard_statement_total
       resolved = resolve_recursive_cte(cte, relation.columns)
+      recursive_query = body[:right]
+      unless resolved[:added].empty?
+        sources = (recursive_query[:from] || []) + (recursive_query[:joins] || []).map { |join| join[:relation] }
+        source = sources.find { |item| item[:kind] == :table && item[:name] == cte[:name] }
+        extras = resolved[:added].map { |column| { expr: { kind: :column, table: source[:alias] || source[:name], name: column[:name] } } }
+        recursive_query = recursive_query.merge(columns: recursive_query[:columns] + extras)
+      end
+      @ctes[cte[:name]] = grow_recursive_table(body[:all], resolved, relation) do |working|
+        @ctes[cte[:name]] = working
+        nested_execution { select(recursive_query) }
+      end
+    end
+
+    # The rows of a recursive CTE from those of its anchor. The block runs the
+    # recursive term over one working table; its rows carry the SEARCH and CYCLE
+    # columns of the row they came from after the term's own.
+    def grow_recursive_table(all, resolved, relation)
       columns, added, recursive_scope, literal_columns = resolved.values_at(:columns, :added, :scope, :literals)
       anchor_expressions, step_expressions, cycle_filter = resolved.values_at(:anchor, :step, :filter)
       rows = relation.rows.map { |row| row + anchor_expressions.map { |expression| evaluate(expression, row) } }
-      unless body[:all]
+      unless all
         rows.each { |row| charge_hash_keys(row) }
         rows = rows.uniq
       end
       if @query_memory
         result_owner = query_memory_owner
-        dedup_owner = query_memory_owner unless body[:all]
+        dedup_owner = query_memory_owner unless all
         rows.each do |row|
           query_memory_add(dedup_owner, MemorySchedule::ENTRY + query_memory_key_bytes(row)) if dedup_owner
           query_memory_add_row(result_owner, row, recursive_scope)
@@ -425,16 +442,8 @@ module JedNative
       end
       working = rows
       seen = rows.to_h { |row| [row, true] }
-      recursive_query = body[:right]
-      unless added.empty?
-        sources = (recursive_query[:from] || []) + (recursive_query[:joins] || []).map { |join| join[:relation] }
-        source = sources.find { |item| item[:kind] == :table && item[:name] == cte[:name] }
-        extras = added.map { |column| { expr: { kind: :column, table: source[:alias] || source[:name], name: column[:name] } } }
-        recursive_query = recursive_query.merge(columns: recursive_query[:columns] + extras)
-      end
       until working.empty?
-        @ctes[cte[:name]] = Relation.new(columns: recursive_scope, rows: working)
-        next_relation = nested_execution { select(recursive_query) }
+        next_relation = yield Relation.new(columns: recursive_scope, rows: working)
         guard_statement_total
         previous_working = working_owner
         working = next_relation.rows.filter_map do |row|
@@ -444,7 +453,7 @@ module JedNative
           own + step_expressions.map { |expression| evaluate(expression, context) }
         end
         working_owner = next_relation.instance_variable_get(:@native_memory_owner) if @query_memory
-        if body[:all]
+        if all
           if @query_memory
             retained = working.sum { |row| query_memory_row_bytes(row, recursive_scope) }
             query_memory_release(working_owner, working_owner.bytes - retained) if working_owner && working_owner.bytes > retained
@@ -479,12 +488,13 @@ module JedNative
         query_memory_release(previous_working) if @query_memory
         rows.concat(working)
       end
-      @ctes[cte[:name]] = Relation.new(columns: columns + added, rows: rows)
+      result = Relation.new(columns: columns + added, rows: rows)
       if @query_memory
         query_memory_release(working_owner)
         query_memory_release(dedup_owner)
-        query_memory_attach(@ctes[cte[:name]], result_owner)
+        query_memory_attach(result, result_owner)
       end
+      result
     end
 
     def cycle_mark_values(cycle)
