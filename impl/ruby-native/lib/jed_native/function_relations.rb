@@ -69,7 +69,7 @@ module JedNative
       end
       arguments
     rescue Error => error
-      error.position ||= SourcePosition.of(call) if error.sqlstate == '42883'
+      place_error(error, call, []) if error.sqlstate == '42883'
       raise
     end
 
