@@ -7,23 +7,28 @@
 # catalog-tree puts, migration and reclamation must leave byte-identical files (CLAUDE.md §8).
 # synchronous = off is left out: its time-based flush (validated-cow.md §4.1) batches by wall clock.
 # Needs the Go actor: `mise run ruby-native:process:build`.
-# usage: go_byte_parity.rb [scenario...] | go_byte_parity.rb corpus [path-substring...]
+# usage: go_byte_parity.rb [scenario...] | go_byte_parity.rb corpus [path-substring...] | go_byte_parity.rb random [first-seed [last-seed]]
 # `corpus` runs the statements of the conformance files instead, each in a session of its own, and
 # compares each one's SQLSTATE and the file it leaves. It leaves out files that load a host extension,
-# time zones or collations.
+# time zones or collations. `random` runs seeded histories (write_histories.rb) on small pages, where trees
+# are deep and long values spill, and reopens the files every REOPEN_EVERY statements.
 require 'digest'
 require 'open3'
+require 'fileutils'
 require 'tmpdir'
+require_relative '../lib/jed_native'
+require_relative 'write_histories'
 
 ROOT = File.expand_path('../../..', __dir__)
 GO = [ENV.fetch('JED_GO_PROCESS_ACTOR', File.join(ROOT, 'impl/go/process_actor'))].freeze
 RUBY = [RbConfig.ruby, File.join(ROOT, 'impl/ruby-native/bin/process_actor.rb')].freeze
-PAGE = 8192
+REOPEN_EVERY = 25
+PAGE_SIZES = [256, 512, 1024, 4096].freeze
 
 # The digest of each live page after each statement.
-def run_actor(command, path, statements, extra, errors: false)
+def run_actor(command, path, statements, action: 'create', errors: false)
   images = []
-  Open3.popen3(*command, 'create', path, '5000', *extra) do |stdin, stdout, stderr, wait|
+  Open3.popen3(*command, action, path, '5000') do |stdin, stdout, stderr, wait|
     line = stdout.gets
     raise "#{command.last}: #{line.inspect} #{stderr.read}" unless line&.start_with?('READY')
 
@@ -48,11 +53,12 @@ end
 
 def live_pages(path)
   image = File.binread(path)
-  Array.new(newest_page_count(image)) { |page| Digest::MD5.digest(image.byteslice(page * PAGE, PAGE) || '') }
+  size = image.byteslice(8, 4).unpack1('N')
+  Array.new(newest_page_count(image, size)) { |page| Digest::MD5.digest(image.byteslice(page * size, size) || '') }
 end
 
-def newest_page_count(image)
-  [0, 1].map { |slot| image.byteslice(slot * PAGE, 32) }
+def newest_page_count(image, size)
+  [0, 1].map { |slot| image.byteslice(slot * size, 32) }
         .max_by { |meta| meta.byteslice(12, 8).unpack1('Q>') }
         .byteslice(24, 4).unpack1('N')
 end
@@ -194,19 +200,38 @@ def corpus_scenarios(substrings)
   end.to_h
 end
 
+def random_scenarios(first = 1, last = first.to_i + 19)
+  (first.to_i..last.to_i).to_h { |seed| ["seed #{seed}", -> { WriteHistory.statements(seed) }] }
+end
+
+# Both files start as copies of one empty file, since the actors create files at the default page size only.
+def run_reopened(command, path, statements, page_size)
+  unless File.exist?(base = File.join(File.dirname(path), 'base.jed'))
+    JedNative.create(base, page_size: page_size).close
+  end
+  FileUtils.cp(base, path)
+  statements.each_slice(REOPEN_EVERY).flat_map { |part| run_actor(command, path, part, action: 'open', errors: true) }
+end
+
 abort "no Go actor at #{GO.first}; run mise run ruby-native:process:build" unless File.executable?(GO.first)
 failed = false
-corpus = ARGV.first == 'corpus'
-scenarios = corpus ? corpus_scenarios(ARGV.drop(1)) : SCENARIOS
-(corpus || ARGV.empty? ? scenarios.keys : ARGV).each do |name|
+mode = ARGV.first if %w[corpus random].include?(ARGV.first)
+scenarios = case mode
+            when 'corpus' then corpus_scenarios(ARGV.drop(1))
+            when 'random' then random_scenarios(*ARGV.drop(1))
+            else SCENARIOS
+            end
+(mode || ARGV.empty? ? scenarios.keys : ARGV).each do |name|
   Dir.mktmpdir('ruby-native-go-parity') do |dir|
     statements = scenarios.fetch(name).call
-    go = run_actor(GO, File.join(dir, 'go.jed'), statements, [], errors: corpus)
-    ruby = run_actor(RUBY, File.join(dir, 'ruby.jed'), statements, [], errors: corpus)
+    go, ruby = [GO, RUBY].map do |command|
+      path = File.join(dir, "#{command.equal?(GO) ? 'go' : 'ruby'}.jed")
+      mode == 'random' ? run_reopened(command, path, statements, PAGE_SIZES[name[/\d+/].to_i % PAGE_SIZES.length]) : run_actor(command, path, statements, errors: !mode.nil?)
+    end
     if (at = go.each_index.find { |index| go[index] != ruby[index] })
       failed = true
       pages = (0...[go[at].length, ruby[at].length].max).reject { |page| go[at][page] == ruby[at][page] }
-      what = corpus && go[at][0] != ruby[at]&.first ? "the outcomes #{go[at][0].inspect} and #{ruby[at]&.first.inspect}" : "pages #{pages.map { |page| corpus ? page - 1 : page }.first(20).inspect}"
+      what = mode && go[at][0] != ruby[at]&.first ? "the outcomes #{go[at][0].inspect} and #{ruby[at]&.first.inspect}" : "pages #{pages.map { |page| mode ? page - 1 : page }.first(16).inspect}"
       puts "#{name}: after statement #{at + 1} #{what} differ: #{statements[at][0, 160]}"
     else
       puts "#{name}: identical after each of #{statements.length} statements, up to #{go.map(&:length).max} pages"
