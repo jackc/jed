@@ -532,7 +532,7 @@ module JedNative
           raise Error.new('XX001', 'exclusion constraint has no backing index') unless backing
           constraints << { kind: :exclude, name: exclusion[:name], method: backing[:method], where: backing[:where],
                            host_deps: backing[:host_deps], opclass_deps: backing[:opclass_deps],
-                           elements: exclusion[:elements].map { |ordinal, operator, host_type| { expr: { kind: :column, name: columns[ordinal][:name] }, op: operator, host_type: host_type } } }
+                           elements: exclusion[:elements].map { |ordinal, operator, host_type| { expr: { kind: :column, name: columns[ordinal][:name] }, op: operator, host_type: host_type && host_type.host[:name] } } }
         end
         indexes.each do |index|
           next unless index[:unique] && index[:storage_index][:constraint] && !index[:where] && index[:elements].all? { |element| element[:expr][:kind] == :column }
