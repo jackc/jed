@@ -248,6 +248,47 @@ impl Program {
         log: Option<&paths::PathLog>,
         calls: Option<(&HostBatch, &Engine)>,
     ) -> std::result::Result<(), ()> {
+        let mut scratch = [0; ROWS];
+        self.evaluate(span.len(), keep, calls, |c, ty, rows, dst| {
+            let pos = |i| rows.map_or(i, |r| r[i] as usize);
+            if let Some(p) = &node.packed
+                && pipeline::selection::decode(p, c, span.clone(), &mut scratch[..span.len()], log)
+            {
+                let wide = ty.class_body_width() == 8;
+                for (j, x) in dst.iter_mut().enumerate() {
+                    let k = pos(j);
+                    let v = scratch[k];
+                    *x = (v != i64::MAX || wide && !node.col_is_null(span.start + k, c))
+                        .then_some(v);
+                }
+            } else {
+                for (j, x) in dst.iter_mut().enumerate() {
+                    *x = node.integer_at(span.start + pos(j), c, ty);
+                }
+            }
+        })
+    }
+
+    pub(super) fn prepare_projected(
+        &mut self,
+        input: pipeline::IntegerColumns<'_>,
+        keep: Option<&[bool]>,
+        calls: Option<(&HostBatch, &Engine)>,
+    ) -> std::result::Result<(), ()> {
+        self.evaluate(input.rows.len(), keep, calls, |c, _, rows, dst| {
+            for (i, x) in dst.iter_mut().enumerate() {
+                *x = input.get(c, rows.map_or(i, |r| r[i] as usize));
+            }
+        })
+    }
+
+    fn evaluate(
+        &mut self,
+        len: usize,
+        keep: Option<&[bool]>,
+        calls: Option<(&HostBatch, &Engine)>,
+        mut read: impl FnMut(usize, ScalarType, Option<&[u8]>, &mut [Option<i64>]),
+    ) -> std::result::Result<(), ()> {
         // Dense arithmetic over compact positions avoids evaluating rejected
         // expressions and revisiting the mask at every operation.
         let mut rows = [0u8; ROWS];
@@ -259,10 +300,9 @@ impl Program {
             }
             n
         } else {
-            span.len()
+            len
         };
         self.selected = n;
-        let mut scratch = [0; ROWS];
         for (i, &op) in self.ops.iter().enumerate() {
             let (args, out) = self.slots.split_at_mut(i);
             let dst = &mut out[0][..n];
@@ -272,30 +312,7 @@ impl Program {
                     let (batch, db) = calls.ok_or(())?;
                     batch.read_numeric(id, db, keep.map(|_| &rows[..n]), dst)?;
                 }
-                Op::Column(c, ty) => {
-                    let pos = |i| if keep.is_some() { rows[i] as usize } else { i };
-                    if let Some(p) = &node.packed
-                        && pipeline::selection::decode(
-                            p,
-                            c,
-                            span.clone(),
-                            &mut scratch[..span.len()],
-                            log,
-                        )
-                    {
-                        let wide = ty.class_body_width() == 8;
-                        for (j, x) in dst.iter_mut().enumerate() {
-                            let k = pos(j);
-                            let v = scratch[k];
-                            *x = (v != i64::MAX || wide && !node.col_is_null(span.start + k, c))
-                                .then_some(v);
-                        }
-                    } else {
-                        for (j, x) in dst.iter_mut().enumerate() {
-                            *x = node.integer_at(span.start + pos(j), c, ty);
-                        }
-                    }
-                }
+                Op::Column(c, ty) => read(c, ty, keep.map(|_| &rows[..n]), dst),
                 Op::Cast(a, ty) => {
                     dst.copy_from_slice(&args[a][..n]);
                     if dst.iter().flatten().any(|&v| !ty.in_range(v)) {

@@ -2,11 +2,11 @@
 import { cancellationCheckpoint } from "./cancel.ts";
 import { byteGroupColumn } from "./catalog.ts";
 import type { PropertyTable } from "./collation.ts";
-import type { Meter } from "./cost.ts";
-import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
+import { executionStopped, type Meter } from "./cost.ts";
+import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { EngineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
-import type { RExpr, SelectPlan } from "./executor.ts";
+import type { EvalEnv, RExpr, SelectPlan } from "./executor.ts";
 import type { HostTypeEntry } from "./host_type.ts";
 import {
   bindDecimal,
@@ -55,9 +55,16 @@ import {
   bindIntegerSeries,
   bindNumericSlots,
 } from "./integer_groups.ts";
-import { bindIntegerWindow } from "./integer_window.ts";
+import { bindIntegerWindow, ProjectedIntegers } from "./integer_window.ts";
+import { bindProjectedFold } from "./projected_fold.ts";
+import { fusedSpecEligible } from "./session.ts";
 import { ByteGroupSlot, GroupIndex } from "./typed_group_keys.ts";
-import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
+import {
+  finalizeGroups,
+  finalizeLaneGroups,
+  groupBytes,
+  type GroupOutput,
+} from "./group_output.ts";
 
 export type BatchWork = { units: bigint; decimal: number; textBytes: number };
 type Owned = Exclude<CteBuffer, Row[]>;
@@ -765,9 +772,10 @@ export function* typedChainSteps(
   entry: number,
   work: number,
   meter: Meter,
+  env: EvalEnv,
   costs?: ChainCosts,
-  property?: PropertyTable,
 ): Steps<GroupOutput | null> {
+  const property = env.exec.session.environment.property();
   const leaf = producers[0] ?? plan;
   const base = "store" in source && source.bound ? source : null;
   const direct = base ? aggregateFields(plan, base.store, []) : null;
@@ -858,10 +866,15 @@ export function* typedChainSteps(
   let aggregate = direct;
   // The consumer projects computed keys and operands after its own filter.
   // These private slots leave the producer's schema and window unchanged.
+  // FILTER and callbacks need the producer's original slots. Their
+  // operands are evaluated only at accepted positions, in the consumer.
+  const projected =
+    !base && !plan.aggSpecs.every(fusedSpecEligible) ? new ProjectedIntegers() : undefined;
   const project =
     base ||
-    plan.groupExprs.length > 0 ||
-    plan.aggSpecs.some((s) => s.operand && s.operand.kind !== "column");
+    (!projected &&
+      (plan.groupExprs.length > 0 ||
+        plan.aggSpecs.some((s) => s.operand && s.operand.kind !== "column")));
   if (mixed && project) return null;
   for (const p of project ? [...producers, plan] : producers) {
     if (p === plan) {
@@ -935,12 +948,18 @@ export function* typedChainSteps(
           }),
           aggregate ? null : postJoinFilter(plan),
           data?.aliases,
+          projected,
         )
       : null;
+  const ordered =
+    projected &&
+    window &&
+    bindProjectedFold(plan, producer, projected, env, meter, !data, work ? replace : undefined);
+  if (projected && !ordered) return null;
   const totals = new Map<DecimalSlot | number, DecimalTotals>();
   const floatTotals = new Map<Word, FloatTotals>();
   const folds: GroupFold[] = [];
-  for (const [i, spec] of plan.aggSpecs.entries()) {
+  for (const [i, spec] of (ordered ? [] : plan.aggSpecs).entries()) {
     const op = spec.plan;
     const ordinal = aggregate
       ? aggregate.operands[i]
@@ -1008,13 +1027,13 @@ export function* typedChainSteps(
     } else return null;
   }
   const numericSlots = bindNumericSlots(folds, dynamic, work ? replace : undefined);
-  const unit = COSTS.aggregateAccumulate * BigInt(folds.length);
+  const unit = COSTS.aggregateAccumulate * BigInt(plan.aggSpecs.length);
   let capacity = 0;
   const original = data ? data.rowBytes * data.length + (mixed?.payload ?? 0) : 0;
   // The logical input row still owns all its slots, even if several
   // aggregates use the same projected operand or omit a source column.
   const width = MEMORY_ROW + plan.rels[0]!.colCount * MEMORY_VALUE;
-  const output = MEMORY_ROW + (plan.groupKeys.length + folds.length) * MEMORY_VALUE;
+  const output = MEMORY_ROW + (plan.groupKeys.length + plan.aggSpecs.length) * MEMORY_VALUE;
   let held = 0;
   function admit(bytes: number) {
     if (bytes <= held) return true;
@@ -1023,7 +1042,7 @@ export function* typedChainSteps(
     return true;
   }
   let variableBytes = 0;
-  const trackVariable = !!(work && data && !mixed && totals.size);
+  const trackVariable = !!(work && data && !mixed && (totals.size || ordered));
   let stateChanged = false;
   function replace(change: number) {
     if (data) {
@@ -1045,6 +1064,16 @@ export function* typedChainSteps(
       grow(folds, capacity);
     }
     stateChanged = trackVariable;
+    if (ordered && work && data) {
+      // The key spool receives a new key before the first transition.
+      // The map receives its state only after that row succeeds. A
+      // whole-table fold already owns the state of its empty group.
+      const n = groups.size + 1;
+      const keyBytes = n * (MEMORY_ROW + keys.length * MEMORY_VALUE);
+      const prior = (keys.length ? groups.size : 1) * entry + variableBytes;
+      statePeak = Math.max(statePeak, prior + keyBytes);
+    }
+    ordered?.create();
     return groups.insert(capacity);
   }
   // With decoded leaves the ordinary path admits the masked input,
@@ -1084,7 +1113,9 @@ export function* typedChainSteps(
     const filtered = width * kept;
     const extended = filtered + kept * plan.groupExprs.length * MEMORY_VALUE + decoratedPayload;
     const state = groups.size * entry + groups.retained + variableBytes;
-    const rows = finalized ?? groups.size * output + groups.retained;
+    // A consumer can fail before the first output is finalized. Until
+    // then only committed map entries and the key spool overlap the input.
+    const rows = finalized ?? (ordered ? 0 : groups.size * output + groups.retained);
     const keyBytes = groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + groups.retained;
     if (!work) return admit(extended + Math.max(state, rows));
     // The ordinary blocking path copies survivors, then appends key
@@ -1097,7 +1128,12 @@ export function* typedChainSteps(
       rows <= work &&
       admit(bytes + filtered) &&
       (!plan.groupExprs.length || admit(filtered + extended)) &&
-      admit(extended + Math.max(statePeak, state + keyBytes + rows))
+      admit(
+        extended +
+          (ordered && finalized === undefined
+            ? statePeak
+            : Math.max(statePeak, state + keyBytes + rows)),
+      )
     );
   }
 
@@ -1106,10 +1142,56 @@ export function* typedChainSteps(
       ? bindIntegerGroups(plan, inputs.types, groups, folds, values, create)
       : null;
   const ordinal = window && numericSlots && bindIntegerProbe(groups, keys, create);
-  function selected(packed: PNode["packed"], first: number, end: number, block?: Float64Array[]) {
-    if (!window || !ordinal || (!packed && !data) || first >= end) return -1;
+  if (ordered && !ordinal) return null;
+  // A callback answer cannot be discarded on a later refusal. For these
+  // readers prove the complete fold can stay resident before dispatching
+  // its first window. Otherwise the ordinary spill-capable reader starts
+  // at the first input, with no host work or reservations to recover.
+  function canDispatch(n: number) {
+    if (!ordered) return true;
+    if (
+      !Number.isSafeInteger(n) ||
+      (!data && leaf.phys.pkReverse) ||
+      stages.some((s) => s.skip || s.left < n) ||
+      producers.some((p) => p.projections.some((e) => e.kind === "arith"))
+    )
+      return false;
+    const maxGroups = keys.length ? n : 1;
+    // An i64 sum over at most 2^63 rows uses at most ten base-10000
+    // groups. Allow sixteen for the finalized average including scale.
+    const decimals = plan.aggSpecs.filter(
+      (s) => s.plan === "sumDecimal" || s.plan === "avg",
+    ).length;
+    const state = maxGroups * (entry + decimals * 10 * MEMORY_DECIMAL_GROUP);
+    const rows = maxGroups * (output + decimals * 16 * MEMORY_DECIMAL_GROUP);
+    const groupKeys = maxGroups * (MEMORY_ROW + keys.length * MEMORY_VALUE);
+    const inputBytes = data ? Math.max(original, n * width) : 0;
+    if (work && (state > work || (data && Math.max(groupKeys, inputBytes, rows) > work)))
+      return false;
+    const peak = data ? 2 * inputBytes + state + groupKeys + rows : state;
+    if (meter.query.active() && peak > meter.query.limit - meter.query.used) return false;
+    const unitCost =
+      stages.reduce((c, s) => c + s.testCost + s.emitCost, unit + testCost) +
+      (data ? 0n : COSTS.storageRowRead);
+    // The fixed fold bound includes one possible group insertion per
+    // row for callback programs. Ordinary operands have no key reader.
+    const groupUnit = keys.length && !ordered.callbacks ? COSTS.stateEntry : 0n;
+    return !meter.pendingTrips(BigInt(n) * (unitCost + groupUnit + ordered.maxInputCost));
+  }
+  function selected(node: PNode | null, first: number, end: number, block?: Float64Array[]) {
+    if (!window || !ordinal || (!node?.packed && !data && !ordered) || first >= end) return -1;
     for (const stage of stages) if (stage.skip || stage.left < end - first) return -1;
-    return window.run(packed, block, first, end, meter);
+    return window.run(node?.packed, block, first, end, meter, node);
+  }
+
+  function inputCost(counts: Uint16Array) {
+    let units = BigInt(counts[stages.length]!) * testCost;
+    if (!data) units += BigInt(counts[0]!) * COSTS.storageRowRead;
+    for (let i = 0; i < stages.length; i++) {
+      const s = stages[i]!;
+      units += BigInt(counts[i]!) * s.testCost + BigInt(counts[i + 1]!) * s.emitCost;
+    }
+    return units;
   }
 
   function foldWindow(count: number, columns: Slots) {
@@ -1124,12 +1206,28 @@ export function* typedChainSteps(
       if (s.left === 0) done = true;
       if (costs) costs.stages[i]!.kept += n;
     }
-    for (let j = 0; j < count; j++) {
-      const r = rows[j]!;
-      const at = ordinal!(columns, r);
-      if (at < 0 || !numericSlots!(columns, r, at)) return false;
-      if (work && (data ? stateChanged && !trackState() : held > work)) return false;
+    ordered?.start(columns, count);
+    let j = 0;
+    try {
+      for (; j < count; j++) {
+        const r = rows[j]!;
+        const at = ordinal!(columns, r);
+        if (at < 0 || !(ordered ? ordered.apply(at, j) : numericSlots!(columns, r, at)))
+          return false;
+        if (work && (data ? stateChanged && !trackState() : held > work)) return false;
+      }
+    } catch (error) {
+      if (ordered && !executionStopped(error)) {
+        // A streamed producer has only pulled through this position.
+        // A sealed reference owes its entire input and all reached
+        // group entries. The caller finishes the remaining input below.
+        let units = ordered.settle(j) + inputCost(data ? counts : window!.prefix(rows[j]! + 1));
+        if (data && keys.length) units += BigInt(groups.size) * COSTS.stateEntry;
+        meter.charge(units);
+      }
+      throw error;
     }
+    if (ordered) dynamic.units += ordered.settle();
     return true;
   }
   function replaceExact(delta: number) {
@@ -1177,7 +1275,7 @@ export function* typedChainSteps(
     }
     const units = { pages: 0, decompress: 0 };
     const step = first <= end ? 1 : -1;
-    const count = selected(node?.packed, first, end, block);
+    const count = selected(node, first, end, block);
     if (count >= 0) {
       // A bare reader can use the sealed block directly. Bind the
       // per-column row readers only if the ordered loop is needed.
@@ -1186,7 +1284,8 @@ export function* typedChainSteps(
       tested = window!.counts[stages.length]!;
       folded = count;
       first = end;
-    } else if (block && input) {
+    } else if (ordered) return false;
+    else if (block && input) {
       for (let c = 0; c < block.length; c++) if (input[c]) input[c] = block[c]!;
     }
     next: for (let i = first; i !== end; i += step) {
@@ -1405,6 +1504,7 @@ export function* typedChainSteps(
         COSTS.indexFetch * BigInt(store.pointFetches(bound)),
     );
     if (costs) costs.scan = meter.accrued;
+    if (ordered?.callbacks && !canDispatch(Number(store.count() ?? -1n))) return null;
     if (!keys.length && create() < 0) return null;
     // Derived key slots can borrow the same page as their inputs.
     // Drop every view before advancing the cursor.
@@ -1431,6 +1531,7 @@ export function* typedChainSteps(
     if (!admit(mixed && (work || producers.length) ? 2 * original : original)) return null;
     meter.charge(scan);
     if (costs) costs.scan = scan;
+    if (ordered && !canDispatch(data.length)) return null;
     if (!keys.length && create() < 0) return null;
     if (!data.length) meter.paths?.record(keys.length ? "group/typed" : "aggregate/typed", 0, 0);
     for (const [b, block] of data.blocks.entries()) {
@@ -1440,19 +1541,55 @@ export function* typedChainSteps(
         f.values = block[f.c]!;
         f.missing = f.lane.missing[b];
       }
-      if (!batch(null, 0, n, block)) return null;
+      try {
+        if (!batch(null, 0, n, block)) return null;
+      } catch (error) {
+        if (!ordered || executionStopped(error)) throw error;
+        // An ordinary materialized reference finishes its input before
+        // aggregation. On an operand error, account for that same input,
+        // including selections in unread blocks. canDispatch guaranteed
+        // fixed, infallible producer windows and enough headroom. Never
+        // dispatch a callback, probe a group or replay an earlier block.
+        const stage = stages[0];
+        if (!stage && !pass) kept = data.length;
+        else {
+          kept += window!.counts.at(-1)!;
+          for (let i = b + 1; i < data.blocks.length; i++) {
+            const next = data.blocks[i]!;
+            const size = next[0]!.length;
+            if (shouldCooperate(size)) yield COOPERATE;
+            meter.guard();
+            kept += window!.run(undefined, next, 0, size, meter);
+            meter.charge(inputCost(window!.counts));
+            if (stage) {
+              stage.matches += window!.counts[1]!;
+              stage.emitted += window!.counts[1]!;
+            }
+          }
+        }
+        resident(data);
+        throw error;
+      }
     }
   }
   cancellationCheckpoint();
   if (plan.groupKeys.length) meter.charge(BigInt(groups.size) * COSTS.stateEntry);
   let result: GroupOutput;
   try {
-    result = yield* finalizeGroups(groups.size, groups.columns(), folds);
+    result = ordered
+      ? yield* finalizeLaneGroups(
+          ordered.states,
+          keys.length + plan.aggSpecs.length,
+          null,
+          groups.columns(),
+        )
+      : yield* finalizeGroups(groups.size, groups.columns(), folds);
   } catch (e) {
     // Resident admission includes the complete output. On a numeric trap,
     // let the ordered reader admit just the prefix before the failing group.
     // The caller restores only this fold, keeping the CTE's sealed blocks.
-    if (e instanceof EngineError && e.state === "numeric_value_out_of_range") return null;
+    if (!ordered?.callbacks && e instanceof EngineError && e.state === "numeric_value_out_of_range")
+      return null;
     throw e;
   }
   if (data && !resident(data, groupBytes(result))) return null;

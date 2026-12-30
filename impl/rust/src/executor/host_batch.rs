@@ -29,6 +29,7 @@ pub(crate) const HOST_BATCH_ROWS: usize = 1024;
 #[derive(Clone, Copy)]
 enum BatchSource<'a, 'r> {
     Held(&'a dyn Fn(usize) -> &'r [Value]),
+    Projected(pipeline::IntegerColumns<'a>, Option<&'a [bool]>),
     Leaf(&'a crate::pmap::Node, usize, &'a Selection<'a>),
 }
 
@@ -568,6 +569,25 @@ impl HostBatch {
         );
     }
 
+    pub(super) fn set_projected(
+        &self,
+        cols: pipeline::IntegerColumns<'_>,
+        selected: Option<&[bool]>,
+        env: &EvalEnv,
+        meter: &Meter,
+    ) -> bool {
+        let n = cols.rows.len();
+        self.set_source_row(
+            0,
+            n,
+            BatchSource::Projected(cols, selected),
+            env,
+            meter,
+            false,
+        );
+        self.covers_window(0, n)
+    }
+
     /// No slot can require another prefetch before the window ends.
     /// Strict NULLs and suppressed arguments are checked at consumption.
     pub(super) fn covers_window(&self, start: usize, len: usize) -> bool {
@@ -813,12 +833,27 @@ fn prefetch(
                 BatchSource::Leaf(node, first, selected) => {
                     node.packed.as_ref().is_some_and(|leaf| {
                         selected.gather(slot, leaf, first, n, &mut members);
-                        gather_lanes(slot, hf, leaf, first, n, env, &mut members).is_some()
+                        gather_lanes(slot, hf, source, n, env, &mut members).is_some()
                     })
+                }
+                BatchSource::Projected(cols, keep) => {
+                    members.clear();
+                    members.extend((0..n).filter(|&i| {
+                        keep.is_none_or(|bits| bits[i]) && (!slot.strict || slot.args.iter().all(|arg| {
+                            !matches!(arg, RExpr::Column(c) if cols.get(*c, i).is_none())
+                        }))
+                    }));
+                    gather_lanes(slot, hf, source, n, env, &mut members).is_some()
                 }
                 BatchSource::Held(_) => false,
             };
         if !packed {
+            if matches!(source, BatchSource::Projected(..)) {
+                // A projected fold already has an ordered evaluator.
+                // Leave this slot unanswered when a bound argument fails.
+                slot.valid.set(0);
+                return;
+            }
             gather_values(slot, source, start, n, env, hf.per_byte, &mut members);
         }
         packed
@@ -911,8 +946,7 @@ fn prefetch(
 fn gather_lanes(
     slot: &Slot,
     hf: &crate::extension::HostFunction,
-    leaf: &crate::format::PackedLeaf,
-    first: usize,
+    source: BatchSource,
     n: usize,
     env: &EvalEnv,
     members: &mut Vec<usize>,
@@ -926,7 +960,20 @@ fn gather_lanes(
     let mut lanes = slot.lanes.borrow_mut();
     for ((lane, form), arg) in lanes.inputs(sig).zip(&slot.args) {
         if let RExpr::Column(c) = arg {
-            lane.fill_packed(form, leaf, *c, first..first + n, members, slot.strict)?;
+            match source {
+                BatchSource::Leaf(node, first, _) => lane.fill_packed(
+                    form,
+                    node.packed.as_ref()?,
+                    *c,
+                    first..first + n,
+                    members,
+                    slot.strict,
+                )?,
+                BatchSource::Projected(cols, _) => {
+                    lane.fill_integers(form, members.iter().map(|&i| cols.get(*c, i)))?
+                }
+                BatchSource::Held(_) => unreachable!(),
+            }
         } else {
             // All other trivial arguments are invariant over this window.
             if unfetched(arg, &[], env) {
@@ -973,6 +1020,7 @@ fn gather_values(
                 continue;
             }
             BatchSource::Leaf(..) => &[],
+            BatchSource::Projected(..) => unreachable!(),
         };
         let len = members.len();
         for (j, a) in slot.args.iter().enumerate() {
@@ -1806,6 +1854,7 @@ fn selected_rows_reach_fold_callbacks() {
     use crate::{Database, Environment, HostFunction, LaneError, OpenOptions, Outcome, Volatility};
     thread_local! {
         static SUBMITTED: Cell<usize> = const { Cell::new(0) };
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
     }
     let path = std::env::temp_dir().join(format!("{}-jed-fold-calls.jed", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -1835,6 +1884,7 @@ fn selected_rows_reach_fold_callbacks() {
                 "i32",
                 Box::new(|ctx, a, out| {
                     SUBMITTED.set(SUBMITTED.get() + a[0].len());
+                    LARGEST.set(LARGEST.get().max(a[0].len()));
                     for (i, &id) in a[0].as_i32().iter().enumerate() {
                         assert!(id % 5 < 2, "WHERE rejected {id}");
                         let missing = ctx.lane_nulls(1).is_some_and(|m| m[i]);
@@ -2126,6 +2176,44 @@ fn selected_rows_reach_fold_callbacks() {
     };
     assert_eq!(e.message(), "selected failure");
     assert_eq!(FOLDED_ROWS.get(), 4); // rows 1, 5, 6, 10
+    // A plan profile alone cannot distinguish a real typed gather from
+    // calling a one-row kernel in a loop. Verify the submitted positions
+    // and width, including the suffix handed to a spilling group table.
+    db.set_max_query_memory_bytes(crate::Limit::At(8 << 20))
+        .unwrap();
+    for (cte, input, spill) in [
+        ("", "(SELECT v,id,k FROM t WHERE k>=0 LIMIT 600) d", false),
+        (
+            "WITH d AS MATERIALIZED (SELECT v,id,k FROM t WHERE k>=0)",
+            "d",
+            false,
+        ),
+        ("", "(SELECT v,id,k FROM t WHERE k>=0 LIMIT 600) d", true),
+    ] {
+        if spill {
+            db.set_work_mem(crate::Limit::At(64)).unwrap();
+        }
+        for tail in ["", " GROUP BY k ORDER BY k"] {
+            SUBMITTED.set(0);
+            LARGEST.set(0);
+            let sql = format!(
+                "{cte} SELECT sum(lane_probe(id,v,false)+1) FILTER (WHERE k<2),
+                    count(*) FILTER (WHERE k>=2) FROM {input}{tail}"
+            );
+            let Outcome::Query { rows, .. } = db.query_outcome(&sql, &[]).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(SUBMITTED.get(), 240, "{sql}");
+            assert!(LARGEST.get() > 1, "{sql}");
+            if tail.is_empty() {
+                assert_eq!(rows, vec![vec![Value::Int(400), Value::Int(360)]]);
+            } else {
+                assert_eq!(rows.len(), 5);
+                assert_eq!(rows[..2], vec![vec![Value::Int(200), Value::Int(0)]; 2]);
+                assert_eq!(rows[2..], vec![vec![Value::Null, Value::Int(120)]; 3]);
+            }
+        }
+    }
     drop(db);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));

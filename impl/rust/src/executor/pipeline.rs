@@ -13,6 +13,33 @@ pub(crate) use positions::window_positions;
 mod predicate;
 pub(super) mod selection;
 pub(crate) use owned::CteBuffer;
+/// Logical columns at a producer boundary. Slots are borrowed, and
+/// the position vector orders just the survivors of this window.
+#[derive(Clone, Copy)]
+pub(super) struct IntegerColumns<'a> {
+    columns: &'a [&'a [Option<i64>]],
+    slots: &'a [usize],
+    pub rows: &'a [u8],
+    pub types: &'a [ColType],
+}
+
+impl IntegerColumns<'_> {
+    #[inline]
+    pub fn get(self, c: usize, i: usize) -> Option<i64> {
+        self.columns[self.slots[c]][self.rows[i] as usize]
+    }
+
+    pub fn value(self, c: usize, i: usize) -> Value {
+        match self.get(c, i) {
+            None => Value::Null,
+            Some(x) => match &self.types[c] {
+                ColType::Host(h) => crate::host_type::host_int_value_of(&h.entry, x),
+                _ => Value::Int(x),
+            },
+        }
+    }
+}
+
 const INTEGER_BATCH: usize = 256;
 
 // A single reader with a finite LIMIT can pull behind a MATERIALIZED
@@ -79,7 +106,7 @@ fn aggregate_eligible(plan: &SelectPlan, body: &SelectPlan) -> bool {
         })
         && plan.grouping_specs.is_empty()
         && !plan.agg_specs.is_empty()
-        && plan.agg_specs.iter().all(vectorized_spec_eligible)
+        && plan.agg_specs.iter().all(direct_fold_spec)
 }
 
 // The cursor owns positions, never references into its caller's plan.
@@ -420,6 +447,11 @@ impl Pipeline {
                     meter,
                     |_, _, _| Ok(false),
                     |i, m| {
+                        if let Some(filter) = &plan.agg_specs[i].filter
+                            && !filter.eval(&self.input, env, m)?.is_true()
+                        {
+                            return Ok(None);
+                        }
                         m.charge(COSTS.aggregate_accumulate);
                         match &plan.agg_specs[i].operand {
                             None => Ok(Some(Value::Null)),
@@ -446,12 +478,19 @@ impl Pipeline {
             .map(|s| Acc::from_spec(s, &env.exec.session.time_zone))
             .collect();
         let filter = plan.post_join_filter();
-        if let [input] = inputs.as_slice() {
+        if let [input] = inputs.as_slice()
+            && plan.agg_specs.iter().all(vectorized_spec_eligible)
+        {
             self.fold_integers(plan, input.plan, filter.as_ref(), meter, &mut accs)?;
         }
         while self.next_input(&inputs, env, filter.as_ref(), meter)? {
             meter.checkpoint()?;
             for (a, spec) in accs.iter_mut().zip(&plan.agg_specs) {
+                if let Some(filter) = &spec.filter
+                    && !filter.eval(&self.input, env, meter)?.is_true()
+                {
+                    continue;
+                }
                 meter.charge(COSTS.aggregate_accumulate);
                 let v = match &spec.operand {
                     None => Value::Null,
@@ -725,7 +764,7 @@ impl IntegerProjection {
 
     // Keep the source reader visible in the per-slot projection loop.
     #[inline(always)]
-    fn eval(
+    pub(super) fn eval(
         &self,
         read: impl Fn(IntegerInput) -> Option<i64>,
     ) -> std::result::Result<Option<i64>, ()> {

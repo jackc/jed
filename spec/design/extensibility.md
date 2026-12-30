@@ -578,9 +578,10 @@ allocation choice, invisible to rows, cost, and errors.
   combined rows, once they are all read (the residual after pushdown, planner.md §3.2);
 - **aggregate operands** on the grouped path: the operand of every aggregate without a `FILTER`,
   over the post-`WHERE` rows, prefetched afresh for each grouping set;
-- **aggregate operands and computed grouping keys in a direct base-table
-  fold** ([memory.md §5.4](memory.md)). Prefetch eligible calls
-  within a bounded window of the current leaf,
+- **aggregate operands in the [common aggregate consumer](layout-classes.md#common-aggregate-consumer)**
+  and computed grouping keys in a direct base-table fold
+  ([memory.md §5.4](memory.md)). Prefetch eligible calls
+  within a bounded window of the current leaf or projected input,
   at most 256 rows and subject to the same remaining-budget cap.
   When a packed predicate can determine membership in advance, use
   the same selection for the scan and the callback arguments. Leading
@@ -615,7 +616,7 @@ probe or an index-nested-loop seek, each charged as it runs — and combined one
 run of pairs is in hand), the `WHERE` the columnar lane and the streaming sort's input evaluate
 inside the tree walk (on each record as the walk decodes it into a reused scratch record,
 packed-leaf.md §11 A3 — no rows are in hand, so it would need a read-ahead window inside the walk),
-an aggregate operand under `FILTER` outside a direct fold with a ready selection or on the
+an aggregate operand under `FILTER` without a ready selection or on the
 bounded-spill lane (its input is pushed to the fold row by row from a spool, memory.md §6.6), a
 `MERGE` assignment call that reads the target row (a source row's target rows are found by its probe
 inside the matching loop) or sits in a `NOT MATCHED BY SOURCE` clause, `INSERT … VALUES` (whose

@@ -5,7 +5,7 @@ import "encoding/binary"
 // Composed expressions use physical row positions for checked arithmetic.
 // A direct grouped operand stays in its compact callback lane.
 type hostFoldWindow struct {
-	typedExpressions
+	*typedExpressions
 	calls    []hostFoldColumn
 	roots    []*typedExpr // nil for direct grouped operands and COUNT(*)
 	group    *hostWindowGroups
@@ -28,13 +28,7 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 	if len(specs) > maxTypedSlots || len(keys) > 1 || len(keys) == 1 && !foldIntegerType(&types[keys[0]]) {
 		return nil
 	}
-	for i := range b.slots {
-		f := b.slots[i].typed
-		if f == nil || !(layoutClasses[f.laneResult.class].integer || f.laneResult.class == layoutFloat32 || f.laneResult.class == layoutFloat64) {
-			return nil
-		}
-	}
-	w := &hostFoldWindow{roots: make([]*typedExpr, len(b.outputs)), floatRun: len(keys) == 0}
+	w := &hostFoldWindow{typedExpressions: &typedExpressions{}, roots: make([]*typedExpr, len(b.outputs)), floatRun: len(keys) == 0}
 	var key *typedExpr
 	if len(keys) != 0 {
 		c := keys[0]
@@ -44,6 +38,32 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 		}
 		key = w.input(c, class)
 		w.batch.columns[key.slot].host = types[c].Host
+	}
+	if !w.bindOperands(b, types, specs, env, key != nil) {
+		return nil
+	}
+	if key != nil {
+		// Bind column pointers only after the final scratch slot is added.
+		w.group = &hostWindowGroups{key: &w.batch.columns[key.slot]}
+		w.group.bind(w, b.outputs, specs, env.exec.session.timeZone)
+		for i := range b.selections {
+			if b.selections[i].filter != nil {
+				w.group.ops[i].selected = &b.selections[i].selected
+			}
+		}
+	}
+	return w
+}
+
+// Bind the consumer independently of the source. A packed grouped fold
+// can consume compact results directly. Other reductions need a typed
+// result at the same physical position as its input and group key.
+func (w *hostFoldWindow) bindOperands(b *hostBatch, types []colType, specs []aggSpec, env *evalEnv, compactCalls bool) bool {
+	for i := range b.slots {
+		f := b.slots[i].typed
+		if f == nil || !(layoutClasses[f.laneResult.class].integer || f.laneResult.class == layoutFloat32 || f.laneResult.class == layoutFloat64) {
+			return false
+		}
 	}
 	compact := 0
 	for i := range b.outputs {
@@ -57,7 +77,7 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 			// of AND still reaches the right operand.
 			predicate := w.nativePredicate(spec.filter, types, env)
 			if predicate == nil {
-				return nil
+				return false
 			}
 			b.selections[i].filter = predicate
 			w.floatRun = false
@@ -66,7 +86,7 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 			b.windowOnly, out.fixed, w.floatRun = true, true, false
 			continue
 		}
-		if key != nil && out.direct != nil {
+		if compactCalls && out.direct != nil {
 			compact++
 			continue
 		} else if out.direct != nil {
@@ -81,23 +101,23 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 				t, ok = types[spec.operand.index], true
 			}
 			if !ok || !batchReduction(spec, &t) || !(leafIntegerLayout(&t) || leafFloatType(&t) || leafBool(&t)) {
-				return nil
+				return false
 			}
 			x := w.bindValue(spec.operand, types, env)
 			if x == nil {
-				return nil
+				return false
 			}
 			w.roots[i], out.units, out.fixed = x, x.cost, true
 			b.windowOnly = true
 		}
 		if w.roots[i] == nil {
-			return nil
+			return false
 		}
 		c := w.batch.columns[w.roots[i].slot].class
 		w.floatRun = w.floatRun && (c == layoutFloat32 || c == layoutFloat64)
 	}
 	if compact+len(w.batch.columns) > maxTypedSlots {
-		return nil
+		return false
 	}
 	if w.branchBound > 0 {
 		w.batch.perRow = new([typedBatchRows]int64)
@@ -108,17 +128,7 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 		// costs. Include the transition bound even in that case.
 		b.branchBound = satAddInt64(b.branchBound, costs.AggregateAccumulate*int64(len(specs)))
 	}
-	if key != nil {
-		// Bind column pointers only after the final scratch slot is added.
-		w.group = &hostWindowGroups{key: &w.batch.columns[key.slot]}
-		w.group.bind(w, b.outputs, specs, env.exec.session.timeZone)
-		for i := range b.selections {
-			if b.selections[i].filter != nil {
-				w.group.ops[i].selected = &b.selections[i].selected
-			}
-		}
-	}
-	return w
+	return true
 }
 
 func (w *hostFoldWindow) result(s *hostBatchSlot) *typedExpr {
@@ -209,6 +219,10 @@ func (w *hostFoldWindow) prepareInputs(b *hostBatch, l *paxLeaf, first, rows, ke
 		clear(w.batch.perRow[:rows])
 	}
 	p := predicateBatch{regions: l.regions, first: first, rows: rows, native: &w.batch, perRow: w.batch.perRow}
+	return w.selectInputs(b, p, kept)
+}
+
+func (w *hostFoldWindow) selectInputs(b *hostBatch, p predicateBatch, kept int) bool {
 	for i := range b.selections {
 		s := &b.selections[i]
 		if s.filter != nil {
@@ -249,6 +263,23 @@ func (w *hostFoldWindow) chargeInputs(b *hostBatch, read, kept int, run *hostFol
 	}
 }
 
+func (w *hostFoldWindow) evaluateInputs(b *hostBatch) bool {
+	for _, col := range w.calls {
+		col.src.windowResult().expandNumeric(&w.batch.columns[col.dst])
+	}
+	for i, root := range w.roots {
+		active := &w.batch.selected
+		if b.selections != nil && b.selections[i].filter != nil {
+			active = &b.selections[i].selected
+		}
+		if root != nil && root.eval(&w.batch, active) == nil {
+			b.detachResults()
+			return false
+		}
+	}
+	return true
+}
+
 // The checked expressions are speculative until every operand succeeds.
 // On failure the visitor owns every prefetched answer and resolves the
 // first error in row and operand order. On spill it owns only the suffix.
@@ -265,18 +296,8 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 		run.filter = filterCost
 		return rows, 0, nil
 	}
-	for _, col := range w.calls {
-		col.src.windowResult().expandNumeric(&w.batch.columns[col.dst])
-	}
-	for i, root := range w.roots {
-		active := &w.batch.selected
-		if b.selections != nil && b.selections[i].filter != nil {
-			active = &b.selections[i].selected
-		}
-		if root != nil && root.eval(&w.batch, active) == nil {
-			b.detachResults()
-			return 0, 0, nil
-		}
+	if !w.evaluateInputs(b) {
+		return 0, 0, nil
 	}
 	if err := m.Poll(); err != nil {
 		return 0, 0, err

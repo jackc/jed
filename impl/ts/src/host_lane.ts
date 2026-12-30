@@ -23,6 +23,7 @@ import { classBodyWidth, classInteger, scalarLayout } from "./layout.ts";
 import { TAG_INLINE_BARE } from "./leaf_compact.ts";
 import type { PackedLeaf, Span } from "./pmap.ts";
 import type { FoldSelection } from "./span_filter.ts";
+import type { ProjectedIntegers } from "./integer_window.ts";
 import { isTextLike } from "./types.ts";
 import { decodeUtf8Text, utf8CodePoints } from "./utf8_text.ts";
 import type { LayoutClass } from "./layout_gen.ts";
@@ -886,6 +887,58 @@ export class HostLaneScratch {
             mask[i] = 1;
           }
         }
+      } else {
+        this.args[j] = fillLane(b, form, src, n);
+        if (src.kind === "null") mask = b.maskOf(n).fill(1);
+      }
+      this.nulls[j] = mask;
+    }
+    return n;
+  }
+
+  // Never loan a producer's buffer to a host kernel. Gather selected
+  // arguments into its private typed lanes and retain the inverse map.
+  projected(
+    forms: readonly LaneForm[],
+    sources: (number | Value)[],
+    input: ProjectedIntegers,
+    member: number[],
+    strict: boolean,
+    selected?: FoldSelection,
+  ): number {
+    let n = 0;
+    position: for (let k = 0; k < member.length; k++) {
+      member[k] = -1;
+      if (selected && !selected.keep[k]) continue;
+      if (strict) {
+        for (const src of sources) {
+          if (typeof src === "number" ? input.read(src, k) === null : src.kind === "null")
+            continue position;
+        }
+      }
+      member[k] = n++;
+    }
+    if (!n) return 0;
+    this.args.length = this.nulls.length = sources.length;
+    for (const [j, src] of sources.entries()) {
+      this.argBufs[j] ??= new LaneBuffer();
+      const b = this.argBufs[j];
+      const form = forms[j]!;
+      let mask: Uint8Array | null = null;
+      if (typeof src === "number") {
+        const wide = form.cls === "int64";
+        const lane = wide ? b.i64Of(n) : form.cls === "int32" ? b.i32Of(n) : b.i16Of(n);
+        for (let k = 0; k < member.length; k++) {
+          const i = member[k]!;
+          if (i < 0) continue;
+          const x = input.read(src, k);
+          if (x === null) {
+            mask ??= b.maskOf(n);
+            mask[i] = 1;
+          }
+          lane[i] = wide ? BigInt(x ?? 0) : Number(x);
+        }
+        this.args[j] = lane;
       } else {
         this.args[j] = fillLane(b, form, src, n);
         if (src.kind === "null") mask = b.maskOf(n).fill(1);

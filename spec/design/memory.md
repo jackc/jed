@@ -403,8 +403,10 @@ contract, because it decides what a statement reserves:
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
   `count(*)`, `count`, `sum`, `avg`, `min`, `max` (`sum`/`avg` over an integer,
   decimal, or float) over a bare column or over an expression on the allowlist.
-  A direct base-table fold admits nonvolatile host callbacks in operands
-  and grouping expressions. Preserve bounded batching of eligible calls
+  The [common aggregate consumer](layout-classes.md#common-aggregate-consumer)
+  admits nonvolatile host callbacks in operands, including over eligible
+  inline projections and sealed CTE inputs. Direct base-table folds also
+  admit them in grouping expressions. Preserve bounded batching of eligible calls
   ([extensibility.md §4.2.1](extensibility.md)). The selected positions
   and typed result lanes are bounded scratch for the current window
   ([layout-classes.md §7.4](layout-classes.md#74-host-lane-kernels)).
@@ -415,15 +417,21 @@ contract, because it decides what a statement reserves:
   lookup cache for integer keys may hold recent group ordinals. The
   ordinary group table owns the representatives and all charged state.
   Larger trees use ordinary evaluation.
-  A group or spill entry never borrows that scratch. Inline producers retain
-  their existing eligibility and exclude callbacks in aggregate operands.
+  A group or spill entry never borrows that scratch. An inline producer
+  retains its own projection and predicate restrictions. Apply the
+  aggregate rules to the consumer of its output.
   A registration naming an engine kernel uses the kernel's operation and
   physical representation for these checks. Keep the declared SQL type
-  for grouping, output and errors. In direct folds over a page-backed
-  base table admit aggregate `FILTER` conditions on the same safe-to-discard
-  allowlist. A committed memory database can use packed pages too.
-  Unpacked working stores and inline producers retain their ordinary
-  filtered execution. Establish each group from the
+  for grouping, output and errors. Admit aggregate `FILTER` conditions
+  on the same safe-to-discard allowlist over page-backed direct scans,
+  inline inputs and typed CTE readers. A committed memory database can
+  use packed pages too. An unpacked working store can still use ordinary
+  evaluation. An inline chain reserves groups as it streams. Materialized
+  CTEs retain the reservations for their producer and readers. On an
+  operand error, account for the reader's completed input and the reached
+  group state at the same phases as the ordinary execution. A conservative
+  capacity check before callback dispatch creates no reservation of its own.
+  Establish each group from the
   post-`WHERE` rows before applying any aggregate selection, even if all
   transitions are skipped. Selections and row-to-group positions occupy
   bounded [window scratch](layout-classes.md#74-host-lane-kernels).

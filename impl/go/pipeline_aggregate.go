@@ -9,6 +9,8 @@ import (
 // before reading input, then trade it for its synthetic result row.
 func (p *inlinePipeline) aggregate() (emitter, error) {
 	defer p.child.close()
+	saved := p.env.hostBatch
+	defer func() { p.env.hostBatch = saved }()
 	if len(p.plan.groupKeys) > 0 {
 		return p.grouped()
 	}
@@ -68,16 +70,35 @@ func (p *inlinePipeline) recordRowFold(batched int64) {
 	paths.rowAggregate(grouped, p.consumerPassed-batched)
 }
 
+// On an ordered handover, FILTER is still evaluated before its
+// operand and transition, including COUNT(*) with no operand.
+func pipelineOperand(spec *aggSpec, row storedRow, env *evalEnv, m *costMeter) (Value, bool, error) {
+	if spec.filter != nil {
+		pass, err := spec.filter.eval(row, env, m)
+		if err != nil || !pass.isTrue() {
+			return Value{}, false, err
+		}
+	}
+	m.Charge(costs.AggregateAccumulate)
+	v := NullValue()
+	if spec.operand != nil {
+		var err error
+		v, err = spec.operand.eval(row, env, m)
+		if err != nil {
+			return Value{}, false, err
+		}
+	}
+	return v, true, nil
+}
+
 func foldPipelineRow(plan *selectPlan, accs []*acc, row storedRow, env *evalEnv, m *costMeter) error {
 	for j, spec := range plan.aggSpecs {
-		m.Charge(costs.AggregateAccumulate)
-		v := NullValue()
-		if spec.operand != nil {
-			var err error
-			v, err = spec.operand.eval(row, env, m)
-			if err != nil {
-				return err
-			}
+		v, keep, err := pipelineOperand(&spec, row, env, m)
+		if err != nil {
+			return err
+		}
+		if !keep {
+			continue
 		}
 		if err := accs[j].fold(v, m); err != nil {
 			return err
@@ -111,6 +132,13 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 	// always admits its complete window or advances nothing.
 	scan.batch.perRow = nil
 	r := chain[len(chain)-1].reader
+	if r.hasCallbacks() {
+		defer func() {
+			if p.pending != nil {
+				p.pending.host.detachResults()
+			}
+		}()
+	}
 	var reuse aggregateReuse
 	if accs != nil {
 		reuse = sharedAggregates(r.plan.aggSpecs, r.roots, m, false)
@@ -199,9 +227,16 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 			if count > 0 && groups != nil && !groups.evaluateKeys(r, &active) {
 				return nil
 			}
-			if dest == nil && count > 0 && !r.evaluate(&active) {
-				tools.typed.replayed++
-				return nil
+			if dest == nil && count > 0 {
+				// If a later probe declines this window, the ordered reader
+				// inherits the answers without repeating the callbacks.
+				if r.hasCallbacks() {
+					p.pending = r.consumer
+				}
+				if !r.evaluateAggregates(&active, m, left-charge) {
+					tools.typed.replayed++
+					return nil
+				}
 			}
 		}
 		// The consumer settles its own charges. Include them in the proof
@@ -232,6 +267,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 				return nil
 			}
 		}
+		p.pending = nil
 		if err := m.pollBatch(n); err != nil {
 			return err
 		}

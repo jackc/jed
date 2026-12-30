@@ -313,7 +313,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 			cols = cols[len(p.groupKeys):]
 			if g.accs == nil && dense != nil {
 				if err := fold.writeDense(i, g, cols, at, &digits); err != nil {
-					return groupOutput{}, err
+					return out.prefix(i), err
 				}
 				continue
 			}
@@ -326,13 +326,13 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		if dense != nil {
 			accs, err = fold.finalAccs(i, g, zone, m)
 			if err != nil {
-				return groupOutput{}, err
+				return out.prefix(i), err
 			}
 		}
 		if out.reader == nil {
 			out.rows[i], err = reuse.finalizeRow(g.keys(), accs)
 			if err != nil {
-				return groupOutput{}, err
+				return out.prefix(i), err
 			}
 			continue
 		}
@@ -342,7 +342,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 			}
 			v, err := a.finalize(nil)
 			if err != nil {
-				return groupOutput{}, err
+				return out.prefix(i), err
 			}
 			cols[j].put(at, v)
 		}
@@ -362,6 +362,22 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		}
 	}
 	return out, nil
+}
+
+// Keep only completed synthetic rows for memory accounting when
+// finalization fails. No part of an errored result is emitted.
+func (out groupOutput) prefix(n int) groupOutput {
+	if out.reader == nil {
+		out.rows = out.rows[:n]
+	} else {
+		src := out.reader.source
+		src.n = n
+		src.blocks = src.blocks[:(n+typedBatchRows-1)/typedBatchRows]
+		if tail := n % typedBatchRows; tail != 0 {
+			src.blocks[n/typedBatchRows].rows = tail
+		}
+	}
+	return out
 }
 
 // Write compact states directly into the result columns.
@@ -437,7 +453,7 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int, 
 			dst := &cols[j]
 			plan := p.specs[j].plan
 			switch {
-			case plan == planCount:
+			case plan == planCount || plan == planCountStar:
 				dst.i64[at] = int64(s.count)
 			case s.count == 0:
 				dst.put(at, NullValue())

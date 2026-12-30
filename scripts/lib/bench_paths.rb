@@ -22,6 +22,17 @@ module BenchPaths
     "CREATE FUNCTION chars(text) RETURNS i32 LANGUAGE internal AS 'text_length'"
   ].freeze
 
+  def lane_fixture(key = "g%64")
+    [
+      "CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64, w i32, short_key ord16, o ord64, " \
+      "x f32, y f64, l label, b bool)",
+      "INSERT INTO s SELECT g, #{key}, CASE WHEN g%7<>0 THEN (g-2048)::i64 END, " \
+      "CASE WHEN g%11<>0 THEN g%13 END, ('#'||(g%64)::text)::ord16, " \
+      "CASE WHEN g%7<>0 THEN ord64((g-2048)::i64) END, (g%64)::f32, (1+g%2)::f64, " \
+      "('Ab'||(g%64)::text)::label, g%2=0 FROM generate_series(1,4096) g"
+    ]
+  end
+
   def check_paths(paths, context)
     valid = paths.is_a?(Array) && paths.all? do |entry|
       next false unless entry.is_a?(Array) && entry.size == 5

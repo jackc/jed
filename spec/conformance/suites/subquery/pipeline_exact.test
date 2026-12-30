@@ -1,5 +1,5 @@
 # Exact totals and ordinary consumers of projected integers share one input.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.derived_table, query.table_alias, query.cte, query.subquery_scalar, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.having, query.order_by, query.order_by_pk_scan, query.limit, query.offset, expr.arithmetic, cast.operator, types.i32, types.i64, types.decimal, resource.cost_limit, resource.query_memory, error.overflow_trap
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.derived_table, query.table_alias, query.cte, query.subquery_scalar, query.where_eq, query.comparison_order, query.aggregates, query.aggregate_filter, query.group_by, query.having, query.order_by, query.order_by_pk_scan, query.limit, query.offset, expr.arithmetic, cast.operator, types.i32, types.i64, types.decimal, resource.cost_limit, resource.query_memory, error.overflow_trap
 
 statement ok
 CREATE TABLE amounts (id i32 PRIMARY KEY, k i32, v i64)
@@ -135,3 +135,40 @@ WITH p AS MATERIALIZED (SELECT v FROM endpoints) SELECT (SELECT count(*) FROM p 
 2
 1
 0
+
+# Each selection applies before its operand. The two values in group
+# one would overflow on addition. Both empty groups must still appear.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IIDII nosort
+SELECT k,count(*),sum(v+v) FILTER (WHERE v<1000000000000000000),count(v) FILTER (WHERE v<0),count(*) FILTER (WHERE v>0)
+FROM (SELECT v,k FROM amounts) d GROUP BY k ORDER BY k
+----
+1
+3
+NULL
+0
+2
+2
+2
+NULL
+0
+0
+NULL
+2
+4
+1
+1
+
+# Independent filters over a materialized reader. An empty filtered
+# fold returns NULL while its sibling still counts all seven positions.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IDDI nosort
+WITH p AS MATERIALIZED (SELECT v AS x,k AS g FROM amounts)
+SELECT count(*),sum(x+x) FILTER (WHERE x<1000000000000000000),sum(x+x) FILTER (WHERE g<0),count(*) FILTER (WHERE g=1) FROM p
+----
+7
+4
+NULL
+3

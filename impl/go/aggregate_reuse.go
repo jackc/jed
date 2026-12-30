@@ -11,7 +11,7 @@ type aggregateReuse []struct {
 // have already assigned a column index to each distinct bound expression.
 // Pipeline inputs use the producing slot, not the position in the SELECT.
 func sharedAggregates(specs []aggSpec, roots []*typedExpr, m *costMeter, grouped bool) aggregateReuse {
-	if len(specs) < 2 || len(specs) > maxTypedSlots || m.cancel != nil || m.queryMemoryActive() {
+	if len(specs) < 2 || len(specs) > maxTypedSlots || m.cancel != nil || m.queryMemoryActive() || hasAggregateFilter(specs) {
 		return nil
 	}
 	var reuse aggregateReuse

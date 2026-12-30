@@ -1532,12 +1532,15 @@ follow the ordinary post-aggregation rules.
 Open and charge the producer as above, then reserve the empty group before
 reading any rows. Even an outer LIMIT 0 windows the **result**, so aggregation
 runs to completion or error. For each inner output apply the residual WHERE.
-For each survivor take the fold checkpoint and, in aggregate list order, charge
-`aggregate_accumulate`, evaluate the operand if present and update that state
-before reading the next row. Keep input order including reverse scans. Thus an
+For each survivor take the fold checkpoint and, in aggregate list order,
+evaluate any aggregate `FILTER` as a Boolean value. Only for an accepted
+input charge `aggregate_accumulate`, evaluate the operand if present and
+update that state. An unfiltered aggregate accepts every survivor. Apply
+this order before reading the next row, including on reverse scans. Thus an
 operand error can precede an error in a later producer row. A speculative batch
 may commit only if it preserves this order of observable effects. On an
-expression trap replay from the first uncommitted input in order.
+expression trap continue in order from the first uncommitted input,
+consuming any callback answers already available for those positions.
 
 Finalize even on empty input, release the group entry, then admit its synthetic
 row. ANALYZE attributes producer and filter work as above. Aggregate includes
@@ -1560,6 +1563,16 @@ key, reservation and operand errors relative to later inputs. A speculative
 batch must also preserve the first key representative, each group's input
 order and the reservation sequence. Resume ordered pulls at the first
 uncommitted row if the batch could cross a spill or error boundary.
+
+Charge `state_entry` for the inline map at handoff to finalization.
+An operand error before handoff still pays for the reached scan,
+projections, keys, filters and transitions. This includes the failing
+operand and excludes later positions in its window. A materialized
+reader follows the ordinary buffered schedule instead. Its input is
+already charged, including any filtering projection, and it owes
+`state_entry` for the groups admitted before the error, including a
+new key on the failing row. These charges affect the remaining session
+budget. See `session/lifetime_aggregate_jed.test`.
 
 Finalize groups in creation order. Empty input gives zero groups. Use the
 ordinary grouped HAVING, sort, result window and ANALYZE attribution in
@@ -1595,8 +1608,9 @@ still apply after finalization.
 ANALYZE records a frame per block. Its relation includes the complete
 child cost, Filter adds the local predicate work and the root includes
 the block's projections. A speculative batch commits all window positions
-together with the scan and the folds. On a trap or spill boundary replay
-from the first uncommitted row with every window intact. See
+together with the scan and the folds. On a trap or spill boundary resume
+from the first uncommitted row with every window intact, including
+answered callback positions. See
 `subquery/pipeline_chain.test` and `subquery/pipeline_chain_limits.test`.
 
 ### GiST distance ordering
@@ -2763,12 +2777,17 @@ the existing memory checks, ordered transitions and cancellation polling.
 If the proof fails, use the usual checks from the next unconsumed input.
 No reservation, refund, replay or additional callback invocation is needed.
 
-**Direct aggregate filters.** Charge each aggregate's `FILTER` as a
+**Aggregate filters.** Charge each aggregate's `FILTER` as a
 Boolean value on every input reaching it after `WHERE`. Attribute this
 work to the aggregate, independently of any scan predicate. Charge
 the operand and `aggregate_accumulate` only for TRUE, including a
 selected NULL operand. Keep group admission and key charges independent
 of these selections. The same bounded debits and scan checkpoints apply.
+The [common aggregate consumer](layout-classes.md#common-aggregate-consumer)
+preserves each producer's own scan, projection and materialization charges.
+An inline consumer uses its ordinary streaming checkpoints. A sealed reader
+uses the existing materialized reference schedule. Filtering an aggregate
+does not reduce the charged number of producer rows or group lookups.
 Treat a filtered fold as an expression attempt even without a ceiling,
 since its condition can fail before a later scan predicate.
 

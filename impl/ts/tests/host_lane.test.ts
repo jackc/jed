@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { Meter } from "../src/cost.ts";
+import { type Meter, queryMemoryPeak } from "../src/cost.ts";
 import { FoldCharges, HostBatch } from "../src/host_batch.ts";
 import { HostLaneScratch, PackedInput } from "../src/host_lane.ts";
 import {
@@ -1072,6 +1072,129 @@ test("ordered reductions keep compact positions across groups and spill handover
     s.close();
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("projected folds compact independent callback selections under both ceilings", () => {
+  const calls: number[] = [];
+  const submitted: bigint[] = [];
+  let failAt = 0n;
+  const b = Environment.builder();
+  b.registerFunction({
+    name: "probe_row",
+    argTypes: ["i64"],
+    result: "i64",
+    volatility: "immutable",
+    cost: 5n,
+    kernel: (_ctx, args) => {
+      const x = args[0]!;
+      if (x.kind === "int" && x.int === failAt)
+        throw new EngineError("invalid_parameter_value", "probe failed");
+      return x;
+    },
+  });
+  b.registerFunction({
+    name: "probe",
+    argTypes: ["i64"],
+    result: "i64",
+    volatility: "immutable",
+    cost: 5n,
+    laneKernel: (_ctx, args, out) => {
+      const values = args[0] as BigInt64Array;
+      calls.push(values.length);
+      for (const [j, v] of values.entries()) {
+        submitted.push(v);
+        if (v === failAt)
+          throw new HostLaneError(j, new EngineError("invalid_parameter_value", "probe failed"));
+      }
+      (out as BigInt64Array).set(values);
+      values.fill(0n);
+    },
+  });
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({
+    maxCost: 100_000n,
+    lifetimeMaxCost: 1_000_000n,
+    maxQueryMemoryBytes: 1_048_576n,
+    capturePaths: true,
+  });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64)");
+    s.execute(
+      "INSERT INTO t SELECT g,g%16,CASE WHEN g%7<>0 THEN g END FROM generate_series(1,513) g",
+    );
+    const body = "SELECT k,v FROM t WHERE k>=4 LIMIT 1024";
+    for (const [prefix, from] of [
+      ["", `(${body}) d`],
+      [`WITH d AS MATERIALIZED (${body}) `, "d"],
+      [`WITH d AS MATERIALIZED (${body}) `, "(SELECT v,k FROM d WHERE k>=4) p"],
+    ]) {
+      for (const grouped of [true, false]) {
+        const sql = (expr: string) =>
+          prefix +
+          `SELECT ${grouped ? "k," : ""}sum(${expr}) FILTER (WHERE v>255),` +
+          `sum(${expr}) FILTER (WHERE v<=255),count(*) FILTER (WHERE k>9),count(*) FROM ${from}` +
+          (grouped ? " GROUP BY k ORDER BY k" : "");
+        const want = rowsOf(s, sql("v"));
+        calls.length = submitted.length = 0;
+        const rows = s.query(sql("probe(v)"), []);
+        assert.deepEqual([...rows], want);
+        rows.close();
+        assert.ok(largest(calls) > 1 && largest(calls) <= 256, sql("probe(v)"));
+        assert.deepEqual(
+          submitted.map(Number).sort((x, y) => x - y),
+          Array.from({ length: 513 }, (_, i) => i + 1).filter((x) => x % 16 >= 4 && x % 7),
+        );
+        const path = rows.stats.paths.find(
+          (p) => p.path === (grouped ? "group/typed" : "aggregate/typed"),
+        );
+        assert.equal(path?.materializedRows, 0n, sql("probe(v)"));
+      }
+    }
+    // A partial answer remains live through its failing position.
+    const sql = `SELECT k,sum(probe(v)) FILTER (WHERE v>255) FROM (${body}) d GROUP BY k`;
+    const accepted = Array.from({ length: 258 }, (_, i) => i + 256).filter(
+      (x) => x % 16 >= 4 && x % 7,
+    );
+    failAt = 500n;
+    submitted.length = 0;
+    assert.equal(errOf(() => rowsOf(s, sql))?.code, "22023");
+    assert.deepEqual(
+      submitted.map(Number),
+      accepted.filter((x) => x <= 500),
+    );
+    // The sealed reader owes the complete projection even on an early
+    // error. The inline reader owes only its reached position. Both
+    // stop within the aggregate list, before the final count.
+    for (failAt of [5n, 500n]) {
+      for (const mode of ["MATERIALIZED", "NOT MATERIALIZED"]) {
+        const observed = (name: string) => {
+          const sql = `WITH p AS ${mode} (SELECT id,v FROM t WHERE id<>2 LIMIT 513)
+            SELECT id,count(*) FILTER (WHERE v>100),sum(${name}(v)) FILTER (WHERE v>3),count(*)
+            FROM (SELECT v,id FROM p WHERE id>3) d GROUP BY id`;
+          const before = s.lifetimeCost();
+          queryMemoryPeak.value = 0;
+          assert.equal(errOf(() => rowsOf(s, sql))?.code, "22023");
+          return { bytes: queryMemoryPeak.value, cost: s.lifetimeCost() - before };
+        };
+        submitted.length = 0;
+        assert.deepEqual(observed("probe"), observed("probe_row"));
+        assert.deepEqual(
+          submitted.map(Number),
+          Array.from({ length: Number(failAt) - 3 }, (_, i) => i + 4).filter((x) => x % 7),
+        );
+      }
+    }
+    // If the fold cannot stay resident, dispatch only from the spill
+    // reader. No prefetched values from the rejected path can be lost.
+    failAt = 0n;
+    submitted.length = 0;
+    s.setWorkMem(1);
+    rowsOf(s, sql);
+    assert.deepEqual(submitted.map(Number), accepted);
+  } finally {
+    s.close();
+    db.close();
   }
 });
 

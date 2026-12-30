@@ -1592,6 +1592,34 @@ impl LaneCols {
         self.has_nulls.then_some(&self.null_mask[..])
     }
 
+    /// Already-decoded integer columns can be compacted without
+    /// constructing SQL values or re-reading their originating leaf.
+    pub(crate) fn fill_integers(
+        &mut self,
+        form: LaneForm,
+        col: impl Iterator<Item = Option<i64>> + Clone,
+    ) -> Option<()> {
+        use crate::layout_gen::LayoutClass as C;
+        self.set_nulls(col.clone().map(|x| x.is_none()));
+        let values = col.map(Option::unwrap_or_default);
+        match form.class {
+            C::Int16 => {
+                self.i16s.clear();
+                self.i16s.extend(values.map(|x| x as i16));
+            }
+            C::Int32 => {
+                self.i32s.clear();
+                self.i32s.extend(values.map(|x| x as i32));
+            }
+            C::Int64 => {
+                self.i64s.clear();
+                self.i64s.extend(values);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     /// Fill this lane with column `col` (`n ≥ 1` values of a type of `form`), each value as its class
     /// carries it: a bool-class value its boolean (a `boolean`, a bool host value), an integer-class
     /// value its integer (a date its day count, a timestamp or time its microseconds, an integer host

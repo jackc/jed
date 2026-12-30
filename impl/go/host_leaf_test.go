@@ -659,7 +659,7 @@ func TestHostFoldRun(t *testing.T) {
 // previously different SUM and AVG histories.
 func TestHostFoldGroupState(t *testing.T) {
 	t.Parallel()
-	w := &hostFoldWindow{}
+	w := &hostFoldWindow{typedExpressions: &typedExpressions{}}
 	key := w.add(layoutInt64)
 	w.roots = []*typedExpr{w.add(layoutFloat64), w.add(layoutFloat64), w.add(layoutInt32), w.add(layoutInt64)}
 	g := &hostWindowGroups{key: &w.batch.columns[key.slot]}

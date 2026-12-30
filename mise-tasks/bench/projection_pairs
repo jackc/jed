@@ -41,8 +41,27 @@ families = {
   "sparse" => "sum(v)::i64,count(v)",
   "wide" => (1..8).map { |i| "(sum(v)::i64+#{i})*2" }.join(",")
 }
+# Exercise the same consumers over every producer below. Changing the
+# operand from SQL to a lane callback must preserve the physical route
+# through the projection as well as the answer and logical charges.
+combined = {
+  "base" => "sum(v)::i64,count(*)",
+  "filtered" => "sum(v)::i64,count(*) FILTER (WHERE v>0)",
+  "product" => "sum(v*3)::i64,count(*)",
+  "lane" => "sum(lane_scale(v,3))::i64,count(*)",
+  "filtered_product" => "(sum(v*3) FILTER (WHERE v>0))::i64,count(*)",
+  "filtered_lane" => "(sum(lane_scale(v,3)) FILTER (WHERE v>0))::i64,count(*)"
+}
+lane_setup = BenchPaths.lane_fixture
+%w[group whole].each do |kind|
+  combined.each do |form, aggregates|
+    family = "#{kind}_#{form}"
+    families[family] = aggregates
+    fixtures[family] = lane_setup
+  end
+end
 cases = families.flat_map do |family, aggregates|
-  grouped = family != "whole"
+  grouped = family != "whole" && !family.start_with?("whole_")
   key = grouped ? "k," : ""
   tail = grouped ? " GROUP BY k" : ""
   operand = family == "computed" ? "v+v" : "v"
@@ -110,16 +129,24 @@ BenchRun.lock do
   report = [%w[case core us estimate cost paths allocs_per_op bytes_per_op]]
   BenchResults.load_dir(dir).each do |row|
     name = row.fetch("bench")
-    _, family, variant = name.split("_")
+    family, _, variant = name.delete_prefix("projection_").rpartition("_")
     core = row.fetch("lang")
-    checksums[family] ||= row.fetch("checksum")
-    abort "#{name} answer mismatch on #{core}" unless row.fetch("checksum") == checksums.fetch(family)
+    reference = family.sub(/_lane\z/, "_product")
+    checksums[reference] ||= row.fetch("checksum")
+    abort "#{name} answer mismatch on #{core}" unless row.fetch("checksum") == checksums.fetch(reference)
     _, cost, events = paths.fetch(core).fetch(name).first
-    kind = family == "whole" ? "aggregate" : "group"
+    kind = family == "whole" || family.start_with?("whole_") ? "aggregate" : "group"
     folds = events.select { |event| event.first.start_with?("#{kind}/") }
     # Fused producer + consumer windows count all positions entering
     # the window. A separate consumer sees just the selected positions.
     scanned, buffered, kept = family == "sparse" ? [4157, 3118, 258] : [4096, 3072, 2048]
+    if family.start_with?("group_", "whole_")
+      nodes = profiles.fetch(name)
+      abort "#{name} unequal SQL and callback profiles" unless nodes == profiles.fetch("projection_#{reference}_#{variant}")
+      totals = nodes.filter_map { |node| node[6].take(2) if node[4] == "Aggregate" }
+      outputs = kind == "group" ? 32 : 1
+      abort "#{name} aggregate cardinality #{totals.inspect}" unless totals == [[outputs, kept]]
+    end
     # Require exactly one complete result per materialized producer.
     expected_ctes = case variant
     when "materialized", "sealed" then [kept]

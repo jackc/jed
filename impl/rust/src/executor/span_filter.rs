@@ -164,7 +164,11 @@ impl<'a> LaneFilter<'a> {
 pub(super) enum FoldFilter {
     Constant(bool),
     Projected(pipeline::IntegerProjection, pipeline::IntegerPredicate),
-    Integer(Box<pipeline::selection::Selection>, i64),
+    Integer(
+        Box<pipeline::selection::Selection>,
+        usize,
+        pipeline::IntegerPredicate,
+    ),
     Boolean(usize),
     Null(usize, bool),
 }
@@ -210,9 +214,9 @@ impl FoldFilter {
                 test,
             ));
         }
-        let (_, test) = pipeline::IntegerPredicate::bound_column(expr, params)?;
+        let (col, test) = pipeline::IntegerPredicate::bound_column(expr, params)?;
         let selection = pipeline::selection::Selection::bind(expr, types, params)?;
-        Some(Self::Integer(Box::new(selection), test.cost()))
+        Some(Self::Integer(Box::new(selection), col, test))
     }
 
     pub(super) fn select(
@@ -229,7 +233,7 @@ impl FoldFilter {
                     *keep = test.passes(expr.read(node, i).ok()?);
                 }
             }
-            Self::Integer(test, _) => {
+            Self::Integer(test, ..) => {
                 let (n, _) = test.evaluate(node, rows, log)?;
                 selected.fill(false);
                 for &j in &test.rows[..n] {
@@ -250,11 +254,34 @@ impl FoldFilter {
         Some(())
     }
 
+    pub(super) fn select_projected(
+        &self,
+        input: pipeline::IntegerColumns<'_>,
+        selected: &mut [bool],
+    ) -> Option<()> {
+        for (i, keep) in selected.iter_mut().enumerate() {
+            *keep = match self {
+                Self::Constant(b) => *b,
+                Self::Null(c, negated) => input.get(*c, i).is_none() != *negated,
+                Self::Integer(_, c, test) => test.passes(input.get(*c, i)),
+                Self::Projected(expr, test) => test.passes(
+                    expr.eval(|v| match v {
+                        pipeline::IntegerInput::Column(c, _) => input.get(c, i),
+                        pipeline::IntegerInput::Literal(x) => Some(x),
+                    })
+                    .ok()?,
+                ),
+                Self::Boolean(_) => return None,
+            };
+        }
+        Some(())
+    }
+
     pub(super) fn cost(&self) -> i64 {
         match self {
             Self::Constant(_) => 0,
             Self::Projected(expr, test) => expr.cost() + test.cost(),
-            Self::Integer(_, unit) => *unit,
+            Self::Integer(_, _, test) => test.cost(),
             Self::Null(..) => COSTS.operator_eval,
             Self::Boolean(_) => 0,
         }
@@ -264,7 +291,7 @@ impl FoldFilter {
         match self {
             Self::Constant(_) => m.guard(),
             Self::Projected(_, _) => m.charge_guard(self.cost()),
-            Self::Integer(_, unit) => m.charge_guard(*unit),
+            Self::Integer(_, _, test) => m.charge_guard(test.cost()),
             Self::Null(..) => {
                 m.guard()?;
                 m.charge(COSTS.operator_eval);

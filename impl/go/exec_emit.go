@@ -1160,7 +1160,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			return emitter{}, err
 		}
 		if ok {
-			db.paths.add("group/typed", int64(native.count), 0, -1)
+			native.recordGroupPaths(int64(native.count))
 			if result.reader != nil {
 				meter.releaseQuery(native.retained)
 				return result.emit(plan, env, meter, nil, nil)

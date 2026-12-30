@@ -367,8 +367,10 @@ impl GroupOutput {
         meter: &mut Meter,
     ) -> Result<Self> {
         let n = groups.len();
-        meter.charge(n as i64 * COSTS.state_entry);
         let width = plan.group_keys.len();
+        if width != 0 {
+            meter.charge(n as i64 * COSTS.state_entry);
+        }
         let mut cols: Vec<_> = (0..width + plan.agg_specs.len())
             .map(|_| Column::Null)
             .collect();

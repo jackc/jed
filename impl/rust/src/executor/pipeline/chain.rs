@@ -3,7 +3,7 @@ mod floats;
 mod integer_groups;
 mod integer_windows;
 pub(super) use integer_windows::Writer;
-use integer_windows::{Reduction, SourceWindow};
+use integer_windows::{Projected, Reduction, SourceWindow};
 mod mixed;
 mod output;
 pub(super) use mixed::{Mixed, mixed_cte};
@@ -1104,7 +1104,19 @@ impl Chain {
         let schema = projected.as_deref().unwrap_or(types);
         // Bare inline operands already have slots. An expression needs
         // one final projection after the consumer's residual WHERE.
+        // A FILTER or callback binds against the final producer, never
+        // an eager terminal projection of every aggregate argument.
+        let mixed = !direct && !plan.agg_specs.iter().all(vectorized_spec_eligible);
+        if mixed
+            && (!plan.group_exprs.is_empty()
+                || plan.group_keys.len() > 1
+                || data.is_some_and(|d| d.mixed.is_some())
+                || !schema.iter().all(|t| integer_slot(t).is_some()))
+        {
+            return None;
+        }
         let computed = !direct
+            && !mixed
             && (!plan.group_exprs.is_empty()
                 || plan.agg_specs.iter().any(|s| {
                     matches!(
@@ -1127,7 +1139,12 @@ impl Chain {
             return None;
         }
         let mut text_keys = TextKeys::default();
-        let (test, operands) = if direct || computed {
+        let (test, operands) = if mixed {
+            (
+                Test::bind(plan, schema, &text, false, &mut fixed)?,
+                Vec::new(),
+            )
+        } else if direct || computed {
             let (stage, operands) = Project::aggregate(
                 plan,
                 schema,
@@ -1557,6 +1574,7 @@ pub(super) fn inline(
     // Leave the single integer producer to its dedicated SUM/COUNT fold.
     if inputs.len() == 1
         && plan.group_keys.is_empty()
+        && plan.agg_specs.iter().all(vectorized_spec_eligible)
         && base.projections.len() == 1
         && base.limit.is_none()
         && base.offset.is_none()
@@ -1583,6 +1601,32 @@ pub(super) fn inline(
     let Some(mut fold) = Chain::bind(plan, &plans, store.col_types(), env.exec, None) else {
         return Ok(None);
     };
+    if fold.folds.is_empty() {
+        let Some(mut reader) =
+            Projected::bind(&fold, plan, &plans, store.col_types(), true, env, meter)
+        else {
+            return Ok(None);
+        };
+        let initial = meter.accrued;
+        reader.consumer.start(meter)?;
+        scan_leaves(
+            &mut fold,
+            store,
+            KeyBound::unbounded(),
+            base.phys.pk_reverse,
+            None,
+            None,
+            Some(Batch::Consumer(&mut reader, env)),
+            meter,
+        )?;
+        fold.record(env, plan, &plans, initial);
+        reader.observe(env, plan, fold.scanned);
+        let groups = reader.consumer.finish(meter)?;
+        return env
+            .exec
+            .emit_lane_groups(plan, groups, env, meter)
+            .map(Some);
+    }
     let batch = Reduction::bind(&fold, &plans, store.col_types(), true)
         .map(|r| Batch::Projected(r, env.exec.paths.as_deref()));
     let initial = meter.accrued;
@@ -1621,7 +1665,8 @@ pub(super) fn inline(
     output.emit(fold.budget.work, plan, env, meter).map(Some)
 }
 
-enum Batch<'a> {
+enum Batch<'a, 'p> {
+    Consumer(&'a mut Projected<'p>, &'a EvalEnv<'a>),
     Group(integer_groups::IntegerGroups<'a>),
     Float(floats::Whole<'a>),
     Projected(Reduction, Option<&'a paths::PathLog>),
@@ -1636,10 +1681,10 @@ fn scan_leaves(
     reverse: bool,
     variable: Option<&[bool]>,
     eager: Option<&[bool]>,
-    mut batch: Option<Batch<'_>>,
+    mut batch: Option<Batch<'_, '_>>,
     meter: &mut Meter,
 ) -> Result<Option<i64>> {
-    if !fold.start(meter) {
+    if !matches!(batch, Some(Batch::Consumer(..))) && !fold.start(meter) {
         return Ok(None);
     }
     // The leaf readers check every borrowed span, including filtered
@@ -1668,6 +1713,9 @@ fn scan_leaves(
             let n = span.len();
             let scan = COSTS.storage_row_read * n as i64;
             let result = match batch {
+                Batch::Consumer(reader, env) => {
+                    return reader.leaf(fold, node, span, reverse, env, meter);
+                }
                 Batch::Group(groups) => groups.batch(fold, node, span, meter),
                 Batch::Float(whole) => whole.batch(fold, node, span),
                 Batch::Projected(rows, log) => {
@@ -1949,6 +1997,20 @@ pub(super) fn materialized(
     else {
         return Ok(None);
     };
+    if fold.folds.is_empty() {
+        let Some(reader) = Projected::bind(
+            &fold,
+            plan,
+            stage.as_slice(),
+            &data.types,
+            false,
+            env,
+            meter,
+        ) else {
+            return Ok(None);
+        };
+        return reader.sealed(fold, plan, stage.as_slice(), data, env, meter);
+    }
     let mark = meter.mark();
     let scan = COSTS.cte_scan_row * data.len as i64;
     fold.scanned = data.len;

@@ -35,6 +35,7 @@ import { HostLaneScratch, laneResultValue, PackedInput } from "./host_lane.ts";
 import type { HostSig } from "./host_type.ts";
 import { integerColumn, numberOp, NULL_INTEGER } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
+import type { ProjectedIntegers } from "./integer_window.ts";
 import { floatProjection, type FloatBind, type FloatRead } from "./pipeline_float.ts";
 import type { PackedLeaf } from "./pmap.ts";
 import type { AggregateFilters, FoldSelection } from "./span_filter.ts";
@@ -55,6 +56,8 @@ const FOLD_BATCH_ROWS = 256;
 export class FoldCharges {
   active = false;
   pending = 0;
+  // Zero-based position within a row if a transition throws.
+  failedOperand = 0;
   readonly filter: number;
   readonly decimal = Number(COSTS.decimalWork);
   private readonly bound: bigint;
@@ -66,6 +69,10 @@ export class FoldCharges {
 
   begin(m: Meter): void {
     this.active = !m.pendingTrips(this.bound);
+  }
+
+  get maxInputCost() {
+    return this.bound / BigInt(FOLD_BATCH_ROWS);
   }
 
   flush(m: Meter): void {
@@ -337,7 +344,7 @@ function integerAccumulator(spec: AggSpec): boolean {
   );
 }
 
-// A checked numeric tree over packed inputs. Calls, when present, are
+// A checked numeric tree over packed or projected inputs. Calls, when present, are
 // compact typed lanes supplied by the prefetcher. An ordinary expression
 // needs no registration or gather. Both feed the same ordered consumer.
 export function bindOrderedFold(
@@ -348,6 +355,7 @@ export function bindOrderedFold(
   filter: bigint,
   conditions = 0n,
   callbacks?: { slots: Slot[]; charges: FoldCharges; floats?: FloatPrograms },
+  projected?: ProjectedIntegers,
 ) {
   let leaf: PackedLeaf;
   let first = 0;
@@ -356,6 +364,7 @@ export function bindOrderedFold(
   const columns = new Map<number, WindowRead>();
   const binders: ((leaf: PackedLeaf) => boolean)[] = [];
   const column = (c: number): WindowRead => {
+    if (projected) return (offset) => projected.read(c, offset);
     const cached = columns.get(c);
     if (cached) return cached;
     let read: ((row: number) => number) | undefined;
@@ -519,7 +528,7 @@ export function bindOrderedFold(
           })
         : null;
     const packed = projection?.packed ?? sql?.packed;
-    if (packed) {
+    if (packed && !projected) {
       next += projection?.slots ?? 0;
       bound += sql?.cost ?? 0n;
       let read: FloatRead | undefined;
@@ -774,16 +783,28 @@ export class HostBatch {
   // Bind complete typed lanes for the aggregate operands. Only a successful packed
   // gather proves that a missing position is a rejection or a strict NULL.
   // On any decline, keep all prefetched outcomes live for the row reader.
-  bindReduction(specs: AggSpec[], types: ColType[], params: Value[], key?: number) {
+  bindReduction(
+    specs: AggSpec[],
+    types: ColType[],
+    params: Value[],
+    key?: number,
+    projected?: ProjectedIntegers,
+  ) {
     if (!this.charges) return;
+    if (projected && this.floatPrograms) return;
     let repeated = false;
     for (const slot of this.slots) {
       if (!slot.lanes.numeric) return;
       if (slot.sameResult) repeated = true;
-      for (const arg of slot.node.args) {
+      if (projected && slot.node.argTypes !== slot.node.fn.argTypes) return;
+      for (const [j, arg] of slot.node.args.entries()) {
         if (arg.kind !== "column") continue;
         const t = types[arg.index];
         if (t?.kind !== "scalar" || t.host?.storedValid) return;
+        if (projected) {
+          const cls = slot.node.fn.laneForms!.args[j]!.cls;
+          if (!integerColumn(t) || (cls !== "int16" && cls !== "int32" && cls !== "int64")) return;
+        }
       }
     }
     const fill = (
@@ -792,7 +813,7 @@ export class HostBatch {
       at: ColumnAt,
       env: EvalEnv,
       meter: Meter,
-      leaf: PackedLeaf,
+      leaf: PackedLeaf | undefined,
       selected: FoldSelection | null,
     ): boolean => {
       this.pass++;
@@ -830,6 +851,7 @@ export class HostBatch {
           meter.headroom(),
           leaf,
           slot.selection ?? selected ?? undefined,
+          projected,
         );
         if (!complete) return false;
         if (slot.snapshot) {
@@ -841,16 +863,26 @@ export class HostBatch {
       return true;
     };
     if (
+      projected ||
       key !== undefined ||
       this.composed ||
       this.floatPrograms ||
       specs.some((s) => s.filter || s.operand?.kind !== "hostFunc")
     ) {
-      const window = bindOrderedFold(specs, types, params, key, 0n, 0n, {
-        slots: this.slots,
-        charges: this.charges,
-        floats: this.floatPrograms,
-      });
+      const window = bindOrderedFold(
+        specs,
+        types,
+        params,
+        key,
+        0n,
+        0n,
+        {
+          slots: this.slots,
+          charges: this.charges,
+          floats: this.floatPrograms,
+        },
+        projected,
+      );
       return window && { ...window, fill };
     }
     if (specs.length !== this.slots.length) return;
@@ -1169,10 +1201,11 @@ export class HostBatch {
   // existing Value gather. No callback runs on a miss.
   private gatherPacked(
     slot: Slot,
-    leaf: PackedLeaf,
+    leaf: PackedLeaf | undefined,
     start: number,
     env: EvalEnv,
     selected?: FoldSelection,
+    projected?: ProjectedIntegers,
   ): number | null {
     const call = slot.node;
     const hf = call.fn;
@@ -1192,10 +1225,19 @@ export class HostBatch {
           sources[j] = v;
         }
       }
+      if (projected)
+        return slot.lanes.projected(
+          hf.laneForms.args,
+          sources,
+          projected,
+          slot.member,
+          call.strict,
+          selected,
+        );
       return slot.lanes.packed(
         hf.laneForms.args,
         sources,
-        leaf,
+        leaf!,
         start,
         slot.member,
         call.strict,
@@ -1274,6 +1316,7 @@ export class HostBatch {
     headroom: bigint | undefined,
     leaf?: PackedLeaf,
     selected?: FoldSelection,
+    projected?: ProjectedIntegers,
   ): boolean {
     const call = slot.node;
     const hf = call.fn;
@@ -1297,8 +1340,8 @@ export class HostBatch {
     member.length = n;
     const packed = ready
       ? copied.count
-      : leaf
-        ? this.gatherPacked(slot, leaf, start, env, selected)
+      : leaf || projected
+        ? this.gatherPacked(slot, leaf, start, env, selected, projected)
         : null;
     // Forward pristine inputs before the host can write to them. Never
     // overwrite a position map that still serves an earlier prefetch.

@@ -315,14 +315,17 @@ function appendValue(
   return null;
 }
 
-// Folded base scans supply full-width values. Keep the ordinary finalizer
-// for each slot, including its scale, overflow and error ordering.
+// Folded inputs supply full-width values. Projected readers already own
+// finalized key columns. Keep the ordinary finalizer for each accumulator,
+// including its scale, overflow and error ordering.
 export function* finalizeLaneGroups(
-  groups: { keys: Row; accs: Acc[] }[],
+  groups: { keys?: Row; accs: Acc[] }[],
   width: number,
   meter: Meter | null,
+  keyColumns?: GroupKey[],
 ): Steps<GroupOutput> {
   const columns: (Column | undefined)[] = new Array(width);
+  if (keyColumns) for (const [c, col] of keyColumns.entries()) columns[c] = col;
   function append(c: number, i: number, v: Value) {
     if (v.kind === "text") {
       columns[c] ??= { kind: "string", values: [], encoded: [], payload: 0 };
@@ -354,8 +357,8 @@ export function* finalizeLaneGroups(
     if (shouldCooperate()) yield COOPERATE;
     if ((i & 255) === 0) cancellationCheckpoint();
     const { keys, accs } = groups[i]!;
-    let c = 0;
-    for (const key of keys) append(c++, i, key);
+    let c = keyColumns?.length ?? 0;
+    if (keys) for (const key of keys) append(c++, i, key);
     for (const a of accs) append(c++, i, finalizeAcc(a, meter));
   }
   // An all-NULL column needs no backing entries.

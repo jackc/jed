@@ -71,7 +71,7 @@ func (p *inlinePipeline) grouped() (emitter, error) {
 	return out.emit(p.plan, p.env, m, g.own, &escaped)
 }
 
-func (g *pipelineGroups) resumeRows() error {
+func (g *pipelineGroups) restoreGroups() error {
 	// A replay can exceed the decimal widths inferred for the batch chain.
 	g.inputTypes = nil
 	m := g.meter
@@ -91,6 +91,14 @@ func (g *pipelineGroups) resumeRows() error {
 		g.fold.releaseDense()
 		g.fold = nil
 	}
+	return nil
+}
+
+func (g *pipelineGroups) resumeRows() error {
+	if err := g.restoreGroups(); err != nil {
+		return err
+	}
+	m := g.meter
 	for {
 		ok, err := g.pipeline.nextInput()
 		if err != nil || !ok {
@@ -113,17 +121,18 @@ func (g *pipelineGroups) resumeRows() error {
 		if err := chargeHashKeys(m, g.keys); err != nil {
 			return err
 		}
-		if err := g.foldRow(); err != nil {
+		if err := g.foldRow(g.pipeline.input); err != nil {
 			return err
 		}
 	}
 }
 
-func (g *pipelineGroups) foldRow() error {
+func (g *pipelineGroups) foldRow(row storedRow) error {
 	db, m := g.env.exec, g.meter
 	zone := db.session.timeZone
 	var state storedRow
 	var accs []*acc
+	var change int64
 	rejected := false
 	if g.spill != nil {
 		var err error
@@ -135,7 +144,17 @@ func (g *pipelineGroups) foldRow() error {
 		i, ok := g.index.lookup(g.keys)
 		if !ok {
 			size := g.base + keyPayload(g.keys)
-			if g.bounded {
+			if b := g.buffered; b != nil {
+				// The blocking reader appends the key before evaluating
+				// operands, but commits the state only after the entire row.
+				// The eager reader reserves just its index entry up front.
+				if g.bounded {
+					b.keys += b.keyWidth
+					change = size
+				} else {
+					g.resident += size
+				}
+			} else if g.bounded {
 				rejected = !g.charge.tryReserveDirect(size)
 				g.resident += size
 			} else if err := g.charge.reserve(m, memEntryBytes(g.keys)); err != nil {
@@ -150,14 +169,12 @@ func (g *pipelineGroups) foldRow() error {
 		accs = g.table[i].accs
 	}
 	for j, spec := range g.plan.aggSpecs {
-		m.Charge(costs.AggregateAccumulate)
-		v := NullValue()
-		if spec.operand != nil {
-			var err error
-			v, err = spec.operand.eval(g.pipeline.input, g.env, m)
-			if err != nil {
-				return err
-			}
+		v, keep, err := pipelineOperand(&spec, row, g.env, m)
+		if err != nil {
+			return err
+		}
+		if !keep {
+			continue
 		}
 		if state != nil {
 			if err := laneGroupSpillFold(state, j, spec, v, zone, m); err != nil {
@@ -172,6 +189,10 @@ func (g *pipelineGroups) foldRow() error {
 		}
 		if g.bounded {
 			delta := accVariableBytes(a) - before
+			if g.buffered != nil {
+				change += delta
+				continue
+			}
 			g.resident += delta
 			if delta > 0 && !g.charge.tryReserveDirect(delta) {
 				rejected = true
@@ -183,6 +204,11 @@ func (g *pipelineGroups) foldRow() error {
 	}
 	if state != nil {
 		return g.spill.groups.put(g.keys, state)
+	}
+	if b := g.buffered; b != nil {
+		g.resident += change
+		b.peak = max(b.peak, g.resident+b.keys)
+		return nil
 	}
 	if g.bounded && (rejected || g.resident > int64(db.session.workMem)) {
 		g.charge.releaseAll()
@@ -263,7 +289,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 		}
 		c := &d.columns[k]
 		c.specs = append(c.specs, i)
-		c.values = c.values || plan != planCount
+		c.values = c.values || plan != planCount && plan != planCountStar
 	}
 	f.bindLive(nil)
 	g.fold = f
@@ -326,7 +352,11 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 	if err := d.accumulate(nil, 0, r.batch.rows, m); err != nil {
 		return err
 	}
-	g.resident += d.growth
+	if g.bounded {
+		// Eager readers account only for the index entry. Decimal
+		// accumulator growth belongs to the blocking state map.
+		g.resident += d.growth
+	}
 	return m.Guard()
 }
 
@@ -457,6 +487,31 @@ func (g *pipelineGroups) admitBufferedOutput(r *typedReader, out *groupOutput) b
 	return g.charge.tryReserveDirect(peak)
 }
 
+// A checked callback or finalization failure returns in place. Settle
+// the reached prefix just as the ordinary reader would. Eager output
+// replaces its entries, while blocking output coexists with the map
+// and the first-seen key spool. The caller releases this reservation.
+func (g *pipelineGroups) failedGroupFold(out groupOutput, cause error) error {
+	b := g.buffered
+	if b == nil {
+		return cause
+	}
+	n := len(out.rows)
+	size := measureRows(g.meter.query, out.rows)
+	if out.reader != nil {
+		n = out.reader.source.n
+		size = out.reader.source.measure(nil, nil)
+	}
+	if !g.bounded {
+		size -= int64(n) * g.base
+	}
+	peak := b.decoration + max(b.peak, g.resident+b.keys+size)
+	if err := g.charge.reserve(g.meter, peak); err != nil {
+		return err
+	}
+	return cause
+}
+
 // The sealed input can be traversed again. A speculative trap or a
 // group table that would spill returns to the original blocking fold,
 // before any group or aggregate has been published.
@@ -489,6 +544,10 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 			keyWidth:   memoryRow + int64(len(g.keys))*memoryValue,
 		}
 	}
+	if r.hasCallbacks() && !r.callbackGroupsFit(&g) {
+		tools.declinedBudget++
+		return groupOutput{}, false, nil
+	}
 	for k := range r.source.blocks {
 		active := &r.selected[k]
 		n := selectedCount(active)
@@ -496,7 +555,13 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 			continue
 		}
 		r.loadBlock(&r.source.blocks[k])
-		if !g.evaluateKeys(r, active) || !r.evaluate(active) {
+		if !g.evaluateKeys(r, active) || !r.evaluateBlock(active, m) {
+			if r.hasCallbacks() {
+				if err := g.resumeReader(r, k); err != nil {
+					return groupOutput{}, false, g.failedGroupFold(groupOutput{}, err)
+				}
+				break
+			}
 			tools.replayed++
 			m.rewind(mark)
 			return groupOutput{}, false, nil
@@ -519,6 +584,9 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 		}
 	}
 	rows, err := g.finish()
+	if err != nil && r.hasCallbacks() {
+		return groupOutput{}, false, g.failedGroupFold(rows, err)
+	}
 	if err != nil && !m.canBatchCosts() {
 		return groupOutput{}, false, r.replayFold(m, mark, err)
 	}
@@ -530,4 +598,62 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 	}
 	tools.grouped++
 	return rows, true, err
+}
+
+// A sealed reader with callbacks has already passed callbackGroupsFit.
+// Its keys are fixed-width input slots, so the suffix can continue in
+// place even if a callback requests ordered execution or raises a trap.
+// Keep the buffered reader's deferred memory and state-entry accounting.
+func (g *pipelineGroups) resumeReader(r *typedReader, block int) (err error) {
+	if err = g.restoreGroups(); err != nil {
+		return err
+	}
+	saved := g.env.hostBatch
+	defer func() {
+		g.env.hostBatch = saved
+		if err != nil {
+			// Success settles these in finishGroups.
+			g.meter.Charge(int64(len(g.table)) * costs.StateEntry)
+		}
+	}()
+	batch := r.consumer.host
+	batch.detachResults()
+	g.env.hostBatch = batch
+	for k := block; k < len(r.source.blocks); k++ {
+		src := &r.source.blocks[k]
+		for i := range src.rows {
+			if r.selected[k][i/64]&(uint64(1)<<(63-i%64)) == 0 {
+				continue
+			}
+			if err = g.meter.Step(); err != nil {
+				return err
+			}
+			batch.row = i
+			row := src.row(i)
+			for j, col := range g.plan.groupKeys {
+				g.keys[j] = row[col]
+			}
+			if err = g.foldRow(row); err != nil {
+				return err
+			}
+			r.consumer.ordered++
+		}
+		g.env.hostBatch = nil
+	}
+	return nil
+}
+
+func (r *typedReader) recordGroupPaths(n int64) {
+	paths := r.env.exec.paths
+	if r.consumer != nil && r.consumer.ordered != 0 {
+		if n > r.consumer.ordered {
+			paths.fallback(true)
+		}
+		paths.rowAggregate(true, r.consumer.ordered)
+		n -= r.consumer.ordered
+		if n == 0 {
+			return
+		}
+	}
+	paths.add("group/typed", n, 0, -1)
 }

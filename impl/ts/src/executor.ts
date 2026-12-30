@@ -1375,7 +1375,7 @@ import {
   callsHostKernel,
   vectorizedProjectEligible,
   vectorizedSpecEligible,
-  inlineSpecEligible,
+  fusedSpecEligible,
 } from "./session.ts";
 import { bufferedRowsSteps, streamRowsSteps } from "./session.ts";
 export * from "./session.ts";
@@ -33772,8 +33772,10 @@ export class Engine {
         if (row.done) break;
         meter.guard();
         for (let i = 0; i < accs.length; i++) {
+          const spec = plan.aggSpecs[i]!;
+          if (spec.filter && !isTrue(yield* evalExprSteps(spec.filter, row.value, env, meter))) continue;
           meter.charge(COSTS.aggregateAccumulate);
-          const expr = plan.aggSpecs[i]!.operand;
+          const expr = spec.operand;
           const value = expr === null ? nullValue() : yield* evalExprSteps(expr, row.value, env, meter);
           foldAcc(accs[i]!, value, meter);
         }
@@ -33806,6 +33808,7 @@ export class Engine {
     let spilled: { states: SpillMap; order: RowSpool } | null = null;
     const index = new Map<string, Acc[]>();
     const groups: { keys: Row; accs: Acc[] }[] = [];
+    let groupCount = 0;
     let resident = 0;
     let result: LaneGroups;
     try {
@@ -33828,7 +33831,7 @@ export class Engine {
           first = state === undefined;
           accs = state === undefined ? fresh() : decodeBlockingAccs(state, plan.aggSpecs, zone).accs;
           if (first) {
-            meter.charge(COSTS.stateEntry);
+            groupCount++;
             spilled.order.push(keys);
           }
         } else {
@@ -33841,14 +33844,15 @@ export class Engine {
             } else if (charge.active()) charge.reserve(meter, entryBytes(keys));
             accs = fresh();
             index.set(key, accs);
-            meter.charge(COSTS.stateEntry);
+            groupCount++;
             groups.push({ keys, accs });
           } else accs = existing;
         }
         for (let i = 0; i < accs.length; i++) {
           if (shouldCooperate()) yield COOPERATE;
-          meter.charge(COSTS.aggregateAccumulate);
           const spec = plan.aggSpecs[i]!;
+          if (spec.filter && !isTrue(yield* evalExprSteps(spec.filter, row.value, env, meter))) continue;
+          meter.charge(COSTS.aggregateAccumulate);
           const v = spec.operand === null ? nullValue() : yield* evalExprSteps(spec.operand, row.value, env, meter);
           const a = accs[i]!;
           const variable = bounded && spilled === null && accIsVariable(spec);
@@ -33870,6 +33874,9 @@ export class Engine {
           index.clear();
         }
       }
+      // Inline group entry charges settle after the last input, as on
+      // the typed path. Memory admission still precedes each operand.
+      meter.charge(BigInt(groupCount) * COSTS.stateEntry);
       result = yield* this.finishLaneGroupsSteps(plan, groups, spilled, bounded, charge, resources);
     } catch (error) {
       for (const resource of resources) resource.close();
@@ -36682,10 +36689,13 @@ export class Engine {
     const grouped = gset.keyCols.length !== 0;
     const filters = plan.aggSpecs.some((s) => s.filter)
       ? new AggregateFilters(plan.aggSpecs, store.columnTypes(), params) : undefined;
-    if (!filters && doScan && (grouped || hasTypedReduction(plan, store)) &&
+    // Fused reductions have neither per-aggregate masks nor callback
+    // dispatch. Bind those inputs directly to the ordered consumer below.
+    if (!filters && doScan && plan.aggSpecs.every(fusedSpecEligible) &&
+        (grouped || hasTypedReduction(plan, store)) &&
         (!plan.filter || !callsHostKernel(plan.filter))) {
       const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
-      const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter);
+      const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter, env);
       if (groups) return { kind: "columns", groups, work };
     }
     if (!store.isFileBacked()) return null;
@@ -39232,7 +39242,8 @@ export class Engine {
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
     const grouped = plan.groupKeys.length > 0;
-    const wholeExact = !grouped && plan.aggSpecs.some(s => s.plan === "sumDecimal" || s.plan === "avg");
+    const typedWhole = !grouped && plan.aggSpecs.some(s =>
+      s.plan === "sumDecimal" || s.plan === "avg" || !fusedSpecEligible(s));
     let source: ChainSource;
     let producers: SelectPlan[];
     if (chain) {
@@ -39240,14 +39251,14 @@ export class Engine {
       if (scan.phys.relBounds[0] !== null) return null;
       const base = scan.rels[0]!;
       const store = this.relationSnap(base.db, base.tableName).store(base.tableName);
-      if (!grouped && !wholeExact && !chain.stages.length &&
+      if (!grouped && !typedWhole && !chain.stages.length &&
           !plan.aggSpecs.some(s => s.plan === "min" || s.plan === "max") &&
           !store.columnTypes().some((t, c) => scan.relMasks[0]![c] && t.kind === "scalar" && (t.fixedDec || isText(t.scalar))))
         return null;
       source = { store };
       producers = [scan, ...chain.stages.map(s => s.plan)];
     } else {
-      if (!grouped && !wholeExact) return null;
+      if (!grouped && !typedWhole) return null;
       const edge = plan.rels[0]!;
       const stage = edge.derived ? pipelineChild(plan, env.ctes) : null;
       if (edge.derived && (!stage || stage.order.length || pushedFilter(stage, 0).local !== null))
@@ -39263,12 +39274,12 @@ export class Engine {
           plan.groupExprs.some((e, i) => (plan.groupExprTypes[i]!.kind !== "int" &&
             plan.groupExprTypes[i]!.kind !== "text") ||
             !discardSafe(e) || callsHostKernel(e)) ||
-          !plan.aggSpecs.length || !plan.aggSpecs.every(inlineSpecEligible)) return null;
+          !plan.aggSpecs.length || !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
       producers = stage ? [stage] : [];
       source = { data };
     }
     const work = (grouped || "data" in source) && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
-    const groups = yield* this.tryTypedGroupsSteps(plan, producers, source, work, meter);
+    const groups = yield* this.tryTypedGroupsSteps(plan, producers, source, work, meter, env);
     if (!groups) return null;
     return yield* this.emitGroupColumnsSteps(plan, groups, work, env, meter);
   }
@@ -39279,13 +39290,14 @@ export class Engine {
     source: ChainSource,
     work: number,
     meter: Meter,
+    env: EvalEnv,
   ): Steps<GroupOutput | null> {
     let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
     if (work) entry += packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)));
     const mark = meter.mark();
     const costs = this.explainActualProfile ? chainCosts(producers.length + 1) : undefined;
     const groups = yield* typedChainSteps(
-      plan, producers, source, entry, work, meter, costs, this.session.environment.property(),
+      plan, producers, source, entry, work, meter, env, costs,
     );
     if (!groups) {
       meter.paths?.record(plan.groupKeys.length ? "fallback/group" : "fallback/aggregate");
@@ -39337,7 +39349,7 @@ export class Engine {
     if (Array.isArray(data) || !pipelineBlock(plan) || plan.groupKeys.length || plan.groupExprs.length ||
         plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
         pushedFilter(plan, 0).local !== null ||
-        !plan.aggSpecs.every(inlineSpecEligible)) return null;
+        !plan.aggSpecs.every(fusedSpecEligible)) return null;
     const bounded = this.boundedBlockingEligible(plan);
     const accs = plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone));
     const entry = bounded ? MEMORY_ENTRY + packedStateBytes(accs) : entryBytes([]);
@@ -59029,7 +59041,7 @@ export function copyFloatState(to: Acc, from: Acc): void {
 // remaining call errors. Only SUM(i16/i32) can trap in its transition,
 // so the other direct folds can pay their fixed call prices together.
 // Expressions and checked sums retain left-to-right, reached charges.
-function bindOrderedTransitions(
+export function bindOrderedTransitions(
   inputs: OrderedInput[], specs: AggSpec[], meter: Meter, debit: FoldCharges,
   filters: AggregateFilters | undefined,
   grow?: (a: Acc, before: number) => void,
@@ -59093,7 +59105,13 @@ function bindOrderedTransitions(
   }
   return (accs: Acc[], j: number) => {
     debit.pending += price;
-    for (let i = 0; i < steps.length; i++) steps[i]!(accs, j);
+    let i = 0;
+    try {
+      for (; i < steps.length; i++) steps[i]!(accs, j);
+    } catch (error) {
+      debit.failedOperand = i;
+      throw error;
+    }
   };
 }
 
@@ -65540,7 +65558,7 @@ export function packedStateBytes(accs: Acc[]): number {
 
 // decimalSumBytes is payload(sum) of a decimal SUM/AVG accumulator's running sum — its base-10^4
 // digit groups (memsize.ts valueBytes) — in either form it is held.
-function decimalSumBytes(a: Acc): number {
+export function decimalSumBytes(a: Acc): number {
   if (a.sumNS < 0) return MEMORY_DECIMAL_GROUP * a.sumDec.limbs.length;
   return MEMORY_DECIMAL_GROUP * sumGroups(a.sumHigh, a.sumN);
 }
@@ -65633,7 +65651,7 @@ function pipelineChain(plan: SelectPlan, env: EvalEnv): PipelineChain | null {
         j < plan.groupExprs.length && groupLaneResult(plan.groupExprTypes[j]!) &&
           discardSafe(plan.groupExprs[j]!);
     }) ||
-    plan.aggSpecs.length === 0 || !plan.aggSpecs.every(inlineSpecEligible)
+    plan.aggSpecs.length === 0 || !plan.aggSpecs.every(vectorizedSpecEligible)
   )) return null;
   if (!pipelineBlock(plan)) return null;
   const stages: PipelineStage[] = [];

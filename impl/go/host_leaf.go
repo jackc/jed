@@ -259,11 +259,18 @@ func (s *hostBatchSlot) packedPositions(p *paxLeaf, strict bool, filter hostInpu
 			}
 		}
 	}
+	return s.numberPositions(active, positions), true
+}
+
+// Map compact callback results back to physical positions. Dense
+// windows use an identity mapping and need no gather list.
+func (s *hostBatchSlot) numberPositions(active [4]uint64, positions *[typedBatchRows]uint8) int {
+	n := len(s.member)
 	if selectedCount(&active) == n {
 		for i := range s.member {
 			s.member[i] = int32(i)
 		}
-		return n, true
+		return n
 	}
 	for i := range s.member {
 		s.member[i] = -1
@@ -277,7 +284,7 @@ func (s *hostBatchSlot) packedPositions(p *paxLeaf, strict bool, filter hostInpu
 			rows++
 		}
 	}
-	return rows, true
+	return rows
 }
 
 // gatherPacked fills a lane call from a direct fold's current window.
@@ -504,21 +511,23 @@ func (l *Lane) gatherNumeric(p *paxLeaf, r *paxRegion, class layoutClass, first,
 		}
 		b.loadFixed(p, r, first, 0, n)
 	}
-	switch class {
-	case layoutInt16:
-		l.Int16 = compactLane(l.Int16, b.i16, positions, l.Nulls)
-	case layoutInt32:
-		l.Int32 = compactLane(l.Int32, b.i32, positions, l.Nulls)
-	case layoutInt64:
-		l.Int64 = compactLane(l.Int64, b.i64, positions, l.Nulls)
-	case layoutFloat32:
-		l.Float32 = compactLane(l.Float32, b.f32, positions, l.Nulls)
-	case layoutFloat64:
-		l.Float64 = compactLane(l.Float64, b.f64, positions, l.Nulls)
-	default:
-		return false
-	}
+	l.copyNumeric(b, n, positions)
 	return true
+}
+
+func (l *Lane) copyNumeric(b *batchColumn, rows int, positions []uint8) {
+	switch b.class {
+	case layoutInt16:
+		l.Int16 = compactLane(l.Int16, b.i16[:rows], positions, l.Nulls)
+	case layoutInt32:
+		l.Int32 = compactLane(l.Int32, b.i32[:rows], positions, l.Nulls)
+	case layoutInt64:
+		l.Int64 = compactLane(l.Int64, b.i64[:rows], positions, l.Nulls)
+	case layoutFloat32:
+		l.Float32 = compactLane(l.Float32, b.f32[:rows], positions, l.Nulls)
+	case layoutFloat64:
+		l.Float64 = compactLane(l.Float64, b.f64[:rows], positions, l.Nulls)
+	}
 }
 
 // Every element is overwritten by the decoder or compact gather.
@@ -533,7 +542,9 @@ func laneBuffer[T any](dst []T, n int) []T {
 // Both kinds skip rejected rows. Non-strict calls zero the NULL placeholders.
 func compactLane[T any](dst, src []T, positions []uint8, nulls []bool) []T {
 	dst = laneBuffer(dst, len(positions))
-	if len(positions) != len(src) {
+	if len(positions) == len(src) {
+		copy(dst, src)
+	} else {
 		for i, pos := range positions {
 			dst[i] = src[pos]
 		}

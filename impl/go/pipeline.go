@@ -25,7 +25,8 @@ type inlinePipeline struct {
 	plan    *selectPlan
 	env     *evalEnv
 	pipelineWindow
-	input []Value
+	input   []Value
+	pending *aggregateConsumer
 	pipelineCosts
 }
 
@@ -70,7 +71,7 @@ func pipelineBlock(p *selectPlan) bool {
 			}
 		}
 		for i := range p.aggSpecs {
-			if !vectorizedSpecEligible(&p.aggSpecs[i], false) {
+			if !vectorizedSpecEligible(&p.aggSpecs[i]) {
 				return false
 			}
 		}
@@ -275,6 +276,9 @@ next:
 			}
 		}
 		p.consumerPassed++
+		if p.pending != nil {
+			p.env.hostBatch = p.pending.nextAnswer()
+		}
 		return true, nil
 	}
 	return false, nil

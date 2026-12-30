@@ -323,6 +323,7 @@ export function bindIntegerFold(
   ) => void,
 ) {
   if (
+    plan.aggSpecs.some((s) => s.filter) ||
     body.projections.length !== 1 ||
     body.limit !== null ||
     body.offset !== null ||

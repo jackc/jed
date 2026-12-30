@@ -594,15 +594,15 @@ export function vectorizedSpecEligible(spec: AggSpec): boolean {
     case "avgFloat":
     case "min":
     case "max":
-      // Direct folds prefetch eligible callbacks in bounded windows.
+      // Eligible calls can be prefetched over bounded input windows.
       return spec.operand !== null && discardSafe(spec.operand);
     default:
       return false;
   }
 }
 
-// Inline producers lack the direct fold's independent selections and callback prefetch site.
-export function inlineSpecEligible(spec: AggSpec): boolean {
+// Only the fused reductions omit independent selections and callback dispatch.
+export function fusedSpecEligible(spec: AggSpec): boolean {
   return (
     !spec.filter &&
     vectorizedSpecEligible(spec) &&

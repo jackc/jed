@@ -13,13 +13,30 @@ import {
   integerPredicate,
 } from "./integer_pipeline.ts";
 import { decodeWindow, selectedWindow } from "./integer_selection.ts";
-import type { PackedLeaf } from "./pmap.ts";
+import { colAtNow, type PackedLeaf, type PNode } from "./pmap.ts";
 
 type Slot = { values: Float64Array; first?: number };
 type Projection = { filter: RExpr | null; expressions: RExpr[] };
 type Test = { column: Slot; low: number; high: number; invert: boolean };
 type Step = { test?: Test; calculations: ((rows: Uint8Array, n: number) => boolean)[] };
 type Slots = (Float64Array | undefined)[];
+
+// The consumer indexes surviving positions, while its input columns stay
+// in the producer's original order. Wide integers occur only in a packed
+// or decoded scan. Preserve their exact carriers for an ordered consumer.
+export class ProjectedIntegers {
+  columns: Slots = [];
+  rows = new Uint8Array(0);
+  readonly wide = new Map<Float64Array, bigint[]>();
+
+  read(c: number, j: number): number | bigint | null {
+    const col = this.columns[c]!;
+    const row = this.rows[j]!;
+    const x = col[row]!;
+    if (x === NULL_INTEGER) return null;
+    return Number.isSafeInteger(x) ? x : this.wide.get(col)![row]!;
+  }
+}
 
 // Bind only fixed-cost expressions already accepted by the ordinary
 // typed reader. NULL represents the absence of a packed source (a sealed
@@ -29,6 +46,7 @@ export function bindIntegerWindow(
   projections: Projection[],
   residual: RExpr | null,
   sourceAliases?: number[],
+  projected?: ProjectedIntegers,
 ) {
   let remaining = 32;
   const sources = new Map<number, Slot & { col: number }>();
@@ -84,6 +102,9 @@ export function bindIntegerWindow(
       calculations.push((rows, n) => {
         const xs = left.values,
           ys = right.values;
+        // A wide input can participate in an exact comparison or be
+        // forwarded, but never feed a compact arithmetic operation.
+        if (projected?.wide.has(xs) || projected?.wide.has(ys)) return false;
         for (let j = 0; j < n; j++) {
           const r = rows[j]!;
           const x = xs[r]!;
@@ -109,8 +130,22 @@ export function bindIntegerWindow(
   const identity = !steps.some((s) => s.test);
   if (identity) for (let i = 0; i < rows.length; i++) rows[i] = i;
   const counts = new Uint16Array(steps.length + 1);
+  // Inline readers settle only the inputs through a trapped operand.
+  // Keep the stage that rejected a position, so a failure can account
+  // for the producer prefix without repeating any predicate.
+  const rejected = projected && types && !identity ? new Uint16Array(INTEGER_BATCH) : undefined;
+  function prefix(end: number) {
+    const reached = new Uint16Array(counts.length);
+    if (rejected) {
+      for (let j = 0; j < end; j++) reached[rejected[j]!]!++;
+    }
+    reached[0] = end;
+    for (let i = 1; i < reached.length; i++) reached[i] = reached[i - 1]! - reached[i]!;
+    return reached;
+  }
   const output = prior;
   const values = output?.map((slot) => slot.values);
+  if (projected) projected.rows = rows;
   // Bind by slot identity at the last projection. Separate computations
   // get distinct slots even if the first block happens to compare equal.
   const aliases = !types && output ? output.map((slot, i) => (slot.first ??= i)) : sourceAliases;
@@ -122,15 +157,48 @@ export function bindIntegerWindow(
     first: number,
     end: number,
     meter: Meter,
+    node?: PNode | null,
   ) {
+    // A projected callback must never require restarting a previous
+    // window. Decoded leaves and i64 values outside the compact range
+    // still supply an exact column to that consumer. Wide values are
+    // ordered correctly against the safe integer bounds of these tests.
+    function exact(s: (typeof source)[number]) {
+      if (!projected || !node) return false;
+      for (let i = first; i < end; i++) {
+        const v = colAtNow(node, i, s.col);
+        if (!v) return false;
+        if (v.kind === "null") {
+          s.values[i - first] = NULL_INTEGER;
+          continue;
+        }
+        if (v.kind !== "int" && !(v.kind === "host" && v.int !== undefined)) return false;
+        const n = Number(v.int);
+        s.values[i - first] = n;
+        if (!Number.isSafeInteger(n)) {
+          let wide = projected.wide.get(s.values);
+          if (!wide) {
+            wide = [];
+            projected.wide.set(s.values, wide);
+          }
+          wide[i - first] = v.int!;
+        }
+      }
+      return true;
+    }
     if (block) {
       for (const s of source) s.values = block[s.col]!;
       if (output) for (let i = 0; i < output.length; i++) values![i] = output[i]!.values;
     } else if (firstTest) {
-      if (!decodeWindow(packed!, firstTest.col, first, end, firstTest.values, meter)) return -1;
+      if (
+        (!packed || !decodeWindow(packed, firstTest.col, first, end, firstTest.values, meter)) &&
+        !exact(firstTest)
+      )
+        return -1;
     }
     let n = end - first;
     counts[0] = n;
+    rejected?.fill(0, 0, n);
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i]!;
       const test = step.test;
@@ -142,6 +210,7 @@ export function bindIntegerWindow(
           const x = xs[r]!;
           if (x !== NULL_INTEGER && (x >= test.low && x <= test.high) !== test.invert)
             rows[kept++] = r;
+          else if (rejected) rejected[r] = i + 1;
         }
         n = kept;
       } else if (i === 0 && !identity) {
@@ -149,14 +218,19 @@ export function bindIntegerWindow(
       }
       counts[i + 1] = n;
       if (!n) continue;
-      if (i === 0 && packed) {
+      if (i === 0 && !block) {
         for (const s of source) {
-          if (s !== firstTest && !selectedWindow(s, packed, first, end, rows, n, meter)) return -1;
+          if (
+            s !== firstTest &&
+            (!packed || !selectedWindow(s, packed, first, end, rows, n, meter)) &&
+            !exact(s)
+          )
+            return -1;
         }
       }
       for (const compute of step.calculations) if (!compute(rows, n)) return -1;
     }
     return n;
   }
-  return { run, rows, counts, values, aliases };
+  return { run, rows, counts, values, aliases, prefix };
 }

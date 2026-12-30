@@ -583,10 +583,9 @@ impl Engine {
             return Ok(None);
         };
         if !plan.group_keys.is_empty()
-            || plan
-                .agg_specs
-                .iter()
-                .any(|s| matches!(s.plan, AggPlan::SumDecimal | AggPlan::Avg))
+            || plan.agg_specs.iter().any(|s| {
+                !vectorized_spec_eligible(s) || matches!(s.plan, AggPlan::SumDecimal | AggPlan::Avg)
+            })
         {
             return chain::materialized(plan, env, meter);
         }

@@ -631,6 +631,13 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     See [layout-classes.md §7.4](spec/design/layout-classes.md#74-host-lane-kernels).
   - [x] Keep independent [aggregate selections](spec/design/layout-classes.md#74-host-lane-kernels)
     on a shared direct scan, including mixed typed calls, ordinary sums and counts.
+  - [x] [Common aggregate consumer](spec/design/layout-classes.md#common-aggregate-consumer)
+    across direct scans, derived tables, inline CTEs, projection chains and
+    materialized CTE readers. The [combined matrix](spec/design/benchmarks.md#aggregate-combinations)
+    covers grouped and whole-table folds, independent filters, typed callbacks
+    and filtered callbacks alongside ordinary aggregates. All 72 combinations
+    pass on each core under both cost limits, including path, input count,
+    result and accounting checks.
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

@@ -133,6 +133,32 @@ allocation counts per operation. The driver reads counters outside the
 timed loop. The counts include the driver and are separate from the
 logical query-memory account.
 
+#### Aggregate combinations
+
+Keep the following cross product in `bench:projection_pairs`. Run every
+cell grouped and ungrouped, on each core under both cost ceilings. Use
+the nullable integer fixture from `bench:kernel_pairs`. A second CTE
+case reads through a projection after materialization.
+
+| Inputs | Direct | Derived | Inline CTE | Chain | Materialized | CTE reader |
+|---|---|---|---|---|---|---|
+| SUM and COUNT | batch | batch | batch | batch | batch | batch |
+| SUM and filtered COUNT | batch | batch | batch | batch | batch | batch |
+| SUM of SQL arithmetic | batch | batch | batch | batch | batch | batch |
+| SUM of typed callback | batch | batch | batch | batch | batch | batch |
+| Filtered SUM of SQL arithmetic | batch | batch | batch | batch | batch | batch |
+| Filtered SUM of typed callback | batch | batch | batch | batch | batch | batch |
+
+Keep an unfiltered count alongside each product. The SQL and callback
+forms multiply the same value by three. Compare their answers and, for
+this equal-charge pair, logical profiles on the same source. Require
+2,048 logical input rows, 32 groups or one whole-table result, and
+the complete aggregate input on a typed or packed path. Reject row
+fallback and materialization of aggregate input rows. Check the
+materialized producer independently. A timing improvement alone cannot
+establish that the [consumer](layout-classes.md#common-aggregate-consumer)
+works across sources.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

@@ -5,6 +5,7 @@ mod floats;
 mod mixed;
 pub(super) use floats::FloatWindow;
 pub(super) use mixed::MixedWindow;
+pub(in crate::executor) use mixed::ProjectedFold;
 
 use super::*;
 use crate::pmap::Node;
@@ -73,6 +74,18 @@ impl Keys {
         } else {
             node.integer_at(i, self.col, self.ty)
         };
+        self.cached(table, key, meter, rejected, |c| node.col_at(i, c))
+    }
+
+    #[inline]
+    fn cached(
+        &mut self,
+        table: &mut GroupTable,
+        key: Option<i64>,
+        meter: &mut Meter,
+        rejected: &mut bool,
+        representative: impl FnOnce(usize) -> Result<Value>,
+    ) -> Result<usize> {
         if let Some(x) = key {
             let (word, g) = self.recent[pipeline::integer_bucket(x, BUCKETS)];
             if word == x && g != usize::MAX {
@@ -81,15 +94,14 @@ impl Keys {
         } else if let Some(g) = self.null {
             return Ok(g);
         }
-        self.lookup(table, node, i, key, meter, rejected)
+        self.lookup(table, representative(self.col)?, key, meter, rejected)
     }
 
     #[inline(never)]
     fn lookup(
         &mut self,
         table: &mut GroupTable,
-        node: &Node,
-        i: usize,
+        representative: Value,
         key: Option<i64>,
         meter: &mut Meter,
         rejected: &mut bool,
@@ -97,7 +109,7 @@ impl Keys {
         // A stored integer key has zero hash payload. Only a miss
         // needs the original typed representative and the ordinary map.
         self.scratch.clear();
-        self.scratch.push(node.col_at(i, self.col)?);
+        self.scratch.push(representative);
         let g = table.group(&mut self.scratch, meter, rejected)?;
         if let Some(x) = key {
             self.recent[pipeline::integer_bucket(x, BUCKETS)] = (x, g);

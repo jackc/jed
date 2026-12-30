@@ -5,6 +5,7 @@
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 mod typed;
+pub(super) use typed::ProjectedFold;
 mod whole;
 
 /// Replace each untouched slot (`!mask[i]`) with NULL, so a row entering sort or spill state holds

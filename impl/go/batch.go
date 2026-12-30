@@ -173,7 +173,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 		return false
 	}
 	for i := range plan.aggSpecs {
-		if !vectorizedSpecEligible(&plan.aggSpecs[i], true) {
+		if !vectorizedSpecEligible(&plan.aggSpecs[i]) {
 			return false
 		}
 	}
@@ -187,8 +187,8 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 // running-sum-dependent decimal_work, but inside the shared acc.fold, and each accumulator meets its
 // group's survivors in scan order on either path, so every fold charges the same amount; MIN/MAX
 // fold ANY type through valueCmp.
-func vectorizedSpecEligible(spec *aggSpec, direct bool) bool {
-	if spec.distinct || spec.filter != nil && (!direct || !discardSafe(spec.filter)) || spec.osaFrac != nil || spec.hypo != nil || spec.order != nil {
+func vectorizedSpecEligible(spec *aggSpec) bool {
+	if spec.distinct || spec.filter != nil && !discardSafe(spec.filter) || spec.osaFrac != nil || spec.hypo != nil || spec.order != nil {
 		return false
 	}
 	switch spec.plan {
@@ -197,9 +197,8 @@ func vectorizedSpecEligible(spec *aggSpec, direct bool) bool {
 	case planCount, planSumInt, planSumDecimal, planAvg, planSumFloat32, planSumFloat64,
 		planAvgFloat32, planAvgFloat64, planMin, planMax:
 		// A bare column, or an expression operand (memory.md §5.4): evaluated per survivor, and safe
-		// to discard on a SQL error (cost.md §6.1). Only direct folds
-		// provide bounded prefetch for host calls (extensibility.md §4.2.1).
-		return spec.operand != nil && (spec.operand.kind == reColumn || discardSafe(spec.operand) && (direct || !callsHost(spec.operand)))
+		// to discard on a SQL error (cost.md §6.1).
+		return spec.operand != nil && (spec.operand.kind == reColumn || discardSafe(spec.operand))
 	default:
 		// Every other plan keeps the row path — a host aggregate among them (extensibility.md §4.2.3:
 		// a statement with one does not take the columnar aggregate lane).

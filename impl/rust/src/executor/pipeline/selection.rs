@@ -132,31 +132,45 @@ struct Columns<'a> {
 impl Expr {
     // At a WHERE conjunction only TRUE reaches the next test.
     // Nested under OR or NOT, UNKNOWN also reaches the right of AND.
-    fn eval<const QUAL: bool>(&self, cols: &Columns<'_>, active: Mask, cost: &mut i64) -> Truth {
+    fn eval<const QUAL: bool>(
+        &self,
+        cols: &Columns<'_>,
+        active: Mask,
+        cost: &mut i64,
+        prices: &mut Option<&mut [i64]>,
+    ) -> Truth {
         let count = active.iter().map(|w| w.count_ones()).sum::<u32>();
         if count == 0 {
             return Truth::default();
         }
         *cost += self.unit * i64::from(count);
+        if let Some(prices) = prices {
+            for (i, mut bits) in active.into_iter().enumerate() {
+                while bits != 0 {
+                    prices[i * 64 + bits.trailing_zeros() as usize] += self.unit;
+                    bits &= bits - 1;
+                }
+            }
+        }
         let mut out = Truth::default();
         match &self.op {
             Op::Not(child) => {
-                let t = child.eval::<false>(cols, active, cost);
+                let t = child.eval::<false>(cols, active, cost, prices);
                 return Truth {
                     yes: t.no,
                     no: t.yes,
                 };
             }
             Op::And(a, b) if QUAL => {
-                let left = a.eval::<true>(cols, active, cost);
-                return b.eval::<true>(cols, left.yes, cost);
+                let left = a.eval::<true>(cols, active, cost, prices);
+                return b.eval::<true>(cols, left.yes, cost, prices);
             }
             Op::And(a, b) | Op::Or(a, b) => {
-                let l = a.eval::<false>(cols, active, cost);
+                let l = a.eval::<false>(cols, active, cost, prices);
                 let and = matches!(self.op, Op::And(..));
                 let next =
                     std::array::from_fn(|i| active[i] & !if and { l.no[i] } else { l.yes[i] });
-                let r = b.eval::<false>(cols, next, cost);
+                let r = b.eval::<false>(cols, next, cost, prices);
                 for i in 0..4 {
                     if and {
                         out.yes[i] = l.yes[i] & r.yes[i];
@@ -319,6 +333,18 @@ impl Selection {
         span: Range<usize>,
         log: Option<&paths::PathLog>,
     ) -> Option<(usize, i64)> {
+        self.evaluate_priced(node, span, log, None)
+    }
+
+    // Inline integer producers can retain short-circuit work by source
+    // position. A terminating operand then settles just the consumed prefix.
+    pub(super) fn evaluate_priced(
+        &mut self,
+        node: &Node,
+        span: Range<usize>,
+        log: Option<&paths::PathLog>,
+        mut prices: Option<&mut [i64]>,
+    ) -> Option<(usize, i64)> {
         let n = span.len();
         let mut entries = Vec::new();
         for input in &mut self.inputs {
@@ -355,7 +381,10 @@ impl Selection {
             inputs: &self.inputs,
             text: &entries,
         };
-        let yes = self.root.eval::<true>(&cols, prefix(n), &mut cost).yes;
+        let yes = self
+            .root
+            .eval::<true>(&cols, prefix(n), &mut cost, &mut prices)
+            .yes;
         Some((positions(yes, &mut self.rows), cost))
     }
 }

@@ -452,6 +452,7 @@ type typedReader struct {
 	roots    []*typedExpr
 	mixed    *mixedProjection
 	operands []colType
+	consumer *aggregateConsumer
 	countKey *rExpr
 	extrema  *pendingReductions
 	cost     int64
@@ -1139,10 +1140,18 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		return false
 	}
 	r.operands = make([]colType, len(p.aggSpecs))
-	for j, spec := range p.aggSpecs {
-		if !vectorizedSpecEligible(&spec, false) {
+	var window bool
+	for j := range p.aggSpecs {
+		spec := &p.aggSpecs[j]
+		if !vectorizedSpecEligible(spec) {
 			return false
 		}
+		window = window || spec.filter != nil || callsHost(spec.operand)
+	}
+	if window {
+		return r.bindConsumer(types)
+	}
+	for j, spec := range p.aggSpecs {
 		r.cost += costs.AggregateAccumulate
 		if spec.plan == planCountStar {
 			r.roots = append(r.roots, nil)
@@ -1203,6 +1212,26 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 	if !variable {
 		return r.tryFold(accs, m)
 	}
+	if r.hasCallbacks() {
+		// The state holder can admit every prefix. An ordered handover
+		// now needs only this window's answers, even on an operand trap.
+		free := min(int64(groups.budget)-groups.bytes, m.query.limit-m.mark().queryUsed)
+		if r.callbackGrowth() > free {
+			return false, nil
+		}
+		if err := r.fold(accs, m); err != nil {
+			return false, err
+		}
+		var size int64
+		for _, a := range accs {
+			size += accVariableBytes(a)
+		}
+		if err := groups.charge.reserve(m, size); err != nil {
+			return false, err
+		}
+		groups.bytes += size
+		return true, nil
+	}
 	g := newBatchGroups(r.plan, r.env, m, true)
 	if int64(r.count) > math.MaxUint32 || !g.bind(r, r.source.types) {
 		return false, nil
@@ -1219,7 +1248,7 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 			continue
 		}
 		r.loadBlock(&r.source.blocks[k])
-		if !r.evaluate(active) {
+		if !r.evaluateBlock(active, m) {
 			m.rewind(mark)
 			return false, nil
 		}
@@ -1256,7 +1285,7 @@ func (r *typedReader) tryFold(accs []*acc, m *costMeter) (bool, error) {
 	if r.countKey != nil {
 		return true, r.foldDistinct(accs[0], nil, m)
 	}
-	if m.canBatchCosts() {
+	if m.canBatchCosts() || r.hasCallbacks() {
 		return true, r.fold(accs, m)
 	}
 	mark := m.mark()
@@ -1290,9 +1319,14 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 		r.loadBlock(b)
 		// Even the most negative int32 cannot overflow an int64 sum in
 		// this many rows. Beyond that bound check every prefix in order.
-		if int64(r.count) > math.MaxUint32 || !r.evaluate(active) {
+		if int64(r.count) > math.MaxUint32 || !r.evaluateBlock(active, m) {
 			r.env.exec.paths.add("fallback/aggregate", int64(n), 0, 0)
 			r.env.exec.paths.add("aggregate/row", int64(n), int64(n), -1)
+			env := *r.env
+			if r.hasCallbacks() {
+				env.hostBatch = r.consumer.host
+				env.hostBatch.detachResults()
+			}
 			for i := range b.rows {
 				if active[i/64]&(uint64(1)<<(63-i%64)) == 0 {
 					continue
@@ -1301,7 +1335,10 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 					return err
 				}
 				row := b.row(i)
-				if err := foldPipelineRow(r.plan, accs, row, r.env, m); err != nil {
+				if env.hostBatch != nil {
+					env.hostBatch.row = i
+				}
+				if err := foldPipelineRow(r.plan, accs, row, &env, m); err != nil {
 					return err
 				}
 			}

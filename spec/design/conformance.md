@@ -786,6 +786,10 @@ always true and the row constructor is outside the direct fold's
   operands and selected rows spanning multiple checkpoints. Compare
   interleaved, repeated argument tuples with distinct NULL positions
   against independent arithmetic and aggregate FILTER evaluation.
+  Cross a reverse scan with OFFSET and LIMIT, renamed inputs and a
+  second selection. Use the same callback under disjoint filters in
+  grouped and whole folds. Compare inline and materialized inputs
+  with ordinary arithmetic on a forced row fold.
   Start scans on both sides of bitmap byte, word and window boundaries.
   Compare mixed-width division in SQL and a strict floating-point callback,
   both on its own and inside arithmetic. Interleave two repeated divisions

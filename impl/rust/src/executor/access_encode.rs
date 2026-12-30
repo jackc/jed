@@ -9789,7 +9789,7 @@ pub(crate) fn vectorized_project_eligible(plan: &SelectPlan) -> bool {
         .all(|p| matches!(p, RExpr::Column(_)))
 }
 
-/// Inline producers lack the direct scan's host-call batching site (memory.md §5.4).
+/// A plain reduction can bypass per-aggregate selections and callback staging.
 pub(crate) fn vectorized_spec_eligible(spec: &AggSpec) -> bool {
     spec.filter.is_none()
         && direct_fold_spec(spec)

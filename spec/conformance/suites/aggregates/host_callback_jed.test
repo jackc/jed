@@ -1,6 +1,6 @@
 # Jed's layouts extension supplies observable batch, lane and context
 # behavior. These registrations have no PostgreSQL counterpart.
-# requires: host.types, host.engine_kernels, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.aggregate_filter, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
+# requires: host.types, host.engine_kernels, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.derived_table, query.table_alias, query.cte, query.limit, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.aggregate_filter, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
 # load-extension: layouts
 
 statement ok
@@ -69,6 +69,68 @@ SELECT sum(lane_scale(v,k)) FROM measures
 
 statement error 22003 lane_scale out of range
 SELECT count(*) FROM measures GROUP BY lane_scale(v,k)
+
+# Crossing the inner limit reorders and renames the columns. One group
+# accepts no callback inputs. The rejected product would overflow.
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query IITII nosort
+SELECT k,count(*),sum(lane_scale(v,3)) FILTER (WHERE k<2),count(lane_scale(v,3)) FILTER (WHERE k<2),count(*) FILTER (WHERE k>0)
+FROM (SELECT g AS k,x AS v FROM (SELECT v AS x,k AS g FROM measures LIMIT 1027) p) d
+GROUP BY k ORDER BY k
+----
+0
+512
+1536
+512
+0
+1
+514
+3093
+513
+514
+2
+1
+NULL
+0
+1
+
+# Independent consumers of the same materialized columns, with disjoint
+# selections for the same call and a strict NULL.
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query TTI nosort
+WITH p AS MATERIALIZED (SELECT v AS x,k AS g FROM measures)
+SELECT sum(lane_scale(x,3)) FILTER (WHERE g=0),sum(lane_scale(x,3)) FILTER (WHERE g=1),count(*) FROM p
+----
+1536
+3093
+1027
+
+# A live overflow still fails through an inline or sealed input.
+statement error 22003 lane_scale out of range
+WITH p AS NOT MATERIALIZED (SELECT k,v FROM measures) SELECT count(*),sum(lane_scale(v,3)) FILTER (WHERE k>0) FROM p
+
+statement error 22003 lane_scale out of range
+WITH p AS MATERIALIZED (SELECT v,k FROM measures) SELECT k,sum(lane_scale(v,3)) FROM p GROUP BY k
+
+# The input fits even a compact integer reader, but the product does
+# not. The query-memory walk checks the reader and the groups already
+# admitted when the callback fails in a later block.
+statement ok
+CREATE TABLE late_product(id i32 PRIMARY KEY, v i64)
+
+statement ok
+INSERT INTO late_product SELECT g,CASE WHEN g=511 THEN 5000000000000000 ELSE (g%4)::i64 END FROM generate_series(1,513) g
+
+# max_cost: 80000
+statement error 22003 lane_scale out of range
+WITH p AS MATERIALIZED (SELECT v,id FROM late_product)
+SELECT k,sum(lane_scale(x,3000)) FROM (SELECT id AS k,v AS x FROM p WHERE id>5) d GROUP BY k
+
+# max_cost: 80000
+statement error 22003 lane_scale out of range
+WITH p AS MATERIALIZED (SELECT v,id FROM late_product) SELECT sum(lane_scale(v,3000)) FROM p WHERE id>5
 
 # A context charge belongs to the actual call even on a prefetched site.
 # max_cost: 4000

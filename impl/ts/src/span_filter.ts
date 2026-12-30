@@ -37,6 +37,7 @@ import {
   NULL_INTEGER,
 } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
+import type { ProjectedIntegers } from "./integer_window.ts";
 import { flipCompare } from "./operator_facts.ts";
 import {
   type AggSpec,
@@ -204,6 +205,7 @@ export type FoldSelection = {
   column?: number;
   keys?: Float64Array;
   cost: bigint;
+  projected?(input: ProjectedIntegers, j: number): boolean;
   select(p: PackedLeaf, first: number, end: number, meter: Meter): boolean;
 };
 
@@ -218,6 +220,7 @@ export function bindFoldSelection(
       first: 0,
       keep: new Uint8Array(INTEGER_BATCH),
       cost: 0n,
+      projected: () => !!bit,
       select(_p, first, end) {
         this.first = first;
         this.keep.fill(bit, 0, end - first);
@@ -255,11 +258,13 @@ export function bindFoldSelection(
   let lhs = cmp.lhs;
   let cost = cmp.cost;
   let test = cmp.test;
+  let divisor: bigint | undefined;
   // Remainder by a positive constant cannot trap or enlarge its input.
   // Wide values still decline to ordered expression evaluation below.
   if (lhs.kind === "arith" && lhs.op === "mod" && isInteger(lhs.result) && !kregOf(lhs)) {
     const d = integerConstant(lhs.rhs);
     if (d === null || d <= 0) return null;
+    divisor = BigInt(d);
     lhs = lhs.lhs;
     cost += operatorCost("mod");
     test = (x) => x !== NULL_INTEGER && cmp.test(x % d);
@@ -271,6 +276,12 @@ export function bindFoldSelection(
     keep: new Uint8Array(INTEGER_BATCH),
     column: c,
     cost,
+    projected(input, j) {
+      const x = input.read(c, j);
+      if (x === null) return false;
+      if (typeof x === "number") return test(x);
+      return cmp.test(Number(divisor ? x % divisor : x));
+    },
     select(p, first, end, meter) {
       this.first = first;
       const keys = this.keys;
@@ -316,6 +327,18 @@ export class AggregateFilters {
       }
       return cols;
     });
+  }
+
+  // Every position in this view has already passed the producer's
+  // predicates. A mask belongs to one aggregate and its own callbacks.
+  selectProjected(input: ProjectedIntegers, count: number) {
+    this.first = 0;
+    this.rejected = 0;
+    for (const mask of this.masks) {
+      if (!mask) continue;
+      mask.first = 0;
+      for (let j = 0; j < count; j++) mask.keep[j] = Number(mask.projected!(input, j));
+    }
   }
 
   select(

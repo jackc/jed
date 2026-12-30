@@ -4595,7 +4595,7 @@ def gen_varwidth_span(seed)
   out.join("\n") + "\n"
 end
 
-# Ordinary FILTERs can run in a direct aggregate. A composite row
+# Ordinary FILTERs can run in the common aggregate consumer. A composite row
 # constructor stays outside the discard-safe allowlist (cost.md §6.1),
 # so this true predicate still forces the reference through row execution.
 ROW_FOLD_FILTER = " FILTER (WHERE ROW(1) IS NOT NULL)"
@@ -9468,7 +9468,8 @@ def gen_host_fold(seed)
            host.types host.lane_kernels host.class_lanes types.i32 types.i64 types.boolean types.decimal
            types.f32 types.f64 cast.string_literal cast.explicit
            null.three_valued resource.cost_limit resource.query_memory]
-  out = header(seed, req, "host kernels over surviving rows in a direct fold")
+  req += %w[query.derived_table query.table_alias query.cte query.order_by_pk_scan query.limit query.offset]
+  out = header(seed, req, "host kernels over direct and projected inputs")
   out.insert(-2, "# load-extension: layouts")
   stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64, f flag, keep bool)")
   rows = Array.new(820) do |i|
@@ -9534,6 +9535,32 @@ def gen_host_fold(seed)
     stats = %w[count sum min max].map { |op| "#{op}(#{expr})#{filter}" }
     out << "# max_cost: 80000"
     q(out, "ITII", "SELECT #{stats.join(',')}#{from}", [products.size.to_s, totals.first, *extrema])
+  end
+  # Compact the same callback under disjoint selections. A later
+  # projection sees only the survivors of a reverse, limited scan.
+  # Compare both producer forms to arithmetic on the row path.
+  source = "SELECT v AS x,id,k AS g FROM t ORDER BY id DESC LIMIT 751 OFFSET 17"
+  selected = rows.reverse.drop(17).take(751).select { |id,| id > 99 }
+  [true, false].each do |grouped|
+    groups = grouped ? selected.group_by { |r| r[1] }.sort_by { |k,| [k.nil? ? 1 : 0, k] } : [[nil, selected]]
+    expected = groups.flat_map do |key, members|
+      xs = members.filter_map { |r| r[2] if r[2] && !r[2].zero? }
+      sums = xs.partition(&:positive?).map { |part| part.empty? ? nil : part.sum * 3 }
+      values = [members.size, *sums,
+                members.count { |_, k, v, *| k && k < cutoff && v }]
+      values.unshift(key) if grouped
+      values.map { |v| v.nil? ? "NULL" : v.to_s }
+    end
+    [["NOT MATERIALIZED", "lane_scale(v,3)", "lane_scale(v,k)", ""],
+     ["MATERIALIZED", "lane_scale(v,3)", "lane_scale(v,k)", ""],
+     ["MATERIALIZED", "v*3", "v*k", ROW_FOLD_FILTER]].each do |mode, scaled, product, guard|
+      sql = "WITH p AS #{mode} (#{source}) SELECT #{'k,' if grouped}count(*)#{guard}," \
+            "sum(#{scaled}) FILTER (WHERE v>0),sum(#{scaled}) FILTER (WHERE v<0)," \
+            "count(#{product}) FILTER (WHERE #{pred}) FROM (SELECT g AS k,x AS v FROM p WHERE id>99) d"
+      sql += " GROUP BY k ORDER BY k" if grouped
+      out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+      q(out, grouped ? "IITTI" : "ITTI", sql, expected)
+    end
   end
   # Two nonadjacent uses of each tuple. A NULL k must remove a row
   # from (v,k) without removing it from (v,id). All products fit i64.

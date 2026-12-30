@@ -208,8 +208,8 @@ are part of parity:
 - **Safe to discard.** A host function that is not `volatile` joins the lane allowlist of
   [cost.md §6.1](cost.md). [extensibility.md §4.2.1](extensibility.md) already runs such kernels
   speculatively. Built ([builtin-registration.md §3.3 item 4](builtin-registration.md)); an
-  aggregate operand that calls host code may run in a direct base-table
-  fold with bounded prefetch ([memory.md §5.4](memory.md)).
+  aggregate operand that calls host code may use bounded prefetch in the
+  [common aggregate consumer](#common-aggregate-consumer) ([memory.md §5.4](memory.md)).
 
 ## 5. Methods
 
@@ -461,8 +461,28 @@ filter's usual charges and attribution as the scan reaches each row.
 Do not speculate through lazy I/O, host calls or possible errors in the
 predicate. If selection is unavailable, keep the ordinary filter schedule.
 
-**Independent aggregate inputs.** In a direct fold, form a bounded
-window of scan positions. Resolve each surviving row's group once,
+#### Common aggregate consumer
+
+An aggregate's capabilities follow the available columns and the
+expressions it consumes. Bind the aggregate list against its immediate
+input slots. A direct scan, a derived SELECT, an inline CTE, a chain
+of projections and an owned CTE reader supply the same logical inputs
+to this consumer. Each supplies a bounded range of positions, the
+positions surviving its own predicates and windows, and access to
+resolved columns with their types and NULLs. A producer can supply
+packed, forwarded, computed or buffered columns. It owns their lifetime.
+Do not construct an intermediate relation just to change representations.
+
+Share the implementation of aggregate selection, operand dispatch and
+transition work across compatible sources within each core. A source
+adapter can map positions or gather a column for a bounded window.
+Fused reductions can still specialize cases with stronger guarantees.
+Whether the input came from a base table is insufficient reason to
+reject an eligible filter or callback. Apply the same rule to whole
+and grouped aggregation. The minimum coverage for projected integers
+is the [combined benchmark matrix](benchmarks.md#aggregate-combinations).
+
+**Independent aggregate inputs.** Resolve each surviving row's group once,
 including when no aggregate accepts it. A whole-table fold uses its
 single accumulator set even on empty input. Within that window each
 aggregate uses its own selection, the intersection of the scan selection
@@ -480,7 +500,12 @@ its callbacks. Preserve input positions through compaction. Share
 answers or transitions only for matching selections and compatible
 consumers. Keep the order of errors and the memory handover, including
 the current row when switching to spill. Account for the complete scan
-range in path capture, even for an empty selection.
+range in path capture, even for an empty selection. Keep selections and
+callback scratch private to the reader. A consumer cannot mutate a
+shared column or retain a borrowed position beyond its input window.
+The existing rules for barriers, unsafe expressions, unavailable inputs
+and spill still apply. Before dispatching a callback, establish that
+its result can be consumed in order or carried through a handover.
 
 **Consuming results.** A compatible accumulator can read the typed
 result lane in place for the answered prefix. Use the existing type

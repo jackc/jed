@@ -191,6 +191,7 @@ impl Program {
         stages: &mut [Project],
         residual: &mut i64,
         log: Option<&paths::PathLog>,
+        mut prices: Option<&mut [i64]>,
     ) -> std::result::Result<Window<'a>, ()> {
         let mut window = Window {
             columns: [&[]; MAX_SLOTS],
@@ -201,7 +202,9 @@ impl Program {
         if let SourceWindow::Leaf(node, span, _) = &source
             && let Some(selection) = &mut self.selection
         {
-            let (count, cost) = selection.evaluate(node, span.clone(), log).ok_or(())?;
+            let (count, cost) = selection
+                .evaluate_priced(node, span.clone(), log, prices.as_deref_mut())
+                .ok_or(())?;
             window.rows[..count].copy_from_slice(&selection.rows[..count]);
             window.count = count;
             window.pending = cost;
@@ -226,6 +229,11 @@ impl Program {
             }
             match step {
                 Step::Filter(predicate, stage) => {
+                    if let Some(prices) = prices.as_deref_mut() {
+                        for &row in &window.rows[..window.count] {
+                            prices[row as usize] += predicate.unit;
+                        }
+                    }
                     let cost = window.count as i64 * predicate.unit;
                     if let Some(i) = stage {
                         stages[*i].filtered += cost;
@@ -255,6 +263,11 @@ impl Program {
                     }
                     stage.left -= window.count as i64;
                     stage.count += window.count as i64;
+                    if let Some(prices) = prices.as_deref_mut() {
+                        for &row in &window.rows[..window.count] {
+                            prices[row as usize] += stage.unit;
+                        }
+                    }
                     let cost = window.count as i64 * stage.unit;
                     stage.projected += cost;
                     window.pending += cost;
@@ -332,13 +345,13 @@ pub(super) struct Reduction {
     integers: Vec<(usize, Option<usize>)>,
 }
 
-impl Reduction {
-    pub(super) fn bind(
+impl<'a> Bind<'a> {
+    fn stages(
         fold: &Chain,
         plans: &[&SelectPlan],
-        types: &[ColType],
+        types: &'a [ColType],
         leaf: bool,
-    ) -> Option<Self> {
+    ) -> Option<(Self, Vec<Option<usize>>)> {
         if !fold.text_cols.is_empty() || !fold.floats.is_empty() || fold.stages.len() > MAX_SLOTS {
             return None;
         }
@@ -396,6 +409,18 @@ impl Reduction {
         if let Some(test) = &fold.test {
             bind.filter(test, None)?;
         }
+        Some((bind, exact_slots))
+    }
+}
+
+impl Reduction {
+    pub(super) fn bind(
+        fold: &Chain,
+        plans: &[&SelectPlan],
+        types: &[ColType],
+        leaf: bool,
+    ) -> Option<Self> {
+        let (mut bind, exact_slots) = Bind::stages(fold, plans, types, leaf)?;
         let key = match fold.groups {
             Groups::Whole => None,
             Groups::Integer(c, _) => Some(bind.column(c)?),
@@ -450,9 +475,9 @@ impl Reduction {
         meter: &Meter,
         log: Option<&paths::PathLog>,
     ) -> std::result::Result<i64, ()> {
-        let window = self
-            .program
-            .run(source, &mut fold.stages, &mut fold.filter_cost, log)?;
+        let window =
+            self.program
+                .run(source, &mut fold.stages, &mut fold.filter_cost, log, None)?;
         fold.done = fold.stages.iter().any(|s| s.left == 0);
         let n = window.count;
         if n == 0 {
@@ -610,6 +635,7 @@ impl Writer {
             &mut [],
             &mut 0,
             log,
+            None,
         )?;
         self.rows[..window.count].copy_from_slice(&window.rows[..window.count]);
         Ok(window.count)
@@ -677,5 +703,345 @@ impl Writer {
                 }
             },
         );
+    }
+}
+
+/// Products of a bounded projection can feed the scan aggregate
+/// consumer directly, without an eager terminal operand projection.
+pub(super) struct Projected<'a> {
+    program: Program,
+    slots: Vec<usize>,
+    types: Vec<ColType>,
+    pub consumer: exec_scan::ProjectedFold<'a>,
+    // A spilling map commits a new entry only after its first row.
+    committed: i64,
+    // A single stage with a fixed predicate needs only the number of
+    // source rows and survivor rows. Chains need a price per position.
+    prices: Option<Box<[i64]>>,
+}
+
+impl<'a> Projected<'a> {
+    pub fn bind(
+        fold: &Chain,
+        plan: &'a SelectPlan,
+        plans: &[&SelectPlan],
+        types: &[ColType],
+        leaf: bool,
+        env: &EvalEnv<'a>,
+        meter: &Meter,
+    ) -> Option<Self> {
+        let (mut bind, _) = Bind::stages(fold, plans, types, leaf)?;
+        // Once an aggregate callback is submitted, the producer cannot
+        // restart. Only total producer operations can run ahead. Checked
+        // aggregate expressions use the ordinary ordered suffix instead.
+        if bind.program.steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::Column(
+                    Operation::Arithmetic(_, ArithOp::Add | ArithOp::Mul | ArithOp::Sub, ..),
+                    _
+                )
+            )
+        }) {
+            return None;
+        }
+        let types = match plans.last() {
+            Some(p) => projected_types(p)?,
+            None => types.to_vec(),
+        };
+        if types.len() > MAX_SLOTS {
+            return None;
+        }
+        let slots = (0..types.len())
+            .map(|c| bind.column(c))
+            .collect::<Option<_>>()?;
+        let detailed = leaf
+            && (fold.stages.len() != 1
+                || fold.test.is_some()
+                || !matches!(fold.stages[0].test, None | Some(Test::Integer(..))));
+        Some(Self {
+            program: bind.program,
+            slots,
+            prices: detailed.then(|| vec![0; INTEGER_BATCH].into_boxed_slice()),
+            consumer: exec_scan::ProjectedFold::bind(plan, &types, env, meter, !leaf)?,
+            committed: i64::from(plan.group_keys.is_empty()),
+            types,
+        })
+    }
+
+    fn produce<'b>(
+        program: &'b mut Program,
+        fold: &mut Chain,
+        source: SourceWindow<'b>,
+        env: &EvalEnv,
+        prices: Option<&mut [i64]>,
+    ) -> Result<Window<'b>> {
+        let w = program
+            .run(
+                source,
+                &mut fold.stages,
+                &mut fold.filter_cost,
+                env.exec.paths.as_deref(),
+                prices,
+            )
+            .map_err(|()| {
+                EngineError::new(SqlState::NumericValueOutOfRange, "integer out of range")
+            })?;
+        fold.done = fold.stages.iter().any(|s| s.left == 0);
+        fold.kept += w.count as i64;
+        Ok(w)
+    }
+
+    fn batch(
+        &mut self,
+        fold: &mut Chain,
+        source: SourceWindow,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<()> {
+        let (n, reverse) = match &source {
+            SourceWindow::Leaf(_, span, reverse) => (span.len(), *reverse),
+            SourceWindow::Block(_) => (0, false),
+        };
+        let mut prices = self.prices.as_deref_mut();
+        if let Some(p) = &mut prices {
+            p[..n].fill(0);
+        }
+        let w = Self::produce(&mut self.program, fold, source, env, prices.as_deref_mut())?;
+        let input = IntegerColumns {
+            columns: &w.columns,
+            slots: &self.slots,
+            rows: &w.rows[..w.count],
+            types: &self.types,
+        };
+        // A sealed producer finishes before the first operand. An inline
+        // producer stops at the input whose operand failed. Settle that
+        // range on demand without charging or revisiting a later position.
+        let pending = if n == 0 {
+            meter.charge(w.pending);
+            0
+        } else {
+            w.pending + n as i64 * COSTS.storage_row_read
+        };
+        let through = |start: usize, end: usize| {
+            let stop = |i: usize| {
+                if i == 0 {
+                    if reverse { n } else { 0 }
+                } else {
+                    input.rows[i - 1] as usize + usize::from(!reverse)
+                }
+            };
+            let (a, b) = if reverse {
+                (stop(end), stop(start))
+            } else {
+                (stop(start), stop(end))
+            };
+            let read = (b - a) as i64;
+            let work = if let Some(p) = &prices {
+                p[a..b].iter().sum()
+            } else {
+                let first = &fold.stages[0];
+                let test = match &first.test {
+                    Some(Test::Integer(_, _, unit)) => *unit,
+                    _ => 0,
+                };
+                read * test + (end - start) as i64 * first.unit
+            };
+            read * COSTS.storage_row_read + work
+        };
+        let budget = &mut fold.budget;
+        self.consumer
+            .consume(input, env, meter, pending, through, |groups, bytes| {
+                if budget.reference != 0 {
+                    self.committed = groups as i64;
+                    budget.variable = bytes - self.committed * budget.state;
+                    budget.reader_state(self.committed);
+                }
+            })
+    }
+
+    pub fn leaf(
+        &mut self,
+        fold: &mut Chain,
+        node: &Node,
+        mut span: Range<usize>,
+        reverse: bool,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<bool> {
+        // Trim before every finite producer LIMIT. If predicates reduce
+        // this span, the next slice resumes at the next unread position.
+        while !span.is_empty() {
+            let n = fold
+                .stages
+                .iter()
+                .fold(span.len(), |n, s| n.min(s.left as usize));
+            let part = if reverse {
+                span.end -= n;
+                span.end..span.end + n
+            } else {
+                span.start += n;
+                span.start - n..span.start
+            };
+            let scan = COSTS.storage_row_read * n as i64;
+            fold.scanned += n;
+            fold.scan_cost += scan;
+            self.batch(fold, SourceWindow::Leaf(node, part, reverse), env, meter)?;
+            if fold.done {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn observe(&self, env: &EvalEnv, plan: &SelectPlan, scanned: usize) {
+        let grouped = !plan.group_keys.is_empty();
+        if self.consumer.ordered > 0 {
+            env.exec.observe_row_fold(grouped, self.consumer.ordered);
+        }
+        if scanned > self.consumer.ordered {
+            env.exec.observe_path(
+                if grouped {
+                    "group/typed"
+                } else {
+                    "aggregate/typed"
+                },
+                (scanned - self.consumer.ordered) as i64,
+                0,
+                -1,
+            );
+        }
+    }
+
+    pub fn sealed(
+        mut self,
+        mut fold: Chain,
+        plan: &SelectPlan,
+        stages: &[&SelectPlan],
+        data: &owned::IntegerBlocks,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Option<Emitter>> {
+        let budget = &fold.budget;
+        let groups = if plan.group_keys.is_empty() {
+            1
+        } else {
+            data.len
+        };
+        if !budget.resident_reader_fits(meter, data.len, groups, plan.agg_specs.len()) {
+            return Ok(None);
+        }
+        let scan = COSTS.cte_scan_row * data.len as i64;
+        fold.scanned = data.len;
+        if !fold.budget.admit(meter, fold.budget.original) {
+            return Ok(None);
+        }
+        self.consumer.start(meter)?;
+        meter.charge(scan);
+        let mut blocks = data.blocks.iter();
+        while let Some(block) = blocks.next() {
+            meter.checkpoint()?;
+            if let Err(error) = self.batch(&mut fold, SourceWindow::Block(block), env, meter) {
+                if matches!(
+                    error.state(),
+                    SqlState::CostLimitExceeded
+                        | SqlState::SessionCostLimitExceeded
+                        | SqlState::QueryCanceled
+                ) {
+                    return Err(error);
+                }
+                // A sealed reader logically finishes its input before the
+                // first operand. Complete only the unvisited, total producer
+                // work. No aggregate or host call runs in this suffix.
+                if stages.is_empty() && fold.test.is_none() {
+                    fold.kept = data.len as i64;
+                } else {
+                    for block in blocks {
+                        meter.checkpoint()?;
+                        let w = Self::produce(
+                            &mut self.program,
+                            &mut fold,
+                            SourceWindow::Block(block),
+                            env,
+                            None,
+                        )?;
+                        meter.charge(w.pending);
+                    }
+                }
+                // The creation-order key spool already contains a new key
+                // on a failing row. Its packed state has not been put yet.
+                // A nonspilling map reserves the entry before the operand.
+                let reached = self.consumer.groups();
+                if !plan.group_keys.is_empty() {
+                    // Success settles these at finalization.
+                    meter.charge(reached * COSTS.state_entry);
+                }
+                let b = &mut fold.budget;
+                let charged = if b.work.is_some() {
+                    let map = self.committed * b.state + b.variable;
+                    b.peak_map_and_keys = b.peak_map_and_keys.max(map + reached * b.key_row);
+                    self.committed
+                } else {
+                    reached
+                };
+                fold.admit_resident_reader(meter, charged, 0)?;
+                return Err(error);
+            }
+            fold.admit_resident_reader(meter, self.consumer.groups(), 0)?;
+        }
+        fold.record(env, plan, stages, scan);
+        self.observe(env, plan, data.len);
+        let groups = self.consumer.groups();
+        let result = self.consumer.finish(meter)?;
+        if let exec_scan::LaneGroups::Columns(ref output, _) = result {
+            fold.admit_resident_reader(meter, groups, output.row_bytes())?;
+        }
+        meter.release_query(fold.budget.held);
+        env.exec
+            .emit_lane_groups(plan, result, env, meter)
+            .map(Some)
+    }
+}
+
+impl Budget {
+    // Check the worst case without reserving it. Every input could
+    // introduce a group. Integer sums need at most ten base-10000
+    // groups, with room for the fractional digits of a finalized AVG.
+    fn resident_reader_fits(&self, meter: &Meter, n: usize, groups: usize, columns: usize) -> bool {
+        let groups = groups as i128;
+        let digits = 20 * i128::from(crate::costs::MEMORY_DECIMAL_GROUP) * columns as i128;
+        let input = n as i128 * i128::from(self.input_width);
+        let state = groups * (i128::from(self.state) + digits);
+        let keys = groups * i128::from(self.key_row);
+        let output = keys + groups * (digits + i128::from(MEMORY_VALUE) * columns as i128);
+        let original = i128::from(self.original);
+        let peak = (original + input)
+            .max(input * 2)
+            .max(input + state + keys + output);
+        self.work
+            .is_none_or(|w| input.max(state).max(output).max(original) <= i128::from(w))
+            && (!meter.query.active()
+                || peak <= i128::from(meter.query.limit - meter.query.used.get()))
+    }
+}
+
+impl Chain {
+    // Keep the ordinary logical peak. Even after a conservative admission
+    // check, a rejected reservation must never cause a callback retry.
+    fn admit_resident_reader(&mut self, meter: &Meter, groups: i64, output: i64) -> Result<()> {
+        if self
+            .budget
+            .reader(meter, self.stages.first(), self.kept, groups, output)
+        {
+            return Ok(());
+        }
+        meter.guard()?;
+        Err(EngineError::new(
+            SqlState::QueryMemoryLimitExceeded,
+            format!(
+                "query memory exceeded the limit of {} bytes",
+                meter.query.limit
+            ),
+        ))
     }
 }

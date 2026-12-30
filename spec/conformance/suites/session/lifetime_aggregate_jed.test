@@ -1,0 +1,28 @@
+# skip: disk — the session's accumulated cost must survive across statements.
+# The layouts extension supplies the typed lane_scale callback.
+# requires: session.lifetime_cost, resource.cost_metering, resource.cost_limit, resource.query_memory, host.types, host.lane_kernels, host.class_lanes, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.derived_table, query.table_alias, query.cte, query.limit, query.comparison_order, query.group_by, query.aggregates, query.aggregate_filter, query.set_returning, expr.case, expr.arithmetic, cast.explicit, types.i32, types.i64, types.decimal, error.overflow_trap
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t(id i32 PRIMARY KEY, v i64)
+
+statement ok
+INSERT INTO t SELECT g,CASE WHEN g=378 THEN 5000000000000000 ELSE (g%4)::i64 END FROM generate_series(1,513) g
+
+# A full window succeeds before the next one traps. The inline producer
+# reaches only a prefix. The sealed reader has already paid for its input.
+# lifetime_max_cost: 30000
+# max_cost: 15000
+statement error 22003 lane_scale out of range
+SELECT count(*),sum(lane_scale(v,3000)) FILTER (WHERE v>1)
+FROM (SELECT v FROM t LIMIT 513) d
+
+# max_cost: 15000
+statement error 22003 lane_scale out of range
+WITH p AS MATERIALIZED (SELECT v,id FROM t)
+SELECT id,sum(lane_scale(v,3000)) FROM p GROUP BY id
+
+# The cross-core walk compares the remaining session debit on exhaustion.
+# This exposes missing or repeated charges in either failed statement.
+statement error 54P02
+SELECT sum(g) FROM generate_series(1,50000) g

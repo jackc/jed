@@ -556,7 +556,7 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 					return emitter{}, err
 				}
 				if ok {
-					db.paths.add("group/typed", rows.count, 0, -1)
+					rows.native.recordGroupPaths(rows.count)
 					if result.reader != nil {
 						rows.close()
 						return result.emit(p, env, m, own, &escaped)
