@@ -443,8 +443,13 @@ module JedNative
       @definition_depth ||= 0
       raise Error.new('54001', 'function expansion too deep') if @definition_depth >= 64
       @definition_depth += 1
-      value = compile(Parser.new(param[:default]).parse_expression, [])
-      convert_to_parameter(value, type)
+      value = Parser.new(param[:default]).parse_expression
+      if domain_erase(param[:type])
+        value = compile({ kind: :cast, type: param[:type], expr: value }, [])
+        value.extra = value.extra.merge(parameter_default: true)
+        return value
+      end
+      convert_to_parameter(compile(value, []), type)
     ensure
       @definition_depth -= 1
     end

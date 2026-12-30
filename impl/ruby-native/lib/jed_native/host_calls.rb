@@ -597,7 +597,7 @@ module JedNative
       end
       inputs = arguments.map { |argument| argument.instance_variable_get(:@native_collation) }
       collation = CollationRules.combine(inputs)
-      converted = convert_host_arguments(binding, arguments)
+      converted = coerce_domain_arguments(entry, convert_host_arguments(binding, arguments))
       function = bind_host_entry(entry, converted, result, variadic, collation)
       extra = operator && { operator: operator }
       if extra && entry.is_a?(HostOperator)
@@ -606,6 +606,23 @@ module JedNative
       call = Expression.new(kind: :host_call, type: result, value: function, args: converted, extra: extra)
       call.instance_variable_set(:@native_collation, collation) if collation
       call
+    end
+
+    # An argument of a domain-typed parameter is coerced to the domain: its base type and modifier,
+    # then its checks (builtin-registration.md D12).
+    def coerce_domain_arguments(entry, arguments)
+      return arguments if @domains.empty?
+      types = case entry = entry.is_a?(HostOperator) ? entry.function : entry
+              when InternalFunction, TransitionAggregate then entry.definition[:args]
+              when AggregateDefinitions::KernelAggregate then aggregate_definitions.find { |d| d[:key] == entry.key }[:args]
+              else return arguments
+              end
+      arguments.each_with_index.map do |argument, index|
+        type, modifier, use = domain_erase(types[index])
+        next argument if use.nil? || argument.kind == :domain_check && argument.extra[:parameter_default]
+        column = { type: type, type_mod: modifier, nullable: true }
+        Expression.new(kind: :domain_check, type: argument.type, value: use, args: [argument], extra: { charge: false, assign: column })
+      end
     end
 
     def bind_host_entry(entry, arguments, result, variadic, collation)

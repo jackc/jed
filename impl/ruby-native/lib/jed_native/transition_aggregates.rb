@@ -104,11 +104,6 @@ module JedNative
 
     def call_transition(fn, values)
       charge_checked(fn.cost) unless fn.self_charged?
-      if fn.is_a?(InternalFunction)
-        fn.definition[:args].each_with_index do |type, i|
-          domain_check(values[i], type) if domain_erase(type)
-        end
-      end
       value = fn.call(values)
       host_bind_lane(fn.result, value)
     end

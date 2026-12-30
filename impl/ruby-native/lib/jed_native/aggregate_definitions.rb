@@ -267,7 +267,12 @@ module JedNative
         entry = FileFormat.new.aggregate_entry(stmt)
         bound = bind_kernel_aggregate(entry, host_registry)
         if bound.is_a?(TransitionAggregate) && bound.initial && domain_erase(entry[:state])
-          domain_check(bound.initial, entry[:state])
+          paid = @cost
+          begin
+            domain_check(bound.initial, entry[:state])
+          ensure
+            debit(paid - @cost)
+          end
         end
         @stored_definitions = defs + [entry]
       else

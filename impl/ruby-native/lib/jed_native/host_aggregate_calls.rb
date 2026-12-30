@@ -175,7 +175,7 @@ module JedNative
       missing_host_aggregate(name, compiled.map(&:type)) unless binding
       distinct_window.call
       result = settle_host_binding(binding)
-      converted = convert_host_arguments(binding, compiled)
+      converted = coerce_domain_arguments(binding.form.entry, convert_host_arguments(binding, compiled))
       refuse_distinct_types(converted) if node[:distinct]
       inputs = converted.each_with_index.map do |expression, index|
         expression.equal?(compiled[index]) && !host_subquery_node?(args[index]) ? args[index] : { kind: :resolved_expression, expression: expression }

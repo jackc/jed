@@ -314,26 +314,22 @@ module JedNative
       end
       return super unless expression.kind == :host_call
       function = expression.value
-      charge_checked(function.cost) unless function.self_charged?
+      # A kernel run as a built-in charges its node again inside the call.
+      own = function.self_charged? ? CostSchedule::OPERATOR_EVAL : 0
+      charge_checked(own.zero? ? function.cost : own)
       value = @host_batch_stack ? host_batch_outcome(expression, row) : HostBatches::MISSING_OUTCOME
       if value.equal?(HostBatches::MISSING_OUTCOME)
         if expression.args.length == 1
           argument = evaluate(expression.args[0], row, group)
-          if function.is_a?(InternalFunction) && domain_erase(function.definition[:args].first)
-            domain_check(argument, function.definition[:args].first)
-          end
-          return nil if function.strict && argument.nil? && !function.self_charged?
+          return nil if function.strict && argument.nil?
           charge_checked(function.size_cost * LogicalMemory.payload(argument)) if function.size_cost.positive? && argument
+          debit(-own)
           value = function.call_one(argument, self)
         else
           values = expression.args.map { |argument| evaluate(argument, row, group) }
-          if function.is_a?(InternalFunction)
-            function.definition[:args].each_with_index do |t, i|
-              domain_check(values[i], t) if domain_erase(t)
-            end
-          end
-          return nil if function.strict && values.any?(&:nil?) && !function.self_charged?
+          return nil if function.strict && values.any?(&:nil?)
           charge_checked(function.size_cost * values.compact.sum { |item| LogicalMemory.payload(item) }) if function.size_cost.positive?
+          debit(-own)
           value = function.call(values, self)
         end
       end

@@ -185,6 +185,7 @@ module JedNative
       if expression.kind == :domain_check
         value = evaluate(expression.args[0], row, group)
         charge_checked if expression.extra[:charge]
+        value = assign(value, expression.extra[:assign]) if expression.extra[:assign]
         domain_check(value, expression.value)
         label = expression.instance_variable_get(:@native_collation)
         return label ? CollationRules.wrap(value, label) : value
