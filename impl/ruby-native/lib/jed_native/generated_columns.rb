@@ -90,6 +90,7 @@ module JedNative
     # row (§3.1), checked before any source row is read.
     def validate_generated_insert(t, stmt, indices)
       return if stmt[:default_values]
+      raise Error.new('42601', 'INSERT column count mismatch') if stmt[:rows]&.any? { |row| row.length != indices.length }
       indices.each_with_index do |ordinal, position|
         column = t[:columns][ordinal]
         next unless column[:generated]

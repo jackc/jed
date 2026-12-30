@@ -370,6 +370,8 @@ module JedNative
     end
 
     def key_comparisons(key, terms)
+      return [] unless key.type == 'bpchar' || tuple_scalar_key?(key.type)
+
       terms.filter_map do |term|
         if term.kind == :unary && term.value == 'is null' && same_key_expression?(key, term.args[0])
           next ['is null', nil]

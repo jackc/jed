@@ -269,6 +269,7 @@ module JedNative
               else
                 convert, checked = column_conversion(column, declared, action, source_columns)
                 t[:rows].each do |row|
+                  charge_checked if action[:domain]
                   value = evaluate(convert, row)
                   charge_checked if checked
                   row[index] = assign_stored(t, value, column, convert)
