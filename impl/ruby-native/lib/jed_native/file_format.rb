@@ -2891,7 +2891,10 @@ module JedNative
               tree = if ix.key?(:physical_tree)
                 ix[:physical_tree]
               else
-                entries = ix[:kind] == "gin" ? gin_index_entries(t, ix) : index_entries(t, ix)
+                gin = ix[:kind] == "gin"
+                entries = if ix.key?(:stored_keys) then ix[:stored_keys].map { |key| [key, index_record(key, gin)] }
+                          else gin ? gin_index_entries(t, ix) : index_entries(t, ix)
+                          end
                 build_tree(entries, cap)
               end
               serialize_tree(tree, next_index, cap, data_pages)

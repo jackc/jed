@@ -102,15 +102,19 @@ module JedNative
 
     private
 
-    # The ordered trees are rebuilt at the new capacity. GiST preserves
-    # the edit history encoded by its existing shape (gist.md §4.1).
+    # The ordered trees are rebuilt at the new capacity from the records they hold, so a GIN index
+    # keeps the bounds of its runs. GiST preserves the edit history encoded by its existing shape
+    # (gist.md §4.1).
     def rebuilt_snapshot
       tables = @snapshot.fetch(:tables, []).map do |table|
         entries = @codec.table_entries(table).map do |key, row|
           [key, row.map { |value| value.is_a?(StoredValue) ? value.resolve : value }]
         end
         indexes = table.fetch(:indexes, []).map do |index|
-          next index.except(:physical_tree, :tree_profile) unless index[:kind] == 'gist'
+          unless index[:kind] == 'gist'
+            keys = index.fetch(:tree_profile).fetch(:paged_rows).keys.to_a
+            next index.except(:physical_tree, :tree_profile).merge(stored_keys: keys)
+          end
           tree = index[:physical_gist] || index.dig(:gist_profile, :tree)
           tree ? index.merge(physical_gist: tree) : index
         end

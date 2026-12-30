@@ -373,6 +373,24 @@ module RubyEncryptionTest
     end
   end
 
+  # A rekey inserts an index's records as they are (encrypted.md §12), also where a build would pack
+  # the posting runs of a GIN index otherwise.
+  def self.rekey_keeps_posting_runs
+    Dir.mktmpdir('ruby-native-encryption') do |dir|
+      JedNative.create(File.join(dir, 'a.jed'), credential: golden_key, fsync: false) do |db|
+        db.execute('CREATE TABLE t (id i64 PRIMARY KEY, a i32[])')
+        db.execute('CREATE INDEX ON t USING gin (a)')
+        [242..294, 5..75, 104..146].each { |ids| db.execute("INSERT INTO t SELECT g, ARRAY[g % 5, g % 7] FROM generate_series(#{ids.min}, #{ids.max}) g") }
+        runs = -> { db.engine.instance_variable_get(:@storage).load[:tables][0][:indexes][0][:tree_profile][:paged_rows].keys.to_a }
+        want = runs.call
+        db.rekey('main', golden_key)
+        assert(runs.call == want, 'a rekey packed the posting runs again')
+        db.execute('REINDEX TABLE t')
+        assert(runs.call != want, 'the runs were already packed as a build packs them')
+      end
+    end
+  end
+
   # A page-identical backup reads the interiors that a commit kept in place, whose own pointers are old.
   def self.backup_after_a_kept_interior
     Dir.mktmpdir('ruby-native-encryption') do |dir|
@@ -414,7 +432,7 @@ module RubyEncryptionTest
 
   def self.run
     tests = %i[vector_xaes vector_keys golden_roundtrip golden_sql golden_rekey credential_errors credential_change
-               compaction_and_backup scratch_and_attachments backup_after_a_kept_interior refused_changes_draw]
+               compaction_and_backup scratch_and_attachments rekey_keeps_posting_runs backup_after_a_kept_interior refused_changes_draw]
     tests.each do |name|
       public_send(name)
       puts "ruby-native encryption: #{name} passed"
