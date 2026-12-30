@@ -569,6 +569,7 @@ module JedNative
       # A key the primary key implies compares nothing: the primary key tells its groups apart.
       own = @engine.send(:expand_grouping_sets, explicit).flatten(1).map { |node| compile(node, scope) }
       require_equality(own)
+      frame[:constant_keys] = frame[:keys].any? { |key| key.kind == :literal }
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| written_key(node, scope) }.uniq.length
     end
 
@@ -613,11 +614,11 @@ module JedNative
       frame[:definitions] = {}
       (statement[:windows] || {}).each { |name, spec| frame[:definitions][name] = @engine.send(:resolve_window_spec, spec, frame[:definitions]) }
       frame[:rewritten] = {}.compare_by_identity
-      compiled = frame[:aliases].map { |item| compile(item[:expr], scope) }
+      compiled = frame[:aliases].map { |item| compile_output(item[:expr], frame) }
       require_equality(compiled) if statement[:distinct] && !statement[:distinct_on]
-      plan.projections = compiled.map { |expression| lift(expression, plan, frame) }
+      plan.projections = compiled.map { |expression| lift_output(expression, plan, frame) }
       plan.columns = frame[:aliases].each_with_index.map { |item, index| { name: item[:name], type: compiled[index].type } }
-      plan.having = statement[:having] && order_conjuncts(lift(compile_filter(statement[:having], scope), plan, frame))
+      plan.having = statement[:having] && plan_having(statement[:having], plan, frame)
     end
 
     # An expression of the select list as its own row holds it: grouping keys,
@@ -646,9 +647,13 @@ module JedNative
         return slot_expression(expression, ORDER_EXPRESSION + plan.windows.length - 1)
       end
       if plan.aggregate
-        position = frame[:keys].index { |key| same_written?(key, expression) } unless expression.kind == :literal
+        position = grouping_position(expression, frame)
         return slot_expression(expression, position) if position
         if expression.kind == :call && Functions.aggregate?(expression.value) || extra[:host_aggregate]
+          if frame[:constant_keys]
+            expression = fold(expression)
+            extra = expression.extra.is_a?(Hash) ? expression.extra : {}
+          end
           plan.aggregates << expression
           slot = slot_expression(expression, plan.group_keys.length + plan.aggregates.length - 1)
           # WITHIN GROUP's direct arguments read the grouped row, once per group.
@@ -676,6 +681,28 @@ module JedNative
       copy
     end
 
+    # The grouping key an expression is, by what was written: folded, a constant key is any constant.
+    def grouping_position(expression, frame)
+      return frame[:identities].index(@engine.send(:aggregate_expression_key, expression)) if frame[:constant_keys]
+
+      frame[:keys].index { |key| same_written?(key, expression) } unless expression.kind == :literal
+    end
+
+    # Compiles an expression that is then lifted to the grouped row. A constant key is NULL where a
+    # grouping set leaves it out, so with one among the keys nothing folds before the keys are found.
+    def compile_output(node, frame) = frame[:constant_keys] ? resolve(node, frame[:scope]) : compile(node, frame[:scope])
+
+    def lift_output(expression, plan, frame)
+      lifted = lift(expression, plan, frame)
+      frame[:constant_keys] ? fold(lifted) : lifted
+    end
+
+    def plan_having(node, plan, frame)
+      condition = compile_filter(node, frame[:scope])
+      condition = resolve(node, frame[:scope]) if frame[:constant_keys]
+      order_conjuncts(lift_output(condition, plan, frame))
+    end
+
     # Metadata may repeat an operand; it is lifted once.
     def lift_metadata(value, plan, frame)
       case value
@@ -696,13 +723,13 @@ module JedNative
 
     def lift_window(expression, plan, frame)
       spec = @engine.send(:resolve_window_spec, expression.extra[:over], frame[:definitions])
-      arguments = (expression.args || []).reject { |argument| argument.kind == :star }.map { |argument| lift(argument, plan, frame) }
-      partition = spec[:partition_by].map { |node| window_slot(lift(compile(node, frame[:scope]), plan, frame), plan) }
+      arguments = (expression.args || []).reject { |argument| argument.kind == :star }.map { |argument| lift_output(argument, plan, frame) }
+      partition = spec[:partition_by].map { |node| window_slot(lift_output(compile_output(node, frame), plan, frame), plan) }
       order = spec[:order_by].map do |item|
-        key = lift(compile(item[:expr], frame[:scope]), plan, frame)
+        key = lift_output(compile_output(item[:expr], frame), plan, frame)
         OrderSlot.new(window_slot(key, plan), descending?(item), nulls_first?(item), order_collation(key, item[:expr], frame[:scope]))
       end
-      filter = expression.extra[:filter_expr] && lift(expression.extra[:filter_expr], plan, frame)
+      filter = expression.extra[:filter_expr] && lift_output(expression.extra[:filter_expr], plan, frame)
       Window.new(call: expression, partition: partition, order: order, arguments: arguments, filter: filter, frame: spec[:frame])
     end
 
@@ -808,13 +835,13 @@ module JedNative
         expression = resolve(node, frame[:scope])
         # Only a key written as a column is one a scan can give in order (planner.md §3.7).
         written = expression.kind == :column && node[:kind] != :cast
-        expression = fold(expression)
+        expression = fold(expression) unless frame[:constant_keys]
         @engine.require_ordering(expression.type, expression.instance_variable_get(:@record_fields))
         if collation && !@engine.send(:collatable_type?, expression.type) && !%w[null unknown].include?(expression.type)
           raise Error.new('42804', "collations are not supported by type #{expression.type}")
         end
         @engine.send(:resolve_collation, collation) if collation
-        lifted = lift(expression, plan, frame)
+        lifted = lift_output(expression, plan, frame)
         name = collation || order_collation(expression, node, frame[:scope])
         # A cast that changes nothing is still an expression key (grammar.md §10).
         slot = if written

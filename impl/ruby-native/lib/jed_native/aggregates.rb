@@ -191,8 +191,18 @@ module JedNative
             end
           end
           if value[:kind] == :call && value[:name] == 'grouping'
-            value[:args].each { |arg| compile(arg, columns) }
-            raise Error.new('42803', 'GROUPING arguments must be grouping expressions') unless value[:args].all? { |arg| keys.include?(arg) }
+            # An argument is a grouping column, however it is qualified. An expression key has no name here (aggregates.md §15).
+            grouped_columns = value[:args].map do |arg|
+              expression = compile(arg, columns)
+              next if arg[:kind] != :column
+              next true if keys.include?(arg)
+              next allowed.include?(expression.value) if expression.kind == :column
+
+              # A virtual column is the expression it stands for, which no primary key implies.
+              key = aggregate_expression_key(expression)
+              keys.any? { |other| other[:kind] == :column && !other[:implied] && aggregate_expression_key(compile(other, columns)) == key }
+            end
+            raise Error.new('42803', 'GROUPING arguments must be grouping expressions') unless grouped_columns.all?
             next
           end
           if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]

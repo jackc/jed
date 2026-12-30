@@ -347,3 +347,43 @@ NULL
 # A GROUP BY whose grouping sets exceed the limit (CUBE of 13 columns = 8192 > 4096) is 54001.
 statement error 54001
 SELECT a FROM gt GROUP BY CUBE (a, a, a, a, a, a, a, a, a, a, a, a, a)
+
+# A constant expression is a key like any other: NULL in the sets that leave it out.
+# names: ?column?, ?column?, count
+# cost: 119
+query III nosort
+SELECT a + 1, 1 + 1, COUNT(*) FROM gt GROUP BY ROLLUP(a + 1, 1 + 1) ORDER BY 1, 2
+----
+2
+2
+3
+2
+NULL
+3
+3
+2
+2
+3
+NULL
+2
+NULL
+NULL
+5
+
+# A GROUPING argument is the column it names, qualified or not.
+# names: a, grouping, grouping, count
+query IIII nosort
+SELECT a, GROUPING(gt.a), GROUPING(a), COUNT(*) FROM gt GROUP BY ROLLUP(gt.a) ORDER BY 1
+----
+1
+0
+0
+3
+2
+0
+0
+2
+NULL
+1
+1
+5
