@@ -881,7 +881,7 @@ module JedNative
     def expression(minimum = 0)
       nested do
         start = @index
-        left = prefix
+        left = prefix(minimum)
         chain = 0
         compared = false
         loop do
@@ -909,7 +909,7 @@ module JedNative
             compared = precedence == 30 if precedence <= 30
             at = @index
             advance
-            if precedence == 30 && %w[any some all].any? { |word| at?(word) } && at?('(', 1)
+            if precedence == 30 && %w[any some all].any? { |word| at?(word) }
               quantifier = advance.value
               expect('(')
               right = query_start? ? { kind: :subquery, query: at?('with') ? with_statement : query } : expression
@@ -1006,12 +1006,13 @@ module JedNative
       literal(value, value.bit_length < 32 ? 'i32' : 'i64', true)
     end
 
-    def prefix
+    def prefix(minimum)
       start = @index
       if generic_operator?
         return placed({ kind: :unary, op: advance.value, expr: expression(41) }, start)
       end
-      if (at?('-') || at?('not')) && !at?('.', 1)
+      # NOT is looser than a comparison, so in an operand of one it is a name (grammar.ebnf not_expr).
+      if (at?('-') || at?('not') && minimum <= 25) && !at?('.', 1)
         op = advance.value
         value = expression(op == 'not' ? 25 : 70)
         if op == '-' && value[:kind] == :literal && %w[i32 i64 decimal].include?(value[:type])
@@ -2073,6 +2074,7 @@ module JedNative
         semantic('22023', 'option specified more than once') if options.key?(name)
         value = true
         if accept('=')
+          syntax('expected an option value') unless %i[integer string word identifier decimal].include?(current.kind) || at?('-')
           value = current.kind == :integer || at?('-') ? signed_integer : advance.value
         end
         options[name] = value

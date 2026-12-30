@@ -176,6 +176,7 @@ module JedNative
           node = element[:expr]
           raise Error.new('0A000', 'exclusion expressions are not supported') unless node[:kind] == :column
           raise Error.new('42703', "column \"#{node[:name]}\" does not exist", placed: true) unless table[:columns].any? { |column| column[:name] == node[:name] }
+          require_opclasses(table, method, [element])
           type = compile(node, table_columns(table)).type
           if method == 'btree'
             raise Error.new('42809', 'btree exclusions require equality') unless element[:op] == '='

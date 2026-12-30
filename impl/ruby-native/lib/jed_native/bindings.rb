@@ -433,7 +433,11 @@ module JedNative
           joined = join[:relation]
           visible = joined[:lateral] || %i[function join_group].include?(joined[:kind]) ? sibling.call(component + scope) + outer : outer
           right = @engine.send(:query_joined_columns, joined, component, join[:kind], scope) { relation(joined, visible) }
-          expression(join[:on], component + right + outer, 'boolean') if join[:on]
+          if join[:on]
+            columns = component + right + outer
+            type = expression(join[:on], columns, 'boolean')
+            raise @engine.boolean_argument_error(join[:on], columns, 'argument of JOIN/ON must be type boolean') if known?(type) && !%w[boolean null].include?(type)
+          end
           component = @engine.send(:query_join_columns, component, right, join)
         end
         scope.concat(component)

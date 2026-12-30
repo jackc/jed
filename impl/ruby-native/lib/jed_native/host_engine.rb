@@ -541,6 +541,8 @@ module JedNative
         return build_host_call(binding, [arg], operator: op)
       when :binary
         op = node[:op].to_s.downcase
+        # A row and a query of several columns compare field by field, not as two operands.
+        return super if Subqueries::ROW_QUERY_OPERATORS.include?(op) && node[:left][:kind] == :row && node[:right][:kind] == :subquery
         return super unless host_text_operator?(op) || HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op) ||
                             COMPARISON_OPERATORS.include?(op) || !registry.operators_for(op).empty?
         left, right = compile(node[:left], columns), compile(node[:right], columns)
@@ -1726,14 +1728,17 @@ module JedNative
     def require_index_opclasses(statement)
       stored = @tables[statement[:table]] || @tables[statement[:table].to_s.sub(/\Amain\./, '')]
       return unless stored.is_a?(Hash) && stored[:columns]
-      Array(statement[:elements]).each do |element|
+      require_opclasses(stored, (statement[:method] || 'btree').to_s, statement[:elements])
+    end
+
+    def require_opclasses(table, method, elements)
+      Array(elements).each do |element|
         next unless (name = element[:opclass])
-        method = (statement[:method] || 'btree').to_s
         raise Error.new('42704', "access method does not exist: #{method}") unless %w[btree gin gist].include?(method)
-        column = element[:expr][:kind] == :column && stored[:columns].find { |candidate| candidate[:name] == element[:expr][:name] }
+        column = element[:expr][:kind] == :column && table[:columns].find { |candidate| candidate[:name] == element[:expr][:name] }
         raise Error.new('42703', "column does not exist: #{element[:expr][:name]}") if element[:expr][:kind] == :column && !column
         if method == 'gist'
-          type = column ? column[:type] : compile(element[:expr], table_columns(stored)).type
+          type = column ? column[:type] : compile(element[:expr], table_columns(table)).type
           opclass = host_registry.gist_class(type, name)
         elsif column && method == 'gin'
           opclass = host_registry.gin[column[:type]]
