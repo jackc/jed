@@ -116,6 +116,15 @@ module JedNative
       super
     end
 
+    # A bare name is a key column's, never the table's row.
+    def create_index(statement)
+      if (name = (statement[:elements] || []).filter_map { |element| element[:expr][:name] if element[:expr][:kind] == :column && !element[:expr][:table] }.find { |key| key == statement[:table] }) &&
+         table(name)[:columns].none? { |column| column[:name] == name }
+        raise Error.new('42703', "column #{name} does not exist")
+      end
+      super
+    end
+
     def validate_index_dependencies(expression)
       raise Error.new('0A000', 'whole-row references are not supported in indexes') if expression.kind == :row && expression.extra&.dig(:whole_row)
       super
