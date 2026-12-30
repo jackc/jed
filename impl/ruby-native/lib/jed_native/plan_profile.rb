@@ -38,6 +38,7 @@ module JedNative
         @observations[site(:scan, index)] = Observation.new(0, 0, 0, -1, true) if plan.relations[index].lateral || plan.physical.probes[index]
       end
       output(:sort, plan.physical.top_k || -1) if plan.sorted?
+      read_nothing(plan) if plan.contradiction?
       true
     end
 
@@ -148,10 +149,24 @@ module JedNative
       inclusive_costs(lines).each_with_index { |cost, index| nodes[index].cost = cost }
       nodes.first.cost = total
       count_rows(lines, nodes, delivered)
+      each_definition_step(lines) { |index| nodes[index] = Measurement.new(0, -1, -1, -1, -1, -1, -1) }
       nodes
     end
 
     private
+
+    # A contradiction is decided without a row, so each count below its filter
+    # is a measured zero. A lateral relation has no left row to run for.
+    def read_nothing(plan)
+      plan.relations.each_with_index do |relation, index|
+        @observations[site(:scan, index)] = Observation.new(0, 0, relation.lateral || plan.physical.probes[index] ? 0 : 1, -1, true)
+      end
+      plan.joins.each_index do |index|
+        output(:join, 0, index)
+        probed(index, 0, false)
+      end
+      output(:filter, 0)
+    end
 
     def settle
       now = @clock.call
@@ -212,6 +227,17 @@ module JedNative
         each_child(lines, index) { |child| costs[index] += costs[child] if lines[child].site.first == line.site.first }
       end
       costs
+    end
+
+    # The steps shown below an inlined common table. They describe its body;
+    # what the body did is reported where it is read.
+    def each_definition_step(lines)
+      definition = nil
+      lines.each_with_index do |line, index|
+        definition = nil if definition && line.depth <= definition
+        yield index if definition
+        definition ||= line.depth if line.site[1] == :common_table && line.detail.start_with?('inlined')
+      end
     end
 
     def each_child(lines, index)

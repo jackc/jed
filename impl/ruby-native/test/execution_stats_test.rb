@@ -65,6 +65,25 @@ module RubyExecutionStatsTest
     assert(nodes == counts, "#{sql}: #{nodes} for #{counts}")
   end
 
+  # A contradiction measures a zero at every step below its filter, and the
+  # definition of an inlined common table reports nothing of its own.
+  UNREAD = {
+    'SELECT a.id FROM orders a JOIN orders b ON a.amount=b.amount WHERE a.id=1 AND a.id=2' =>
+      [['Filter', 0, 0, 1, -1], ['Hash Join', 0, 0, 1, 0], ['Scan orders', 0, 0, 1, -1], ['Scan orders', 0, 0, 1, -1]],
+    'WITH w AS NOT MATERIALIZED (SELECT id FROM orders) SELECT id FROM w UNION ALL SELECT id FROM w' =>
+      [['WITH', 10, 10, 1, -1], ['CTE w', -1, -1, 1, -1], ['Scan orders', -1, -1, -1, -1],
+       ['Union', 10, 10, 1, -1], ['CTE Scan w', 5, 5, 1, -1], ['CTE Scan w', 5, 5, 1, -1]]
+  }.freeze
+
+  def unread_steps(session)
+    UNREAD.each do |sql, expected|
+      rows = session.query(sql)
+      rows.to_a
+      got = rows.stats.plan.map { |node| [node.node, node.actual_rows, node.input_rows, node.loops, node.hash_probe_rows] }
+      assert(got == expected, "#{sql}: #{got}")
+    end
+  end
+
   def unfinished(session)
     rows = session.query('SELECT id FROM orders')
     rows.next
@@ -88,6 +107,7 @@ module RubyExecutionStatsTest
     database.execute('INSERT INTO orders SELECT g, g*100 FROM generate_series(1,5) g')
     session, plain = database.session(capture_plan: true), database.session
     QUERIES.each { |sql| measured(session, plain, sql) }
+    unread_steps(session)
     unfinished(session)
     puts 'execution stats: ok'
   ensure
