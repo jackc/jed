@@ -166,3 +166,28 @@ Scan pc
 Index scan: using pc_live; touched=3; ordered: index order: pc_live
 3
 103
+
+# An equi-join on an enum is not a hash-join key (enum.md §5).
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ct x JOIN ct y ON x.m = y.m
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+293666
+1
+Nested Loop
+inner; on:conjuncts=1
+23057
+270608
+2
+Scan ct
+Full scan; touched=1
+300
+304
+2
+Scan ct
+Full scan; touched=1
+300
+304

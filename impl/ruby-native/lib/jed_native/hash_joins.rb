@@ -4,8 +4,9 @@ module JedNative
   # The hash table is lookup-only: build entries retain input order and probe
   # rows determine output order. Canonical key bytes also define work charges.
   module HashJoins
+    # A composite or an enum is no hash key (enum.md §5).
     def hash_join_keyable?(type)
-      return false if @types.key?(type) || %w[record json jsonb jsonpath unknown null].include?(type)
+      return false if user_value_type?(type) || %w[record json jsonb jsonpath unknown null].include?(type)
       if type.end_with?('[]')
         element = type.delete_suffix('[]')
         return !element.end_with?('[]') && !Types::RANGES.key?(element) && hash_join_keyable?(element)
