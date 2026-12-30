@@ -124,7 +124,6 @@ module JedNative
       return with_mutation(stmt) if stmt[:with] && %i[insert update delete merge].include?(stmt[:kind])
       case stmt[:kind]
       when :select, :values, :set_operation, :setop, :with
-        QueryPlanner.new(self, @params).plan(stmt) if stmt[:plan_request]
         rel = select(stmt)
         Result.new(columns: rel.columns.map { |c| c[:name] }, column_types: rel.columns.map { |c| c[:type] }, rows: rel.rows)
       when :create_table
