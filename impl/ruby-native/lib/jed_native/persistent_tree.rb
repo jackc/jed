@@ -56,6 +56,14 @@ module JedNative
       same
     end
 
+    # A copy of a leaf's records that can take `record`, whose layout may differ from theirs while a
+    # schema change rewrites a table.
+    def records_to_edit(node, record)
+      records = node[:recs]
+      return records.dup unless records.is_a?(ColumnarRecords) && !records.shape.same_layout?(leaf_shape(record.table))
+      records.to_a
+    end
+
     # A leaf's measure moves to the leaf that replaces it.
     def take_measure(node) = node.is_a?(Hash) ? node.delete(:measure) : node.take_measure
 
@@ -96,7 +104,7 @@ module JedNative
     def put_tree_key(node, key, record, capacity)
       if node[:children].empty?
         index = node[:keys].bsearch_index { |item| (item <=> key) >= 0 } || node[:keys].length
-        keys, records = node[:keys].dup, node[:recs].dup
+        keys, records = node[:keys].dup, records_to_edit(node, record)
         if keys[index] == key
           replaced = records[index]
           records[index] = record

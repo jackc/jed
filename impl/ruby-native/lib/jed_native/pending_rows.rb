@@ -219,9 +219,11 @@ module JedNative
       [pages, slabs]
     end
     def large_units
+      records = @node[:recs]
+      @large_units ||= {}.freeze if records.is_a?(ColumnarRecords) && !records.own_values?
       @large_units ||= @columns.each_index.with_object({}) do |column, found|
-        next if @node[:recs].all? { |record| record.forms[column] == :inline }
-        sums = @node[:recs].each_index.map { |slot| units(slot, [column]) }
+        next if records.all? { |record| record.forms[column] == :inline }
+        sums = Array.new(count) { |slot| units(slot, [column]) }
         found[column] = [sums.sum(&:first), sums.sum(&:last)].freeze
       end.freeze
     end

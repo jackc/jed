@@ -178,7 +178,8 @@ module JedNative
         changes << [row, replacement]
         rows.replace(row, replacement)
       end
-      validate_rows(t.merge(constraints: t[:constraints].reject { |c| %i[check foreign_key].include?(c[:kind]) }), rows)
+      keyed = with_assigned_keys(t, assigned_ordinals(assignments))
+      validate_rows(keyed.merge(constraints: keyed[:constraints].reject { |c| %i[check foreign_key].include?(c[:kind]) }), rows)
       changes.each { |_, replacement| validate_view_candidate(t, replacement) } if respond_to?(:validate_view_candidate, true)
       check_written_references(t, rows, changes)
       result = project_mutation(stmt, t, :update, changes, plan.returning_scope, plan.returning, plan.returning_columns)

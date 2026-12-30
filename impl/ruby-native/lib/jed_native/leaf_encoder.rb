@@ -42,8 +42,9 @@ module JedNative
       end
     end
 
-    # The slots of every record of a decoded page, one Array for each column.
-    def region_slots(shape, regions, count)
+    # The slots of every record of a decoded page, one Array for each column. The block is called when a
+    # value is not plain inline.
+    def region_slots(shape, regions, count, &own)
       shape.kinds.each_with_index.map do |kind, i|
         region, width = regions[i], shape.widths[i]
         case kind
@@ -51,7 +52,7 @@ module JedNative
         when :offsets then clear_nulls(region_integers(region[:body], width), region[:bitmap])
         when :bits then clear_nulls(region[:body].bytes, region[:bitmap])
         when :fixed then clear_nulls(Array.new(count) { |slot| region[:body].byteslice(slot * width, width) }, region[:bitmap])
-        else region_spans(region, kind == :string ? FileFormat::TAG_INLINE_BARE : 0, kind == :string ? 1 : 0)
+        else region_spans(region, kind == :string ? FileFormat::TAG_INLINE_BARE : 0, kind == :string ? 1 : 0, &own)
         end
       end
     end
@@ -60,11 +61,15 @@ module JedNative
     # `retain` or `chains`, which knows the chains of the committed records, keeps one.
     def emit_leaf_pax(node, cap, alloc, pages, retain: nil, chains: nil)
       records = node[:recs]
-      shape = leaf_shape(records[0].table)
+      by_column = records.is_a?(ColumnarRecords)
+      shape = by_column ? records.shape : leaf_shape(records[0].table)
       measure = leaf_measure(node, records)
       raise 'a leaf holds records of two layouts' if measure.mixed?
-      columns = shape.cols.empty? ? [] : records.map { |record| record.slots(self, shape) }.transpose
-      own = own_values(records, shape, cap, alloc, pages, retain, chains)
+      columns = if by_column then records.columns
+                elsif shape.cols.empty? then []
+                else records.map { |record| record.slots(self, shape) }.transpose
+                end
+      own = own_values(records, shape, cap, alloc, pages, retain, chains) unless by_column && !records.own_values?
       regions = columns.each_with_index.map do |slots, i|
         if own&.key?(i) then encode_leaf_region(shape.cols[i], records.length, mixed_spans(shape.kinds[i], slots, own[i])).first
         else encode_column(shape, i, slots, measure.column(self, records, i))
@@ -73,6 +78,33 @@ module JedNative
       payload = assemble_leaf(node[:keys], shape.fixed_key, regions)
       raise 'emitted leaf differs in size from its measure' unless payload.bytesize == measure.size(self, records)
       payload
+    end
+
+    # What parse_pax_leaf reads from the page of this leaf, all of whose values are plain inline.
+    def leaf_data(node, cols)
+      keys, records = node[:keys], node[:recs]
+      shape, measure = records.shape, leaf_measure(node, records)
+      regions = records.columns.each_with_index.map do |slots, i|
+        width = shape.widths[i]
+        case shape.kinds[i]
+        when :elided
+          at = shape.cols[i][:key_at]
+          { width: width, bitmap: ZERO * ((keys.length + 7) / 8), elided: true, body: keys.map { |key| key.byteslice(at, width) }.join.b }
+        when :offsets then { width: width, bitmap: null_bitmap(slots), body: pack_integers(slots, width) }
+        when :bits then { width: width, bitmap: null_bitmap(slots), body: slots.map(&:to_i).pack('C*') }
+        when :fixed then { width: width, bitmap: null_bitmap(slots), body: fixed_body(slots, width) }
+        when :string
+          at = 0
+          region = { ends: slots.map { |string| string ? at += string.bytesize + 1 : at }, body: string_bodies(slots) }
+          next region unless measure.column(self, records, i).saving(slots.length).positive?
+          places, strings = dictionary(slots)
+          region.merge(codes: places.freeze, entries: strings.map { |string| string ? BARE + string.b : ''.b })
+        else
+          at = 0
+          { ends: slots.map { |span| span ? at += span.bytesize : at }, body: slots.join.b }
+        end
+      end
+      { keys: keys, regions: regions, count: keys.length, schema: cols }
     end
 
     private
@@ -118,7 +150,7 @@ module JedNative
       region[:ends].map do |finish|
         start, low = low, finish
         next if finish == start
-        body.getbyte(start) == tag ? body.byteslice(start + skip, finish - start - skip) : :own
+        body.getbyte(start) == tag ? body.byteslice(start + skip, finish - start - skip) : (yield; :own)
       end
     end
 
@@ -159,7 +191,7 @@ module JedNative
       prefix = leaf_key_prefix(keys)
       cut = prefix.bytesize
       out = [(fixed_key ? FileFormat::LEAF_FIXED_KEY : 0) | (cut.zero? ? 0 : FileFormat::LEAF_KEY_PREFIX)].pack('C')
-      stored = cut.zero? ? keys : keys.map { |key| key.byteslice(cut..) }
+      stored = cut.zero? ? keys : keys.map { |key| key.byteslice(cut, key.bytesize) }
       if fixed_key
         length = keys[0].bytesize
         raise "a key's length is not its tree's fixed key length" unless length.positive? && keys.all? { |key| key.bytesize == length }
@@ -189,15 +221,19 @@ module JedNative
       when :elided then ''.b
       when :offsets then encode_offsets(slots, shape.widths[i], measure)
       when :bits then encode_bits(slots)
-      when :fixed then PLAIN + null_bitmap(slots) << (slots.include?(nil) ? slots.map { |slot| slot || ZERO * shape.widths[i] } : slots).join
+      when :fixed then PLAIN + null_bitmap(slots) << fixed_body(slots, shape.widths[i])
       when :string then encode_strings(slots, measure)
       when :packed then encode_leaf_region(shape.cols[i], slots.length, slots).first
       else PLAIN + span_ends(slots, 0) << slots.join
       end
     end
 
+    def fixed_body(slots, width)
+      (slots.all? ? slots : slots.map { |slot| slot || ZERO * width }).join.b
+    end
+
     def null_bitmap(slots)
-      return ZERO * ((slots.length + 7) / 8) unless slots.include?(nil)
+      return ZERO * ((slots.length + 7) / 8) if slots.all?
       [slots.map { |slot| slot ? '0' : '1' }.join].pack('B*')
     end
 
@@ -220,11 +256,11 @@ module JedNative
         places.each { |place| slots[place] = nil }
       end
       return out if narrow.zero?
-      out << (slots.include?(nil) ? slots.map { |slot| slot ? slot - base : 0 } : slots.map { |slot| slot - base }).pack(OFFSET_PACK.fetch(narrow))
+      out << (slots.all? ? slots.map { |slot| slot - base } : slots.map { |slot| slot ? slot - base : 0 }).pack(OFFSET_PACK.fetch(narrow))
     end
 
     def pack_integers(slots, width)
-      return (slots.include?(nil) ? slots.map { |slot| slot || 0 } : slots).pack(width == 2 ? 'n*' : 'N*') unless width == 8
+      return (slots.all? ? slots : slots.map { |slot| slot || 0 }).pack(width == 2 ? 'n*' : 'N*') unless width == 8
       halves = []
       slots.each { |slot| slot ? halves << (slot >> 32) + 0x8000_0000 << (slot & 0xFFFF_FFFF) : halves << 0 << 0 }
       halves.pack('N*')
@@ -233,17 +269,24 @@ module JedNative
     # A dictionary's entries stand in the order of their first use.
     def encode_strings(slots, measure)
       return PLAIN + string_spans(slots) unless measure.saving(slots.length).positive?
+      places, strings = dictionary(slots)
+      [FileFormat::REGION_DICT, strings.length].pack('Cn') << string_spans(strings) << places.pack('C*')
+    end
+
+    # Each slot's place among the distinct strings, and those.
+    def dictionary(slots)
       codes = {}
-      places = slots.map { |slot| codes[slot] ||= codes.length }
-      [FileFormat::REGION_DICT, codes.length].pack('Cn') << string_spans(codes.keys) << places.pack('C*')
+      [slots.map { |slot| codes[slot] ||= codes.length }, codes.keys]
     end
 
     # The end offsets of the inline strings' spans, then the spans.
     def string_spans(strings)
-      out = span_ends(strings, 1)
-      return out << BARE << strings.join(BARE).b unless strings.include?(nil)
-      strings.each { |string| out << BARE << string if string }
-      out
+      span_ends(strings, 1) << string_bodies(strings)
+    end
+
+    def string_bodies(strings)
+      strings = strings.compact unless strings.all?
+      strings.empty? ? ''.b : BARE + strings.join(BARE).b
     end
   end
   FileFormat.include(LeafEncoder)

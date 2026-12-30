@@ -131,6 +131,8 @@ module JedNative
       raise Error.new('XX001', error.message)
     end
 
+    def keep_leaf(key, data) = decoded_cache.fetch(key) { data }
+
     # The long strings of the row that was read last, shared by everything that
     # reads it (large-values.md §19).
     def long_value(row, column)
@@ -253,7 +255,7 @@ module JedNative
 
     def overflow_pages
       # Only a variable-width value can spill, so a leaf without such a column need not be read.
-      return EMPTY if @columns.all? { |column| @pool.codec.fixed_width(column) }
+      return EMPTY if @unchained || @columns.all? { |column| @pool.codec.fixed_width(column) }
       pages = Set.new
       data[:regions].each do |region|
         next if region[:width]
@@ -282,25 +284,19 @@ module JedNative
     end
 
     def records
-      codec, table, stored = @pool.codec, record_table, data
-      keys, regions = stored[:keys], stored[:regions]
-      shape = codec.leaf_shape(table)
-      columns = codec.region_slots(shape, regions, keys.length)
-      slots = columns.empty? ? Array.new(keys.length, EMPTY) : columns.transpose
-      spill = columns.any? { |column| column.include?(:own) }
-      tag = codec.encrypted? ? Crypto::TAG : 0
-      fixed = shape.fixed_bytes
-      variable = shape.kinds.each_index.reject { |column| shape.fixed_width(column) }.map { |column| regions[column][:ends] }
-      Array.new(keys.length) do |slot|
-        size = keys[slot].bytesize + fixed
-        variable.each { |ends| size += ends[slot] - (slot.zero? ? 0 : ends[slot - 1]) }
-        PagedRecord.new(self, stored, slot, table, size, slots[slot], !spill || !slots[slot].include?(:own), tag)
-      end
+      codec = @pool.codec
+      columns = ColumnarRecords.read(self, codec, record_table, data)
+      @unchained = true unless columns.own_values?
+      columns
     rescue Error
       raise
     rescue StandardError => error
       raise Error.new('XX001', error.message)
     end
+
+    # Put the decoded form of the page a commit just wrote in the cache, so the next read of the leaf
+    # need not decode it.
+    def keep(data) = @pool.keep_leaf(@cache_key, data)
 
     # The row of a slot in storage form: a variable-width value stays as the page has it.
     def stored_row(regions, slot)

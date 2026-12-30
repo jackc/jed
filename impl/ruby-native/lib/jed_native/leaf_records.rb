@@ -49,4 +49,141 @@ module JedNative
       @comps ||= @inline ? LeafRecord.no_blocks(@leaf.columns.length) : row.map { |value| value.is_a?(StoredValue) ? value.compressed_block : nil }
     end
   end
+
+  # The records of a leaf that was read from its page, held as one array of slots for each column. An
+  # edit of a record changes one slot of each, so the other records need no object of their own: `[]`
+  # makes one when a caller asks for it. Every record has the layout of `shape`.
+  class ColumnarRecords
+    include Enumerable
+
+    attr_reader :shape, :columns
+
+    def self.read(leaf, codec, table, data)
+      shape = codec.leaf_shape(table)
+      keys = data[:keys]
+      tag = codec.encrypted? ? Crypto::TAG : 0
+      own = false
+      columns = codec.region_slots(shape, data[:regions], keys.length) { own = true }
+      new(leaf, codec, table, data, shape, tag, Array.new(keys.length) { |slot| slot }, columns, own)
+    end
+
+    # `places[i]` is a record, or the slot of the page that record i is read from.
+    def initialize(leaf, codec, table, data, shape, tag, places, columns, own, weight = nil, sizes = nil)
+      @leaf, @codec, @table, @data, @shape, @tag = leaf, codec, table, data, shape, tag
+      @places, @columns, @own, @weight, @sizes = places, columns, own, weight, sizes
+    end
+
+    def length = @places.length
+    alias size length
+    def empty? = @places.empty?
+    def first = self[0]
+    def last = self[-1]
+
+    def key(index)
+      place = @places[index]
+      place.is_a?(Integer) ? @data[:keys][place] : place.key
+    end
+
+    # Σ record size.
+    def weight = @weight ||= @places.length == @data[:keys].length && @places.all?(Integer) ? page_weight : sizes.sum
+
+    # False when every value of every record is plain inline.
+    def own_values? = @own
+
+    def [](index, count = nil)
+      return slice(index, count) if count
+      # The callers ask for the rest of a leaf.
+      return slice(index.begin, length) if index.is_a?(Range) && index.end.nil?
+      place = @places[index]
+      return place unless place.is_a?(Integer)
+      slots = @columns.map { |column| column[index] }
+      @places[index] = PagedRecord.new(@leaf, @data, place, @table, page_size(place), slots, !@own || !slots.include?(:own), @tag)
+    end
+
+    def each
+      return enum_for(:each) unless block_given?
+      @places.each_index { |index| yield self[index] }
+      self
+    end
+
+    def initialize_copy(other)
+      super
+      @places, @columns = @places.dup, @columns.map(&:dup)
+    end
+
+    # nil takes the record's place until `compact!`.
+    def []=(index, record)
+      weight
+      @weight += (record ? record.size : 0) - place_size(@places[index])
+      @sizes = nil
+      @places[index] = record
+      @own ||= !record.inline? if record
+      slots = record&.slots(@codec, @shape)
+      @columns.each_with_index { |column, i| column[index] = slots && slots[i] }
+    end
+
+    def insert(index, record)
+      @weight = weight + record.size
+      @sizes = nil
+      @places.insert(index, record)
+      @own ||= !record.inline?
+      slots = record.slots(@codec, @shape)
+      @columns.each_with_index { |column, i| column.insert(index, slots[i]) }
+      self
+    end
+
+    def <<(record) = insert(length, record)
+
+    def pop
+      slice!(length - 1, 1).first
+    end
+
+    # The records taken out.
+    def slice!(start, count)
+      taken = part(start, count, nil)
+      @weight = weight - taken.weight
+      @sizes = nil
+      @places.slice!(start, count)
+      @columns.each { |column| column.slice!(start, count) }
+      taken
+    end
+
+    def compact!
+      kept = @places.each_index.select { |index| @places[index] }
+      @columns.map! { |column| column.values_at(*kept) }
+      @places.compact!
+      self
+    end
+
+    def +(other) = to_a + other.to_a
+    # Array#+ asks its argument for this.
+    alias to_ary to_a
+
+    private
+
+    # A split measures many parts of one leaf.
+    def slice(start, count) = part(start, count, sizes[start, count])
+
+    def part(start, count, sizes)
+      ColumnarRecords.new(@leaf, @codec, @table, @data, @shape, @tag, @places[start, count], @columns.map { |column| column[start, count] }, @own, nil, sizes)
+    end
+
+    def sizes = @sizes ||= @places.map { |place| place_size(place) }
+
+    def place_size(place)
+      return place.size if place.is_a?(LeafRecord)
+      place ? page_size(place) : 0
+    end
+
+    def page_size(slot)
+      variable_ends.sum(@data[:keys][slot].bytesize + @shape.fixed_bytes) { |ends| ends[slot] - (slot.zero? ? 0 : ends[slot - 1]) }
+    end
+
+    def page_weight
+      keys = @data[:keys]
+      variable_ends.sum((@shape.fixed_key ? keys.length * keys[0].to_s.bytesize : keys.sum(&:bytesize)) + @shape.fixed_bytes * keys.length) { |ends| ends.last || 0 }
+    end
+
+    def variable_ends = @variable_ends ||= @shape.variable.map { |column| @data[:regions][column][:ends] }
+  end
 end

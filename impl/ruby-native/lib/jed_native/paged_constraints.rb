@@ -9,6 +9,7 @@ module JedNative
 
     # Every constraint but the foreign keys, which check_written_references checks.
     def validate_rows(table, rows)
+      return if table[:constraints].empty? && table[:indexes].empty?
       columns = table_columns(table)
       table[:constraints].each do |constraint|
         case constraint[:kind]
@@ -31,6 +32,20 @@ module JedNative
         verify_host_dependencies(index[:host_deps], "index #{index[:name]}")
         check_unique_index(table, rows, index, columns) if index[:unique]
       end
+    end
+
+    # The table without the keys that an UPDATE of the columns `ordinals` leaves as they were, in which
+    # the stored rows already differ. A key with a variable-width column stays: reading a long value of
+    # it is charged.
+    def with_assigned_keys(table, ordinals)
+      codec = statistics_codec
+      unassigned = table[:columns].each_with_index.reject { |column, ordinal| ordinals.include?(ordinal) || column[:generated] || !codec.fixed_width(column) }
+      unassigned = unassigned.map { |column, _| column[:name] }
+      constraints = table[:constraints].reject { |key| %i[primary_key unique].include?(key[:kind]) && (key[:columns] - unassigned).empty? }
+      indexes = table[:indexes].reject do |index|
+        index[:unique] && index[:elements].nil? && index[:where].nil? && index[:host_deps].to_a.empty? && (index[:columns] - unassigned).empty?
+      end
+      table.merge(constraints: constraints, indexes: indexes)
     end
 
     def check_unique_index(table, rows, index, columns = table_columns(table))

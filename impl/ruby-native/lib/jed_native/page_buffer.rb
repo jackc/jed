@@ -20,6 +20,8 @@ module JedNative
     def initialize(limit, column_bytes: limit * PAGE_BYTES)
       @limit, @entries, @generation = [limit, 1].max, {}, 0
       @column_bytes, @held_bytes, @held = column_bytes, 0, {}
+      # The keys of the entries of each page.
+      @keys = {}
       @mutex = Mutex.new
     end
 
@@ -33,7 +35,7 @@ module JedNative
           oldest = @held.first[0]
           oldest = @held.keys[1] if oldest == key
           @entries[oldest].delete(:decoded)
-          forget(oldest)
+          release(oldest)
         end
       end
     end
@@ -58,7 +60,8 @@ module JedNative
         # being decoded. Its old bytes remain valid for the pinned caller, but
         # must not be inserted into the new generation's shared cache.
         if generation == @generation
-          forget(key) if @entries.delete(key)
+          (@keys[page_of(key)] ||= []) << key unless @entries.key?(key)
+          release(key) if @entries.delete(key)
           forget(@entries.shift[0]) while @entries.length >= @limit
           @entries[@latest = key] = value
         end
@@ -71,17 +74,12 @@ module JedNative
         @generation += 1
         @latest = nil
         if indices
-          selected = indices.to_set
-          @entries.delete_if do |key, _|
-            # A GiST node has its own key, whose second part is the page.
-            next false unless selected.include?(key.is_a?(Array) ? key[1] : key & (1 << PAGE_BITS) - 1)
-            forget(key)
-            true
-          end
+          indices.each { |page| @keys.delete(page)&.each { |key| release(key) if @entries.delete(key) } }
         else
           @entries.clear
           @held.clear
           @held_bytes = 0
+          @keys.clear
         end
       end
     end
@@ -90,7 +88,17 @@ module JedNative
 
     private
 
+    # A GiST node has its own key, whose second part is the page.
+    def page_of(key) = key.is_a?(Array) ? key[1] : key & (1 << PAGE_BITS) - 1
+
+    # Drop what is kept beside an entry that left the cache.
     def forget(key)
+      release(key)
+      keys = @keys[page_of(key)]
+      keys.length == 1 ? @keys.delete(page_of(key)) : keys.delete(key)
+    end
+
+    def release(key)
       bytes = @held.delete(key)
       @held_bytes -= bytes if bytes
     end
@@ -118,7 +126,10 @@ module JedNative
 
     def []=(page, bytes)
       raise ArgumentError, 'page length mismatch' unless bytes.bytesize == @page_size
-      @entries[page] = bytes.sub(/\x00+\z/n, ''.b)
+      # 'A*' strips trailing blanks as well as zeros.
+      content = bytes.unpack1('A*')
+      blanks = bytes.byteslice(content.bytesize..).count(' ')
+      @entries[page] = blanks.zero? ? content : bytes.sub(/\x00+\z/n, ''.b)
     end
 
     def write(page, offset, bytes)

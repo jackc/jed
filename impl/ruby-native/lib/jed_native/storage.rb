@@ -287,7 +287,8 @@ module JedNative
                                     truncate: pending.empty?, pending: pending,
                                     deferred_free: @durability_deferred_free || [], orphans: orphans, held_orphans: @held_orphans || [], rebuild: reclamation_due? && effective_reader_watermark > @meta[:txid])
         overlay = PageOverlay.new(@image, pages)
-        prepared_snapshot = published_snapshot(snapshot, plan, overlay)
+        kept_leaves = []
+        prepared_snapshot = published_snapshot(snapshot, plan, overlay, kept_leaves)
         begin
           stabilize
           body = pages.pages.keys.select { |page| page >= 2 }.sort
@@ -321,13 +322,14 @@ module JedNative
         @meta = { txid: txid, root_page: root, page_count: pages.page_count,
                   free_head: free_plan.head, live: live, slot: slot, protected: free_plan.protected, remap: free_plan.remap, free_chain: free_plan.free_chain, manifest_pages: free_plan.manifest_ids }
         @held_orphans = free_plan.held_orphans
-        previous_retirements = @free_retirements || {}
-        @free_retirements = free_plan.free.to_h { |page| [page, previous_retirements.fetch(page, txid)] }
+        known = (@free_retirements || {}).slice(*free_plan.free)
+        @free_retirements = known.length == free_plan.free.length ? known : free_plan.free.to_h { |page| [page, txid] }.merge!(known)
         @retirement_txid = txid
         @free_pages, @live_at_compaction = free_plan.free, free_plan.live_at_compaction
         @free_generation = @free_retirements.values.max || txid
         @image.invalidate(pages.pages.keys)
         overlay.publish
+        kept_leaves.each { |leaf, node| leaf.keep(@codec.leaf_data(node, leaf.columns)) }
         @snapshot = prepared_snapshot.merge(meta: @meta, free_pages: @free_pages)
         if @synchronous == :on
           reset_durability_floor(@meta)
@@ -545,7 +547,9 @@ module JedNative
 
     # Adopt the already validated commit roots directly. The owner foreground
     # path neither rereads meta pages nor reparses SQL after its own publication.
-    def published_snapshot(snapshot, plan, image)
+    # `kept_leaves` takes each new leaf whose decoded page the cache can have without reading it, with its
+    # node: a leaf that replaces one read from its page.
+    def published_snapshot(snapshot, plan, image, kept_leaves = [])
       reader = @codec.reader
       reader.instance_variable_set(:@remap, plan.remap)
       reader.set_types(snapshot.fetch(:types, []))
@@ -563,13 +567,13 @@ module JedNative
         entry = entry.merge(columns: old[:columns]) if known
         rows = if known && in_place.call(old[:rows].tree, tree)
                  old[:rows]
-               elsif tree && tree[:children].empty? && !tree[:recs].any? { |record| !record.inline? && record.forms.any? { |form| form == :external || form == :external_comp } }
+               elsif tree && tree[:children].empty? && !tree[:recs].is_a?(ColumnarRecords) && !tree[:recs].any? { |record| !record.inline? && record.forms.any? { |form| form == :external || form == :external_comp } }
                  # large-values.md §15.2: a root leaf is re-read from the page the commit just wrote,
                  # so a value that went to an overflow chain keeps that chain at the next rewrite. A
                  # leaf with no chain is byte-identical either way and stays resident.
                  PagedRows.new(pool, 0, entry[:columns], entry[:row_count], tree: ResidentLeaf.new(pool, entry[:root_data_page], entry[:columns], tree[:recs]))
                elsif known
-                 PagedRows.new(pool, 0, entry[:columns], entry[:row_count], tree: published_tree(plan, pool, entry[:columns], tree))
+                 PagedRows.new(pool, 0, entry[:columns], entry[:row_count], tree: published_tree(plan, pool, entry[:columns], tree, kept_leaves))
                else
                  PagedRows.new(pool, entry[:root_data_page], entry[:columns], entry[:row_count])
                end
@@ -583,7 +587,7 @@ module JedNative
           tree = written.dig(index[:name], :physical_tree)
           next index.merge(tree_profile: prior) if prior && in_place.call(prior[:tree], tree)
           columns = reader.index_leaf_columns(index[:kind])
-          index.merge(tree_profile: PagedRows.new(pool, 0, columns, nil, tree: published_tree(plan, pool, columns, tree)).profile)
+          index.merge(tree_profile: PagedRows.new(pool, 0, columns, nil, tree: published_tree(plan, pool, columns, tree, kept_leaves)).profile)
         end
         entry.merge(pk_order: entry[:pk], indexes: indexes, rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
       end
@@ -613,11 +617,15 @@ module JedNative
     end
 
     # A tree over the pages the commit gave its new nodes. The subtrees it kept stay as they are.
-    def published_tree(plan, pool, columns, node)
+    def published_tree(plan, pool, columns, node, kept_leaves)
       return unless node
       page = plan.written_page(node) or return node
-      return PagedLeaf.new(pool, page, columns) if node[:children].empty?
-      children = node[:children].map { |child| published_tree(plan, pool, columns, child) }
+      if node[:children].empty?
+        leaf = PagedLeaf.new(pool, page, columns)
+        kept_leaves << [leaf, node] if node[:recs].is_a?(ColumnarRecords) && !node[:recs].own_values?
+        return leaf
+      end
+      children = node[:children].map { |child| published_tree(plan, pool, columns, child, kept_leaves) }
       { page: page, keys: node[:keys], recs: [], children: children, adopted: true }
     end
 
@@ -635,9 +643,10 @@ module JedNative
         @retirement_txid = @meta[:txid]
       end
       watermark = effective_reader_watermark
-      @durability_floor_free = @free_pages.to_set if @durability_pending.empty?
-      allowed = @free_pages.select { |page| @free_retirements.fetch(page) <= watermark }
-      allowed = allowed.select { |page| @durability_floor_free.include?(page) } unless @durability_pending.empty?
+      @durability_floor_free = @free_pages if @durability_pending.empty?
+      # Without a reader behind the last commit every free page may be used.
+      allowed = @free_generation <= watermark ? @free_pages : @free_pages.select { |page| @free_retirements.fetch(page) <= watermark }
+      allowed &= @durability_floor_free unless @durability_pending.empty?
       @durability_deferred_free = @free_pages - allowed
       CommitPlan.new(@codec, snapshot, @page_size, PageAllocator.new(@meta.fetch(:page_count), allowed),
                      previous: @snapshot, force_page: @synchronous == :off, committed_free: @free_pages)

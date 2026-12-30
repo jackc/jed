@@ -243,18 +243,17 @@ module JedNative
       metadata = table.fetch(:native_secondary_metadata).fetch(name)
       raise Error.new('42601', 'too many index key values') if values.length > metadata[:types].length
       codec = table.fetch(:native_secondary_codec)
-      values.each_with_index.map do |value, index|
+      key = ''.b
+      values.each_with_index do |value, index|
         type = metadata[:types][index]
         desc, first = metadata[:orders][index]
         present, absent = codec.ordered_slot_tags(desc, first)
-        if value.nil?
-          [absent].pack('C')
-        else
-          body = codec.key_body(type, statistics_value(type, value), metadata[:collations][index])
-          body = body.bytes.map { |byte| byte ^ 255 }.pack('C*') if desc
-          [present].pack('C') + body
-        end
-      end.join.b
+        next key << absent if value.nil?
+        body = codec.key_body(type, statistics_value(type, value), metadata[:collations][index])
+        body = body.bytes.map { |byte| byte ^ 255 }.pack('C*') if desc
+        key << present << body
+      end
+      key
     end
 
     # Logical page visits in this concrete rebuilt B-tree. Bounds use the same

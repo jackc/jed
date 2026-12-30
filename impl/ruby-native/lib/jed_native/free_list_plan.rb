@@ -66,11 +66,12 @@ module JedNative
           entries = persisted.slice(index * free_capacity, free_capacity) || []
           @codec.write_page(@pages, page_size, page, 7, entries.length, free_ids[index + 1] || 0, entries.pack('N*'))
         end
-        references = pending.merge(@pages.pages.to_h { |page, bytes| [page, @codec.listed_crc(bytes)] }).sort
+        # One Integer for each page and its checksum: a relaxed batch lists hundreds at each commit.
+        references = pending.merge(@pages.pages.to_h { |page, bytes| [page, @codec.listed_crc(bytes)] }).map { |page, checksum| page << 32 | checksum }.sort
         digest = 0
         manifest_ids.each_with_index do |page, index|
           entries = references.slice(inline_capacity + index * chain_capacity, chain_capacity) || []
-          payload = [txid, index, 0].pack('Q>NN') + entries.flatten.pack('NN' * entries.length)
+          payload = [txid, index, 0].pack('Q>NN') + entries.pack('Q>*')
           plain.write_page(@pages, page_size, page, 8, entries.length, manifest_ids[index + 1] || 0, payload)
           digest = @codec.crc32([page].pack('N') + @pages.pages.fetch(page), digest)
         end
@@ -80,11 +81,11 @@ module JedNative
         @pages[offset + 36, 12] = [manifest_ids.first || 0, references.length, manifest_ids.length].pack('N3')
         @pages[offset + 48, 8] = [digest].pack('Q>')
         inline = references.first(inline_capacity)
-        @pages[offset + @codec.manifest_offset, inline.length * 8] = inline.flatten.pack('NN' * inline.length)
+        @pages[offset + @codec.manifest_offset, inline.length * 8] = inline.pack('Q>*')
         @remap = commit.remap
         @codec.write_remap(@pages, page_size, slot, @remap)
         @codec.finish_meta(@pages, page_size, slot, manifest_ids.map { |page| [page, @pages.pages.fetch(page)] })
-        @protected = references.map(&:first) + manifest_ids
+        @protected = references.map { |reference| reference >> 32 } + manifest_ids
         @manifest_ids = manifest_ids
         break
       end

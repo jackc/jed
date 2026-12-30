@@ -12,9 +12,9 @@ module JedNative
       @cols, @fixed_key, @kinds, @widths = cols, fixed_key, kinds.freeze, widths.freeze
       @layout = [fixed_key, @kinds, @widths].freeze
       @fixed = kinds.count { |kind| %i[bits offsets fixed].include?(kind) }
-      @variable = kinds.count { |kind| %i[string packed plain].include?(kind) }
-      @base = 1 + (fixed_key ? 2 : 0) + 2 * (kinds.size + 1) + @fixed + @variable
-      @per_record = (fixed_key ? 0 : 2) + 2 * @variable
+      @variable = kinds.each_index.select { |i| %i[string packed plain].include?(kinds[i]) }.freeze
+      @base = 1 + (fixed_key ? 2 : 0) + 2 * (kinds.size + 1) + @fixed + @variable.size
+      @per_record = (fixed_key ? 0 : 2) + 2 * @variable.size
       @bits = kinds.count(:bits)
       @tracked = kinds.each_index.select { |i| %i[offsets string packed].include?(kinds[i]) }.freeze
       # What the fixed-width columns take of each record.
@@ -22,7 +22,7 @@ module JedNative
       freeze
     end
 
-    attr_reader :tracked, :fixed_bytes
+    attr_reader :tracked, :fixed_bytes, :variable
 
     def fixed_width(index) = %i[string packed plain].include?(@kinds[index]) ? nil : @widths[index]
     def same_layout?(other) = equal?(other) || @layout == other.layout
@@ -44,12 +44,30 @@ module JedNative
       @sorted = slots.compact.sort!
     end
 
-    def add(value) = value && LeafMeasure.insert(@sorted, value)
-    def remove(value) = value && LeafMeasure.delete(@sorted, value)
+    def add(value)
+      return unless value
+      @layout = nil
+      LeafMeasure.insert(@sorted, value)
+    end
+
+    def remove(value)
+      return unless value
+      @layout = nil
+      LeafMeasure.delete(@sorted, value)
+    end
+
     def saving(count) = layout(count)[0]
 
     # As FileFormat#offsets_plan: [saving, base, offset width, how many values are stored whole].
     def layout(count)
+      return @layout if @layout && @count == count
+      @count = count
+      @layout = plan(count)
+    end
+
+    private
+
+    def plan(count)
       sorted, w = @sorted, @width
       return [[count * w - (w + 1), 0].max, nil, 0, 0] if sorted.empty?
       base = sorted[0]
@@ -69,8 +87,6 @@ module JedNative
       [saving, base, bw, whole]
     end
 
-    private
-
     # The fewest values that no range of `reach` over a present value covers, and the place of the
     # lowest value that leaves so few. nil when more than a region may store whole.
     def fewest_exceptions(reach)
@@ -79,10 +95,14 @@ module JedNative
       below = 0
       while below <= limit && below < m && (fewest.nil? || below < fewest)
         top = sorted[below] + reach
-        above = 0
-        above += 1 while below + above <= limit && sorted[m - 1 - above] > top
-        exceptions = below + above
-        fewest, best = exceptions, below if exceptions <= limit && (fewest.nil? || exceptions < fewest)
+        # Most ranges leave more than the limit, or than the best so far.
+        most = fewest ? fewest - 1 : limit
+        highest = m - 1 - (most - below)
+        if highest.negative? || sorted[highest] <= top
+          above = 0
+          above += 1 while sorted[m - 1 - above] > top
+          fewest, best = below + above, below
+        end
         below += 1
       end
       [fewest, best]
@@ -217,6 +237,10 @@ module JedNative
     end
 
     def initialize(codec, records)
+      if records.is_a?(ColumnarRecords)
+        @weight, @shape = records.weight, records.shape
+        return
+      end
       table = nil
       @weight = 0
       records.each do |record|
@@ -249,6 +273,7 @@ module JedNative
         old = before&.slots(codec, @shape)
         new = after&.slots(codec, @shape)
         @columns.each do |i, column|
+          next if old && new && old[i] == new[i]
           column.remove(old[i]) if old
           column.add(new[i]) if new
         end
@@ -285,7 +310,7 @@ module JedNative
       count = records.length
       return 0 if count < 2
 
-      low, high = records[0].key, records[-1].key
+      low, high = records.is_a?(ColumnarRecords) ? [records.key(0), records.key(-1)] : [records[0].key, records[-1].key]
       limit = [low.bytesize, high.bytesize, 0xFFFF].min
       length = 0
       length += 1 while length < limit && low.getbyte(length) == high.getbyte(length)
@@ -302,9 +327,9 @@ module JedNative
 
     # Each tracked column's measure, by column.
     def build_columns(codec, records)
-      rows = records.map { |record| record.slots(codec, @shape) }
+      rows = records.map { |record| record.slots(codec, @shape) } unless records.is_a?(ColumnarRecords)
       @shape.tracked.to_h do |column|
-        slots = rows.map { |row| row[column] }
+        slots = rows ? rows.map { |row| row[column] } : records.columns[column]
         measure = case @shape.kinds[column]
                   when :offsets then OffsetsMeasure.new(@shape.widths[column], slots)
                   when :string then DictionaryMeasure.new(slots)

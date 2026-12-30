@@ -1148,6 +1148,7 @@ module JedNative
     module_function
     def storage_value(type, value, composites = {})
       return nil if value.nil?
+      return value if value.instance_of?(Integer) && INTEGER_BITS.key?(type) && !composites.key?(type)
       type = normalize(type)
       if type.end_with?('[]')
         elem = type[0...-2]

@@ -48,6 +48,7 @@ module JedNative
 
     WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "timestamp" => 8, "timestamptz" => 8, "time" => 8,
               "date" => 4 }.freeze
+    INTEGER_KEYS = { "i16" => true, "i32" => true, "i64" => true }.freeze
     TYPE_REF_SCALAR = TypeDirectory::TYPE_REF_SCALAR
 
     # --- the type directory (v74) --------------------------------------------------------------
@@ -401,6 +402,7 @@ module JedNative
     # encoding (timestamps reuse the i64 rule). `collation` is the text column's frozen collation name
     # (nil ⇒ C / non-text — the fast path).
     def key_body(type, v, collation = nil)
+      return encode_int(WIDTH.fetch(type), v) if v.is_a?(Integer) && type.instance_of?(String) && INTEGER_KEYS.key?(type)
       if (relem = range_elem(type))
         return encode_range_key(relem, v)
       end
@@ -1648,10 +1650,10 @@ module JedNative
     end
 
     # The encoding.md §2.16 ordered slot tags: [present, null] per [desc, nulls_first].
-    def ordered_slot_tags(desc, nulls_first)
-      { [false, false] => [0x00, 0x01], [false, true] => [0x01, 0x00],
-        [true, true] => [0xFF, 0xFE], [true, false] => [0xFE, 0xFF] }.fetch([desc, nulls_first])
-    end
+    ASCENDING_TAGS = { false => [0x00, 0x01].freeze, true => [0x01, 0x00].freeze }.freeze
+    DESCENDING_TAGS = { true => [0xFF, 0xFE].freeze, false => [0xFE, 0xFF].freeze }.freeze
+
+    def ordered_slot_tags(desc, nulls_first) = (desc ? DESCENDING_TAGS : ASCENDING_TAGS).fetch(nulls_first)
 
     def index_entry_key(table, ix, storage_key, row)
       out = +"".b
