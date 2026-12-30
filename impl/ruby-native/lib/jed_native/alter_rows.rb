@@ -89,6 +89,7 @@ module JedNative
         checks.each { |name, expression| raise check_violation(table, name) if evaluate(expression, row) == false }
         keys.each { |key| add_built_key(table, key, row) }
       end
+      reserve_written_keys(keys)
       foreign, exclusions = %i[foreign_key exclude].map do |kind|
         constraints.select { |constraint| constraint[:kind] == kind }.sort_by { |constraint| constraint[:name].b }
       end

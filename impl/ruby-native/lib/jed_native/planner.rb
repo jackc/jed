@@ -328,13 +328,13 @@ module JedNative
         definitions.each { |index| secondary_metadata(stored, index) }
         definitions.each { |index| scan_index_build(stored, index) }
         if stored[:rows].is_a?(PagedRows)
-          replacements << [stored[:name], rebuild_paged_indexes(stored, definitions)]
+          replacements << [stored[:name], rederived { rebuild_paged_indexes(stored, definitions) }]
           next
         end
         codec = statistics_codec
         ordered, auxiliary = definitions.partition { |index| !index[:method] || index[:method] == 'btree' }
-        metadata, indexes = build_secondary_indexes(stored, codec, ordered, fresh: true)
-        auxiliary_indexes = build_auxiliary_indexes(stored, codec, auxiliary, fresh: true)
+        metadata, indexes = rederived { build_secondary_indexes(stored, codec, ordered, fresh: true) }
+        auxiliary_indexes = rederived { build_auxiliary_indexes(stored, codec, auxiliary, fresh: true) }
         replacements << [stored[:name], stored.merge(
           native_secondary_metadata: (stored[:native_secondary_metadata] || {}).merge(metadata).freeze,
           native_secondary_indexes: (stored[:native_secondary_indexes] || {}).merge(indexes).freeze,

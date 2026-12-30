@@ -229,14 +229,16 @@ module JedNative
     end
 
     def stage_index_writes(staged, table, name, metadata, writes, operation)
+      # An INSERT computed the keys of an index that is no constraint when it validated its rows.
+      computed = %i[insert insert_batch].include?(operation) && staged.base[:indexes].any? { |index| index[:name] == name && !index[:unique] }
       if metadata[:kind] == 'gist'
-        moves = index_moves(writes) { |row, key| gist_index_entry(staged.base, metadata, row, key) }
+        moves = index_moves(writes, computed: computed) { |row, key| gist_index_entry(staged.base, metadata, row, key) }
         return if moves.empty?
         staged.indexes[name] = stage_gist_writes(table, name, metadata.merge(tree: staged.index_root(name, metadata)), moves, operation)
         return
       end
       gin = metadata[:kind] == 'gin'
-      moves = index_moves(writes) do |row, key|
+      moves = index_moves(writes, computed: computed) do |row, key|
         gin ? gin_index_entries(staged.base, name, metadata, row, key) : [secondary_index_entry(staged.base, name, metadata, row, key)].compact
       end
       return if moves.empty?
@@ -248,11 +250,14 @@ module JedNative
 
     # Each written row's IndexMove, in write order, for the rows whose entries changed. The block gives
     # a row version's entries, ascending.
-    def index_moves(writes)
+    def index_moves(writes, computed: false)
       unmetered_index_entries do
         writes.filter_map do |write|
           old = write.before ? yield(write.before, write.old_key) : []
-          new = write.after ? yield(write.after, write.new_key) : []
+          new = if write.after.nil? then []
+                elsif computed then rederived { yield(write.after, write.new_key) }
+                else yield(write.after, write.new_key)
+                end
           removals, insertions = old - new, new - old
           next if removals.empty? && insertions.empty?
           [write, IndexMove.new(removals, insertions)]
@@ -275,6 +280,14 @@ module JedNative
       yield
     ensure
       @query_memory = account
+    end
+
+    # Values this statement computed before and computes again reserve no more of its scalar allowance.
+    def rederived
+      used, limit, @max_scalar_bytes = @scalar_bytes, @max_scalar_bytes, 0
+      yield
+    ensure
+      @scalar_bytes, @max_scalar_bytes = used, limit
     end
 
     # Apply `moves` in the operation's order: UPDATE takes each row's old entries away just before it adds

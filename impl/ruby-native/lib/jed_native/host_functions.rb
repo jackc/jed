@@ -468,11 +468,11 @@ module JedNative
         roles == [''] ? dep : dep.merge(roles: roles)
       end.sort_by { |dep| [dep[:name].b, dep[:arg_types].map(&:b), dep.fetch(:origin, 0)] }
     end
-    def index_host_dependencies(index, scope)
+    def index_host_dependencies(index, scope, validate: true)
       roots = (index[:elements] || []).map { |element| element[:expr] } + [index[:where]].compact
       dependencies = roots.flat_map do |node|
         expression = compile(node, scope)
-        validate_index_dependencies(expression)
+        validate_index_dependencies(expression) if validate
         host_dependencies(expression)
       end
       (index[:elements] || []).each do |element|
@@ -559,13 +559,14 @@ module JedNative
         skipped[table[:name]] = indexes.map { |index| stale.include?(index) ? hold_index_tree(table, index) : index }
         table.merge(indexes: usable)
       end
-      super
+      rederived { super() }
     ensure
       skipped&.each { |name, indexes| @tables[name] = @tables[name].merge(indexes: indexes) if @tables[name] }
     end
     def create_index(statement)
       stored = table(statement[:table])
-      dependencies = index_host_dependencies(statement, table_columns(stored))
+      # The expressions are validated in their own turn, below the access method's checks.
+      dependencies = index_host_dependencies(statement, table_columns(stored), validate: false)
       super(statement.merge(host_deps: dependencies))
     end
     def alter_table(statement)
