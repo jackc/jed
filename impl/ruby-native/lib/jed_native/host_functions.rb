@@ -167,15 +167,31 @@ module JedNative
         raise Error.new('42723', 'host function signature is already registered')
       end
       check_host_signature_types(function)
+      if function.lane_kernel && (slot = [*function.args, function.result].find { |type| !lane_type?(type) })
+        raise Error.new('22023', "host function #{function.name}: a lane kernel cannot take type #{slot}")
+      end
       check_routine_name(function, 'scalar')
       with(functions: @functions + [function.registered_in(@scope)], host: placed_component)
     end
     alias with_function register_function
 
+    # A function over an engine kernel (spec/functions/kernels.toml), which decides its facts and
+    # its cost.
+    def register_kernel_function(name, args, returns, kernel, **options)
+      register_function(KernelFunction.declare(String(name), args, returns, kernel, @host, **options))
+    end
+
     def check_host_signature_types(routine)
       (routine.args + (routine.fixed_result? ? [routine.result] : [])).each do |slot|
         check_host_type_name(slot) unless HostSlots.generic?(slot)
       end
+    end
+
+    # A lane holds a value whose layout class is one machine word or one byte string.
+    def lane_type?(type)
+      return false unless HostSlots.concrete_scalar?(type)
+      cls = @host.type(type)&.cls || TypeDirectory::PRELOADED.dig(type, :cls)
+      ![TypeDirectory::CLASS_DECIMAL, TypeDirectory::CLASS_INTERVAL, TypeDirectory::CLASS_JSONB].include?(cls)
     end
 
     def check_host_type_name(type)
@@ -279,10 +295,10 @@ module JedNative
 
     # The state of a call's prepare hook, made at its first evaluation in a statement
     # (extensibility.md §4.2.8). Its failure is the failure of every evaluation.
-    def prepared_host_call(function)
+    def prepared_host_call(key, function = key, call = function.host_call)
       @host_prepared ||= {}.compare_by_identity
-      state, error = @host_prepared[function] ||= begin
-        context = HostCallContext.new(self, function.name, function.volatility, call: function.host_call, mode: :prepare)
+      state, error = @host_prepared[key] ||= begin
+        context = HostCallContext.new(self, function.name, function.volatility, call: call, mode: :prepare)
         [function.prepare.call(context), context.failure]
       rescue Error => failure
         [nil, failure]
@@ -306,7 +322,7 @@ module JedNative
           if function.is_a?(InternalFunction) && domain_erase(function.definition[:args].first)
             domain_check(argument, function.definition[:args].first)
           end
-          return nil if function.strict && argument.nil?
+          return nil if function.strict && argument.nil? && !function.self_charged?
           charge_checked(function.size_cost * LogicalMemory.payload(argument)) if function.size_cost.positive? && argument
           value = function.call_one(argument, self)
         else
@@ -316,7 +332,7 @@ module JedNative
               domain_check(values[i], t) if domain_erase(t)
             end
           end
-          return nil if function.strict && values.any?(&:nil?)
+          return nil if function.strict && values.any?(&:nil?) && !function.self_charged?
           charge_checked(function.size_cost * values.compact.sum { |item| LogicalMemory.payload(item) }) if function.size_cost.positive?
           value = function.call(values, self)
         end
@@ -482,7 +498,7 @@ module JedNative
           function = internal_functions.fetch(dependency[:name], []).find { |fn| fn.definition[:args] == types }
           raise Error.new('XX002', 'SQL function binding is unavailable') unless function
         else
-          function = host_functions_named(dependency[:name]).find { |fn| !fn.is_a?(InternalFunction) && fn.args == types }
+          function = host_functions_named(dependency[:name]).find { |fn| fn.component != :database && fn.args == types }
           raise Error.new('42883', "function #{dependency[:name]}(#{types.join(', ')}) does not exist") unless function
         end
         bound = dependency.fetch(:roles, ['']).all? do |role|
@@ -491,7 +507,7 @@ module JedNative
           elsif role == '::'
             host_registry.cast(types.first, function.result)&.function == function
           elsif types.size == 1
-            host_registry.prefix_operators_for(role).any? { |entry| entry.dependency == function.dependency }
+            host_registry.prefix_operators_for(role).any? { |entry| entry.function == function }
           else
             host_registry.operators_for(role).any? { |op| op.function == function }
           end

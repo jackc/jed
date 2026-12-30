@@ -108,7 +108,13 @@ module JedNative
     def host_batch_emit(chunk, charges, nodes, row_at, output)
       rows = row_at ? chunk.map(&row_at) : chunk
       cache = {}
-      nodes.each { |expression| cache[expression.object_id] = host_batch_prefetch(expression, rows) }
+      # What a kernel does through its context belongs to a row: the call then runs row by row.
+      nodes.reject! do |expression|
+        cache[expression.object_id] = host_batch_prefetch(expression, rows)
+        false
+      rescue HostCallContext::Abandoned
+        true
+      end
       # Outcomes have the same positions as the bounded chunk. Only the row
       # currently being replayed can use them; nested batches retain their own
       # frame. No row-id hash or lookup is needed for every result.
@@ -183,8 +189,7 @@ module JedNative
       begin
         expression.value.call_batch(columns, answers, self, speculative: true)
       rescue HostCallContext::Abandoned
-        # What a kernel does through its context belongs to a row, so replay makes each call.
-        return [Array.new(rows.length, MISSING_OUTCOME), nil, nil]
+        raise
       rescue StandardError => error
         failure = error
       end

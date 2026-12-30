@@ -69,10 +69,13 @@ module JedNative
         ].each do |source, target, function, context|
           env = env.register_cast(source, target, function, context)
         end
+        # The later of a pair declares its commutator, which registration then links both ways.
+        reverse = { "<<" => ">>", ">>" => "<<", "<<=" => ">>=", ">>=" => "<<=", "&&" => "&&" }
         [%w[inet inet], %w[cidr inet], %w[inet cidr], %w[cidr cidr]].each do |left, right|
           NETWORK_OPS.each do |symbol, fn|
-            reverse = { "<<" => ">>", ">>" => "<<", "<<=" => ">>=", ">>=" => "<<=", "&&" => "&&" }
-            env = env.register_operator(symbol, fn, left, right, commutator: reverse.fetch(symbol))
+            partner = reverse.fetch(symbol)
+            linked = env.host.operators_for(partner).any? { |op| op.args == [right, left] } || partner == symbol && left == right
+            env = env.register_operator(symbol, fn, left, right, commutator: linked ? partner : nil)
           end
         end
         [
@@ -81,7 +84,7 @@ module JedNative
           ["-", "inetmi_int8", "inet", "i64"],
           ["-", "inetmi", "inet", "inet"]
         ].each do |symbol, fn, left, right|
-          env = env.register_operator(symbol, fn, left, right)
+          env = env.register_operator(symbol, fn, left, right, commutator: fn == "int8pl_inet" ? "+" : nil)
         end
         %w[inet cidr].each do |t|
           operators = []

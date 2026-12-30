@@ -333,7 +333,8 @@ module JedNative
   HostOperator = Struct.new(:symbol, :function, :left, :right, :commutator, :negator, :restrict, :component, keyword_init: true) do
     include HostPlainRoutine
 
-    def args = [left, right]
+    # A prefix operator has no left operand.
+    def args = [left, right].compact
     def result = function.result
   end
 

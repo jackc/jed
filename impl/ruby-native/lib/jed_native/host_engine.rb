@@ -523,6 +523,9 @@ module JedNative
         if host_aggregate_name?(node[:name]) && Functions.aggregate_call?(node)
           return compile_host_aggregate(node, columns) { |call| super(call, columns) }
         end
+        if Functions.aggregate_call?(node) && preloaded_aggregate?(node[:name]) && HostAggregateCalls::AGGREGATE_SLOTS.key?(node[:name])
+          return compile_cast_aggregate(node, columns) { |call| super(call, columns) }
+        end
         return host_builtin_slot_call(node, columns) { |call| super(call, columns) }
       when :unary
         op = node[:op].to_s
@@ -663,12 +666,15 @@ module JedNative
         return operand if operand.type == target
       end
       if (cast = registered_cast(source_name, target_name))
-        return host_cast_expression(cast, operand, target, target_array, node)
+        converted = host_cast_expression(cast, operand, target, target_array, node)
+        return converted if target_host || !node[:type_mod]
+        # The cast's result is then cast to the modifier, as PostgreSQL's length coercion is (host-types.md §5.2).
+        return node.merge(expr: { kind: :resolved_expression, expression: converted })
       end
       if target_host
         # A string constant is read here; a NULL of no type takes the target's without a cast.
         return host_constant(operand, target) if string_constant?(operand)
-        if !target_array && %w[unknown null].include?(operand.type) && operand.kind != :param
+        if %w[unknown null].include?(operand.type) && operand.kind != :param
           return operand.kind == :literal ? Expression.new(kind: :literal, type: target, value: nil) : operand.dup.tap { |typed| typed.type = target }
         end
         unless STRING_TYPES.include?(source_name) || %w[unknown null].include?(operand.type)
@@ -1873,7 +1879,7 @@ module JedNative
       case expression.kind
       when :host_call then expression.value.volatility == :immutable
       when :host_cast then expression.value.volatility == :immutable && !expression.extra[:array]
-      when :host_conversion then !expression.type.end_with?('[]')
+      when :host_conversion then true
       when :host_typmod, :host_typmod_input then true
       when :binary
         return false if expression.value == '||' && expression.args.any? { |arg| host_type(arg.type)&.codec == 'timestamptz_io' }

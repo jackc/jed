@@ -57,6 +57,7 @@ coercions = coercions.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch
 lines.concat(["    }.freeze", "    KERNEL_CLASSES = #{kernel_slots.inspect}.freeze", "    KERNELS = {"])
 kernels.each do |kernel|
   facts = kernel.slice('args', 'result', 'volatility', 'strict', 'traps', 'cost')
+  facts['preserves_equality'] = true if kernel['preserves_equality']
   facts['aggregate'] = true if kernel['aggregate']
   facts['reserved'] = true if kernel['host'] == false
   builtin = kernel.dig('builtin', 0, 'name')

@@ -129,7 +129,10 @@ module JedNative
         if HostSlots.generic?(slot)
           raise Error.new('0A000', "function #{name}: a default for a parameter of type #{slot} is not supported (a call decides its type)")
         end
-        next if value.nil? || HostRoutine.value_fits?(value, slot)
+        if value.nil? || HostRoutine.value_fits?(value, slot)
+          Array(value).flatten.each { |item| Types.check_integer(item, slot.delete_suffix('[]')) if item.is_a?(Integer) }
+          next
+        end
         raise Error.new('42804', "function #{name}: a default is not a value of type #{slot}")
       end
     end

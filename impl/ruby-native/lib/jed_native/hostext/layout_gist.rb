@@ -10,9 +10,9 @@ module JedNative
           env = env.register_function(name: name, args: args, returns: result, component_id: component_of(name, args),
             cross_core: true, volatility: opts.delete(:volatility) || :immutable, **opts, &kernel)
         end
+        env = env.register_kernel_function('band_lt', %w[band64 band64], 'boolean', 'integer_lt', component_id: component_of('band_lt', %w[band64 band64]))
         add.call('band_or_null', %w[band64 i64], strict: false) { |v, q| !v || !q || v.int.div(10) == q }
         add.call('band_volatile', %w[i64 band64], volatility: :volatile) { |q, v| v.int.div(10) == q }
-        add.call('band_lt', %w[band64 band64], traps: false) { |a, b| a.int < b.int }
         bands = ->(q) { q.is_a?(Array) ? q.compact : [q] }
         add.call('band_has', %w[band64 i64[]]) { |v, q| bands.call(q).include?(v.int.div(10)) }
         env = env.register_operator('~=', 'band_has', 'band64', 'i64[]')

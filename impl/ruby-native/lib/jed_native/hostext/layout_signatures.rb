@@ -25,7 +25,7 @@ module JedNative
         add.call('enum_text', %w[anyenum], 'text') { |v| v.label }
         add.call('enum_first', %w[anyenum anyenum], 'anyenum') { |a, _| a }
         add.call('arr_total', %w[i64[]], 'i64') { |array| array.compact.sum }
-        add.call('span_len', %w[i64range], 'i64') { |r| r.upper - r.lower if !r.empty && r.lower && r.upper }
+        add.call('span_len', %w[int8range], 'i64') { |r| r.upper - r.lower if !r.empty && r.lower && r.upper }
         add.call('words', %w[text], 'text[]') { |text| ArrayValue.new(text.scan(/[^[:space:]]+/), element_type: 'text') }
         add.call('greet', %w[text text text], 'text', names: %w[name greeting punct], defaults: %w[hello !]) do |name, greeting, punct|
           "#{greeting}, #{name}#{punct}"
@@ -43,7 +43,7 @@ module JedNative
         add.call('describe', %w[anyelement], 'text', strict: false, context: true) { |ctx, _| describe_type(ctx.argument_info(0)) }
         add.call('any_type', %w[any], 'text', strict: false, context: true) { |ctx, _| ctx.argument_type(0) }
         add.call('zero_of', %w[anyelement], 'anyelement', strict: false, context: true) { |ctx, _| zero_value(ctx.result_type) }
-        add.call('join_any', %w[text any], 'text', strict: false, variadic: true, context: true) do |ctx, separator, *values|
+        add.call('join_any', %w[text any], 'text', names: ['sep', ''], strict: false, variadic: true, context: true) do |ctx, separator, *values|
           next if separator.nil?
           values = values.first.to_a if ctx.variadic?
           values.each_with_index.map do |item, index|
@@ -69,7 +69,6 @@ module JedNative
         case type
         when 'i16', 'i32', 'i64' then 0
         when 'f32', 'f64' then 0.0
-        when 'decimal' then Decimal.new(0)
         when 'boolean' then false
         when 'text' then ''
         end

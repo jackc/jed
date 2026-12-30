@@ -29,6 +29,20 @@ module JedNative
         env
       end
 
+      def register_kernel_functions(env)
+        two = %w[ord64 ord64]
+        [['ord_plus', two, 'ord64', 'int64_add'], ['ord_minus', two, 'ord64', 'int64_sub'], ['ord_quot', two, 'ord64', 'int64_div'],
+         ['ord_negate', %w[ord64], 'ord64', 'int64_neg'], ['ord_magnitude', %w[ord64], 'ord64', 'int64_abs'],
+         ['ord16_plus', %w[ord16 ord16], 'ord16', 'int16_add'], ['i64_plus', %w[i64 i64], 'i64', 'int64_add'],
+         ['ord_from_sum', %w[i64 i64], 'ord64', 'int64_add'], ['shout', %w[text], 'text', 'text_upper'],
+         ['glue', %w[text text], 'text', 'text_concat'], ['clip', %w[text], 'text', 'text_btrim'],
+         ['magnitude', %w[family:float], 'promoted', 'float_abs'], ['ord_sum', two, 'ord64', 'int64_add']].each do |name, args, result, kernel|
+          env = env.register_kernel_function(name, args, result, kernel, component_id: component_of(name, args))
+        end
+        env.register_kernel_function('ord_plus_restated', two, 'ord64', 'int64_add', component_id: component_of('ord_plus_restated', two),
+                                                                                      volatility: :immutable, traps: true, strict: true, preserves_equality: false)
+      end
+
       def register_kernel_aggregates(env)
         [['ksum', %w[ord64], 'int64_sum'], ['kspread', %w[ord64], 'integer_var_pop'],
          ['kcount', [], 'star_count'], ['kcount', %w[any], 'any_count'],
@@ -59,18 +73,6 @@ module JedNative
         add.call('lower', %w[icase], 'icase', ->(a) { HostValue.new('icase', icase_key(a.body)) })
         add.call('mod', %w[ord64 ord64], 'ord64', ->(a, b) { HostValue.int('ord64', Types.binary('%', a.int, b.int, type: 'i64')) })
         add.call('twice', %w[text], 'text', ->(s) { s * 2 })
-        add.call('ord_negate', %w[ord64], 'ord64', ->(a) { HostValue.int('ord64', -a.int) })
-        add.call('ord_magnitude', %w[ord64], 'ord64', ->(a) { HostValue.int('ord64', a.int.abs) })
-        add.call('ord_from_sum', %w[i64 i64], 'ord64', ->(a, b) { HostValue.int('ord64', a + b) })
-        add.call('ord_plus_restated', %w[ord64 ord64], 'ord64', ->(a, b) { HostValue.int('ord64', a.int + b.int) })
-        add.call('i64_plus', %w[i64 i64], 'i64', ->(a, b) { Types.binary('+', a, b, type: 'i64') })
-        add.call('shout', %w[text], 'text', ->(s) { Functions.call('upper', [s], context: HostRegistry.engine, arg_types: ['text']) })
-        add.call('clip', %w[text], 'text', ->(s) { Functions.call('btrim', [s], context: HostRegistry.engine, arg_types: ['text']) })
-        add.call('glue', %w[text text], 'text', lambda do |a, b|
-          HostRegistry.engine.charge_checked(a.bytesize + b.bytesize)
-          a + b
-        end)
-        %w[f32 f64].each { |type| add.call('magnitude', [type], type, ->(v) { v.abs }) }
       end
     end
   end

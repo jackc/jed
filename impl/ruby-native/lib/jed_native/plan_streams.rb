@@ -90,7 +90,7 @@ module JedNative
       signature, columns, arguments = bind_set(source, set_candidates(source[:expr]))
       skip = plan.offset || 0
       read = kept = taken = 0
-      each_set_row(signature, columns, arguments, limit: plan.limit) do |row|
+      each_set_row(signature, columns, arguments, source[:expr], limit: plan.limit) do |row|
         read += 1
         if filter
           profile&.at(:filter)

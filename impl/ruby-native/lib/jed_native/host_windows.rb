@@ -6,6 +6,7 @@ module JedNative
 
     def initialize(name, cost: 1, frame_sensitive: false, **opts, &block)
       @cost, @frame_sensitive = cost, frame_sensitive
+      raise Error.new('0A000', "window function #{name}: a prepare hook is not supported") if opts[:prepare]
       super(name, **opts, &block)
     end
 
@@ -137,15 +138,7 @@ module JedNative
       partition.each_with_index do |entry, index|
         charge_checked
         charge_checked(sig.cost)
-        value = window.run(sig.kernel, index)
-        unless value.nil?
-          if Types::INTEGER_BITS.key?(expression.type)
-            raise Error.new('22000', 'invalid window result') unless value.is_a?(Integer)
-            Types.check_integer(value, expression.type)
-          elsif Types.infer(value) != expression.type && !(%w[f32 f64].include?(expression.type) && value.is_a?(Float))
-            raise Error.new('22000', 'invalid window result')
-          end
-        end
+        value = checked_host_value(window.run(sig.kernel, index), expression.type, "window function #{expression.value}")
         @window_values[[node.object_id, entry[:row].object_id, entry[:group]&.object_id]] = value
       end
     ensure

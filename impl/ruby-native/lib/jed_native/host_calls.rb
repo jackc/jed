@@ -99,9 +99,9 @@ module JedNative
       return HostArgument.new(type, :unknown) if type.nil? || %w[unknown null].include?(type)
       if expression.kind == :literal && expression.extra.is_a?(Hash) && expression.extra[:untyped]
         value = expression.value
+        return HostArgument.new(type, :decimal, value) if type == 'decimal'
         return HostArgument.new(type, :string, value) if value.is_a?(String)
         return HostArgument.new(type, :integer, value) if value.is_a?(Integer)
-        return HostArgument.new(type, :decimal, value) if type == 'decimal'
       end
       HostArgument.new(type, :typed)
     end
@@ -362,6 +362,10 @@ module JedNative
       if (position = HostSlots.input_position(entry.result))
         return host_parameter_types(binding)[position]
       end
+      # array_agg stacks an array argument.
+      if entry.is_a?(AggregateDefinitions::KernelAggregate) && entry.result == 'anyarray' && binding.element.end_with?('[]')
+        return binding.element
+      end
       return host_slot_type(binding, entry.result) unless entry.result == 'promoted'
       slots = binding.form.slots
       slots.each_index.select { |index| HostSlots.family(slots[index]) }.map { |index| binding.targets[index] }.reduce { |a, b| common_type(a, b) }
@@ -436,12 +440,17 @@ module JedNative
         return Expression.new(kind: :cast, type: target, args: [argument], extra: { kind: :cast, type: target, implicit: true })
       end
       return host_unify_conversion(argument, target) if host_involved?(argument.type) || host_involved?(target)
+      if argument.kind == :literal
+        value = cast_value(argument.value, target, source_type: argument.type)
+        return Expression.new(kind: :literal, type: target, value: value, extra: { kind: :literal })
+      end
       Expression.new(kind: :host_conversion, type: target, args: [argument])
     end
 
     def host_constant(argument, target)
       host = host_type(target)
       value = argument.value
+      raise Error.new('42804', "cannot read an untyped literal as type #{target}") if value.is_a?(String) && target == 'record'
       if value.is_a?(String) && host&.session_read&.call(value)
         return Expression.new(kind: :literal, type: target, value: host.parse(value), extra: { kind: :literal, session_input: true })
       end
@@ -695,7 +704,7 @@ module JedNative
 
     attr_reader :name, :args, :result, :names, :defaults, :variadic, :component, :component_id, :strict, :kernel, :prepare
 
-    def initialize(name, args:, returns:, component_id:, names: [], defaults: [], variadic: false, strict: true, prepare: nil, &kernel)
+    def initialize(name, args:, returns:, component_id: nil, names: [], defaults: [], variadic: false, strict: true, prepare: nil, &kernel)
       @name = String(name).dup.freeze
       normalize_signature(args, returns, names, defaults, variadic)
       @component, @component_id, @strict, @prepare, @kernel = '', component_id.freeze, strict, prepare, kernel

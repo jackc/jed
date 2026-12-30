@@ -4,6 +4,9 @@ module JedNative
   class HostSetFunction < HostSignature
     attr_reader :cost, :rows, :columns
 
+    # A set function is immutable, as its definition says.
+    def volatility = :immutable
+
     def initialize(name, cost: 1, rows: 1000, columns: nil, **opts, &kernel)
       raise Error.new('22023', 'invalid row estimate') if rows < 1
       @cost, @rows, @columns = cost, rows, columns
@@ -50,12 +53,12 @@ module JedNative
     def set_columns(source, sig, result)
       name = source[:expr][:name]
       label = source[:alias] || name
-      if source[:definitions] && result != 'record'
+      if source[:definitions] && sig.result != 'record'
         raise Error.new('42601', 'column definition list on non-record function')
       end
       columns = if sig.columns
                   sig.columns.map { |field, type| { name: field, type: type } }
-                elsif result == 'record'
+                elsif sig.result == 'record'
                   source[:definitions] || raise(Error.new('42601', 'record function requires columns'))
                 else
                   [{ name: label, type: result, function_label: label }]
@@ -68,32 +71,32 @@ module JedNative
     def bind_set(source, candidates)
       call = source[:expr]
       raise Error.new('42883', 'no matching set function') if call[:args].first&.dig(:kind) == :star
-      inputs = call[:args].map { |arg| compile(arg, []) }
-      binding = bind_host_routine(call, inputs, candidates)
-      sig, result = binding.form.entry, settle_host_binding(binding)
-      [sig, set_columns(source, sig, result), convert_host_arguments(binding, inputs)]
+      sig, result, args = resolve_set_call(call, call[:args].map { |arg| compile(arg, []) }, candidates)
+      [sig, set_columns(source, sig, result), args]
     end
 
-    # The rows of a call. A `limit` of zero opens it and asks for none.
-    def each_set_row(sig, columns, args, limit: nil)
+    def resolve_set_call(call, inputs, candidates)
+      binding = bind_host_routine(call, inputs, candidates)
+      [binding.form.entry, settle_host_binding(binding), convert_host_arguments(binding, inputs)]
+    end
+
+    # The rows of a call, whose node keeps the state of its prepare hook while a correlated source
+    # opens it again. A `limit` of zero opens it and asks for none.
+    def each_set_row(sig, columns, args, node, limit: nil)
       values = args.map { |arg| evaluate(arg, []) }
       return if sig.strict && values.any?(&:nil?)
-      prepared = sig.prepare&.call(self, values.last)
+      if sig.prepare
+        constants = args.map { |arg| arg.kind == :literal ? [arg.value, true] : nil }
+        prepared = prepared_host_call(node, sig, HostCall.new(args.map(&:type), sig.result, constants: constants))
+      end
       return if limit&.zero?
       sig.kernel.call(values, columns, prepared) do |row|
         charge
         charge_checked(sig.cost)
         raise Error.new('22000', 'incorrect set row width') unless row.size == columns.size
-        row.each_with_index do |value, i|
+        row = row.each_with_index.map do |value, i|
           domain_check(value, columns[i][:domain]) if columns[i][:domain]
-          next if value.nil?
-          type = columns[i][:type]
-          if Types::INTEGER_BITS.key?(type)
-            raise Error.new('22000', 'invalid set result') unless value.is_a?(Integer)
-            Types.check_integer(value, type)
-          elsif Types.infer(value) != type
-            raise Error.new('22000', 'invalid set result')
-          end
+          checked_host_value(value, columns[i][:type], "set function #{sig.name}")
         end
         yield row
       end
@@ -104,7 +107,7 @@ module JedNative
       sig, columns, args = bind_set(source, candidates)
       owner = query_memory_owner if @query_memory
       rows = []
-      each_set_row(sig, columns, args) do |row|
+      each_set_row(sig, columns, args, source[:expr]) do |row|
         query_memory_add_row(owner, row, columns) if owner
         rows << row
       end

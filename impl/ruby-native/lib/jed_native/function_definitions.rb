@@ -218,8 +218,11 @@ module JedNative
 
     def dependency
       return @registration.dependency if @registration
-      super.merge(origin: 1, arg_types: @definition[:args], result: @definition[:result])
+      super.merge(stored_identity)
     end
+
+    def stored_identity = { origin: 1, arg_types: @definition[:args], result: @definition[:result] }
+    private :stored_identity
 
     FACT_NAMES = { 'volatility' => 'volatility', 'strict' => 'strictness', 'traps' => 'leakproofness', 'cost' => 'cost', 'rows' => 'row estimate' }.freeze
 
@@ -251,15 +254,22 @@ module JedNative
         raise Error.new('22023', 'signature does not match kernel')
       end
       (facts['args'] + [facts['result']]).zip(defn[:args] + [defn[:result]]).each do |slot, type|
-        host = registry.type(type)
-        layout = host ? HostType.layout_name(host.cls, host.width) : FunctionCatalog::KERNEL_CLASSES[type]
-        # A types slot lists scalar types, so an array type meets none.
-        unless slot['classes']&.include?(layout) || slot['types']&.include?(type) && !type.end_with?('[]')
-          raise Error.new('22023', "type #{type} does not match kernel #{name}")
-        end
+        raise Error.new('22023', "type #{type} does not match kernel #{name}") unless admits?(slot, type, registry)
       end
       check_restated_facts(defn, facts.merge('cost' => 1))
-      target = defn[:result]
+      over_engine_kernel(defn, facts, registry, definition: definition, component_id: name)
+    end
+
+    # Whether a contract slot takes a type: by its layout class, or as one of the scalar types that
+    # the slot lists.
+    def self.admits?(slot, type, registry)
+      host = registry.type(type)
+      layout = host ? HostType.layout_name(host.cls, host.width) : FunctionCatalog::KERNEL_CLASSES[type]
+      slot['classes']&.include?(layout) || slot['types']&.include?(type) && !type.end_with?('[]') || false
+    end
+
+    def self.over_engine_kernel(defn, facts, registry, **options)
+      name, target = defn.values_at(:kernel, :result)
       host = registry.type(target)
       if (match = /\Aint(?:16|32|64)_(add|sub|mul|div|mod|neg|abs|to_int16|to_int32|to_int64)\z/.match(name))
         op = match[1]
@@ -279,12 +289,54 @@ module JedNative
       else
         raise Error.new('0A000', "kernel #{name} is unavailable")
       end
-      new(defn[:name], definition: definition, builtin: builtin, args: defn[:args], returns: target, component_id: name, cross_core: true,
-          strict: facts.fetch('strict'), volatility: facts.fetch('volatility').to_sym) do |*args|
+      new(defn[:name], builtin: builtin, args: defn[:args], returns: target, cross_core: true, **engine_facts(facts), **options) do |*args|
         value = evaluate.call(*args.map { |v| v.is_a?(HostValue) ? v.lane : v })
         host ? host.value(host.check_lane(value)) : value
       end
     end
+
+    def self.engine_facts(facts)
+      { strict: facts.fetch('strict'), volatility: facts.fetch('volatility').to_sym, traps: facts.fetch('traps'),
+        preserves_equality: facts.fetch('preserves_equality', false) }
+    end
+  end
+
+  # A host's function that names an engine kernel (extensibility.md §4.2.5): its calls run the
+  # built-in that uses the kernel, at that built-in's cost.
+  class KernelFunction < InternalFunction
+    attr_reader :names, :defaults, :variadic, :component
+
+    def self.declare(name, args, returns, kernel, registry, component_id: nil, semantic_version: 0, names: [], defaults: [], variadic: false, **declared)
+      invalid = ->(message) { raise Error.new('22023', "host function #{name}: engine kernel #{kernel} #{message}") }
+      facts = FunctionCatalog::KERNELS.fetch(kernel) { raise Error.new('42883', "host function #{name}: engine kernel \"#{kernel}\" does not exist") }
+      raise Error.new('0A000', "host function #{name}: engine kernel #{kernel} is not offered to a registration") if facts['reserved']
+      invalid.call('is an aggregate kernel') if facts['aggregate']
+      args = args.map { |slot| HostSlots.normalize(slot) }.freeze
+      returns = HostSlots.normalize_result(returns, args)
+      invalid.call("takes #{facts['args'].length} arguments, not #{args.length}") unless facts['args'].length == args.length
+      position = HostSlots.input_position(returns)
+      result = position ? args[position] : returns
+      result = args.find { |slot| HostSlots.family(slot) } if returns == 'promoted'
+      (args + [result]).zip(facts['args'] + [facts['result']]) do |slot, contract|
+        members = HostSlots::FAMILY_MEMBERS.fetch(HostSlots.family(slot), [slot])
+        unmet = members.find { |type| !admits?(contract, type, registry) }
+        invalid.call("does not take type #{unmet}") if unmet
+      end
+      known = engine_facts(facts)
+      declared.each do |fact, value|
+        invalid.call("has its own #{fact}") unless known.key?(fact) && known[fact] == value
+      end
+      definition = { name: name, kernel: kernel, args: args, result: returns, params: args.map { |type| { type: type } }, returns: 0, version: 0 }.freeze
+      options = { definition: definition, component_id: component_id, semantic_version: semantic_version, names: names, defaults: defaults, variadic: variadic }
+      return over_engine_kernel(definition, facts, registry, **options) unless args.any? { |slot| HostSlots.generic?(slot) }
+      new(name, args: args, returns: returns, cross_core: true, **known, **options) { |*| raise Error.new('XX000', 'a generic kernel function has no types') }
+    end
+
+    def default_expression(_engine, index, type) = Expression.new(kind: :literal, type: type, value: defaults[index], extra: { kind: :literal })
+
+    private
+
+    def stored_identity = {}
   end
 
   module FunctionDefinitions

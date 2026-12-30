@@ -66,6 +66,35 @@ module JedNative
       kernel['builtin'] if kernel['aggregate'] && kernel['args'].any? { |slot| slot['polymorphic'] }
     end.uniq.freeze
 
+    NUMERIC_SLOTS = %w[i16 i32 i64 decimal f32 f64].freeze
+    # The argument types of the built-in aggregates that take a host value by its implicit cast.
+    AGGREGATE_SLOTS = (%w[sum avg] + AggregateExecution::MOMENTS).to_h { |name| [name, NUMERIC_SLOTS] }
+                      .merge(AggregateExecution::PAIRS.to_h { |name| [name, %w[f64]] })
+                      .merge(%w[bool_and bool_or every].to_h { |name| [name, %w[boolean]] })
+                      .merge(%w[bit_and bit_or bit_xor].to_h { |name| [name, %w[i16 i32 i64]] }).freeze
+
+    # A built-in aggregate that declines a host argument takes it through its cheapest implicit cast.
+    def compile_cast_aggregate(node, columns)
+      yield node
+    rescue Error => error
+      raise unless error.sqlstate == '42883' && node[:args]&.none? { |arg| arg[:kind] == :star }
+      compiled = node[:args].map { |arg| compile(arg, columns) }
+      raise unless compiled.any? { |argument| host_type?(argument.type) }
+      yield node.merge(args: cast_aggregate_inputs(node, compiled) || raise)
+    end
+
+    def cast_aggregate_inputs(node, compiled)
+      slots = AGGREGATE_SLOTS[node[:name]] or return
+      compiled.each_with_index.map do |argument, index|
+        next node[:args][index] unless host_type?(argument.type)
+        casts = slots.filter_map { |slot| implicit_host_cast(argument.type, slot) }
+        return if casts.empty?
+        casts = casts.select { |cast| cast.cost == casts.map(&:cost).min }
+        ambiguous_host_call(node[:name]) if casts.length > 1
+        { kind: :resolved_expression, expression: host_unify_conversion(argument, casts.first.target) }
+      end
+    end
+
     def host_aggregate_forms(name, count, node)
       entries = host_registry.aggregates.fetch(name, [])
       HostCallForm.all(entries, count, node[:arg_names], node[:variadic], host_registry.tiers)
@@ -89,6 +118,9 @@ module JedNative
       end
       binding
     end
+
+    # One name has one kind, so its first registration tells an ordered-set aggregate.
+    def host_ordered_set_name?(name) = host_registry.aggregates.fetch(name, []).first&.ordered_set? || false
 
     def host_star_call?(node) = node[:star] || node[:args]&.first&.dig(:kind) == :star
 
@@ -122,8 +154,9 @@ module JedNative
       name, args = node[:name], node[:args] || []
       return compile_host_ordered_set(node, columns) if node[:within_group]
       args = [] if host_star_call?(node)
-      raise Error.new('0A000', 'DISTINCT is not implemented for window functions') if node[:over] && node[:distinct]
       compiled = args.map { |arg| compile(arg, columns) }
+      distinct_window = -> { raise Error.new('0A000', 'DISTINCT is not implemented for window functions') if node[:over] && node[:distinct] }
+      distinct_window.call unless host_ordered_set_name?(name)
       if preloaded_aggregate?(name) && !exact_host_aggregate?(name, compiled.map(&:type))
         begin
           return yield(node)
@@ -132,9 +165,15 @@ module JedNative
           declined = error
         end
       end
+      raise declined if declined&.sqlstate == '42725'
       binding = host_aggregate_binding(node, compiled.map { |expression| host_call_argument(expression) })
-      raise declined if !binding && declined
+      if !binding && declined
+        inputs = cast_aggregate_inputs(node, compiled) if compiled.any? { |argument| host_type?(argument.type) }
+        return yield(node.merge(args: inputs)) if inputs
+        raise declined
+      end
       missing_host_aggregate(name, compiled.map(&:type)) unless binding
+      distinct_window.call
       result = settle_host_binding(binding)
       converted = convert_host_arguments(binding, compiled)
       refuse_distinct_types(converted) if node[:distinct]
@@ -244,6 +283,7 @@ module JedNative
       end
       nodes = args + keys
       arguments = nodes.map { |arg| @engine.host_call_argument(binding_operand(arg, scope)) }
+      raise declined if declined&.sqlstate == '42725'
       binding = if node[:within_group] then @engine.host_ordered_set_binding(node, arguments, args.length)
                 else @engine.host_aggregate_binding(node, arguments)
                 end

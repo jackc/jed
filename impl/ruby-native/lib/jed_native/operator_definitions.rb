@@ -114,8 +114,8 @@ module JedNative
       env = (@environment || Environment.new).with(host: registry, functions: functions, scope: :database)
       if left.empty?
         raise Error.new('42P13', 'prefix operator cannot have a commutator') unless defn[:commutator].empty?
-        env = env.register_prefix_operator(name, defn[:function], right)
-        fn = env.host.prefix_operators_for(name).last
+        env = env.add_prefix_operator(name, defn[:function], right, negator: defn[:negator].empty? ? nil : defn[:negator],
+                                                                    restrict: RESTRICTIONS.fetch(defn[:restrict]).to_sym)
       else
         raise Error.new('42723', 'built-in operator already exists') if builtin_operator_signature?(name, defn[:args])
         links = {}
@@ -126,11 +126,7 @@ module JedNative
           partner = registry.operators_for(defn[fact]).find { |op| [op.left, op.right] == types }
           raise Error.new('42P13', 'operator partner already linked') if partner && partner[fact] && partner[fact] != name
         end
-        env = env.register_operator(name, defn[:function], left, right, **links, restrict: RESTRICTIONS.fetch(defn[:restrict]).to_sym)
-        fn = env.host.operators_for(name).last.function
-      end
-      if defn[:negator] == name || (fn.result != 'boolean' && (!defn[:negator].empty? || defn[:restrict] != 0))
-        raise Error.new('42P13', 'invalid operator facts')
+        env = env.add_operator(name, defn[:function], left, right, **links, restrict: RESTRICTIONS.fetch(defn[:restrict]).to_sym)
       end
       env.host
     end

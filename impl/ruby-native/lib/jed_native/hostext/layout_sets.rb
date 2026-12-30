@@ -34,13 +34,19 @@ module JedNative
         add.call('repeat_elem', %w[anyelement i64], 'anyelement') do |args, &emit|
           args.last.times { emit.call([args.first]) }
         end
-        prepare = lambda do |engine, separator|
-          engine.charge_checked(5)
-          raise Error.new('22023', 'separator must be nonempty') if separator.empty?
+        checked = lambda do |separator|
+          raise Error.new('22023', 'split_on: the separator is empty') if separator.empty?
           separator
+        end
+        prepare = lambda do |ctx|
+          separator, constant = ctx.constant(1)
+          next unless constant && separator
+          ctx.charge(5)
+          checked.call(separator)
         end
         add.call('split_on', %w[text text], 'text', prepare: prepare) do |args, _, separator, &emit|
           text = args.first
+          separator ||= checked.call(args.last)
           start = 0
           while (pos = text.index(separator, start))
             emit.call([text[start...pos]])

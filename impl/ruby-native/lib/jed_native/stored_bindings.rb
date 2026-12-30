@@ -22,7 +22,7 @@ module JedNative
       end
       restricted = registry.with(
         operators: registry.operators.to_h { |symbol, list| [symbol, list.select { |op| allow.call(op.function, symbol) }] },
-        prefixes: registry.prefixes.to_h { |symbol, list| [symbol, list.select { |fn| allow.call(fn, symbol) }] },
+        prefixes: registry.prefixes.to_h { |symbol, list| [symbol, list.select { |entry| allow.call(entry.function, symbol) }] },
         casts: registry.casts.select { |_, cast| allow.call(cast.function, '::') }
       )
       @stored_binding_scope = [restricted, allow]

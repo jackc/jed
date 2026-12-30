@@ -139,10 +139,6 @@ module JedNative
           raise JedNative::Error.new("22003", "ord_distance out of range") if distance > I64_MAX
           distance
         end)
-        add.call("ord_plus", %w[ord64 ord64], "ord64", ->(a, b) { HostValue.int("ord64", ord_sum(host_int(a), host_int(b))) })
-        add.call("ord_minus", %w[ord64 ord64], "ord64", ->(a, b) { HostValue.int("ord64", ord_sum(host_int(a), -host_int(b))) })
-        add.call("ord_quot", %w[ord64 ord64], "ord64", ->(a, b) { HostValue.int("ord64", Types.binary("/", host_int(a), host_int(b), type: "i64")) })
-        add.call("ord16_plus", %w[ord16 ord16], "ord16", ->(a, b) { HostValue.int("ord16", ord_sum(host_int(a), host_int(b))) })
         add.call("ord_neg", ["ord64"], "ord64", ->(a) { JedNative::HostValue.int("ord64", ord_sum(0, -host_int(a))) })
         add.call("flag_is", ["flag"], "bool", ->(a) { host_bool(a) })
         add.call("flag_isnt", ["flag"], "bool", ->(a) { !host_bool(a) })
@@ -392,6 +388,7 @@ module JedNative
                                       traps: !%w[ord_value flag_value].include?(f.name), preserves_equality: f.name == 'ord_value',
                                       volatility: :immutable, cross_core: true, component_id: component_of(f.name, f.args))
         end
+        env = register_kernel_functions(env)
         env = env.register_function(name: "ord_heavy", args: ["ord64"], returns: "i64", kernel: ->(a) { host_int(a) },
                                     cost: 25, volatility: :immutable, cross_core: true, component_id: component_of("ord_heavy", ["ord64"]))
         env = env.register_operator("##", "ord_near", "ord64", "ord64", commutator: "##", restrict: :match)
@@ -399,15 +396,16 @@ module JedNative
         env = env.register_cast("ord64", "i64", "ord_value", :explicit)
         env = env.register_cast("label", "text", "label_text", :implicit)
         env = env.register_operator("+", "ord_add", "ord64", "i64")
-        %w[<-> ^].each { |symbol| env = env.register_operator(symbol, "ord_distance", "ord64", "ord64") }
-        env = env.register_operator("+", "ord_plus", "ord64", "ord64")
+        env = env.register_operator("<->", "ord_distance", "ord64", "ord64", commutator: "<->")
+        env = env.register_operator("^", "ord_distance", "ord64", "ord64")
+        env = env.register_operator("+", "ord_plus", "ord64", "ord64", commutator: "+")
         env = env.register_operator("-", "ord_minus", "ord64", "ord64")
         env = env.register_operator("/", "ord_quot", "ord64", "ord64")
-        env = env.register_operator("+", "ord16_plus", "ord16", "ord16")
+        env = env.register_operator("+", "ord16_plus", "ord16", "ord16", commutator: "+")
         env = env.register_prefix_operator("-", "ord_neg", "ord64")
         env = env.register_prefix_operator("~", "hex_not", "hex8")
         env = env.register_prefix_operator("~", "flag_isnt", "flag")
-        env = env.register_prefix_operator("!!", "flag_is", "flag")
+        env = env.register_prefix_operator("!!", "flag_is", "flag", negator: "~", restrict: :match)
         env = env.register_cast("i64", "band64", "band64", :assignment)
         %w[~= ~ ~~].each { |symbol| env = env.register_operator(symbol, "band_has", "band64", "i64") }
         env = env.register_cast("i64", "step64", "step64", :assignment)
@@ -420,11 +418,7 @@ module JedNative
         end
         aggregates.each { |aggregate| env = env.register_aggregate(aggregate) }
         env = register_signatures(register_kernel_aggregates(register_context_functions(env)))
-        env = register_wordset(register_band_gist(register_transition_aggregates(env)))
-        env.register_function(name: 'ord_sum', args: %w[ord64 ord64], returns: 'ord64',
-                              component_id: component_of('ord_sum', %w[ord64 ord64]), cross_core: true, volatility: :immutable) do |a, b|
-          HostValue.int('ord64', a.int + b.int)
-        end
+        register_wordset(register_band_gist(register_transition_aggregates(env)))
       end
     end
   end
