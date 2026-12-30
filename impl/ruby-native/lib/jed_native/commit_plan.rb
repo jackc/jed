@@ -76,12 +76,8 @@ module JedNative
         end
         data_roots << data_root
         index_roots << roots
-        metadata, = @codec.table_entry_round_trip(table, data_root, roots, table[:row_count] || table[:rows].length)
-        metadata[:columns] = @codec.leaf_table_cols(metadata.merge(columns: @codec.erase_domain_columns(metadata[:columns])))
-        fixed_key = @codec.tree_fixed_key?(metadata)
-        metadata[:columns].each { |c| c[:tree_fixed_key] = fixed_key }
-        metadata[:statistics] = table[:statistics] if table[:statistics]
-        @table_catalog << metadata
+        next unless previous
+        @table_catalog << (table[:encoding] ? table[:encoding].committed([data_root, *roots]) { committed_entry(table, data_root, roots) } : committed_entry(table, data_root, roots))
       end
       # v56: the catalog tree is edited once every other tree is allocated, since its table state
       # entries hold their roots (format.md *Catalog*, *Commit*), then planned and written last.
@@ -133,6 +129,16 @@ module JedNative
     private
 
     def page_of(node) = @page_ids[node] || node[:page]
+
+    # A table's entry as a reader of the committed file has it.
+    def committed_entry(table, data_root, roots)
+      metadata, = @codec.table_entry_round_trip(table, data_root, roots, table[:row_count] || table[:rows].length)
+      metadata[:columns] = @codec.leaf_table_cols(metadata.merge(columns: @codec.erase_domain_columns(metadata[:columns])))
+      fixed_key = @codec.tree_fixed_key?(metadata)
+      metadata[:columns].each { |c| c[:tree_fixed_key] = fixed_key }
+      metadata[:statistics] = table[:statistics] if table[:statistics]
+      metadata
+    end
 
     # Commit steps 1–2 of format.md *Catalog*: delete each committed key the new catalog lacks and put
     # each entry whose body bytes differ, together in ascending key order; then, when the commit must

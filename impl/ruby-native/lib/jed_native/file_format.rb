@@ -10,6 +10,7 @@ require_relative "stored_value"
 require_relative "crypto"
 require_relative "gist_tree"
 require_relative "type_directory"
+require_relative "table_encoding"
 require_relative "jsonpath"
 
 module JedNative
@@ -1269,13 +1270,31 @@ module JedNative
         recs << [cat_key(CAT_COLLATION, c[:name]), e.byteslice(0, 1) + strip_entry_name(e.byteslice(1..))]
       end
       tables.each_with_index do |t, ti|
-        recs << [cat_key(CAT_TABLE, t[:name]), strip_entry_name(table_entry_bytes(t, nil, nil, nil))]
+        recs.concat(table_definition_records(t))
         recs << [cat_key(CAT_STATE, t[:name]),
                  table_state_body(root_data[ti], t[:row_count] || t[:rows].length, index_roots[ti])]
-        statistics_entries(t).each { |e| recs << statistics_record(e) }
       end
       views.each { |v| recs << [cat_key(CAT_VIEW, v[:name]), strip_entry_name(view_entry_bytes(v))] }
       recs
+    end
+
+    # A table's definition and statistics entries. A table with an encoding gives its type uses to a
+    # collecting directory without being encoded again, and is written again only for another directory.
+    def table_definition_records(table)
+      encode = lambda do
+        [[cat_key(CAT_TABLE, table[:name]), strip_entry_name(table_entry_bytes(table, nil, nil, nil))]] +
+          statistics_entries(table).map { |entry| statistics_record(entry) }
+      end
+      encoding = table[:encoding] or return encode.call
+      return encoding.entries(tdir.index, &encode) unless tdir.collecting?
+
+      unless encoding.types
+        own = TypeDirectory::Writer.new
+        with_type_directory(own, &encode)
+        encoding.record_types(own.uses)
+      end
+      tdir.merge(encoding.types)
+      []
     end
 
     # A catalog record plan for the catalog tree.

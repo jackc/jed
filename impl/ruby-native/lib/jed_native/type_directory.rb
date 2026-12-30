@@ -120,6 +120,8 @@ module JedNative
     # identity and the class of each typmod it uses, and writes index 0; build! turns it into the
     # writing directory (each name's rank) and returns its entries as [name, body] pairs.
     class Writer
+      attr_reader :uses, :index
+
       def initialize
         @uses = {}
         @index = nil
@@ -137,12 +139,18 @@ module JedNative
         raise "type #{ident[:name]} is referenced with two identities" unless u[:ident] == ident
 
         use = TypeDirectory.dir_class(use_cls, use_width)
-        if typmod >= 0 && use != [ident[:cls], ident[:width]]
-          raise "type #{ident[:name]}(#{typmod}) is referenced with two classes" if u[:pairs].key?(typmod) && u[:pairs][typmod] != use
-
-          u[:pairs][typmod] = use
-        end
+        add_pair(u, typmod, use) if typmod >= 0 && use != [ident[:cls], ident[:width]]
         out << [0, typmod].pack("nl>")
+      end
+
+      # Take the uses another collecting directory recorded.
+      def merge(uses)
+        uses.each do |name, other|
+          use = (@uses[name] ||= { ident: other[:ident], pairs: {} })
+          raise "type #{name} is referenced with two identities" unless use[:ident] == other[:ident]
+
+          other[:pairs].each { |typmod, cls| add_pair(use, typmod, cls) }
+        end
       end
 
       def build!
@@ -163,6 +171,14 @@ module JedNative
           end
           [n, body]
         end
+      end
+
+      private
+
+      def add_pair(use, typmod, cls)
+        raise "type #{use[:ident][:name]}(#{typmod}) is referenced with two classes" if use[:pairs].key?(typmod) && use[:pairs][typmod] != cls
+
+        use[:pairs][typmod] = cls
       end
     end
 

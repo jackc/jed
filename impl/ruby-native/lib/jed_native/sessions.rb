@@ -78,7 +78,7 @@ module JedNative
   # and the file pager are shared. Readers retain their old roots until unpin.
   module SharedDatabase
     CATALOGS = %i[@tables @views @types @sequences @enums @domains].freeze
-    STORAGE = %i[@stored_definitions @storage @persisted_snapshot @storage_limits @native_page_size @storage_collations @default_collation].freeze
+    STORAGE = %i[@stored_definitions @storage @persisted_snapshot @storage_limits @native_page_size @storage_collations @default_collation @exported_tables].freeze
 
     def initialize(**options)
       @session_defaults = options.dup
@@ -190,6 +190,12 @@ module JedNative
       storage = @engine.instance_variable_get(:@storage)
       storage ? shared_file_txid : @engine.instance_variable_get(:@memory_domains)['main']&.state&.object_id
     end
+    # A catalog for another owner. A table version is never changed, so it is shared: what a commit or a
+    # plan keeps for it then serves every session.
+    def shared_catalog(name, values)
+      return values.transform_values(&:freeze) if name == :@tables
+      %i[@types @enums @domains].include?(name) ? values.dup : values.transform_values(&:dup)
+    end
     def shared_capture(child, pin: false, read: false)
       @shared_mutex.synchronize do
         shared_open!
@@ -202,7 +208,7 @@ module JedNative
             previous = destination.instance_variable_get(name) || {}
             temporary = previous.select { |_, value| value.is_a?(Hash) && value[:temporary] }
             shared = @engine.instance_variable_get(name)
-            copy = %i[@types @enums @domains].include?(name) ? (shared || {}).dup : shared.transform_values(&:dup)
+            copy = shared_catalog(name, shared || {})
             if name == :@tables
               # Another writer can publish a table whose name is already
               # private here. Keep both roots and route main.t explicitly.
@@ -275,7 +281,7 @@ module JedNative
               [local, table.except(:shadowed_main).merge(name: local)]
             end
           end
-          @engine.instance_variable_set(name, %i[@types @enums @domains].include?(name) ? values.dup : values.transform_values(&:dup))
+          @engine.instance_variable_set(name, shared_catalog(name, values))
         end
         STORAGE.each { |name| @engine.instance_variable_set(name, child.engine.instance_variable_get(name)) }
         @engine.instance_variable_set(:@memory_domains, child.engine.instance_variable_get(:@memory_domains).reject { |name, _| name == 'temp' })

@@ -441,8 +441,10 @@ module JedNative
       exported = snapshot.fetch(:tables, []).to_h { |table| [table[:name], table] }
       # A commit that applies the deferred pointers also writes the interiors of trees it did not edit.
       in_place = ->(before, tree) { before.equal?(tree) && !(tree && plan.written_page(tree)) }
-      tables = plan.table_catalog.map do |entry|
-        old, table = previous[entry[:name]], exported.fetch(entry[:name])
+      sources = @snapshot[:table_sources] || {}
+      tables = plan.table_catalog.map do |source|
+        entry, old, table = source, previous[source[:name]], exported.fetch(source[:name])
+        next old if old && same_entry?(sources[source[:name]], source) && stays_in_place?(old, table, in_place)
         tree = table[:physical_tree]
         known = old && same_columns?(old[:columns], entry[:columns]) && old[:rows].is_a?(PagedRows)
         entry = entry.merge(columns: old[:columns]) if known
@@ -459,25 +461,36 @@ module JedNative
                  PagedRows.new(pool, entry[:root_data_page], entry[:columns], entry[:row_count])
                end
         written = table.fetch(:indexes, []).to_h { |index| [index[:name], index] }
-        entry[:indexes].each do |index|
+        indexes = entry[:indexes].map do |index|
           if index[:kind] == 'gist'
             operations = reader.gist_opclasses_for(entry, index)
-            index[:gist_profile] = PagedGistNode.profile(pool, index[:root_page], operations)
-            next
+            next index.merge(gist_profile: PagedGistNode.profile(pool, index[:root_page], operations))
           end
           prior = old && old[:indexes].find { |item| item[:name] == index[:name] && item[:kind] == index[:kind] }&.dig(:tree_profile)
           tree = written.dig(index[:name], :physical_tree)
-          index[:tree_profile] = if prior && in_place.call(prior[:tree], tree)
-                                   prior
-                                 else
-                                   columns = reader.index_leaf_columns(index[:kind])
-                                   PagedRows.new(pool, 0, columns, nil, tree: published_tree(plan, pool, columns, tree)).profile
-                                 end
+          next index.merge(tree_profile: prior) if prior && in_place.call(prior[:tree], tree)
+          columns = reader.index_leaf_columns(index[:kind])
+          index.merge(tree_profile: PagedRows.new(pool, 0, columns, nil, tree: published_tree(plan, pool, columns, tree)).profile)
         end
-        entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
+        entry.merge(pk_order: entry[:pk], indexes: indexes, rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
       end
       catalog = PagedRows.new(LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), plan.root, FileFormat::CATALOG_COLS, nil).tree
-      snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: LivePages.new(tables, catalog), catalog_tree: catalog, catalog_entries: plan.catalog_entries, foreign_commit: false)
+      snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: LivePages.new(tables, catalog), catalog_tree: catalog, catalog_entries: plan.catalog_entries, foreign_commit: false,
+                     table_sources: plan.table_catalog.to_h { |source| [source[:name], source] })
+    end
+
+    # Whether a table's committed entry says what it said before, its root pages included.
+    def same_entry?(before, after)
+      before.equal?(after) || !before.nil? && same_columns?(before[:columns], after[:columns]) && before == after
+    end
+
+    # Whether every tree of a table is the committed one, on its committed pages.
+    def stays_in_place?(old, table, in_place)
+      indexes = table.fetch(:indexes, []).to_h { |index| [index[:name], index] }
+      in_place.call(old[:rows].tree, table[:physical_tree]) && old[:indexes].all? do |index|
+        next indexes[index[:name]][:physical_gist].equal?(index[:gist_profile][:tree]) if index[:kind] == 'gist'
+        in_place.call(index[:tree_profile][:tree], indexes[index[:name]][:physical_tree])
+      end
     end
 
     # A host type's stand-in equals the built-in type of its class, so the descriptors are compared too.

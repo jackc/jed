@@ -22,6 +22,11 @@ module JedNative
 
     FOREIGN_ACTIONS = %i[no_action restrict cascade set_null set_default].freeze
 
+    def initialize(**options)
+      @exported_tables = ExportedTables.new
+      super
+    end
+
     def primary_scan(stored, predicate)
       return nil unless stored[:collation_skew].to_a.empty?
       super
@@ -99,6 +104,7 @@ module JedNative
       # adopt_storage_pages. The memory-domain caller refreshes before staging.
       @dirty = false
       @changed_domains = []
+      @exported_tables.retain(@tables.keys)
     end
 
     # A commit's table set (change-notifications.md §2.1) from the storage signatures of the state it
@@ -108,17 +114,19 @@ module JedNative
       previous ||= {}
       before = (previous[:tables] || []).to_h { |table| [table[:name], table] }
       after = (current[:tables] || []).to_h { |table| [table[:name], table] }
-      names = (before.keys | after.keys).select do |name|
+      changed = (before.keys | after.keys).reject { |name| before[name].equal?(after[name]) }
+      names = changed.select do |name|
         old, new = before[name], after[name]
         old.nil? || new.nil? || old[:row_store] != new[:row_store]
       end
-      schema = commit_catalog_form(previous) != commit_catalog_form(current)
+      schema = commit_catalog_form(previous, before.slice(*changed)) != commit_catalog_form(current, after.slice(*changed))
       [schema ? 1 : 0, names.sort_by(&:b)]
     end
 
-    def commit_catalog_form(state)
+    # What `state` defines, of whose tables only `tables` need comparing.
+    def commit_catalog_form(state, tables)
       {
-        tables: (state[:tables] || []).to_h { |table| [table[:name], table.reject { |key, _| %i[row_store statistics].include?(key) }] },
+        tables: tables.transform_values { |table| table.reject { |key, _| %i[row_store statistics].include?(key) } },
         # A sequence's counter is not its definition (change-notifications.md §2.1).
         sequences: (state[:sequences] || []).to_h { |sequence| [sequence[:name], sequence.reject { |key, _| %i[last_value is_called].include?(key) }] },
         types: state[:types], definitions: state.fetch(:definitions, []), views: state[:views], collations: state[:collations]
@@ -161,7 +169,7 @@ module JedNative
       stored_tables = @tables.values.select { |table| table[:database] == domain }
       names = stored_tables.to_h { |table| [table[:name], table[:local_name] || table[:name]] }
       tables = stored_tables.map do |table|
-        state = export_table(table)
+        state = export_table(table).dup
         index_names = table[:indexes].to_h { |index| [index[:name], index[:local_name] || index[:name]] }
         local = ->(name) { names[name] || index_names[name] || name.to_s.split("\0").last }
         state[:name] = names.fetch(table[:name])
@@ -169,6 +177,7 @@ module JedNative
         state[:fks] = state[:fks].map { |fk| fk.merge(name: local.call(fk[:name]), ref_table: local.call(fk[:ref_table])) }
         state[:checks] = state[:checks].map { |check| check.merge(name: local.call(check[:name])) }
         state[:exclusions] = state[:exclusions].map { |exclusion| exclusion.merge(name: local.call(exclusion[:name]), index: local.call(exclusion[:index])) }
+        state[:encoding], state[:signature] = TableEncoding.new, storage_table_signature(state)
         state
       end
       base.merge(tables: tables)
@@ -187,6 +196,7 @@ module JedNative
       @tables.transform_values! do |table|
         next table if table[:temporary] || table[:database] != domain
         entry = catalog.fetch(table[:local_name] || table[:name])
+        next table if table[:storage_entry].equal?(entry)
         raw = entry[:rows]
         rows = raw.converted { |type, value| Types.from_storage_value(type, value, catalog_types) }
         raw_indexes = entry[:indexes].to_h { |index| [index[:name], index] }
@@ -199,7 +209,7 @@ module JedNative
         raw_indexes.each_value { |index| indexes << import_index(entry, index) }
         rowids = entry[:pk].empty? ? rows.rowids(FileFormat.new) : PageSequence.new(rows.length, ->(index) { index })
         clean = table.reject { |key, _| key.to_s.start_with?('native_') }
-        clean.merge(rows: rows, rowids: rowids, indexes: indexes,
+        clean.merge(storage_entry: entry, rows: rows, rowids: rowids, indexes: indexes,
                     storage_rows: rows, storage_statistics: entry[:statistics], storage_tree_profile: rows.profile,
                     storage_tree_rows: rows, storage_keys: rows.keys)
       end
@@ -239,10 +249,12 @@ module JedNative
     # A state as values that `==` compares, without its derived trees and functions.
     def storage_signature(state)
       signature = storage_signature_form(state.except(:tables))
-      signature[:tables] = state[:tables].map do |table|
-        storage_signature_form(table.except(:rows, :storage_keys)).merge(row_store: RowStore.new(table))
-      end if state[:tables]
+      signature[:tables] = state[:tables].map { |table| table[:signature] || storage_table_signature(table) } if state[:tables]
       signature
+    end
+
+    def storage_table_signature(table)
+      storage_signature_form(table.except(:rows, :storage_keys, :encoding, :signature)).merge(row_store: RowStore.new(table))
     end
 
     def storage_signature_form(value)
@@ -298,7 +310,19 @@ module JedNative
       result
     end
 
+    # A table as the file format describes it. A commit exports every table, so one that did not change
+    # keeps its export.
     def export_table(table)
+      referenced = table[:constraints].filter_map { |constraint| constraint[:table] || constraint[:ref_table] if constraint[:kind] == :foreign_key }
+                                      .flat_map { |name| table(name).values_at(:name, :columns, :constraints) }
+      inputs = @exported_tables.inputs(index_build_inputs << @stored_definitions)
+      @exported_tables.fetch(table, referenced, inputs) do
+        exported = export_table_state(table)
+        exported.merge(encoding: TableEncoding.new, signature: storage_table_signature(exported))
+      end
+    end
+
+    def export_table_state(table)
       columns = table[:columns].map { |column| export_column(column) }
       pk = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }
       pk_order = pk ? pk[:columns].map { |name| column_ordinal(table, name) } : []
