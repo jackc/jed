@@ -270,7 +270,21 @@ module JedNative
     def collecting? = @collecting
     def block_bound? = @block_bound
     def closed? = @closed
-    def cost = @engine ? @engine.cost : @final_cost
+    def cost
+      settle
+      @engine ? @engine.cost : @final_cost
+    end
+
+    # Pays for the rows taken since the last payment. Whoever reads the meter of the cursor or its session
+    # calls this first.
+    def settle
+      ready = @ready
+      return unless ready&.paid && ready.paid < ready.position
+      taken = ready.position - ready.paid
+      @engine.debit(ready.prices.equal?(CursorOutput::ONE_EACH) ? taken : ready.prices[ready.paid, taken].sum)
+      ready.paid = ready.position
+    end
+
     def rows_affected = nil
     def accept_row(row, columns)
       collect(row, columns) if @collecting
@@ -287,8 +301,9 @@ module JedNative
     end
 
     # Rows that are ready together wait here while the host takes them one by one, so the executor is not
-    # resumed for each. What `prices` says is paid for a row as it is taken.
-    ReadyRows = Struct.new(:rows, :columns, :prices, :spare, :position)
+    # resumed for each. What `prices` says is owed for a row once it is taken: under a ceiling it is paid
+    # at once, and otherwise with the other rows taken since, of which the first `paid` have been.
+    ReadyRows = Struct.new(:rows, :columns, :prices, :spare, :position, :paid)
 
     def accept_rows(rows, columns, prices, spare)
       if @captured_plan || @collecting && @engine.instance_variable_get(:@query_memory)
@@ -298,7 +313,7 @@ module JedNative
         end
       end
       describe(columns) unless @row_type
-      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0))
+      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0, (0 if prices && !@engine.cost_limited?)))
     end
 
     def describe(columns)
@@ -317,14 +332,11 @@ module JedNative
       ready = @ready
       position = ready.position
       ready.position = position + 1
-      @ready = nil if ready.position == ready.rows.length
-      if ready.prices
-        # Another statement of the session may have spent what was left.
-        limited = @engine.cost_limited?
-        @engine.guard if limited && @engine.cost_headroom < 1
-        @engine.debit(ready.prices[position])
-        @engine.guard if limited && @engine.cost_headroom < ready.spare
+      if ready.position == ready.rows.length
+        settle
+        @ready = nil
       end
+      @engine.pay_delivered(ready.prices[position], ready.spare) if ready.prices && !ready.paid
       row = ready.rows[position]
       collect(row, ready.columns) if @collecting
       detach(row)
@@ -387,6 +399,7 @@ module JedNative
     end
     def finish
       return if @closed
+      settle
       @closed = true
       @final_cost = @engine.cost
       begin
@@ -433,7 +446,17 @@ module JedNative
     def register_cursor(cursor) = ((@cursors ||= {})[cursor.object_id] = cursor)
     def unregister_cursor(cursor) = @cursors&.delete(cursor.object_id)
     def open_cursors? = !(@cursors.nil? || @cursors.empty?)
+
+    # The session's meter counts every row that a host has taken by now.
+    def settle_cursors = @cursors&.each_value(&:settle)
+
+    def lifetime_cost
+      settle_cursors
+      super
+    end
+
     def query_prepared(statement, *params)
+      settle_cursors
       ast = statement.ast
       return execute_prepared(statement, *params) if statement_writes?(ast) || !%i[select values setop set_operation with].include?(ast[:kind])
       raise Error.new('55000', 'session is closed') if @session_closed
@@ -472,6 +495,7 @@ module JedNative
   SessionCursors::EAGER_QUERY = Session.instance_method(:query_prepared)
   module SessionCursors
     def execute_prepared(statement, *params)
+      settle_cursors
       ended = @engine.transaction_open? && %i[commit rollback].include?(statement.ast[:kind])
       if (cursor = eager_cursor(statement, params))
         execution = cursor.instance_variable_get(:@engine)

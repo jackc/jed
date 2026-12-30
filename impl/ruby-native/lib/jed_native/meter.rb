@@ -67,6 +67,14 @@ module JedNative
       charge(units)
     end
 
+    # Pays, under a ceiling, for a row that a host takes, which leaves only while `spare` units are left after it. Another
+    # statement of the session may have spent what was left when the row became ready.
+    def pay_delivered(units, spare)
+      guard if cost_headroom < 1
+      debit(units)
+      guard if cost_headroom < spare
+    end
+
     # What the ceilings still allow.
     def cost_headroom
       room = @max_cost > 0 ? @max_cost - @cost : MAX_COST

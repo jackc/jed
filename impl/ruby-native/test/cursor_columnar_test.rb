@@ -126,8 +126,40 @@ module NativeCursorColumnarTests
     end
   end
 
+  # Rows that were ready together are paid for by the time anyone reads a meter, also one of another
+  # statement of the session.
+  def meter_between_rows
+    JedNative.memory do |database|
+      session = database.session
+      session.execute('CREATE TABLE metered (id i32 PRIMARY KEY)')
+      session.execute('INSERT INTO metered SELECT x FROM generate_series(1, 300) x')
+      { 'SELECT id FROM metered' => [301, 1], 'SELECT id + 1 FROM metered' => [1, 3] }.each do |sql, (scan, each)|
+        before = session.lifetime_cost
+        cursor = session.query(sql)
+        1.upto(300) do |taken|
+          cursor.next
+          next unless [1, 2, 100, 256, 257, 300].include?(taken)
+          assert(cursor.cost == scan + taken * each, "#{sql} cost #{cursor.cost} after #{taken} rows")
+          assert(session.lifetime_cost == before + cursor.cost, 'the session did not count the rows taken')
+        end
+        cursor.close
+        assert(cursor.cost == scan + 300 * each, 'closing changed the cost')
+      end
+      cursor = session.query('SELECT id FROM metered')
+      cursor.next
+      spent = session.lifetime_cost
+      session.engine.lifetime_max_cost = spent + 5
+      5.times { cursor.next }
+      error('54P02') { session.execute('SELECT 1') }
+    ensure
+      cursor&.close
+      session&.close
+    end
+  end
+
   def run
     early_close
+    meter_between_rows
     calls = []
     environment = JedNative::Environment.new.load_unicode_data(File.binread(File.expand_path('../../../spec/collation/fixtures/unicode.jucd', __dir__)))
     environment = environment.register_function(name: 'columnar_probe', args: ['i32'], returns: 'i32', cost: 1) do |value|
