@@ -32,7 +32,7 @@ module JedNative
       scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name])
       assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
       filter = statement[:where] && compile_filter(statement[:where], scope)
-      lasting = @values_read.empty? && @nulls_read.empty? && only_plain_expressions?(statement)
+      lasting = @values_read.empty? && @nulls_read.empty? && @answers.empty? && only_plain_expressions?(statement)
       read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
       plan = QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
                                          detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
@@ -83,7 +83,10 @@ module JedNative
     end
 
     def target_access(table, filter)
-      @engine.planning_target { cheapest(scan_inventory(access_paths(filter, table, partial_scans: true), table, filter).estimates).access }
+      @engine.planning_target do
+        paths = access_paths(filter, table, partial_scans: true)
+        settled_key_bound(paths, table) || cheapest(scan_inventory(paths, table, filter).estimates).access
+      end
     end
 
     # The target once the filter's key-bound sources have run: the choice reads

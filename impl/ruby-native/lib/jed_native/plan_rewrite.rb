@@ -120,8 +120,19 @@ module JedNative
 
     # Filters -------------------------------------------------------------
 
-    # No row satisfies the conjunction, whatever the data.
+    # No row satisfies the conjunction, whatever the data. The plan depends on the
+    # answer and not on the parameters it was found from, so it serves all that give it.
     def contradiction?(parts)
+      read = [@values_read, @nulls_read]
+      @values_read, @nulls_read = {}, {}
+      answer = contradictory?(parts)
+      @answers << [parts, answer] unless @values_read.empty? && @nulls_read.empty?
+      answer
+    ensure
+      @values_read, @nulls_read = read
+    end
+
+    def contradictory?(parts)
       parts.any? do |part|
         shape = shape(part)
         known = constant(part) if %i[const null param].include?(shape.kind)

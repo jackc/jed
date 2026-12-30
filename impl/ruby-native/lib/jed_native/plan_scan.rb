@@ -323,6 +323,20 @@ module JedNative
       [pages, access.kind == :gist ? [population, pages * EstimatorData::DEFAULT_GIST_NODE_ENTRIES].min : 0]
     end
 
+    # The bound on the primary key when it and the whole table are the only
+    # paths and it is the cheaper one whatever its operands hold: it reads no
+    # more rows and pages, passes no more on, and wins a tie. A point also pays
+    # for its fetch, which the rows it leaves out must make up for; under a
+    # LIMIT the whole scan may leave them out too.
+    def settled_key_bound(paths, table, limited: false)
+      access = paths.first
+      return unless paths.length == 2 && access.kind == :primary && paths.last.full?
+      return access if !access.point? || table.height < 2
+
+      saved = (table.rows - 1) * CostSchedule::STORAGE_ROW_READ + (table.nodes - table.height) * CostSchedule::PAGE_READ
+      access if !limited && saved >= CostSchedule::INDEX_FETCH
+    end
+
     # Minimum cost; on an exact tie a provably empty path wins, then the
     # inventory's order.
     def cheapest(estimates)

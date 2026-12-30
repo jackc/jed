@@ -29,7 +29,7 @@ module JedNative
     def initialize(engine, params = [])
       @engine = engine
       @params = params
-      @values_read, @nulls_read = {}, {}
+      @values_read, @nulls_read, @answers = {}, {}, []
       @shapes = {}.compare_by_identity
       @bound_literals = {}.compare_by_identity
       @localized = {}
@@ -51,7 +51,8 @@ module JedNative
     # Whether planning with `params` would read what this planner read of its
     # own (estimator.md §6.1).
     def same_reads?(params)
-      @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null }
+      @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null } &&
+        (@answers.empty? || dup.same_answers?(params))
     end
 
     def explain(statement, verbose: false)
@@ -78,8 +79,18 @@ module JedNative
 
     protected
 
+    # Asks a copy of the planner its contradiction questions about other parameters.
+    def same_answers?(params)
+      @params, @values_read, @nulls_read = params, {}, {}
+      @bound_literals = {}.compare_by_identity
+      @answers.all? { |parts, answer| contradictory?(parts) == answer }
+    end
+
+    # The literals are left behind: a question's answer may be all that the other parameters share.
     def own_memos(params)
       @params = params
+      @bound_literals = {}.compare_by_identity
+      @answers = @answers.dup
       instance_variables.each do |name|
         memo = instance_variable_get(name)
         instance_variable_set(name, memo.dup) if memo.is_a?(Hash)

@@ -121,6 +121,31 @@ module NativePlanCacheTests
     writer&.close
   end
 
+  # A key range is planned once for every range that may hold a key, and once for those that cannot.
+  def ranges(database)
+    sql = 'SELECT id, k FROM pc_a WHERE id >= $1 AND id < $2 AND k <> $3'
+    [false, true].each do |analyzed|
+      database.execute('ANALYZE pc_a') if analyzed
+      session, captured = database.session, database.session(capture_plan: true)
+      statement, watched = session.prepare(sql), captured.prepare(sql)
+      plans = [[1, 5, 9], [2, 9, 1], [9, 2, 1], [3, 3, 1], [nil, 4, 1], [2, 4, nil], [-1, 90, 3], [1, 5, 9]].map do |params|
+        assert(outcome(session, :query_prepared, statement, sql, params) == fresh(database, sql, params), "a shared plan changed #{params.inspect}")
+        assert(estimates(captured, watched, params) == estimates(other = database.session(capture_plan: true), other.prepare(sql), params), "a shared plan is explained otherwise for #{params.inspect}")
+        other.close
+        NativeCachedPlans.plans(session).length
+      end
+      assert(plans == [1, 1, 2, 2, 2, 2, 2, 2], "key ranges took #{plans.inspect} plans")
+      session.close
+      captured.close
+    end
+  end
+
+  def estimates(session, statement, params)
+    rows = session.query_prepared(statement, *params)
+    rows.each {}
+    [rows.stats.plan.map(&:to_a), rows.stats.plan_choices]
+  end
+
   def bounds(database)
     session = database.session
     statement = session.prepare(STATEMENTS.first)
@@ -135,6 +160,7 @@ module NativePlanCacheTests
   def check(database)
     setup(database)
     reuse(database)
+    ranges(database)
     ceilings(database)
     bounds(database)
     changes(database)

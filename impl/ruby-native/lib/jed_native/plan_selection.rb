@@ -95,6 +95,8 @@ module JedNative
 
         table = base_table(relation)
         paths = access_paths(plan.access_predicate, table, partial_scans: true)
+        return nil if settle_scan(plan, table, paths)
+
         produces = !plan.aggregate && !plan.distinct && plan.limit.nil? && plan.offset.nil? && plan.windows.empty?
         inventory = scan_inventory(paths, table, plan.access_predicate, produces: produces)
         plan.physical.estimates[0] = inventory.estimates
@@ -106,6 +108,22 @@ module JedNative
         plan.physical.accesses[index] = written_access(join_access_paths(plan, relation)) if relation.base?
       end
       nil
+    end
+
+    # Chooses a scan that needs no estimate, so that one plan serves every value
+    # of the parameters that bound it. An index may instead give the order a
+    # LIMIT stops, and DISTINCT ON stops by groups.
+    def settle_scan(plan, table, paths)
+      return false if @replay || plan.distinct_on || plan.aggregate && endpoint_access(plan, table)
+
+      orderable = !plan.aggregate && !plan.order.empty? && plan.order_expressions.empty?
+      primary = primary_order(table, plan.order) if orderable
+      return false if plan.limit && orderable && !primary && !secondary_indexes(table).empty?
+
+      access = settled_key_bound(paths, table, limited: !plan.limit.nil?) or return false
+      plan.physical.accesses[0] = access
+      plan.physical.primary_order = primary
+      true
     end
 
     # The access of a relation no costed rule reaches.
