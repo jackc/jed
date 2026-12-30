@@ -483,9 +483,11 @@ module JedNative
       when :function, :call, :srf
         call = node[:expr] || node[:call] || node
         if call[:kind] == :json_table
-          expression(call[:context], outer, 'jsonb')
-          expression(call[:path], outer, 'jsonpath')
+          context = expression(call[:context], outer, 'jsonb')
+          path = expression(call[:path], outer, 'jsonpath')
+          @engine.check_json_table(call, context, path)
           (call[:passing] || []).each { |binding| expression(binding[:expr], outer) }
+          @engine.check_json_table_names(call)
           @engine.compile_json_table_columns(call[:columns])
           @engine.json_table_columns(call[:columns])
         elsif defined?(JsonRelations) && JsonRelations::JSON_RELATIONS.include?(call[:name])
@@ -554,9 +556,7 @@ module JedNative
         @engine.require_cast_type(node)
         type = @engine.domain_param_type(Types.normalize(node[:type]))
         constrain(node[:expr], type, node[:type_mod])
-        # Inputs that choose their own common type convert to the cast's type afterwards.
-        chosen = common_type_site?(node[:expr]) && expression(node[:expr], scope)
-        expression(node[:expr], scope, type) unless chosen && known?(chosen)
+        converted(node[:expr], scope, type)
         type
       when :binary then binary(node, scope, wanted)
       when :unary
@@ -566,8 +566,8 @@ module JedNative
         op == 'not' || op.start_with?('is ') ? 'boolean' : arg
       when :call, :function, :srf then function(node, scope, wanted)
       when :json_value, :json_query, :json_exists
-        expression(node[:context], scope, 'jsonb')
-        expression(node[:path], scope, 'jsonpath')
+        converted(node[:context], scope, 'jsonb')
+        converted(node[:path], scope, 'jsonpath')
         (node[:passing] || []).each { |binding| expression(binding[:expr], scope) }
         Types.normalize(node[:returning] || (node[:kind] == :json_exists ? 'boolean' : node[:kind] == :json_query ? 'jsonb' : 'text'))
       when :json_constructor
@@ -764,6 +764,13 @@ module JedNative
       nodes = nodes.reject { |node| node[:kind] == :param } if untyped == 'text' && container?(type)
       nodes.each { |node| expression(node, scope, type) } if @count.positive? && known?(type)
       type
+    end
+
+    # An operand of a conversion to `type`. Inputs that choose their own common
+    # type convert to it afterwards.
+    def converted(node, scope, type)
+      chosen = common_type_site?(node) && expression(node, scope)
+      expression(node, scope, type) unless chosen && known?(chosen)
     end
 
     def common_type_site?(node)

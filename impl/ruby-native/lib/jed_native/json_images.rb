@@ -12,7 +12,7 @@ module JedNative
       name = node[:name]
       if %w[json_object jsonb_object].include?(name)
         raise Error.new('42883', 'JSON object requires one or two text arrays') unless args.length.between?(1, 2)
-        args = args.map { |arg| json_adapt_argument(arg, 'text[]') }
+        args = args.map { |arg| json_adapt_argument(arg.type == 'bpchar[]' ? Expression.new(kind: :cast, type: 'text[]', args: [arg]) : arg, 'text[]') }
       elsif !name.include?('_build_')
         maximum = %w[array_to_json row_to_json].include?(name) ? 2 : 1
         raise Error.new('42883', 'invalid JSON function arity') unless args.length.between?(1, maximum)

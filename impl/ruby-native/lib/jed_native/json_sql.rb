@@ -4,18 +4,20 @@ module JedNative
   # The SQL/JSON constructs reuse the path interpreter. Their error boundaries
   # are deliberately outside context/PASSING conversion and DEFAULT evaluation.
   module JsonSql
+    CONTEXT_TYPES = %w[text json jsonb null unknown].freeze
+
     def compile(node, columns)
       return super unless %i[json_value json_query json_exists].include?(node[:kind])
       spec = compile_json_spec(node, columns)
       spec[:context] = compile(node[:context], columns)
       json_format_validate(spec[:context].type, node[:format_json])
-      unless %w[text json jsonb bytea null unknown].include?(spec[:context].type)
+      unless CONTEXT_TYPES.include?(spec[:context].type)
         raise Error.new('42804', 'JSON context requires JSON or text')
       end
       # A bare literal is jsonb input, refused where it is written rather than on a row that reads it.
-      JsonValue.parse(node[:context][:value], binary: true) if node[:context][:kind] == :literal && node[:context][:type] == 'text'
+      check_json_literal(node[:context])
       spec[:path] = compile(node[:path], columns)
-      unless %w[text jsonpath null unknown].include?(spec[:path].type)
+      unless spec[:path].type == 'jsonpath' || json_literal_argument?(spec[:path], 'jsonpath')
         raise Error.new('42804', 'JSON path requires a jsonpath value')
       end
       if spec[:path].kind == :literal && !spec[:path].value.nil?
@@ -31,11 +33,11 @@ module JedNative
       wrapper = node[:wrapper] || :without
       require_type(type)
       # RETURNING takes a built-in or a host type.
-      raise Error.new('42704', "type #{type} does not exist") if !table_column && user_type_name?(type)
+      raise Error.new('42704', "type #{type} does not exist") if !table_column && user_type_name?(type) || Types::RANGES.key?(type) && !node[:domain]
       if kind == :json_query && (!%w[json jsonb].include?(type) || node[:keep_quotes] == false)
         raise Error.new('0A000', 'JSON_QUERY scalar RETURNING and OMIT QUOTES are not supported')
       end
-      if table_column && (type.end_with?('[]') || @types.key?(type) || @enums.key?(type))
+      if table_column && (type.end_with?('[]') || Types::RANGES.key?(type) || @types.key?(type) || @enums.key?(type))
         raise Error.new('0A000', 'JSON_TABLE enum and container column types are not supported')
       end
       spec = node.merge(type: type, wrapper: wrapper)
@@ -275,6 +277,39 @@ module JedNative
           cast_value(value, spec[:type])
         end
       end
+    end
+
+    # What JSON_TABLE takes, settled before its columns: a document, and a path
+    # that is a constant.
+    def check_json_table(node, context, path)
+      raise Error.new('42804', 'JSON_TABLE context requires JSON or text') unless CONTEXT_TYPES.include?(context)
+      check_json_literal(node[:context])
+      written = node[:path]
+      if written[:kind] == :literal && written[:value].is_a?(String)
+        JsonPathValue.parse(written[:value])
+      elsif path != 'jsonpath'
+        raise Error.new('42804', 'JSON_TABLE path must be a constant jsonpath')
+      elsif !constant_json_path?(written)
+        raise Error.new('0A000', 'a non-constant JSON_TABLE path is not supported')
+      end
+    end
+
+    def check_json_table_names(node)
+      names = json_table_columns(node[:columns]).map { |column| column[:name] }
+      raise Error.new('42712', 'duplicate JSON_TABLE column') unless names.uniq.length == names.length
+    end
+
+    def check_json_literal(node)
+      return unless node[:kind] == :literal && node[:type] == 'text' && node[:value].is_a?(String)
+      JsonValue.parse(node[:value], binary: true)
+    rescue Error => error
+      error.position ||= SourcePosition.of(node)
+      raise
+    end
+
+    def constant_json_path?(node)
+      node = node[:expr] if node[:kind] == :cast
+      node[:kind] == :literal && !node[:value].nil?
     end
 
     def json_table_columns(nodes)
