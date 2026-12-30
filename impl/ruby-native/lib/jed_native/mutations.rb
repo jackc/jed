@@ -572,7 +572,7 @@ module JedNative
       unless node[:kind] == :column
         return [nil, true, nil] unless scope
         schema_expression_structure(node, :conflict)
-        expression = compile(node.reject { |key, _| key == :opclass }, scope)
+        expression = compile(SourcePosition.keep(node, node.except(:opclass)), scope)
         collation = nil
         if element[:kind] == :collate
           resolve_collation(element[:name])

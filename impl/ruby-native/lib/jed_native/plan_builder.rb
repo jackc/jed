@@ -336,7 +336,7 @@ module JedNative
     def check_value_function(call)
       name = call[:name]
       return if FunctionCatalog::SET_RETURNING.include?(name) || JsonRelations::JSON_RELATIONS.include?(name)
-      raise Error.new('42809', 'window function in FROM') if WindowExecution::WINDOW_ARITIES.key?(name)
+      raise Error.new('42809', 'window function in FROM', position: SourcePosition.of(call)) if WindowExecution::WINDOW_ARITIES.key?(name)
       raise @engine.send(:misplaced_aggregate, call, 'aggregate in FROM') if Functions.aggregate_call?(call)
 
       resolve(call, [])
@@ -766,14 +766,16 @@ module JedNative
         collation ||= node[:name]
         node = node[:expr]
       end
+      # Only DISTINCT ON's key, and an ORDER BY it is held to, are places of these errors.
+      position = SourcePosition.of(node) if frame[:statement][:distinct_on]
       if node[:kind] == :literal && node[:value].is_a?(Integer) && collation.nil?
-        raise Error.new('42P10', 'ORDER BY position is not in select list') unless node[:value].between?(1, frame[:aliases].length)
+        raise Error.new('42P10', 'ORDER BY position is not in select list', position: position) unless node[:value].between?(1, frame[:aliases].length)
 
         node = output_occurrence(frame[:aliases][node[:value] - 1][:expr])
       elsif node[:kind] == :column && !node[:table] && !node.key?(:native_ordinal) && collation.nil?
         named = frame[:aliases].select { |item| item[:name] == node[:name] }
         targets = named.map { |item| written_key(item[:expr], frame[:scope]) }.uniq
-        raise Error.new('42702', 'ORDER BY name is ambiguous') if targets.length > 1
+        raise Error.new('42702', 'ORDER BY name is ambiguous', position: position) if targets.length > 1
 
         node = output_occurrence(named.first[:expr]) unless named.empty?
       end

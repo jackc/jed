@@ -514,7 +514,7 @@ module JedNative
         else
           node = rewrite_view_value(node, plan[:columns], qualifiers, label)
         end
-        assignment.merge(column: target, expr: node)
+        SourcePosition.keep(assignment, assignment.merge(column: target, expr: node))
       end
     end
 
@@ -534,18 +534,18 @@ module JedNative
           replacement = Marshal.load(Marshal.dump(replacement))
           version = current_label ? qualifier || current_label : qualifier
           visit_view_nodes(replacement) { |node| node[:table] = version if node[:kind] == :column && node[:view_target] }
-          replacement
+          SourcePosition.keep(value, replacement)
         elsif %i[select values set_operation].include?(value[:kind])
           sources = (value[:from] || []) + (value[:joins] || []).map { |join| join[:relation] }
           analyzer = ParameterBindings.new(self, value)
           local_columns = sources.flat_map { |source| analyzer.relation_columns(source) }
           local_qualifiers = sources.map { |source| source[:alias] || source[:name] }
           active_qualifiers = qualifiers - local_qualifiers
-          value.transform_values do |child|
+          SourcePosition.rebuild(value) do |child|
             rewrite_view_value(child, mapping, active_qualifiers, current_label, local_names + local_columns.map { |column| column[:name] }, versions: versions)
           end
         else
-          value.transform_values { |child| rewrite_view_value(child, mapping, qualifiers, current_label, local_names, versions: versions) }
+          SourcePosition.rebuild(value) { |child| rewrite_view_value(child, mapping, qualifiers, current_label, local_names, versions: versions) }
         end
       else value
       end
