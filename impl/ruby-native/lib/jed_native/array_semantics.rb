@@ -35,7 +35,7 @@ module JedNative
         # A bare ARRAY[...] of string literals reads them as x's type
         # (array-functions.md §11.5 item 15, a ledgered divergence).
         if right.kind == :array && !right.args.empty? && right.args.all? { |arg| site_bare_literal?(arg) } &&
-            !left.type.end_with?('[]') && !@enums.key?(left.type) && site_literal_target?(left.type)
+            !left.type.end_with?('[]') && !@enums.key?(left.type) && !Types::RANGES.key?(left.type) && site_literal_target?(left.type)
           right.args.each { |arg| adapt_site_literal(arg, left.type) }
           right.type = "#{Types.normalize(left.type)}[]"
         end
@@ -141,7 +141,7 @@ module JedNative
     def contextual_binary(operator, left, right)
       [[left, right], [right, left]].each do |value, sibling|
         if value.kind == :literal && value.extra&.dig(:untyped) && value.value.is_a?(String) &&
-            (sibling.type.end_with?('[]') && sibling.type != 'record[]' || Types::RANGES.key?(sibling.type))
+            (sibling.type.end_with?('[]') && sibling.type != 'record[]' || operator != '||' && Types::RANGES.key?(sibling.type))
           value.value = cast_value(value.value, sibling.type)
           value.type = sibling.type
         end

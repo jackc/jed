@@ -53,7 +53,7 @@ module JedNative
         end
         if micros.is_a?(Float)
           if %w[year decade century millennium isoyear epoch julian].include?(unit)
-            Types.out_of_range('decimal') unless float
+            raise Error.new('22003', "an infinite #{unit} is not a decimal") unless float
             return micros
           end
           return nil

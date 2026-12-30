@@ -1452,7 +1452,7 @@ module JedNative
       return nil unless elements.all? { |element| untyped_string_node?(element) || null_node?(element) }
       return nil if host_subquery_node?(node[:left])
       type = compile(node[:left], columns).type
-      return nil unless literal_adopting?(type) && !type.end_with?('[]')
+      return nil unless literal_adopting?(type) && !type.end_with?('[]') && !Types::RANGES.key?(type)
       adopted = elements.map do |element|
         untyped_string_node?(element) ? SourcePosition.keep(element, { kind: :cast, expr: element, type: type, type_mod: nil, adopted_literal: true }) : element
       end

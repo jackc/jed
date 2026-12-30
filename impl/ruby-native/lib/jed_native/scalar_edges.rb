@@ -47,7 +47,15 @@ module JedNative
       expression = super(node, columns)
       if expression.kind == :call && %w[coalesce greatest least].include?(expression.value)
         expression.type = 'text' if %w[null unknown].include?(expression.type)
-        ensure_comparable_type(expression.type) if %w[greatest least].include?(expression.value)
+        if %w[greatest least].include?(expression.value)
+          begin
+            ensure_comparable_type(expression.type)
+          rescue Error => error
+            # The arguments have one type, so no operand is at fault (error-fields.md §10.2).
+            error.placed = true
+            raise
+          end
+        end
       end
       expression
     end

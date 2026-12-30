@@ -46,7 +46,11 @@ module JedNative
       return JsonPathFunctions.result_type(name) if defined?(JsonPathFunctions) && JsonPathFunctions.function?(name)
       signature = resolve_signature(name, arg_types)
       if signature&.first&.include?('anycompatiblearray')
-        elements = signature[0].zip(arg_types).filter_map { |slot, type| type.delete_suffix('[]') if slot.start_with?('anycompatible') && type != 'unknown' }
+        elements = signature[0].zip(arg_types).filter_map do |slot, type|
+          next unless slot.start_with?('anycompatible') && type != 'unknown'
+          raise Error.new('42883', "function #{name} takes no array as an element") if slot == 'anycompatible' && type.end_with?('[]')
+          type.delete_suffix('[]')
+        end
         begin
           element = elements.reduce('unknown') { |a, b| Types.promote(a, b) }
         rescue Error

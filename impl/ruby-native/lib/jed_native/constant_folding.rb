@@ -191,7 +191,7 @@ module JedNative
           FOLD_ARITHMETIC.include?(expression.value) && expression.args.none? { |a| Types::RANGES.key?(a.type) } ||
           FOLD_COMPARISONS.include?(expression.value) ||
           FOLD_LIKE.include?(expression.value) || expression.value == 'and' || expression.value == 'or'
-      when :case, :array, :width_bucket_array, :variadic_count, :datetime_format, :number_format then true
+      when :case, :array, :width_bucket_array, :variadic_count, :datetime_format, :number_format, :numeric_context then true
       when :call then FOLD_CALLS.include?(expression.value) || fold_safe_function?(expression)
       else false
       end

@@ -34,6 +34,7 @@ module JedNative
         case node[:name]
         when 'coalesce', 'greatest', 'least' then unified_record_fields(node[:args], scope)
         when 'array_append', 'array_prepend', 'array_cat' then element_record_fields(node, node[:args], scope)
+        when 'array_remove', 'array_replace' then element_record_fields(node, node[:args], scope)
         when 'array_agg', 'nullif', 'unnest' then record_fields(node[:args]&.first, scope)
         end
       when :binary
@@ -153,6 +154,8 @@ module JedNative
         analyzer = ParameterBindings.new(self, nil)
         fields = analyzer.record_fields(node, columns + @outer.reverse.flat_map(&:first))
         result.instance_variable_set(:@record_fields, fields)
+      elsif node[:kind] == :call && %w[array_position array_positions].include?(node[:name]) && result.args.first&.type == 'record[]'
+        ParameterBindings.new(self, nil).element_record_fields(node, node[:args].first(2), columns + @outer.reverse.flat_map(&:first))
       end
       result
     end

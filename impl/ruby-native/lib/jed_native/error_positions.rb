@@ -90,7 +90,10 @@ module JedNative
     # The error of a value written to a column: its type, or the text of its literal.
     def place_value_error(error, node, columns = [])
       return error if error.position || error.placed && error.sqlstate != '42804'
-      if error.sqlstate == '42804' || error.sqlstate == '42846' && node[:kind] != :row
+      if error.sqlstate == '42846' && error.subject.is_a?(Array)
+        written = error.subject.reduce(node) { |row, index| row && row[:kind] == :row ? row[:args][index] : nil }
+        error.position = expression_location(written, columns) if written
+      elsif error.sqlstate == '42804' || error.sqlstate == '42846' && node[:kind] != :row
         error.position = expression_location(node, columns)
         error.hint ||= ErrorDetails::ASSIGNMENT_HINT if error.sqlstate == '42804'
       elsif text_literal_error?(error, node)
@@ -174,7 +177,8 @@ module JedNative
         return unless %i[column star].include?(kind)
         error.reference = true
         position
-      when '42883', '42725', '42809' then position unless %i[column literal param].include?(kind)
+      # ANY over what is no array has no place in error-fields.md §10.2.
+      when '42883', '42725', '42809' then position unless %i[column literal param].include?(kind) || kind == :quantified && error.sqlstate == '42809'
       when '42704' then SourcePosition.part(node, :type)
       when '42846' then kind == :cast ? position : mismatched_location(node, columns)
       when '42804' then type_error_location(node, columns, position)

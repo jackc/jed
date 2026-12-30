@@ -43,6 +43,7 @@ module JedNative
       bound = nil
       slots.each_with_index do |slot, index|
         next if bound || open.include?(index) || !slot.start_with?('any') || %w[null unknown].include?(types[index])
+        return {} unless slot_matches?(slot, types[index])
         bound = slot.end_with?('array') ? types[index].delete_suffix('[]') : types[index]
       end
       bound ||= 'text' if slots.any? { |slot| slot.start_with?('anycompatible') }

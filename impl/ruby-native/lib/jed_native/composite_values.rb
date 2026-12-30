@@ -161,7 +161,13 @@ module JedNative
       return if %w[unknown null].include?(source.type) || source.type == target
       if (fields = @types[target]) && source.kind == :row && !source.extra&.dig(:pruned_arm)
         raise Error.new('42846', 'record field count differs') unless fields.length == source.args.length
-        fields.zip(source.args).each { |column, child| validate_composite_assignment(child, column[:type], field: true) }
+        fields.zip(source.args).each_with_index do |(column, child), index|
+          validate_composite_assignment(child, column[:type], field: true)
+        rescue Error => error
+          # Which field of the constructor it was, from the outermost in.
+          error.subject = [index, *(error.subject if error.subject.is_a?(Array))] if error.sqlstate == '42846'
+          raise
+        end
         return
       end
       return if field && !@types[target] && context_assignable?(source, Types.normalize(target))
