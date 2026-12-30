@@ -423,7 +423,7 @@ module JedNative
         env = register_signatures(register_kernel_aggregates(register_context_functions(env)))
         env = register_wordset(register_band_gist(register_transition_aggregates(env)))
         env.register_function(name: 'ord_sum', args: %w[ord64 ord64], returns: 'ord64',
-                              component_id: COMPONENT_ID, cross_core: true, volatility: :immutable) do |a, b|
+                              component_id: component_of('ord_sum', %w[ord64 ord64]), cross_core: true, volatility: :immutable) do |a, b|
           HostValue.int('ord64', a.int + b.int)
         end
       end

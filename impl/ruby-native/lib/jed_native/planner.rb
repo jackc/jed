@@ -253,7 +253,8 @@ module JedNative
       sampled = sample.entries
       nonnull = sampled.count { |entry| entry[2] }
       groups = {}
-      sampled.select { |entry| entry[4] }.sort_by { |entry| [entry[4], entry[1]] }.each do |entry|
+      # Values with equal keys keep their order in the sample, and the first of them is the one stored.
+      sampled.select { |entry| entry[4] }.each_with_index.sort_by { |entry, place| [entry[4], place] }.each do |entry, _|
         if groups.key?(entry[4])
           groups[entry[4]][1] += 1
         else

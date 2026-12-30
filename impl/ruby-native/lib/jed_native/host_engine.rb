@@ -1693,20 +1693,25 @@ module JedNative
       result
     end
 
-    # [value] of a host column's constant default (a literal, or a literal cast to the column's type),
-    # or nil when the default is an expression.
+    # [value] of a host column's constant default (a bare literal, or the value one was read
+    # as from the file), or nil when the default is an expression.
     def host_constant_default(column)
-      node = column[:default]
-      return nil unless node.is_a?(Hash)
-      literal = node
-      literal = node[:expr] if node[:kind] == :cast && node[:expr].is_a?(Hash) &&
-                               Types.normalize(node[:type]).to_s.sub(/\(.*\)\z/, '') == column[:type].to_s
-      return nil unless literal[:kind] == :literal || literal[:kind] == :null
+      literal = column[:default]
+      return nil unless literal.is_a?(Hash) && literal[:kind] == :literal
       return [nil] if literal[:value].nil?
       return nil unless literal[:value].is_a?(String) || literal[:value].is_a?(HostValue)
-      value = literal[:value].is_a?(HostValue) ? literal[:value] : cast_value(literal[:value], column[:type], source_type: 'text')
-      # A typmod'd use keeps its default as text: typmod_apply runs at the store, not here.
-      return nil if host_column_typmod(column)
+      host = host_type(column[:type])
+      typmod = host_column_typmod(column)
+      # The typmod applies when the default is stored in a row, and the value need not fit the class a
+      # class rule gives the use, so that use keeps the expression (host-types.md §8).
+      return nil if typmod && host.class_rule
+      value = if literal[:value].is_a?(HostValue)
+                literal[:value]
+              elsif typmod && host.typmod_input
+                read_host_text(literal[:value], host, typmod, false)
+              else
+                cast_value(literal[:value], column[:type], source_type: 'text')
+              end
       [value]
     rescue Error
       nil
@@ -1767,8 +1772,8 @@ module JedNative
       result[:type_mod] = host[:typmod] ? { precision: nil, scale: nil, host: host[:typmod] } : nil
       # A class-rule column keys in the class of its use, as at CREATE TABLE (host_tag_typmod_columns),
       # before any key metadata is built from the imported columns.
-      if host[:typmod] && !type.end_with?('[]') && (registered = host_type(host[:name])) && registered.class_rule
-        result[:type] = HostTypmodName.new(host[:name], host[:typmod])
+      if host[:typmod] && (registered = host_type(host[:name])) && registered.class_rule
+        result[:type] = HostTypmodName.new(result[:type], host[:typmod])
       end
       # A constant default decoded from value-codec bytes is a literal of the host type, not its stand-in.
       default = result[:default]
@@ -1922,15 +1927,22 @@ module JedNative
     # A column of a host type with a class rule carries its typmod on its type name, so every key
     # encoding of the column (statistics, keys, bounds) takes the class of its use.
     def host_tag_typmod_columns
-      @tables.each_value do |table|
-        next unless table.is_a?(Hash) && table[:columns].is_a?(Array)
-        table[:columns].each do |column|
-          next if column.frozen? || column[:type].is_a?(HostTypmodName) || column[:type].to_s.end_with?('[]')
-          typmod = host_column_typmod(column)
-          next unless typmod && (host = host_type(column[:type])) && host.class_rule
-          column[:type] = HostTypmodName.new(column[:type], typmod)
-        end
+      @tables.each_value { |table| host_tag_columns(table) if table.is_a?(Hash) && table[:columns].is_a?(Array) }
+    end
+
+    def host_tag_columns(table)
+      table[:columns].each do |column|
+        next if column.frozen? || column[:type].is_a?(HostTypmodName)
+        typmod = host_column_typmod(column)
+        next unless typmod && (host = host_type(column[:type].to_s.delete_suffix('[]'))) && host.class_rule
+        column[:type] = HostTypmodName.new(column[:type], typmod)
       end
+    end
+
+    # Runs before ALTER TABLE checks constraints and builds indexes over a new or retyped column.
+    def validate_definition(table)
+      host_tag_columns(table) if host_registry.types.each_value.any?(&:class_rule)
+      super
     end
 
     # A host value in JSON is a string of its output (host-types.md §4).

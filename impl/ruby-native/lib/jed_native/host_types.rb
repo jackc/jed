@@ -314,6 +314,8 @@ module JedNative
       super(name)
       @typmod = typmod
     end
+
+    def element = HostTypmodName.new(self[0...-2], @typmod)
   end
 
   HostCast = Struct.new(:source, :target, :function, :context, :cost, keyword_init: true)

@@ -8,7 +8,7 @@ module JedNative
       def register_sets(env)
         sets = {}
         add = lambda do |name, args, result = '', **opts, &kernel|
-          sig = HostSetFunction.new(name, args: args, returns: result, component_id: COMPONENT_ID, **opts, &kernel)
+          sig = HostSetFunction.new(name, args: args, returns: result, component_id: component_of(name, args), **opts, &kernel)
           sets[name] = [sig].freeze
         end
         series = proc { |args, &emit| args.first.upto(args.last) { |n| emit.call([n]) } }

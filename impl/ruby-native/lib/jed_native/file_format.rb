@@ -147,7 +147,10 @@ module JedNative
 
     # An array (T[]) column type is the element type's string with a trailing "[]" (spec/design/array.md
     # §2 — structural, no catalog object). `array_elem("i32[]")` => "i32"; nil for a non-array type.
-    def array_elem(type) = type.is_a?(String) && type.end_with?("[]") ? (type.is_a?(HostStandIn) ? type.element : type[0...-2]) : nil
+    def array_elem(type)
+      return nil unless type.is_a?(String) && type.end_with?("[]")
+      type.is_a?(HostStandIn) || type.is_a?(HostTypmodName) ? type.element : type[0...-2]
+    end
 
     # The six built-in range types map to their element (subtype) string (spec/design/ranges.md §1 —
     # structural, no catalog object). `range_elem("i32range")` => "i32"; nil for a non-range type. The

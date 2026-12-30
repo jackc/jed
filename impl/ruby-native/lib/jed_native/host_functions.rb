@@ -420,9 +420,8 @@ module JedNative
         host_dependencies(expression)
       end
       (index[:elements] || []).each do |element|
-        type = element[:host_type]
-        next unless type
-        symbol = element[:op]
+        type, symbol = element.values_at(:host_type, :op)
+        next if !type || symbol == '='
         op = host_registry.operators_for(symbol).find { |entry| entry.left == type && entry.right == type }
         raise Error.new('42883', 'missing exclusion operator') unless op
         dependencies << op.function.dependency.merge(roles: [symbol])
@@ -573,14 +572,21 @@ module JedNative
     end
     def reindex(statement)
       reindex_targets(statement).each do |stored, indexes|
+        exclusions = stored[:constraints].select { |constraint| constraint[:kind] == :exclude }.to_h { |constraint| [constraint[:name], constraint] }
         replacements = indexes.to_h do |index|
-          dependencies = with_stored_bindings(index[:host_deps]) { index_host_dependencies(index, table_columns(stored)) }
+          # An exclusion's index also depends on the functions of the exclusion's operators.
+          source = exclusions.key?(index[:name]) ? index.merge(elements: exclusions[index[:name]][:elements]) : index
+          dependencies = with_stored_bindings(index[:host_deps]) { index_host_dependencies(source, table_columns(stored)) }
           # Updating the dependency list invalidates the secondary metadata.
           # Its next refresh must keep the freshly rebuilt tree, even when
           # every table row is still identical to the imported snapshot.
           [index[:name], index.except(:storage_tree_profile, :storage_gist_profile).merge(host_deps: dependencies)]
         end
-        @tables[stored[:name]] = stored.merge(indexes: stored[:indexes].map { |index| replacements[index[:name]] || index })
+        constraints = stored[:constraints].map do |constraint|
+          rebuilt = constraint[:kind] == :exclude && replacements[constraint[:name]]
+          rebuilt ? constraint.merge(host_deps: rebuilt[:host_deps]) : constraint
+        end
+        @tables[stored[:name]] = stored.merge(indexes: stored[:indexes].map { |index| replacements[index[:name]] || index }, constraints: constraints)
       end
       super
     end

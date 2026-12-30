@@ -437,7 +437,7 @@ module JedNative
     end
 
     def rewritten_expression(node, table, names)
-      text = yield(node[:kind] == :column ? SQLRender.identifier(node[:name]) : catalog_expression(node))
+      text = yield(node.is_a?(WrittenExpression) || node[:kind] != :column ? catalog_expression(node) : SQLRender.identifier(node[:name]))
       RelationFields.bind_table(DefinitionText.parse(text), table, names)
     end
 

@@ -340,7 +340,7 @@ module JedNative
         collation = statement[:collation]
       end
       domain = { name: name, base: base, base_mod: erased ? nil : modifier, type: type, type_mod: type_mod,
-                 collation: collation, explicit_collation: statement[:collation], not_null: nil, default: nil,
+                 collation: collation, stored_collation: collation, not_null: nil, default: nil,
                  checks: [] }
       names = []
       (statement[:constraint_order] || []).each_with_index do |(kind, given), _|
@@ -628,7 +628,7 @@ module JedNative
                  end
         { name: domain[:name], base: base, domain: true, not_null: domain[:not_null],
           default: domain[:default] && catalog_expression(domain[:default]),
-          collation: domain[:explicit_collation],
+          collation: domain[:stored_collation],
           checks: domain[:checks].sort_by { |check| check[:name].b }.map { |check| [check[:name], catalog_expression(check[:expr]), !!check[:not_valid], check[:host_deps]] },
           precision: typmod[:precision], scale: typmod[:scale], varchar_len: typmod[:varchar_len], temporal: typmod[:temporal] }
       end
@@ -639,7 +639,7 @@ module JedNative
         modifier = import_column({ name: '', type: entry[:base].delete_suffix('[]'), precision: entry[:precision], scale: entry[:scale],
                                    varchar_len: entry[:varchar_len], temporal: entry[:temporal] })[:type_mod]
         detail = "domain #{entry[:name].inspect}"
-        [entry[:name], { name: entry[:name], base: entry[:base], base_mod: modifier, explicit_collation: entry[:collation],
+        [entry[:name], { name: entry[:name], base: entry[:base], base_mod: modifier, stored_collation: entry[:collation],
                          not_null: entry[:not_null],
                          default: entry[:default] && parse_stored_expression(entry[:default], "default of #{detail}"),
                          checks: entry[:checks].map { |check_name, text, not_valid, deps| { name: check_name, host_deps: deps, expr: parse_stored_expression(text, "check constraint #{check_name.inspect} of #{detail}"), not_valid: not_valid } } }]
@@ -656,10 +656,10 @@ module JedNative
           inner = resolve.(base_name, seen + [name])
           record[:type] = element ? "#{inner[:type]}[]" : inner[:type]
           record[:type_mod] = inner[:type_mod]
-          record[:collation] = record[:explicit_collation] || (element ? nil : inner[:collation])
+          record[:collation] = record[:stored_collation] || (element ? nil : inner[:collation])
         else
           record[:type], record[:type_mod] = base, record[:base_mod]
-          record[:collation] = record[:explicit_collation]
+          record[:collation] = record[:stored_collation]
         end
         record
       end

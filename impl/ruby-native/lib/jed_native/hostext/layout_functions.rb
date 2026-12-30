@@ -8,7 +8,7 @@ module JedNative
       def register_context_functions(env)
         add = lambda do |name, args, result, **opts, &kernel|
           env = env.register_function(name: name, args: args, returns: result, volatility: :immutable,
-                                      component_id: COMPONENT_ID, cross_core: true, **opts, &kernel)
+                                      component_id: component_of(name, args), cross_core: true, **opts, &kernel)
         end
         add.call('ord_or_zero', %w[ord64], 'ord64', strict: false) { |v| v || HostValue.int('ord64', 0) }
         add.call('ctx_burn', %w[i64], 'i64', context: true) do |ctx, n|

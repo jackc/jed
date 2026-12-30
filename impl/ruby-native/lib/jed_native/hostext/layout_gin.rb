@@ -14,7 +14,7 @@ module JedNative
         operators.each do |symbol, name|
           env = env.register_function(name: name, args: %w[wordset wordset], returns: 'boolean',
             volatility: symbol == '&%' ? :volatile : :immutable, strict: symbol != '&#',
-            component_id: COMPONENT_ID, cross_core: true) do |left, right|
+            component_id: component_of(name, %w[wordset wordset]), cross_core: true) do |left, right|
             next true if !left || !right
             a, b = words.call(left.body), words.call(right.body)
             symbol == '@>' ? (b - a).empty? : a.intersect?(b)
@@ -25,7 +25,7 @@ module JedNative
         terms = ->(array) { array.compact.map(&:b).reject(&:empty?) }
         routine = lambda do |name, args, returns, &kernel|
           env = env.register_function(name: name, args: args, returns: returns, volatility: :immutable,
-                                      component_id: COMPONENT_ID, cross_core: true, &kernel)
+                                      component_id: component_of(name, args), cross_core: true, &kernel)
         end
         routine.call('wordset_any', %w[wordset text[]], 'boolean') { |set, array| words.call(set.body).intersect?(terms.call(array)) }
         routine.call('wordset_any_rev', %w[text[] wordset], 'boolean') { |array, set| words.call(set.body).intersect?(terms.call(array)) }

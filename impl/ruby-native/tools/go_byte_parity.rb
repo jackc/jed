@@ -6,7 +6,11 @@
 # page up to the newest meta's page count (physical preallocation past it is slack). Every commit's tree edits, deferral,
 # catalog-tree puts, migration and reclamation must leave byte-identical files (CLAUDE.md §8).
 # synchronous = off is left out: its time-based flush (validated-cow.md §4.1) batches by wall clock.
-# Needs the Go actor: `mise run ruby-native:process:build`. usage: go_byte_parity.rb [scenario...]
+# Needs the Go actor: `mise run ruby-native:process:build`.
+# usage: go_byte_parity.rb [scenario...] | go_byte_parity.rb corpus [path-substring...]
+# `corpus` runs the statements of the conformance files instead, each in a session of its own, and
+# compares each one's SQLSTATE and the file it leaves. It leaves out files that load a host extension,
+# time zones or collations.
 require 'digest'
 require 'open3'
 require 'tmpdir'
@@ -17,7 +21,7 @@ RUBY = [RbConfig.ruby, File.join(ROOT, 'impl/ruby-native/bin/process_actor.rb')]
 PAGE = 8192
 
 # The digest of each live page after each statement.
-def run_actor(command, path, statements, extra)
+def run_actor(command, path, statements, extra, errors: false)
   images = []
   Open3.popen3(*command, 'create', path, '5000', *extra) do |stdin, stdout, stderr, wait|
     line = stdout.gets
@@ -26,12 +30,12 @@ def run_actor(command, path, statements, extra)
     statements.each do |sql|
       stdin.puts "EXEC\t#{sql.unpack1('H*')}"
       reply = stdout.gets
-      if reply&.start_with?('OK')
-        images << live_pages(path)
+      parts = reply.to_s.chomp.split("\t")
+      if parts[0] == 'OK' || errors && parts[1]
+        images << (errors ? [parts[0] == 'OK' ? '' : parts[1], *live_pages(path)] : live_pages(path))
         next
       end
 
-      parts = reply.to_s.chomp.split("\t")
       raise "#{File.basename(command.last)}: #{sql[0, 80]}: #{parts[1]} #{[parts[2].to_s].pack('H*')}"
     end
     stdin.puts 'CLOSE'
@@ -54,9 +58,7 @@ def newest_page_count(image)
 end
 
 # Histories that exercise format v56's catalog tree (multi-level catalogs, state-entry puts, drops,
-# the migration page) beside v53 deferral and v54 leaf regions. A statement that
-# changes nothing a page holds (setval to the current value) is left out: the Ruby engine commits
-# only when its exported state changed, where the supported cores commit every write statement.
+# the migration page) beside v53 deferral and v54 leaf regions.
 SCENARIOS = {
   'many_tables' => lambda {
     s = (0...150).map { |i| format('CREATE TABLE t%03d (id i32 PRIMARY KEY, a text, c%03d i64)', i, i) }
@@ -174,17 +176,36 @@ SCENARIOS = {
   }
 }.freeze
 
+# The statements of each conformance file that uses no loaded environment.
+def corpus_scenarios(substrings)
+  root = File.join(ROOT, 'spec/conformance/suites')
+  Dir[File.join(root, '**/*.test')].sort.filter_map do |path|
+    name = path.delete_prefix("#{root}/")
+    text = File.read(path)
+    next if text.match?(/^#\s*(load-|fixture|attach|seed)/) || !(substrings.empty? || substrings.any? { |part| name.include?(part) })
+    statements = text.split(/\n{2,}/).filter_map do |record|
+      lines = record.lines.map(&:chomp).reject { |line| line.start_with?('#') }.drop_while { |line| !line.start_with?('statement ', 'query ') }
+      sql = lines.drop(1).take_while { |line| line != '----' }.join("\n")
+      sql unless sql.empty? || sql.match?(/\$\d/) || sql.match?(/\A\s*(select|with|explain|values|table)\b/i) && !sql.match?(/\b(nextval|setval|into|insert|update|delete|merge)\b/i)
+    end
+    [name, -> { statements }] unless statements.empty?
+  end.to_h
+end
+
 abort "no Go actor at #{GO.first}; run mise run ruby-native:process:build" unless File.executable?(GO.first)
 failed = false
-(ARGV.empty? ? SCENARIOS.keys : ARGV).each do |name|
+corpus = ARGV.first == 'corpus'
+scenarios = corpus ? corpus_scenarios(ARGV.drop(1)) : SCENARIOS
+(corpus || ARGV.empty? ? scenarios.keys : ARGV).each do |name|
   Dir.mktmpdir('ruby-native-go-parity') do |dir|
-    statements = SCENARIOS.fetch(name).call
-    go = run_actor(GO, File.join(dir, 'go.jed'), statements, [])
-    ruby = run_actor(RUBY, File.join(dir, 'ruby.jed'), statements, [])
+    statements = scenarios.fetch(name).call
+    go = run_actor(GO, File.join(dir, 'go.jed'), statements, [], errors: corpus)
+    ruby = run_actor(RUBY, File.join(dir, 'ruby.jed'), statements, [], errors: corpus)
     if (at = go.each_index.find { |index| go[index] != ruby[index] })
       failed = true
       pages = (0...[go[at].length, ruby[at].length].max).reject { |page| go[at][page] == ruby[at][page] }
-      puts "#{name}: after statement #{at + 1} pages #{pages.first(20).inspect} differ: #{statements[at][0, 160]}"
+      what = corpus && go[at][0] != ruby[at]&.first ? "the outcomes #{go[at][0].inspect} and #{ruby[at]&.first.inspect}" : "pages #{pages.map { |page| corpus ? page - 1 : page }.first(20).inspect}"
+      puts "#{name}: after statement #{at + 1} #{what} differ: #{statements[at][0, 160]}"
     else
       puts "#{name}: identical after each of #{statements.length} statements, up to #{go.map(&:length).max} pages"
     end

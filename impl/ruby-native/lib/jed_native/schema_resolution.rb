@@ -153,8 +153,8 @@ module JedNative
               if element[:op] != '='
                 op = host_registry.operators_for(element[:op]).find { |entry| entry.left == type && entry.right == type }
                 raise Error.new('42809', 'exclusion operator must commute with itself') unless op && op.commutator == element[:op]
-                element[:host_type] = type
               end
+              element[:host_type] = type
               next
             end
             # A non-range's && has no opclass (42704); an operator other than && and = is 0A000.

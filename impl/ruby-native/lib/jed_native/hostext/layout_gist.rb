@@ -7,7 +7,7 @@ module JedNative
 
       def register_band_gist(env)
         add = lambda do |name, args, result = 'boolean', **opts, &kernel|
-          env = env.register_function(name: name, args: args, returns: result, component_id: COMPONENT_ID,
+          env = env.register_function(name: name, args: args, returns: result, component_id: component_of(name, args),
             cross_core: true, volatility: opts.delete(:volatility) || :immutable, **opts, &kernel)
         end
         add.call('band_or_null', %w[band64 i64], strict: false) { |v, q| !v || !q || v.int.div(10) == q }

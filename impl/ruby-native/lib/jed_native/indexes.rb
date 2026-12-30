@@ -303,7 +303,7 @@ module JedNative
                 if empty_item && elements.empty?
                   [GIN_EMPTY_ITEM]
                 else
-                  elements.compact.map { |element| GIN_NORM_KEY + codec.gin_element_term(type[0...-2], element) }.uniq.sort
+                  elements.compact.map { |element| GIN_NORM_KEY + codec.gin_element_term(codec.array_elem(type), element) }.uniq.sort
                 end
               end
       prefix = metadata[:columns].length > 1 ? [key_position].pack('C') : ''.b

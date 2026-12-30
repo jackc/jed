@@ -8,7 +8,7 @@ module JedNative
       def register_windows(env)
         windows = {}
         add = lambda do |name, args = [], result = 'i64', **opts, &kernel|
-          sig = HostWindowFunction.new(name, args: args, returns: result, component_id: COMPONENT_ID, **opts, &kernel)
+          sig = HostWindowFunction.new(name, args: args, returns: result, component_id: component_of(name, args), **opts, &kernel)
           windows[name] = [sig].freeze
         end
         add.call('win_row_number') { |w| w.position + 1 }
