@@ -550,6 +550,11 @@ module JedNative
             raise Error.new('42702', "ambiguous column #{node[:name]}")
           end
         end
+        # A relation hides one of the same name outside, with the columns only that one has.
+        if node[:table] && matches.first&.dig(:binding_external)
+          depth = scope.filter_map { |column| column[:binding_scope] || @scope_depth if column[:table] == node[:table] }.max
+          matches = [] if (matches.first[:binding_scope] || @scope_depth) < depth
+        end
         if matches.empty? && @validate_names
           named = node[:table] ? scope.select { |column| column[:table] == node[:table] } : []
           outside = node[:table] if !named.empty? && named.all? { |column| column[:binding_external] }

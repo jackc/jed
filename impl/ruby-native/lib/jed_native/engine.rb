@@ -860,13 +860,19 @@ module JedNative
         matches = columns.each_index.select { |i| columns[i][:name] == node[:name] && (node[:table] ? columns[i][:table] == node[:table] : !columns[i][:qualified_only]) }
         raise Error.new(node[:table] == 'excluded' ? '42P09' : '42702', "ambiguous column #{node[:name]}") if matches.length > 1
         if matches.empty?
+          # A relation hides one of the same name outside, with the columns only that one has.
+          labeled = ->(scope) { node[:table] && scope.any? { |column| column[:table] == node[:table] } }
+          found = labeled.call(columns)
           @outer.reverse_each.with_index do |outer, depth|
+            break if found
+
             positions = outer[0].each_index.select { |index| outer[0][index][:name] == node[:name] && (node[:table] ? outer[0][index][:table] == node[:table] : !outer[0][index][:qualified_only]) }
             raise Error.new('42702', "ambiguous column #{node[:name]}") if positions.length > 1
             i = positions.first
             return Expression.new(kind: :outer, type: outer[0][i][:type], value: [depth, i]) if i
+            found = labeled.call(outer[0])
           end
-          code = node[:table] && !columns.any? { |c| c[:table] == node[:table] } ? '42P01' : '42703'
+          code = node[:table] && !found ? '42P01' : '42703'
           raise Error.new(code, "unknown column #{node[:name]}")
         end
         i = matches.first

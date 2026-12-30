@@ -228,3 +228,10 @@ SELECT s1.id, (SELECT s2.v FROM s2 WHERE s2.v = s1.k) FROM s1 WHERE s1.id = 1
 # front at plan time.
 statement error 21000
 SELECT s1.id, (SELECT s2.v FROM s2 WHERE s2.v = s1.k) FROM s1 ORDER BY s1.id
+
+# An inner relation hides an outer one of the same name, and with it the columns that only the outer one has.
+statement error 42703
+SELECT x.id FROM s1 x WHERE EXISTS (SELECT 1 FROM t2 x WHERE x.k = 100)
+
+statement error 42703
+SELECT x.id FROM s1 x WHERE x.id IN (SELECT x.id FROM t2 x ORDER BY x.k)
