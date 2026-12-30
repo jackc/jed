@@ -76,6 +76,7 @@ module JedNative
           value = resolve(expression, [])
           type = columns[index][:type]
           next values_literal(statement, index, value, type) if Types.untyped_string?(expression) && type != 'text'
+          next @engine.send(:host_unify_conversion, value, type) if value.type != type && @engine.send(:host_involved?, value.type)
           type.to_s.end_with?('[]') ? @engine.send(:convert_to_common, value, type) : value
         end
       end

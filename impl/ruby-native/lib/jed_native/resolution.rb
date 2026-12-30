@@ -323,6 +323,8 @@ module JedNative
         source == 'jsonb' && (target == 'boolean' || NUMERIC_CAST_TYPES.include?(target))
     end
 
+    def validate_row_field(left, right) = validate_comparison(left, right)
+
     def validate_comparison(left, right)
       ensure_comparable_type(left.type)
       ensure_comparable_type(right.type)
@@ -337,7 +339,7 @@ module JedNative
             end
             enum_adapt_literals([a], b.type) if a.kind == :literal && a.extra&.dig(:untyped)
             enum_adapt_literals([b], a.type) if b.kind == :literal && b.extra&.dig(:untyped)
-            validate_comparison(a, b)
+            validate_row_field(a, b)
           end
         end
       else

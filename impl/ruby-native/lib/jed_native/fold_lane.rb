@@ -67,7 +67,7 @@ module JedNative
       when :query_value then !node.extra[:correlated] && node.extra[:native_subplan] && !stateful_query?(node.value)
       when :query_membership
         data = node.extra
-        !data[:correlated] && !data[:quantified] && !data[:row_value] && !stateful_query?(node.value) &&
+        !data[:correlated] && !data[:quantified] && !data[:row_value] && !data[:member_cast] && !stateful_query?(node.value) &&
           !point_source_types?(args[0].type, data[:field_types][0])
       when :literal
         DISCARD_SAFE_TYPES.include?(node.type) || node.value.is_a?(ArrayValue) || node.value.is_a?(EnumValue) || !host_type(node.type).nil?

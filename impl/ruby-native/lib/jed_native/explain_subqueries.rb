@@ -22,7 +22,7 @@ module JedNative
       expected = row_fields ? row_fields.length : 1
       raise Error.new('42601', 'subquery column count does not match its operand') if kind != :exists && metadata[:columns].length != expected
       row_fields&.zip(metadata[:columns])&.each do |left, right|
-        validate_comparison(left, compared_element(:source, right[:type], right[:record_fields]))
+        validate_row_field(left, compared_element(:source, right[:type], right[:record_fields]))
       end
       type = row_fields ? 'record' : kind == :exists ? 'boolean' : metadata[:columns].first[:type]
       type = 'text' if type == 'unknown' && kind == :array_query
@@ -47,17 +47,18 @@ module JedNative
       fields = row_value ? left.args : [left]
       raise Error.new('42601', 'subquery column count does not match its operand') unless fields.length == metadata[:columns].length
       begin
-        fields.zip(metadata[:columns]).each { |field, column| validate_comparison(field, compared_element(:source, column[:type], column[:record_fields])) }
+        fields.zip(metadata[:columns]).each { |field, column| send(row_value ? :validate_row_field : :validate_comparison, field, compared_element(:source, column[:type], column[:record_fields])) }
       rescue Error => error
         raise Error.new('42883', 'quantified comparison has incompatible operands') if quantified && error.sqlstate == '42804'
         raise
       end
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
+      member_cast = membership_cast(fields, metadata[:columns], row_value)
       left = membership_operand(left, metadata[:columns].first[:type]) unless row_value
       Expression.new(kind: :query_membership, type: 'boolean', value: query, args: [left],
                      extra: { scope: columns, correlated: reads_enclosing_row?(body, metadata), rows: nil, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
                               quantified: quantified, quantifier: quantified ? node[:quantifier] : 'any',
-                              op: quantified ? node[:op] : '=', negated: node[:negated], element_type: metadata[:columns].first[:type],
+                              op: quantified ? node[:op] : '=', negated: node[:negated], member_cast: member_cast, element_type: metadata[:columns].first[:type],
                               native_subplan: body, subquery_origin: true })
     end
 

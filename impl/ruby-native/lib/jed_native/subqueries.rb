@@ -96,10 +96,12 @@ module JedNative
           query_relation = correlated(data[:scope], row) { nested_execution { correlated_query(expression) } }
           left = evaluate(operand, row, group)
           choices = float_members(query_relation.rows, data[:field_types], types)
+          choices = cast_members(choices, data[:member_cast]) if data[:member_cast]
         else
           # An uncorrelated source runs on first use, before the node is paid for.
           choices = data[:rows] || hoisted_query(expression.value, data[:native_subplan]).rows
           choices = hoisted_members(choices, data[:field_types], types)
+          choices = ((@cast_members ||= {}.compare_by_identity)[choices] ||= {})[data[:member_cast]] ||= cast_members(choices, data[:member_cast]) if data[:member_cast]
           charge
           left = evaluate(operand, row, group)
         end
@@ -149,6 +151,10 @@ module JedNative
       members[key] ||= float_members(rows, types, others)
     end
 
+    # The implicit cast the subquery's values take to meet the operand, nil
+    # when they need none (host-types.md §5.2).
+    def membership_cast(_fields, _columns, _row_value) = nil
+
     def composite_nodes(value) = 1 + value.sum { |field| field.is_a?(CompositeValue) ? composite_nodes(field) : 0 }
 
     def compile_query_expression(node, columns, row_fields: nil)
@@ -160,7 +166,7 @@ module JedNative
         raise Error.new('42601', 'subquery column count does not match its operand')
       end
       if row_fields
-        row_fields.zip(metadata[:columns]).each { |left, right| validate_comparison(left, compared_element(:source, right[:type], right[:record_fields])) }
+        row_fields.zip(metadata[:columns]).each { |left, right| validate_row_field(left, compared_element(:source, right[:type], right[:record_fields])) }
       end
       type = if row_fields then 'record'
              elsif kind == :exists then 'boolean'
@@ -247,7 +253,7 @@ module JedNative
         raise Error.new('42601', 'subquery column count does not match its operand')
       end
       begin
-        fields.zip(metadata[:columns]).each { |field, column| validate_comparison(field, compared_element(:source, column[:type], column[:record_fields])) }
+        fields.zip(metadata[:columns]).each { |field, column| send(row_value ? :validate_row_field : :validate_comparison, field, compared_element(:source, column[:type], column[:record_fields])) }
       rescue Error => error
         raise Error.new('42883', 'quantified comparison has incompatible operands') if quantified && error.sqlstate == '42804'
         raise
@@ -255,12 +261,13 @@ module JedNative
       # Uncorrelated sources run on first use unless key-bound (compile_filter).
       deferred = !metadata[:correlated]
       rows = nil
+      member_cast = membership_cast(fields, metadata[:columns], row_value)
       left = membership_operand(left, metadata[:columns].first[:type]) unless row_value
       Expression.new(kind: :query_membership, type: 'boolean', value: query, args: [left],
                      extra: { scope: columns, correlated: metadata[:correlated], rows: rows, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
                               native_unfolded: deferred, element_type: metadata[:columns].first[:type],
                               quantified: quantified, quantifier: quantified ? node[:quantifier] : 'any',
-                              op: quantified ? node[:op] : '=', negated: node[:negated] })
+                              op: quantified ? node[:op] : '=', negated: node[:negated], member_cast: member_cast })
     end
 
     # An integer or decimal compared with float rows is cast once, before them.

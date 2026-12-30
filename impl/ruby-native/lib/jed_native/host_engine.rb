@@ -716,12 +716,12 @@ module JedNative
           return nil if value.nil?
           return bind_host_result(function, function.call_one(value))
         end
+        # An element-wise array cast is a cast node (one operator_eval) calling the function per
+        # present element (host-types.md §5.2); an implicit unifying conversion charges only the calls.
+        charge_checked if expression.extra[:node]
         value = evaluate(expression.args[0], row, group)
         return nil if value.nil?
         if expression.extra[:array]
-          # An element-wise array cast is a cast node (one operator_eval) calling the function per
-          # present element (host-types.md §5.2); an implicit unifying conversion charges only the calls.
-          charge_checked if expression.extra[:node]
           return ArrayValue.new(value.map { |element| element.nil? ? nil : host_cast_call(function, element) },
                                 element_type: expression.type.delete_suffix('[]'), dimensions: value.dimensions, lower_bounds: value.lower_bounds)
         end
@@ -1416,7 +1416,7 @@ module JedNative
       element = right.type.to_s[0...-2]
       return nil if element == left.type || !(host_involved?(element) || host_involved?(left.type))
       if (cast = registered_cast(element, left.type)) && cast.context == :implicit
-        right = host_unify_conversion(right, "#{left.type}[]")
+        right = host_cast_expression(cast, right, "#{left.type}[]", true, node)
       elsif (cast = registered_cast(left.type, element)) && cast.context == :implicit
         left = host_unify_conversion(left, element)
       elsif host_type?(element) && string_constant?(left)
@@ -1663,6 +1663,34 @@ module JedNative
       super
     end
     public :ensure_comparable_type
+
+    # A row's fields take no implicit cast (host-types.md §5.2).
+    def validate_row_field(left, right)
+      lt, rt = left.type.to_s, right.type.to_s
+      if lt != rt && !%w[unknown null].intersect?([lt, rt]) && (host_type?(lt) || host_type?(rt))
+        raise Error.new('42883', "operator does not exist: #{lt} = #{rt}")
+      end
+      super
+    end
+
+    def membership_cast(fields, columns, row_value)
+      return super if row_value
+
+      field, column = fields.first, columns.first
+      return super if field.type == column[:type] || !host_involved?(field.type) && !host_involved?(column[:type])
+      cast = registered_cast(column[:type], field.type)
+      cast if cast&.context == :implicit
+    end
+
+    # Every value converts before one is compared, and the calls are paid for
+    # together (host-types.md §5.2).
+    def cast_members(rows, cast)
+      function = cast.function
+      converted = rows.map { |row| row.first.nil? ? row : [bind_host_result(function, function.call_one(row.first))] }
+      count = rows.count { |row| !row.first.nil? }
+      charge_checked(function.cost * count) if count.positive? && !function.self_charged?
+      converted
+    end
 
     def wrap_host_cast_in_place(expression, cast, target)
       return if %i[element source].include?(expression.kind)
