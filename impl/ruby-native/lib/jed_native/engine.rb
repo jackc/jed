@@ -637,12 +637,13 @@ module JedNative
     # A cast of a value to its own type is the value itself for these types; the
     # others keep the node, and its cost (builtin-registration.md §7).
     def bare_identity_cast?(operand)
-      return %w[time timestamptz].include?(operand.type) if operand.kind == :literal
+      return %w[time timestamptz].include?(operand.type) || user_value_type?(operand.type) if operand.kind == :literal
       return false if operand.kind == :param
       bare_identity_type?(operand.type)
     end
 
-    def bare_identity_type?(type) = BARE_IDENTITY_TYPES.include?(type) || @types.key?(type) || !!@enums&.key?(type)
+    def bare_identity_type?(type) = BARE_IDENTITY_TYPES.include?(type) || user_value_type?(type)
+    def user_value_type?(type) = @types.key?(type) || !!@enums&.key?(type)
 
     def expression_name(node)
       case node[:kind]
