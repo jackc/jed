@@ -5,7 +5,7 @@
 # Rows and costs are pinned in any_array_point_lookup.test. The plans are jed-owned, so this file is
 # cross-core checked, not oracle-checked.
 # Format + `requires`: ../../../design/conformance.md.
-# requires: query.constant_folding, harness.params, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.logical_connectives, query.explain, func.array_quantified, types.array, cast.array, types.i32, types.i64, types.decimal, types.f64, types.f32, maintenance.analyze, dml.insert_select, query.set_returning, expr.case, cast.explicit
+# requires: query.constant_folding, harness.params, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.set_returning, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.logical_connectives, query.explain, func.array_quantified, types.array, cast.array, types.i32, types.i64, types.decimal, types.f64, types.f32, maintenance.analyze, dml.insert_select, query.set_returning, expr.case, cast.explicit
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32)
@@ -351,3 +351,19 @@ Scan big
 Full scan; touched=1
 3
 4
+
+# The largest key is a point like any other, though no key comes after it: two fetches are estimated.
+statement ok
+CREATE TABLE edge (id i32 PRIMARY KEY, x text)
+
+statement ok
+INSERT INTO edge SELECT g, 'row ' || g FROM generate_series(1, 2000) g(g)
+
+query ITTII nosort
+EXPLAIN SELECT x FROM edge WHERE id IN (2147483647, 7)
+----
+0
+Scan edge
+PK interval set: id; intervals=2; touched=2
+2
+70

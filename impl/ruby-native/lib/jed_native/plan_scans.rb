@@ -69,7 +69,7 @@ module JedNative
       return full_scan_pages(stored) unless stored[:native_primary_metadata]
       lower, upper = range.lower, range.upper
       units = primary_page_count(stored, lower, upper)
-      units += primary_point_fetch(stored, point: true) if range.point?
+      units += primary_point_fetch(stored) if range.point?
       return units + stored[:rows].range_units(lower, upper, columns).sum if stored[:rows].is_a?(PagedRows)
       return units if stored[:native_primary_metadata][:scan_units].empty?
       rows = storage_scan_entries(stored, lower: lower, upper: upper).lazy.map(&:last) if lower || upper

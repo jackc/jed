@@ -111,7 +111,7 @@ module JedNative
       bits = Types::INTEGER_BITS.fetch(stored[:columns][stored[:native_primary_ordinal]][:type])
       PointRead.new(expression: right, index: stored[:native_primary_index],
         minimum: -(1 << (bits - 1)), maximum: (1 << (bits - 1)) - 1,
-        pages: stored[:rows].empty? ? 0 : (stored.dig(:native_primary_metadata, :height) || 1) + primary_point_fetch(stored, point: true))
+        pages: stored[:rows].empty? ? 0 : (stored.dig(:native_primary_metadata, :height) || 1) + primary_point_fetch(stored))
     end
   end
   Engine.prepend(PointCursorPlanning)

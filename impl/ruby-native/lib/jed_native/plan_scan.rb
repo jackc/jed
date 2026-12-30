@@ -177,8 +177,8 @@ module JedNative
       end
       return 0 unless access.kind == :primary_interval
 
-      intervals = readable_intervals(access, table)
-      return intervals.count { |lower, upper| whole_key_point?(table, lower, upper) } if intervals
+      # The ranges the scan will read tell a point apart, also at the largest key, which has none after it.
+      return @engine.primary_ranges(table.stored, access).count(&:point?) if readable_intervals(access, table)
 
       if access.key_count == 1
         member = access.members.first
@@ -190,10 +190,6 @@ module JedNative
       return 0 unless consumed == access.key_count && access.members.all?(&:point)
 
       product
-    end
-
-    def whole_key_point?(table, lower, upper)
-      lower && upper && upper == @engine.send(:prefix_successor, lower) && @engine.send(:primary_whole_key?, table.stored, lower)
     end
 
     # The key intervals of a set whose every source is known, or nil.
