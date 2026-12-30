@@ -325,15 +325,7 @@ module JedNative
     end
 
     def generation_assignable?(expression, target)
-      source = expression.type
-      return true if source == target || %w[null unknown].include?(source)
-      return true if expression.kind == :literal && expression.extra.is_a?(Hash) && expression.extra[:untyped]
-      numeric = %w[i16 i32 i64 decimal f32 f64]
-      return true if numeric.include?(source) && numeric.include?(target)
-      return true if %w[text bpchar].include?(source) && %w[text bpchar].include?(target)
-      return true if source.end_with?('[]') && target.end_with?('[]')
-      return true if source == 'record' && @types.key?(target)
-      source == 'jsonb' && target == 'json'
+      expression.type == 'null' || context_assignable?(expression, Types.normalize(target))
     end
 
     def validate_generated_foreign_keys(columns, constraints, inline)

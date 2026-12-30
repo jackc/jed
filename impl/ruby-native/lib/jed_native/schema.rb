@@ -95,6 +95,7 @@ module JedNative
             identity = column[:identity]
             column[:type] = Types.normalize(serial || column[:type])
             validate_column_type(column)
+            validate_column_collation(column) if column[:collation]
             if serial || identity
               options = identity ? identity[:options] : {}
               name = create_owned_sequence(t, column, t[:columns].length, options, reserved: [column[:unique_name]].compact)
@@ -156,9 +157,6 @@ module JedNative
               scan.call
             end
             constraint = action[:constraint].dup
-            raise Error.new('42710', 'duplicate constraint') if constraint[:name] && t[:constraints].any? { |c| c[:name] == constraint[:name] }
-            own_removed = original[:constraints].any? { |item| item[:name] == constraint[:name] } && t[:constraints].none? { |item| item[:name] == constraint[:name] }
-            raise Error.new('42P07', 'relation already exists') if %i[unique exclude].include?(constraint[:kind]) && constraint[:name] && relation_exists?(constraint[:name]) && !own_removed
             raise Error.new('42P16', 'multiple primary keys') if constraint[:kind] == :primary_key && t[:constraints].any? { |c| c[:kind] == :primary_key }
             (constraint[:columns] || []).each do |name|
               column = t[:columns].find { |item| item[:name] == name }
@@ -177,6 +175,9 @@ module JedNative
                 raise Error.new('42704', 'no exclusion operator class') if element[:op] == '=' && Types::RANGES.key?(type)
               end
             end
+            compile(constraint[:expr], table_columns(t)) if constraint[:kind] == :check
+            resolve_foreign_key(t, constraint) if constraint[:kind] == :foreign_key
+            reject_constraint_name(original, t, constraint) if constraint[:name]
             t[:constraints] << constraint
             name_schema_constraints(t)
           when :drop_constraint, :drop_primary_key
@@ -450,6 +451,17 @@ module JedNative
     def rewritten_expression(node, table, names)
       text = yield(node.is_a?(WrittenExpression) || node[:kind] != :column ? catalog_expression(node) : SQLRender.identifier(node[:name]))
       RelationFields.bind_table(DefinitionText.parse(text), table, names)
+    end
+
+    # A key's constraint is named by its index. A primary key has no name (alter.md §3.4).
+    def reject_constraint_name(original, table, constraint)
+      name = constraint[:name]
+      named = ->(definition) { definition[:constraints].any? { |item| item[:kind] != :primary_key && item[:name] == name } }
+      if %i[unique exclude].include?(constraint[:kind]) && relation_exists?(name)
+        removed = named.call(original) && !named.call(table)
+        raise Error.new('42P07', "relation already exists: #{name}") unless removed
+      end
+      raise Error.new('42710', "constraint \"#{name}\" for relation \"#{table[:name]}\" already exists") if named.call(table)
     end
 
     def name_schema_constraints(table)

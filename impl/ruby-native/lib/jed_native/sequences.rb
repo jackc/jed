@@ -46,7 +46,6 @@ module JedNative
     end
 
     def sequence_definition(options, old = nil)
-      raise Error.new('0A000', 'sequence ownership options are not supported') if options.key?(:owned_by)
       type = Types.normalize(options[:type] || 'i64')
       bits = Types::INTEGER_BITS[type]
       raise Error.new('22023', 'sequence type must be an integer') unless bits

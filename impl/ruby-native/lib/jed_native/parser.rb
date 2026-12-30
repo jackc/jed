@@ -1679,7 +1679,7 @@ module JedNative
         else
           expect('(')
           separated do
-            if table_constraint_start?
+            if table_constraint_start? && !(at?('constraint') && at?('primary', 2))
               result[:constraints] << table_constraint
             else
               result[:columns] << column_definition
@@ -1768,7 +1768,14 @@ module JedNative
       column = placed({ name: name, type: type, type_mod: modifier, nullable: true, primary_key: false,
                         unique: false, checks: [] }, column_type)
       loop do
-        constraint_name = accept('constraint') ? identifier : nil
+        if at?('constraint')
+          # Only these constraints take a name (grammar.ebnf column_constraint).
+          break unless %w[check unique references].any? { |word| at?(word, 2) }
+          advance
+          constraint_name = identifier
+        else
+          constraint_name = nil
+        end
         if accept('primary')
           expect('key')
           column[:primary_key] = true
@@ -1776,8 +1783,6 @@ module JedNative
         elsif accept('not')
           expect('null')
           column[:nullable] = false
-        elsif accept('null')
-          column[:nullable] = true
         elsif accept('default')
           generation_conflict(column, 'both default and generation expression') if column[:generated]
           semantic('42601', 'multiple defaults or identity clauses') if column[:default] || column[:identity] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
@@ -1801,7 +1806,6 @@ module JedNative
           semantic('42601', 'multiple defaults or identity clauses') if column[:identity] || column[:default] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
           column[:identity] = identity_definition
         else
-          syntax('expected column constraint') if constraint_name
           break
         end
       end
@@ -1957,10 +1961,12 @@ module JedNative
         include: include_columns, where: where }
     end
 
-    def sequence_options
+    # RESTART belongs to the ALTER forms only (sequences.md §15).
+    def sequence_options(restart: false)
       options = {}
       loop do
-        key = { 'as' => :type, 'owned' => :owned_by, 'sequence' => :name }[current.value]
+        break if at?('restart') && !restart
+        key = { 'as' => :type, 'sequence' => :name }[current.value]
         key ||= token(1).value.to_sym if at?('no') && token(1).value
         key ||= current.value.to_sym if %w[increment minvalue maxvalue start restart cache cycle].include?(current.value)
         syntax('duplicate sequence option') if key && options.key?(key)
@@ -1987,15 +1993,6 @@ module JedNative
           key = identifier
           reject('42601', 'expected MINVALUE, MAXVALUE or CYCLE') unless %w[minvalue maxvalue cycle].include?(key)
           options[key.to_sym] = key == 'cycle' ? false : nil
-        elsif accept('owned')
-          expect('by')
-          if accept('none')
-            options[:owned_by] = nil
-          else
-            table = identifier
-            expect('.')
-            options[:owned_by] = [table, identifier]
-          end
         elsif accept('sequence')
           expect('name')
           options[:name] = identifier
@@ -2069,7 +2066,9 @@ module JedNative
         return result.merge(action: constraint ? :rename_constraint : :rename_column, column: old, new_name: identifier)
       end
       if object == 'sequence'
-        options = sequence_options
+        unsupported('this ALTER SEQUENCE action is not supported') if %w[owned owner set].any? { |word| at?(word) }
+        options = sequence_options(restart: true)
+        semantic('42601', 'SEQUENCE NAME is only allowed in an identity definition') if options.key?(:name)
         syntax('expected a sequence option') if options.empty?
         return result.merge(options: options)
       end
@@ -2164,7 +2163,7 @@ module JedNative
         else
           syntax('invalid identity sequence option') if %w[as restart sequence owned].any? { |word| at?(word) }
           options = sequence_options
-          syntax('invalid identity sequence option') if options.empty? || (options.keys & %i[type name owned_by]).any?
+          syntax('invalid identity sequence option') if options.empty? || (options.keys & %i[type name]).any?
           { kind: :set_identity_options, options: options }
         end
       elsif accept('drop')
@@ -2185,8 +2184,9 @@ module JedNative
       elsif accept('add')
         expect('generated')
         { kind: :add_identity, identity: identity_definition }
-      elsif at?('restart')
-        { kind: :set_identity_options, options: sequence_options }
+      elsif accept('restart')
+        accept('with')
+        { kind: :set_identity_options, options: { restart: current.kind == :integer || at?('-') ? signed_integer : true } }
       else
         syntax('expected column alteration')
       end

@@ -152,11 +152,13 @@ module JedNative
     # slots `*` expands to.
     def plan_from(plan, statement)
       chain = from_chain(statement)
+      # The items before a parenthesized join share its namespace.
+      prefix = statement[:native_join_lateral] ? @engine.planning_outer.last.first : []
       scope, star, segment_star, segment = [], [], [], 0
       labels = []
       chain.each_with_index do |(source, kind, join), index|
         sources = chain.first(index)
-        relation = plan_relation(source, scope, right_side: %i[right full].include?(kind), first: index.zero?)
+        relation = plan_relation(source, scope, prefix, right_side: %i[right full].include?(kind), first: index.zero?)
         # An unaliased parenthesized join has no label; its members keep theirs.
         named = source[:kind] == :join_group && !source[:alias] ? relation.columns.map { |column| column[:table] }.uniq : [relation.label]
         repeated = labels & named.compact
@@ -228,10 +230,10 @@ module JedNative
     def slot_node(slot) = { kind: :column, native_ordinal: slot }
 
     # `scope` is the columns of the relations before it.
-    def plan_relation(source, scope, right_side:, first:)
+    def plan_relation(source, scope, prefix, right_side:, first:)
       common = source[:kind] == :table && !source[:database] ? @engine.planning_ctes[source[:name]] : nil
       joined = source[:kind] == :join_group && !source[:alias]
-      columns = @engine.send(:query_joined_columns, source, scope, right_side ? :right : :inner, []) do
+      columns = @engine.send(:query_joined_columns, source, scope, right_side ? :right : :inner, prefix) do
         joined ? [] : relation_columns(source, scope)
       end
       name = source[:name]
@@ -269,6 +271,7 @@ module JedNative
     # reads no outer row. The rows of an enclosing query count too, except for a
     # parenthesized join.
     def plan_lateral_body(query, source, scope)
+      query = query.merge(native_join_lateral: true) if source[:kind] == :join_group
       planned = plan_body(query, ctes: @engine.planning_ctes, outer: @engine.planning_outer + [[scope.dup, []]])
       planned if reads_outer?(planned[:body], exact: source[:kind] == :join_group)
     end

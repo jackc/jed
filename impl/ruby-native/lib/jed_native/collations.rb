@@ -138,11 +138,15 @@ module JedNative
         end)
       end
       (statement[:columns] || []).each do |column|
-        next unless column[:collation]
-        raise Error.new('42804', 'collation requires a text type') unless collatable_type?(Types.normalize(column[:type]))
-        resolve_collation(column[:collation])
+        validate_column_collation(column) if column[:collation]
       end
       super
+    end
+
+    def validate_column_collation(column)
+      type = Types.normalize(Sequences::SERIAL_TYPES[column[:type]] || column[:type])
+      raise Error.new('42804', "collations are not supported by type #{type}") unless collatable_type?(type)
+      resolve_collation(column[:collation])
     end
 
     def compile(node, columns)

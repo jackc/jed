@@ -293,7 +293,6 @@ module JedNative
       when :select
         scope = input_columns(node, outer)
         scope = scope.map { |column| column.merge(binding_scope: @scope_depth) } + outer
-        in_clause(4) { select_expression(node[:where], scope, 'boolean') } if node[:where]
         @clause_rank = 2
         output = (node[:columns] || []).each_with_index.flat_map do |projection, output_index|
           expr = star_expression(projection, scope, !(node[:group_by] || []).empty?)
@@ -311,6 +310,7 @@ module JedNative
         order_output = output.map { |column| column.merge(binding_scope: @scope_depth + 0.5, output: true) }
         in_clause(1) { (node[:group_by] || []).each { |expr| expression(expr, scope + group_output) } }
         in_clause(3) { expression(node[:having], scope + group_output, 'boolean') } if node[:having]
+        in_clause(4) { select_expression(node[:where], scope, 'boolean') } if node[:where]
         @clause_rank = 5
         (node[:order_by] || []).each { |order| expression(order[:expr], order_output + scope) }
         expression(node[:limit], scope, 'i64') if node[:limit].is_a?(Hash)

@@ -128,7 +128,13 @@ module JedNative
         QueryPlanner.new(self, @params).plan(stmt) if stmt[:plan_request]
         rel = select(stmt)
         Result.new(columns: rel.columns.map { |c| c[:name] }, column_types: rel.columns.map { |c| c[:type] }, rows: rel.rows)
-      when :create_table then create_table(stmt)
+      when :create_table
+        # The name comes before anything the definition says of its columns.
+        if !stmt[:query] && relation_exists?(stmt[:name])
+          return Result.new if stmt[:if_not_exists]
+          raise Error.new('42P07', "relation #{stmt[:name]} already exists")
+        end
+        create_table(stmt)
       when :drop_table then drop_table(stmt)
       when :insert then insert(stmt)
       when :update then update(stmt)

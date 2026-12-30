@@ -61,7 +61,7 @@ module JedNative
       existing = @tables[table[:name]]&.dig(:constraints) || []
       explicit = {}
       table[:constraints].each do |constraint|
-        next unless constraint[:name]
+        next if !constraint[:name] || constraint[:kind] == :primary_key
         relation = %i[unique exclude].include?(constraint[:kind])
         name = constraint[:name]
         if explicit.key?(name)
@@ -76,6 +76,7 @@ module JedNative
       named = []
       table[:constraints].sort_by { |constraint| constraint[:definition_order] || -1 }.each do |constraint|
         if constraint[:name]
+          next if constraint[:kind] == :primary_key
           raise Error.new('42710', 'duplicate constraint name') if named.include?(constraint[:name])
           named << constraint[:name]
           used << constraint[:name]
@@ -97,7 +98,7 @@ module JedNative
         end
         constraint[:name] = name
         used << name
-        named << name
+        named << name unless kind == :primary_key
       end
     end
 
