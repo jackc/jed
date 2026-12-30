@@ -80,7 +80,7 @@ module JedNative
       expression = compile({ kind: :column, native_ordinal: index }, table_columns(t))
       t[:rows].each do |row|
         next unless evaluate(expression, row).nil?
-        raise Error.new('23502', "column \"#{column[:name]}\" of relation \"#{t[:name]}\" contains null values")
+        raise not_null_violation(t, column[:name])
       end
     end
 
@@ -109,7 +109,7 @@ module JedNative
 
     def compute_generated(t, row, plan)
       plan.each do |ordinal, expression|
-        row[ordinal] = assign(evaluate(expression, row), t[:columns][ordinal].merge(nullable: true), expression)
+        row[ordinal] = assign_stored(t, evaluate(expression, row), t[:columns][ordinal].merge(nullable: true), expression)
       end
       row
     end
@@ -118,33 +118,15 @@ module JedNative
       generation_column_names(column[:generated])
     end
 
-    # The CHECKs, plus each virtual NOT NULL column's expansion (§3.1 step 3).
+    # A virtual NOT NULL column is checked by evaluating its expression (§3.1 step 3).
     def mutation_checks(t)
       checks = super
       virtual = t[:columns].each_index.select { |index| t[:columns][index][:virtual] && t[:columns][index][:nullable] == false }
       unless virtual.empty?
         scope = table_columns(t)
-        plan = virtual.to_h { |index| [index, compile({ kind: :column, native_ordinal: index }, scope)] }
-        checks.instance_variable_set(:@native_virtual_not_null, plan)
+        checks.virtual = virtual.to_h { |index| [index, compile({ kind: :column, native_ordinal: index }, scope)] }
       end
       checks
-    end
-
-    # NOT NULL over the complete row in column order: a virtual column's is
-    # checked by evaluating its expression (§3.1 step 3), then the CHECKs.
-    def validate_candidate(t, row, checks)
-      plan = checks.instance_variable_get(:@native_virtual_not_null)
-      return super unless plan
-      t[:columns].each_with_index do |column, index|
-        next unless column[:nullable] == false
-        absent = if (expression = plan[index])
-          evaluate(expression, row).nil?
-        else
-          row.respond_to?(:null_at?) ? row.null_at?(index) : row[index].nil?
-        end
-        raise Error.new('23502', "NULL in #{column[:name]}") if absent
-      end
-      checks.each { |expression| raise Error.new('23514', 'check constraint violation') if evaluate(expression, row) == false }
     end
 
     private

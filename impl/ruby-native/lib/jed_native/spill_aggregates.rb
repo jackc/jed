@@ -57,7 +57,7 @@ module JedNative
           delta = value * next_count - sum
           squares += delta * delta / (next_count * count)
           if sum.infinite? || squares.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_sum.finite? && value.finite?
+            Types.out_of_range('f64') if old_sum.finite? && value.finite?
             squares = Float::NAN
           end
         elsif !value.finite?
@@ -79,15 +79,15 @@ module JedNative
           syy += ty * ty * factor
           sxy += tx * ty * factor
           if sx.infinite? || sxx.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_x.finite? && x.finite?
+            Types.out_of_range('f64') if old_x.finite? && x.finite?
             sxx = Float::NAN
           end
           if sy.infinite? || syy.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_y.finite? && y.finite?
+            Types.out_of_range('f64') if old_y.finite? && y.finite?
             syy = Float::NAN
           end
           if sxy.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_x.finite? && x.finite? && old_y.finite? && y.finite?
+            Types.out_of_range('f64') if old_x.finite? && x.finite? && old_y.finite? && y.finite?
             sxy = Float::NAN
           end
         else

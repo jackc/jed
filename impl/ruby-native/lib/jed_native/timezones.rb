@@ -197,10 +197,8 @@ module JedNative
         if value.is_a?(ArrayValue)
           return ArrayValue.new(value.map { |item| cast_value(item, element_type) }, element_type: element_type, dimensions: value.dimensions, lower_bounds: value.lower_bounds)
         end
-      elsif type == 'tstzrange' && value.is_a?(String) && value != 'empty'
-        parts = Types.split_container(value[1...-1])
-        raise Error.new('22P02', 'malformed range literal') unless parts.length == 2 && ['[', '('].include?(value[0]) && [']', ')'].include?(value[-1])
-        return RangeValue.new(*parts.map { |part| cast_value(part, 'timestamptz') }, value[0] + value[-1], element_type: 'timestamptz')
+      elsif type == 'tstzrange' && value.is_a?(String)
+        return RangeValue.parse(value, element_type: 'timestamptz') { |bound| cast_value(bound, 'timestamptz') }
       elsif type == 'timestamptz' && value.is_a?(String)
         return TimestampValue.parse(value, zoned: true) if %w[infinity +infinity -infinity].include?(value.strip.downcase)
         text = DatetimeText.new(value, 'timestamptz')

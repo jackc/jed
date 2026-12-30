@@ -3,7 +3,7 @@
 module JedNative
   class JsonValue
     def subtree(node, text: false)
-      source = to_s[node[:start]...node[:finish]]
+      source = to_s.byteslice(node[:start]...node[:finish])
       if text
         value = JsonParser.new(source).parse
         value.nil? ? nil : value.is_a?(String) ? value : source
@@ -19,11 +19,11 @@ module JedNative
       root = tree
       if parts.empty?
         if op.end_with?('>>')
-          return to_s[0...root[:finish]] if root[:kind] == :scalar && !root[:value].is_a?(String) && !root[:value].nil?
+          return to_s.byteslice(0...root[:finish]) if root[:kind] == :scalar && !root[:value].is_a?(String) && !root[:value].nil?
           return subtree(root, text: true)
         end
         start = root[:kind] == :scalar ? 0 : root[:start]
-        return JsonValue.parse(to_s[start...root[:finish]])
+        return JsonValue.parse(to_s.byteslice(start...root[:finish]))
       end
       indices = {}
       find_arrays = lambda do |node, depth|
@@ -36,7 +36,7 @@ module JedNative
       parts.each_with_index do |part, depth|
         matches = matches.flat_map do |node|
           if node[:kind] == :object && part.is_a?(String)
-            node[:children].select { |entry| JsonParser.new(to_s[entry[2]...entry[3]]).parse == part }.map { |entry| entry[1] }
+            node[:children].select { |entry| JsonParser.new(to_s.byteslice(entry[2]...entry[3])).parse == part }.map { |entry| entry[1] }
           elsif node[:kind] == :array
             index = part.is_a?(Integer) ? part : op.start_with?('#') ? JsonValue.path_index(part) : nil
             next [] unless index
@@ -53,7 +53,7 @@ module JedNative
       decoded_value
       check = lambda do |node|
         if node[:kind] == :object
-          names = node[:children].map { |entry| JsonParser.new(to_s[entry[2]...entry[3]]).parse }
+          names = node[:children].map { |entry| JsonParser.new(to_s.byteslice(entry[2]...entry[3])).parse }
           names.uniq.length == names.length && node[:children].all? { |entry| check.call(entry[1]) }
         else
           node[:children].all? { |child| check.call(child) }

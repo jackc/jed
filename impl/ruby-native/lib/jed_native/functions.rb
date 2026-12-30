@@ -2,6 +2,7 @@
 
 require_relative 'types'
 require_relative 'json_value'
+require_relative 'json_parser'
 require_relative 'decimal_math'
 require_relative 'function_catalog'
 require 'openssl'
@@ -175,7 +176,8 @@ module JedNative
       when 'pi' then Math::PI
       when 'degrees', 'radians'
         value = name == 'degrees' ? a.to_f / (Math::PI / 180.0) : a.to_f * (Math::PI / 180.0)
-        raise Error.new('22003', 'float out of range') if a.finite? && (value.infinite? || value.zero? && !a.zero?)
+        Types.out_of_range('f64') if a.finite? && value.infinite?
+        raise Error.new('22003', 'float underflow') if a.finite? && value.zero? && !a.zero?
         value
       when 'sqrt', 'exp', 'ln', 'log', 'log10', 'pow', 'power'
         math(name, args, context: context)
@@ -559,7 +561,8 @@ module JedNative
       end
       finite = args.all? { |v| v.to_f.finite? }
       underflow = result.zero? && (name == 'exp' || %w[pow power].include?(name) && !x.zero?)
-      raise Error.new('22003', 'float out of range') if result.is_a?(Complex) || finite && (result.infinite? || underflow)
+      Types.out_of_range('f64') if finite && !result.is_a?(Complex) && result.infinite?
+      raise Error.new('22003', 'float underflow') if result.is_a?(Complex) || finite && underflow
       result
           end
 

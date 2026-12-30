@@ -110,7 +110,7 @@ module JedNative
       # this join's nullable left input, just as in materialize_from.
       @join_group_outer = (previous || []) + [[prefix, []]] unless prefix.empty?
       if lateral_source_dependency?(source, left)
-        raise Error.new('42P10', 'invalid lateral reference in RIGHT/FULL JOIN')
+        raise lateral_join_error
       end
     ensure
       @join_group_outer = previous if %i[right full right_outer full_outer].include?(kind)

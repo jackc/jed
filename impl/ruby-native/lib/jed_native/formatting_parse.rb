@@ -11,36 +11,56 @@ module JedNative
     def char = @input[@position]
     def space?(value) = value && " \t\n\r\v\f".include?(value)
     def separator?(value) = value && /[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/.match?(value)
-    def invalid(message = 'invalid datetime format') = raise(Error.new('22007', message))
-    def set(field, value)
-      invalid('conflicting datetime fields') if @fields[field] != 0 && @fields[field] != value
+    FIXED_WIDTH_HINT = 'If your source string is not fixed-width, try using the "FM" modifier.'
+    def invalid(message, **fields) = raise(Error.new('22007', message, **fields))
+    # The message quotes a slice of the input by bytes, so it may split a character (formatting.md §2).
+    def invalid_value(slice, name, **fields) = invalid("invalid value \"#{slice.scrub("\u{FFFD}")}\" for \"#{name}\"", **fields)
+    def set(field, value, name)
+      if @fields[field] != 0 && @fields[field] != value
+        invalid("conflicting values for \"#{name}\" field in formatting string",
+                detail: 'This value contradicts a previous setting for the same field type.')
+      end
       @fields[field] = value
     end
     def read_integer(field, width, index)
       node = @nodes[index]
+      name = node[:key]['name']
       initial = @position
       @position += 1 while space?(char)
       following = @nodes[index + 1]
       flexible = node[:modifiers].include?('FM') || node[:modifiers].any? { |mod| %w[TH th].include?(mod) } || !following || (following[:key] ? !following[:key]['is_digit'] : !/\A\d\z/.match?(following[:literal]))
       if flexible
         match = /\A\s*[+-]?\d+/.match(@input[initial..])
-        invalid('datetime field must be an integer') unless match
+        invalid_value(@input[@position..].byteslice(0, width), name, detail: 'Value must be an integer.') unless match
         @position = initial + match[0].length
       else
-        part = @input[@position, width]
-        invalid('source string too short for datetime field') if part.length < width
-        match = /\A\s*[+-]?\d+/.match(part)
-        invalid('datetime field must be an integer') unless match && match[0].length == width
+        part = @input[@position..].byteslice(0, width)
+        if part.bytesize < width
+          invalid("source string too short for \"#{name}\" formatting field", hint: FIXED_WIDTH_HINT,
+                  detail: "Field requires #{width} characters, but only #{part.bytesize} remain.")
+        end
+        match = /\A[+-]?\d+/.match(part.b)
+        invalid_value(part, name, detail: 'Value must be an integer.') unless match
+        if match[0].length < width
+          invalid_value(part, name, hint: FIXED_WIDTH_HINT,
+                        detail: "Field requires #{width} characters, but only #{match[0].length} could be parsed.")
+        end
         @position += width
       end
       value = match[0].to_i
-      raise Error.new('22008', 'datetime field value out of range') unless value.between?(-2_147_483_648, 2_147_483_647)
-      set(field, value) if field
+      unless value.between?(-2_147_483_648, 2_147_483_647)
+        raise Error.new('22008', "value for \"#{name}\" in source string is out of range",
+                        detail: 'Value must be in the range -2147483648 to 2147483647.')
+      end
+      set(field, value, name) if field
       @position - initial
     end
-    def word(names)
-      match = names.each_with_index.find { |name, _| @input[@position, name.length].tr('A-Z', 'a-z') == name.tr('A-Z', 'a-z') }
-      invalid('invalid datetime word') unless match
+    def word(names, name)
+      match = names.each_with_index.find { |entry, _| @input[@position, entry.length].tr('A-Z', 'a-z') == entry.tr('A-Z', 'a-z') }
+      unless match
+        invalid_value(@input[@position..][/\A[^ \t\n\r\v\f]*/], name,
+                      detail: 'The given value did not match any of the allowed values for this field.')
+      end
       @position += match[0].length
       match[1]
     end
@@ -69,16 +89,20 @@ module JedNative
         end
         mode = key['date_mode']
         if mode != 'none'
-          invalid('invalid combination of date conventions') if @mode && @mode != mode
+          if @mode && @mode != mode
+            invalid('invalid combination of date conventions',
+                    hint: 'Do not mix Gregorian and ISO week date conventions in a formatting template.')
+          end
           @mode = mode
         end
         id = key['id']
-        width = key['name'].length
+        name = key['name']
+        width = name.length
         integer = true
         case id
         when 'FX' then fixed = true; integer = false
         when 'AM','PM','am','pm','A_M','P_M','a_m','p_m'
-          set(:pm, word(FormattingTables::WORDS.fetch(id.include?('_') ? 'ampm_long' : 'ampm')) % 2)
+          set(:pm, word(FormattingTables::WORDS.fetch(id.include?('_') ? 'ampm_long' : 'ampm'), name) % 2, name)
           @fields[:clock] = 12
           integer = false
         when 'HH','HH12' then read_integer(:hour, 2, index); @fields[:clock] = 12
@@ -113,14 +137,14 @@ module JedNative
           read_integer(:zone_minute, 2, index)
           integer = false
         when 'AD','BC','ad','bc','A_D','B_C','a_d','b_c'
-          set(:bc, word(FormattingTables::WORDS.fetch(id.include?('_') ? 'adbc_long' : 'adbc')) % 2)
+          set(:bc, word(FormattingTables::WORDS.fetch(id.include?('_') ? 'adbc_long' : 'adbc'), name) % 2, name)
           integer = false
         when 'MONTH','Month','month','MON','Mon','mon'
-          set(:month, word(FormattingTables::WORDS.fetch(id.length > 3 ? 'months_full' : 'months_abbrev')) + 1)
+          set(:month, word(FormattingTables::WORDS.fetch(id.length > 3 ? 'months_full' : 'months_abbrev'), name) + 1, name)
           integer = false
         when 'MM' then read_integer(:month, width, index)
         when 'DAY','Day','day','DY','Dy','dy'
-          set(:weekday, word(FormattingTables::WORDS.fetch(id.length == 3 ? 'days_full' : 'days_abbrev')))
+          set(:weekday, word(FormattingTables::WORDS.fetch(id.length == 3 ? 'days_full' : 'days_abbrev'), name), name)
           @fields[:weekday] += 1
           integer = false
         when 'DDD','IDDD' then read_integer(:year_day, 3, index)
@@ -136,10 +160,10 @@ module JedNative
         when 'CC' then read_integer(:century, width, index)
         when 'Y_YYY'
           match = /\A\s*([+-]?\d+),\s*([+-]?\d{1,3})/.match(@input[@position..])
-          invalid('invalid year') unless match
+          invalid_value(@input[@position..], 'Y,YYY') unless match
           value = match[1].to_i * 1000 + match[2].to_i
-          raise Error.new('22008', 'year out of range') unless value.between?(-2_147_483_648, 2_147_483_647)
-          set(:year, value)
+          raise Error.new('22008', 'value for "Y,YYY" in source string is out of range') unless value.between?(-2_147_483_648, 2_147_483_647)
+          set(:year, value, name)
           @fields[:year_size] = 4
           @position += match[0].length
         when 'YYYY','IYYY'
@@ -153,7 +177,7 @@ module JedNative
           end
           @fields[:year_size] = width
         when 'RM','rm'
-          set(:month, 12 - word(FormattingTables::WORDS.fetch('rm_months_lower')))
+          set(:month, 12 - word(FormattingTables::WORDS.fetch('rm_months_lower'), name), name)
           integer = false
         when 'W' then read_integer(:month_week, width, index)
         when 'J' then read_integer(:julian, width, index)
@@ -176,7 +200,10 @@ module JedNative
       minute = f[:minute] unless f[:minute].zero?
       second = f[:second] unless f[:second].zero?
       if f[:clock] == 12
-        invalid('hour is invalid for the 12-hour clock') unless hour.between?(1, 12)
+        unless hour.between?(1, 12)
+          invalid("hour \"#{hour}\" is invalid for the 12-hour clock",
+                  hint: 'Use the 24-hour clock, or give an hour between 1 and 12.')
+        end
         hour += 12 if f[:pm] != 0 && hour < 12
         hour = 0 if f[:pm] == 0 && hour == 12
       end

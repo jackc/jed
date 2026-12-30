@@ -66,9 +66,15 @@ module JedNative
         raise Error.new('42701', 'duplicate column definition') unless definitions.map { |field| field[:name] }.uniq.length == definitions.length
         definitions = definitions.map { |field| erase_domain_member(field) }
         definitions.each { |field| validate_type(field[:type], field[:type_mod]) }
-        raise Error.new('42804', 'record field count does not match its definition') unless fields && fields.length == definitions.length
-        definitions.zip(fields).each do |declared, actual|
-          raise Error.new('42804', 'record field type does not match its definition') unless record_field_compatible?(actual[:type], declared[:type])
+        fields ||= []
+        unless fields.length == definitions.length
+          raise Error.new('42804', 'function return row and query-specified return row do not match',
+                          detail: "Returned row contains #{fields.length} attribute#{'s' unless fields.length == 1}, but query expects #{definitions.length}.")
+        end
+        definitions.zip(fields).each_with_index do |(declared, actual), index|
+          next if record_field_compatible?(actual[:type], declared[:type])
+          raise Error.new('42804', 'function return row and query-specified return row do not match',
+                          detail: "Returned type #{actual[:type]} at ordinal position #{index + 1}, but query expects #{declared[:type]}.")
         end
         columns = definitions
       else

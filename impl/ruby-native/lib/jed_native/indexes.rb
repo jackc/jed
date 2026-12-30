@@ -570,7 +570,7 @@ module JedNative
           values = details[:expressions].map { |expression| evaluate(expression, row) }
           prefix = secondary_prefix_key(shape, index[:name], values)
           if index[:unique] && values.none?(&:nil?)
-            raise Error.new('23505', 'duplicate unique index key') if seen[prefix]
+            raise unique_violation(table, index, values, existing: true) if seen[prefix]
             seen[prefix] = true
           end
           entries << [(prefix + storage_key).freeze, row].freeze

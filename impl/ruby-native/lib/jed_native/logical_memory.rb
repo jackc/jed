@@ -90,9 +90,14 @@ module JedNative
 
     # A column's DEFAULT, or NULL without one. A constant composite is a ROW node
     # of its fields' constants here, unlike a VALUES slot's.
-    def default_value(expression, column)
+    def default_value(table, expression, column)
       return assign(nil, column) unless expression
-      value = assign(assignment_value(expression), column, expression)
+      assign_default(table, assignment_value(expression), expression, column)
+    end
+
+    def assign_default(table, value, expression, column)
+      return assign(nil, column) unless expression
+      value = assign_stored(table, value, column, expression)
       charge_checked(composite_nodes(value)) if value.is_a?(CompositeValue) && literal_container?(expression)
       value
     end

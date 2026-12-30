@@ -8,14 +8,12 @@ module JedNative
     ExclusionCheck = Struct.new(:name, :expressions, :operators, :predicate)
 
     def validate_rows(table, rows)
-      return super unless rows.is_a?(PagedRows) || rows.is_a?(PendingRows)
       columns = table_columns(table)
       table[:constraints].each do |constraint|
         case constraint[:kind]
         when :primary_key, :unique
           ordinals = constraint[:columns].map { |name| columns.index { |column| column[:name] == name } }
-          primary = constraint[:kind] == :primary_key
-          check_unique_key(rows, primary: primary, index: (constraint[:name] unless primary)) { |row| ordinals.map { |ordinal| row[ordinal] } }
+          check_unique_key(table, rows, constraint) { |row| ordinals.map { |ordinal| row[ordinal] } }
         when :foreign_key
           if @checking_foreign_keys
             validate_foreign(table, rows, constraint, columns)
@@ -23,9 +21,15 @@ module JedNative
             note_foreign_key_check(table, rows)
           end
         when :exclude
-          check_exclusion(rows, constraint, columns)
-        else
-          super(table.merge(constraints: [constraint], indexes: []), rows)
+          check_exclusion(table, rows, constraint, columns)
+        when :check
+          verify_host_dependencies(constraint[:host_deps], "check #{constraint[:name]}")
+          expression = compile_bound(constraint[:expr], columns, constraint[:host_deps])
+          if constraint[:host_deps] && host_dependencies(expression, check: true) != constraint[:host_deps]
+            raise Error.new('XX002', 'CHECK resolved host dependency changed')
+          end
+          raise Error.new('42804', 'CHECK must be boolean') unless %w[boolean unknown].include?(expression.type)
+          rows.each { |row| raise check_violation(table, constraint[:name]) if evaluate(expression, row) == false }
         end
       end
       table[:indexes].each do |index|
@@ -35,7 +39,7 @@ module JedNative
         expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
         predicate = compile_bound_predicate(index, columns)
         unmetered_index_entries do
-          check_unique_key(rows, index: index[:name]) do |row|
+          check_unique_key(table, rows, index) do |row|
             next if predicate && evaluate(predicate, row) != true
             expressions.map { |expression| evaluate(expression, row) }
           end
@@ -43,8 +47,10 @@ module JedNative
       end
     end
 
-    # The block gives a row's key values, or nil for a row outside the index.
-    def check_unique_key(rows, primary: false, index: nil)
+    # The block gives a row's values for +key+, a primary key, a UNIQUE constraint or a unique index,
+    # or nil for a row outside a partial index.
+    def check_unique_key(table, rows, key)
+      index = key[:name] unless key[:kind] == :primary_key
       base = rows.base_table if rows.is_a?(PendingRows)
       indexed = base && indexed_key?(base, index)
       seen = indexed ? {} : SpillStateMap.new(self)
@@ -52,17 +58,17 @@ module JedNative
         values = yield row
         next unless values
         if values.any?(&:nil?)
-          raise Error.new('23502', 'NULL primary key') if primary
+          raise not_null_violation(table, key[:columns][values.index(nil)]) if key[:kind] == :primary_key
           next
         end
         if indexed
-          key = ordered_key(base, index, values)
-          taken = seen.key?(key) || stored_key_rows(base, index, values).any? { |stored| !rows.changed?(stored_row_key(base, stored)) }
-          seen[key] = true
+          stored_key = ordered_key(base, index, values)
+          taken = seen.key?(stored_key) || stored_key_rows(base, index, values).any? { |stored| !rows.changed?(stored_row_key(base, stored)) }
+          seen[stored_key] = true
         else
           taken = !seen.insert(grouping_key(values))
         end
-        raise Error.new('23505', 'duplicate key') if taken
+        raise unique_violation(table, key, values, existing: !rows.is_a?(PendingRows)) if taken
       end
     ensure
       seen.close if seen.is_a?(SpillStateMap)
@@ -130,33 +136,32 @@ module JedNative
       parent = name == table[:name] ? table : table(name)
       pending = parent[:rows] if parent[:rows].is_a?(PendingRows)
       base = pending ? pending.base_table : parent
-      return super unless trees_current?(base) || base[:rows].empty?
       names = constraint[:ref_columns] || constraint[:reference_columns] || constraint.dig(:references, :columns)
       names ||= parent[:constraints].find { |item| item[:kind] == :primary_key }&.dig(:columns)
       raise Error.new('42830', 'no referenced key') unless names
       local = constraint[:columns].map { |name| columns.index { |column| column[:name] == name } }
       remote = names.map { |name| parent[:columns].index { |column| column[:name] == name } }
-      written = pending_keys(parent, remote) if pending
+      current = trees_current?(base) || base[:rows].empty?
+      referenced = rows_by_key(parent, remote, current ? pending.changed_rows : parent[:rows]) if pending || !current
       rows.each do |row|
         key = local.map { |ordinal| row[ordinal] }
         if key.any?(&:nil?)
-          raise Error.new('23503', 'MATCH FULL does not allow mixed nulls') if constraint[:match] == :full && !key.all?(&:nil?)
+          raise mixed_reference(table, constraint) if constraint[:match] == :full && !key.all?(&:nil?)
           next
         end
         begin
-          parent_row = pending && written[column_key(parent, remote, key)]
-          found = parent_row && same_key?(parent, remote, parent_row, key) || holds_key?(base, remote, key, pending)
+          parent_row = referenced && referenced[column_key(parent, remote, key)]
+          found = parent_row && same_key?(parent, remote, parent_row, key) || current && holds_key?(base, remote, key, pending)
         rescue Error => error
           raise unless %w[22003 22P02].include?(error.sqlstate)
           found = false
         end
-        raise Error.new('23503', 'foreign key violation') unless found
+        raise missing_reference(table, constraint, parent, key) unless found
       end
     end
 
-    # The rows a statement has written to a referenced table, by key.
-    def pending_keys(parent, ordinals)
-      parent[:rows].changed_rows.each_with_object({}) do |row, keys|
+    def rows_by_key(parent, ordinals, rows)
+      rows.each_with_object({}) do |row, keys|
         key = ordinals.map { |ordinal| row[ordinal] }
         keys[column_key(parent, ordinals, key)] = row if key.none?(&:nil?)
       end
@@ -164,15 +169,17 @@ module JedNative
 
     # gist.md §7: no two rows of the statement's end state may satisfy every element's operator.
     # Unmetered, like every constraint probe.
-    def check_exclusion(rows, constraint, columns)
+    def check_exclusion(table, rows, constraint, columns)
       check = exclusion_check(constraint, columns)
       unmetered_index_entries do
         earlier = []
         (rows.is_a?(PendingRows) ? rows.changed_rows : rows).each do |row|
           values = exclusion_values(check, row) or next
-          if earlier.any? { |other| exclusion_conflict?(check, values, other) } || rows.is_a?(PendingRows) && stored_exclusion_row(check, rows, values)
-            raise Error.new('23P01', 'exclusion constraint violation')
+          other = earlier.find { |candidate| exclusion_conflict?(check, values, candidate) }
+          if !other && rows.is_a?(PendingRows) && (stored = stored_exclusion_row(check, rows, values))
+            other = exclusion_values(check, stored)
           end
+          raise exclusion_violation(table, constraint, values, other, existing: !rows.is_a?(PendingRows)) if other
           earlier << values
         end
       end

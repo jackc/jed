@@ -56,7 +56,8 @@ module JedNative
     def check_index_owner(table, name)
       owner = table[:constraints].find { |constraint| %i[unique exclude].include?(constraint[:kind]) && constraint[:name] == name }
       return unless owner
-      raise Error.new('2BP01', "cannot drop index #{name} because constraint #{owner[:name]} on table #{table[:local_name] || table[:name]} requires it")
+      raise Error.new('2BP01', "cannot drop index #{name} because constraint #{owner[:name]} on table #{table[:local_name] || table[:name]} requires it",
+                      hint: "You can drop constraint #{owner[:name]} on table #{DefinitionText.quote(table[:local_name] || table[:name])} instead.")
     end
 
     # A foreign key needs one unique key over the columns it references; an

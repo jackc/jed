@@ -63,7 +63,7 @@ module JedNative
             text = object.to_s
             data = {}
             object.tree[:children].each do |key, child, start, finish|
-              data[JsonParser.new(text[start...finish]).parse] = JsonSourceMember.new(text[child[:start]...child[:finish]])
+              data[JsonParser.new(text.byteslice(start...finish)).parse] = JsonSourceMember.new(text.byteslice(child[:start]...child[:finish]))
             end
           end
           rows << columns.each_with_index.map do |column, index|
@@ -96,7 +96,7 @@ module JedNative
         entries = if document.binary
           document.value.keys.sort_by { |key| [key.bytesize, key.b] }.map { |key| [key, JsonValue.new(document.value[key])] }
         else
-          document.tree[:children].map { |key, child, start, finish| [JsonParser.new(document.to_s[start...finish]).parse, document.subtree(child)] }
+          document.tree[:children].map { |key, child, start, finish| [JsonParser.new(document.to_s.byteslice(start...finish)).parse, document.subtree(child)] }
         end
         rows = entries.map do |key, value|
           if name.end_with?('_text') && value.binary && (value.value.is_a?(Hash) || value.value.is_a?(Array)) && !arguments.all? { |arg| constant_expression?(arg) }

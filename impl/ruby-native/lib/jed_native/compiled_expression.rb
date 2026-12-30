@@ -343,12 +343,10 @@ module JedNative
     def charge = line('engine.charge')
     def charge_checked = line('engine.charge_checked')
 
-    def checked_integer(value, type, message: nil)
+    def checked_integer(value, type)
       bits = Types::INTEGER_BITS.fetch(type)
       minimum, maximum = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-      code = pooled('22003')
-      message = pooled(message || "#{type} out of range")
-      line("raise ::JedNative::Error.new(#{code}, #{message}) if #{value} < #{minimum} || #{value} > #{maximum}")
+      line("::JedNative::Types.out_of_range(#{pooled(type)}) if #{value} < #{minimum} || #{value} > #{maximum}")
     end
 
     def emit_cast(expression, output, depth)
@@ -464,7 +462,7 @@ module JedNative
             line("#{output} = (#{a}.abs / #{b}.abs) * (#{a}.negative? != #{b}.negative? ? -1 : 1)")
           end
         end
-        checked_integer(output, expression.type, message: "integer out of range for #{expression.type}")
+        checked_integer(output, expression.type)
       end
       @indent -= 1
       line('end')

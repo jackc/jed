@@ -90,7 +90,7 @@ module JedNative
       return if count.zero?
       return Float::NAN if nan || positive && negative
       return positive ? Float::INFINITY : -Float::INFINITY if positive || negative
-      raise Error.new('22003', 'float out of range') if total.infinite?
+      Types.out_of_range(expression.type) if total.infinite?
       expression.value == 'sum' ? total : Types.binary('/', total, count.to_f, type: expression.type)
     end
 
@@ -237,7 +237,7 @@ module JedNative
           delta = number * next_n - sum
           squares += delta * delta / (next_n * n)
           if sum.infinite? || squares.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_sum.finite? && number.finite?
+            Types.out_of_range('f64') if old_sum.finite? && number.finite?
             squares = Float::NAN
           end
         elsif !number.finite?
@@ -271,15 +271,15 @@ module JedNative
           syy += ty * ty * factor
           sxy += tx * ty * factor
           if sx.infinite? || sxx.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_x.finite? && x.finite?
+            Types.out_of_range('f64') if old_x.finite? && x.finite?
             sxx = Float::NAN
           end
           if sy.infinite? || syy.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_y.finite? && y.finite?
+            Types.out_of_range('f64') if old_y.finite? && y.finite?
             syy = Float::NAN
           end
           if sxy.infinite?
-            raise Error.new('22003', 'floating-point aggregate overflow') if old_x.finite? && x.finite? && old_y.finite? && y.finite?
+            Types.out_of_range('f64') if old_x.finite? && x.finite? && old_y.finite? && y.finite?
             sxy = Float::NAN
           end
         else

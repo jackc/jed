@@ -399,11 +399,11 @@ module JedNative
       context = MutationFrame.new([source_row])
       plan[:provided].each_with_index do |expression, ordinal|
         next unless expression
-        candidate[ordinal] = assign(evaluate(expression, context), assignment_columns[ordinal], expression)
+        candidate[ordinal] = assign_stored(t, evaluate(expression, context), assignment_columns[ordinal], expression)
       end
       plan[:defaults].each_with_index do |expression, ordinal|
         next if plan[:provided][ordinal]
-        candidate[ordinal] = default_value(expression, assignment_columns[ordinal])
+        candidate[ordinal] = default_value(t, expression, assignment_columns[ordinal])
       end
       compute_generated(t, candidate, plan[:generation] || [])
       validate_candidate(t, candidate, checks)

@@ -19,7 +19,7 @@ module JedNative
         @scale = 0
       end
       if check && (@scale > MAX_SCALE || @coefficient.abs.to_s.length - @scale > MAX_DIGITS)
-        raise Error.new('22003', 'numeric value out of range')
+        Types.out_of_range('decimal')
       end
       freeze
     end
@@ -35,7 +35,7 @@ module JedNative
       fraction = match[3] || match[4] || ''
       digits = (match[2] || '0') + fraction
       exponent = (match[5] || '0').to_i
-      raise Error.new('22003', 'numeric value out of range') if exponent.abs > MAX_DIGITS + MAX_SCALE
+      Types.out_of_range('decimal') if exponent.abs > MAX_DIGITS + MAX_SCALE
       coefficient = digits.to_i
       coefficient = -coefficient if match[1] == '-'
       new(coefficient, fraction.length - exponent)
@@ -442,11 +442,12 @@ module JedNative
     RANGE_SPACE = [' ', "\t", "\n", "\r", "\v", "\f"].freeze
 
     # PostgreSQL's range_parse, step for step (ranges.md §5, error-fields.md §9.9.1). Each bound's
-    # text goes to the element input unchanged, after the whole literal scanned.
-    def self.parse(text, element_type: 'i32')
+    # text goes to the element input unchanged, after the whole literal scanned. The block converts a
+    # bound whose input depends on the session.
+    def self.parse(text, element_type: 'i32', &convert)
       return text if text.is_a?(self) && text.element_type == element_type
-      malformed = ->(_detail) { raise Error.new('22P02', 'malformed range literal') }
-      malformed.call('') unless text.is_a?(String)
+      malformed = ->(detail) { raise Error.new('22P02', "malformed range literal: \"#{text}\"", detail: detail) }
+      raise Error.new('42804', 'cannot cast this value to a range') unless text.is_a?(String)
       length, index = text.length, 0
       skip_space = -> { index += 1 while index < length && RANGE_SPACE.include?(text[index]) }
       skip_space.call
@@ -493,6 +494,7 @@ module JedNative
       index += 1
       skip_space.call
       malformed.call('Junk after right parenthesis or bracket.') if index < length
+      lower, upper = [lower, upper].map { |bound| bound && convert.call(bound) } if convert
       new(lower, upper, open + close, element_type: element_type)
     end
     def to_s
@@ -541,6 +543,7 @@ module JedNative
   end
 
   module Types
+    FLOAT_TEXT = /\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/
     ALIASES = {
       'smallint' => 'i16', 'int2' => 'i16', 'integer' => 'i32', 'int' => 'i32', 'int4' => 'i32',
       'bigint' => 'i64', 'int8' => 'i64', 'bool' => 'boolean', 'varchar' => 'text', 'string' => 'text',
@@ -621,7 +624,7 @@ end
       when 'i16', 'i32', 'i64'
         if value.is_a?(Decimal) then number = value.round.coefficient
         elsif value.is_a?(Float)
-          raise Error.new('22003', 'integer out of range') unless value.finite?
+          out_of_range(type) unless value.finite?
           number = value.round(half: :up)
         elsif value == true then number = 1
         elsif value == false then number = 0
@@ -629,12 +632,15 @@ end
         else
           prefix = /\A[+-]?[0-9](?:[0-9_]*[0-9])?/.match(value.to_s.strip)
           if prefix && prefix[0].delete('_').to_i.abs > (1 << (INTEGER_BITS[type] - 1))
-            raise Error.new('22003', 'integer out of range')
+            out_of_range(type)
           end
           number = parse_integer_text(value.to_s)
         end
         check_integer(number, type)
       when 'decimal'
+        if value.is_a?(Float) && !value.finite?
+          raise Error.new('22003', 'cannot convert a non-finite float to decimal', data_type_name: 'decimal')
+        end
         number = Decimal.parse(value)
         if (mod = /\((-?\d+)(?:,(-?\d+))?\)/.match(type))
           number = coerce_decimal(number, mod[1].to_i, mod[2].to_i)
@@ -647,11 +653,14 @@ end
           when 'nan', '+nan', '-nan' then Float::NAN
           when 'infinity', '+infinity', 'inf', '+inf' then Float::INFINITY
           when '-infinity', '-inf' then -Float::INFINITY
-          else Float(text, exception: false) || (raise Error.new('22P02', 'invalid input syntax for float'))
+          else
+            raise Error.new('22P02', "invalid input syntax for type #{type}: \"#{value}\"") unless FLOAT_TEXT.match?(text)
+            text = text.sub(/\.(?![0-9])/, '')
+            text.to_f
           end
         end
         if number.infinite? && !value.is_a?(Float) && !/\A[+-]?(?:inf|infinity)\z/i.match?(value.to_s.strip)
-          raise Error.new('22003', 'float out of range')
+          out_of_range(type)
         end
         narrowed =         if type == 'f32' && number.finite? && number.abs > 3.4028234663852886e38 && number.abs < (2**128 - 2**103)
                   number.negative? ? -3.4028234663852886e38 : 3.4028234663852886e38
@@ -659,10 +668,8 @@ end
                   type == 'f32' ? [number].pack('f').unpack1('f') : number
                 end
         if type == 'f32' && number.finite? && !value.is_a?(Float)
-          exact = value.is_a?(Decimal) ? value.to_r : value.is_a?(Integer) ? value.to_r : Rational(value.to_s.strip)
-          if exact.abs >= (2**128 - 2**103)
-            raise Error.new('22003', 'float out of range')
-          end
+          exact = value.is_a?(Decimal) ? value.to_r : value.is_a?(Integer) ? value.to_r : Rational(text)
+          out_of_range(type) if exact.abs >= (2**128 - 2**103)
           bits = [narrowed.abs].pack('g').unpack1('N')
           candidates = ([bits - 1, 0].max..[bits + 1, 0x7f7fffff].min).map do |u|
             f = [u].pack('N').unpack1('g')
@@ -673,10 +680,10 @@ end
         nonzero = if value.is_a?(Float) then !value.zero?
                   elsif value.is_a?(Decimal) then !value.coefficient.zero?
                   elsif value.is_a?(Integer) then !value.zero?
-                  else value.to_s.match?(/[1-9]/) && Rational(value.to_s.strip) != 0 rescue false
+                  else value.to_s[/\A[^eE]*/].match?(/[1-9]/)
                   end
-        raise Error.new('22003', 'float underflow') if narrowed.zero? && nonzero
-        raise Error.new('22003', 'float out of range') if narrowed.infinite? && number.finite?
+        raise Error.new('22003', "value out of range for type #{type}", data_type_name: (type if value.is_a?(String))) if narrowed.zero? && nonzero
+        out_of_range(type) if narrowed.infinite? && number.finite?
         narrowed
       when 'boolean'
         return value if value == true || value == false
@@ -763,12 +770,18 @@ end
       check_decimal_typmod(precision, scale)
       number = number.round(scale)
       unscaled = scale >= number.scale ? number.coefficient * 10**(scale - number.scale) : number.coefficient / 10**(number.scale - scale)
-      raise Error.new('22003', 'numeric field overflow') if unscaled.abs >= 10**precision
+      numeric_overflow(precision, scale) if unscaled.abs >= 10**precision
       number
     end
+    def numeric_overflow(precision, scale)
+      bound = precision == scale ? '1' : "10^#{precision - scale}"
+      raise Error.new('22003', 'numeric field overflow',
+                      detail: "A field with precision #{precision}, scale #{scale} must round to an absolute value less than #{bound}.")
+    end
+    def out_of_range(type) = raise(Error.new('22003', "value out of range for type #{type}", data_type_name: type))
     def check_integer(value, type = 'i64')
       bounds = INTEGER_BOUNDS[type] || INTEGER_BOUNDS.fetch(base(type), INTEGER_BOUNDS['i64'])
-      raise Error.new('22003', "#{type} out of range") if value < bounds[0] || value >= bounds[1]
+      out_of_range(type) if value < bounds[0] || value >= bounds[1]
       value
     end
     def parse_integer_text(value)
@@ -928,7 +941,7 @@ end
     underflow = result.zero? && ((%w[* mul].include?(op) && !a.zero? && !b.zero?) ||
       (%w[/ div].include?(op) && !a.zero? && b.finite?))
     raise Error.new('22003', 'float underflow') if underflow
-    raise Error.new('22003', 'float out of range') if result.infinite? && a.respond_to?(:finite?) && b.respond_to?(:finite?) && a.finite? && b.finite?
+    out_of_range(type || 'f64') if result.infinite? && a.respond_to?(:finite?) && b.respond_to?(:finite?) && a.finite? && b.finite?
   end
   result.is_a?(Integer) ? check_integer(result, type || 'i64') : result
 end
@@ -979,14 +992,19 @@ end
       return text unless text.empty? || /[(),"\\\s]/.match?(text)
       '"' + text.gsub(/["\\]/) { |char| char + char } + '"'
     end
-    def split_container(text, null_word: false)
-      values, current, quoted, was_quoted, escaped = [], +'', false, false, false
-      position = 0
-      while position < text.length
-        char = text[position]
+    # The fields of a composite's text form, as PostgreSQL's record_in reads them: blanks inside the
+    # parentheses belong to a field, and an empty field without quotes is NULL. Nil when malformed.
+    def split_record(text)
+      text = text.gsub(/\A[ \t\n\r\v\f]+|[ \t\n\r\v\f]+\z/, '')
+      return unless text.start_with?('(')
+      values, current, quoted, present = [], +'', false, false
+      position = 1
+      while (char = text[position])
         position += 1
-        if escaped then current << char; escaped = false
-        elsif char == '\\' then escaped = true
+        if char == '\\'
+          current << (text[position] || return)
+          position += 1
+          present = true
         elsif char == '"'
           if quoted && text[position] == '"'
             current << '"'
@@ -994,18 +1012,16 @@ end
           else
             quoted = !quoted
           end
-          was_quoted = true
-        elsif char == ',' && !quoted
-          value = was_quoted ? current : current.strip
-          values << ((!was_quoted && (value.empty? || (null_word && value.upcase == 'NULL'))) ? nil : value)
-          current, was_quoted = +'', false
-        else current << char
+          present = true
+        elsif !quoted && (char == ',' || char == ')')
+          values << (current if present)
+          return (values if position == text.length) if char == ')'
+          current, present = +'', false
+        else
+          current << char
+          present = true
         end
       end
-      raise Error.new('22P02', 'unterminated quoted container value') if quoted || escaped
-      value = was_quoted ? current : current.strip
-      values << ((!was_quoted && (value.empty? || (null_word && value.upcase == 'NULL'))) ? nil : value)
-      values
     end
   end
 end
@@ -1116,7 +1132,7 @@ module JedNative
       text = source.to_s
       length = text.length
       index = 0
-      malformed = ->(_detail) { raise Error.new('22P02', 'malformed array literal') }
+      malformed = ->(detail) { raise Error.new('22P02', "malformed array literal: \"#{text}\"", detail: detail) }
       skip_space = -> { index += 1 while index < length && ARRAY_SPACE.include?(text[index]) }
       read_bound = lambda do
         start = index

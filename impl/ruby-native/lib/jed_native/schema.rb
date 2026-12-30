@@ -102,13 +102,13 @@ module JedNative
               # Each existing row's value is the expression over that row
               # (generated-columns.md §6.1).
               generation = compile(column[:generated], table_columns(t))
-              t[:rows].each { |row| row << assign(evaluate(generation, row), column, generation) }
+              t[:rows].each { |row| row << assign_stored(t, evaluate(generation, row), column, generation) }
             else
               record_default(column, column[:default]) if column[:default] && !identity && !serial
               default_node = column_default_node(column)
               # The DEFAULT folds at plan time like an INSERT's (planner.md §3.7).
               expression = default_node && fold_constants(compile(default_node, []))
-              t[:rows].each { |row| row << assign(expression && evaluate(expression, []), column, expression) }
+              t[:rows].each { |row| row << assign_stored(t, expression && evaluate(expression, []), column, expression) }
             end
             t[:columns] << column
             check_virtual_not_null(t, t[:columns].length - 1) if column[:virtual]
@@ -126,12 +126,12 @@ module JedNative
               next if action[:if_exists]
               raise Error.new('42703', 'column does not exist')
             end
-            raise Error.new('0A000', 'dropping a primary-key column is not supported') if t[:constraints].any? { |constraint| constraint[:kind] == :primary_key && constraint[:columns].include?(action[:column]) }
             dependent = t[:constraints].select { |constraint| constraint[:kind] == :exclude && schema_uses_column?(constraint[:where], action[:column]) }
             raise Error.new('2BP01', 'exclusion predicate depends on column') if !dependent.empty? && !action[:cascade]
             t[:constraints] -= dependent
+            drop_incoming_foreign_keys(t, [action[:column]], action[:cascade], dropping_columns: true)
+            raise Error.new('0A000', 'dropping a primary-key column is not supported') if t[:constraints].any? { |constraint| constraint[:kind] == :primary_key && constraint[:columns].include?(action[:column]) }
             scan.call
-            drop_incoming_foreign_keys(t, [action[:column]], action[:cascade])
             t[:columns].delete_at(index)
             t[:rows].each { |row| row.delete_at(index) }
             t[:constraints].reject! { |c| c[:columns]&.include?(action[:column]) }
@@ -196,8 +196,7 @@ module JedNative
               retype = true
               plan = generation_plan(t, [index])
               t[:rows].each { |row| compute_generated(t, row, plan) }
-              check = column.merge(nullable: column[:nullable])
-              t[:rows].each { |row| raise Error.new('23502', 'NULL in column') if check[:nullable] == false && row[index].nil? }
+              raise not_null_violation(t, column[:name]) if column[:nullable] == false && t[:rows].any? { |row| row[index].nil? }
             end
           when :drop_expression
             column = t[:columns].find { |c| c[:name] == action[:column] }
@@ -224,7 +223,7 @@ module JedNative
                 column[:nullable] = false
                 check_virtual_not_null(t, index)
               else
-                raise Error.new('23502', 'NULL in column') if t[:rows].any? { |r| r[index].nil? }
+                raise not_null_violation(t, column[:name]) if t[:rows].any? { |r| r[index].nil? }
               end
               column[:nullable] = false
             when :drop_not_null
@@ -259,7 +258,7 @@ module JedNative
                 t[:rows].each do |row|
                   value = evaluate(convert, row)
                   charge_checked if checked
-                  row[index] = assign(value, column, convert)
+                  row[index] = assign_stored(t, value, column, convert)
                 end
               end
             end
@@ -331,16 +330,14 @@ module JedNative
       columns = table_columns(table)
       constraints.each do |constraint|
         if constraint[:kind] == :exclude
-          predicate = compile_bound_predicate(constraint, columns)
-          elements = constraint[:elements].map { |element| [compile(element[:expr], columns), element[:op]] }
+          check = exclusion_check(constraint, columns)
           keys = []
           table[:rows].each do |row|
-            next if predicate && evaluate(predicate, row) != true
-            key = elements.map { |expression, _| evaluate(expression, row) }
+            next if check.predicate && evaluate(check.predicate, row) != true
+            key = check.expressions.map { |expression| evaluate(expression, row) }
             keys.each do |other|
               charge
-              conflict = elements.each_index.all? { |index| exclusion_match?(elements[index][1], key[index], other[index]) }
-              raise Error.new('23P01', 'exclusion constraint violation') if conflict
+              raise exclusion_violation(table, constraint, key, other, existing: true) if exclusion_conflict?(check, key, other)
             end
             keys << key
           end
@@ -402,13 +399,14 @@ module JedNative
       end
     end
 
-    def drop_incoming_foreign_keys(table, columns, cascade)
+    def drop_incoming_foreign_keys(table, columns, cascade, dropping_columns: false)
       @tables.transform_values! do |other|
         constraints = other[:name] == table[:name] ? table[:constraints] : other[:constraints]
         dependencies = constraints.select do |constraint|
           next false unless constraint[:kind] == :foreign_key && constraint[:table] == table[:name]
           refs = constraint[:ref_columns] || table[:constraints].find { |item| item[:kind] == :primary_key }&.dig(:columns) || []
-          (refs & columns).any?
+          # A self-reference that uses the dropped column goes with it.
+          (refs & columns).any? && !(other[:name] == table[:name] && (constraint[:columns] & columns).any? && dropping_columns)
         end
         raise Error.new('2BP01', 'foreign key depends on column or key') unless dependencies.empty? || cascade
         if other[:name] == table[:name]

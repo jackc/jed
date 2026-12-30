@@ -81,10 +81,9 @@ module JedNative
 
     def cast_value(value, type, source_type: nil)
       if value.is_a?(String) && (fields = @types[type])
-        text = value.strip
-        raise Error.new('22P02', 'malformed record literal') unless text.start_with?('(') && text.end_with?(')')
-        values = text == '()' && fields.empty? ? [] : Types.split_container(text[1...-1])
-        raise Error.new('22P02', 'record field count differs') unless fields.length == values.length
+        values = Types.split_record(value)
+        values = [] if fields.empty? && values == [nil]
+        raise Error.new('22P02', "malformed record literal: \"#{value}\" for type #{type}") unless values && fields.length == values.length
         values = fields.each_with_index.map do |field, index|
           if values[index] && host_column_typmod(field) && host_type(field[:type].delete_suffix('[]'))&.typmod_input
             assign(values[index], field)

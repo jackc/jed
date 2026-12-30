@@ -368,7 +368,7 @@ module JedNative
       n = NumberTemplate.new(template)
       number = NumberProcessor.new(n, '', 0, '', input).run
       decimal = Decimal.parse(number)
-      raise Error.new('22003', 'numeric field overflow') if !decimal.zero? && decimal.coefficient.abs.to_s.length - decimal.scale > n.pre + n.multi
+      Types.numeric_overflow(n.pre + n.multi, n.post) if !decimal.zero? && decimal.coefficient.abs.to_s.length - decimal.scale > n.pre + n.multi
       if n.has?(:multiply)
         decimal *= DecimalMath.power(Decimal.new(10), Decimal.new(-n.multi), context)
       end

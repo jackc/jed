@@ -38,7 +38,7 @@ module JedNative
       step(context, scale, false, value)
       estimate = value.to_f
       if estimate.abs >= 2000 * 3
-        raise Error.new('22003', 'numeric value out of range') if estimate.positive?
+        Types.out_of_range('decimal') if estimate.positive?
         return Decimal.new(0, [scale, 0].max)
       end
       decimal_weight = (estimate * 0.434294481903252).truncate
@@ -122,7 +122,7 @@ module JedNative
         unless base.zero?
           estimate = (ln_value(base.abs, 30, context).divide(ln_value(Decimal.new(10), 30, context), 30) * n).to_f
         end
-        raise Error.new('22003', 'numeric value out of range') if estimate > Decimal::MAX_DIGITS
+        Types.out_of_range('decimal') if estimate > Decimal::MAX_DIGITS
         return Decimal.new(0, 1000) if estimate + 1 < -1000
         scale = scale_for(estimate.truncate, base, exponent)
         return Decimal.new(1).round(scale) if n.zero?
@@ -155,7 +155,7 @@ module JedNative
       logarithm = ln_value(base, local, context)
       exponent_value = mul(logarithm, exponent, local)
       estimate = exponent_value.to_f * 0.434294481903252
-      raise Error.new('22003', 'numeric value out of range') if estimate > Decimal::MAX_DIGITS
+      Types.out_of_range('decimal') if estimate > Decimal::MAX_DIGITS
       return Decimal.new(0, 1000) if estimate < -1000
       scale = scale_for(estimate.truncate, base, exponent)
       local = [[scale + estimate.truncate, 0].max - ln_w + 8, 0].max

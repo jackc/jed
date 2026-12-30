@@ -22,7 +22,9 @@ module JedNative
         return node unless node.key?(step) || last && mode != :delete && create
         result = node.dup
         if last
-          raise Error.new('22023', 'cannot replace existing key') if mode == :insert && node.key?(step)
+          if mode == :insert && node.key?(step)
+            raise Error.new('22023', 'cannot replace existing key', hint: 'Try using the function jsonb_set to replace key value.')
+          end
           mode == :delete ? result.delete(step) : result[step] = value
         else
           result[step] = walk(node[step], path, position + 1, value, mode, create, after)
@@ -179,7 +181,10 @@ module JedNative
           if replacement.nil?
             case treatment
             when 'return_target' then return target
-            when 'raise_exception' then raise Error.new('22004', 'JSON value must not be null')
+            when 'raise_exception'
+              raise Error.new('22004', 'JSON value must not be null',
+                              detail: 'Exception was raised because null_value_treatment is "raise_exception".',
+                              hint: 'To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.')
             when 'delete_key' then mode = :delete
             when 'use_json_null' then replacement = JsonValue.new(nil)
             else raise Error.new('22023', message)

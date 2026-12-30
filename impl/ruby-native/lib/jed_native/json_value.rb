@@ -18,14 +18,14 @@ module JedNative
         node, depth = pending.pop
         next unless node.is_a?(Hash) || node.is_a?(Array)
         depth += 1
-        raise Error.new('54001', 'JSON nesting limit exceeded') if depth > 256
+        raise Error.new('54001', "json nesting depth exceeds the maximum of #{JsonParser::MAX_DEPTH}") if depth > JsonParser::MAX_DEPTH
         children = node.is_a?(Hash) ? node.values : node
         children.each { |child| pending << [child, depth] }
       end
     end
     def self.parse(text, binary: false)
       text = text.to_s if text.is_a?(self)
-      raise Error.new('22P02', 'invalid input syntax for JSON') unless text.is_a?(String)
+      raise Error.new('22P02', 'invalid input syntax for type json') unless text.is_a?(String)
       parser = JsonParser.new(text, unicode: binary)
       new(parser.parse, binary: binary, source: binary ? nil : text)
     end
@@ -220,137 +220,6 @@ module JedNative
       return nil unless text.is_a?(String) && /\A[ \t\r\n\v\f]*[+-]?\d+\z/.match?(text)
       number = text.to_i
       number.between?(-2_147_483_648, 2_147_483_647) ? number : nil
-    end
-  end
-
-  class JsonParser
-    attr_reader :last_tree
-    def initialize(text, unicode: true, spans: false)
-      @text, @index, @depth = text, 0, 0
-      @unicode, @spans = unicode, spans
-    end
-    def parse
-      value = node
-      whitespace
-      error unless @index == @text.length
-      value
-    end
-    def error = raise(Error.new('22P02', 'invalid input syntax for JSON'))
-    def whitespace
-      @index += 1 while @index < @text.length && " \t\n\r".include?(@text[@index])
-    end
-    def node
-      whitespace
-      start = @index
-      @depth += 1
-      raise Error.new('54001', 'JSON nesting limit exceeded') if @depth > 257
-      char = @text[@index]
-      raise Error.new('54001', 'JSON nesting limit exceeded') if @depth > 256 && (char == '[' || char == '{')
-      children = []
-      value = case char
-              when '"' then string
-              when '['
-                @index += 1
-                list = []
-                whitespace
-                unless @text[@index] == ']'
-                  loop do
-                    list << node
-                    children << @last_tree if @spans
-                    whitespace
-                    break unless @text[@index] == ','
-                    @index += 1
-                  end
-                end
-                error unless @text[@index] == ']'
-                @index += 1
-                list
-              when '{'
-                @index += 1
-                object = {}
-                whitespace
-                unless @text[@index] == '}'
-                  loop do
-                    whitespace
-                    error unless @text[@index] == '"'
-                    key_start = @index
-                    key = string
-                    key_finish = @index
-                    whitespace
-                    error unless @text[@index] == ':'
-                    @index += 1
-                    object[key] = node
-                    children << [key, @last_tree, key_start, key_finish] if @spans
-                    whitespace
-                    break unless @text[@index] == ','
-                    @index += 1
-                  end
-                end
-                error unless @text[@index] == '}'
-                @index += 1
-                object
-              when 't' then literal('true', true)
-              when 'f' then literal('false', false)
-              when 'n' then literal('null', nil)
-              else
-                m = /\A-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.match(@text[@index..])
-                error unless m
-                @index += m[0].length
-                Decimal.parse(m[0])
-              end
-      @depth -= 1
-      @last_tree = { start: start, finish: @index, value: value, children: children, kind: char == '{' ? :object : char == '[' ? :array : :scalar } if @spans
-      value
-    end
-    def literal(word, value)
-      error unless @text[@index, word.length] == word
-      @index += word.length
-      value
-    end
-    def string
-      @index += 1
-      output = +''
-      loop do
-        error if @index >= @text.length
-        char = @text[@index]
-        @index += 1
-        return output if char == '"'
-        if char == '\\'
-          escaped = @text[@index]
-          @index += 1
-          case escaped
-          when '"', '\\', '/' then output << escaped
-          when 'b' then output << "\b"
-          when 'f' then output << "\f"
-          when 'n' then output << "\n"
-          when 'r' then output << "\r"
-          when 't' then output << "\t"
-          when 'u'
-            hex = @text[@index, 4]
-            error unless hex && /\A[0-9a-fA-F]{4}\z/.match?(hex)
-            code = hex.to_i(16)
-            @index += 4
-            unless @unicode
-              output << (code.between?(0xd800, 0xdfff) ? "\\u#{hex}" : code.chr(Encoding::UTF_8))
-              next
-            end
-            if (0xd800..0xdbff).cover?(code)
-              error unless @text[@index, 2] == '\\u'
-              low = @text[@index + 2, 4]
-              error unless low && /\A[dD][c-fC-F][0-9a-fA-F]{2}\z/.match?(low)
-              code = 0x10000 + (code - 0xd800) * 1024 + low.to_i(16) - 0xdc00
-              @index += 6
-            end
-            error if (0xd800..0xdfff).cover?(code)
-            raise Error.new('22P05', 'unsupported Unicode escape sequence') if code.zero?
-            output << code.chr(Encoding::UTF_8)
-          else error
-          end
-        else
-          error if char.ord < 32
-          output << char
-        end
-      end
     end
   end
 end

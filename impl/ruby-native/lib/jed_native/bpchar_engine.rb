@@ -16,7 +16,7 @@ module JedNative
       result = super(value, column.merge(type_mod: nil, typmod: nil), source)
       return nil if result.nil?
 
-      Types.bpchar_assign(Types.cast(result, 'bpchar'), mod.is_a?(Hash) ? mod[:precision] : Array(mod).first)
+      Types.bpchar_assign(Types.cast(result, 'bpchar'), mod.is_a?(Hash) ? mod[:precision] : Array(mod).first, column[:name])
     end
 
     COMPARE_OPS = (Resolution::COMPARISONS + ['is distinct from', 'is not distinct from']).freeze

@@ -106,7 +106,9 @@ module JedNative
         table_name, ordinal = @sequences[name][:owned_by]
         column = table_name && @tables[table_name]&.dig(:columns, ordinal)
         next unless column && column[:identity]
-        raise Error.new('2BP01', "cannot drop sequence #{name} because column #{column[:name]} of table #{table_name} requires it")
+        table_name = DefinitionText.quote(local_domain_name(table_name))
+        raise Error.new('2BP01', "cannot drop sequence #{DefinitionText.quote(name)} because column #{column[:name]} of table #{table_name} requires it",
+                        hint: "You can drop column #{column[:name]} of table #{table_name} instead.")
       end
       names
     end

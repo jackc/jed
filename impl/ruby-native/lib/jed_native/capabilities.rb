@@ -62,13 +62,17 @@ module JedNative
       values.uniq
     end
 
-    def require_privilege(name, operation, function: false)
+    def privilege?(name, operation)
       public_name = local_domain_name(name)
-      defaults = function ? [:execute] : @default_privileges
+      defaults = operation == :execute ? [:execute] : @default_privileges
       grants = @privilege_grants[public_name] || []
       revoked = @privilege_revokes[public_name] || []
-      return if (defaults.include?(operation) || grants.include?(operation)) && !revoked.include?(operation)
-      raise Error.new('42501', "permission denied for #{function ? 'function' : 'table'} #{public_name}")
+      (defaults.include?(operation) || grants.include?(operation)) && !revoked.include?(operation)
+    end
+
+    def require_privilege(name, operation, function: false)
+      return if privilege?(name, operation)
+      raise Error.new('42501', "permission denied for #{function ? 'function' : 'table'} #{local_domain_name(name)}")
     end
 
     def authorize_node(node, ctes, tables, seen_views)

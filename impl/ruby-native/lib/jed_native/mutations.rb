@@ -4,7 +4,6 @@ module JedNative
   # Mutations build a private end state. Expressions and RETURNING read the
   # pre-statement table until validation finishes and the replacement is published.
   module Mutations
-    INSERT_DEFAULT = Object.new.freeze
     def insert(stmt)
       t = table(stmt[:table])
       if stmt[:default_values] && (stmt[:columns] || stmt[:overriding])
@@ -54,24 +53,18 @@ module JedNative
         end
       end
       assignment_columns = t[:columns].map { |column| column.merge(nullable: true) }
-      unassigned = (0...t[:columns].length).to_a - (stmt[:default_values] ? [] : indices)
-      candidates = inputs.each_with_index.map do |input, row_index|
+      positions = Array.new(t[:columns].length) { |ordinal| indices.index(ordinal) unless stmt[:default_values] }
+      # Every VALUES slot is evaluated before a row is coerced to its columns.
+      candidates = source ? inputs : inputs.each_with_index.map do |input, row_index|
         values_start = @cost if @explain_profile_frames
-        candidate = Array.new(t[:columns].length)
-        indices.each_with_index do |ordinal, position|
-          next if stmt[:default_values]
-          column = t[:columns][ordinal]
-          expr = source ? prepared[position] : prepared[row_index][position]
-          if column[:identity] && stmt[:overriding] == 'user' || !source && input[position][:kind] == :default
-            candidate[ordinal] = INSERT_DEFAULT
-          else
-            value = source ? input[position] : assignment_value(expr)
-            candidate[ordinal] = assign(value, assignment_columns[ordinal], expr)
-          end
+        values = Array.new(input.length)
+        positions.each_with_index do |position, ordinal|
+          next unless position
+          expression = prepared[row_index][position] || defaults[ordinal]
+          values[position] = assignment_value(expression) if expression
         end
-        unassigned.each { |ordinal| candidate[ordinal] = INSERT_DEFAULT }
         profile_accumulate(:values, @cost - values_start) if @explain_profile_frames
-        candidate
+        values
       end
       conflict = stmt[:on_conflict]
       scope = table_columns(t, stmt[:alias] || t[:name])
@@ -91,13 +84,15 @@ module JedNative
       # row and ON CONFLICT pay after every check (cost.md §2 "Calibration").
       per_row_write = !conflict && (source || candidates.length > 1)
       key_probes = unique_key_probes(t) unless conflict
-      candidates.each do |candidate|
-        # Defaults retain their per-candidate schedule: sequence defaults in an
-        # ON CONFLICT update interleave with the next candidate's defaults.
-        candidate.each_index do |ordinal|
-          next unless candidate[ordinal].equal?(INSERT_DEFAULT)
-          expr = defaults[ordinal]
-          candidate[ordinal] = default_value(expr, assignment_columns[ordinal])
+      candidates.each_with_index do |values, row_index|
+        # An omitted column's default is evaluated in its place among the columns, so that sequence
+        # defaults in an ON CONFLICT update interleave with the next candidate's.
+        candidate = assignment_columns.each_with_index.map do |column, ordinal|
+          position = positions[ordinal]
+          next default_value(t, defaults[ordinal], column) unless position
+          expression = source ? prepared[position] : prepared[row_index][position]
+          next assign_default(t, values[position], defaults[ordinal], column) unless expression
+          assign_stored(t, values[position], column, expression)
         end
         compute_generated(t, candidate, generation)
         validate_candidate(t, candidate, checks)
@@ -300,25 +295,34 @@ module JedNative
     def apply_assignments(t, original, context, assignments, retain: false)
       replacement = retain ? mutation_copy_row(t, original) : original.dup
       assignments.each do |target, expression|
-        replacement[target] = assign(evaluate(expression, context), t[:columns][target].merge(nullable: true), expression)
+        replacement[target] = assign_stored(t, evaluate(expression, context), t[:columns][target].merge(nullable: true), expression)
       end
       replacement
     end
 
+    # What a written row must satisfy: the expression of each virtual NOT NULL column by ordinal, and
+    # each CHECK with its name.
+    CandidateChecks = Struct.new(:virtual, :checks)
+
     def mutation_checks(t)
       scope = table_columns(t)
-      t[:constraints].select { |c| c[:kind] == :check }.sort_by { |c| c[:name].to_s.b }.map do |check|
-        with_stored_bindings(check[:host_deps]) { fold_constants(compile_boolean_value(check[:expr], scope)) }
+      checks = t[:constraints].select { |c| c[:kind] == :check }.sort_by { |c| c[:name].to_s.b }.map do |check|
+        [check[:name], with_stored_bindings(check[:host_deps]) { fold_constants(compile_boolean_value(check[:expr], scope)) }]
       end
+      CandidateChecks.new({}, checks)
     end
 
+    # NOT NULL over the complete row in column order, then the CHECKs.
     def validate_candidate(t, row, checks)
       t[:columns].each_with_index do |column, index|
         next unless column[:nullable] == false
-        absent = row.respond_to?(:null_at?) ? row.null_at?(index) : row[index].nil?
-        raise Error.new('23502', "NULL in #{column[:name]}") if absent
+        absent = if (expression = checks.virtual[index]) then evaluate(expression, row).nil?
+                 elsif row.respond_to?(:null_at?) then row.null_at?(index)
+                 else row[index].nil?
+                 end
+        raise not_null_violation(t, column[:name], row) if absent
       end
-      checks.each { |expression| raise Error.new('23514', 'check constraint violation') if evaluate(expression, row) == false }
+      checks.checks.each { |name, expression| raise check_violation(t, name, row) if evaluate(expression, row) == false }
     end
 
     def mutation_returning(stmt, t, operation)

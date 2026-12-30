@@ -583,7 +583,12 @@ module JedNative
         end
       end
       result = @tables[name].merge(rows: rows, rowids: rows.rowids, next_rowid: next_id)
-      validate_rows(result.merge(constraints: result[:constraints].reject { |constraint| constraint[:kind] == :check }), rows)
+      begin
+        validate_rows(result.merge(constraints: result[:constraints].reject { |constraint| constraint[:kind] == :check }), rows)
+      rescue Error => error
+        error.detail = nil # an earlier part of the statement staged the key (error-fields.md §9.2)
+        raise
+      end
       @tables[name] = result
       @cte_working_tables = @tables
     end

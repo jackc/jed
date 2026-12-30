@@ -133,18 +133,22 @@ module JedNative
       error if point > 0x10ffff
       point
     end
+    def surrogate_error(rule)
+      raise Error.new('22P02', 'invalid input syntax for type jsonpath', detail: "Unicode #{rule}.")
+    end
     def decode_points(points)
       result, index = +'', 0
       while index < points.length
         point = points[index]
-        raise Error.new('22P05', 'unsupported Unicode escape sequence') if point.zero?
+        raise Error.new('22P05', 'unsupported Unicode escape sequence', detail: '\u0000 cannot be converted to text.') if point.zero?
         if point.between?(0xd800, 0xdbff)
           low = points[index + 1]
-          raise Error.new('22P02', 'invalid input syntax for type jsonpath') unless low&.between?(0xdc00, 0xdfff)
+          surrogate_error('high surrogate must not follow a high surrogate') if low&.between?(0xd800, 0xdbff)
+          surrogate_error('low surrogate must follow a high surrogate') unless low&.between?(0xdc00, 0xdfff)
           point = 0x10000 + (point - 0xd800) * 1024 + low - 0xdc00
           index += 1
         elsif point.between?(0xdc00, 0xdfff)
-          raise Error.new('22P02', 'invalid input syntax for type jsonpath')
+          surrogate_error('low surrogate must follow a high surrogate')
         end
         result << point.chr(Encoding::UTF_8)
         index += 1

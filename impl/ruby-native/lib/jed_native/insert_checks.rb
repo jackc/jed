@@ -30,20 +30,23 @@ module JedNative
 
     private
 
-    UniqueKeySpec = Struct.new(:primary, :name, :ordinals, :expressions, :predicate)
+    UniqueKeySpec = Struct.new(:key, :ordinals, :expressions, :predicate) do
+      def primary = key[:kind] == :primary_key
+      def name = key[:name].to_s
+    end
 
     def unique_key_specs(table)
       columns = table_columns(table)
       specs = table[:constraints].filter_map do |constraint|
         next unless %i[primary_key unique].include?(constraint[:kind])
         ordinals = constraint[:columns].map { |name| columns.index { |column| column[:name] == name } }
-        UniqueKeySpec.new(constraint[:kind] == :primary_key, constraint[:name].to_s, ordinals)
+        UniqueKeySpec.new(constraint, ordinals)
       end
       table[:indexes].each do |index|
         next unless index[:unique]
         elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
         expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
-        specs << UniqueKeySpec.new(false, index[:name], nil, expressions, compile_bound_predicate(index, columns))
+        specs << UniqueKeySpec.new(index, nil, expressions, compile_bound_predicate(index, columns))
       end
       specs.sort_by { |spec| [spec.primary ? 0 : 1, spec.name.b] }
     end
@@ -56,7 +59,7 @@ module JedNative
         unmetered_index_entries do
           values = unique_key(spec, row) or next
           key = table[:native_primary_metadata] ? ordered_key(table, index, values) : grouping_key(values)
-          raise Error.new('23505', 'duplicate key') if seen.key?(key) || !stored_key_rows(table, index, values).none?
+          raise unique_violation(table, spec.key, values) if seen.key?(key) || !stored_key_rows(table, index, values).none?
           seen[key] = true
         end
       end

@@ -152,7 +152,7 @@ module JedNative
     end
 
     # char(n) on assignment: pad short values; a longer one is 22001 unless the excess is spaces.
-    def bpchar_assign(value, length)
+    def bpchar_assign(value, length, column = nil)
       value = Bpchar.new(value) unless value.is_a?(Bpchar)
       return value unless length
 
@@ -160,7 +160,9 @@ module JedNative
       size = text.length
       return Bpchar.new(text + ' ' * (length - size)) if size < length
       return value if size == length
-      raise Error.new('22001', "value too long for type character(#{length})") unless text[length..].match?(/\A *\z/)
+      unless text[length..].match?(/\A *\z/)
+        raise Error.new('22001', "value too long for type character(#{length}) in column #{column}", data_type_name: "bpchar(#{length})", column_name: column)
+      end
 
       Bpchar.new(text[0, length])
     end

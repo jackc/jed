@@ -98,7 +98,7 @@ module JedNative
                     when :cascade then tuple[position]
                     when :set_default then defaults[position] && evaluate(defaults[position], [])
                     end
-            replacement[index] = assign(value, child[:columns][index])
+            replacement[index] = assign_stored(child, value, child[:columns][index].merge(nullable: true))
           end
           compute_generated(child, replacement, generation) if generation
           validate_candidate(child, replacement, checks)
@@ -180,13 +180,13 @@ module JedNative
       if path
         pages, rows = fk_probe(child, path, locals, key)
         debit(pages)
-        raise Error.new('23503', 'referencing row still exists') unless rows.empty?
+        raise remaining_reference(child, parent, foreign, remote, key) unless rows.empty?
       else
         debit(full_scan_pages(child))
         charge_scan_payload(child, nil, locals)
         child[:rows].each do |row|
           charge
-          raise Error.new('23503', 'referencing row still exists') if fk_tuple_equal?(locals.map { |index| row[index] }, key)
+          raise remaining_reference(child, parent, foreign, remote, key) if fk_tuple_equal?(locals.map { |index| row[index] }, key)
         end
       end
     end

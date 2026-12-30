@@ -345,7 +345,7 @@ module JedNative
         raise Error.new('42804', "cannot assign #{source_type} to #{target}")
       end
       if value.nil?
-        raise Error.new('23502', "NULL in #{column[:name]}") if column[:nullable] == false
+        raise Error.new('23502', "null value in column #{column[:name]} violates not-null constraint", column_name: column[:name]) if column[:nullable] == false
         return nil
       end
       result = cast_value(value, target, source_type: source_type)
@@ -355,7 +355,9 @@ module JedNative
         result = Types.coerce_decimal(result, precision, scale)
       elsif mod && target == 'text'
         max = mod.is_a?(Hash) ? mod[:precision] : Array(mod).first
-        raise Error.new('22001', 'string too long') if result.rstrip.length > max
+        if result.sub(/ +\z/, '').length > max
+          raise Error.new('22001', "value too long for type varchar(#{max}) in column #{column[:name]}", data_type_name: "varchar(#{max})", column_name: column[:name])
+        end
         result = result[0, max]
       end
       result
@@ -383,85 +385,6 @@ module JedNative
       when 'timestamp', 'timestamptz', 'time', 'interval'
         raise Error.new('22023', 'invalid temporal precision') if precision && !precision.between?(0, 6)
       else raise Error.new('0A000', "a type modifier is not supported for type #{type}") # layout-classes.md §13.1
-      end
-    end
-
-    # Each of +rows+ references a key of its parent. A self-reference reads +t+.
-    def validate_foreign(t, rows, constraint, cols)
-      parent_name = constraint[:table] || constraint[:ref_table] || constraint[:references]&.dig(:table)
-      parent = parent_name == t[:name] ? t : table(parent_name)
-      names = constraint[:ref_columns] || constraint[:reference_columns] || constraint[:references]&.dig(:columns)
-      names ||= parent[:constraints].find { |c| c[:kind] == :primary_key }&.dig(:columns)
-      raise Error.new('42830', 'no referenced key') unless names
-      indices = constraint[:columns].map { |n| cols.index { |c| c[:name] == n } }
-      parent_indices = names.map { |n| parent[:columns].index { |c| c[:name] == n } }
-      keys = parent[:rows].to_h { |r| [parent_indices.map { |i| r[i] }, true] }
-      rows.each do |row|
-        key = indices.map { |i| row[i] }
-        if key.any?(&:nil?)
-          raise Error.new('23503', 'MATCH FULL does not allow mixed nulls') if constraint[:match] == :full && !key.all?(&:nil?)
-          next
-        end
-        matches = keys.key?(key) || keys.each_key.any? { |candidate| key.zip(candidate).all? { |a, b| Types.compare(a, b).zero? } }
-        raise Error.new('23503', 'foreign key violation') unless matches
-      end
-    end
-
-    def validate_rows(t, rows)
-      cols = table_columns(t)
-      constraints = t[:constraints]
-      constraints.each do |constraint|
-        case constraint[:kind]
-        when :primary_key, :unique
-          indices = constraint[:columns].map { |name| cols.index { |c| c[:name] == name } }
-          seen = {}
-          rows.each do |row|
-            key = indices.map { |i| row[i] }
-            if key.any?(&:nil?)
-              raise Error.new('23502', 'NULL primary key') if constraint[:kind] == :primary_key
-              next
-            end
-            raise Error.new('23505', 'duplicate key') if seen.key?(key)
-            seen[key] = true
-          end
-        when :check
-          expr = compile_bound(constraint[:expr], cols, constraint[:host_deps])
-          raise Error.new('42804', 'CHECK must be boolean') unless %w[boolean unknown].include?(expr.type)
-          rows.each { |row| raise Error.new('23514', 'check constraint violation') if evaluate(expr, row) == false }
-        when :foreign_key
-          unless @checking_foreign_keys
-            @foreign_key_checks[t[:name]] = true
-            next
-          end
-          validate_foreign(t, rows, constraint, cols)
-        when :exclude
-          predicate = compile_bound_predicate(constraint, cols)
-          elements = constraint[:elements].map { |e| [compile(e[:expr], cols), e[:op]] }
-          keys = rows.filter_map do |row|
-            next if predicate && evaluate(predicate, row) != true
-            elements.map { |e, _| evaluate(e, row) }
-          end
-          keys.each_with_index do |left, i|
-            keys.take(i).each do |right|
-              conflict = elements.each_index.all? { |j| exclusion_match?(elements[j][1], left[j], right[j]) }
-              raise Error.new('23P01', 'exclusion constraint violation') if conflict
-            end
-          end
-        end
-      end
-      t[:indexes].each do |index|
-        next unless index[:unique]
-        elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
-        expressions = elements.map { |e| compile_bound(e[:expr], cols, index[:host_deps]) }
-        predicate = compile_bound_predicate(index, cols)
-        seen = {}
-        rows.each do |row|
-          next if predicate && evaluate(predicate, row) != true
-          key = expressions.map { |e| evaluate(e, row) }
-          next if key.any?(&:nil?)
-          raise Error.new('23505', 'duplicate unique index key') if seen[key]
-          seen[key] = true
-        end
       end
     end
 
@@ -883,7 +806,7 @@ module JedNative
       right_preserved = %i[right full right_outer full_outer].include?(kind)
       lateral = dependency || source[:lateral] && !right_preserved
       if dependency && right_preserved
-        raise Error.new('42P10', 'invalid lateral reference in RIGHT/FULL JOIN')
+        raise lateral_join_error
       end
       index_plan = source[:native_index_plan]
       index_plan ||= join_index_plan(left, source, kind, on, using) unless lateral || source[:native_join_algorithm]
@@ -1341,14 +1264,8 @@ module JedNative
       return nil if value.nil?
       if @types.key?(type)
         fields = @types[type]
-        text_input = value.is_a?(String)
-        values = text_input ? Types.split_container(value[1...-1]) : value
-        raise Error.new('42846', "cannot cast to #{type}") unless values.is_a?(Array) && values.length == fields.length
-        values = fields.each_with_index.map do |field, i|
-          under_modifier = text_input && host_column_typmod(field) && host_type(field[:type].delete_suffix('[]'))&.typmod_input
-          input = text_input && !under_modifier ? cast_value(values[i], field[:type]) : values[i]
-          assign(input, field)
-        end
+        raise Error.new('42846', "cannot cast to #{type}") unless value.is_a?(Array) && value.length == fields.length
+        values = fields.zip(value).map { |field, item| assign(item, field) }
         CompositeValue.new(values, type_name: type, field_names: fields.map { |f| f[:name] })
       elsif type.end_with?('[]') && @types.key?(type[0...-2])
         ArrayValue.new(value.map { |v| cast_value(v, type[0...-2]) }, element_type: type[0...-2])
@@ -1652,7 +1569,7 @@ module JedNative
         expression.value == '%' ? a.remainder(b) : (a.abs / b.abs) * (a.negative? != b.negative? ? -1 : 1)
       end
       bounds = expression.extra
-      raise Error.new('22003', "integer out of range for #{expression.type}") unless value.between?(bounds[:minimum], bounds[:maximum])
+      Types.out_of_range(expression.type) unless value.between?(bounds[:minimum], bounds[:maximum])
       value
     end
 

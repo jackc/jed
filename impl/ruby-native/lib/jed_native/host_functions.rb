@@ -301,7 +301,7 @@ module JedNative
         unless value.is_a?(Integer)
           raise Error.new('22000', "host function #{function.name} returned #{Types.infer(value)}, expected #{type}")
         end
-        raise Error.new('22003', "#{type} out of range") if value < bounds[0] || value >= bounds[1]
+        Types.out_of_range(type) if value < bounds[0] || value >= bounds[1]
         return value
       end
       if type.end_with?('[]')
@@ -332,7 +332,7 @@ module JedNative
         next if item.nil?
         if bounds
           return unless item.is_a?(Integer)
-          raise Error.new('22003', "#{element} out of range") if item < bounds[0] || item >= bounds[1]
+          Types.out_of_range(element) if item < bounds[0] || item >= bounds[1]
         elsif %w[f32 f64].include?(element)
           return unless item.is_a?(Float)
           copy[index] = cast_value(item, element, source_type: element) if element == 'f32'
@@ -547,19 +547,6 @@ module JedNative
           constraint[:host_deps] = dependencies
         end
       end
-    end
-    def validate_rows(table, rows)
-      scope = table_columns(table)
-      table[:constraints].each do |constraint|
-        next unless constraint[:kind] == :check
-        verify_host_dependencies(constraint[:host_deps], "check #{constraint[:name]}")
-        actual = host_dependencies(compile_bound(constraint[:expr], scope, constraint[:host_deps]), check: true)
-        if constraint[:host_deps] && actual != constraint[:host_deps]
-          raise Error.new('XX002', 'CHECK resolved host dependency changed')
-        end
-      end
-      table[:indexes].each { |index| verify_index_bindings(index) }
-      super
     end
     def dispatch(statement)
       if %i[insert update delete merge].include?(statement[:kind]) && (stored = @tables[statement[:table]])
