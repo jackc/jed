@@ -211,6 +211,15 @@ and `#execute_prepared` eagerly collect the result and expose its final cost and
 `rows_affected`. The shared corpus checks values, types, names, errors and costs;
 separate host tests cover settings, callbacks, cursor lifetimes and file operations.
 
+`Rows#stats` is a snapshot of the cursor: `actual_rows`, `actual_cost` and
+`complete`. A session opened with `capture_plan: true` adds `plan` (the operators
+with their estimates) and `plan_choices`, a request that
+`session.prepare_with_plan(sql, request)` accepts
+([plan-replay.md](../../spec/design/plan-replay.md)). A malformed, unsupported or
+unavailable request is refused as the specification says. Execution does not
+follow the selected plan yet, so a request changes the captured plan and not the
+work done, and the actual counts of each `plan` node stay unknown.
+
 An immutable `Environment` can register Ruby scalar or batch functions with
 `register_function(name:, args:, returns:, ...)`. Pass it as `environment:` when
 opening a database. Host functions are an explicit escape from built-in purity;

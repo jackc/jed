@@ -145,6 +145,11 @@ module JedNative
       raise Error.new('42601', 'expected one SQL statement') unless statements.length == 1
       @ast = statements.first
     end
+
+    # The same statement held to a plan request (plan-replay.md).
+    def requesting(choices)
+      dup.tap { |copy| copy.instance_variable_set(:@ast, @ast.merge(plan_request: choices)) }
+    end
   end
 
   class Database
@@ -350,7 +355,7 @@ module JedNative
 
   def self.file_database(path, create, options)
     require_relative 'jed_native/persistence'
-    engine_options = options.select { |key, _| %i[environment max_cost max_scalar_bytes max_sql_length lifetime_max_cost allow_ddl allow_temp_ddl allow_host_kernels default_privileges max_query_memory_bytes work_mem max_temp_storage_bytes scratch_encryption].include?(key) }
+    engine_options = options.select { |key, _| %i[environment max_cost max_scalar_bytes max_sql_length lifetime_max_cost allow_ddl allow_temp_ddl allow_host_kernels default_privileges max_query_memory_bytes work_mem max_temp_storage_bytes scratch_encryption capture_plan].include?(key) }
     storage_options = options.reject { |key, _| engine_options.key?(key) }
     db = Database.new(**engine_options)
     db.engine.attach_storage(path: path, create: create, **storage_options)
@@ -462,6 +467,7 @@ require_relative 'jed_native/plan_builder'
 require_relative 'jed_native/plan_mutation'
 require_relative 'jed_native/plan_render'
 require_relative 'jed_native/query_planner'
+require_relative 'jed_native/execution_stats'
 require_relative 'jed_native/relation_fields'
 require_relative 'jed_native/dependent_objects'
 require_relative 'jed_native/deep_stack'

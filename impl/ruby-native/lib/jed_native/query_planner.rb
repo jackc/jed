@@ -25,11 +25,10 @@ module JedNative
     include PlanRender
 
     # `params` are the bound values, empty for a plan that does not know them.
-    # `request` constrains the planned SELECT itself, not its subqueries.
-    def initialize(engine, params = [], request: nil)
+    # A `plan_request` constrains the SELECT that carries it, not its subqueries.
+    def initialize(engine, params = [])
       @engine = engine
       @params = params
-      @request = request
       @shapes = {}.compare_by_identity
       @bound_literals = {}.compare_by_identity
       @localized = {}
@@ -43,11 +42,12 @@ module JedNative
     end
 
     def plan(statement)
-      @requested_statement = statement if @request
+      @requested_statement = statement if statement[:plan_request]
       @engine.with_planner(self) { plan_statement(statement) }
     end
 
     def explain(statement, verbose: false)
+      @requested_statement = statement if statement[:plan_request]
       @engine.with_planner(self) { super }
     end
 

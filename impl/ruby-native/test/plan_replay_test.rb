@@ -14,11 +14,12 @@ module RubyPlanReplayTest
 
   def plan(database, sql, request = nil, params = [])
     statement = JedNative::Parser.new(sql).parse.first
+    statement = statement.merge(plan_request: request) if request
     engine = database.engine
     binding = JedNative::ParameterBindings.new(engine, statement).tap(&:resolve)
     engine.instance_variable_set(:@native_binding_types, binding.types)
     engine.instance_variable_set(:@params, binding.bind(params))
-    planner = JedNative::QueryPlanner.new(engine, params, request: request)
+    planner = JedNative::QueryPlanner.new(engine, params)
     planner.plan_choices(planner.plan(statement))
   end
 
@@ -87,6 +88,62 @@ module RubyPlanReplayTest
     end
   end
 
+  def drain(rows)
+    before = rows.stats
+    values = rows.map(&:to_a)
+    after = rows.stats
+    assert(!before.complete && after.complete && before.plan_choices == after.plan_choices, "stats: #{before} #{after}")
+    [after, values]
+  end
+
+  # A request travels with its prepared statement, whatever the session captures.
+  def prepared(database)
+    capturing = database.session(capture_plan: true)
+    quiet = database.session
+    [PAIR, THREE, 'SELECT id FROM orders ORDER BY amount DESC LIMIT 4', 'SELECT id FROM orders WHERE id=2'].each do |sql|
+      natural, values = drain(capturing.query(sql))
+      assert(natural.actual_rows == values.length && natural.plan.first.estimated_rows.positive?, "#{sql}: #{natural}")
+      choices = natural.plan_choices.map(&:dup)
+      statement = capturing.prepare_with_plan(sql, choices)
+      choices[1] << 'changed'
+      stats, replayed = drain(quiet.query_prepared(statement))
+      assert(stats.plan.empty? && stats.plan_choices.empty? && replayed == values, "#{sql}: #{stats}")
+      stats, replayed = drain(capturing.query_prepared(statement))
+      assert(stats.plan_choices == natural.plan_choices && replayed == values, "#{sql}: #{stats}")
+    end
+    rows = capturing.query('SELECT id FROM orders')
+    rows.next
+    rows.close
+    assert(!rows.stats.complete && rows.stats.actual_rows == 1, "closed early: #{rows.stats}")
+
+    statement = capturing.prepare_with_plan('SELECT id FROM orders WHERE amount=200 AND id<$1', ['v1', '1 scan btree:partial amount'])
+    database.execute('CREATE INDEX "partial amount" ON orders(amount) WHERE id<4')
+    [3, 8, 3].each do |limit|
+      if limit == 8
+        refused('22023', 'step 1') { quiet.query_prepared(statement, limit) }
+        refused('22023', 'step 1') { quiet.execute_prepared(statement, limit) }
+      else
+        assert(drain(capturing.query_prepared(statement, limit)).last == [[2]], "limit #{limit}")
+      end
+    end
+  ensure
+    capturing&.close
+    quiet&.close
+  end
+
+  def preparation(database)
+    session = database.session
+    ['DELETE FROM orders', "SELECT nextval('s')", "EXPLAIN #{PAIR}", 'VALUES (1)', 'SELECT 1 UNION SELECT 2', 'WITH w AS (SELECT 1) SELECT * FROM w'].each do |sql|
+      refused('0A000', 'supported base-table SELECT') { session.prepare_with_plan(sql, ['v1', '1 * *']) }
+    end
+    [nil, 'v1', [], ['v1', 1]].each { |request| refused('22023', 'invalid plan request') { session.prepare_with_plan(PAIR, request) } }
+    before = session.lifetime_cost
+    refused('22023', 'step 1') { session.query_prepared(session.prepare_with_plan(PAIR, ['v1', '3 * *'])) }
+    assert(session.lifetime_cost == before, 'a refused plan ran')
+  ensure
+    session&.close
+  end
+
   def run
     database = JedNative.memory
     database.execute('CREATE TABLE orders (id integer PRIMARY KEY, amount integer)')
@@ -97,6 +154,8 @@ module RubyPlanReplayTest
     malformed(database)
     unavailable(database)
     sites(database)
+    prepared(database)
+    preparation(database)
     puts 'plan replay: ok'
   end
 end

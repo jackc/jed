@@ -236,7 +236,7 @@ module JedNative
       Fiber.yield(Row.new(row.map { |value| HostValues.copy(value) }, @row_names))
     end
     def next
-      row = pull
+      row = deliver
       raise StopIteration unless row
       row
     end
@@ -254,7 +254,7 @@ module JedNative
     def each
       return enum_for(:each) unless block_given?
       begin
-        while (row = pull)
+        while (row = deliver)
           yield row
         end
       ensure
@@ -334,7 +334,11 @@ module JedNative
       transient_pin = !@engine.transaction_open? && !@pinned
       @database.shared_capture(self, pin: true, read: true) if transient_pin
       params = params.map { |value| HostValues.copy(value) }
-      ScalarRows.build(self, statement, params) || PointRows.build(self, statement, params) || Rows.new(self, statement, params)
+      captured = @engine.cursor_plan(ast, params) if @engine.capture_plan || ast[:plan_request]
+      rows = ScalarRows.build(self, statement, params) || PointRows.build(self, statement, params) unless ast[:plan_request]
+      rows ||= Rows.new(self, statement, params)
+      rows.captured_plan = captured
+      rows
     rescue Error
       @engine.instance_variable_set(:@failed, true) if @engine.transaction_open? && $!.sqlstate != '25001'
       raise
@@ -384,6 +388,7 @@ module JedNative
     def eager_cursor(statement, params)
       ast = statement.ast
       return unless ast[:kind] == :select && !@engine.transaction_open? && !@engine.max_query_memory_bytes.positive?
+      return if ast[:plan_request]
       return if @session_closed || @engine.instance_variable_get(:@failed)
       # Fresh SQL already resolves once in the eager executor. Only repeat
       # uses can repay a cursor plan's additional metadata admission work.

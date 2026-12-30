@@ -85,10 +85,10 @@ module JedNative
   # search. Only the statement the request was made for is constrained.
   module PlanReplays
     def select_requested_paths(plan, statement)
-      return select_access_paths(plan) unless @request && statement.equal?(@requested_statement)
+      return select_access_paths(plan) unless statement.equal?(@requested_statement)
       raise Error.new('0A000', 'plan replay requires a supported base-table SELECT') unless replayable?(plan)
 
-      @replay = PlanReplay.new(@request)
+      @replay = PlanReplay.new(statement[:plan_request])
       begin
         select_access_paths(plan)
         raise Error.new('0A000', 'plan replay requires a supported base-table SELECT') unless replayable?(plan)
