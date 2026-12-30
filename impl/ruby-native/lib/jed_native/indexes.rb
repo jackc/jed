@@ -9,8 +9,8 @@ module JedNative
     ZERO_SCAN_UNITS = [0, 0].freeze
 
     def storage_page_size(table = nil)
-      return 8192 if table && table[:temporary]
-      return @attachments&.dig(table[:database], :storage)&.page_size || 8192 if table && table[:database]
+      return @attachments&.dig(table[:database], :storage)&.page_size || 8192 if table && table[:database] && !table[:temporary]
+      # A temporary table's pages are of the database's page size (temp-tables.md §6).
       @storage&.page_size || @native_page_size || 8192
     end
 

@@ -128,6 +128,21 @@ module RubyTableWritesTest
     end
   end
 
+  # A temporary table's pages are of the database's page size (temp-tables.md §6).
+  def self.temporary_pages(directory)
+    database = JedNative.create(File.join(directory, 'temporary.jed'), page_size: 256)
+    session = database.session
+    costs = ['TABLE stored', 'TEMP TABLE passing'].map do |kind|
+      session.execute("CREATE #{kind} (id i32 PRIMARY KEY, body text)")
+      name = kind.split.last
+      session.execute("INSERT INTO #{name} SELECT g, 'body ' || g::text FROM generate_series(1, 100) g")
+      session.execute("SELECT count(*) FROM #{name}").cost
+    end
+    raise "equal scans of a stored and a temporary table cost #{costs.join(' and ')}" unless costs.uniq.length == 1
+  ensure
+    database&.close
+  end
+
   # A constraint that ALTER TABLE adds is named after those the table has (constraints.md §4.3).
   def self.added_constraint_names
     JedNative.memory do |database|
@@ -281,6 +296,7 @@ module RubyTableWritesTest
       unchanged_values(directory)
       reindex(directory)
       changed_table_exports(directory)
+      temporary_pages(directory)
     end
     puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, emptied indexes stay empty after reopen, ' \
          'catalog-only ALTERs and REINDEX keep every table tree, mutations commit whatever values they leave, a commit describes the tables it changed, ' \
