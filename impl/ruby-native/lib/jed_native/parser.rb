@@ -471,7 +471,7 @@ module JedNative
         result[:order_by] = terms
       end
       result.update(limits)
-      result.merge(native_query_base: query_base, native_depth: @depth_peak - query_base)
+      result.merge(native_query_base: ParseDepth.new(query_base), native_depth: @depth_peak - query_base)
     ensure
       @depth_peak = [previous_peak || 0, @depth_peak || 0].max
     end
@@ -674,7 +674,7 @@ module JedNative
                    end
       end
       relation[:lateral] = lateral
-      relation[:native_ref_depth] = @depth + 1 if relation[:kind] == :table
+      relation[:native_ref_depth] = ParseDepth.new(@depth + 1) if relation[:kind] == :table
       relation[:name_at] = @index - 1 if @positions && relation[:kind] == :table
       if relation[:kind] == :function && accept('with')
         syntax('WITH ORDINALITY is not supported')

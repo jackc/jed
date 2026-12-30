@@ -302,12 +302,12 @@ module JedNative
     def validate_view_limits(statement)
       return if @views.empty?
       query = statement[:kind] == :create_view ? statement[:query] : statement
-      base = query[:native_query_base] || 0
+      base = query[:native_query_base]&.value || 0
       enclosing = statement[:kind] == :create_view ? 1 : 0
       cache = {}
       view_references(query).each do |source|
         depth, count = view_expansion_metrics(source[:name], cache, [])
-        reference = (source[:native_ref_depth] || 1) - base
+        reference = (source[:native_ref_depth]&.value || 1) - base
         raise Error.new('54001', 'view expansion exceeds nesting depth') if enclosing + reference + depth > Parser::MAX_EXPR_DEPTH
         raise Error.new('54001', 'view expands to more than 1024 definitions') if count > 1024
       end
@@ -318,10 +318,10 @@ module JedNative
       raise Error.new('42P17', 'recursive view definition') if active.include?(name)
       query = bound_view(name)[:query]
       depth, count = [query[:native_depth] || 1, 1].max, 1
-      base = query[:native_query_base] || 0
+      base = query[:native_query_base]&.value || 0
       view_references(query).each do |source|
         child_depth, child_count = view_expansion_metrics(source[:name], cache, active + [name])
-        depth = [depth, (source[:native_ref_depth] || 1) - base + child_depth].max
+        depth = [depth, (source[:native_ref_depth]&.value || 1) - base + child_depth].max
         count = [1025, count + child_count].min
       end
       cache[name] = [depth, count]

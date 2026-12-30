@@ -187,6 +187,7 @@ module JedNative
         if value.is_a?(Array)
           value.each { |child| validator.call(child) }
         elsif value.is_a?(Hash)
+          next if keys.include?(value)
           if %i[subquery exists array_query].include?(value[:kind])
             metadata = query_metadata(value[:query], columns)
             metadata[:external_columns].each do |column|
@@ -195,7 +196,6 @@ module JedNative
             end
             next
           end
-          next if keys.include?(value)
           if value[:kind] == :call && value[:name] == 'grouping'
             value[:args].each { |arg| compile(arg, columns) }
             raise Error.new('42803', 'GROUPING arguments must be grouping expressions') unless value[:args].all? { |arg| keys.include?(arg) }

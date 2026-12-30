@@ -1,6 +1,17 @@
 # frozen_string_literal: true
 
 module JedNative
+  # How deep in its statement a query or relation was parsed. All are equal, so that a subquery
+  # written twice is still equal to itself.
+  class ParseDepth
+    attr_reader :value
+
+    def initialize(value) = @value = value
+    def ==(other) = other.is_a?(ParseDepth)
+    alias eql? ==
+    def hash = ParseDepth.hash
+  end
+
   # Where a syntax node was written in the statement's text, as a 1-based character position
   # (error-fields.md §10.4). It is kept beside the node's keys, so that an expression written twice is
   # still equal to itself. A node parsed from stored text has none.
