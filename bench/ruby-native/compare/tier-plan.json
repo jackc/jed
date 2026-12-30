@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "description": "Prepared read queries over a 10,000-row in-memory table, one or two for each compiled tier. The warm-up is long enough for both Ruby JITs to compile what a query runs.",
+  "rows": 10000,
+  "repetitions": 7,
+  "validation_iterations": 8,
+  "workloads": [
+    {"name":"scalar","sql":"SELECT abs($1::i64) + 7","iterations":2000,"warmup":4000,"offset":-999,"step":17,"span":2000},
+    {"name":"pk_hit","sql":"SELECT score, label FROM items WHERE id = $1","iterations":2000,"warmup":4000,"offset":0,"step":17,"span":10000},
+    {"name":"pk_range","sql":"SELECT id, score FROM items WHERE id >= $1 AND id < $1 + 100","iterations":200,"warmup":600,"offset":0,"step":17,"span":9900},
+    {"name":"filtered_scan","sql":"SELECT id, score FROM items WHERE score >= $1 ORDER BY id","iterations":50,"warmup":200,"offset":9000,"step":7,"span":300},
+    {"name":"text_filter","sql":"SELECT count(*) FROM items WHERE label LIKE 'row9%'","iterations":50,"warmup":200,"offset":0,"step":0,"span":0},
+    {"name":"count_filter","sql":"SELECT count(*) FROM items WHERE score < $1","iterations":100,"warmup":300,"offset":4000,"step":7,"span":1000},
+    {"name":"aggregate","sql":"SELECT count(*), sum(score), min(score), max(score) FROM items","iterations":100,"warmup":300,"offset":0,"step":0,"span":0},
+    {"name":"expression_sum","sql":"SELECT sum(score * 2 + bucket) FROM items WHERE score % 3 = 0","iterations":50,"warmup":200,"offset":0,"step":0,"span":0},
+    {"name":"group_few","sql":"SELECT bucket, count(*), sum(score) FROM items GROUP BY bucket ORDER BY bucket","iterations":30,"warmup":150,"offset":0,"step":0,"span":0},
+    {"name":"group_many","sql":"SELECT score % 1000, count(*), sum(id) FROM items GROUP BY score % 1000 ORDER BY 1","iterations":20,"warmup":100,"offset":0,"step":0,"span":0},
+    {"name":"join_aggregate","sql":"SELECT count(*), sum(b.id) FROM items a JOIN items b ON a.score = b.id WHERE a.bucket < 5","iterations":10,"warmup":60,"offset":0,"step":0,"span":0},
+    {"name":"join_point","sql":"SELECT b.label FROM items a JOIN items b ON b.id = a.score WHERE a.id = $1","iterations":300,"warmup":1500,"offset":0,"step":17,"span":10000},
+    {"name":"sort_limit","sql":"SELECT id, score FROM items ORDER BY score DESC, id LIMIT 20","iterations":30,"warmup":150,"offset":0,"step":0,"span":0},
+    {"name":"sort_full","sql":"SELECT id, score FROM items ORDER BY score, id","iterations":10,"warmup":50,"offset":0,"step":0,"span":0},
+    {"name":"distinct","sql":"SELECT DISTINCT score % 1000 FROM items ORDER BY 1","iterations":20,"warmup":100,"offset":0,"step":0,"span":0},
+    {"name":"cte_aggregate","sql":"WITH x AS (SELECT bucket, score FROM items WHERE score < 5000) SELECT count(*), sum(score) FROM x","iterations":50,"warmup":200,"offset":0,"step":0,"span":0},
+    {"name":"window","sql":"SELECT id, row_number() OVER (PARTITION BY bucket ORDER BY score) FROM items ORDER BY id","iterations":5,"warmup":40,"offset":0,"step":0,"span":0},
+    {"name":"text_functions","sql":"SELECT count(*) FROM items WHERE length(upper(label) || '-') > 7 AND id < 2000","iterations":20,"warmup":100,"offset":0,"step":0,"span":0}
+  ]
+}

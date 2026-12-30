@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	jed "github.com/jackc/jed/impl/go"
@@ -11,9 +12,10 @@ import (
 // Real file handoff complements the byte fixtures: each core adopts the other
 // core's validated generation and commits before the next opener takes over.
 func interop(path, phase string) {
-	db, err := jed.OpenDatabaseWithOptions(path, jed.OpenOptions{Locking: jed.LockingExclusive})
+	db, err := jed.Open(path, jed.OpenOptions{Locking: jed.LockingExclusive})
 	must(err)
-	session := db.Session(jed.SessionOptions{})
+	session, err := db.Session(jed.SessionOptions{})
+	must(err)
 	ctx := context.Background()
 	rows, err := session.Query(ctx, "SELECT id, v, n FROM t ORDER BY id")
 	must(err)
@@ -21,7 +23,7 @@ func interop(path, phase string) {
 	for rows.Next() {
 		var values []string
 		for _, value := range rows.Row() {
-			values = append(values, value.Render())
+			values = append(values, value.String())
 		}
 		actual = append(actual, strings.Join(values, "|"))
 	}
@@ -36,19 +38,19 @@ func interop(path, phase string) {
 	}
 	view, err := session.Query(ctx, "SELECT count(*) FROM visible")
 	must(err)
-	if !view.Next() || view.Row()[0].Int != int64(len(want)) {
+	if !view.Next() || view.Row()[0].String() != strconv.Itoa(len(want)) {
 		panic("persisted view differs")
 	}
 	view.Close()
 	spans, err := session.Query(ctx, "SELECT count(*) FROM spans WHERE span && '[2.0,6.0]'::numrange")
 	must(err)
-	if !spans.Next() || spans.Row()[0].Int != 3 {
+	if !spans.Next() || spans.Row()[0].String() != "3" {
 		panic("decimal/unbounded GiST tree differs")
 	}
 	spans.Close()
 	stats, err := session.Query(ctx, "SELECT count(*) FROM jed_statistics WHERE table_name = 't'")
 	must(err)
-	if !stats.Next() || stats.Row()[0].Int != 3 {
+	if !stats.Next() || stats.Row()[0].String() != "3" {
 		panic("persisted ANALYZE facts differ")
 	}
 	stats.Close()

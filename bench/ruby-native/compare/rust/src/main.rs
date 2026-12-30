@@ -1,4 +1,4 @@
-use jed::{CreateOptions, Database, SessionOptions, Value};
+use jed::{Database, MemoryOptions, SessionOptions, Value};
 use std::fs;
 use std::io::{self, Write};
 use std::time::Instant;
@@ -10,7 +10,7 @@ fn number(value: &str) -> usize {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let verify = args.get(2).is_some_and(|arg| arg == "--verify-only");
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut session = db.session(SessionOptions::default()).unwrap();
     let mut repetitions = 0;
     let mut validation = 0;

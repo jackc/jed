@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { createDatabase } from '../../../impl/ts/src/file.ts';
+import { createMemoryDatabase } from '../../../impl/ts/src/file.ts';
 import { intValue } from '../../../impl/ts/src/value.ts';
 
-const db = createDatabase();
+const db = createMemoryDatabase();
 const session = db.session();
 let repetitions = 0, validation = 0;
 const verify = process.argv.includes('--verify-only');

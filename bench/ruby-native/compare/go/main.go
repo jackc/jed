@@ -25,10 +25,11 @@ func main() {
 		interop(os.Args[2], os.Args[3])
 		return
 	}
-	db, err := jed.CreateDatabase(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	must(err)
 	defer db.Close()
-	session := db.Session(jed.SessionOptions{})
+	session, err := db.Session(jed.SessionOptions{})
+	must(err)
 	ctx := context.Background()
 	file, err := os.Open(os.Args[1])
 	must(err)
@@ -69,15 +70,10 @@ func main() {
 					if checksum {
 						for _, value := range rows.Row() {
 							var text string
-							switch value.Kind {
-							case jed.ValNull:
+							if value.IsNull() {
 								text = "NULL"
-							case jed.ValInt:
-								text = strconv.FormatInt(value.Int, 10)
-							case jed.ValText:
-								text = value.Render()
-							default:
-								panic("unexpected value kind")
+							} else {
+								text = value.String()
 							}
 							for j := range len(text) {
 								add(text[j])
