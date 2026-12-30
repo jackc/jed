@@ -134,7 +134,7 @@ module JedNative
         raise place_set_error(error, stmt, index)
       end
       unless stmt[:op].to_s == 'union' && stmt[:all]
-        columns.each { |column| require_set_equality(column[:type]) }
+        columns.each { |column| require_equality(column[:type], column[:record_fields]) }
       end
       [columns, literal_sides]
     end
@@ -153,15 +153,6 @@ module JedNative
     end
 
     private
-
-    # An arm converted to the common column types holds the converted values.
-    def require_set_equality(type)
-      element = type.delete_suffix('[]')
-      if %w[json jsonpath].include?(element)
-        raise Error.new('42883', "could not identify an equality operator for type #{type}", subject: type)
-      end
-      (@types[element] || []).each { |field| require_set_equality(field[:type]) }
-    end
 
     # The ORDER BY keys of a VALUES or set-operation body over its output.
     def query_tail_keys(stmt, columns, set_operation:)

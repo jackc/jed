@@ -353,6 +353,22 @@ module JedNative
     end
     public :ensure_comparable_type
 
+    # Values are told apart by their type's equality operator and sorted by its ordering operator, and
+    # a type that is not comparable has neither (host-types.md §2.3). `record_fields` are an anonymous
+    # record's.
+    def require_equality(type, record_fields = nil, **fields) = require_operator('equality', type, record_fields, fields)
+
+    def require_ordering(type, record_fields = nil, **fields)
+      require_operator('ordering', type, record_fields, { hint: KeyLocation::ORDERING_HINT, **fields })
+    end
+
+    def require_operator(operator, type, record_fields, fields)
+      [type, *record_fields&.map { |field| field[:type] }].each { |part| ensure_comparable_type(part) }
+    rescue Error
+      raise Error.new('42883', "could not identify an #{operator} operator for type #{type}", subject: type, **fields)
+    end
+    public :require_equality, :require_ordering
+
     def compare_sql_rows(operator, left, right)
       distinct = operator.include?('distinct')
       if left.nil? || right.nil?

@@ -307,7 +307,7 @@ module JedNative
         if recursive_column_type(body[:left], body[:right], index, anchor[:type], recursive[:type]) != anchor[:type] || anchor[:type_mod] && anchor[:type_mod] != recursive[:type_mod]
           raise recursive_type_error(body, index)
         end
-        require_set_equality(anchor[:type]) unless body[:all]
+        require_equality(anchor[:type], anchor[:record_fields]) unless body[:all]
       rescue Error => error
         raise place_set_error(error, body, index)
       end
@@ -434,7 +434,7 @@ module JedNative
         raise
       end
       type = 'text' if type == 'unknown'
-      require_set_equality(type)
+      require_equality(type)
       # Each keeps its own type; a NULL takes the common one.
       values = [[left, cycle[:value]], [right, cycle[:default]]].map do |(value, own, _), node|
         value.nil? ? [nil, type] : [cast_value(value, own), own]

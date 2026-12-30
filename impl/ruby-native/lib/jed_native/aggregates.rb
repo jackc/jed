@@ -369,9 +369,9 @@ module JedNative
         end
         expression.type = types.include?('bytea') ? 'bytea' : 'text'
       elsif %w[min max].include?(name)
-        ensure_comparable_type(types.first)
+        require_ordering(types.first, expression.args.first.instance_variable_get(:@record_fields))
       end
-      raise Error.new('42883', 'DISTINCT input has no equality operator') if node[:distinct] && types.any? { |type| %w[json jsonpath].include?(type) }
+      expression.args.each { |arg| require_equality(arg.type, arg.instance_variable_get(:@record_fields)) } if node[:distinct]
       expression.type = %w[f32 f64].include?(types.first) ? 'f64' : 'decimal' if MOMENTS.include?(name)
       if PAIRS.include?(name)
         expression.type = name == 'regr_count' ? 'i64' : 'f64'
@@ -393,9 +393,7 @@ module JedNative
         end
         expression.extra = expression.extra.merge(aggregate_order: node[:order_by].map do |order|
           compiled = compile(order[:expr], columns)
-          if %w[json jsonpath].include?(compiled.type)
-            raise Error.new('42883', 'type has no ordering operator', hint: KeyLocation::ORDERING_HINT, position: expression_location(order[:expr], columns))
-          end
+          require_ordering(compiled.type, compiled.instance_variable_get(:@record_fields), position: expression_location(order[:expr], columns))
           [compiled, order]
         end)
       end
@@ -444,7 +442,7 @@ module JedNative
           raise Error.new('42883', "#{name} requires a numeric fraction")
         end
         input = orders.first.first.type
-        raise Error.new('42883', 'type has no ordering operator') if %w[json jsonpath].include?(input)
+        require_ordering(input)
         if name == 'percentile_cont'
           raise Error.new('42883', 'percentile_cont requires numeric or interval input') unless NUMERIC.include?(input) || input == 'interval'
           type = input == 'interval' ? 'interval' : 'f64'

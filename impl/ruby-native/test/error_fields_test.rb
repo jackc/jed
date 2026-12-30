@@ -28,6 +28,18 @@ module RubyErrorFieldsTest
     "INSERT INTO t VALUES (1, 1, 'a@x', 'a')", 'INSERT INTO c VALUES (1, 1)', "INSERT INTO e VALUES (1, '[1,5)')"
   ].freeze
 
+  # A type that has no such operator is refused before a row is read, so over an empty table too
+  # (host-types.md §2.3).
+  UNORDERED = %w[json json[]].flat_map do |type|
+    { 'SELECT DISTINCT a FROM none' => 'equality', 'SELECT count(DISTINCT a) FROM none' => 'equality',
+      'SELECT a FROM none UNION SELECT a FROM none' => 'equality', 'SELECT count(*) OVER (PARTITION BY a) FROM none' => 'equality',
+      'SELECT a FROM none ORDER BY a' => 'ordering', 'SELECT array_agg(id ORDER BY a) FROM none' => 'ordering' }.map do |sql, operator|
+      article = operator == 'equality' ? 'an equality' : 'an ordering'
+      Case.new(sql, ["CREATE TABLE none (id i32 PRIMARY KEY, a #{type})"], [], nil, [], sql, nil, nil, '42883',
+               "could not identify #{article} operator for type #{type}", {})
+    end
+  end.freeze
+
   # Every 22003 of these; the type is nil where the error keeps it unset (§5).
   RANGE_TYPES = {
     "SELECT '3e38'::f32 + '3e38'::f32" => 'f32', "SELECT '1e308'::f64 + '1e308'::f64" => 'f64',
@@ -113,6 +125,7 @@ module RubyErrorFieldsTest
 
   def run
     failures = named
+    failures += UNORDERED.map { |entry| failure(entry, []) }
     failures += cases('detail_cases.txt').map { |entry| failure(entry, [:detail]) }
     failures += cases('position_cases.txt').map { |entry| failure(entry, %i[position hint detail database_name]) }
     failures.compact!

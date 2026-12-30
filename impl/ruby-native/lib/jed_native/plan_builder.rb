@@ -45,7 +45,7 @@ module JedNative
       order_conjuncts(expression)
     end
 
-    def ensure_comparable(expressions) = expressions.each { |expression| @engine.send(:ensure_comparable_type, expression.type) }
+    def require_equality(expressions) = expressions.each { |expression| @engine.require_equality(expression.type, expression.instance_variable_get(:@record_fields)) }
     def fold(expression) = @engine.send(:fold_constants, expression)
 
     # Evaluates cheap conjuncts first and correlated subqueries last, ties as
@@ -568,7 +568,7 @@ module JedNative
       explicit = nodes.first(written)
       # A key the primary key implies compares nothing: the primary key tells its groups apart.
       own = @engine.send(:expand_grouping_sets, explicit).flatten(1).map { |node| compile(node, scope) }
-      ensure_comparable(own)
+      require_equality(own)
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| written_key(node, scope) }.uniq.length
     end
 
@@ -581,7 +581,7 @@ module JedNative
       if error.sqlstate == '42803'
         passed.each do |node, key|
           expression = compile(node, scope)
-          ensure_comparable([expression]) if key
+          require_equality([expression]) if key
         end
       end
       raise
@@ -614,7 +614,7 @@ module JedNative
       (statement[:windows] || {}).each { |name, spec| frame[:definitions][name] = @engine.send(:resolve_window_spec, spec, frame[:definitions]) }
       frame[:rewritten] = {}.compare_by_identity
       compiled = frame[:aliases].map { |item| compile(item[:expr], scope) }
-      ensure_comparable(compiled) if statement[:distinct] && !statement[:distinct_on]
+      require_equality(compiled) if statement[:distinct] && !statement[:distinct_on]
       plan.projections = compiled.map { |expression| lift(expression, plan, frame) }
       plan.columns = frame[:aliases].each_with_index.map { |item, index| { name: item[:name], type: compiled[index].type } }
       plan.having = statement[:having] && order_conjuncts(lift(compile_filter(statement[:having], scope), plan, frame))
@@ -807,7 +807,7 @@ module JedNative
         # Only a key written as a column is one a scan can give in order (planner.md §3.7).
         written = expression.kind == :column && node[:kind] != :cast
         expression = fold(expression)
-        ensure_comparable([expression])
+        @engine.require_ordering(expression.type, expression.instance_variable_get(:@record_fields))
         if collation && !@engine.send(:collatable_type?, expression.type) && !%w[null unknown].include?(expression.type)
           raise Error.new('42804', "collations are not supported by type #{expression.type}")
         end

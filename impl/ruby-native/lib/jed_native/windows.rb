@@ -106,7 +106,8 @@ module JedNative
         order_exprs = spec[:order_by].map { |key| fold_constants(compile(key[:expr], columns)) }
         (partition_exprs + order_exprs).each { |key| validate_window_key(key) }
         # PARTITION BY and ORDER BY need the type's comparison operators.
-        (partition_exprs + order_exprs).each { |key| ensure_comparable_type(Types.normalize(key.type)) }
+        partition_exprs.each { |key| require_equality(Types.normalize(key.type), key.instance_variable_get(:@record_fields)) }
+        order_exprs.each { |key| require_ordering(Types.normalize(key.type), key.instance_variable_get(:@record_fields)) }
         ResolvedWindow.new(node: node, call: expression, spec: spec, partition: partition_exprs, order: order_exprs,
                            frame: prepare_window_frame(spec, columns, order_exprs))
       end
