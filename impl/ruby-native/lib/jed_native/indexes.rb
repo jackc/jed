@@ -345,8 +345,8 @@ module JedNative
       visited = query_memory_owner
       seen = Set.new
       visit = lambda do |node|
-        charge(CostSchedule::PAGE_READ)
         query_memory_add(visited, MemorySchedule::ENTRY + 4) if @query_memory
+        charge(CostSchedule::PAGE_READ)
         pages += 1
         raise Error.new('XX001', 'GiST page reached twice') if node[:page] && !seen.add?(node[:page])
         node = node.load if node.is_a?(PagedGistNode)
