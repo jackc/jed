@@ -110,6 +110,7 @@ module JedNative
       end
       unless grouped
         raise Error.new('42803', 'GROUPING requires a grouped query') if grouping_call?([projections, statement[:order_by]])
+        raise Error.new('42803', 'an aggregate in ORDER BY requires a grouped query') if local_aggregate?(statement[:order_by])
         return
       end
       nodes = resolve_group_nodes(statement, columns)

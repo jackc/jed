@@ -162,17 +162,16 @@ module JedNative
         raise Error.new('2201G', 'invalid argument for width_bucket') unless count.is_a?(Integer) && count.positive? && Types.compare(b, c) != 0 && !(a.is_a?(Float) && (a.nan? || !b.finite? || !c.finite?))
         descending = Types.compare(b, c).positive?
         return 0 if descending ? Types.compare(a, b).positive? : Types.compare(a, b).negative?
-        return count + 1 if descending ? Types.compare(a, c) <= 0 : Types.compare(a, c) >= 0
-        if a.is_a?(Float)
-          if (c - b).infinite?
-            (((a / 2 - b / 2) / (c / 2 - b / 2)) * count).floor + 1
-          else
-            (((a - b) / (c - b)) * count).floor + 1
-          end
+        below = if descending ? Types.compare(a, c) <= 0 : Types.compare(a, c) >= 0
+          count
+        elsif a.is_a?(Float)
+          ratio = (c - b).infinite? ? (a / 2 - b / 2) / (c / 2 - b / 2) : (a - b) / (c - b)
+          (ratio * count).floor
         else
           ratio = (Decimal.parse(a).to_r - Decimal.parse(b).to_r) / (Decimal.parse(c).to_r - Decimal.parse(b).to_r)
-          (ratio * count).floor + 1
+          (ratio * count).floor
         end
+        Types.check_integer(below + 1, 'i32')
       when 'factorial'
         raise Error.new('22003', 'factorial of a negative number is undefined') if a.negative?
         product, digits, limit = 1, 1, 10

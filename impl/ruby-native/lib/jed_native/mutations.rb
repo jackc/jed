@@ -274,13 +274,15 @@ module JedNative
       require_assignable(expression, column)
     rescue Error => error
       bare = node[:kind] == :literal && SourcePosition.of(node) == start
-      store_error(error, t) if bare && stored_literal?(node, column[:type]) && !enum_type(column[:type])
+      store_error(error, t) if bare && stored_literal?(node, column[:type])
       raise place_value_error(error, node)
     end
 
     # A VALUES slot that is read as its row is stored: a literal for a scalar column, or an array of
-    # literals. Anything else for a container is read when the statement resolves.
+    # literals. Anything else for a container, and an enum's label, is read when the statement resolves.
     def stored_literal?(node, type)
+      return false if enum_type(type.delete_suffix('[]'))
+
       node = node[:expr] if node[:kind] == :unary && node[:op] == '-'
       return type.end_with?('[]') && node[:args].all? { |element| stored_literal?(element, element[:kind] == :array ? type : 'text') } if node[:kind] == :array
       node[:kind] == :literal && !type.end_with?('[]') && !composite_type?(type) && !Types::RANGES.key?(type)
