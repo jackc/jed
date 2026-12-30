@@ -51,11 +51,11 @@ module JedNative
         view_references(query).each do |source|
           next if seen[source[:name]] || (view = @views[source[:name]]).nil?
           seen[source[:name]] = true
-          return false if Session.statement_writes?(view[:query])
+          return true if Session.statement_writes?(view[:query])
           pending << view[:query]
         end
       end
-      true
+      false
     end
 
     def cursor_metadata(statement)
@@ -68,11 +68,14 @@ module JedNative
         binding = ParameterBindings.new(self, ast)
         binding.resolve
         previous, resolving = @native_binding_types, @resolving_cursor_columns
+        # A literal converted while typing the columns is charged when the cursor runs.
+        cost, lifetime = @cost, @session_cost.total
         begin
           @native_binding_types = binding.types
           @resolving_cursor_columns = true
           columns = query_metadata(ast)[:columns]
         ensure
+          @cost, @session_cost.total = cost, lifetime
           @resolving_cursor_columns = resolving
           @native_binding_types = previous
         end
@@ -344,6 +347,7 @@ module JedNative
   module SessionCursors
     def register_cursor(cursor) = ((@cursors ||= {})[cursor.object_id] = cursor)
     def unregister_cursor(cursor) = @cursors&.delete(cursor.object_id)
+    def open_cursors? = !(@cursors.nil? || @cursors.empty?)
     def query_prepared(statement, *params)
       ast = statement.ast
       return execute_prepared(statement, *params) if statement_writes?(ast) || !%i[select values setop set_operation with].include?(ast[:kind])
