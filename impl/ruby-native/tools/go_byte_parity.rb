@@ -184,6 +184,8 @@ def corpus_scenarios(substrings)
     text = File.read(path)
     next if text.match?(/^#\s*(load-|fixture|attach|seed)/) || !(substrings.empty? || substrings.any? { |part| name.include?(part) })
     statements = text.split(/\n{2,}/).filter_map do |record|
+      # Unbounded, a statement the file runs under a cost ceiling need not end.
+      next if record.match?(/^#\s*max_cost:/)
       lines = record.lines.map(&:chomp).reject { |line| line.start_with?('#') }.drop_while { |line| !line.start_with?('statement ', 'query ') }
       sql = lines.drop(1).take_while { |line| line != '----' }.join("\n")
       sql unless sql.empty? || sql.match?(/\$\d/) || sql.match?(/\A\s*(select|with|explain|values|table)\b/i) && !sql.match?(/\b(nextval|setval|into|insert|update|delete|merge)\b/i)

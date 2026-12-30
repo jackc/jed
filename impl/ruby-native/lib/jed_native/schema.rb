@@ -14,7 +14,7 @@ module JedNative
       original = table(stmt[:name])
       rewrite = alter_rewrite(original, stmt[:actions] || [])
       t = original.merge(columns: original[:columns].map(&:dup), constraints: Marshal.load(Marshal.dump(original[:constraints])), indexes: copy_index_definitions(original[:indexes] || []))
-      t[:rows] = original[:rows].map(&:dup) if rewrite
+      t[:rows] = original[:rows].map { |row| row.respond_to?(:storage_reference) ? CarriedRow.new(row, []) : row.dup } if rewrite
       name_schema_constraints(t)
       prior_constraints = t[:constraints].dup
       sources = {}.compare_by_identity
@@ -278,6 +278,10 @@ module JedNative
           else raise Error.new('0A000', "ALTER action #{action[:kind]} is not implemented")
           end
         end
+      end
+      if rewrite
+        keys = primary_ordinals(t)
+        t[:rows].each { |row| keys.each { |key| row.discard_storage_reference(key) } if row.is_a?(CarriedRow) }
       end
       # A rewrite reads the table once, and its rows then serve the added
       # constraints. A column that becomes NOT NULL is read again (alter.md §2).

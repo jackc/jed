@@ -93,6 +93,10 @@ module RubyChainSharingTest
       session.execute('UPDATE t SET n = n + 100')
       session.execute("INSERT INTO t VALUES (13, 'new', 13)")
       session.execute('UPDATE t SET id = 0 WHERE id = 2')
+      session.execute("INSERT INTO t VALUES (1, 'ignored', 0) ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n")
+      session.execute('ALTER TABLE t ADD COLUMN extra i64 DEFAULT 5, ALTER COLUMN n TYPE i64')
+      session.execute('ALTER TABLE t DROP COLUMN extra, DROP PRIMARY KEY')
+      session.execute('ALTER TABLE t ADD PRIMARY KEY (id)')
       assert(session.execute('SELECT sum(n) FROM t').rows == [[1291]], 'untouched-chain update lost rows')
       session.close
       database.close

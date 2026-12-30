@@ -160,7 +160,8 @@ module JedNative
       units = {}
       record[:forms].each_with_index do |form, index|
         next if form == :inline
-        length = codec.value_payload(record[:table][:columns][index][:type], record[:row][index]).bytesize
+        value = record[:row][index]
+        length = value.is_a?(StoredValue) ? value.payload_length : codec.value_payload(record[:table][:columns][index][:type], value).bytesize
         slab = codec.chain_capacity(capacity)
         pages = case form
                 when :external then (length + slab - 1) / slab

@@ -105,9 +105,9 @@ module JedNative
           next if conflict[:action] == :nothing
           raise Error.new('21000', 'ON CONFLICT cannot affect a row twice') if affected[existing]
           validate_view_conflict_visibility(existing) if respond_to?(:validate_view_conflict_visibility, true)
-          context = existing + candidate
+          context = MutationFrame.new([existing, candidate])
           next if predicate && evaluate(predicate, context) != true
-          replacement = apply_assignments(t, existing, context, assignments)
+          replacement = apply_assignments(t, existing, context, assignments, retain: true)
           validate_candidate(t, replacement, checks)
           validate_view_candidate(t, replacement) if respond_to?(:validate_view_candidate, true)
           rows.replace(existing, replacement)

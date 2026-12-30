@@ -173,15 +173,16 @@ module JedNative
         reindex_targets(statement).each { |table, _| materialize_paged_table(table) }
       end
       if statement[:kind] == :alter_table && (table = @tables[statement[:name]]) && alter_rewrite(table, statement[:actions] || [])
-        materialize_paged_table(table)
+        materialize_paged_table(table) { |row| CarriedRow.new(row, []) }
       end
       super
     end
 
-    def materialize_paged_table(table)
+    # The block makes the resident copy of each row, by default one that holds its values.
+    def materialize_paged_table(table, &copy)
       return unless table[:rows].is_a?(PagedRows)
       raise Error.new('XX001', 'persisted row count does not match tree') if table[:rows].actual_count != table[:rows].length
-      rows = table[:rows].map(&:to_a)
+      rows = table[:rows].map(&copy || :to_a)
       changed = table.merge(rows: rows, rowids: table[:rowids].to_a, storage_tree_rows: rows)
       changed[:storage_rows] = rows if table[:storage_rows].equal?(table[:rows])
       @tables[table[:name]] = changed

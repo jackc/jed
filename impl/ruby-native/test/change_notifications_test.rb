@@ -62,6 +62,22 @@ module NativeChangeNotificationTests
     end
   end
 
+  # An ALTER lists the table only when it stores the rows again, whatever values they then hold.
+  def an_alter_lists_a_table_it_rewrites
+    JedNative.memory do |db|
+      db.execute('CREATE TABLE t (id i64 PRIMARY KEY, v i64)')
+      db.execute('INSERT INTO t VALUES (1, 1), (2, 2)')
+      base = db.data_version('main')
+      log = record(db)
+      db.execute('ALTER TABLE t ADD CHECK (v < 1000)')
+      db.execute('ALTER TABLE t ALTER COLUMN v SET DEFAULT 4')
+      db.execute('ALTER TABLE t ALTER COLUMN v TYPE i64')
+      db.execute('ALTER TABLE t ADD COLUMN w i64')
+      assert_equal(["main #{base + 1} - schema", "main #{base + 2} - schema", "main #{base + 3} t", "main #{base + 4} t schema"],
+                   take(log), 'ALTER events')
+    end
+  end
+
   def sequence_ddl_changes_the_schema_and_its_counter_does_not
     JedNative.memory do |db|
       base = db.data_version('main')
@@ -196,11 +212,11 @@ module NativeChangeNotificationTests
   end
 
   def run
-    %i[commits_report_their_tables sequence_ddl_changes_the_schema_and_its_counter_does_not
+    %i[commits_report_their_tables an_alter_lists_a_table_it_rewrites sequence_ddl_changes_the_schema_and_its_counter_does_not
        a_block_reports_once_and_a_rollback_not_at_all main_and_an_attachment_commit_together
        a_hook_may_commit_and_its_events_follow replacing_and_removing_the_hook compaction_is_not_reported
        truncate_reports_the_tables_that_held_rows].each { |name| send(name) }
-    puts 'ruby-native change notifications: 8 tests passed'
+    puts 'ruby-native change notifications: 9 tests passed'
   end
 end
 

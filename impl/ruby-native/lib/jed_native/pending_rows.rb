@@ -1,16 +1,17 @@
 # frozen_string_literal: true
 
 module JedNative
-  # SQL sees ordinary values on demand. The separate stored references survive
-  # demand faults and are available only to an eligible in-place UPDATE.
+  # A copy of a stored row that a statement writes back. Its values load on demand, and a large value
+  # nothing replaces keeps its stored form (large-values.md §15.2).
   class CarriedRow < Array
     def initialize(source, excluded)
       super(source.length)
-      @source, @loaded, @references = source, {}, {}
-      source.length.times do |column|
-        next if excluded.include?(column)
-        value = source.storage_reference(column)
-        @references[column] = value if value&.large?
+      @source = source
+      # By column: where a value not yet loaded stands in the source, and the stored form it keeps.
+      @pending = (0...source.length).to_a
+      @references = @pending.map do |column|
+        value = source.storage_reference(column) unless excluded.include?(column)
+        value if value&.large?
       end
     end
     def [](index, count = nil)
@@ -18,15 +19,24 @@ module JedNative
       return to_a[index] if index.is_a?(Range)
       index += length if index.negative?
       return nil unless index.between?(0, length - 1)
-      unless @loaded[index]
-        Array.instance_method(:[]=).bind_call(self, index, @source[index])
-        @loaded[index] = true
+      if (column = @pending[index])
+        Array.instance_method(:[]=).bind_call(self, index, @source[column])
+        @pending[index] = nil
       end
       super(index)
     end
     def []=(index, value)
-      @references.delete(index)
-      @loaded[index] = true
+      @references[index] = @pending[index] = nil
+      super
+    end
+    def <<(value)
+      @references << nil
+      @pending << nil
+      super
+    end
+    def delete_at(index)
+      @references.delete_at(index)
+      @pending.delete_at(index)
       super
     end
     def each
@@ -44,9 +54,12 @@ module JedNative
     alias to_ary to_a
     def dup = to_a
     def +(other) = to_a + other.to_a
+    def zip(*others, &block) = to_a.zip(*others, &block)
+    def values_at(*indices) = indices.map { |index| self[index] }
+    def ==(other) = to_a == other.to_a
     def storage_reference(column) = @references[column]
-    def discard_storage_reference(column) = @references.delete(column)
-    def null_at?(column) = @loaded[column] ? self[column].nil? : @source.null_at?(column)
+    def discard_storage_reference(column) = @references[column] = nil
+    def null_at?(column) = @pending[column] ? @source.null_at?(@pending[column]) : self[column].nil?
   end
 
   class MutationFrame < Array

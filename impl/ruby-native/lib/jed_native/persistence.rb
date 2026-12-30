@@ -103,17 +103,14 @@ module JedNative
 
     # A commit's table set (change-notifications.md §2.1) from the storage signatures of the state it
     # started from and the one it commits: [flags (bit 0 schema_changed), relation names sorted by
-    # bytes]. A relation is listed when its row store differs, or it exists on one side only. A schema
-    # change can rebuild a tree around the same rows, so only then are the rows compared.
+    # bytes]. A relation is listed when its row store differs, or it exists on one side only.
     def commit_table_set(previous, current)
       previous ||= {}
       before = (previous[:tables] || []).to_h { |table| [table[:name], table] }
       after = (current[:tables] || []).to_h { |table| [table[:name], table] }
       names = (before.keys | after.keys).select do |name|
         old, new = before[name], after[name]
-        next true if old.nil? || new.nil?
-        next false if old[:row_store] == new[:row_store]
-        old.values_at(:columns, :pk_order) == new.values_at(:columns, :pk_order) || !old[:row_store].same_rows?(new[:row_store])
+        old.nil? || new.nil? || old[:row_store] != new[:row_store]
       end
       schema = commit_catalog_form(previous) != commit_catalog_form(current)
       [schema ? 1 : 0, names.sort_by(&:b)]
