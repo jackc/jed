@@ -166,11 +166,12 @@ module JedNative
       end
       if expression.kind == :binary && COMPARISONS.include?(expression.value) && expression.args.all? { |arg| arg.type == 'record' }
         charge_checked
-        left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         a, b = expression.args
-        if a.kind == :row && b.kind == :row
-          left, right = comparison_fields(left, right, a.args.map(&:type), b.args.map(&:type))
-        end
+        types = [a.args.map(&:type), b.args.map(&:type)] if a.kind == :row && b.kind == :row
+        left = evaluate(a, row, group)
+        left = float_fields(left, *types) if types
+        right = evaluate(b, row, group)
+        right = float_fields(right, *types.reverse) if types
         return compare_sql_rows(expression.value, left, right)
       end
       super
@@ -199,21 +200,15 @@ module JedNative
         %w[f32 f64].include?(b) && (Types::INTEGER_BITS.key?(a) || a == 'decimal')
     end
 
-    def comparison_values(left, right, a, b)
-      return [left, right] unless float_crossing?(a, b)
-      [cast_value(left, 'f64', source_type: a), cast_value(right, 'f64', source_type: b)]
-    end
-
-    def comparison_fields(left, right, a, b)
-      return [left, right] unless left && right && a && b
-      copied = false
-      a.each_index do |i|
-        next unless float_crossing?(a[i], b[i])
-        left, right = left.dup, right.dup unless copied
-        copied = true
-        left[i], right[i] = comparison_values(left[i], right[i], a[i], b[i])
+    # A row's fields as the comparison reads them against fields of `others`.
+    def float_fields(values, types, others)
+      converted = nil
+      types.each_index do |i|
+        next unless values && float_crossing?(types[i], others[i])
+        converted ||= values.dup
+        converted[i] = cast_value(values[i], 'f64', source_type: types[i])
       end
-      [left, right]
+      converted || values
     end
 
     # A numeric constant beside a float is read as that float; any other exact

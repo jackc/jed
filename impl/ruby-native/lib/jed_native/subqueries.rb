@@ -11,7 +11,7 @@ module JedNative
       @initplan_values = {}.compare_by_identity
       super
     ensure
-      @subquery_hoists = @initplan_values = nil
+      @subquery_hoists = @initplan_values = @converted_members = nil
     end
 
     # A WHERE / ON's key-bound sources run when its block is set up (cost.md
@@ -65,9 +65,10 @@ module JedNative
         end
       when :row_query_compare
         charge_checked
-        left, right = expression.args.map { |argument| evaluate(argument, row, group) }
         a, b = expression.args
-        left, right = comparison_fields(left, right, a.args.map(&:type), b.extra[:field_types])
+        types = [a.args.map(&:type), b.extra[:field_types]]
+        left = float_fields(evaluate(a, row, group), *types)
+        right = float_fields(evaluate(b, row, group), *types.reverse)
         compare_sql_rows(expression.value, left, right)
       when :quantified
         charge_checked
@@ -77,37 +78,40 @@ module JedNative
         unknown = false
         values.each do |right|
           charge_checked
-          a, b = comparison_values(left, right, expression.args.first.type, expression.args.last.type.delete_suffix('[]'))
-          scalar_work(expression.extra[:op], a, b) if a.is_a?(Decimal) || b.is_a?(Decimal)
-          value = Types.element_compare(expression.extra[:op], a, b)
+          scalar_work(expression.extra[:op], left, right) if left.is_a?(Decimal) || right.is_a?(Decimal)
+          value = Types.element_compare(expression.extra[:op], left, right)
           return !all if value == !all
           unknown ||= value.nil?
         end
         unknown ? nil : all
       when :query_membership
-        charge
         data = expression.extra
-        # An uncorrelated source runs on first use, before its left operand.
-        choices = data[:rows] || hoisted_query(expression.value, data[:native_subplan]).rows unless data[:correlated]
-        left = evaluate(expression.args.first, row, group)
+        operand = expression.args.first
+        types = data[:row_value] ? operand.args.map(&:type) : [operand.type]
         if data[:correlated]
+          charge
           query_relation = correlated(data[:scope], row) { nested_execution { correlated_query(expression) } }
-          choices = query_relation.rows
+          left = evaluate(operand, row, group)
+          choices = float_members(query_relation.rows, data[:field_types], types)
+        else
+          # An uncorrelated source runs on first use, before the node is paid for.
+          choices = data[:rows] || hoisted_query(expression.value, data[:native_subplan]).rows
+          choices = hoisted_members(choices, data[:field_types], types)
+          charge
+          left = evaluate(operand, row, group)
         end
+        left = float_fields(left, types, data[:field_types]) if data[:row_value]
         all = data[:quantifier] == 'all'
         result = all
         unknown = false
         choices.each do |values|
           charge_checked
           right = data[:row_value] ? values : values.first
-          operand = expression.args.first
           value = if data[:row_value]
-            a, b = comparison_fields(left, right, operand.args.map(&:type), data[:field_types])
-            compare_sql_rows(data[:op], a, b)
+            compare_sql_rows(data[:op], left, right)
           else
-            a, b = comparison_values(left, right, operand.type, data[:element_type])
-            scalar_work(data[:op], a, b) if a.is_a?(Decimal) || b.is_a?(Decimal)
-            data[:quantified] ? Types.element_compare(data[:op], a, b) : Types.binary(data[:op], a, b, type: 'boolean')
+            scalar_work(data[:op], left, right) if left.is_a?(Decimal) || right.is_a?(Decimal)
+            data[:quantified] ? Types.element_compare(data[:op], left, right) : Types.binary(data[:op], left, right, type: 'boolean')
           end
           unknown ||= value.nil?
           if all
@@ -126,6 +130,20 @@ module JedNative
     end
 
     private
+
+    # Every member converts before one is compared (float.md §6), so an earlier match does not hide a
+    # value outside the float's range.
+    def float_members(rows, types, others)
+      return rows unless types.zip(others).any? { |type, other| float_crossing?(type, other) }
+      rows.map { |row| float_fields(row, types, others) }
+    end
+
+    def hoisted_members(rows, types, others)
+      return rows unless types.zip(others).any? { |type, other| float_crossing?(type, other) }
+      key = [types, others]
+      members = ((@converted_members ||= {}.compare_by_identity)[rows] ||= {})
+      members[key] ||= float_members(rows, types, others)
+    end
 
     def composite_nodes(value) = 1 + value.sum { |field| field.is_a?(CompositeValue) ? composite_nodes(field) : 0 }
 

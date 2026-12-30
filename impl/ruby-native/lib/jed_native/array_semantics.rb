@@ -24,7 +24,10 @@ module JedNative
           node = node.merge(args: [{ kind: :resolved_expression, expression: argument }] + node[:args].drop(1))
         end
       elsif node[:kind] == :quantified && node[:right][:kind] != :subquery
-        left, right = compile(node[:left], columns), compile(node[:right], columns)
+        left = compile(node[:left], columns)
+        values = node[:right]
+        values = float_array_elements(values, left.type) if values[:kind] == :array && %w[f32 f64].include?(left.type)
+        right = compile(values, columns)
         if right.kind == :literal && right.extra&.dig(:untyped) && right.value.is_a?(String) && !%w[null unknown record].include?(left.type) && !left.type.end_with?('[]') && !Types::RANGES.key?(left.type)
           right.type = left.type + '[]'
           right.value = cast_value(right.value, right.type)
@@ -44,10 +47,8 @@ module JedNative
             validate_record_fields(left, record_field_types(record)) if record.kind == :row
           end
         end
-        if %w[f32 f64].include?(left.type) && right.kind == :array && float_crossing?(left.type, element.type) &&
-           right.args.all? { |arg| arg.kind == :literal && arg.extra&.dig(:untyped) }
-          right.args = right.args.map { |arg| widen_float(arg) }
-          right.type = 'f64[]'
+        if %w[f32 f64].include?(left.type) && float_crossing?(left.type, element.type)
+          right = convert_to_common(right, 'f64[]')
           element.type = 'f64'
         end
         if %w[f32 f64].include?(element.type) && float_crossing?(left.type, element.type)
@@ -79,6 +80,18 @@ module JedNative
     # array-functions.md §2 "Applying the widening": an argument whose values
     # change on the way to the common element type is cast, an array element by
     # element. Integer widths share one representation.
+    # The numbers written bare in an ARRAY beside a float `x` take x's type (array-functions.md §11.3).
+    def float_array_elements(node, type)
+      args = node[:args].map do |arg|
+        if arg[:kind] == :array then float_array_elements(arg, type)
+        elsif arg[:kind] == :literal && arg[:untyped] && (arg[:type] == 'decimal' || Types::INTEGER_BITS.key?(arg[:type]))
+          { kind: :resolved_expression, expression: float_argument(compile(arg, []), type) }
+        else arg
+        end
+      end
+      node.merge(args: args)
+    end
+
     def widen_polymorphic_arguments(expression)
       slots = FunctionCatalog::SIGNATURES[expression.value]&.find { |entry| entry[0].length == expression.args.length }&.first
       return unless slots&.include?('anycompatiblearray')
