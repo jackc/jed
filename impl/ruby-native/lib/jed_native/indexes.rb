@@ -358,7 +358,8 @@ module JedNative
           node[:children].each { |bound, child| visit.call(child) if matches.call(bound, false) }
         end
       end
-      visit.call(metadata[:tree]) if metadata[:tree]
+      # An empty tree's root is a leaf with no entries, visited like any other.
+      visit.call(metadata[:tree] || { leaf: true, entries: [] })
       debit(CostSchedule::GIST_DESCENT * tested)
       { keys: keys.sort, pages: pages }
     ensure
