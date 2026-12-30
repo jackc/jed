@@ -33,10 +33,24 @@ module JedNative
     # reference, so one derivation serves the statement.
     def view_schema(view)
       return super if view[:schema]
-      derive = -> { planning_scope(ctes: {}, outer: []) { super(view) } }
-      return derive.call unless @native_query_shape_cache
-      cached = (@native_query_shape_cache[view] ||= {})
-      (cached[:schema] ||= derive.call).map(&:dup)
+      with_query_shapes do
+        cached = (@native_query_shape_cache[view] ||= {})
+        (cached[:schema] ||= planning_scope(ctes: {}, outer: []) { super(view) }).map(&:dup)
+      end
+    end
+
+    private
+
+    # A cursor plans outside +run+. Without shapes to reuse, each level of a nested body resolves the
+    # one below it twice.
+    def with_query_shapes
+      return yield if @native_query_shape_cache
+      begin
+        @native_query_shape_cache = {}.compare_by_identity
+        yield
+      ensure
+        @native_query_shape_cache = nil
+      end
     end
   end
   Engine.prepend(DeepQueries)
