@@ -540,7 +540,9 @@ module JedNative
         end
       end
       explicit = nodes.first(written)
-      ensure_comparable(frame[:keys])
+      # A key the primary key implies compares nothing: the primary key tells its groups apart.
+      own = @engine.send(:expand_grouping_sets, explicit).flatten(1).map { |node| compile(node, scope) }
+      ensure_comparable(own)
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| compile(node, scope) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }.length
     end
 

@@ -195,11 +195,14 @@ module JedNative
               unless column[:virtual]
                 convert, checked = column_conversion(column, declared, action, source_columns)
                 steps << lambda do |row|
-                  charge_checked if action[:domain]
                   value = evaluate(convert, row)
                   charge_checked if checked
                   # Only a null is a violation of the table (error-fields.md §4).
-                  row[index] = value.nil? ? assign_stored(t, value, column, convert) : assign(value, column, convert)
+                  value = deferring_domain_checks { value.nil? ? assign_stored(t, value, column, convert) : assign(value, column, convert) }
+                  charge_checked if action[:domain]
+                  domains = column[:domain] || ([:composite, column[:type]] if composite_type_has_domains?(column[:type]))
+                  domain_check(value, domains) if domains
+                  row[index] = value
                 end
               end
             end
