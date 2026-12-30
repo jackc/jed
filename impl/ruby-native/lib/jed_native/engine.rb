@@ -534,7 +534,7 @@ module JedNative
           query_memory_attach(rel, memory_owner) if @query_memory
         else
           raise Error.new('42809', 'window function in FROM') if WindowExecution::WINDOW_ARITIES.key?(name)
-          raise Error.new('42803', 'aggregate in FROM') if Functions.aggregate_call?(call)
+          raise misplaced_aggregate(call, 'aggregate in FROM') if Functions.aggregate_call?(call)
           expression = source_expression(call)
           raise Error.new('42P10', 'too many column aliases') if (source[:columns] || source[:column_aliases] || []).length > 1
           value = evaluate(expression, [])

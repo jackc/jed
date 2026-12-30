@@ -438,7 +438,11 @@ module JedNative
           if join[:on]
             columns = component + right + outer
             type = expression(join[:on], columns, 'boolean')
-            raise @engine.boolean_argument_error(join[:on], columns, 'argument of JOIN/ON must be type boolean') if known?(type) && !%w[boolean null].include?(type)
+            if known?(type) && !%w[boolean null].include?(type)
+              # An operator inside that takes no such operands is reported first.
+              @engine.compile(join[:on], columns)
+              raise @engine.boolean_argument_error(join[:on], columns, 'argument of JOIN/ON must be type boolean')
+            end
           end
           component = @engine.send(:query_join_columns, component, right, join)
         end

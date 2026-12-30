@@ -93,11 +93,29 @@ module JedNative
       item[:name] == key[:name] && distinct_key_match?(item[:expr], key[:expr], columns)
     end
 
+    # Why an aggregate call may not stand here. An ordered-set one without its WITHIN GROUP is no
+    # call of an aggregate, wherever it stands.
+    def misplaced_aggregate(value, message)
+      pending = [value]
+      while (node = pending.shift)
+        next pending.unshift(*node) if node.is_a?(Array)
+        next if !node.is_a?(Hash) || %i[subquery exists array_query].include?(node[:kind])
+        break if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
+        pending.unshift(*node.values)
+      end
+      return Error.new('42803', message) if !node || node[:within_group]
+      name = node[:name]
+      place = { position: SourcePosition.of(node), hint: ErrorPositions::FUNCTION_HINT }
+      return Error.new('42883', "function #{name} does not exist without WITHIN GROUP", **place) if ORDERED.include?(name)
+      return Error.new('42803', message) unless HYPOTHETICAL.include?(name)
+      Error.new('42809', "#{(node[:args] || []).empty? ? "window function #{name} requires OVER" : "WITHIN GROUP is required for ordered-set aggregate #{name}"}", position: place[:position])
+    end
+
     # Raises for an aggregate call where none may stand.
     def refuse_aggregate(value, columns, message)
       return unless local_aggregate?(value)
       resolve_names_before(value, columns) { |node| Functions.aggregate_call?(node) && !node[:over] }
-      raise Error.new('42803', message)
+      raise misplaced_aggregate(value, message)
     end
 
     # The same for a window call.
@@ -302,7 +320,10 @@ module JedNative
       end
       raise Error.new('42809', 'count must be called with *') if args.empty? && name == 'count'
       wanted = PAIRS.include?(name) || name == 'string_agg' || name.include?('object_agg') ? 2 : 1
-      raise Error.new('42883', "incorrect arguments for #{name}") unless args.length == wanted
+      unless args.length == wanted
+        args.each { |arg| compile(arg, columns) unless arg[:kind] == :star }
+        raise Error.new('42883', "incorrect arguments for #{name}")
+      end
       if args.any? { |arg| arg[:kind] == :star } && name != 'count'
         raise Error.new('42883', "#{name} does not accept *")
       end
@@ -395,7 +416,7 @@ module JedNative
           if numeric_literal_node?(written) && %w[f32 f64].include?(key.type)
             arg = fold_constants(compile({ kind: :cast, expr: written, type: key.type }, columns))
           end
-          raise Error.new('42883', "function #{name} does not exist") unless hypothetical_pair?(arg.type, key.type)
+          raise Error.new('42883', "function #{name} does not exist", hint: ErrorPositions::FUNCTION_HINT) unless hypothetical_pair?(arg.type, key.type)
           arg
         end
         type = %w[rank dense_rank].include?(name) ? 'i64' : 'f64'

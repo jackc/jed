@@ -15,7 +15,7 @@ module JedNative
     end
 
     def reject_row_functions(expressions)
-      raise Error.new('42803', 'aggregate functions are not allowed here') if local_aggregate?(expressions)
+      raise misplaced_aggregate(expressions, 'aggregate functions are not allowed here') if local_aggregate?(expressions)
       raise Error.new('42P20', 'window functions are not allowed here') unless window_nodes(expressions).empty?
     end
 

@@ -68,7 +68,7 @@ module JedNative
 
     def plan_values(statement)
       reject_default_slots(statement)
-      raise Error.new('42803', 'aggregate functions are not allowed in VALUES') if @engine.send(:local_aggregate?, statement[:rows])
+      raise @engine.send(:misplaced_aggregate, statement[:rows], 'aggregate functions are not allowed in VALUES') if @engine.send(:local_aggregate?, statement[:rows])
 
       columns = query_columns(statement)
       rows = statement[:rows].map do |row|
@@ -337,7 +337,7 @@ module JedNative
       name = call[:name]
       return if FunctionCatalog::SET_RETURNING.include?(name) || JsonRelations::JSON_RELATIONS.include?(name)
       raise Error.new('42809', 'window function in FROM') if WindowExecution::WINDOW_ARITIES.key?(name)
-      raise Error.new('42803', 'aggregate in FROM') if Functions.aggregate_call?(call)
+      raise @engine.send(:misplaced_aggregate, call, 'aggregate in FROM') if Functions.aggregate_call?(call)
 
       resolve(call, [])
     end
