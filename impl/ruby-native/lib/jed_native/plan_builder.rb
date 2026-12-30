@@ -244,7 +244,7 @@ module JedNative
         elsif @engine.send(:introspection_relation?, name)
           Relation.new(**base, kind: :catalog, function: FunctionSource.new(name: name, arguments: [], scope: @engine.send(:introspection_scope, source[:database])))
         elsif (view = @engine.send(:plain_view, name))
-          Relation.new(**base, kind: :derived, name: base[:label], **plan_body(view[:query], ctes: {}, outer: []))
+          Relation.new(**base, kind: :derived, name: base[:label], **plan_view(view[:query]))
         else
           stored = @engine.send(:table, name)
           Relation.new(**base, kind: :table, name: stored[:local_name] || stored[:name], stored: stored)
@@ -294,6 +294,12 @@ module JedNative
     def plan_body(query, ctes:, outer:)
       scope = { ctes: ctes, outer: outer }
       { body: @engine.planning_scope(**scope) { shape_of(query) }, query: query, scope: scope }
+    end
+
+    # A view's body reads nothing around it, so one shape serves every reference.
+    def plan_view(query)
+      scope = { ctes: {}, outer: [] }
+      { body: @view_shapes[query] ||= @engine.planning_scope(**scope) { shape_of(query) }, query: query, scope: scope }
     end
 
     def plan_function(source, scope, base, lateral:)

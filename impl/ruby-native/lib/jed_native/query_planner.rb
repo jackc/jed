@@ -40,6 +40,7 @@ module JedNative
       @plan_tables = {}.compare_by_identity
       @existence_joins = {}.compare_by_identity
       @subqueries = {}
+      @view_shapes = {}.compare_by_identity
     end
 
     def plan(statement)
