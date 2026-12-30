@@ -188,7 +188,6 @@ module JedNative
         end
       end
       stage_built_indexes(name, rebuilt) unless rebuilt.empty? || stored[:temporary]
-      query_memory_check_pending
       result
     end
 
@@ -197,7 +196,6 @@ module JedNative
       result = super
       stored = @tables[statement[:table]]
       stage_added_indexes(original, stored) if original && stored
-      query_memory_check_pending
       result
     end
 
@@ -210,7 +208,6 @@ module JedNative
         query_memory_release_records { |key| key[0] == name && key[1] == :index && indexes.include?(key[2]) }
         stage_built_indexes(name, indexes)
       end
-      query_memory_check_pending
       result
     end
 
@@ -223,7 +220,6 @@ module JedNative
         removed = catalog_indexes(original).map { |index| index[:name] } - catalog_indexes(stored).map { |index| index[:name] }
         query_memory_release_records { |key| key[0] == name && key[1] == :index && removed.include?(key[2]) }
       end
-      query_memory_check_pending
       result
     end
 
@@ -418,6 +414,8 @@ module JedNative
       raise Error.new('54P05', "query memory exceeded the limit of #{@query_memory.limit} bytes")
     end
 
+    # The check after a write phase of a DML step. The writes of DDL are checked once, with the statement
+    # (memory.md §7.3).
     def query_memory_check_pending
       query_memory_guard if @query_memory && !@query_memory.sync_pending(@query_memory_pending)
     end
@@ -439,7 +437,6 @@ module JedNative
 
     def query_memory_forget_tables(names)
       query_memory_release_records { |key| names.include?(key[0]) }
-      query_memory_check_pending
     end
 
   end
