@@ -32,7 +32,7 @@ module NativeStorageSnapshotApiTests
     expected_empty = file ? database.page_size : 3 * database.page_size
     assert(database.storage_bytes == expected_empty, 'empty committed storage measure is wrong')
     database.attach('ref')
-    assert(database.storage_bytes('ref') == 3 * 8192, 'empty attachment high-water is wrong')
+    assert(database.storage_bytes('ref') == 3 * database.page_size, 'empty attachment high-water is wrong')
     error('42704') { database.storage_bytes('missing') }
     error('42704') { database.storage_bytes('temp') }
     database.execute('CREATE TABLE snapshot_test(id i32 PRIMARY KEY, value text)')

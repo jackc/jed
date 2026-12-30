@@ -259,7 +259,7 @@ module JedNative
       table = @tables[statement[:name]]
       raise Error.new('42809', 'relation is not a table') if !table && !@views.key?(statement[:name]) && relation_exists?(statement[:name])
       constraint = table && table[:constraints].find { |item| item[:name] == statement[:column] }
-      if table && table[:database] && !%w[main temp].include?(table[:database])
+      if table && table[:database]
         forbidden = (statement[:actions] || []).any? { |action| action[:kind] == :add_constraint && %i[foreign_key exclude].include?(action.dig(:constraint, :kind)) }
         raise Error.new('0A000', 'attached constraints are not supported') if forbidden
       end
@@ -277,6 +277,7 @@ module JedNative
             next
           end
           next unless action[:kind] == :set_type
+          refuse_attached_columns([{ name: action[:column], **action.slice(:type, :domain, :collation) }]) if table[:database]
           column = columns.find { |candidate| candidate[:name] == action[:column] }
           raise Error.new('42703', 'column does not exist') unless column
           validate_type(Types.normalize(action[:type]), action[:type_mod])

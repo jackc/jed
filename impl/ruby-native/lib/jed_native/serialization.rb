@@ -14,7 +14,7 @@ module JedNative
       storage = attachment ? attachment[:storage] : engine.instance_variable_get(:@storage)
       raise Error.new('0A000', 'encrypted database export is not supported') if storage&.encrypted?
       domain = engine.instance_variable_get(:@memory_domains)[name]
-      size = storage&.page_size || domain&.page_size || (name == 'main' ? page_size : 8192)
+      size = storage&.page_size || domain&.page_size || page_size
       state = attachment ? engine.export_attachment_storage(name) : engine.export_storage
       version = reader.instance_variable_get(:@serialization_versions).fetch(name, 0)
       codec = engine.send(:statistics_codec)

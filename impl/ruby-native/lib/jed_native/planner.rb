@@ -183,7 +183,7 @@ module JedNative
       # ANALYZE collects nothing for a virtual column (generated-columns.md §8).
       columns.each { |column| facts[column] = collect_statistics(stored, column, rows, codec) unless stored[:columns][column][:virtual] }
       @tables[name] = stored.merge(storage_statistics: facts.values.sort_by { |fact| fact[:column] }, storage_rows: stored[:rows])
-      catalog_changed(stored) unless columns.all? { |column| stored[:columns][column][:virtual] }
+      catalog_changed(stored, schema: false) unless columns.all? { |column| stored[:columns][column][:virtual] }
       Result.new(rows_affected: 0)
     end
 
@@ -331,8 +331,10 @@ module JedNative
           native_auxiliary_indexes: (stored[:native_auxiliary_indexes] || {}).merge(auxiliary_indexes).freeze,
           native_auxiliary_codec: codec, index_rebuild_generation: (stored[:index_rebuild_generation] || 0) + 1)]
       end
-      replacements.each { |name, stored| @tables[name] = stored }
-      @dirty = true unless replacements.empty?
+      replacements.each do |name, stored|
+        @tables[name] = stored
+        catalog_changed(stored)
+      end
       Result.new
     end
 

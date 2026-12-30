@@ -38,6 +38,10 @@ module JedNative
             column[:type] = Types.normalize(serial || column[:type])
             validate_column_type(column)
             validate_column_collation(column) if column[:collation]
+            if t[:database]
+              refuse_attached_columns([column])
+              raise Error.new('0A000', 'a serial or identity column on an attachment table is not supported') if serial || identity
+            end
             if serial || identity
               options = identity ? identity[:options] : {}
               name = create_owned_sequence(t, column, t[:columns].length, options, reserved: [column[:unique_name]].compact)
@@ -242,7 +246,8 @@ module JedNative
     def apply_rename(stmt, original, t)
       case stmt[:action]
       when :rename
-        new_name = t[:database] ? domain_key(t[:database], stmt[:new_name]) : stmt[:new_name]
+        new_name = stmt[:new_name]
+        local_name = local_domain_name(new_name)
         raise Error.new('42P07', 'relation already exists') if relation_exists?(new_name)
         @tables.delete(t[:name])
         @sequences.transform_values! do |sequence|
@@ -256,9 +261,9 @@ module JedNative
         end
         t[:constraints].each { |constraint| constraint[:table] = new_name if constraint[:kind] == :foreign_key && constraint[:table] == t[:name] }
         names = original[:columns].map { |column| column[:name] }
-        rewrite_table_expressions(t, stmt[:new_name], names) { |text| DefinitionText.rename_table(text, t[:local_name] || t[:name], names, stmt[:new_name]) }
+        rewrite_table_expressions(t, local_name, names) { |text| DefinitionText.rename_table(text, t[:local_name] || t[:name], names, local_name) }
         t[:name] = new_name
-        t[:local_name] = stmt[:new_name]
+        t[:local_name] = local_name
         t.delete(:shadowed_main)
       when :rename_column
         index = t[:columns].index { |c| c[:name] == stmt[:column] }

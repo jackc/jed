@@ -73,7 +73,7 @@ module NativeChangeNotificationTests
       db.execute('ALTER TABLE t ALTER COLUMN v SET DEFAULT 4')
       db.execute('ALTER TABLE t ALTER COLUMN v TYPE i64')
       db.execute('ALTER TABLE t ADD COLUMN w i64')
-      assert_equal(["main #{base + 1} - schema", "main #{base + 2} - schema", "main #{base + 3} t", "main #{base + 4} t schema"],
+      assert_equal(["main #{base + 1} - schema", "main #{base + 2} - schema", "main #{base + 3} t schema", "main #{base + 4} t schema"],
                    take(log), 'ALTER events')
     end
   end
@@ -211,12 +211,44 @@ module NativeChangeNotificationTests
     end
   end
 
+  # DDL always commits a version (transactions.md §2.1), even when it changes nothing.
+  def ddl_that_changes_nothing_still_commits
+    JedNative.memory do |db|
+      db.attach('a')
+      %w[main a].each do |name|
+        db.execute("CREATE TABLE #{name}.t (id i64)")
+        base = db.data_version(name)
+        log = record(db)
+        db.execute("ALTER TABLE #{name}.t ADD COLUMN IF NOT EXISTS id i64")
+        assert_equal(["#{name} #{base + 1} - schema"], take(log), 'an unchanged ALTER TABLE')
+      end
+    end
+  end
+
+  # A database that no statement changed reports nothing, and a detached one leaves nothing behind.
+  def an_attachment_reports_from_its_own_first_version
+    JedNative.memory do |db|
+      db.attach('a')
+      log = record(db)
+      2.times do
+        db.execute('CREATE TABLE a.t (id i64)')
+        db.execute('INSERT INTO a.t VALUES (1)')
+        db.compact('a')
+        db.execute('INSERT INTO a.t VALUES (2)')
+        assert_equal(['a 1 t schema', 'a 2 t', 'a 4 t'], take(log), 'the attachment events')
+        db.detach('a')
+        db.attach('a')
+      end
+    end
+  end
+
   def run
     %i[commits_report_their_tables an_alter_lists_a_table_it_rewrites sequence_ddl_changes_the_schema_and_its_counter_does_not
        a_block_reports_once_and_a_rollback_not_at_all main_and_an_attachment_commit_together
        a_hook_may_commit_and_its_events_follow replacing_and_removing_the_hook compaction_is_not_reported
-       truncate_reports_the_tables_that_held_rows].each { |name| send(name) }
-    puts 'ruby-native change notifications: 9 tests passed'
+       truncate_reports_the_tables_that_held_rows ddl_that_changes_nothing_still_commits
+       an_attachment_reports_from_its_own_first_version].each { |name| send(name) }
+    puts 'ruby-native change notifications: 11 tests passed'
   end
 end
 

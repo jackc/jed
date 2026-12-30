@@ -55,10 +55,11 @@ module JedNative
       state = attachment ? @engine.export_attachment_storage(name) : @engine.export_storage
       domains = @engine.instance_variable_get(:@memory_domains)
       previous = domains[name]
+      version = (previous&.version || 0) + 1
       page_size = previous&.page_size || @engine.send(:storage_page_size)
       codec = @engine.send(:statistics_codec)
       pages = PageBuffer.new(page_size, 3)
-      meta = PhysicalImage.new(codec, page_size).write(state, @logical_version + 1) do |page, bytes|
+      meta = PhysicalImage.new(codec, page_size).write(state, version) do |page, bytes|
         pages.resize(page + 1) if page >= pages.page_count
         pages[page * page_size, page_size] = bytes
       end
@@ -73,7 +74,8 @@ module JedNative
         @engine.tables.merge!(others)
       end
       compacted = attachment ? @engine.export_attachment_storage(name) : @engine.export_storage
-      domains[name] = MemoryStorage.new(codec, page_size: page_size, image: image, state: compacted.merge(free_pages: []))
+      domains[name] = MemoryStorage.new(codec, page_size: page_size, image: image, state: compacted.merge(free_pages: []), version: version)
+      (@domain_versions ||= {})[name] = version if attachment
       @engine.refresh_primary_indexes
     end
 

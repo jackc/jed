@@ -35,9 +35,8 @@ module JedNative
       type
     end
 
-    def erase_domain_member(member, attached: false)
+    def erase_domain_member(member)
       erased = domain_erase(member[:type], member[:type_mod]) or return member
-      raise Error.new('0A000', 'a table of an attached database cannot use a domain') if attached
       raise Error.new('22023', 'identity column type must be smallint, integer, or bigint') if member[:identity]
 
       result = member.merge(type: erased[0], type_mod: erased[1], domain: erased[2])
@@ -72,22 +71,12 @@ module JedNative
           statement = statement.merge(fields: statement[:fields].map { |field| erase_domain_member(field) })
         end
       when :create_table
-        attached = attached_database?(statement[:database] || domain_from_key(statement[:name]))
-        if statement[:columns]
-          columns = statement[:columns].map do |column|
-            raise Error.new('0A000', 'a table of an attached database cannot use an enum type') if attached && enum_type(Types.normalize(column[:type]).delete_suffix('[]'))
-
-            erase_domain_member(column, attached: attached)
-          end
-          statement = statement.merge(columns: columns)
-        end
+        statement = statement.merge(columns: statement[:columns].map { |column| erase_domain_member(column) }) if statement[:columns]
       when :alter_table
         if statement[:actions]
-          attached = attached_database?(statement[:database] || domain_from_key(statement[:name])) ||
-                     attached_database?(@tables[statement[:name]]&.dig(:database))
           actions = statement[:actions].map do |action|
             case action[:kind]
-            when :add_column then action.merge(column: erase_domain_member(action[:column], attached: attached))
+            when :add_column then action.merge(column: erase_domain_member(action[:column]))
             when :set_type
               erased = domain_erase(action[:type], action[:type_mod])
               erased ? action.merge(type: erased[0], type_mod: erased[1], domain: erased[2]) : action.merge(domain: nil)
@@ -98,10 +87,6 @@ module JedNative
         end
       end
       super(statement)
-    end
-
-    def attached_database?(database)
-      database.is_a?(String) && !%w[main temp].include?(database) && (@attachments || {}).key?(database)
     end
 
     # The default an omitted column takes: its own, else its domain's (a direct use only, §4.3).

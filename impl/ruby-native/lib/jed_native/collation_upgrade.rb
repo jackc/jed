@@ -50,7 +50,7 @@ module JedNative
           entry.merge(unicode: loaded.unicode_version, cldr: loaded.cldr_version, desc: loaded.description)
         end
         @native_select_plans&.clear
-        @dirty = true
+        catalog_changed
         persist unless @transaction
         changed.length
       rescue StandardError

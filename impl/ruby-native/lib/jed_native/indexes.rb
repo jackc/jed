@@ -9,8 +9,11 @@ module JedNative
     ZERO_SCAN_UNITS = [0, 0].freeze
 
     def storage_page_size(table = nil)
-      return @attachments&.dig(table[:database], :storage)&.page_size || 8192 if table && table[:database] && !table[:temporary]
-      # A temporary table's pages are of the database's page size (temp-tables.md §6).
+      if table && table[:database] && !table[:temporary] && (attached = @attachments&.dig(table[:database], :storage))
+        return attached.page_size
+      end
+      # Temporary tables and in-memory attachments have pages of the main database's size
+      # (temp-tables.md §6, attached-databases.md §6).
       @storage&.page_size || @native_page_size || 8192
     end
 
@@ -63,7 +66,7 @@ module JedNative
       raise Error.new('54011', 'an index may contain at most 32 keys') if elements.length > 32
       # A partial GiST index serves reads its WHERE implies (gist.md §5.1).
       raise Error.new('0A000', "partial #{method} indexes are not supported") if statement[:where] && method == 'gin'
-      if statement[:database] && !%w[main temp].include?(statement[:database])
+      if stored[:database]
         raise Error.new('0A000', "#{method} indexes on attached databases are not supported")
       end
       unless statement[:name]

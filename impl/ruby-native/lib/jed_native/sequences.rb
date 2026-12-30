@@ -39,10 +39,10 @@ module JedNative
     end
 
     # An owned sequence belongs to its table's database.
-    def sequence_changed(name)
+    def sequence_changed(name, schema: true)
       sequence = @sequences.fetch(name)
       owner = @tables[sequence[:owned_by].first] if sequence[:owned_by]
-      catalog_changed(sequence[:temporary] || sequence[:database] ? sequence : owner)
+      catalog_changed(sequence[:temporary] ? sequence : owner, schema: schema)
     end
 
     def sequence_definition(options, old = nil)
@@ -94,7 +94,8 @@ module JedNative
         raise Error.new('0A000', 'changing sequence type is not supported') if options[:type]
         @sequences[stmt[:name]] = sequence_definition(options, old)
       end
-      sequence_changed(stmt[:new_name] || stmt[:name])
+      name = stmt[:new_name] || stmt[:name]
+      sequence_changed(name, schema: name != stmt[:name] || old.except(:value, :called) != @sequences[name].except(:value, :called))
       Result.new
     end
 
@@ -154,7 +155,7 @@ module JedNative
         @sequences[name] = sequence.merge(value: value, called: true)
         @sequence_session[name] = value
         @sequence_last = name
-        sequence_changed(name)
+        sequence_changed(name, schema: false)
         value
       when 'currval'
         raise Error.new('55000', 'sequence has not been used in this session') unless @sequence_session.key?(name)
@@ -164,7 +165,7 @@ module JedNative
         raise Error.new('22003', 'sequence value is outside bounds') unless value.between?(sequence[:min_value], sequence[:max_value])
         @sequences[name] = sequence.merge(value: value, called: called)
         @sequence_session[name] = value if called
-        sequence_changed(name)
+        sequence_changed(name, schema: false)
         value
       end
     end

@@ -42,11 +42,11 @@ module JedNative
       super
     end
 
-    def snapshot = super + [{ native_changes_snapshot: true, domains: @changed_domains }]
+    def snapshot = super + [{ native_changes_snapshot: true, domains: [@changed_domains, @redefined_domains] }]
 
     def restore(state)
       if state.last.is_a?(Hash) && state.last[:native_changes_snapshot]
-        @changed_domains = state.last[:domains]
+        @changed_domains, @redefined_domains = state.last[:domains]
         super(state[0...-1])
       else
         super
@@ -91,7 +91,7 @@ module JedNative
       end
       publications.each do |domain, storage, state, signature|
         previous = domain ? @attachments[domain][:storage_signature] : @persisted_snapshot
-        storage.instance_variable_set(:@service_commit_set, commit_table_set(previous, signature))
+        storage.instance_variable_set(:@service_commit_set, commit_table_set(previous, signature, domain))
         storage.commit(state)
         adopt_storage_pages(storage, domain)
         if domain
@@ -103,14 +103,14 @@ module JedNative
       # Each published domain has already refreshed its adopted page roots in
       # adopt_storage_pages. The memory-domain caller refreshes before staging.
       @dirty = false
-      @changed_domains = []
+      @changed_domains, @redefined_domains = [], []
       @exported_tables.retain(@tables.keys)
     end
 
     # A commit's table set (change-notifications.md §2.1) from the storage signatures of the state it
     # started from and the one it commits: [flags (bit 0 schema_changed), relation names sorted by
     # bytes]. A relation is listed when its row store differs, or it exists on one side only.
-    def commit_table_set(previous, current)
+    def commit_table_set(previous, current, domain)
       previous ||= {}
       before = (previous[:tables] || []).to_h { |table| [table[:name], table] }
       after = (current[:tables] || []).to_h { |table| [table[:name], table] }
@@ -119,18 +119,7 @@ module JedNative
         old, new = before[name], after[name]
         old.nil? || new.nil? || old[:row_store] != new[:row_store]
       end
-      schema = commit_catalog_form(previous, before.slice(*changed)) != commit_catalog_form(current, after.slice(*changed))
-      [schema ? 1 : 0, names.sort_by(&:b)]
-    end
-
-    # What `state` defines, of whose tables only `tables` need comparing.
-    def commit_catalog_form(state, tables)
-      {
-        tables: tables.transform_values { |table| table.reject { |key, _| %i[row_store statistics].include?(key) } },
-        # A sequence's counter is not its definition (change-notifications.md §2.1).
-        sequences: (state[:sequences] || []).to_h { |sequence| [sequence[:name], sequence.reject { |key, _| %i[last_value is_called].include?(key) }] },
-        types: state[:types], definitions: state.fetch(:definitions, []), views: state[:views], collations: state[:collations]
-      }
+      [@redefined_domains.include?(domain) ? 1 : 0, names.sort_by(&:b)]
     end
 
     def to_image
@@ -165,7 +154,7 @@ module JedNative
 
     def export_attachment_storage(domain)
       attachment = @attachments.fetch(domain)
-      base = attachment[:stored_catalog] || { types: [], sequences: [], views: [], collations: [] }
+      base = attachment[:stored_catalog] || { types: [], sequences: [], views: [], collations: [], definitions: [] }
       stored_tables = @tables.values.select { |table| table[:database] == domain }
       names = stored_tables.to_h { |table| [table[:name], table[:local_name] || table[:name]] }
       tables = stored_tables.map do |table|

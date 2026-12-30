@@ -220,7 +220,7 @@ module RubyIntegrityTest
       # In-memory attachment and in-memory main.
       database.attach('mem')
       database.execute('CREATE TABLE mem.m (id i32 PRIMARY KEY, a i32[])')
-      database.execute('CREATE INDEX m_a ON mem.m USING gin (a)')
+      database.execute('CREATE INDEX m_a ON mem.m (a)')
       database.execute_script((1..30).map { |i| "INSERT INTO mem.m VALUES (#{i}, ARRAY[#{i}, #{i + 1}]);" }.join)
       report = database.integrity_check('mem')
       assert(report.ok? && report.rows == 30 && report.findings.all? { |f| f.database == 'mem' }, "memory attachment: #{contract(report)}")

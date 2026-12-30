@@ -88,7 +88,7 @@ module JedNative
       # Bound methods retain only this database, not a capture frame containing
       # a session and its catalog roots. The watermark itself remains live.
       @shared_reader_watermark_provider = method(:shared_reader_watermark)
-      @shared_storage_reuse_provider = method(:shared_storage_reuse_allowed?)
+      @attachment_watermark_provider = method(:attachment_watermark)
       @sessions, @pins = {}, {}
       @writer = nil
       @logical_version = @publication_generation = 0
@@ -150,7 +150,7 @@ module JedNative
         else
           # Empty memory domains are allocated lazily, but logically already
           # contain both meta slots and the empty catalog page.
-          3 * (name == 'main' ? page_size : 8192)
+          3 * page_size
         end
       end
     ensure
@@ -186,9 +186,10 @@ module JedNative
       raise Error.new('55000', 'database is closed') if @database_closed
     end
     def shared_file_txid = @engine.instance_variable_get(:@storage)&.instance_variable_get(:@meta)&.fetch(:txid, 0).to_i
+    # The committed version of the main database.
     def shared_tag
-      storage = @engine.instance_variable_get(:@storage)
-      storage ? shared_file_txid : @engine.instance_variable_get(:@memory_domains)['main']&.state&.object_id
+      return shared_file_txid if @engine.instance_variable_get(:@storage)
+      @engine.instance_variable_get(:@memory_domains)['main']&.version || 0
     end
     # A catalog for another owner. A table version is never changed, so it is shared: what a commit or a
     # plan keeps for it then serves every session.
@@ -242,11 +243,14 @@ module JedNative
         child.instance_variable_set(:@serialization_versions, versions)
         @sessions[child.object_id] = child
         @engine.instance_variable_get(:@storage)&.reader_watermark_provider = @shared_reader_watermark_provider
-        destination.storage_reuse_allowed_provider = @shared_storage_reuse_provider
       end
     end
     def shared_pin(child)
       @shared_mutex.synchronize { @pins[child.object_id] ||= [@logical_version, shared_file_txid] }
+    end
+    # The readers a commit of this session's in-memory domains must wait for.
+    def shared_readers(child)
+      @shared_mutex.synchronize { [@pins.values.map(&:first).min, @logical_version, child.open_cursors?] }
     end
     def shared_unpin(child) = @shared_mutex.synchronize { @pins.delete(child.object_id) }
     def shared_acquire(child)
@@ -287,10 +291,7 @@ module JedNative
         @engine.instance_variable_set(:@memory_domains, child.engine.instance_variable_get(:@memory_domains).reject { |name, _| name == 'temp' })
         @engine.instance_variable_set(:@attachments, child.engine.instance_variable_get(:@attachments).transform_values(&:dup))
         current = shared_tag
-        if before != current
-          storage = @engine.instance_variable_get(:@storage)
-          @logical_version = storage ? storage.meta[:txid] : @logical_version + 1
-        end
+        @logical_version = current if before != current
         @main_publication_tag = current
         @publication_generation += 1
       end
@@ -314,8 +315,10 @@ module JedNative
     end
     def attach(name, source = :memory, mode = :read_write, **options)
       @shared_mutex.synchronize do
-        raise Error.new('55006', 'attachment change while sessions are pinned') unless @pins.empty? && @writer.nil?
+        raise Error.new('55006', 'cannot attach a database while a write transaction is open') if @writer
         result = super
+        storage = @engine.instance_variable_get(:@attachments)[String(name)][:storage]
+        storage&.reader_watermark_provider = @attachment_watermark_provider
         @domain_versions&.delete(name)
         @publication_generation += 1
         result
@@ -347,7 +350,10 @@ module JedNative
     private
 
     def shared_reader_watermark = reader_watermark(true)
-    def shared_storage_reuse_allowed? = oldest_live_txid >= current_logical_version
+
+    # A reader pins every attached root, so an attachment's free pages wait until no reader is live
+    # (attached-databases.md §5).
+    def attachment_watermark = @shared_mutex.synchronize { @pins.empty? ? Float::INFINITY : 0 }
 
     def configure_session_setting(name, value)
       @shared_mutex.synchronize do
@@ -382,10 +388,12 @@ module JedNative
       @max_sql_length = options.delete(:max_sql_length) || 1_048_576
       @engine = Engine.new(**options)
       @engine.timezone = time_zone if time_zone
+      @engine.readers_provider = -> { @database.shared_readers(self) }
       @database.shared_register(self)
       @engine.instance_variable_set(:@read_only, true) if @session_read_only
     end
     def pinned? = @pinned
+    def open_cursors? = false
     def read_only? = @session_read_only
     def lifetime_cost = @engine.lifetime_cost
     def status = @engine.instance_variable_get(:@failed) ? :failed : (@engine.transaction_open? ? :open : :idle)

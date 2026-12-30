@@ -30,6 +30,9 @@ module JedNative
       visit_view_nodes(query) do |node|
         raise Error.new('0A000', 'materialized views cannot contain data-modifying CTEs') if %i[insert update delete merge].include?(node[:kind])
       end
+      attached = false
+      visit_view_nodes(query) { |node| attached ||= node[:native_database] }
+      raise Error.new('0A000', 'materialized views cannot read an attached database') if attached
       visit_view_nodes(query) do |node|
         raise Error.new('42P02', 'materialized views cannot contain parameters') if node[:kind] == :param
       end

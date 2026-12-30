@@ -82,6 +82,8 @@ module JedNative
       raise Error.new('55006', 'attachment is in use by a transaction') if @transaction
       @tables = @tables.reject { |_, table| table[:database] == name }
       @attachments.delete(name)
+      @memory_domains = @memory_domains.except(name)
+      @storage_limits.delete(name)
       attachment[:storage]&.close
       refresh_primary_indexes
       nil
@@ -97,7 +99,13 @@ module JedNative
       committing = statement[:kind] == :commit && @transaction
       @durable_writer = nil unless @transaction
       refuse_in_aborted_transaction(statement)
-      statement = bind_relation_fields(route_domains(statement))
+      begin
+        statement = bind_relation_fields(route_domains(statement))
+      rescue Error
+        # A write in a read-only transaction is refused before its names are resolved.
+        raise unless @read_only && Session.statement_writes?(statement)
+        raise StatementTags.read_only_error(statement)
+      end
       super
     rescue StandardError => error
       if committing
@@ -185,14 +193,16 @@ module JedNative
       return Result.new if statement[:if_not_exists] && relation_exists?(name)
       domain = statement[:native_database]
       if domain
-        forbidden = (statement[:constraints] || []).any? { |constraint| constraint[:kind] == :foreign_key }
-        forbidden ||= (statement[:columns] || []).any? do |column|
-          column[:references] || column[:identity] || Sequences::SERIAL_TYPES.key?(column[:type]) || @types.key?(Types.normalize(column[:type]))
-        end
-        raise Error.new('0A000', 'attachment table uses an unsupported catalog dependency') if forbidden
+        forbidden = (statement[:constraints] || []).any? { |constraint| %i[foreign_key exclude].include?(constraint[:kind]) }
+        forbidden ||= (statement[:columns] || []).any? { |column| column[:references] }
+        raise Error.new('0A000', 'attachment table uses an unsupported constraint') if forbidden
       end
       result = super
       table = @tables[name]
+      refuse_attached_columns(table[:columns]) if domain
+      if domain && (statement[:columns] || []).any? { |column| column[:identity] || Sequences::SERIAL_TYPES.key?(column[:type]) }
+        raise Error.new('0A000', 'a serial or identity column on an attachment table is not supported')
+      end
       if statement[:query]
         metadata = view_query_columns(statement[:query])
         columns = table[:columns].each_with_index.map do |column, index|
@@ -202,6 +212,20 @@ module JedNative
       end
       @tables[name] = table.merge(on_commit: statement[:on_commit], database: domain, local_name: statement[:native_local_name] || name)
       result
+    end
+
+    # What a table of an attached database cannot store yet (attached-databases.md §8): a value of a type
+    # its own catalog does not define, and text under a loaded collation.
+    def refuse_attached_columns(columns)
+      columns.each do |column|
+        type = Types.normalize(column[:type]).delete_suffix('[]')
+        if @types.key?(type) || enum_type(type) || column[:domain]
+          raise Error.new('0A000', "column type #{type} is not supported on an attachment table")
+        end
+        next if [nil, 'C'].include?(column[:collation])
+
+        raise Error.new('0A000', "COLLATE on attachment table column #{column[:name]} is not supported")
+      end
     end
 
     def create_index(statement)

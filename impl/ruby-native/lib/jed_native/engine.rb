@@ -27,7 +27,7 @@ module JedNative
       @params, @ctes, @outer = [], {}, []
       @transaction, @failed, @dirty = nil, false, false
       @savepoints = []
-      @changed_domains = []
+      @changed_domains, @redefined_domains = [], []
       @closed = false
     end
 
@@ -198,13 +198,13 @@ module JedNative
       when :drop_type
         raise Error.new('42704', 'type does not exist') unless @types.key?(stmt[:name]) || stmt[:if_exists]
         @types = @types.reject { |name, _| name == stmt[:name] }
-        @dirty = true
+        catalog_changed
         Result.new
       when :create_sequence then create_sequence(stmt)
       when :drop_sequence
         raise Error.new('42P01', 'sequence does not exist') unless @sequences.key?(stmt[:name]) || stmt[:if_exists]
         @sequences = @sequences.reject { |name, _| name == stmt[:name] }
-        @dirty = true
+        catalog_changed
         Result.new
       else raise Error.new('0A000', "statement #{stmt[:kind]} is not implemented")
       end
@@ -218,14 +218,18 @@ module JedNative
     end
     def persist
       @dirty = false
-      @changed_domains = []
+      @changed_domains, @redefined_domains = [], []
     end
 
     # A catalog, sequence or statistics mutation of `relation`, or of an object of main when nil. It
-    # commits even when it leaves every value as it was (transactions.md §2.1).
-    def catalog_changed(relation = nil)
+    # commits even when it leaves every value as it was (transactions.md §2.1). Statistics and a
+    # sequence's counter are no part of the schema a commit event reports (change-notifications.md §2.1).
+    def catalog_changed(relation = nil, schema: true)
       @dirty = true
-      @changed_domains |= [relation && relation[:database]] unless relation && relation[:temporary]
+      return if relation && relation[:temporary]
+
+      @changed_domains |= [relation && relation[:database]]
+      @redefined_domains |= [relation && relation[:database]] if schema
     end
     def close = (@closed = true)
 
@@ -290,7 +294,7 @@ module JedNative
             constraints: constraints, indexes: [], temporary: stmt[:temporary] }
       validate_definition(t)
       @tables[name] = t
-      catalog_changed(t.merge(database: stmt[:database] || stmt[:native_database]))
+      catalog_changed(t.merge(database: stmt[:native_database]))
       Result.new
     end
 
@@ -315,14 +319,14 @@ module JedNative
       raise Error.new('42P07', 'relation already exists') if @tables.key?(stmt[:name]) || (@views.key?(stmt[:name]) && !stmt[:replace])
       select(stmt[:query])
       @views[stmt[:name]] = stmt
-      @dirty = true
+      catalog_changed
       Result.new
     end
 
     def drop_view(stmt)
       raise Error.new('42P01', 'view does not exist') unless @views.key?(stmt[:name]) || stmt[:if_exists]
       @views.delete(stmt[:name])
-      @dirty = true
+      catalog_changed
       Result.new
     end
 
@@ -429,7 +433,7 @@ module JedNative
       raise Error.new('42P07', 'sequence exists') if @sequences.key?(stmt[:name])
       options = stmt[:options] || stmt
       @sequences[stmt[:name]] = { value: options[:start] || 1, increment: options[:increment] || 1, called: false }
-      @dirty = true
+      catalog_changed
       Result.new
     end
 

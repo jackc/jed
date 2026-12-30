@@ -1224,7 +1224,7 @@ module JedNative
       domain = @engine.instance_variable_get(:@memory_domains)[name]
       codec = @engine.send(:statistics_codec)
       unless domain
-        page_size = name == 'main' ? page_size() : 8192
+        page_size = self.page_size
         image = codec.build_image([], [], [], page_size)
         meta = codec.select_meta(image, page_size)
         return { image: image, page_size: page_size, meta: meta.merge(protected: []), durable: false, memory_free: [] }
