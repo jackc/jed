@@ -1,0 +1,538 @@
+# frozen_string_literal: true
+
+module JedNative
+  # The join lane over typed columns: a complete join whose rows then fold, are projected or go to a later
+  # stage. It takes the plan's order, keys and probes as they are and settles to the charges of the row
+  # lanes (plan_relations.rb), which run the join instead wherever this lane declines.
+  module JoinColumns
+    # Fewer rows than this among the inputs are not worth compiling for.
+    MIN_ROWS = 64
+    # After so many runs that came to nothing the row lanes have the join from the start.
+    MAX_DECLINES = 2
+    # The most conditions of a join, each of which has programs of its own.
+    MAX_CONDITIONS = 16
+
+    # What a join compiles to, kept with its plan: the first conditions of each scan, the ON clauses, the
+    # WHERE that is left, and what the block does with a joined row.
+    class JoinPlan < PlanColumns::ColumnPlan
+      attr_reader :role, :scans, :tests, :filter_test, :definitions
+      # How many runs in a row left the join to the row lanes.
+      attr_accessor :declined
+
+      # `role` is :fold, :project or :rows.
+      def initialize(engine, plan, role)
+        @role, @declined = role, 0
+        @definitions = JoinPlan.definitions(plan)
+        @block = JoinPlan.block(engine, plan)
+        @scans = plan.relations.each_index.map do |index|
+          filter = engine.block_facts(plan).filters[index]
+          ColumnScans::ScanPlan.new(engine, plan.relations[index].stored[:columns], filter) if filter && (plan.physical.probes[index] || engine.reads_columns?(plan, index))
+        end
+        @tests = plan.joins.each_index.map { |index| condition(engine, plan.join_on(index)) }
+        # A fold tests the WHERE in its own loop.
+        filter = plan.residual_filter
+        @filter_test = condition(engine, filter) if filter && role != :fold
+        prepare(engine, @definitions, role == :fold ? filter : nil)
+        describe(engine, plan)
+      end
+
+      # The columns of the input row.
+      def self.definitions(plan) = plan.relations.flat_map { |relation| relation.base? ? relation.stored[:columns] : relation.columns }
+
+      # Everything of the plan that a program was made from.
+      def self.block(engine, plan)
+        [plan.relations.map { |relation| relation.base? && relation.stored[:columns] }, plan.joins.each_index.map { |index| plan.join_on(index) },
+         engine.block_facts(plan).filters, *PlanColumns::ColumnPlan.parts(plan)]
+      end
+
+      def runs?(_plan) = false
+
+      def serves?(engine, plan, role)
+        return false unless role == @role
+        block = JoinPlan.block(engine, plan)
+        block[0].length == @block[0].length && block[0].zip(@block[0]).all? { |left, right| left.equal?(right) } &&
+          PlanColumns::ColumnPlan.same?(block.drop(1), @block.drop(1))
+      end
+
+      def ready?(immediate)
+        @uses += 1 if @uses < 2
+        (@uses > 1 || immediate) && complete?
+      end
+
+      def unsupported? = @complete == false
+
+      # The rows of a projection are paid for one by one as they leave.
+      def priced? = @priced
+
+      def layout(dense) = (super unless @role == :rows)
+
+      private
+
+      def describe(engine, plan)
+        @openings = []
+        case @role
+        when :fold then describe_folds(engine, plan)
+        when :project
+          @outputs = plan.projections
+          @priced = !@outputs.all? { |expression| engine.uncollated(expression).kind == :column }
+        end
+      end
+
+      # Every condition of a join runs in a program: a row lane tests them in between its charges.
+      def complete?
+        return @complete unless @complete.nil?
+        conditions = [*@scans, *@tests, @filter_test].compact
+        @complete = conditions.length <= MAX_CONDITIONS && conditions.all? { |scan| !scan.layout(false).nil? } &&
+                    [*@tests, @filter_test].compact.all? { |test| test.rest.empty? } && (@role == :rows || !layout(false).nil?)
+      end
+
+      def condition(engine, expression) = expression && ColumnScans::ScanPlan.new(engine, @definitions, expression)
+    end
+
+    # The fold of a join. A joined row owes no read of its own, and what a frame folds is paid at once.
+    class JoinRun < PlanColumns::ColumnRun
+      def owed = 0
+
+      private
+
+      def exhausted? = @limited && @engine.cost_headroom <= 0
+
+      def pay(output)
+        @state[ColumnProgram::FOLDING] += (folded - @paid.to_i) * @width
+        @paid = folded
+        super
+      end
+
+      def bulk(batch, first, last)
+        super.tap { |done| @engine.debit((last - first) * @width) if done }
+      end
+    end
+
+    # The frames of a finished join as a source of batches.
+    JoinSource = Struct.new(:frames) do
+      def each = frames.call { |frame| yield frame, 0, frame.length }
+    end
+
+    # Lanes -------------------------------------------------------------------------
+
+    # The groups of a join whose aggregates fold by column, or nil.
+    def joined_groups(plan)
+      return unless plan.relations.length > 1 && plan.group_sets == [plan.group_keys] && plan.groupings.empty?
+      return if plan.aggregates.empty? || !plan.aggregates.all? { |call| lane_aggregate?(call) }
+      # Conditional sums over one probe for equal keys have a price of their own.
+      probes = grouped_probes(plan)
+      return if probes && conditional_sums(plan, probes)
+      # The row lanes compute the keys of every row before the first is folded.
+      return if cost_limited? && !plan.group_expressions.all? { |key| trap_free?(key) }
+      join_attempt(plan, :fold) do |join, frames|
+        state = join.state
+        groups = PlanColumns::ColumnGroups.new(join.keys.length) if join.grouped?
+        inputs = join.bulk? ? [] : column_inputs(join) || JoinFrames.decline
+        run = JoinRun.new(self, join, JoinSource.new(frames), inputs, state: state, units: 0, width: plan.aggregates.length, groups: groups)
+        case run.call(fits: groups && group_allowance(join, groups))
+        when :trap, :full then JoinFrames.decline
+        when :ceiling then guard
+        end
+        JoinFrames.decline if unbounded_sum?(join, run)
+        charge_state_entry(groups.length) if groups
+        @paths&.filter(run.visited) if plan.residual_filter
+        @paths&.aggregate(plan, run.folded)
+        next finish_column_groups(plan, join, run, groups) if groups
+        RowBuffer.new(self).push(join.folds.map { |fold| fold_result(fold, run.state) })
+      end
+    end
+
+    # Projects a join whose rows leave as they are joined. True when it did.
+    def project_join(plan, output)
+      return unless plan.relations.length > 1 && !plan.aggregate && plan.windows.empty? && !plan.distinct && !plan.distinct_on && !plan.sorted?
+      return if plan.limit || plan.offset
+      projected = join_attempt(plan, :project) do |join, frames|
+        # Only a row lane stops between two rows of a computed projection.
+        JoinFrames.decline if join.priced? && cost_limited?
+        inputs = column_inputs(join) or JoinFrames.decline
+        absent = inputs.include?(nil)
+        rows = @spilling ? scratch(HeldProjection) : ResidentProjection.new
+        frames.call { |frame| project_frame(join, frame, inputs, absent, rows) }
+        rows
+      end
+      return unless projected
+      projected.each_part { |rows, prices| prices ? output.stream(rows, prices) : output.pass_all(rows) }
+      true
+    end
+
+    # The projected rows of a join, which leave when it is complete, and what each of them owes if that is
+    # not one unit.
+    class ResidentProjection
+      def initialize
+        @rows, @prices = [], []
+      end
+
+      def add(rows, prices)
+        @rows.concat(rows)
+        @prices.concat(prices) if prices
+      end
+
+      def each_part = (yield @rows, (@prices unless @prices.empty?) unless @rows.empty?)
+    end
+
+    # The same in a file database, where rows past work_mem move to scratch.
+    class HeldProjection
+      def initialize(engine)
+        @spool = RowSpool.new(engine)
+      end
+
+      def add(rows, prices)
+        @priced = !prices.nil?
+        rows.each_with_index { |row, index| @spool.push(prices ? [prices[index], *row] : row) }
+      end
+
+      def each_part
+        @spool.each_slice(JoinSteps::FRAME_ROWS) do |rows|
+          next yield(rows, nil) unless @priced
+          yield rows.map { |row| row.drop(1) }, rows.map(&:first)
+        end
+      end
+
+      def close = @spool.close
+    end
+
+    # The joined rows of a block for a stage that needs them as rows, or nil. They hold only the values
+    # the block reads.
+    def column_joined_rows(plan)
+      join_attempt(plan, :rows) do |_, frames|
+        touched = flagged_columns(plan.touched.flatten(1))
+        width = plan.input_width
+        rows = @spilling ? input_buffer(plan) : []
+        frames.call do |frame|
+          absent = Array.new(frame.length)
+          columns = Array.new(width, absent)
+          touched.each { |slot| columns[slot] = frame.values(slot) }
+          joined = columns.transpose
+          @spilling ? joined.each { |row| rows << row } : rows.concat(joined)
+        end
+        @spilling ? rows : RowBuffer.adopt(self, rows, nil, mask: block_facts(plan).mask)
+      end
+    end
+
+    # Whether a scan of a base relation, all of it or by primary key, reads its columns.
+    def reads_columns?(plan, index)
+      plan.relations[index].base? && plan.physical.probes[index].nil? && %i[full primary].include?((plan.physical.accesses[index] || PlanAccess::FULL).kind)
+    end
+
+    # The inputs a declined attempt had computed, for the row lanes to read.
+    def held_inputs(plan) = @held_inputs&.[](plan)
+    def forget_inputs(plan) = @held_inputs&.delete(plan)
+
+    private
+
+    # Whether a ceiling stops a join alike in whichever order its rows are made. What the statement of an
+    # input accrues depends on when it runs, and so does whether a condition fails before the ceiling.
+    def join_order_hidden?(plan)
+      plan.relations.each_index.all? { |index| read_per_row?(plan, index) || reads_columns?(plan, index) } &&
+        [*block_facts(plan).filters, *plan.joins.each_index.map { |index| plan.join_on(index) }, plan.residual_filter].compact.all? { |condition| trap_free?(condition) }
+    end
+
+    # Runs a block over the frames of a join, or answers nil with nothing charged.
+    def join_attempt(plan, role)
+      return if @held_inputs&.key?(plan)
+      join = join_plan(plan, role) or return
+      return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan)
+      inputs = computed_inputs(plan)
+      attempt = meter_mark
+      purse = JoinSteps::Purse.new(self)
+      opened = @scratch&.keys
+      done = begin
+        catch(JoinFrames::DECLINED) do
+          steps = join_steps(plan, join, inputs, purse)
+          yield join, ->(&block) { each_frame(plan, join, inputs, steps, purse, &block) }
+        end
+      rescue Error => error
+        raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+      end
+      join.declined = done ? 0 : join.declined + 1
+      if done
+        inputs.each_value(&:close)
+        return done
+      end
+      (@scratch.keys - opened).each { |owner| discard(owner) } if opened
+      meter_rewind(attempt)
+      (@held_inputs ||= {}.compare_by_identity)[plan] = inputs
+      nil
+    end
+
+    def join_plan(plan, role)
+      return if @native_compilation_disabled || @native_columns_disabled || @plan_run.profile || @host_batch_source_charges || @query_memory || labeled_collations?
+      plans = plan.instance_variable_get(:@native_join_plans) || plan.instance_variable_set(:@native_join_plans, {})
+      known = plans[role]
+      return if known == false
+      unless known
+        return plans[role] = false || nil unless joins_columns?(plan)
+        return unless join_input_rows(plan) >= MIN_ROWS
+        # A statement planned anew for other parameters mostly has the same block again.
+        known = plan.programs&.find { |kept| kept.is_a?(JoinPlan) && kept.serves?(self, plan, role) }
+        unless known
+          known = JoinPlan.new(self, plan, role)
+          plan.programs&.reject! { |kept| !kept.is_a?(JoinPlan) || kept.role == role }
+          plan.programs&.push(known)
+        end
+        plans[role] = known
+      end
+      return known if known.ready?(@native_compilation_immediate)
+      plans[role] = false if known.unsupported?
+      nil
+    end
+
+    # Whether every relation is read once or looked up by row.
+    def joins_columns?(plan) = !plan.contradiction? && plan.relations.length > 1 && plan.relations.none?(&:lateral)
+
+    def join_input_rows(plan)
+      plan.relations.each_with_index.sum { |relation, index| relation.base? ? (plan.physical.probes[index] ? 0 : relation.stored[:rows].length) : MIN_ROWS }
+    end
+
+    # Inputs ------------------------------------------------------------------------
+
+    # The rows of the relations that no scan of a table's columns reads. They are read once, also when the
+    # row lanes have to join them.
+    def computed_inputs(plan)
+      inputs = {}
+      plan.relations.each_index do |index|
+        next if read_per_row?(plan, index) || reads_columns?(plan, index) && column_input(plan, index)
+        inputs[index] = begin
+          relation_rows(plan, index)
+        rescue Error => error
+          # The relations before it have been read by then.
+          (0...index).each { |earlier| relation_rows(plan, earlier) unless inputs.key?(earlier) || read_per_row?(plan, earlier) } unless FoldLane::ENDING_STATES.include?(error.sqlstate)
+          raise
+        end
+      end
+      inputs
+    end
+
+    def column_input(plan, index)
+      stored = plan.relations[index].stored
+      ColumnSource.open(stored, primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL))
+    end
+
+    # Yields the batches of a relation as [batch, first, count, slots], where `slots` are those of its rows
+    # that pass its conditions, or nil for all of them.
+    def each_input(plan, join, inputs, index, purse, &block)
+      return each_computed_input(plan, index, inputs[index], &block) if inputs.key?(index)
+      stored = plan.relations[index].stored
+      source = column_input(plan, index) or JoinFrames.decline
+      ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
+      ordinals = touched_ordinals(plan, index)
+      purse.pay(ranges.sum { |range| primary_range_units(stored, range, ordinals) })
+      purse.close(index - plan.relations.length, false)
+      scan = join.scans[index]
+      test = ScanTest.new(self, scan, purse) if scan
+      source.each do |batch, first, last|
+        while first < last
+          count = [last - first, JoinSteps::FRAME_ROWS].min
+          purse.pay(count)
+          purse.close(index - plan.relations.length, !scan.nil?)
+          slots = test&.call(batch, first, count)
+          yield batch, first, count, slots unless slots&.empty?
+          first += count
+        end
+      end
+      trace_input(source, stored, scan)
+    end
+
+    def each_computed_input(plan, index, input)
+      relation = plan.relations[index]
+      batch = RowBatch.new(relation.base? ? relation.stored[:columns] : relation.columns, resident_input(input))
+      0.step(batch.length - 1, JoinSteps::FRAME_ROWS) { |first| yield batch, first, [batch.length - first, JoinSteps::FRAME_ROWS].min, nil }
+    end
+
+    def resident_input(input)
+      return input.rows unless input.is_a?(SpooledRows)
+      JoinFrames.decline if input.spilled?
+      input.to_a
+    end
+
+    # The rows of a relation that a step looks up again and again. In a file database they take up at most
+    # work_mem, as the row lanes measure them.
+    def input_side(plan, join, inputs, index, purse)
+      side = JoinFrames::Side.new
+      ordinals = touched_ordinals(plan, index)
+      row = MemorySchedule::ROW + ordinals.length * MemorySchedule::VALUE
+      definitions = join.definitions
+      texts = ordinals.select { |ordinal| ColumnForms.of(definitions[plan.relations[index].offset + ordinal]) == :text }
+      held = 0
+      each_input(plan, join, inputs, index, purse) do |batch, first, count, slots|
+        rows = slots ? slots.length : count
+        side.add(batch, first, count, slots)
+        next unless spill_available?
+        held += rows * (row + texts.sum { |ordinal| JoinFrames.typed(batch, ordinal).widest })
+        JoinFrames.decline if held > work_mem
+      end
+      side
+    end
+
+    # The conditions of a scan over the slots of a batch.
+    class ScanTest
+      def initialize(engine, scan, purse)
+        @engine, @scan, @purse = engine, scan, purse
+        @inputs = engine.column_inputs(scan) or JoinFrames.decline
+        @absent = @inputs.include?(nil)
+      end
+
+      def call(batch, first, count)
+        unless @batch.equal?(batch)
+          @batch = batch
+          columns = @scan.layout(false).ordinals.map { |ordinal| JoinFrames.typed(batch, ordinal) }
+          dense = !@absent && columns.all?(&:dense)
+          @kernel = @scan.kernel(dense)
+          @values = @scan.layout(dense).ordinals.map { |ordinal| batch.column(ordinal).values }
+        end
+        state, slots = [0, 0, 0], []
+        @kernel.call(@values, first, first + count, @inputs, state, nil, slots) or JoinFrames.decline
+        @purse.pay(state[ColumnProgram::FILTERING])
+        slots.select! { |slot| @engine.passes?(@scan.rest, batch.row(slot)) } unless @scan.rest.empty?
+        slots
+      end
+    end
+
+    def trace_input(source, stored, scan)
+      return unless @paths
+      source.each_range { |range, length| @paths.add(range.low || range.high ? 'scan/range' : 'scan/row', length, PathCapture.built(stored)) }
+      @paths.filter(source.length) if scan
+    end
+
+    # Steps -------------------------------------------------------------------------
+
+    def join_steps(plan, join, inputs, purse)
+      join_order(plan).drop(1).each_with_index.map do |index, step|
+        shape = join_shape(plan, step, index)
+        clauses = plan.physical.relation_order && plan.relations.length > 2 ? plan.physical.steps[step].on : [step]
+        found = join_step_for(plan, join, inputs, index, shape, purse)
+        found.stage = step
+        purse.close(step, false) if found.is_a?(JoinSteps::HashStep) && found.built?
+        found.tests = clauses.filter_map do |clause|
+          condition = join.tests[clause] or next
+          units = found.is_a?(JoinSteps::LoopStep) || found.is_a?(JoinSteps::ProbeStep) ? nil : proved_units(plan.join_on(clause), join.definitions, step_pairs(plan, index, shape))
+          units ? JoinSteps::ProvedTest.new(units, purse) : JoinSteps::FrameTest.new(self, condition, purse)
+        end
+        found
+      end
+    end
+
+    def join_step_for(plan, join, inputs, index, shape, purse)
+      relation = plan.relations[index]
+      return probe_step(plan, join, index, shape, purse) if plan.physical.probes[index]
+      keys = shape.hash_keys&.map { |key| JoinSteps::KeyColumn.of(key, join.definitions) || JoinFrames.decline }
+      side = input_side(plan, join, inputs, index, purse)
+      return JoinSteps::HashStep.new(shape.kind, relation.range, purse, side, keys) if keys
+      JoinSteps::LoopStep.new(shape.kind, relation.range, purse, side)
+    end
+
+    def probe_step(plan, join, index, shape, purse)
+      relation, access = plan.relations[index], plan.physical.probes[index]
+      stored = relation.stored
+      filter = JoinSteps::FrameTest.new(self, join.scans[index], purse) if join.scans[index]
+      if (slot = point_probe(stored, access, join.definitions))
+        return JoinSteps::PointStep.new(self, shape.kind, relation.range, purse, stored, slot, touched_ordinals(plan, index), filter)
+      end
+      slots = probe_siblings(access)
+      touched = plan.touched[index]
+      JoinSteps::ProbeStep.new(self, shape.kind, relation.range, purse, stored[:columns], slots, filter) do |left, &block|
+        spent = @cost
+        each_access_row(stored, access, touched, left: left, filtered: !filter.nil?, eager: true, &block)
+        @cost > spent
+      end
+    end
+
+    # The slot whose value is the whole integer primary key a probe asks for, or nil.
+    def point_probe(stored, access, definitions)
+      return unless access.point? && access.key_count == 1 && (stored[:rows].is_a?(ResidentRows) || stored[:rows].is_a?(PagedRows)) && !stored[:rows].empty?
+      equality = access.equalities.first
+      return unless equality.sources.length == 1 && equality.ranges.empty? && Types::INTEGER_BITS.key?(equality.type) && stored[:columns][equality.column][:type] == equality.type
+      return if ColumnForms.of(stored[:columns][equality.column]).nil?
+      source = equality.sources.first.expression
+      return unless sibling_column?(source)
+      slot = source.value[1]
+      slot if Types::INTEGER_BITS.key?(definitions[slot][:type]) && ColumnForms.of(definitions[slot]) == :integer
+    end
+
+    # The slots of the rows on the left that an access reads.
+    def probe_siblings(access)
+      found = []
+      pending = access.bound ? access.bound[:arms].map(&:last) : [access.terms, access.equalities.map { |equality| equality.sources.map(&:expression) }]
+      pending += access.members.map { |member| [member.source, member.clip.map(&:source), member.intervals.to_a.map { |interval| [interval.terms.map(&:source), interval.array] }] } if access.members
+      pending << access.range.terms.map(&:source) if access.range
+      pending.flatten.compact.each { |source| expression_nodes(source).each { |node| found << node.value[1] if sibling_column?(node) } }
+      found.uniq
+    end
+
+    # The pairs of slots a lookup has compared.
+    def step_pairs(plan, index, shape)
+      probe = plan.physical.probes[index]
+      return shape.hash_keys.map { |key| [key.left, key.right] } unless probe
+      equality = probe.equalities.first
+      [[equality.sources.first.expression.value[1], plan.relations[index].offset + equality.column]]
+    end
+
+    # What an ON clause made only of equalities between integers that `pairs` holds costs for a row that it
+    # accepts, or nil.
+    def proved_units(clause, definitions, pairs)
+      units = 0
+      ColumnScans::ScanPlan.steps(clause).each do |step|
+        next units += step if step.is_a?(Integer)
+        return unless step.kind == :binary && step.value == '=' && step.args.all? { |argument| argument.kind == :column }
+        slots = step.args.map(&:value)
+        return unless pairs.any? { |pair| pair == slots || pair == slots.reverse } && slots.all? { |slot| ColumnForms.of(definitions[slot]) == :integer }
+        units += CostSchedule::OPERATOR_EVAL
+      end
+      units
+    end
+
+    # Yields the joined rows, a frame at a time and each run through every step before the next begins.
+    def each_frame(plan, join, inputs, steps, purse, &block)
+      test = JoinSteps::FrameTest.new(self, join.filter_test, purse) if join.filter_test
+      joined = 0
+      walk = lambda do |depth, frame|
+        next steps[depth].join(frame) { |found| walk.call(depth + 1, found) } if depth < steps.length
+        joined += frame.length
+        purse.close(steps.length, true) if test
+        slots = test&.call(frame)
+        frame = JoinFrames::JoinedFrame.new(frame, slots, nil, slots, 0...0) if slots
+        block.call(frame) unless frame.length.zero?
+      end
+      driver = join_order(plan).first
+      offset = plan.relations[driver].offset
+      each_input(plan, join, inputs, driver, purse) { |batch, first, count, slots| walk.call(0, JoinFrames::ScanFrame.new(batch, first, count, slots, offset)) }
+      steps.each_with_index { |step, depth| step.unmatched(join.definitions) { |frame| walk.call(depth + 1, frame) } }
+      purse.settle
+      return unless @paths
+      steps.each_with_index { |step, depth| trace_step(plan, join_order(plan)[depth + 1], step) }
+      @paths.filter(joined) if join.filter_test
+    end
+
+    def trace_step(plan, index, step)
+      label = step.is_a?(JoinSteps::HashStep) ? 'join/hash' : plan.physical.probes[index] ? 'join/index' : 'join/nested'
+      @paths.add(label, step.probes)
+    end
+
+    # Projections ---------------------------------------------------------------------
+
+    def project_frame(join, frame, inputs, absent, projected)
+      columns = join.layout(false).ordinals.map { |slot| frame.column(slot) }
+      dense = !absent && columns.all?(&:dense)
+      values = join.layout(dense).ordinals.map { |slot| frame.column(slot).values }
+      0.step(frame.length - 1, JoinSteps::FRAME_ROWS) do |first|
+        last = [first + JoinSteps::FRAME_ROWS, frame.length].min
+        rows, spent = [], ([] if join.priced?)
+        join.kernel(dense).call(values, first, last, inputs, [0, 0, 0], spent, rows) or JoinFrames.decline
+        next projected.add(rows, nil) unless spent
+        before = 0
+        prices = spent.each_slice(2).map do |owed, _|
+          price = owed - before + CostSchedule::ROW_PRODUCED
+          before = owed
+          price
+        end
+        projected.add(rows, prices)
+      end
+    end
+  end
+  Engine.include(JoinColumns)
+end

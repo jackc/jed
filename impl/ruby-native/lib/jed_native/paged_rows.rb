@@ -617,12 +617,18 @@ module JedNative
       @offsets[@leaf_numbers.fetch(leaf)] + slot
     end
 
-    def point_slot(key)
+    # The leaf that holds `key` if any does, or nil for an empty tree.
+    def leaf_of(key)
       node = @tree
       while node && !node[:children].empty?
         index = node[:keys].bsearch_index { |boundary| boundary > key } || node[:keys].length
         node = node[:children][index]
       end
+      node
+    end
+
+    def point_slot(key)
+      node = leaf_of(key)
       return [nil, nil] unless node
       keys = node[:keys]
       slot = keys.bsearch_index { |stored| stored >= key }

@@ -1,0 +1,207 @@
+# frozen_string_literal: true
+
+module JedNative
+  # A join by column (ruby-runtime-compilation.md "Joins by column"). A frame is a run of joined rows that
+  # holds the positions of its parts rather than their values: a column of it is gathered from the
+  # relations when a program or a later step first reads it.
+  module JoinFrames
+    # The column lane cannot go on: a value would raise a SQL error, has no typed form or was left in
+    # storage, or the rows would not fit. The row lanes then run the join.
+    DECLINED = :jed_join_declined
+
+    # A column gathered for one frame.
+    class Gathered < BatchColumn
+      def initialize(column, values, dense)
+        @form, @scale, @widest, @values, @dense = column.form, column.scale, column.widest, values, dense
+      end
+
+      def stored? = false
+      def bytes = 0
+    end
+
+    module_function
+
+    def decline = throw(DECLINED)
+
+    # The typed column of a batch, whose values must all be at hand.
+    def typed(batch, ordinal)
+      column = batch.column(ordinal)
+      decline if column.nil? || column.stored?
+      column
+    end
+
+    # Rows of a scan: `slots` of a batch, or `count` of them from `first`.
+    class ScanFrame
+      attr_reader :length
+
+      def initialize(batch, first, count, slots, offset)
+        @batch, @first, @slots, @offset = batch, first, slots, offset
+        @length = slots ? slots.length : count
+        @columns = {}
+      end
+
+      def column(slot)
+        @columns[slot] ||= begin
+          column = JoinFrames.typed(@batch, slot - @offset)
+          Gathered.new(column, part(column.values), column.dense)
+        end
+      end
+
+      # The engine's values of a column.
+      def values(slot)
+        ordinal = slot - @offset
+        JoinFrames.decline if @batch.column(ordinal)&.stored?
+        @batch.values(ordinal, @slots || (@first...@first + @length).to_a)
+      end
+
+      private
+
+      def part(values)
+        return values.values_at(*@slots) if @slots
+        @length == values.length ? values : values[@first, @length]
+      end
+    end
+
+    # Rows of `base` beside rows of `side`. `picks` are the positions in `base`, nil for each of its rows
+    # once, and `positions` those in `side`, whose own length stands for a row of NULLs. `extended` says
+    # that there may be such rows.
+    class JoinedFrame
+      attr_reader :length, :picks, :positions
+
+      def initialize(base, picks, side, positions, range, extended: false)
+        @base, @picks, @side, @positions, @range, @extended = base, picks, side, positions, range, extended
+        @length = positions.length
+        @columns = {}
+      end
+
+      def column(slot) = @columns[slot] ||= @range.cover?(slot) ? side_column(slot) : base_column(slot)
+
+      def values(slot)
+        if @range.cover?(slot)
+          values = @side.values(slot - @range.begin)
+          return values.values_at(*@positions)
+        end
+        values = @base.values(slot)
+        @picks ? values.values_at(*@picks) : values
+      end
+
+      private
+
+      # Array#values_at answers nil past the end, which is where the row of NULLs is.
+      def side_column(slot)
+        column = @side.column(slot - @range.begin)
+        values = column.values.values_at(*@positions)
+        Gathered.new(column, values, @extended ? !values.include?(nil) : column.dense)
+      end
+
+      def base_column(slot)
+        column = @base.column(slot)
+        return column unless @picks
+        values = column.values.values_at(*@picks)
+        Gathered.new(column, values, column.dense)
+      end
+    end
+
+    # The rows of `side` that no row matched, beside NULLs.
+    class UnmatchedFrame
+      attr_reader :length
+
+      def initialize(definitions, side, positions, range)
+        @definitions, @side, @positions, @range = definitions, side, positions, range
+        @length = positions.length
+        @columns = {}
+      end
+
+      def column(slot)
+        @columns[slot] ||= if @range.cover?(slot)
+                             column = @side.column(slot - @range.begin)
+                             Gathered.new(column, column.values.values_at(*@positions), column.dense)
+                           else
+                             definition = @definitions[slot]
+                             form = ColumnForms.of(definition) or JoinFrames.decline
+                             BatchColumn.new(form, Array.new(@length), dense: false, scale: ColumnForms.fixed_scale(definition))
+                           end
+      end
+
+      def values(slot)
+        return Array.new(@length) unless @range.cover?(slot)
+        @side.values(slot - @range.begin).values_at(*@positions)
+      end
+    end
+
+    # Rows that a step looks up again and again: parts of the batches of a scan, one after another.
+    class Side
+      attr_reader :length
+
+      def initialize
+        @parts = []
+        @length = 0
+        @columns, @values = {}, {}
+      end
+
+      # Takes `slots` of a batch, or `count` of them from `first`.
+      def add(batch, first, count, slots)
+        return if (slots ? slots.length : count).zero?
+        part = ScanFrame.new(batch, first, count, slots, 0)
+        @parts << part
+        @length += part.length
+      end
+
+      # nil for a side without rows, which no position names.
+      def column(ordinal)
+        @columns[ordinal] ||= begin
+          parts = @parts.map { |part| part.column(ordinal) }
+          gathered = parts.length == 1 ? parts[0].values : parts.flat_map(&:values)
+          parts.empty? ? EMPTY_COLUMN : Gathered.new(parts.max_by(&:widest), gathered, parts.all?(&:dense))
+        end
+      end
+
+      def values(ordinal)
+        @values[ordinal] ||= @parts.length == 1 ? @parts[0].values(ordinal) : @parts.flat_map { |part| part.values(ordinal) }
+      end
+    end
+
+    # The rows one frame looked up, each by its batch and slot.
+    class FoundRows
+      attr_reader :length
+
+      def initialize(batches, slots)
+        @batches, @slots = batches, slots
+        @length = slots.length
+        @columns, @values = {}, {}
+      end
+
+      def column(ordinal) = @columns[ordinal] ||= gather(ordinal)
+
+      def values(ordinal)
+        @values[ordinal] ||= Array.new(@length) { |index| @batches[index].row(@slots[index])[ordinal] }
+      end
+
+      # The rows at `slots` alone.
+      def select(slots) = FoundRows.new(@batches.values_at(*slots), @slots.values_at(*slots))
+
+      private
+
+      # Lookups in a row mostly find the same batch, whose column is asked for once.
+      def gather(ordinal)
+        values = Array.new(@length)
+        batch = source = widest = nil
+        dense, most, index = true, 0, 0
+        while index < @length
+          unless @batches[index].equal?(batch)
+            batch = @batches[index]
+            column = JoinFrames.typed(batch, ordinal)
+            widest = column if widest.nil? || column.widest > widest.widest
+            dense &&= column.dense
+            source = column.values
+          end
+          values[index] = source[@slots[index]]
+          index += 1
+        end
+        widest ? Gathered.new(widest, values, dense) : EMPTY_COLUMN
+      end
+    end
+
+    EMPTY_COLUMN = BatchColumn.new(:integer, [].freeze, dense: true).freeze
+  end
+end

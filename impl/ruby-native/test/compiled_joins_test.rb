@@ -1,0 +1,166 @@
+# frozen_string_literal: true
+
+require 'tmpdir'
+require_relative '../lib/jed_native'
+
+# The shared corpus pins rows, errors and cost. These tests pin what it cannot see: that joins run by
+# column where they should, and that they answer and charge exactly as the row lanes do wherever a limit
+# falls.
+module NativeCompiledJoinsTests
+  module_function
+
+  Off = { :@native_compilation_disabled => true }.freeze
+  On = { :@native_compilation_immediate => true }.freeze
+  # The row lanes in their compiled form.
+  Rows = { :@native_compilation_immediate => true, :@native_columns_disabled => true }.freeze
+
+  # Counts how the column lane left each join it was asked about.
+  module Observed
+    TALLY = Hash.new(0)
+    def join_attempt(plan, role)
+      held = @held_inputs&.key?(plan)
+      super.tap { |done| TALLY[done ? role : !held && @held_inputs&.key?(plan) ? :declined : :skipped] += 1 }
+    end
+  end
+  JedNative::Engine.prepend(Observed)
+
+  def assert(value, message) = (raise(message) unless value)
+
+  def fill(database)
+    random = Random.new(5)
+    session = database.session
+    session.execute('CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i64, c text, d numeric(12,2), flag boolean, free numeric)')
+    session.execute('CREATE TABLE u (id i32 PRIMARY KEY, a i32, wide i64, c text, d numeric(12,2), flag boolean)')
+    session.execute('CREATE TABLE pairs (k i32, v i32, PRIMARY KEY (k, v))')
+    session.execute('CREATE INDEX ON u (a)')
+    maybe = ->(text) { random.rand(7).zero? ? 'NULL' : text }
+    name = -> { "'#{%w[a bb été xxxxxxxxxxxxxxxxxxxxxxxx].sample(random: random)}#{random.rand(9)}'" }
+    (1..300).each_slice(100) do |ids|
+      session.execute("INSERT INTO t VALUES #{ids.map { |id| "(#{id}, #{maybe[random.rand(120)]}, #{maybe[[random.rand(150), 10**12].sample(random: random)]}, #{maybe[name[]]}, #{random.rand(90)}.25, #{maybe[random.rand(2).zero?]}, #{random.rand(5)}.5)" }.join(', ')}")
+    end
+    session.execute("INSERT INTO u VALUES #{(1..90).map { |id| "(#{id}, #{maybe[random.rand(60)]}, #{maybe[random.rand(120)]}, #{maybe[name[]]}, #{random.rand(90)}.25, #{maybe[random.rand(2).zero?]})" }.join(', ')}")
+    session.execute("INSERT INTO pairs VALUES #{(0...80).map { |v| "(#{v % 20}, #{v})" }.join(', ')}")
+    session.close
+  end
+
+  def stores
+    JedNative.memory do |database|
+      fill(database)
+      yield database, :memory
+    end
+    Dir.mktmpdir('jed-compiled-joins-') do |directory|
+      path = File.join(directory, 'joins.jed')
+      JedNative.create(path) { |database| fill(database) }
+      JedNative.open(path) { |database| yield database, :file }
+    end
+  end
+
+  QUERIES = [
+    # Hash joins: unique and repeated keys, two keys, text, outer joins, conditions beside the key.
+    'SELECT count(*), sum(t.b), min(u.c) FROM t JOIN u ON t.a = u.id',
+    'SELECT u.a, count(*), sum(t.d) FROM t JOIN u ON t.a = u.a GROUP BY u.a',
+    'SELECT count(*), sum(t.id) FROM t JOIN u ON t.b = u.wide AND t.flag = u.flag WHERE t.d + u.d > 20',
+    'SELECT t.c, count(u.id) FROM t LEFT JOIN u ON t.c = u.c AND u.a > 10 GROUP BY t.c',
+    'SELECT t.id, u.c, u.d FROM t LEFT JOIN u ON t.a = u.a AND t.d < u.d',
+    'SELECT u.id, t.id FROM t RIGHT JOIN u ON t.c = u.c AND t.id < 100',
+    'SELECT count(*), sum(t.a), sum(u.a) FROM t FULL JOIN u ON t.b = u.wide',
+    # Lookups by primary key and by index.
+    'SELECT count(*), sum(u.a) FROM t LEFT JOIN u ON t.b = u.id AND u.flag',
+    'SELECT t.id, u.c FROM u JOIN t ON t.id = u.wide WHERE u.d > 30 AND t.flag',
+    'SELECT count(*), max(u.c) FROM t JOIN u ON u.a = t.a WHERE t.id < 80',
+    'SELECT count(*), sum(p.v) FROM t JOIN pairs p ON p.k = t.a',
+    # Pairs of rows.
+    'SELECT count(*) FROM t JOIN u ON t.a < u.a WHERE t.id < 40',
+    'SELECT count(*), sum(t.a) FROM t CROSS JOIN pairs p WHERE t.id < 20',
+    # Several steps, and inputs that are not tables.
+    'SELECT x.flag, count(*), sum(t.b) FROM t JOIN u x ON t.a = x.id JOIN u y ON x.a = y.id GROUP BY x.flag',
+    'SELECT t.id, x.id, y.id FROM t LEFT JOIN u x ON t.a = x.id LEFT JOIN u y ON x.a = y.a',
+    'SELECT count(*), sum(g.n) FROM t JOIN (SELECT a, count(*) AS n FROM u GROUP BY a) g ON g.a = t.a',
+    # Rows for a later stage, and rows projected as they are joined.
+    'SELECT t.id, u.d FROM t JOIN u ON t.a = u.id ORDER BY t.b, t.id, u.id LIMIT 9',
+    'SELECT t.id, sum(u.d) OVER (ORDER BY t.id, u.id) FROM t JOIN u ON t.a = u.a',
+    'SELECT DISTINCT t.flag, u.c FROM t JOIN u ON t.a = u.id ORDER BY 1, 2',
+    "SELECT t.id * 2, coalesce(u.c, 'none') FROM t LEFT JOIN u ON t.a = u.id",
+    # Values that raise, or that have no typed column.
+    'SELECT sum(1000 / (t.a - 7)) FROM t JOIN u ON t.a = u.id',
+    'SELECT count(*) FROM t JOIN u ON t.a = u.id AND 1000 / (t.a - 7) > 1',
+    'SELECT sum(t.free) FROM t JOIN u ON t.a = u.id',
+    'SELECT 1000 / (t.a - 7), count(*) FROM t JOIN u ON t.a = u.id GROUP BY 1'
+  ].freeze
+
+  def outcome(database, sql, options, runs: 1)
+    session = database.session
+    options.each { |name, value| name.start_with?('@') ? session.engine.instance_variable_set(name, value) : session.public_send("#{name}=", value) }
+    rows = result = before = nil
+    runs.times do
+      before = session.lifetime_cost
+      rows = []
+      result = begin
+        cursor = session.query(sql)
+        cursor.each { |row| rows << row.to_a }
+        [:ok, cursor.cost]
+      rescue JedNative::Error => error
+        [error.sqlstate]
+      end
+    end
+    [*result, session.engine.query_memory_peak, session.lifetime_cost - before, rows.map { |row| row.map { |value| [value, value.class] } }]
+  ensure
+    session&.close
+  end
+
+  def same_answers(database, sql, options)
+    expected = outcome(database, sql, Off.merge(options))
+    actual = outcome(database, sql, On.merge(options))
+    # Which rows a cursor hands out before a ceiling stops it depends on the lane.
+    expected = outcome(database, sql, Rows.merge(options)) if expected != actual && expected[0] != :ok
+    assert(actual == expected, "#{sql} with #{options}: #{actual.inspect[0, 300]} is not #{expected.inspect[0, 300]}")
+    actual
+  end
+
+  def limits_fall_where_they_did
+    random = Random.new(7)
+    stores do |database, _|
+      QUERIES.each do |sql|
+        cost = same_answers(database, sql, {})[-2]
+        [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
+        [3000, 10_000_000].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) }
+        [256, 5000].each { |bytes| same_answers(database, sql, work_mem: bytes) }
+      end
+    end
+  end
+
+  # Which joins leave by which way, on the second run and with a ceiling.
+  def joins_run_by_column
+    stores do |database, store|
+      [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:rows, QUERIES[16]]].each do |role, sql|
+        [{}, { max_cost: 10_000_000 }].each do |options|
+          Observed::TALLY.clear
+          outcome(database, sql, options, runs: 2)
+          assert(Observed::TALLY == { skipped: Observed::TALLY[:skipped], role => 1 }, "#{store} ran #{sql} as #{Observed::TALLY}")
+        end
+      end
+      Observed::TALLY.clear
+      outcome(database, QUERIES[20], On)
+      assert(Observed::TALLY[:declined] == 1, "#{store} did not hand a failing join to the row lanes")
+    end
+  end
+
+  # A fold that keeps failing by column takes the joined rows instead.
+  def declined_joins_are_given_up
+    JedNative.memory do |database|
+      fill(database)
+      Observed::TALLY.clear
+      outcome(database, QUERIES[20], On, runs: 5)
+      assert(Observed::TALLY[:declined] == JedNative::JoinColumns::MAX_DECLINES && Observed::TALLY[:rows].positive?, 'a failing fold was tried again and again')
+    end
+  end
+
+  def run
+    joins_run_by_column
+    declined_joins_are_given_up
+    limits_fall_where_they_did
+    puts 'ruby-native compiled joins: lanes, limits, spilling and fallback passed'
+  end
+end
+
+NativeCompiledJoinsTests.run

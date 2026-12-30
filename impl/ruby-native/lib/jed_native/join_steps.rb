@@ -1,0 +1,466 @@
+# frozen_string_literal: true
+
+module JedNative
+  # The steps of a join by column. Each takes a frame of the rows joined so far, finds the rows of its own
+  # relation for it, and yields the frames of the rows that its ON clauses accept, in the order the row
+  # lanes make them. What the rows owe is added up for the frame and paid at once (cost.md §3 "JOIN").
+  module JoinSteps
+    # Rows a frame holds before it is handed on, unless one row has more matches.
+    FRAME_ROWS = FoldOrder::CHECKPOINT_ROWS
+
+    # What the statement pays with. A frame is paid for before the next one is begun.
+    class Purse
+      def initialize(engine)
+        @engine, @limited = engine, engine.cost_limited?
+        @closings = {}
+      end
+
+      # Stops at a ceiling that is reached with more work to come.
+      def test = (@engine.guard if @limited)
+
+      # A frame that owes more than is left ends the statement. One that owes just that may be the last.
+      def pay(units)
+        return if units.zero?
+        short = @limited && units > @engine.cost_headroom
+        @engine.debit(units)
+        @engine.guard if short
+      end
+
+      # Notes how the last charge of a stage was made: with a test of the ceilings after it, or without one.
+      # Stages are numbered in the order the row lanes run them.
+      def close(stage, tested) = (@closings[stage] = tested if @limited)
+
+      # A statement that spent just what it had may answer, unless its last charge was tested.
+      def settle = (@engine.guard if @limited && @closings[@closings.keys.max])
+    end
+
+    # Conditions over a frame, compiled to the slots that pass them.
+    class FrameTest
+      def initialize(engine, scan, purse)
+        @scan, @purse = scan, purse
+        @inputs = engine.column_inputs(scan) or JoinFrames.decline
+        @absent = @inputs.include?(nil)
+      end
+
+      # The slots of the rows that pass, or nil when all of them do.
+      def call(frame)
+        return if frame.length.zero?
+        columns = @scan.layout(false).ordinals.map { |slot| frame.column(slot) }
+        dense = !@absent && columns.all?(&:dense)
+        values = @scan.layout(dense).ordinals.map { |slot| frame.column(slot).values }
+        state, slots = [0, 0, 0], []
+        first, last = 0, frame.length
+        while first < last
+          stop = [first + FRAME_ROWS, last].min
+          @purse.test
+          @scan.kernel(dense).call(values, first, stop, @inputs, state, nil, slots) or JoinFrames.decline
+          @purse.pay(state[ColumnProgram::FILTERING])
+          state[ColumnProgram::FILTERING] = 0
+          first = stop
+        end
+        slots unless slots.length == frame.length
+      end
+    end
+
+    # An ON clause that the lookup has already proved, and what testing it for one row costs.
+    class ProvedTest
+      def initialize(units, purse)
+        @units, @purse = units, purse
+      end
+
+      def call(frame)
+        @purse.pay(frame.length * @units)
+        nil
+      end
+    end
+
+    class Step
+      # How many rows it was asked to match.
+      attr_reader :probes
+      # `stage` numbers it for the purse.
+      attr_accessor :tests, :stage
+
+      # `range` are the slots of its relation in the input row.
+      def initialize(kind, range, purse)
+        @range, @purse = range, purse
+        @keeps_left = %i[left full].include?(kind)
+        @keeps_right = %i[right full].include?(kind)
+        @probes = 0
+        @tests = []
+      end
+
+      # The rows of the relation that nothing matched, once every frame has been joined.
+      def unmatched(definitions)
+        return unless @keeps_right
+        positions = @matched.each_index.reject { |position| @matched[position] }
+        positions.each_slice(FRAME_ROWS) { |slice| yield JoinFrames::UnmatchedFrame.new(definitions, @side, slice, @range) }
+      end
+
+      private
+
+      # Tests the candidates of rows `from` to `to` of a frame, and yields what is left of them. A left
+      # join puts each row that has none beside NULLs.
+      def settle(frame, picks, side, positions, from, to)
+        joined = JoinFrames::JoinedFrame.new(frame, picks, side, positions, @range)
+        @tests.each do |test|
+          slots = test.call(joined) or next
+          picks = picks ? picks.values_at(*slots) : slots
+          positions = positions.values_at(*slots)
+          joined = JoinFrames::JoinedFrame.new(frame, picks, side, positions, @range)
+        end
+        positions.each { |position| @matched[position] = true } if @keeps_right
+        if @keeps_left && picks && !covered?(picks, from, to)
+          picks, positions = extended(picks, positions, from, to, side.length)
+          joined = JoinFrames::JoinedFrame.new(frame, picks, side, positions, @range, extended: true)
+        end
+        yield joined unless positions.empty?
+      end
+
+      # Whether every row has a match.
+      def covered?(picks, from, to) = picks.length >= to - from && picks.uniq.length == to - from
+
+      def extended(picks, positions, from, to, absent)
+        all_picks, all_positions = [], []
+        index, count = 0, picks.length
+        while from < to
+          if index == count || picks[index] != from
+            all_picks << from
+            all_positions << absent
+          else
+            while index < count && picks[index] == from
+              all_picks << from
+              all_positions << positions[index]
+              index += 1
+            end
+          end
+          from += 1
+        end
+        [all_picks, all_positions]
+      end
+    end
+
+    # How a key column is priced and compared: `width` is the bytes of its encoding, nil for text, whose
+    # encoding has two bytes more than the value.
+    WIDTHS = { 'i16' => 2, 'i32' => 4, 'i64' => 8, 'date' => 4, 'time' => 8, 'timestamp' => 8, 'timestamptz' => 8, 'boolean' => 1, 'text' => nil }.freeze
+    KeyColumn = Struct.new(:left, :right, :width) do
+      # nil when the values of a side do not compare as they are held.
+      def self.of(key, definitions)
+        return unless WIDTHS.key?(key.type)
+        sides = [definitions[key.left], definitions[key.right]]
+        integers = Types::INTEGER_BITS.key?(key.type)
+        return unless sides.all? { |side| ColumnForms.of(side) && (side[:type] == key.type || integers && Types::INTEGER_BITS.key?(side[:type])) }
+        new(key.left, key.right, WIDTHS[key.type])
+      end
+    end
+
+    # Looks up the rows of a relation in a hash table (cost.md §3 "hash JOIN").
+    class HashStep < Step
+      # `keys` are KeyColumns.
+      def initialize(kind, range, purse, side, keys)
+        super(kind, range, purse)
+        @side, @keys = side, keys
+        @matched = Array.new(side.length, false) if @keeps_right
+        @frame_bytes = keys.sum { |key| 4 + (key.width || 2) }
+        @sized = keys.any? { |key| key.width.nil? }
+        build
+      end
+
+      def join(frame, &block)
+        count = frame.length
+        @probes += count
+        columns = @keys.map { |key| frame.column(key.left) }
+        @purse.pay(columns.each_with_index.sum { |column, index| units(column, @keys[index]) } * CostSchedule::HASH_PROBE)
+        values = key_values(columns)
+        return join_many(frame, columns, values, count, &block) if @following
+        found = @table.values_at(*values)
+        @purse.close(@stage, !found.last.nil?)
+        picks = nil
+        if found.include?(nil)
+          picks = present(found)
+          found.compact!
+        end
+        @purse.pay(match_units(columns, picks || (0...count)))
+        settle(frame, picks, @side, found, 0, count, &block)
+      end
+
+      def built? = @side.length.positive?
+
+      private
+
+      # Rows with equal keys are chained from the first, so a single lookup finds them in order.
+      def build
+        columns = @keys.map { |key| @side.column(key.right - @range.begin) }
+        @purse.pay(columns.each_with_index.sum { |column, index| units(column, @keys[index]) } * CostSchedule::HASH_BUILD)
+        keys = key_values(columns)
+        absent = columns.all?(&:dense) ? nil : absent_rows(columns)
+        @table = table = {}
+        index = keys.length
+        while index.positive?
+          index -= 1
+          next if absent && absent[index]
+          key = keys[index]
+          if (next_row = table[key])
+            (@following ||= Array.new(keys.length))[index] = next_row
+          end
+          table[key] = index
+        end
+      end
+
+      # NULL equals nothing, so a row with one in its key is not in the table.
+      def absent_rows(columns)
+        columns.map { |column| column.values.map(&:nil?) }.transpose.map(&:any?)
+      end
+
+      def key_values(columns)
+        return columns[0].values if columns.length == 1
+        columns[0].values.zip(*columns.drop(1).map(&:values))
+      end
+
+      # The blocks of one key column. A NULL counts as one.
+      def units(column, key)
+        values = column.values
+        if key.width
+          return values.length if key.width <= 4
+          blocks = (key.width + 3) / 4
+          return values.length * blocks if column.dense
+          absent = values.count(nil)
+          return (values.length - absent) * blocks + absent
+        end
+        total = index = 0
+        count = values.length
+        while index < count
+          value = values[index]
+          total += value.nil? ? 1 : (value.bytesize + 5) / 4
+          index += 1
+        end
+        total
+      end
+
+      # What comparing the whole key with one match costs, for each of `rows`.
+      def match_units(columns, rows)
+        return rows.size * ((@frame_bytes + 3) / 4) * CostSchedule::HASH_PROBE unless @sized
+        total = 0
+        texts = columns.each_index.reject { |index| @keys[index].width }.map { |index| columns[index].values }
+        rows.each { |row| total += (@frame_bytes + 3 + texts.sum { |values| values[row].bytesize }) / 4 }
+        total * CostSchedule::HASH_PROBE
+      end
+
+      def present(found)
+        picks = []
+        index, count = 0, found.length
+        while index < count
+          picks << index unless found[index].nil?
+          index += 1
+        end
+        picks
+      end
+
+      def join_many(frame, columns, values, count, &block)
+        table, following = @table, @following
+        @purse.close(@stage, table.key?(values.last))
+        picks, positions = [], []
+        row = from = 0
+        while row < count
+          position = table[values[row]]
+          until position.nil?
+            picks << row
+            positions << position
+            position = following[position]
+          end
+          row += 1
+          next if picks.length < FRAME_ROWS && row < count
+          @purse.pay(match_units(columns, picks))
+          settle(frame, picks, @side, positions, from, row, &block)
+          picks, positions = [], []
+          from = row
+        end
+      end
+    end
+
+    # Pairs each row with every row of a relation.
+    class LoopStep < Step
+      def initialize(kind, range, purse, side)
+        super(kind, range, purse)
+        @side = side
+        @matched = Array.new(side.length, false) if @keeps_right
+      end
+
+      def join(frame, &block)
+        count, width = frame.length, @side.length
+        @probes += count
+        return settle(frame, [], @side, [], 0, count, &block) if width.zero?
+        # So many rows at a time as fill a frame, and at least one.
+        rows = [FRAME_ROWS / width, 1].max
+        first = 0
+        while first < count
+          stop = [first + rows, count].min
+          @purse.pay((stop - first) * width * CostSchedule::NESTED_PAIR)
+          @purse.close(@stage, !@tests.empty?)
+          picks = (first...stop).flat_map { |row| Array.new(width, row) }
+          settle(frame, picks, @side, all_rows * (stop - first), first, stop, &block)
+          first = stop
+        end
+      end
+
+      private
+
+      def all_rows = @all_rows ||= (0...@side.length).to_a
+    end
+
+    # Finds one row of a base table by its integer primary key.
+    class PointStep < Step
+      # `filter` is the relation's own test, over its own columns.
+      def initialize(engine, kind, range, purse, stored, slot, columns, filter)
+        super(kind, range, purse)
+        @engine, @stored, @slot, @columns, @filter = engine, stored, slot, columns, filter
+        @reader = PointReader.new(stored)
+        height = stored[:native_primary_metadata][:height]
+        @fetch = height + (height > 1 ? CostSchedule::INDEX_FETCH : 0)
+      end
+
+      def join(frame, &block)
+        count = frame.length
+        @probes += count
+        batches, slots, picks = [], [], []
+        asked, last = @reader.read(frame.column(@slot).values, batches, slots, picks)
+        unless last.nil?
+          @purse.pay(asked * @fetch + slots.length + large_units(batches, slots))
+          @purse.close(@stage, picks.last == last)
+        end
+        side = JoinFrames::FoundRows.new(batches, slots)
+        if @filter && (passed = @filter.call(side))
+          side = side.select(passed)
+          picks = picks.values_at(*passed)
+        end
+        settle(frame, picks, side, (0...picks.length).to_a, 0, count, &block)
+      end
+
+      private
+
+      # Overflow pages and decompression of the rows found.
+      def large_units(batches, slots) = @reader.large_units(batches, slots, @columns)
+    end
+
+    # Finds rows by integer primary key, starting from the batch that held the last one.
+    class PointReader
+      def initialize(stored)
+        @stored, @rows = stored, stored[:rows]
+        @definitions = stored[:columns]
+        @ordinal = stored[:native_primary_metadata][:columns].first
+        bits = Types::INTEGER_BITS.fetch(@definitions[@ordinal][:type])
+        @least, @greatest = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+        @codec, @bytes = stored[:native_primary_codec], bits / 8
+        @batches = {}.compare_by_identity
+        @low, @high = 1, 0
+      end
+
+      # Adds the batch and slot of each key's row, and the position of the key. Answers how many of the
+      # keys a stored one could equal, and the position of the last of them.
+      def read(keys, batches, slots, picks)
+        asked = index = 0
+        last = nil
+        count = keys.length
+        while index < count
+          key = keys[index]
+          unless key.nil? || key < @least || key > @greatest
+            asked += 1
+            last = index
+            open(key) if key < @low || key > @high
+            if key >= @low && key <= @high && (slot = find(key))
+              batches << @batch
+              slots << slot
+              picks << index
+            end
+          end
+          index += 1
+        end
+        [asked, last]
+      end
+
+      def large_units(batches, slots, columns)
+        if @rows.is_a?(PagedRows)
+          batches.each_with_index.sum { |batch, index| batch.leaf.large_units.empty? ? 0 : batch.leaf.units(slots[index], columns).sum }
+        elsif (units = @stored[:native_primary_metadata][:scan_units]).empty? then 0
+        else
+          batches.each_with_index.sum do |batch, index|
+            units[batch.row(slots[index])].to_h.sum { |column, spent| columns.include?(column) ? spent.sum : 0 }
+          end
+        end
+      end
+
+      private
+
+      # Keys without a gap are found by subtraction.
+      def find(key)
+        slot = key - @low
+        return slot if @keys[slot] == key
+        slot = @keys.bsearch_index { |stored| stored >= key }
+        slot if slot && @keys[slot] == key
+      end
+
+      # Makes the batch that would hold `key` the current one.
+      def open(key)
+        holder = holder(key)
+        return @low, @high = 1, 0 unless holder
+        @batch = (@batches[holder] ||= batch(holder))
+        @keys = JoinFrames.typed(@batch, @ordinal).values
+        @low, @high = @keys.empty? ? [1, 0] : [@keys.first, @keys.last]
+      end
+
+      def batch(holder)
+        @batches.clear if @batches.length >= 1024
+        holder.is_a?(EntryList::Run) ? RowBatch.of(holder, @definitions) : LeafBatch.new(@rows, holder)
+      end
+
+      def holder(key)
+        bytes = @codec.encode_int(@bytes, key)
+        return @rows.leaf_of(bytes) if @rows.is_a?(PagedRows)
+        @stored[:native_primary_entries].runs.bsearch { |run| run.keys.last >= bytes }
+      end
+    end
+
+    # Reads the rows of a relation for each row on its left as the row lanes do, by any access.
+    class ProbeStep < Step
+      # `read` yields the rows for one left row, each already paid for, and answers whether it paid anything.
+      def initialize(engine, kind, range, purse, definitions, slots, filter, &read)
+        super(kind, range, purse)
+        @definitions, @slots, @filter, @read = definitions, slots, filter, read
+      end
+
+      def join(frame, &block)
+        count = frame.length
+        @probes += count
+        siblings = @slots.map { |slot| frame.values(slot) }
+        rows, picks = [], []
+        left = Array.new(@slots.max.to_i + 1)
+        from = 0
+        count.times do |row|
+          @slots.each_with_index { |slot, index| left[slot] = siblings[index][row] }
+          found = @read.call(left) do |one|
+            rows << one
+            picks << row
+          end
+          @purse.close(@stage, picks.last == row) if found
+          next if rows.length < FRAME_ROWS && row + 1 < count
+          hand_on(frame, rows, picks, from, row + 1, &block)
+          rows, picks = [], []
+          from = row + 1
+        end
+      end
+
+      private
+
+      def hand_on(frame, rows, picks, from, to, &block)
+        batch = RowBatch.new(@definitions, rows)
+        side = JoinFrames::Side.new
+        side.add(batch, 0, rows.length, nil)
+        if @filter && (passed = @filter.call(side))
+          side = JoinFrames::Side.new
+          side.add(batch, 0, rows.length, passed)
+          picks = picks.values_at(*passed)
+        end
+        settle(frame, picks, side, (0...picks.length).to_a, from, to, &block)
+      end
+    end
+  end
+end

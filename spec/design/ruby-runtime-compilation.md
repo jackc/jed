@@ -288,6 +288,30 @@ that run are processed one by one. With a LIMIT the first run is as long as the 
 up to 256 rows. An OFFSET qualifies only when every output is a bare column, since the rows it drops are
 not projected.
 
+**Joins by column** (`join_columns.rb`, `join_steps.rb`, `join_frames.rb`). A join keeps the plan's order,
+keys and probes. A scan yields frames of up to 256 rows, and each frame goes through every step before the
+next one is read. A frame holds positions in its relations, and gathers a column only when a program or a
+later step reads it. A step finds the rows of its relation for a whole frame:
+
+- A hash step keeps the first position of each key in a `Hash` of raw Integers or Strings, and chains the
+  positions of equal keys in the order they were read. Without equal keys one `Hash#values_at` probes a frame.
+- A lookup by a whole integer primary key starts at the leaf or run that held the last row, where keys
+  without a gap are found by subtraction.
+- Any other probe reads its rows as the row lanes do, one left row after another, and a nested loop pairs
+  a few left rows at a time with the whole of its right side.
+
+ON clauses and the WHERE that is left run as filter programs over a frame. An ON clause that only repeats
+the integer equalities of the lookup is charged without being run. LEFT, RIGHT and FULL joins add their
+unmatched rows beside NULLs. The joined rows then fold or group, are projected, or become rows for a sort,
+window or DISTINCT. Every charge is a product of counts, except for the bytes of text keys. Relations that
+are not read by column, such as derived tables, come from the row lanes as rows.
+
+The row lanes keep joins with a query-memory limit, a LATERAL relation, or a hash key that is a decimal or
+float. In a file database a right side past work_mem goes to them as well,
+which hold it in scratch, and so do groups that would not fit. Under a ceiling a join runs here if none of its
+conditions can raise an error and all its inputs are base tables: only then does the order in which joined
+rows are made stay hidden. After two runs in a row that came to nothing a join stays with the row lanes.
+
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
 so the executor's Fiber resumes once per run. A row that is priced by delivery is paid for when the host
 takes it. A finished result without a query-memory limit is handed over in the same runs. A cursor whose
@@ -297,8 +321,8 @@ of the row; at most 256 such classes are kept.
 
 The tier follows the second-use policy below, and its generated classes share the process-wide cache.
 A statement planned again for other parameters keeps its programs while its expression trees stay the same.
-A plan keeps at most two column programs of 32 KiB source each beside its other kernels. The internal
-columns-disable switch leaves every other tier active.
+A plan keeps at most two column programs of 32 KiB source each beside its other kernels, and a join two for
+each of at most 16 conditions. The internal columns-disable switch leaves every other tier active.
 
 ## Lifetime and bounds
 

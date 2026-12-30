@@ -115,6 +115,7 @@ module JedNative
     def rows = self
     def length = @spool.length
     def empty? = @spool.empty?
+    def spilled? = @spool.spilled?
     def each(&) = @spool.each(&)
 
     # The rows the block accepts.

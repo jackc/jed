@@ -433,6 +433,8 @@ module JedNative
       with_scratch(plan) { with_existence_probes(plan) { execute_lane(plan, output) || execute_stages(plan, output) } }
       @paths&.project(output.rows.length) unless plan.distinct
       output.relation
+    ensure
+      forget_inputs(plan)
     end
 
     # The first lane that takes the block runs it.
@@ -516,6 +518,7 @@ module JedNative
         profile&.at_root
         return emit_rows(plan, rows.rows, output)
       end
+      return if project_join(plan, output)
       rows = plan.aggregate ? kept_groups(plan, aggregate_rows(plan)) : filtered_rows(plan)
       unless plan.windows.empty?
         profile&.at(:window)
@@ -543,13 +546,14 @@ module JedNative
       pipeline = open_pipeline(plan)
       return pipeline_groups(plan, pipeline) if pipeline
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
-        grouped_join(plan) ||
+        joined_groups(plan) || grouped_join(plan) ||
         grouped_rows(plan, filtered_rows(plan))
     end
 
     def filtered_rows(plan)
       filter = plan.residual_filter
       rows = column_rows(plan, 0, nil, filter, residual: true) if filter && plan.relations.length == 1 && plan.relations.first.base?
+      rows ||= column_joined_rows(plan) if plan.relations.length > 1
       return rows if rows
       rows = joined_rows(plan)
       unless filter

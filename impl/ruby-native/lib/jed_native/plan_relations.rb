@@ -10,8 +10,10 @@ module JedNative
       return input_buffer(plan).push([]) if plan.relations.empty?
       order = plan.physical.relation_order || plan.relations.each_index.to_a
       profile = @plan_run.profile
+      held = held_inputs(plan)
       inputs = plan.relations.each_index.map do |index|
         next if read_per_row?(plan, index)
+        next held[index] if held&.key?(index)
         profile&.at(:scan, index)
         relation_rows(plan, index)
       end
