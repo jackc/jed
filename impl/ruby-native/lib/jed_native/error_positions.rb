@@ -201,13 +201,14 @@ module JedNative
 
     def type_error_location(node, columns, position)
       case node[:kind]
-      when :quantified then position
+      when :quantified, :in, :between then position
       when :binary
         return position unless %w[and or].include?(node[:op])
         nonboolean_location([node[:left], node[:right]], columns)
       when :unary then nonboolean_location([node[:expr]], columns)
       when :case, :array then mismatched_location(node, columns)
       when :call
+        return position if node[:name].casecmp?('nullif')
         return if node[:over] && !node[:filter]
         node[:filter] && nonboolean_location([node[:filter]], columns) || mismatched_location(node, columns)
       end

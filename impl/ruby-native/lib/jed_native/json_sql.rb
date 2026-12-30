@@ -63,7 +63,11 @@ module JedNative
       json_validate_default_nodes(node)
       value = compile(node, columns)
       if value.kind == :literal && value.type == 'text' && node[:kind] == :literal
-        value = Expression.new(kind: :literal, type: type, value: cast_value(value.value, type))
+        begin
+          value = Expression.new(kind: :literal, type: type, value: cast_value(value.value, type))
+        rescue Error => error
+          raise place_value_error(error, node, columns)
+        end
       elsif value.type != type && !%w[null unknown jsonb boolean].include?(value.type)
         if %w[json jsonb].include?(type) && !%w[json jsonb text bpchar].include?(value.type) || value.type == 'json' && !%w[json jsonb text].include?(type)
           raise Error.new('42846', 'cannot cast DEFAULT to the RETURNING type')

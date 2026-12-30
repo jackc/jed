@@ -334,6 +334,9 @@ module JedNative
     def require_written(expression, column, node, scope)
       require_assignable(expression, column)
       type = Types.normalize(column[:type])
+      if composite_type?(type.delete_suffix('[]')) && expression.kind == :array && expression.args.any? { |arg| arg.type == 'record' }
+        raise Error.new('42804', "column #{column[:name]} is of type #{type} but expression is of type record[]")
+      end
       # A literal its column cannot hold is an error when the statement resolves (types.md §4).
       if numeric_literal_node?(node) && expression.kind == :literal && %w[i16 i32 i64 f32 f64].include?(type)
         cast_value(expression.value, type, source_type: expression.type)
@@ -371,9 +374,6 @@ module JedNative
     # A SET expression whose conversion to the column's type is a node of its own, metered per row.
     def assignment_conversion(expression, column)
       type = column[:type]
-      if composite_type?(type.delete_suffix('[]')) && expression.kind == :array && expression.args.any? { |arg| arg.type == 'record' }
-        raise Error.new('42804', "column #{column[:name]} is of type #{type} but expression is of type record[]")
-      end
       return Expression.new(kind: :cast, type: type, args: [expression]) if type == 'bpchar[]' && expression.type == 'text[]'
 
       composite_literal_rows(expression, type)

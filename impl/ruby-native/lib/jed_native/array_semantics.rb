@@ -41,7 +41,7 @@ module JedNative
         end
         raise Error.new('42P18', 'could not determine the array element type of a NULL ANY/ALL operand') if %w[null unknown].include?(right.type)
         raise Error.new('42809', 'op ANY/ALL (array) requires array on right side') unless right.type.end_with?('[]')
-        element = Expression.new(kind: :element, type: right.type.delete_suffix('[]'))
+        element = compared_element(:element, right.type.delete_suffix('[]'), right.instance_variable_get(:@record_fields))
         if left.kind == :row && right.kind == :array && element.type == 'record'
           right.args.each do |record|
             validate_record_fields(left, record_field_types(record)) if record.kind == :row
@@ -58,7 +58,7 @@ module JedNative
           contextual_binary(node[:op], left, element)
           validate_comparison(left, element)
         rescue Error => error
-          raise if error.sqlstate == '42804' && left.kind == :row && @types[element.type] || error.sqlstate.start_with?('22')
+          raise if error.sqlstate == '42804' && record_type?(left.type) && record_type?(element.type) || error.sqlstate.start_with?('22')
           raise Error.new('42883', error.message)
         end
         return Expression.new(kind: :quantified, type: 'boolean', args: [left, right], extra: node)

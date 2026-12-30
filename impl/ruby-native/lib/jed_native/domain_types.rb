@@ -445,13 +445,19 @@ module JedNative
       end
       expression = compile(node, [])
       unless %w[unknown null].include?(expression.type) || context_assignable?(expression, domain[:type])
+        position = expression_location(node, []) if expression_default?({ type: domain[:type] })
         raise Error.new('42804', "column is of type #{domain[:type]} but default expression is of type #{expression.type}",
-                        hint: ErrorDetails::ASSIGNMENT_HINT)
+                        hint: ErrorDetails::ASSIGNMENT_HINT, position: position)
       end
       return unless expression.kind == :literal
 
       # The value is read here; its length or precision is checked where it is stored.
-      assign(expression.value, { name: domain[:name], type: domain[:type], nullable: true }, expression)
+      column = { name: domain[:name], type: domain[:type], nullable: true }
+      begin
+        assign(expression.value, column, expression)
+      rescue Error => error
+        raise expression_default?(column) ? place_value_error(error, node) : error
+      end
     end
 
     def domain_expression_walk(node, &block)

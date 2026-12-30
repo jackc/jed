@@ -52,6 +52,11 @@ module JedNative
       end
       metadata.zip(indices).each_with_index do |(column, ordinal), position|
         expression = Expression.new(kind: :source, type: column[:type])
+        if expression.type == 'record' && composite_type?(stored[:columns][ordinal][:type])
+          written = output_expression(query, position)
+          raise Error.new('42846', "cannot cast type record to #{stored[:columns][ordinal][:type]}",
+                          position: written && expression_location(written, output_scope(query)))
+        end
         unless %w[unknown null].include?(expression.type) || context_assignable?(expression, stored[:columns][ordinal][:type])
           target = stored[:columns][ordinal]
           written = output_expression(query, position)

@@ -65,7 +65,9 @@ module JedNative
       return true if @types[target] && source == 'record'
       return literal_adapts?(expression, target) if expression.kind == :literal && expression.extra&.dig(:untyped)
       if expression.kind == :array && target.end_with?('[]')
+        return false if expression.extra&.dig(:pruned_arm)
         return expression.args.all? do |child|
+          next false if child.type == 'record' && (child.kind != :row || child.extra&.dig(:pruned_arm))
           next context_assignable?(child, target) if child.type.end_with?('[]')
           element = target.delete_suffix('[]')
           bare = child.type == 'unknown' || child.type == 'null' || child.kind == :literal && child.extra&.dig(:untyped)

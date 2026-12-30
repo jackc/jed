@@ -14,12 +14,16 @@ module JedNative
       case node[:kind]
       when :row
         (node[:args] || node[:values] || []).each_with_index.map do |arg, i|
-          { name: "f#{i + 1}", type: expression(arg, scope), record_fields: record_fields(arg, scope) }
+          type = expression(arg, scope)
+          # An untyped NULL field is text.
+          type = 'text' if arg[:kind] == :literal && arg[:value].nil? && !known?(type)
+          { name: "f#{i + 1}", type: type, record_fields: record_fields(arg, scope) }
         end
       when :column
+        return scope[node[:native_ordinal]]&.dig(:record_fields) if node[:native_ordinal]
         matches = scope.select { |column| column[:name] == node[:name] && (node[:table] ? column[:table] == node[:table] : !column[:qualified_only]) }
         matches.max_by { |column| column[:binding_scope] || @scope_depth }&.dig(:record_fields)
-      when :array then common_record_fields((node[:args] || node[:elements] || node[:values] || []).map { |arg| record_fields(arg, scope) })
+      when :array then unified_record_fields(node[:args] || node[:elements] || node[:values] || [], scope)
       when :subscript, :collate then record_fields(node[:expr], scope)
       when :cast then @engine.instance_variable_get(:@types)[Types.normalize(node[:type]).delete_suffix('[]')]
       when :subquery, :array_query
@@ -27,25 +31,65 @@ module JedNative
         (@subquery_outputs&.[](node[:query]) || statement(node[:query], scope)).first&.dig(:record_fields)
       when :field then record_fields(node[:expr], scope)&.find { |field| field[:name] == node[:name] }&.dig(:record_fields)
       when :call
-        if %w[array_agg array_append array_prepend array_cat coalesce greatest least nullif unnest].include?(node[:name])
-          common_record_fields((node[:args] || []).map { |arg| record_fields(arg, scope) })
+        case node[:name]
+        when 'coalesce', 'greatest', 'least' then unified_record_fields(node[:args], scope)
+        when 'array_append', 'array_prepend', 'array_cat' then element_record_fields(node, node[:args], scope)
+        when 'array_agg', 'nullif', 'unnest' then record_fields(node[:args]&.first, scope)
         end
       when :binary
-        common_record_fields([record_fields(node[:left], scope), record_fields(node[:right], scope)]) if node[:op] == '||'
+        element_record_fields(node, [node[:left], node[:right]], scope) if node[:op] == '||'
       when :case
-        common_record_fields((node[:branches].map(&:last) + [node[:else]]).map { |arg| record_fields(arg, scope) })
+        unified_record_fields([node[:else], *node[:branches].map(&:last)], scope)
       end
     end
 
+    # The fields that several expressions of one site share. The error is at the first expression that
+    # does not unify with those before it.
+    def unified_record_fields(nodes, scope)
+      shapes = nodes.map { |node| record_fields(node, scope) }
+      common_record_fields(shapes)
+    rescue Error => error
+      raise unless shapes && error.sqlstate == '42804' && !error.placed
+      at = (1...shapes.length).find { |index| !unify_record_fields?(shapes.take(index + 1)) }
+      error.position = @engine.expression_location(nodes[at], scope)
+      error.placed = true
+      raise
+    end
+
+    # An array operator or function has no form over records of different shapes.
+    def element_record_fields(node, operands, scope)
+      shapes = operands.map { |operand| record_fields(operand, scope) }
+      return common_record_fields(shapes) if unify_record_fields?(shapes)
+      raise Error.new('42883', "#{node[:name] || node[:op]} does not take records of different shapes", position: SourcePosition.of(node), placed: true)
+    end
+
+    def unify_record_fields?(shapes)
+      common_record_fields(shapes)
+      true
+    rescue Error
+      false
+    end
+
+    # Two anonymous records unify when their fields differ at most in integer width (composite.md §13).
     def common_record_fields(shapes)
       shapes = shapes.compact
       return nil if shapes.empty?
       raise Error.new('42804', 'record field counts do not match') unless shapes.all? { |fields| fields.length == shapes.first.length }
       shapes.first.each_index.map do |i|
         fields = shapes.map { |shape| shape[i] }
-        fields.first.merge(type: fields.map { |field| field[:type] }.reduce { |a, b| common(a, b) },
+        fields.first.merge(type: fields.map { |field| field[:type] }.reduce { |a, b| common_record_field(a, b) },
                            record_fields: common_record_fields(fields.map { |field| field[:record_fields] }))
       end
+    end
+
+    def common_record_field(left, right)
+      return right unless known?(left)
+      return left unless known?(right)
+      names = [left, right].map { |type| Types.normalize(type) }
+      return left if names.uniq.length == 1
+      widths = names.map { |type| type.delete_suffix('[]') }
+      return common(left, right) if widths.all? { |type| Types::INTEGER_BITS.key?(type) } && names.map { |type| type.end_with?('[]') }.uniq.length == 1
+      raise Error.new('42804', "record field types #{left} and #{right} cannot be matched")
     end
 
     private
@@ -104,7 +148,7 @@ module JedNative
         return result
       end
       result = super
-      if %w[record record[]].include?(result.type)
+      if %w[record record[]].include?(result.type) && node[:kind] != :resolved_expression
         analyzer = ParameterBindings.new(self, nil)
         fields = analyzer.record_fields(node, columns + @outer.reverse.flat_map(&:first))
         result.instance_variable_set(:@record_fields, fields)

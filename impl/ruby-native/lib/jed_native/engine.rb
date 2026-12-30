@@ -838,7 +838,8 @@ module JedNative
             if known.any? { |t| t.end_with?('[]') } && (other = known.find { |t| !t.end_with?('[]') })
               raise Error.new('42804', "types #{known.find { |t| t.end_with?('[]') }} and #{other} cannot be matched")
             end
-            site_common_type(args)
+            compared = name == 'nullif' && args.map(&:type).include?('record') && args.all? { |arg| record_type?(arg.type) }
+            compared ? args.first.type : site_common_type(args)
           rescue Error => error
             # NULLIF compares its arguments, so a mismatch is a missing operator.
             raise unless name == 'nullif' && %w[42804 42846].include?(error.sqlstate)

@@ -389,9 +389,8 @@ module JedNative
     # the node's own: the same type, an integer width, or a literal cast now.
     def fold_with_type(expression, survivor)
       type = expression.type.to_s
-      # A ROW constructor assigns to a composite where a CASE/COALESCE of
-      # records does not (42846), so a row-valued arm is kept as written.
-      return expression if survivor.kind == :row
+      # A ROW constructor assigns to a composite where a CASE/COALESCE of records does not (42846).
+      return survivor.dup.tap { |copy| copy.extra = (copy.extra || {}).merge(pruned_arm: true) } if survivor.kind == :row || survivor.kind == :array && survivor.type == 'record[]'
       return survivor if survivor.type.to_s == type
       if survivor.kind == :literal && fold_constant?(survivor)
         value = survivor.value.nil? ? nil : cast_value(survivor.value, type)

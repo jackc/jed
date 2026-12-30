@@ -29,7 +29,11 @@ module JedNative
       if expression.kind == :literal && !(column[:type] == 'date' && date_clock_offset(expression.value))
         checked = column.merge(nullable: true, domain: nil)
         checked[:type_mod] = nil if expression_default?(column)
-        assign(expression.value, checked, expression)
+        begin
+          assign(expression.value, checked, expression)
+        rescue Error => error
+          raise expression_default?(column) && !column[:domain] ? place_value_error(error, node) : error
+        end
       end
       column[:default] = node
     end

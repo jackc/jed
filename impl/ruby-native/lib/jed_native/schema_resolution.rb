@@ -121,7 +121,15 @@ module JedNative
       raise Error.new('0A000', 'column reference in DEFAULT') unless schema_column_names(node).empty?
       expression = compile(node, [])
       target = Types.normalize(Sequences::SERIAL_TYPES[column[:type]] || column[:type])
-      raise Error.new('42804', 'DEFAULT has incompatible type', hint: ErrorDetails::ASSIGNMENT_HINT, placed: true) unless context_assignable?(expression, target) || %w[unknown null].include?(expression.type)
+      begin
+        validate_composite_assignment(expression, target) if @types.key?(target)
+      rescue Error => error
+        raise place_value_error(error, node)
+      end
+      return if context_assignable?(expression, target) || %w[unknown null].include?(expression.type)
+      # A constant of a scalar column is checked as it is stored, where no text is at hand.
+      position = expression_location(node, []) if expression_default?(column.merge(type: target)) && !@domains.key?(target)
+      raise Error.new('42804', 'DEFAULT has incompatible type', hint: ErrorDetails::ASSIGNMENT_HINT, position: position, placed: true)
     end
 
     # In the order of PostgreSQL's ComputeIndexAttrs: the operator over the type exists, it is its own

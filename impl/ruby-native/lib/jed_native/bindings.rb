@@ -352,7 +352,7 @@ module JedNative
         raise Error.new('42601', 'VALUES lists must all be the same length') if rows.any? { |row| row.length != width }
         Array.new(width) do |i|
           nodes = rows.map { |row| row[i] }
-          { name: "column#{i + 1}", type: values_type(nodes, outer, targets&.[](i)&.dig(:type)), record_fields: common_record_fields(nodes.map { |item| record_fields(item, outer) }) }
+          { name: "column#{i + 1}", type: values_type(nodes, outer, targets&.[](i)&.dig(:type)), record_fields: unified_record_fields(nodes, outer) }
         end
       when :set_operation, :setop
         expression(node[:limit], outer, 'i64') if node[:limit].is_a?(Hash)
@@ -711,6 +711,8 @@ module JedNative
       # constructors, so reuse its type for the same scope/hint/binding revision.
       @expression_types ||= {}.compare_by_identity if @count.positive?
       types = nodes.map { |node| expression(node, scope) }
+      # A record does not take the composite type it is cast to.
+      wanted = nil if types.include?('record') && @engine.record_type?(wanted)
       # Categories first: an array beside a non-array is 42804, before two arrays' 42846 (types.md §4).
       typed = types.select { |type| known?(type) && type != 'null' }
       if typed.any? { |type| type.end_with?('[]') } && (scalar = typed.find { |type| !type.end_with?('[]') })
@@ -745,6 +747,7 @@ module JedNative
       return right unless known?(left)
       return left unless known?(right)
       return left if left == right
+      return left == 'record' ? right : left if comparison && [left, right].include?('record') && @engine.record_type?(left) && @engine.record_type?(right)
       @engine.common_type(left, right)
     rescue Error => error
       raise unless comparison && error.sqlstate == '42804'

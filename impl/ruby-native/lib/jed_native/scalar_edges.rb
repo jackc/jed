@@ -111,7 +111,7 @@ module JedNative
             types[index] = other
           end
         end
-        common(*types)
+        common(*types, comparison: true)
         type = known?(types[0]) ? types[0] : types[1]
         type = 'decimal' if Types::INTEGER_BITS.key?(type) && types[1] == 'decimal'
         return known?(type) ? type : 'text'

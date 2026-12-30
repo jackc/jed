@@ -6,9 +6,9 @@ module JedNative
     FLOAT_OPERATORS = (COMPARISONS + %w[+ - * / % ^]).freeze
     # Numeric and boolean targets keep a run-time cast node over the typed
     # parameter; these targets type the parameter with no node (api.md §5).
-    PARAMETER_CAST_TYPES = %w[text bytea uuid json jsonb date time timestamp timestamptz interval].freeze
+    PARAMETER_CAST_TYPES = %w[text bytea uuid json jsonb date time timestamp timestamptz interval bpchar].freeze
     # NULL::type is the NULL itself for these; a number's or a boolean's cast stays a node.
-    NULL_CAST_TYPES = (PARAMETER_CAST_TYPES + %w[bpchar jsonpath]).freeze
+    NULL_CAST_TYPES = (PARAMETER_CAST_TYPES + %w[jsonpath]).freeze
 
     def compile(node, columns)
       if node[:kind] == :in && !node[:query]
@@ -65,10 +65,10 @@ module JedNative
         if expression.type == 'jsonpath' && !%w[text bpchar jsonpath null unknown].include?(arg.type)
           raise Error.new('42846', 'cannot cast source type to jsonpath')
         end
-        # A bare parameter cast to a scalar type takes that type (api.md §5):
+        # A bare parameter cast to a scalar, composite or enum type takes that type (api.md §5):
         # the bound value converts once at bind, so no cast node runs per row.
         if arg.kind == :param && node[:expr].is_a?(Hash) && node[:expr][:kind] == :param &&
-           PARAMETER_CAST_TYPES.include?(expression.type) && !expression.extra&.dig(:type_mod) &&
+           (PARAMETER_CAST_TYPES.include?(expression.type) || @types.key?(expression.type) || enum_type(expression.type)) && !expression.extra&.dig(:type_mod) &&
            arg.value.is_a?(Integer) && @params && arg.value < @params.length
           cast_value(@params[arg.value], expression.type)
           return Expression.new(kind: :param, type: expression.type, value: arg.value, extra: { context_type: true, explicit_cast: true })
@@ -103,7 +103,7 @@ module JedNative
             end
           end
         end
-        if COMPARISONS.include?(expression.value)
+        if COMPARISONS.include?(expression.value) || %w[@> <@ &&].include?(expression.value) && left.type == 'record[]' && right.type == 'record[]'
           validate_comparison(left, right)
         end
         if FLOAT_OPERATORS.include?(expression.value)
@@ -134,7 +134,7 @@ module JedNative
       when :quantified
         left, right = expression.args
         if right.type.end_with?('[]')
-          validate_comparison(left, Expression.new(type: right.type[0...-2], kind: :element))
+          validate_comparison(left, compared_element(:element, right.type[0...-2], right.instance_variable_get(:@record_fields)))
         end
       end
       expression
@@ -164,7 +164,7 @@ module JedNative
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
         return left.nil? || right.nil? ? nil : Bytea.new(left + right)
       end
-      if expression.kind == :binary && COMPARISONS.include?(expression.value) && expression.args.all? { |arg| arg.type == 'record' }
+      if expression.kind == :binary && COMPARISONS.include?(expression.value) && record_operands?(expression.args)
         charge_checked
         a, b = expression.args
         types = [a.args.map(&:type), b.args.map(&:type)] if a.kind == :row && b.kind == :row
@@ -178,6 +178,10 @@ module JedNative
     end
 
     private
+
+    def record_operands?(operands)
+      operands.any? { |operand| operand.type == 'record' } && operands.all? { |operand| operand.type == 'record' || @types.key?(operand.type) }
+    end
 
     def explicit_modifier(value, type, modifier)
       return value if value.nil? || modifier.nil?

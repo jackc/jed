@@ -40,7 +40,7 @@ module JedNative
         if @types[target] && (source_type == 'record' || @types[source_type] && source_type != target) || (@types[source_type] || source_type == 'record') && !(@types[target] || %w[text bpchar].include?(target) || target == source_type)
           raise Error.new('42846', 'composite cast is not supported for these types')
         end
-        if @types[target] && child[:kind] == :literal && child[:value].is_a?(String)
+        if @types[target] && child[:kind] == :literal && ['text', 'unknown', target].include?(child[:type]) && child[:value].is_a?(String)
           value = cast_value(child[:value], target)
           return Expression.new(kind: :composite_literal, type: target, value: value)
         end
@@ -108,15 +108,10 @@ module JedNative
       super
     end
 
-    def create_table(statement)
-      (statement[:columns] || []).each do |column|
-        next unless @types[column[:type]] && column[:default]
-        begin
-          validate_composite_assignment(compile(column[:default], []), column[:type])
-        rescue Error => error
-          raise Error.new('0A000', 'composite defaults cannot reference columns') if %w[42703 42P01].include?(error.sqlstate)
-          raise
-        end
+    # Only a ROW constructor, whose fields convert one by one, becomes a named composite.
+    def validate_explicit_cast(source, target)
+      if source.type == 'record' && !%w[text bpchar record].include?(target)
+        raise Error.new('42846', "cannot cast type record to #{target}")
       end
       super
     end
@@ -164,7 +159,7 @@ module JedNative
 
     def validate_composite_assignment(source, target, field: false)
       return if %w[unknown null].include?(source.type) || source.type == target
-      if (fields = @types[target]) && source.kind == :row
+      if (fields = @types[target]) && source.kind == :row && !source.extra&.dig(:pruned_arm)
         raise Error.new('42846', 'record field count differs') unless fields.length == source.args.length
         fields.zip(source.args).each { |column, child| validate_composite_assignment(child, column[:type], field: true) }
         return

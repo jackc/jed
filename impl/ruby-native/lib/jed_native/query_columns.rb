@@ -145,7 +145,9 @@ module JedNative
         [a.first, b.first]
       end
       merged = pairs.map do |a, b|
-        left[a].merge(table: nil, type: common_type(left[a][:type], right[b][:type]))
+        types = [left[a][:type], right[b][:type]]
+        next left[a].merge(table: nil) if types.include?('record') && types.all? { |type| record_type?(type) }
+        left[a].merge(table: nil, type: common_type(*types))
       rescue Error => error
         raise unless error.sqlstate == '42804'
         raise Error.new('42883', 'no equality operator for USING columns', hint: ErrorPositions::OPERATOR_HINT)

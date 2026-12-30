@@ -156,7 +156,7 @@ module JedNative
         raise Error.new('42601', 'subquery column count does not match its operand')
       end
       if row_fields
-        row_fields.zip(metadata[:columns]).each { |left, right| validate_comparison(left, Expression.new(kind: :source, type: right[:type])) }
+        row_fields.zip(metadata[:columns]).each { |left, right| validate_comparison(left, compared_element(:source, right[:type], right[:record_fields])) }
       end
       type = if row_fields then 'record'
              elsif kind == :exists then 'boolean'
@@ -243,7 +243,7 @@ module JedNative
         raise Error.new('42601', 'subquery column count does not match its operand')
       end
       begin
-        fields.zip(metadata[:columns]).each { |field, column| validate_comparison(field, Expression.new(kind: :source, type: column[:type])) }
+        fields.zip(metadata[:columns]).each { |field, column| validate_comparison(field, compared_element(:source, column[:type], column[:record_fields])) }
       rescue Error => error
         raise Error.new('42883', 'quantified comparison has incompatible operands') if quantified && error.sqlstate == '42804'
         raise
