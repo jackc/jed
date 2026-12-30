@@ -399,8 +399,26 @@ module NativeCompiledPlanTests
     end
   end
 
+  # A record is null by its fields, also in the runs that generated code would take.
+  def record_nulls
+    JedNative.memory do |database|
+      db = database.session
+      db.execute('CREATE TYPE pair AS (a i32, b i32)')
+      db.execute('CREATE TABLE r (id i32 PRIMARY KEY, p pair)')
+      db.execute('INSERT INTO r VALUES (1, NULL), (2, ROW(NULL, NULL)), (3, ROW(1, NULL)), (4, ROW(1, 2))')
+      expected = [[1, true, false], [2, true, false], [3, false, false], [4, false, true]]
+      4.times do
+        rows = db.query('SELECT id, p IS NULL, p IS NOT NULL FROM r ORDER BY id').rows
+        assert(rows == expected, "composite null tests: #{rows}")
+        rows = db.query('SELECT x IS NULL FROM (VALUES (ROW(1, 2)), (ROW(NULL::i32, NULL::i32)), (NULL)) v(x)').rows
+        assert(rows == [[false], [true], [true]], "record null tests: #{rows}")
+      end
+    end
+  end
+
   def run
     admission_and_reuse
+    record_nulls
     api_equivalence
     budgets_and_memory
     captured_context

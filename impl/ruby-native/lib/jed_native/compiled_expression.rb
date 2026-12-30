@@ -378,6 +378,8 @@ module JedNative
       argument = children(expression, 1).first
       raise Unsupported unless argument.is_a?(Expression)
       operator = expression.value
+      # A record is null by its fields.
+      raise Unsupported if ['is null', 'is not null'].include?(operator) && (argument.type == 'record' || @types.key?(argument.type))
       if %w[- ~].include?(operator)
         raise Unsupported unless integer?(expression.type) && integer?(argument.type)
       elsif operator == 'not'
