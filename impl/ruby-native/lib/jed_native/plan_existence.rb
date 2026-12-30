@@ -11,6 +11,8 @@ module JedNative
     # `work` is one hash build, or one probe.
     class ExistenceJoin
       attr_accessor :node, :body, :anti, :local, :inner, :outer, :types, :work, :probe_work, :index, :target
+      # What the build of the hash by column compiles to (column_lookups.rb).
+      attr_accessor :scan
 
       def initialize(body)
         @body = body

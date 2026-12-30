@@ -24,6 +24,14 @@ module NativeCompiledJoinsTests
   end
   JedNative::Engine.prepend(Observed)
 
+  # Counts the subqueries that a column program looks up.
+  module Lookups
+    TALLY = Hash.new(0)
+    def query_members(expression) = super.tap { |members| TALLY[members ? :members : :no_members] += 1 }
+    def existence_table(join) = super.tap { |table| TALLY[table ? :existence : :no_existence] += 1 }
+  end
+  JedNative::Engine.prepend(Lookups)
+
   def assert(value, message) = (raise(message) unless value)
 
   def fill(database)
@@ -88,6 +96,25 @@ module NativeCompiledJoinsTests
     'SELECT 1000 / (t.a - 7), count(*) FROM t JOIN u ON t.a = u.id GROUP BY 1'
   ].freeze
 
+  SEMI_JOINS = [
+    'SELECT count(*), sum(t.b) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)',
+    'SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.c = t.c AND u.d > 30)',
+    'SELECT t.flag, count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.flag = t.flag) GROUP BY t.flag',
+    'SELECT count(*) FROM t WHERE t.id < 50 OR EXISTS (SELECT 1 FROM u WHERE u.wide = t.b)',
+    'SELECT count(*), sum(t.a) FROM t WHERE t.a IN (SELECT a FROM u WHERE d > 20)',
+    'SELECT t.id FROM t WHERE t.c NOT IN (SELECT c FROM u WHERE c IS NOT NULL)',
+    'SELECT count(*) FROM t WHERE t.a NOT IN (SELECT a FROM u)',
+    'SELECT count(*) FROM t WHERE t.a NOT IN (SELECT a FROM u WHERE id < 0)',
+    'SELECT count(*) FROM t WHERE t.b IN (SELECT a FROM u) AND t.flag',
+    'SELECT t.id, t.b FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY t.b, t.id LIMIT 9',
+    'SELECT DISTINCT t.flag, t.a FROM t WHERE t.a IN (SELECT a FROM u) ORDER BY 1, 2',
+    'SELECT DISTINCT t.flag FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.a)',
+    # A subquery that fails when a row reaches it, and one that no row reaches.
+    'SELECT count(*) FROM t WHERE t.a IN (SELECT 100 / (id - 7) FROM u)',
+    'SELECT count(*) FROM t WHERE t.id < 0 AND t.a IN (SELECT 100 / (id - 7) FROM u)',
+    'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND 100 / (u.id - 7) > 1)'
+  ].freeze
+
   def outcome(database, sql, options, runs: 1)
     session = database.session
     options.each { |name, value| name.start_with?('@') ? session.engine.instance_variable_set(name, value) : session.public_send("#{name}=", value) }
@@ -120,10 +147,10 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      QUERIES.each do |sql|
+      (QUERIES + SEMI_JOINS).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
-        [3000, 10_000_000].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) }
+        [3000, 200_000, 10_000_000].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) }
         [256, 5000].each { |bytes| same_answers(database, sql, work_mem: bytes) }
       end
     end
@@ -138,6 +165,11 @@ module NativeCompiledJoinsTests
           outcome(database, sql, options, runs: 2)
           assert(Observed::TALLY == { skipped: Observed::TALLY[:skipped], role => 1 }, "#{store} ran #{sql} as #{Observed::TALLY}")
         end
+      end
+      [[:existence, SEMI_JOINS[0]], [:existence, SEMI_JOINS[1]], [:members, SEMI_JOINS[4]], [:members, SEMI_JOINS[5]]].each do |kind, sql|
+        Lookups::TALLY.clear
+        outcome(database, sql, On)
+        assert(Lookups::TALLY == { kind => 1 }, "#{store} tested #{sql} with #{Lookups::TALLY}")
       end
       Observed::TALLY.clear
       outcome(database, QUERIES[20], On)

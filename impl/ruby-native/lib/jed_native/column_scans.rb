@@ -13,8 +13,9 @@ module JedNative
       # The conditions left to the evaluator, in the form of `ColumnProgram#emit_steps`.
       attr_reader :rest
 
-      def initialize(engine, definitions, filter)
-        prepare(engine, definitions, nil)
+      # `existence` holds the hashed EXISTS nodes of a filter over the whole input row.
+      def initialize(engine, definitions, filter, existence: nil)
+        prepare(engine, definitions, nil, existence: existence)
         @openings, @outputs = [], :slots
         steps = ScanPlan.steps(filter)
         count = tested(steps, engine)
@@ -45,7 +46,7 @@ module JedNative
       end
 
       def program?(steps)
-        !ColumnProgram.prepare(@definitions, types: @types, dense: false, filter: steps, outputs: :slots).nil?
+        !ColumnProgram.prepare(@definitions, types: @types, dense: false, filter: steps, outputs: :slots, existence: @existence).nil?
       end
     end
 
@@ -71,7 +72,7 @@ module JedNative
     def scan_plan(plan, index, filter, residual)
       return if @native_compilation_disabled
       plans = plan.instance_variable_get(:@native_scan_plans) || plan.instance_variable_set(:@native_scan_plans, {})
-      scan = plans[residual ? -1 : index] ||= ScanPlan.new(self, plan.relations[index].stored[:columns], filter)
+      scan = plans[residual ? -1 : index] ||= ScanPlan.new(self, plan.relations[index].stored[:columns], filter, existence: (ColumnLookups.existence(plan) if residual))
       scan if scan.ready?(@native_compilation_immediate)
     end
 

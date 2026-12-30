@@ -56,9 +56,9 @@ module JedNative
     # column and of an input. Answers the program and its layout, or nil.
     # A `priced` projection also tells what was owed when each row left, and the slot it came from.
     # `sort` is for a scan that feeds a sort, whose output is an Array for the slots of the rows and one for
-    # each key.
-    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil)
-      new(types, columns, dense).prepare(filter, outputs, keys, folds, priced, sort)
+    # each key. `existence` holds the plan's hashed EXISTS nodes with their joins.
+    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil)
+      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort)
     rescue Unsupported
       nil
     end
@@ -74,9 +74,10 @@ module JedNative
     # it takes the values of.
     Layout = Struct.new(:program, :ordinals, :inputs, :key_scales, keyword_init: true)
 
-    def initialize(types, columns, dense)
+    def initialize(types, columns, dense, existence = nil)
       super(types)
-      @columns, @dense = columns, dense
+      @columns, @dense, @existence = columns, dense, existence
+      @lookups = []
       @ordinals, @inputs, @constants = [], [], []
       @segments = []
       @scopes = [{}]
@@ -120,6 +121,7 @@ module JedNative
         spent = ['work', *charges(filtering)].join(' + ').sub('(last - first)', '(row - first + 1)')
         @lines[price] = "#{'  ' * @indent}  prices << #{spent} << row\n"
       end
+      @lookups.each { |lookup| line("#{lookup[:input]}.probed(#{lookup[:segment][:count]})") }
       line("state[#{FILTERING}] += #{['work', *charges(filtering)].join(' + ')}")
       line("state[#{FOLDING}] += #{['folding', *charges(folding)].join(' + ')}") if folds
       line("state[#{KEPT}] += #{kept[:count]}")
@@ -191,6 +193,7 @@ module JedNative
       @constants.each_index { |index| insert(prologue + 1, "constant#{index} = #{@constants[index]}") }
       @inputs.each_index { |index| insert(prologue + 1, "input#{index} = inputs[#{index}]") }
       @ordinals.each_index { |index| insert(prologue + 1, "column#{index} = columns[#{index}]") }
+      @lookups.each_index { |index| insert(prologue + 1, "table#{index} = length#{index} = absent#{index} = nil") }
     end
 
     def insert(position, source)
@@ -254,6 +257,8 @@ module JedNative
       when :binary then binary(expression, depth)
       when :call then call(expression, depth)
       when :case then conditional(expression, depth)
+      when :query_membership then membership(expression, depth)
+      when :query_value then existence(expression)
       else raise Unsupported
       end
     end
@@ -334,6 +339,76 @@ module JedNative
     end
 
     def nullable?(*operands) = operands.any?(&:nullable)
+
+    # Subqueries ---------------------------------------------------------------------
+
+    # The hash table a subquery leaves (column_lookups.rb), made when the first row needs it. Answers its
+    # number among the lookups. A subquery that fails ends the run.
+    def lookup(expression)
+      index = @lookups.length
+      @inputs << expression
+      name = "input#{@inputs.length - 1}"
+      @segment[:needed] = true
+      @lookups << { input: name, segment: @segment }
+      line("if table#{index}.nil?")
+      @indent += 1
+      line("table#{index} = #{name}.table")
+      line("return if table#{index}.nil?")
+      line("length#{index} = #{name}.length")
+      line("absent#{index} = #{name}.absent?")
+      @indent -= 1
+      line('end')
+      index
+    end
+
+    # IN over the rows of a subquery. The value is compared with each row up to the first equal one.
+    def membership(expression, depth)
+      raise Unsupported unless ColumnLookups.membership?(expression)
+      owe
+      operand = loaded(expression.args.first, depth + 1)
+      index = lookup(expression)
+      name = local('nil')
+      negated = expression.extra[:negated] ? true : false
+      if operand.nullable
+        line("if #{operand.code}.nil?")
+        @indent += 1
+        line("#{@work} += length#{index}")
+        line("#{name} = #{negated} if length#{index} == 0")
+        @indent -= 1
+        line("elsif (position#{index} = table#{index}[#{operand.code}])")
+      else
+        line("if (position#{index} = table#{index}[#{operand.code}])")
+      end
+      @indent += 1
+      line("#{@work} += position#{index}")
+      line("#{name} = #{!negated}")
+      @indent -= 1
+      line('else')
+      @indent += 1
+      line("#{@work} += length#{index}")
+      line("#{name} = #{negated} unless absent#{index}")
+      @indent -= 1
+      line('end')
+      Value.new(code: name, form: :boolean, nullable: true)
+    end
+
+    # An EXISTS the plan answers from a hash of the inner keys. A key with a NULL is not in it.
+    def existence(expression)
+      join = @existence&.[](expression) or raise Unsupported
+      widths = ColumnLookups.key_widths(join, @columns) or raise Unsupported
+      owe
+      index = lookup(expression)
+      keys = join.outer.each_with_index.map do |slot, part|
+        read = loaded(Expression.new(kind: :column, type: @columns[slot][:type], value: slot))
+        blocks = widths[part] ? (widths[part] + 3) / 4 : "(#{read.code}.bytesize + 5) / 4"
+        if blocks.is_a?(Integer) && (blocks == 1 || !read.nullable) then owe(blocks * CostSchedule::HASH_PROBE)
+        else line("#{@work} += #{"#{read.code}.nil? ? 1 : " if read.nullable}#{blocks}")
+        end
+        read.code
+      end
+      found = "table#{index}.key?(#{keys.length == 1 ? keys[0] : "[#{keys.join(', ')}]"})"
+      Value.new(code: local("#{'!' if expression.extra[:negated]}#{found}"), form: :boolean, nullable: false)
+    end
 
     # Arithmetic -------------------------------------------------------------------
 

@@ -13,7 +13,7 @@ module JedNative
       @initplan_values = {}.compare_by_identity
       super
     ensure
-      @subquery_hoists = @initplan_values = @converted_members = nil
+      @subquery_hoists = @initplan_values = @converted_members = @member_positions = nil
     end
 
     def compile(node, columns)
@@ -103,6 +103,12 @@ module JedNative
         choices = ((@cast_members ||= {}.compare_by_identity)[choices] ||= {})[data[:member_cast]] ||= cast_members(choices, data[:member_cast]) if data[:member_cast]
         charge_checked
         left = evaluate(operand, row, group)
+      end
+      if !data[:correlated] && (members = member_positions(expression, choices))
+        position = members.positions[left] unless left.nil?
+        charge_checked(position || members.length)
+        result = position ? true : members.absent? || left.nil? && !members.length.zero? ? nil : false
+        return data[:negated] && !result.nil? ? !result : result
       end
       left = float_fields(left, types, data[:field_types]) if data[:row_value]
       all = data[:quantifier] == 'all'

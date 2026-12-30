@@ -15,7 +15,7 @@ module JedNative
       attr_reader :key_forms
 
       def initialize(engine, plan, keep)
-        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter)
+        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
         @openings, @folds = [], []
         keys = engine.sort_key_expressions(plan)
         @key_forms = keys.map { |key| ColumnForms.of_type(key.type) }

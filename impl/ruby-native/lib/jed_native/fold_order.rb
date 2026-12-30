@@ -295,22 +295,25 @@ module JedNative
       AggregateRun.new(take, finish)
     end
 
-    MeterMark = Struct.new(:cost, :session, :scalar_bytes, :owners, :retained, :peak, :initplans, :hoists)
+    MeterMark = Struct.new(:cost, :session, :scalar_bytes, :owners, :retained, :peak, :initplans, :hoists, :probes)
 
     def meter_mark
       MeterMark.new(@cost, @session_cost.total, @scalar_bytes, @query_memory_contexts&.last&.dig(:owners)&.length,
                     @query_memory_retained&.length, @query_memory&.peak,
-                    copy_query_results(@initplan_values), copy_query_results(@subquery_hoists))
+                    copy_query_results(@initplan_values), copy_query_results(@subquery_hoists), built_probes)
     end
 
     def copy_query_results(results)
       results&.each_with_object({}.compare_by_identity) { |(query, entries), copy| copy[query] = entries.dup }
     end
 
+    def built_probes = @plan_run&.existence&.each_value&.select(&:built?)
+
     # Forgets an attempt that a SQL error discarded, with the subqueries it ran.
     def meter_rewind(mark)
       @cost, @session_cost.total, @scalar_bytes = mark.cost, mark.session, mark.scalar_bytes
       @initplan_values, @subquery_hoists = mark.initplans, mark.hoists
+      (built_probes || []).each { |probe| probe.forget unless mark.probes&.include?(probe) }
       return unless mark.owners
       [*@query_memory_contexts.last[:owners].slice!(mark.owners..), *@query_memory_retained.slice!(mark.retained..)].each { |owner| query_memory_release(owner) }
       @query_memory.peak = mark.peak

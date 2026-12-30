@@ -297,8 +297,10 @@ later step reads it. A step finds the rows of its relation for a whole frame:
   positions of equal keys in the order they were read. Without equal keys one `Hash#values_at` probes a frame.
 - A lookup by a whole integer primary key starts at the leaf or run that held the last row, where keys
   without a gap are found by subtraction.
-- Any other probe reads its rows as the row lanes do, one left row after another, and a nested loop pairs
-  a few left rows at a time with the whole of its right side.
+- A lookup of a range of the primary key reads the columns of that range, and keeps the last 1024 ranges by
+  the values they depend on.
+- A probe of a secondary index reads its rows as the row lanes do, one left row after another, and a nested
+  loop pairs a few left rows at a time with the whole of its right side.
 
 ON clauses and the WHERE that is left run as filter programs over a frame. An ON clause that only repeats
 the integer equalities of the lookup is charged without being run. LEFT, RIGHT and FULL joins add their
@@ -307,10 +309,24 @@ window or DISTINCT. Every charge is a product of counts, except for the bytes of
 are not read by column, such as derived tables, come from the row lanes as rows.
 
 The row lanes keep joins with a query-memory limit, a LATERAL relation, or a hash key that is a decimal or
-float. In a file database a right side past work_mem goes to them as well,
-which hold it in scratch, and so do groups that would not fit. Under a ceiling a join runs here if none of its
-conditions can raise an error and all its inputs are base tables: only then does the order in which joined
-rows are made stay hidden. After two runs in a row that came to nothing a join stays with the row lanes.
+float. The peak of a query-memory account is specified, and only they reserve and release in its order. In a
+file database a right side past work_mem goes to them as well, which hold it in scratch, and so do groups
+that would not fit. Joined rows for a sort or a window stay in memory while the most they could measure is
+within work_mem, and move to scratch from there. Under a ceiling a join runs here if none of its conditions
+or grouping keys can raise an error and all its inputs are base tables: only then does the order in which
+joined rows are made stay hidden. After two runs in a row that came to nothing a join stays with the row lanes.
+
+**Subqueries by lookup** (`column_lookups.rb`). A program over one table can test two kinds of subquery by
+looking a value up in a `Hash`, and adds up what the row lanes would charge:
+
+- `IN` and `NOT IN` over the one column of an uncorrelated subquery. The `Hash` holds the first position of each
+  value, since each member up to the first match is charged. It belongs to the rows of the subquery and is
+  an extra that no limit accounts for, so it is kept only without a query-memory limit and for at most 2^18 rows.
+- An EXISTS or NOT EXISTS that the plan answers from a hash of the inner keys. That hash is built from columns
+  by the hash step of a join.
+
+Both are made when the first row reaches the test. A subquery that fails there leaves the block to the row
+lanes, and under a ceiling an `IN` is tested by lookup only if its subquery has run before the block.
 
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
 so the executor's Fiber resumes once per run. A row that is priced by delivery is paid for when the host

@@ -12,7 +12,7 @@ module JedNative
 
       # `priced` is for a projection that streams (column_stream.rb).
       def initialize(engine, plan, priced: false)
-        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter)
+        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
         @parts = ColumnPlan.parts(plan)
         if plan.aggregate
           describe_folds(engine, plan)
@@ -53,7 +53,7 @@ module JedNative
       # that no program runs.
       def layout(dense)
         @layouts.fetch(dense) do
-          @layouts[dense] = ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort)
+          @layouts[dense] = ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence)
         end
       end
 
@@ -117,8 +117,8 @@ module JedNative
 
       private
 
-      def prepare(engine, definitions, filter)
-        @types = engine.instance_variable_get(:@types)
+      def prepare(engine, definitions, filter, existence: nil)
+        @types, @existence = engine.instance_variable_get(:@types), existence
         @definitions, @filter = definitions, filter
         @uses = 0
         @layouts, @kernels = {}, {}
@@ -389,6 +389,7 @@ module JedNative
     # The values that stay the same for every row, or nil when one needs a collation or fails.
     def column_inputs(columnar)
       columnar.layout(false).inputs.map do |expression|
+        next column_lookup(expression) || return if ColumnLookups.node?(expression)
         value = evaluate(expression, [])
         return if CollationRules.label(value)&.table
         ColumnForms.raw(expression.type, value)

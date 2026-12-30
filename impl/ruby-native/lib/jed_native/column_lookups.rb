@@ -1,0 +1,129 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Subqueries that a column program tests by looking a value up: `IN` over the rows of an uncorrelated
+  # subquery, and an EXISTS that the plan answers from a hash of the inner keys (existence_probes.rb).
+  # Each hands the program a Hash of typed values when the first row needs it, and the program adds up
+  # what the row lanes would charge.
+  module ColumnLookups
+    # The first position of each value among the rows of a subquery, counted from one.
+    Members = Struct.new(:positions, :length, :absent) do
+      def absent? = absent
+    end
+
+    # The most rows whose positions are kept beside them.
+    MEMBERS = 1 << 18
+    KEY_TYPES = [*Types::INTEGER_BITS.keys, 'text', 'boolean'].freeze
+
+    module_function
+
+    def node?(expression) = %i[query_membership query_value].include?(expression.kind)
+
+    # Whether equal values of an IN and its rows are equal Ruby objects.
+    def membership?(expression)
+      data = expression.extra
+      return false if data[:correlated] || data[:row_value] || data[:member_cast] || data[:op] != '=' || data[:quantifier] == 'all'
+      left, right = expression.args.first.type, data[:field_types].first
+      KEY_TYPES.include?(left) && (left == right || [left, right].all? { |type| Types::INTEGER_BITS.key?(type) })
+    end
+
+    # The hashed EXISTS nodes of a block over one relation.
+    def existence(plan)
+      return if plan.relations.length != 1 || plan.physical.existence.empty?
+      plan.physical.existence.reject(&:index).to_h { |join| [join.node, join] }.compare_by_identity
+    end
+
+    # The bytes of each part of an EXISTS key, nil for text; nil in place of all when a part has a form
+    # that is not looked up.
+    def key_widths(join, columns)
+      return unless join.types.each_with_index.all? { |type, part| KEY_TYPES.include?(type) && columns[join.outer[part]][:type] == type }
+      join.types.map { |type| JoinSteps::WIDTHS[type] }
+    end
+
+    # The rows of an IN as a lookup.
+    class Membership
+      def initialize(engine, expression)
+        @engine, @expression = engine, expression
+      end
+
+      # nil when the subquery fails.
+      def table
+        @members ||= @engine.query_members(@expression)
+        @members&.positions
+      end
+
+      def length = @members.length
+      def absent? = @members.absent?
+      def probed(_count) = nil
+    end
+  end
+
+  module ColumnLookupTables
+    # The lookup behind a node of a column program, or nil when the row lanes have to test it: storage of
+    # their own is accounted for, and a subquery that has not run yet must see what the rows before it
+    # have spent.
+    def column_lookup(expression)
+      return if @query_memory
+      return @plan_run.existence[expression] if expression.kind == :query_value
+      return if cost_limited? && !@subquery_hoists&.key?(expression.value)
+      ColumnLookups::Membership.new(self, expression)
+    end
+
+    # The positions of the values of an uncorrelated subquery, or nil when it fails or has too many rows.
+    def query_members(expression)
+      attempt = meter_mark
+      rows = hoisted_query(expression.value, expression.extra[:native_subplan]).rows
+      member_positions(expression, rows, least: 0)
+    rescue Error => error
+      raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+      meter_rewind(attempt)
+      nil
+    end
+
+    # Fewer rows than this are compared one by one.
+    LEAST_MEMBERS = 8
+
+    # The positions of the values of a one-column source, kept as long as its rows are. They are an extra
+    # that no memory limit accounts for, so nothing is kept under one (memory.md §5.4).
+    def member_positions(expression, rows, least: LEAST_MEMBERS)
+      return if rows.length < least || rows.length > ColumnLookups::MEMBERS || @query_memory || !ColumnLookups.membership?(expression) || labeled_collations?
+      known = (@member_positions ||= {}.compare_by_identity)[rows]
+      return known if known
+      positions, absent = {}, false
+      rows.each_with_index do |row, index|
+        value = row.first
+        next absent = true if value.nil?
+        positions[value] ||= index + 1
+      end
+      @member_positions[rows] = ColumnLookups::Members.new(positions, rows.length, absent)
+    end
+
+    # The typed keys of the rows that pass an EXISTS body's own conditions, or nil with nothing charged
+    # when they have to be read by row.
+    def existence_table(join)
+      attempt = meter_mark
+      stored = join.body.relations.first.stored
+      columns = stored[:columns]
+      if join.local
+        join.scan ||= ColumnScans::ScanPlan.new(self, columns, join.local)
+        return if join.scan.layout(false).nil?
+      end
+      keys = join.inner.each_with_index.map { |slot, part| JoinSteps::KeyColumn.new(join.outer[part], slot, JoinSteps::WIDTHS[join.types[part]]) }
+      purse = JoinSteps::Purse.new(self)
+      step = catch(JoinFrames::DECLINED) do
+        locally do
+          side = gathered_side(touched_ordinals(join.body, 0), columns) do |&take|
+            each_scanned_part(stored, [ScanBounds::KeyBound.new], touched_ordinals(join.body, 0), join.scan, purse, 0, &take)
+          end
+          JoinSteps::HashStep.new(:inner, 0...columns.length, purse, side, keys)
+        end
+      rescue Error => error
+        raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+      end
+      return step.table if step
+      meter_rewind(attempt)
+      nil
+    end
+  end
+  Engine.include(ColumnLookupTables)
+end

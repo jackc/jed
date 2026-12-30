@@ -11,7 +11,7 @@ module JedNative
       attr_reader :positions, :first
 
       def initialize(engine, plan, sorted_late)
-        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter)
+        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
         @openings, @folds, @keys = [], [], plan.projections
         return unless plan.sorted?
         @positions, @first = sorted_late, sorted_late.nil?

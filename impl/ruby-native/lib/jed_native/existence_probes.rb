@@ -47,12 +47,29 @@ module JedNative
 
       def found?(row)
         @probes += 1
-        build unless @keys
+        build unless built?
         key = key_of(row, @join.outer, CostSchedule::HASH_PROBE)
-        !key.nil? && @keys.get(key).first
+        return false if key.nil?
+        return @keys.get(key).first unless @table
+        values = row.values_at(*@join.outer)
+        @table.key?(values.length == 1 ? values[0] : values)
       end
 
       def close = @keys&.close
+      def built? = !(@keys || @table).nil?
+
+      # Undoes the build, for a run whose charges are taken back.
+      def forget
+        close
+        @keys = @table = nil
+        @probes = 0
+      end
+
+      # As a lookup of a column program (column_lookups.rb), whose table holds the typed values.
+      def table = @table ||= (@engine.existence_table(@join) unless @keys)
+      def length = @table.length
+      def absent? = false
+      def probed(count) = @probes += count
 
       private
 
@@ -123,6 +140,7 @@ module JedNative
       end
 
       def close = nil
+      def built? = false
 
       private
 
