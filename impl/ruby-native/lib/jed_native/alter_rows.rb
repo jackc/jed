@@ -14,7 +14,7 @@ module JedNative
       required = stored_not_null(table)
       keys = primary_ordinals(table)
       primary = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }
-      seen = SpillStateMap.new(self) if rekey && !keys.empty?
+      seen = unaccounted { SpillStateMap.new(self) } if rekey && !keys.empty?
       rows = original[:rows].map do |stored|
         charge
         row = stored.respond_to?(:storage_reference) ? CarriedRow.new(stored, []) : stored.dup

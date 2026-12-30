@@ -61,7 +61,7 @@ module JedNative
             @engine.charge
             next if @join.local && @engine.evaluate(@join.local, row) != true
             key = key_of(row, @join.inner, CostSchedule::HASH_BUILD)
-            @keys.insert(key) if key
+            @keys.insert(key, @join.inner.map { |slot| row[slot] }) if key
           end
         end
       end

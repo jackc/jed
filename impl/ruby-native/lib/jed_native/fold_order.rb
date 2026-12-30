@@ -209,10 +209,11 @@ module JedNative
       AggregateRun.new(take, finish)
     end
 
-    MeterMark = Struct.new(:cost, :session, :scalar_bytes, :owners, :peak, :initplans, :hoists)
+    MeterMark = Struct.new(:cost, :session, :scalar_bytes, :owners, :retained, :peak, :initplans, :hoists)
 
     def meter_mark
-      MeterMark.new(@cost, @session_cost.total, @scalar_bytes, @query_memory_contexts&.last&.dig(:owners)&.length, @query_memory&.peak,
+      MeterMark.new(@cost, @session_cost.total, @scalar_bytes, @query_memory_contexts&.last&.dig(:owners)&.length,
+                    @query_memory_retained&.length, @query_memory&.peak,
                     copy_query_results(@initplan_values), copy_query_results(@subquery_hoists))
     end
 
@@ -225,7 +226,7 @@ module JedNative
       @cost, @session_cost.total, @scalar_bytes = mark.cost, mark.session, mark.scalar_bytes
       @initplan_values, @subquery_hoists = mark.initplans, mark.hoists
       return unless mark.owners
-      @query_memory_contexts.last[:owners].slice!(mark.owners..).each { |owner| query_memory_release(owner) }
+      [*@query_memory_contexts.last[:owners].slice!(mark.owners..), *@query_memory_retained.slice!(mark.retained..)].each { |owner| query_memory_release(owner) }
       @query_memory.peak = mark.peak
     end
   end

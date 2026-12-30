@@ -318,79 +318,97 @@ module JedNative
 
     # The rows of a recursive CTE from those of its anchor. The block runs the
     # recursive term over one working table; its rows carry the SEARCH and CYCLE
-    # columns of the row they came from after the term's own.
-    def grow_recursive_table(all, resolved, relation)
-      columns, added, recursive_scope, literal_columns = resolved.values_at(:columns, :added, :scope, :literals)
+    # columns of the row they came from after the term's own. `shared` is the
+    # size of the common tables declared before this one, which its terms hold.
+    def grow_recursive_table(all, resolved, relation, shared = 0)
+      columns, added, scope, literals = resolved.values_at(:columns, :added, :scope, :literals)
       anchor_expressions, step_expressions, cycle_filter = resolved.values_at(:anchor, :step, :filter)
-      rows = relation.rows.map { |row| row + anchor_expressions.map { |expression| evaluate(expression, row) } }
-      unless all
-        rows.each { |row| charge_hash_keys(row) }
-        rows = rows.uniq
-      end
-      if @query_memory
-        result_owner = query_memory_owner
-        dedup_owner = query_memory_owner unless all
-        rows.each do |row|
-          query_memory_add(dedup_owner, MemorySchedule::ENTRY + query_memory_key_bytes(row)) if dedup_owner
-          query_memory_add_row(result_owner, row, recursive_scope)
-        end
-        working_owner = relation.instance_variable_get(:@native_memory_owner)
-      end
-      working = rows
-      seen = rows.to_h { |row| [row, true] }
-      until working.empty?
-        next_relation = yield Relation.new(columns: recursive_scope, rows: working)
-        guard_statement_total
-        previous_working = working_owner
-        working = next_relation.rows.filter_map do |row|
-          own = row.first(columns.length).each_with_index.map { |value, index| cast_value(value, columns[index][:type], source_type: literal_columns[index] ? 'text' : nil) }
-          context = own + row.drop(columns.length)
-          next if cycle_filter && evaluate(cycle_filter, context) != true
-          own + step_expressions.map { |expression| evaluate(expression, context) }
-        end
-        working_owner = next_relation.instance_variable_get(:@native_memory_owner) if @query_memory
-        if all
-          if @query_memory
-            retained = working.sum { |row| query_memory_row_bytes(row, recursive_scope) }
-            query_memory_release(working_owner, working_owner.bytes - retained) if working_owner && working_owner.bytes > retained
-            working.each { |row| query_memory_add_row(result_owner, row, recursive_scope) }
-          end
-        else
-          # UNION takes the term's rows one at a time: a duplicate is released
-          # at once, a kept row reserves its dedup entry and then its result
-          # copy (memory.md §5.3 "Recursive UNION dedup drops").
-          working.each { |row| charge_hash_keys(row) }
-          if @query_memory && working_owner
-            retained = working.sum { |row| query_memory_row_bytes(row, recursive_scope) }
-            query_memory_release(working_owner, working_owner.bytes - retained) if working_owner.bytes > retained
-          end
-          kept = []
-          working.each do |row|
-            if seen.key?(row)
-              query_memory_release(working_owner, query_memory_row_bytes(row, recursive_scope)) if @query_memory && working_owner
+      memory = RecursionMemory.new(self, scope, all) if @query_memory
+      rows, seen = [], {}
+      keep = lambda do |candidates|
+        candidates.select do |row|
+          unless all
+            charge_hash_keys(row)
+            if seen.key?(key = grouping_key(row))
+              memory&.drop(row)
               next
             end
-            seen[row] = true
-            kept << row
-            if @query_memory
-              query_memory_add(dedup_owner, MemorySchedule::ENTRY + query_memory_key_bytes(row)) if dedup_owner
-              query_memory_add_row(result_owner, row, recursive_scope)
-            end
+            seen[key] = true
           end
-          working = kept
+          memory&.keep(row)
+          rows << row
         end
-        # The previous working table stays charged through this term's run
-        # and dedup (memory.md §5.3).
-        query_memory_release(previous_working) if @query_memory
-        rows.concat(working)
+      end
+      memory&.enter(relation)
+      working = relation.rows
+      working = resized(memory, working.map { |row| row + anchor_expressions.map { |expression| evaluate(expression, row) } }) unless added.empty?
+      working = keep.call(working)
+      memory&.share(shared)
+      until working.empty?
+        memory&.scan
+        produced = yield Relation.new(columns: scope, rows: working)
+        guard_statement_total
+        memory&.enter(produced)
+        working = resized(memory, produced.rows.map do |row|
+          own = row.first(columns.length).each_with_index.map { |value, index| cast_value(value, columns[index][:type], source_type: literals[index] ? 'text' : nil) }
+          own + row.drop(columns.length)
+        end)
+        unless added.empty?
+          working = resized(memory, working.filter_map do |row|
+            next if cycle_filter && evaluate(cycle_filter, row) != true
+            row.first(columns.length) + step_expressions.map { |expression| evaluate(expression, row) }
+          end)
+        end
+        working = keep.call(working)
       end
       result = Relation.new(columns: columns + added, rows: rows)
-      if @query_memory
-        query_memory_release(working_owner)
-        query_memory_release(dedup_owner)
-        query_memory_attach(result, result_owner)
-      end
+      memory&.finish(result)
       result
+    end
+
+    # Rows a term's result was rewritten to, reserved at their new size.
+    def resized(memory, rows)
+      memory&.resize(rows)
+      rows
+    end
+
+    # What a recursive CTE reserves (memory.md §5.3): its result, the entries of
+    # a UNION, the working table a term scans and the rows that term produced.
+    class RecursionMemory
+      def initialize(engine, columns, all)
+        @engine, @columns = engine, columns
+        @result, @shared = engine.query_memory_owner, engine.query_memory_owner
+        @entries = engine.query_memory_owner unless all
+      end
+
+      def enter(relation)
+        @produced = relation.instance_variable_get(:@native_memory_owner) || @engine.query_memory_owner
+      end
+
+      def resize(rows)
+        total = rows.sum { |row| @engine.query_memory_row_bytes(row, @columns) }
+        growth = total - @produced.bytes
+        growth.negative? ? @engine.query_memory_release(@produced, -growth) : @engine.query_memory_add(@produced, growth)
+      end
+
+      def keep(row)
+        @engine.query_memory_add(@entries, MemorySchedule::ENTRY + @engine.query_memory_key_bytes(row)) if @entries
+        @engine.query_memory_add_row(@result, row, @columns)
+      end
+
+      def drop(row) = @engine.query_memory_release(@produced, @engine.query_memory_row_bytes(row, @columns))
+      def share(bytes) = @engine.query_memory_add(@shared, bytes)
+
+      # The last term's rows replace the working table.
+      def scan
+        @engine.query_memory_release(@working)
+        @working, @produced = @produced, nil
+      end
+
+      def finish(result)
+        [@working, @produced, @shared, @entries].each { |owner| @engine.query_memory_release(owner) }
+        @engine.query_memory_attach(result, @result)
+      end
     end
 
     def cycle_mark_values(cycle)

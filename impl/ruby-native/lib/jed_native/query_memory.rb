@@ -63,13 +63,13 @@ module JedNative
 
     def run(statement, params = [])
       @query_memory = QueryMemoryAccount.new(@max_query_memory_bytes, @query_memory_pending) if @max_query_memory_bytes.positive?
-      @query_memory_contexts = [] if @query_memory
+      @query_memory_contexts, @query_memory_retained = [], [] if @query_memory
       @query_memory_aggregate_owner = nil
       super
     ensure
       @query_memory_peak = @query_memory&.peak || 0
       @query_memory = nil
-      @query_memory_contexts = nil
+      @query_memory_contexts = @query_memory_retained = nil
       unless @transaction
         @query_memory_pending = 0
         @query_memory_versions = {}
@@ -241,10 +241,16 @@ module JedNative
     end
 
     # EXPLAIN ANALYZE counts the statement's rows and drops them (memory.md §5.3).
-    def drained_result
+    # A read has given back everything it held by then.
+    def drained_result(statement)
       before = @query_memory&.held
-      result = yield
-      @query_memory&.release(@query_memory.held - before)
+      result = read_result(statement) { yield }
+      if @query_memory
+        released = if CURSOR_KINDS.include?(statement[:kind]) && !Session.statement_writes?(statement) then @query_memory.held - before
+                   else result.rows.sum { |row| LogicalMemory.row_bytes(row) }
+                   end
+        @query_memory.release(released)
+      end
       result
     end
 
@@ -277,6 +283,16 @@ module JedNative
       owner
     end
 
+    # A folded subquery's rows stay reserved until the statement ends (memory.md §5.3).
+    def retain_for_statement(relation)
+      owner = relation.instance_variable_get(:@native_memory_owner)
+      if owner && @query_memory_retained
+        @query_memory_contexts.last&.dig(:owners)&.delete_if { |held| held.equal?(owner) }
+        @query_memory_retained << owner
+      end
+      relation
+    end
+
     def query_memory_add(owner, bytes)
       return if bytes.zero?
       unless @query_memory.reserve(bytes)
@@ -304,7 +320,7 @@ module JedNative
     # A collated text[] key is one bytea: encoding.md §2.14's element-framed
     # array key over each element's sort key (memory.md §6.8).
     def collated_key_bytes(table, value)
-      return table.sort_key(value) unless value.is_a?(ArrayValue)
+      return table.sort_key(value.is_a?(Bpchar) ? value.stripped : value) unless value.is_a?(ArrayValue)
       key = +''.b
       value.each { |item| key << (item.nil? ? "\x02".b : "\x01".b + table.sort_key(item).b) }
       key << "\x00".b

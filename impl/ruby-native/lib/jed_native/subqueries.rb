@@ -270,7 +270,7 @@ module JedNative
       return nested_execution { select(query) } unless @subquery_hoists
       entries = (@subquery_hoists[query] ||= {})
       scope = subquery_cte_scope(query)
-      entries[scope] ||= nested_execution { select(query) }
+      entries[scope] ||= retain_for_statement(nested_execution { select(query) })
     end
 
     # The visible CTE bindings a subquery reads: its value changes only with them.

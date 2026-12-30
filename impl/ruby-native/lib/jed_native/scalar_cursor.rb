@@ -60,7 +60,7 @@ module JedNative
       @cost = @scalar_bytes = 0
       @transaction, @dirty, @closed = nil, false, false
       @outer, @ctes = EMPTY_ARRAY, EMPTY_HASH
-      @query_memory = @query_memory_contexts = @query_memory_aggregate_owner = nil
+      @query_memory = @query_memory_contexts = @query_memory_retained = @query_memory_aggregate_owner = nil
       @native_compile_depth = @native_evaluation_depth = @native_literal_container = nil
       @native_deep_compilation = false
       @host_batch_source_charges = @host_batch_stack = nil

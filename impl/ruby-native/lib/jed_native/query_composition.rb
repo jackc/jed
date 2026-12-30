@@ -46,8 +46,10 @@ module JedNative
             owner.bytes = 0
           end
         end
-        reserve_coercion_growth(memory_owner, left.rows, lrows)
-        reserve_coercion_growth(memory_owner, right.rows, rrows)
+        growth = [[left, lrows], [right, rrows]].sum do |relation, converted|
+          converted.each_with_index.sum { |row, index| query_memory_row_bytes(row) - query_memory_row_bytes(relation.rows[index]) }
+        end
+        growth.negative? ? query_memory_release(memory_owner, -growth) : query_memory_add(memory_owner, growth)
       end
       unless operation == 'union' && stmt[:all]
         lrows.each { |row| charge_hash_keys(row) }
@@ -155,11 +157,6 @@ module JedNative
     private
 
     # An arm converted to the common column types holds the converted values.
-    def reserve_coercion_growth(owner, rows, converted)
-      growth = converted.each_with_index.sum { |row, index| query_memory_row_bytes(row) - query_memory_row_bytes(rows[index]) }
-      query_memory_add(owner, growth) if growth.positive?
-    end
-
     def require_set_equality(type)
       element = type.delete_suffix('[]')
       if %w[json jsonpath].include?(element)

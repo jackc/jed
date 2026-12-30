@@ -37,7 +37,7 @@ module JedNative
       before = @cost
       lifetime = @session_cost.total
       profile = PlanProfile.new { @session_cost.total }
-      result = analyzed(plan, profile) { drained_result { read_result(statement) { dispatch(statement) } } }
+      result = analyzed(plan, profile) { drained_result(statement) { dispatch(statement) } }
       total = @session_cost.total - lifetime
       # What the statement did not pay itself is EXPLAIN's own cost.
       @cost = before

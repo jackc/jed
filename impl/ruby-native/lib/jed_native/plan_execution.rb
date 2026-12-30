@@ -255,7 +255,7 @@ module JedNative
       plan.tables.each { |table| @plan_run.frames[table] = @outer.dup }
       plan.tables.each do |table|
         before = @session_cost.total
-        execute_common_table(table) if table.modifying || table.mode == :materialize && table.references.positive?
+        execute_common_table(table, plan) if table.modifying || table.mode == :materialize && table.references.positive?
         rows = @plan_run.common[table]&.rows
         @plan_run.profile&.record(table, :common_table, @session_cost.total - before, output: rows&.length)
         bind_common_table(table, rows) if writes
@@ -274,12 +274,12 @@ module JedNative
       dispatch(plan.statement.reject { |key, _| %i[with recursive].include?(key) })
     end
 
-    def execute_common_table(table)
+    def execute_common_table(table, plan)
       @plan_run.common[table] =
         if table.modifying
           @plan_run.pending = table.plan
           Relation.new(columns: table.columns, rows: nested_execution { dispatch(table.query) }.rows)
-        elsif table.recursive then execute_recursive_table(table)
+        elsif table.recursive then execute_recursive_table(table, plan)
         else nested_execution { execute_plan(table.plan) }
         end
       guard_statement_total
@@ -297,11 +297,13 @@ module JedNative
     end
 
     # The recursive term reads the rows its last run added (recursive-cte.md §4).
-    def execute_recursive_table(table)
+    def execute_recursive_table(table, plan)
       anchor = nested_execution { execute_plan(table.plan) }
       guard_statement_total
       term = recursive_term(table)
-      grow_recursive_table(table.query[:all], table.recursion, anchor) do |working|
+      earlier = @query_memory ? plan.tables.take_while { |other| !other.equal?(table) }.filter_map { |other| @plan_run.common[other]&.rows } : []
+      shared = earlier.sum { |rows| rows.sum { |row| query_memory_row_bytes(row) } }
+      grow_recursive_table(table.query[:all], table.recursion, anchor, shared) do |working|
         @plan_run.common[table] = working
         nested_execution { execute_plan(term) }
       end
@@ -333,7 +335,7 @@ module JedNative
       return super(query) unless body && @plan_run
       entries = (@subquery_hoists[query] ||= {})
       scope = plan_scope(body)
-      entries[scope] ||= nested_execution { unprofiled { execute_plan(body) } }
+      entries[scope] ||= retain_for_statement(nested_execution { unprofiled { execute_plan(body) } })
     end
 
     # The materialized common tables a plan reads from around it.

@@ -272,13 +272,14 @@ module JedNative
       @entries = {}
     end
     def get(key) = @disk ? @disk.get(key) : [@entries.key?(key), @entries[key]]
-    def put(key, value)
+    # `measured` are the values the map is charged for where `key` is their encoding.
+    def put(key, value, measured = key)
       return @disk.put(key, value) if @disk
       had = @entries.key?(key)
       old = @entries[key]
       delta = value.sum { |item| LogicalMemory.value_bytes(item) }
       delta -= old.sum { |item| LogicalMemory.value_bytes(item) } if had
-      delta += MemorySchedule::ENTRY + key.sum { |item| LogicalMemory.value_bytes(item) } unless had
+      delta += MemorySchedule::ENTRY + measured.sum { |item| LogicalMemory.value_bytes(item) } unless had
       @entries[key] = value
       unless reserve(delta)
         @disk = ScratchBuckets.new(sealed: scratch_seal)
@@ -287,9 +288,9 @@ module JedNative
         release
       end
     end
-    def insert(key)
+    def insert(key, measured = key)
       return false if get(key).first
-      put(key, [])
+      put(key, [], measured)
       true
     end
     def close

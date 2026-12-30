@@ -527,7 +527,6 @@ module JedNative
         if @query_memory && @query_memory_aggregate_owner
           bytes = HYPOTHETICAL.include?(expression.value) ? query_memory_row_bytes(values) : values.first.nil? ? 0 : LogicalMemory.value_bytes(values.first, orders.first.first.type)
           query_memory_add(@query_memory_aggregate_owner, bytes)
-          query_memory_add(@query_memory_aggregate_owner, query_memory_collation_bytes(values, @query_memory_aggregate_owner))
         end
         sink.call(values)
       end
@@ -542,8 +541,14 @@ module JedNative
         take = within_group_intake(expression, rows.method(:<<))
         group.each { |row| take.call(row) }
       end
-      rows.sort! { |left, right| compare_ordered_inputs(left, right, orders) }
       name = expression.value
+      if @query_memory && !HYPOTHETICAL.include?(name)
+        # A collated key is decorated while its values sort (memory.md §6.8).
+        decorations = query_memory_owner
+        rows.each { |row| query_memory_add(decorations, query_memory_collation_bytes(row)) }
+        query_memory_release(decorations)
+      end
+      rows.sort! { |left, right| compare_ordered_inputs(left, right, orders) }
       direct = direct_arguments(expression, expression.args, group)
       if HYPOTHETICAL.include?(name)
         before = []
