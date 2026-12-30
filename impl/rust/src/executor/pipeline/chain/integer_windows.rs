@@ -981,13 +981,17 @@ impl<'a> Projected<'a> {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<()> {
-        let leaf = match &source {
-            SourceWindow::Leaf(node, span, _) => Some((*node, span.start)),
-            _ => None,
-        };
-        let (n, reverse, owned) = match &source {
-            SourceWindow::Leaf(_, span, reverse) => (span.len(), *reverse, None),
-            SourceWindow::Block(block, mixed) => (0, false, mixed.map(|(m, b)| (m, *block, b))),
+        let (n, reverse, payload) = match &source {
+            SourceWindow::Leaf(node, span, reverse) => (
+                span.len(),
+                *reverse,
+                Some(PayloadSource::Leaf(node, span.start)),
+            ),
+            SourceWindow::Block(block, mixed) => (
+                0,
+                false,
+                mixed.map(|(m, b)| PayloadSource::Owned(m, block, b)),
+            ),
         };
         let mut prices = self.prices.as_deref_mut();
         if let Some(p) = &mut prices {
@@ -995,8 +999,7 @@ impl<'a> Projected<'a> {
         }
         let w = Self::produce(&mut self.program, fold, source, env, prices.as_deref_mut())?;
         let input = BoundColumns {
-            leaf,
-            owned,
+            payload: payload.as_ref(),
             columns: &w.columns,
             slots: &self.slots,
             rows: &w.rows[..w.count],
@@ -1328,8 +1331,11 @@ impl<'a> Joined<'a> {
         })
     }
 
-    pub fn admit(&mut self, n: usize, held: i64, meter: &Meter) -> bool {
+    pub fn admit(&mut self, n: usize, held: i64, sizes: &[i64], meter: &Meter) -> bool {
         self.budget.held = held;
+        if !sizes.is_empty() {
+            self.budget.payload = Some(Box::new(mixed::ReaderPayload::joined(self.plan, sizes)));
+        }
         self.kept = n as i64;
         let groups = if self.plan.group_keys.is_empty() {
             1

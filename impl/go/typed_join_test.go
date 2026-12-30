@@ -397,11 +397,11 @@ func TestLeafTypedJoinBucket(t *testing.T) {
 func TestLeafTypedJoinChain(t *testing.T) {
 	s := laneSession(t, "chain.jed", []string{
 		"CREATE TABLE a(id i32 PRIMARY KEY,k i32,v i64,note text)",
-		"INSERT INTO a SELECT g,nullif(g%17,0),g::i64,'unused' FROM generate_series(1,97) g",
+		"INSERT INTO a SELECT g,nullif(g%17,0),g::i64,CASE WHEN g%3<>0 THEN 'λ'||g::text END FROM generate_series(1,97) g",
 		"CREATE TABLE b(id i32 PRIMARY KEY,k i32,v i64,note text)",
-		"INSERT INTO b SELECT g,g%13,CASE WHEN g%7<>0 THEN g::i64 END,'unused' FROM generate_series(1,26) g",
-		"CREATE TABLE d(id i32 PRIMARY KEY,k i32,v i64)",
-		"INSERT INTO d SELECT g,CASE WHEN g<=26 THEN g%13 ELSE g END,g::i64 FROM generate_series(1,2048) g",
+		"INSERT INTO b SELECT g,g%13,CASE WHEN g%7<>0 THEN g::i64 END,CASE WHEN g%4=0 THEN '' ELSE g::text END FROM generate_series(1,26) g",
+		"CREATE TABLE d(id i32 PRIMARY KEY,k i32,v i64,body bytea)",
+		"INSERT INTO d SELECT g,CASE WHEN g<=26 THEN g%13 ELSE g END,g::i64,CASE WHEN g=3 THEN repeat('a',9000)::bytea WHEN g%4<>0 THEN '\\x00ff'::bytea END FROM generate_series(1,2048) g",
 		"CREATE INDEX dim ON d(k,v)",
 		"ANALYZE a", "ANALYZE b", "ANALYZE d",
 	})
@@ -425,6 +425,10 @@ func TestLeafTypedJoinChain(t *testing.T) {
 		"SELECT count(*),sum(a.v+b.v+c.v+d.v) FROM a JOIN b ON a.k=b.k LEFT JOIN b c ON c.k=b.k AND c.id<>a.id LEFT JOIN d ON d.id=c.id",
 		"SELECT sum(a.v+b.v+c.v),count(c.v) FROM a JOIN d b ON a.k=b.k JOIN d c ON c.k=b.k",
 		"WITH p AS MATERIALIZED (SELECT c.v AS z,a.v AS x,b.v AS y FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN b c ON c.k=b.k) SELECT count(z),sum(x+y+z) FROM p",
+		"SELECT count(a.note),count(b.note),count(c.note) FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN b c ON c.k=b.k AND a.id<>c.id",
+		"SELECT count(a.note),count(d.body) FROM a LEFT JOIN d ON d.id=a.k",
+		"SELECT count(a.note),count(b.body),count(c.body) FROM a JOIN d b ON a.k=b.k JOIN d c ON c.k=b.k",
+		"WITH p AS MATERIALIZED (SELECT a.note,b.note AS x,c.body FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN d c ON c.id=b.id) SELECT count(note),count(x),count(body) FROM p",
 	} {
 		for _, cfg := range []struct {
 			work  int

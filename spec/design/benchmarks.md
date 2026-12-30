@@ -310,6 +310,22 @@ the aggregate and any intervening materialized CTE. Both cost ceilings
 and the zero-reconstruction checks apply throughout. This adds 300
 cases for a total of 760 per core.
 
+Repeat those 38 inputs and 20 consumers with variable-width payloads.
+Keep integer join keys. The driver supplies text and a registered
+binary body. Every non-covering ordinary inner supplies a registered
+text-like body and bytea. A covering inner keeps the original index
+projection. Semi and anti joins retain only the driver. Include NULL,
+empty, multibyte, embedded zero and non-UTF-8 bytes. Count payloads
+independently at each depth. Group by actual driver and final inner
+bodies together, including NULL extensions. Cross ordinary arithmetic
+and lane calls with these reads through the same direct and projected
+forms. Check expected numeric results by grouping the fixture's bytes
+independently. Also run one plain COUNT-only query for each of the 38
+inputs. Reading validity alone must not require an unrelated expression
+or grouping key to keep the typed path. Retain all probe, scan, prefix,
+ownership, final fold and zero-reconstruction checks. The resulting
+matrix has 1,558 cases per core, including 760 unchanged controls.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

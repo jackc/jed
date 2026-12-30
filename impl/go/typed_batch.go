@@ -140,6 +140,9 @@ func (c *batchColumn) initPayload(class layoutClass, storage *ctePayloads) bool 
 func (c *batchColumn) put(i int, v Value) {
 	if v.kind == ValNull {
 		c.nulls[i/8] |= 0x80 >> (i % 8)
+		if c.text != nil {
+			c.text[i] = nil // a reused span also supplies the logical payload size
+		}
 		return
 	}
 	switch c.class {

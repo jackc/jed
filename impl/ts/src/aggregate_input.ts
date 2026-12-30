@@ -8,7 +8,12 @@ import { COSTS } from "./costs.ts";
 import { operatorCost } from "./eval.ts";
 import { resolveUnfetchedSelf } from "./format.ts";
 import type { EvalEnv, RExpr, SelectPlan } from "./executor.ts";
-import { coefficientAt, type IntegerBlocks, payloadValue } from "./integer_cte.ts";
+import {
+  coefficientAt,
+  type IntegerBlocks,
+  type PayloadColumns,
+  payloadValue,
+} from "./integer_cte.ts";
 import { INTEGER_BATCH, integerColumn, NULL_INTEGER } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
 import { bindCheckedSlot, checkedSlotType, ProjectedColumns } from "./integer_window.ts";
@@ -92,6 +97,7 @@ export function bindAggregateInput(
   env: EvalEnv,
   selected?: (i: number, block: ProjectedColumns["columns"], rows: Uint8Array, n: number) => void,
   selectedInput = false,
+  joined?: PayloadColumns,
 ) {
   const leaf = producers[0] ?? plan;
   const ci = leaf.rels[0]!.cte;
@@ -108,13 +114,16 @@ export function bindAggregateInput(
   let base = 0;
   for (const [c, used] of mask.entries()) {
     if (!used) continue;
-    if (data) {
-      const col = columns![c]!;
-      const lane = data.payloads?.[c];
-      if (col.kind === "int") types[c] = scalarColType(col.ty);
-      else if (col.kind === "host") types[c] = hostColType(col.t);
-      else if (col.kind === "decimal" || col.kind === "text") types[c] = scalarColType(col.kind);
-      else return null;
+    if (data || joined?.[c]) {
+      if (data) {
+        const col = columns![c]!;
+        if (col.kind === "int") types[c] = scalarColType(col.ty);
+        else if (col.kind === "host") types[c] = hostColType(col.t);
+        else if (col.kind === "decimal" || col.kind === "text") types[c] = scalarColType(col.kind);
+        else return null;
+        borrowed.push(c);
+      } else source.columns[c] = new Float64Array(INTEGER_BATCH);
+      const lane = (data?.payloads ?? joined)?.[c];
       if (lane) {
         source.payload[c] = (j) => payloadValue(lane, source.columns[c]![rows[j]!]!);
         if (lane.kind === "decimal") {
@@ -126,7 +135,6 @@ export function bindAggregateInput(
           source.decimals[c] = read;
         }
       } else if (!integerColumn(types[c])) return null;
-      borrowed.push(c);
       continue;
     }
     const t = types[c];
@@ -225,7 +233,16 @@ export function bindAggregateInput(
     stages.push({ filter, cost, emitCost, forward, compute });
     frame = { types: output, input };
   }
-  if (plan.groupKeys.some((c) => !integerColumn(frame.types[c]))) return null;
+  // Grouping requires either exact integer slots or ordinals bound to
+  // payload readers by the common consumer. A page offset alone cannot
+  // supply content equality.
+  if (
+    plan.groupKeys.some(
+      (c) =>
+        !integerColumn(frame.types[c]) && !((data?.payloads || joined) && frame.input.payload[c]),
+    )
+  )
+    return null;
   const counts = new Uint16Array(stages.length + 1);
   const passed = new Uint16Array(INTEGER_BATCH);
   const values = frame.input.columns;

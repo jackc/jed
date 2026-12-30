@@ -892,7 +892,6 @@ function bindOwnedPayloads(
   const loads: ((values: Slots, row: number) => void)[] = [];
   const text: TextSlots = [];
   const decimal: DecimalSlots = [];
-  const keyBytes = plan.groupKeys.reduce((size, c) => size + (columns[c]?.payload ?? 0), 0);
   // The same source slot supplies both the key and the extrema. When
   // extrema also need a sum, the general transition consumes that exact
   // slot too. COUNT needs no reader beyond the ordinal's validity.
@@ -921,6 +920,14 @@ function bindOwnedPayloads(
       const ordinal = values[c]![row]!;
       slot.missing = ordinal === NULL_INTEGER;
       if (slot.missing) return;
+      if (lane.at) {
+        const body = lane.at(ordinal)!;
+        slot.buf = body.bytes;
+        slot.start = 0;
+        slot.end = body.bytes.length;
+        if (slot instanceof TextSlot) slot.points = body.points;
+        return;
+      }
       const { bytes, offsets, points } = lane.blocks[Math.floor(ordinal / INTEGER_BATCH)]!;
       const j = ordinal % INTEGER_BATCH;
       slot.buf = bytes;
@@ -943,6 +950,10 @@ function bindOwnedPayloads(
         for (let j = 0; j < count; j++) {
           const ordinal = ordinals[rows[j]!]!;
           if (ordinal === NULL_INTEGER) continue;
+          if (lane.kind === "bytes" && lane.at) {
+            size += lane.at(ordinal)!.bytes.length;
+            continue;
+          }
           const { offsets } = lane.blocks[Math.floor(ordinal / INTEGER_BATCH)]!;
           const i = ordinal % INTEGER_BATCH;
           size += offsets[i + 1]! - offsets[i]!;
@@ -975,7 +986,10 @@ function bindOwnedPayloads(
     fields,
     extrema: extrema.size !== 0,
     loadSlots: loads.length ? loadSlots : undefined,
-    keyBytes,
+    get keyBytes() {
+      // A joined input learns its multiplicities only when opened.
+      return plan.groupKeys.reduce((size, c) => size + (columns[c]?.payload ?? 0), 0);
+    },
     selected,
     filtered,
     bytes,
@@ -1037,8 +1051,9 @@ export function* typedChainSteps(
   const blocking = !!(data || range || joined);
   const scanUnit = data || joined ? 0n : (range?.unit ?? COSTS.storageRowRead);
   let visits = 0;
-  const payloads = data?.payloads && bindOwnedPayloads(data.payloads, plan, producers, views);
-  if (data?.payloads && !payloads) return null;
+  const sourcePayloads = data?.payloads ?? joined?.payloads;
+  const payloads = sourcePayloads && bindOwnedPayloads(sourcePayloads, plan, producers, views);
+  if (sourcePayloads && !payloads) return null;
   const input: Slots | undefined = data
     ? Array.from(
         { length: producers[0]?.rels[0]?.colCount ?? plan.rels[0]!.colCount },
@@ -1108,6 +1123,7 @@ export function* typedChainSteps(
         env,
         payloads?.selected,
         !!joined && plan === joined.plan,
+        joined?.payloads,
       )
     : null;
   if (views && !view) return null;
@@ -1540,7 +1556,8 @@ export function* typedChainSteps(
 
   function foldWindow(count: number, columns: Slots) {
     const { rows, counts } = window!;
-    if (payloads) payloads.bytes.filtered += payloads.filtered(columns, rows, count);
+    if (payloads && plan !== joined?.plan)
+      payloads.bytes.filtered += payloads.filtered(columns, rows, count);
     for (let i = 0; i < stages.length; i++) {
       const s = stages[i]!;
       const n = counts[i + 1]!;
@@ -1845,7 +1862,11 @@ export function* typedChainSteps(
   if (joined && view && ordered) {
     if (!(yield* joined.open())) return null;
     joined.release();
-    original = joined.length * width;
+    const bytes = payloadBytesOf(joined.payloads);
+    original = joined.length * width + bytes;
+    // A direct join supplies only survivors. Its admission already
+    // counted every body at the correct match multiplicity.
+    if (payloads && plan === joined.plan) payloads.bytes.filtered = bytes;
     if (!admit(original) || !canDispatch(joined.length)) return null;
     if (!keys.length && create() < 0) return null;
     if (!joined.length) meter.paths?.record(keys.length ? "group/typed" : "aggregate/typed", 0, 0);

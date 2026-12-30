@@ -2,6 +2,7 @@
 // relation copies columns into sealed blocks. Other readers
 // gather the demanded slots for one aggregate window at a time.
 import { SpillSet } from "./blocking.ts";
+import { cancellationCheckpoint } from "./cancel.ts";
 import type { ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_VALUE } from "./costs.ts";
@@ -12,6 +13,7 @@ import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import {
   bindCoveredInteger,
   buildIndexBound,
+  collectTouched,
   gatherKey,
   integerCover,
   physicalRelOrdinal,
@@ -19,12 +21,27 @@ import {
   type PlanRel,
   type SelectPlan,
 } from "./executor.ts";
-import type { IntegerBlocks } from "./integer_cte.ts";
+import {
+  type ByteBody,
+  type ByteLane,
+  type IntegerBlocks,
+  payloadBytesOf,
+  sealBytes,
+} from "./integer_cte.ts";
 import { INTEGER_BATCH, integerColumn, IntegerInputs, NULL_INTEGER } from "./integer_pipeline.ts";
 import { type IndexProbe, type JoinCounts, prefixPositions } from "./join_steps.ts";
 import { hashJoinWork } from "./key_meter.ts";
-import { keyChunker, unboundedBound, type PNode } from "./pmap.ts";
-import { Budget, condition, hashPositions, Input, read, width } from "./resident.ts";
+import { keyChunker, storedLeaf, unboundedBound, type PNode } from "./pmap.ts";
+import {
+  bodyReader,
+  Budget,
+  condition,
+  hashPositions,
+  Input,
+  joinBodyColumn,
+  read,
+  width,
+} from "./resident.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import { callsHostKernel } from "./session.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -34,12 +51,18 @@ import { intValue } from "./value.ts";
 
 type Context = Pick<EvalEnv, "ctes" | "outer" | "params" | "existenceSets">;
 type Lookup = (rel: PlanRel) => Snapshot;
-type Positions = { n: number; get(i: number, c: number): number };
+type Positions = {
+  n: number;
+  filtered: number;
+  get(i: number, c: number): number;
+  body(i: number, c: number): ByteBody | undefined;
+};
 export type JoinedColumns = {
   plan: SelectPlan;
   stats: JoinCounts;
   mask: boolean[];
   types: ColType[];
+  payloads?: (ByteLane | undefined)[];
   length: number;
   cost: bigint;
   open(): Steps<boolean>;
@@ -77,45 +100,72 @@ function indexReader(
   const snap = lookup(rel);
   const store = snap.store(rel.tableName);
   const mask = plan.relMasks[inner]!;
-  const cols = mask.flatMap((used, c) => (used ? [c] : []));
-  const inputs = new IntegerInputs(store.columnTypes(), null, []);
+  const types = store.columnTypes();
+  const cols = mask.flatMap((used, c) => (used && integerColumn(types[c]) ? [c] : []));
+  const inputs = new IntegerInputs(types, null, []);
+  const bodies = bodyReader(types, mask);
   const index = ib && snap.indexStore(ib.nameKey);
   const cover = ib && integerCover(snap.table(rel.tableName)!, ib.nameKey, mask);
-  const reads = cover && cols.map((c) => bindCoveredInteger(cover, { ...ib!, foldColumn: c }));
-  const readers = cols.map((c) => inputs.column(c));
+  const readers = cover
+    ? cols.map((c) => bindCoveredInteger(cover, { ...ib!, foldColumn: c }))
+    : cols.map((c) => inputs.column(c));
   const size = store.leafKeyLen();
   const fetch = index && !cover ? store.indexSlots() : undefined;
   const key = keyChunker(false);
   const m = stats.meter;
+  const row = width(rel.colCount);
+  const descent = pk ? BigInt(store.descentFetches()) * COSTS.indexFetch : 0n;
   const unit =
     COSTS.storageRowRead +
     (cover ? COSTS.indexCover : BigInt(store.height()) * COSTS.pageRead + COSTS.indexFetch);
+  function append(
+    hits: Input,
+    leaf: PNode,
+    j: number,
+    running: number,
+    joined: number,
+    start: number,
+  ) {
+    let bytes = (hits.n + 1) * row - start;
+    let size = 0;
+    if (bodies) {
+      // Packed spans expose their storage tags to the readers below.
+      // A decoded body can still owe overflow or compression work under
+      // the file encoding rules, even in a memory-only database.
+      if (!storedLeaf(leaf, j)) {
+        const units = { pages: 0, decompress: 0 };
+        store.laneScanUnits(leaf, j, mask, units);
+        if (units.pages || units.decompress) return false;
+      }
+      size = bodies.read(leaf, j);
+      if (size < 0) return false;
+      bytes += hits.payload + size;
+    }
+    if (!stats.phase(running, joined, bytes)) return false;
+    for (let k = 0; k < cols.length; k++) {
+      const raw = readers[k]!(leaf, j);
+      const v = raw === null ? NULL_INTEGER : Number(raw);
+      if (v !== NULL_INTEGER && !Number.isSafeInteger(v)) return false;
+      hits.cols[cols[k]!]![hits.n] = v;
+    }
+    bodies?.append(hits, size);
+    hits.n++;
+    return true;
+  }
   function* probeHits(x: number, hits: Input, running: number, joined: number): Steps<boolean> {
     if (x === NULL_INTEGER) return true;
     const value = BigInt(x);
     if (!inRange(eq.colType, value)) return true;
     const encoded = encodeInt(eq.colType, value);
-    const start = hits.n;
-    function append(leaf: PNode, j: number) {
-      if (!stats.phase(running, joined, (hits.n - start + 1) * width(rel.colCount))) return false;
-      for (let k = 0; k < cols.length; k++) {
-        const raw = reads ? reads[k]!(leaf, j) : readers[k]!(leaf, j);
-        const v = raw === null ? NULL_INTEGER : Number(raw);
-        if (v !== NULL_INTEGER && !Number.isSafeInteger(v)) return false;
-        hits.cols[cols[k]!]![hits.n] = v;
-      }
-      hits.n++;
-      return true;
-    }
+    // Only this probe's new candidates occupy its spool.
+    const start = hits.bytes;
     if (pk) {
       const hit = yield* store.pointSlotSteps(encoded);
-      m.charge(
-        BigInt(hit.nodes) * COSTS.pageRead + BigInt(store.descentFetches()) * COSTS.indexFetch,
-      );
+      m.charge(BigInt(hit.nodes) * COSTS.pageRead + descent);
       if (!hit.leaf) return true;
       m.guard();
       m.charge(COSTS.storageRowRead);
-      return append(hit.leaf, hit.index);
+      return append(hits, hit.leaf, hit.index, running, joined, start);
     }
     const prefix = keyOrderPresentSlot(ib!.eqCols[0]!.order, encoded);
     const range = { lo: prefix, loInc: true, hi: prefixSuccessor(prefix), hiInc: false };
@@ -137,8 +187,8 @@ function indexReader(
               gatherKey(key(node, j), prefix.length, ib!.suffix, size);
             if (!suffix) throw engineError("data_corrupted", "invalid index entry");
             const found = yield* fetch(suffix);
-            if (!append(found.leaf, found.index)) return false;
-          } else if (!append(node, j)) return false;
+            if (!append(hits, found.leaf, found.index, running, joined, start)) return false;
+          } else if (!append(hits, node, j, running, joined, start)) return false;
         }
       }
     } finally {
@@ -147,6 +197,7 @@ function indexReader(
   }
   return {
     from: src.index,
+    variable: !!bodies,
     access: pk ? "scan/point" : cover ? "scan/covering" : "scan/index",
     seek: probeHits,
   };
@@ -182,7 +233,10 @@ function* loopPositions(
   const hits = parts[inner]!;
   const split = plan.rels[1]!.offset;
   const row = width(split + plan.rels[1]!.colCount);
-  const running = stats.work ? row * probe.n : probe.bytes;
+  const hitRow = width(hits.cols.length);
+  const hitSizes = (seek ? seek.variable : hits.payload) ? hits.sizes : undefined;
+  const probeSizes = probe.payload ? probe.sizes : undefined;
+  const running = stats.work ? row * probe.n + probe.payload : probe.bytes;
   if (stats.work && !stats.phase(a.bytes, z.bytes, running)) return null;
   const expr = joinOn(plan, 0);
   const on = expr && condition(expr, a, z, split, m);
@@ -190,48 +244,59 @@ function* loopPositions(
   const left: number[] = [],
     right: number[] = [];
   const outer = plan.joins[0]!.kind === "left";
+  let joined = 0;
   for (let i = 0; i < probe.n; i++) {
     if (shouldCooperate()) yield COOPERATE;
     const base = seek ? hits.n : 0;
+    const prior = seek && hitSizes ? hits.payload : 0;
     if (seek) {
       const before = m.accrued;
-      if (!(yield* seek.seek(probe.get(from, i), hits, running, row * left.length))) return null;
+      if (!(yield* seek.seek(probe.get(from, i), hits, running, joined))) return null;
       if (inner) stats.second += m.accrued - before;
       else stats.first += m.accrued - before;
       stats.examined[inner] += hits.n - base;
       stats.emitted[inner] += hits.n - base;
     }
     const count = hits.n - base;
-    const candidates = count * width(hits.cols.length);
+    const candidates = count * hitRow + (hitSizes ? hits.payload - prior : 0);
+    const matched = probeSizes ? row + probeSizes[i]! : row;
     const start = left.length;
     // A probe's borrowed slots are overwritten on the next lookup.
     // Retain only the slots that have a surviving match.
     let kept = base;
+    let rejected = 0;
     for (let j = base; j < hits.n; j++) {
       if (shouldCooperate()) yield COOPERATE;
       if (!seek) m.chargeGuard(COSTS.nestedPair);
       const l = driver ? j : i,
         r = driver ? i : j;
-      if (on && !on(l, r)) continue;
-      if (!stats.phase(running, candidates, (left.length + 1) * row)) return null;
-      if (seek && kept !== j) for (const col of hits.cols) if (col.length) col[kept] = col[j]!;
+      if (on && !on(l, r)) {
+        if (seek && hitSizes) rejected += hitSizes[j]!;
+        continue;
+      }
+      joined += hitSizes ? matched + hitSizes[j]! : matched;
+      if (!stats.phase(running, candidates, joined)) return null;
+      if (seek && kept !== j) hits.move(j, kept);
       const position = seek ? kept++ : j;
       left.push(driver ? position : i);
       right.push(driver ? i : position);
     }
-    if (seek) hits.n = kept;
+    if (seek && kept !== hits.n) hits.truncate(kept, hits.payload - rejected);
     if (outer && start === left.length) {
-      if (!stats.phase(running, candidates, (left.length + 1) * row)) return null;
+      joined += matched;
+      if (!stats.phase(running, candidates, joined)) return null;
       left.push(i);
       right.push(-1);
     }
   }
   stats.joined = m.accrued;
   stats.joinedRows = stats.filteredRows = left.length;
-  if (stats.work && !stats.phase(left.length * row, left.length * row)) return null;
+  if (stats.work && !stats.phase(joined, joined)) return null;
   return {
     n: left.length,
+    filtered: joined,
     get: (i, c) => (c < split ? a.get(c, left[i]!) : z.get(c - split, right[i]!)),
+    body: (i, c) => (c < split ? a.bodies[c]?.[left[i]!] : z.bodies[c - split]?.[right[i]!]),
   };
 }
 
@@ -272,6 +337,7 @@ function* existencePositions(
   if (!input) return null;
   stats.first = m.accrued;
   const col = join.kind === "hash" ? join.components[0]!.probe : join.outerKey;
+  if (!integerColumn(lookup(base).store(base.tableName).columnTypes()[col])) return null;
   const anti = term.negated !== (filter?.kind === "not");
   const left: number[] = [];
   const row = width(base.colCount);
@@ -285,6 +351,7 @@ function* existencePositions(
   }
   const not = filter?.kind === "not" ? operatorCost("not") : 0n;
   const hashUnit = hashKey ? hashJoinWork(hashKey.fixed) : 0n;
+  let filtered = 0;
   for (let i = 0; i < input.n; i++) {
     if (shouldCooperate()) yield COOPERATE;
     m.guard();
@@ -360,12 +427,18 @@ function* existencePositions(
       found = x !== NULL_INTEGER && seen!.has(String(x));
     }
     if (found === anti) continue;
-    if (stats.work && !stats.phase(input.bytes, (left.length + 1) * row)) return null;
+    filtered += row + input.extra(i);
+    if (stats.work && !stats.phase(input.bytes, filtered)) return null;
     left.push(i);
   }
   stats.filtered = m.accrued;
   stats.filteredRows = left.length;
-  return { n: left.length, get: (i, c) => input.get(c, left[i]!) };
+  return {
+    n: left.length,
+    filtered,
+    get: (i, c) => input.get(c, left[i]!),
+    body: (i, c) => input.bodies[c]?.[left[i]!],
+  };
 }
 
 // Bind the logical slots first. A consumer can refuse an unsupported
@@ -409,11 +482,17 @@ export function bindJoinedColumns(
   const store = (i: number) => lookup(plan.rels[i]!).store(plan.rels[i]!.tableName);
   const columns = plan.rels.flatMap((_, i) => store(i).columnTypes());
   const touched = plan.relMasks.flat();
-  if (
-    touched.filter(Boolean).length > 32 ||
-    touched.some((used, c) => used && !integerColumn(columns[c]))
-  )
-    return null;
+  if (touched.filter(Boolean).length > 32) return null;
+  // Conditions and physical lookups still use integer slots. A body
+  // carried for a later consumer must never be compared as an ordinal.
+  const keys = new Array<boolean>(columns.length).fill(false);
+  for (const [i] of plan.joins.entries()) {
+    const on = joinOn(plan, i);
+    if (on) collectTouched(on, 0, keys);
+  }
+  for (const [c, used] of touched.entries())
+    if (used && !integerColumn(columns[c]) && (keys[c] || !joinBodyColumn(columns[c]!)))
+      return null;
   const slots: number[] = [];
   // A projected value refers to the immediate logical slot, independent
   // of the optimizer's choice of probe side.
@@ -440,16 +519,31 @@ export function bindJoinedColumns(
   for (let i = 0; i < n; i++) {
     if (!plan.phys.relINLBounds[i]) continue;
     probes[i] = indexReader(plan, i, lookup, stats);
-    if (i === driver || !probes[i]) return null;
+    if (i === driver || !probes[i] || !integerColumn(columns[probes[i]!.from])) return null;
   }
   let positions: Positions;
   const types = plan.isAgg ? columns : slots.map((c) => columns[c]!);
   const mask = plan.isAgg ? touched : slots.map(() => true);
+  const bodies = new Map<number, ByteLane>();
+  const payloads = types.map((t, c) => {
+    if (!mask[c] || t.kind !== "scalar" || !joinBodyColumn(t)) return undefined;
+    const src = slots[c] ?? c;
+    if (!bodies.has(src))
+      bodies.set(src, {
+        kind: "bytes",
+        host: t.host,
+        payload: 0,
+        blocks: [],
+        at: (i) => positions.body(i, src),
+      });
+    return bodies.get(src);
+  });
   return {
     plan,
     stats,
     types,
     mask,
+    payloads: bodies.size ? payloads : undefined,
     length: 0,
     cost: 0n,
     *open() {
@@ -463,10 +557,20 @@ export function bindJoinedColumns(
               ? yield* hashPositions(plan, ctx, store, stats, true)
               : yield* loopPositions(plan, ctx, lookup, stats, probe);
       if (!matches) return false;
+      positions = matches;
+      // Use admitted positions to price each logical projection and
+      // bound grouping before a callback can observe its first window.
+      for (const lane of bodies.values()) {
+        for (let first = 0; first < matches.n; first += INTEGER_BATCH) {
+          cancellationCheckpoint();
+          const end = Math.min(first + INTEGER_BATCH, matches.n);
+          if (shouldCooperate(end - first)) yield COOPERATE;
+          for (let i = first; i < end; i++) lane.payload += lane.at!(i)?.bytes.length ?? 0;
+        }
+      }
       if (!plan.isAgg) {
-        const raw = width(columns.length) * matches.n;
-        const result = width(slots.length) * matches.n;
-        if (!stats.phase(raw, result)) return false;
+        const result = width(slots.length) * matches.n + payloadBytesOf(this.payloads);
+        if (!stats.phase(matches.filtered, result)) return false;
         m.charge(BigInt(matches.n) * COSTS.rowProduced);
       }
       if (n <= 2) {
@@ -482,7 +586,6 @@ export function bindJoinedColumns(
           cost: m.accrued,
         });
       }
-      positions = matches;
       this.length = matches.n;
       this.cost = m.accrued;
       return true;
@@ -501,7 +604,10 @@ export function bindJoinedColumns(
         const values = out[c];
         if (!mask[c] || !values) continue;
         const source = slots[c] ?? c;
-        for (let i = 0; i < count; i++) values[i] = positions.get(first + i, source);
+        const at = this.payloads?.[c]?.at;
+        if (at)
+          for (let i = 0; i < count; i++) values[i] = at(first + i) ? first + i : NULL_INTEGER;
+        else for (let i = 0; i < count; i++) values[i] = positions.get(first + i, source);
       }
     },
   };
@@ -510,8 +616,20 @@ export function bindJoinedColumns(
 export function* sealJoinSteps(joined: JoinedColumns): Steps<IntegerBlocks> {
   const { types, length, stats } = joined;
   const data: IntegerBlocks = { blocks: [], length, rowBytes: width(types.length) };
+  // Each distinct source body is sealed once. Aliases keep their own
+  // logical payload charge and refer to the same immutable arena.
+  const owned = new Map<ByteLane, { lane: ByteLane; column: number }>();
+  if (joined.payloads)
+    data.payloads = joined.payloads.map((src, column) => {
+      if (!src) return undefined;
+      if (!owned.has(src)) {
+        const lane: ByteLane = { kind: "bytes", host: src.host, payload: src.payload, blocks: [] };
+        owned.set(src, { lane, column });
+      }
+      return owned.get(src)!.lane;
+    });
   for (const [c, t] of types.entries()) {
-    if (t.kind === "scalar" && t.host) {
+    if (t.kind === "scalar" && t.host && !data.payloads?.[c]) {
       data.hosts ??= [];
       data.hosts[c] = t.host;
     }
@@ -523,8 +641,24 @@ export function* sealJoinSteps(joined: JoinedColumns): Steps<IntegerBlocks> {
     const storage = new Float64Array(n * types.length);
     const block = types.map((_, i) => storage.subarray(i * n, (i + 1) * n));
     joined.gather(block, first, n);
+    for (const [src, { lane, column }] of owned) {
+      const ordinals = block[column]!;
+      const offsets = new Uint32Array(n + 1);
+      const buffers: Uint8Array[] = [];
+      const points = lane.host ? undefined : new Uint32Array(n);
+      for (let i = 0; i < n; i++) {
+        offsets[i + 1] = offsets[i]!;
+        if (ordinals[i] === NULL_INTEGER) continue;
+        const body = src.at!(first + i)!;
+        buffers[i] = body.bytes;
+        offsets[i + 1]! += body.bytes.length;
+        if (points) points[i] = body.points;
+        ordinals[i] = 0;
+      }
+      sealBytes(lane, ordinals, offsets, buffers, points);
+    }
     data.blocks.push(block);
   }
-  joined.release(data.rowBytes * length);
+  joined.release(data.rowBytes * length + payloadBytesOf(data.payloads));
   return data;
 }

@@ -668,6 +668,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     passes on all three cores under both cost ceilings. All 300 multiway
     cases check intermediate and final matches. Scans and joins
     reconstruct zero rows on the measured paths.
+  - [x] Keep [variable-width join payloads](spec/design/layout-classes.md#common-aggregate-consumer)
+    in columns at every step. The [1,558-case join matrix](spec/design/benchmarks.md#join-output-and-aggregate-inputs)
+    passes on all three cores under both cost ceilings. The 798 payload
+    cases exercise built-in and registered text and binary bodies,
+    including a standalone COUNT check for every join shape.
   - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

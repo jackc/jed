@@ -594,6 +594,28 @@ Account separately for probes, prefix outputs and final aggregate
 inputs. An intermediate row reconstructed to evaluate an ON condition
 or a bound still counts as reconstruction.
 
+**Variable-width join payloads.** The equality and lookup capabilities
+of a join key constrain that key. Bind non-key columns independently.
+An integer probe can carry text and arbitrary byte bodies from either
+input, including registered layouts, through every physical prefix.
+Preserve the type, original bytes and validity for each slot. An empty
+body is present. A missing right position makes all its slots NULL.
+Never use an offset, encoded key or hash as the value of a payload.
+
+Borrow an immutable span while its source is live, or transfer it to
+an admitted owner before releasing the source. This applies equally
+to a reused index probe, the next join, an alias and a materialized
+reader. Preserve the [logical payload charges](memory.md#resident-hash-aggregation-and-indexed-join-chains)
+for each retained position. Count validity directly. Bind each grouping
+component by its equality semantics, comparing contents across blocks
+and owners. Keep ordinary arithmetic, filters and typed callbacks in
+the common consumer when a sibling reads variable-width data. Preserve
+deferred reads and validation order. Charge the logical overflow reads
+and decompression of a touched payload even when a lookup finds its
+decoded value in memory. A reader that cannot do this can hand over
+before callbacks begin. A representation change must never replay a
+callback or silently turn a byte sequence into text.
+
 **Independent aggregate inputs.** Resolve each surviving row's group once,
 including when no aggregate accepts it. A whole-table fold uses its
 single accumulator set even on empty input. Within that window each

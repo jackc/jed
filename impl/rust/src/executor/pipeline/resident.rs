@@ -6,8 +6,10 @@ use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
 use crate::layout_gen::LayoutClass;
 use crate::spill_buffer::SpoolReader;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 mod joined;
+pub(super) use joined::Window;
 pub(in crate::executor) use joined::{aggregate_join, project_join};
 
 struct Budget {
@@ -65,6 +67,36 @@ fn width(n: usize) -> i64 {
     MEMORY_ROW + n as i64 * MEMORY_VALUE
 }
 type Cell = Option<i64>;
+
+// Each admitted source owns its immutable bytes. Repeated matches,
+// staged prefixes and reused probes can share the same allocation.
+// Logical admission still includes the length at every position.
+type Body = Option<Rc<[u8]>>;
+
+#[derive(Clone, Copy)]
+enum Payload {
+    Text,
+    Bytes,
+}
+
+impl Payload {
+    fn bind(ty: &ColType) -> Option<Self> {
+        match ty {
+            ColType::Scalar(t) if t.is_text() => Some(Self::Text),
+            ColType::Host(h)
+                if h.class() == LayoutClass::Varbytes
+                    && h.entry.class() == LayoutClass::Varbytes
+                    && h.entry.inline_scalarless().is_none()
+                    && h.entry.stored_valid.is_none()
+                    && h.entry.stored_range.is_none() =>
+            {
+                Some(Self::Bytes)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Input {
     scanned: usize,
@@ -73,6 +105,8 @@ struct Input {
     key_column: Option<usize>,
     keys: Vec<Value>,
     payload: i64,
+    bodies: Vec<Vec<Body>>,
+    sizes: Vec<i64>,
     cols: Vec<Vec<Cell>>,
     n: usize,
 }
@@ -81,7 +115,108 @@ impl Input {
         width(self.cols.len()) * self.n as i64 + self.payload
     }
     fn extra(&self, i: usize) -> i64 {
-        self.keys.get(i).map_or(0, crate::memsize::payload_bytes)
+        if self.payload == 0 {
+            return 0;
+        }
+        self.sizes
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| self.keys.get(i).map_or(0, crate::memsize::payload_bytes))
+    }
+    fn push_body(&mut self, c: usize, body: Body) {
+        if self.bodies.is_empty() {
+            self.bodies.resize_with(self.cols.len(), Vec::new);
+        }
+        // The first successful lookup can follow NULL-extended rows.
+        if self.sizes.len() <= self.n {
+            self.sizes.resize(self.n + 1, 0);
+        }
+        if self.bodies[c].len() < self.n {
+            self.bodies[c].resize(self.n, None);
+        }
+        let size = body.as_ref().map(|v| v.len() as i64);
+        self.sizes[self.n] += size.unwrap_or(0);
+        self.payload += size.unwrap_or(0);
+        self.cols[c].push(size);
+        self.bodies[c].push(body);
+    }
+    fn read_bodies(
+        &mut self,
+        node: &crate::pmap::Node,
+        i: usize,
+        slots: &[(usize, Payload)],
+        keep: bool,
+        mut admit: impl FnMut(i64) -> bool,
+    ) -> Result<bool> {
+        for &(c, kind) in slots {
+            let span = match kind {
+                Payload::Text => node.text_at(i, c).map(|v| v.map(str::as_bytes)),
+                Payload::Bytes => node.bytes_at(i, c, false),
+            };
+            // A compressed or external value uses the ordinary checked
+            // single-column decoder. Resolve every touched slot before a
+            // pushed filter discards it, just as the spool reader does.
+            let resolved;
+            let body = match span {
+                Ok(v) => v,
+                Err(()) => {
+                    resolved = node.col_at_resolved(i, c)?;
+                    match &resolved {
+                        Value::Null => None,
+                        Value::Text(v) => Some(v.as_bytes()),
+                        Value::Bytea(v) => Some(v.as_slice()),
+                        v => match v.host_body() {
+                            Some(body) => Some(body),
+                            None => return Ok(false),
+                        },
+                    }
+                }
+            };
+            if !keep {
+                continue;
+            }
+            if !admit(self.payload + body.map_or(0, |v| v.len() as i64)) {
+                return Ok(false);
+            }
+            self.push_body(c, body.map(Rc::from));
+        }
+        Ok(true)
+    }
+    fn copy_body(&mut self, c: usize, src: &Self, from: usize, i: usize) {
+        // An unmatched probe may not have populated any columns yet.
+        let body = src.bodies.get(from).and_then(|col| col.get(i));
+        self.push_body(c, body.cloned().flatten());
+    }
+    // Compact accepted rows in place, including probe and WHERE rejections.
+    fn retain_at(&mut self, to: usize, from: usize) {
+        if to == from {
+            return;
+        }
+        for column in &mut self.cols {
+            if !column.is_empty() {
+                column[to] = column[from];
+            }
+        }
+        if !self.sizes.is_empty() {
+            self.sizes.swap(to, from);
+            for column in &mut self.bodies {
+                if !column.is_empty() {
+                    column.swap(to, from);
+                }
+            }
+        }
+    }
+    fn truncate(&mut self, n: usize) {
+        for column in &mut self.cols {
+            column.truncate(n);
+        }
+        for column in &mut self.bodies {
+            column.truncate(n);
+        }
+        if !self.sizes.is_empty() {
+            self.payload -= self.sizes.drain(n..).sum::<i64>();
+        }
+        self.n = n;
     }
     fn value(&self, c: usize, i: usize) -> Value {
         if self.key_column == Some(c) {
@@ -119,15 +254,13 @@ fn read(
         return Ok(None);
     }
     let mut data = Input {
-        scanned: 0,
         key_column,
-        keys: vec![],
-        payload: 0,
         cols: vec![vec![]; rel.col_count],
-        n: 0,
+        ..Input::default()
     };
     let row = width(rel.col_count);
     let mut needed = Vec::new();
+    let mut bodies = Vec::new();
     let test = match plan.pushed_local_filter(ri) {
         Some(e) => {
             let Some(p) = IntegerPredicate::bind(e) else {
@@ -171,6 +304,12 @@ fn read(
             }
             continue;
         }
+        if budget.typed
+            && let Some(slot) = Payload::bind(t)
+        {
+            bodies.push((c, slot));
+            continue;
+        }
         let Some(carrier) = integer_slot(t) else {
             return Ok(None);
         };
@@ -194,23 +333,32 @@ fn read(
             m.charge(cost);
             m.guard()?;
             for i in span {
-                if let Some((c, f)) = &test {
+                let keep = if let Some((c, f)) = &test {
                     let ColType::Scalar(t) = store.col_types()[*c] else {
                         failed = true;
                         return Ok(false);
                     };
-                    if !f.passes(node.integer_at(i, *c, t)) {
-                        continue;
-                    }
-                }
+                    f.passes(node.integer_at(i, *c, t))
+                } else {
+                    true
+                };
                 if let Some(c) = key_column {
                     let value = node.col_at_resolved(i, c)?;
                     data.payload += crate::memsize::payload_bytes(&value);
                     data.keys.push(value);
                 }
-                if !budget.phase_with(m, prior, &[data.bytes() + row]) {
+                let fixed = row * (data.n + 1) as i64;
+                if (keep && !budget.phase_with(m, prior, &[data.bytes() + row]))
+                    || (!bodies.is_empty()
+                        && !data.read_bodies(node, i, &bodies, keep, |payload| {
+                            budget.phase_with(m, prior, &[fixed + payload])
+                        })?)
+                {
                     failed = true;
                     return Ok(false);
+                }
+                if !keep {
+                    continue;
                 }
                 for &(c, t) in &needed {
                     data.cols[c].push(node.integer_at(i, c, t))

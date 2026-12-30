@@ -1013,7 +1013,7 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 		if inputs[driver].native != nil && (x.dst.spool != nil || inputs[x.inner].native != nil) {
 			out := own.spool()
 			own.chain.start(0, out)
-			placed := inputs[driver].count * out.native.source.rowBytes()
+			placed := inputs[driver].native.placementBytes(len(out.native.source.types))
 			hold := m.stateCharge()
 			if placed <= int64(out.budget) && hold.tryReserveDirect(placed) {
 				defer hold.releaseAll()

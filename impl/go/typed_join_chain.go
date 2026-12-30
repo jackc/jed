@@ -95,6 +95,11 @@ func (c *typedJoinChain) runEager(inputs []*rowSpool, work []int64, m *costMeter
 	return nil
 }
 
+// Padding adds NULL slots and preserves each driver's actual payload.
+func (r *typedReader) placementBytes(width int) int64 {
+	return r.retained + int64(r.count)*int64(width-len(r.source.types))*memoryValue
+}
+
 // Borrow the driver's columns, admitting the ordinary full-width
 // placement spool before releasing the narrower source. Future slots
 // are NULL even when their relation is physically before the driver.
@@ -104,7 +109,7 @@ func (c *typedJoinChain) place(driver, dst *rowSpool, offset int) bool {
 		return false
 	}
 	prefix := &typedRelation{types: c.types, n: r.source.n}
-	placed := &typedReader{source: prefix, count: r.count, retained: int64(r.count) * prefix.rowBytes()}
+	placed := &typedReader{source: prefix, count: r.count, retained: r.placementBytes(len(c.types))}
 	if !dst.keepTyped(placed) {
 		return false
 	}

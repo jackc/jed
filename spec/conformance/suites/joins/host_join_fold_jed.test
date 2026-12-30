@@ -1,6 +1,6 @@
 # Joined positions supplied to the layouts extension's strict lane.
 # Neither the registered key class nor lane_scale has a PostgreSQL counterpart.
-# requires: host.types, host.class_lanes, host.lane_kernels, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.qualified_column, query.table_alias, query.derived_table, query.cte, query.join_inner, query.join_left, query.hash_join, query.where_eq, query.comparison_order, query.logical_connectives, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.aggregates, query.aggregate_filter, query.group_by, query.group_by_expr, expr.arithmetic, types.i16, types.i32, types.i64, cast.string_literal, null.three_valued, error.overflow_trap, resource.cost_limit, resource.cost_metering, resource.query_memory
+# requires: host.types, host.class_lanes, host.lane_kernels, host.type_codecs, ddl.create_table, ddl.primary_key, ddl.secondary_index, maintenance.analyze, dml.insert_select, query.set_returning, query.index_nested_loop, dml.insert, dml.insert_multi_row, query.select, query.qualified_column, query.table_alias, query.derived_table, query.cte, query.join_inner, query.join_left, query.hash_join, query.where_eq, query.comparison_order, query.logical_connectives, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.aggregates, query.aggregate_filter, query.group_by, query.group_by_expr, expr.arithmetic, types.i16, types.i32, types.i64, types.text, types.bytea, cast.explicit, cast.string_literal, null.three_valued, error.overflow_trap, resource.cost_limit, resource.cost_metering, resource.query_memory
 # load-extension: layouts
 
 statement ok
@@ -144,3 +144,132 @@ FROM probes s JOIN targets d ON d.k=s.k JOIN targets e ON e.id=d.id
 statement error 54P01
 SELECT sum(lane_scale(s.v-d.w+e.w,3)) FILTER (WHERE s.id<3),count(*)
 FROM probes s LEFT JOIN targets d ON d.k=s.k LEFT JOIN targets e ON e.k=d.k
+
+# Both input tuples contain a registered body and a built-in one.
+# Empty bodies are present. The two bytea prefixes split the fanout.
+statement ok
+CREATE TABLE packets(id i32 PRIMARY KEY,k i32,t text,r rawbytes,v i64)
+
+statement ok
+INSERT INTO packets VALUES (1,1,'漢','\x00ff',3),(2,1,'漢','\x00ff',5),
+ (3,2,'','\x',7),(4,3,NULL,NULL,9),(5,NULL,'Z','\xff',11)
+
+statement ok
+CREATE TABLE tags(id i32 PRIMARY KEY,k i32,l label,m bytea,w i64)
+
+statement ok
+INSERT INTO tags VALUES (1,1,'é','\x00ff',2),(2,1,'é','\x00',-2),
+ (3,2,'','\x',1),(4,3,NULL,NULL,3),(5,9,'q','\x11',4)
+
+# max_cost: 5000
+# max_query_memory_bytes: 65536
+query IIIITI rowsort
+SELECT count(s.t),count(s.r),count(d.l),count(d.m),sum(lane_scale(s.v+d.w,3)),count(*)
+FROM packets s LEFT JOIN tags d ON s.k=d.k GROUP BY s.t,s.r,d.l,d.m
+----
+2
+2
+2
+2
+36
+2
+2
+2
+2
+2
+12
+2
+1
+1
+1
+1
+24
+1
+0
+0
+0
+0
+36
+1
+1
+1
+0
+0
+NULL
+1
+
+# Each alias has its own right position. One is missing for the last
+# probe even though the other lookup found a row.
+# work_mem: 1
+# max_cost: 10000
+query TTTTTT rowsort
+WITH p AS MATERIALIZED (SELECT e.m AS z,s.t,d.l,s.r,d.m AS y,s.v,e.w,d.l AS a
+ FROM packets s LEFT JOIN tags d ON d.k=s.k
+ LEFT JOIN tags e ON e.id=s.id WHERE s.id=1 OR s.id=5)
+SELECT t,r,a,y,z,sum(lane_scale(v+w,3)) FROM p GROUP BY t,r,a,y,z
+----
+漢
+\x00ff
+é
+\x00
+\x00ff
+15
+漢
+\x00ff
+é
+\x00ff
+\x00ff
+15
+Z
+\xff
+NULL
+NULL
+\x11
+45
+
+# Force an overflow body on each side and consume both after the
+# source cursors have advanced. Repeated values must share one group.
+statement ok
+INSERT INTO packets VALUES (6,4,repeat('漢',8192),'\xff',1),(7,4,repeat('漢',8192),'\x',3)
+
+statement ok
+INSERT INTO tags VALUES (6,4,repeat('a',8192)::label,'\x00',-2)
+
+# max_cost: 500000
+query IIIT nosort
+WITH p AS MATERIALIZED (SELECT d.l,s.t,s.r,d.m,s.v,d.w FROM packets s JOIN tags d ON d.k=s.k WHERE s.id>5)
+SELECT count(t),count(l),count(r),sum(lane_scale(v+w,3)) FROM p GROUP BY l,t,m
+----
+2
+2
+2
+0
+
+# Fetch a compressed column by secondary index and another by primary
+# key. Both lookups owe the same read work on decoded and packed leaves.
+statement ok
+CREATE TABLE details(id i32 PRIMARY KEY,k i32,h label,t text,w i64)
+
+statement ok
+INSERT INTO details SELECT g,g,CASE WHEN g<5 THEN repeat('a',8192)::label END,
+ CASE WHEN g<5 THEN repeat('漢',8192) END,1::i64 FROM generate_series(1,1024) g
+
+statement ok
+CREATE INDEX by_key ON details(k)
+
+statement ok
+ANALYZE packets
+
+statement ok
+ANALYZE details
+
+# max_cost: 500000
+# cost: 334
+query IIIT nosort
+SELECT count(s.r),count(d.h),count(e.t),sum(lane_scale(s.v+d.w+e.w,3))
+FROM packets s LEFT JOIN details d ON d.k=s.k LEFT JOIN details e ON e.id=d.id
+----
+6
+6
+6
+120

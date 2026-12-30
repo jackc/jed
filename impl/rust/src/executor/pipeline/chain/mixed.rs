@@ -53,6 +53,103 @@ pub(in crate::executor::pipeline) struct Mixed {
 }
 
 impl Mixed {
+    // The same sealed representation serves leaf projections and joins.
+    // Aliases share a physical column and retain separate logical sizes.
+    fn text_lane(texts: &mut Vec<Text>, source: usize) -> Lane {
+        Lane::Text(
+            texts
+                .iter()
+                .position(|t| t.source == source)
+                .unwrap_or_else(|| {
+                    texts.push(Text {
+                        source,
+                        starts: Vec::new(),
+                        data: String::new(),
+                    });
+                    texts.len() - 1
+                }),
+        )
+    }
+
+    fn body_lane(bodies: &mut Vec<Bodies>, column: usize, ty: &HostEntry) -> Lane {
+        Lane::Body(
+            bodies
+                .iter()
+                .position(|b| b.column == column)
+                .unwrap_or_else(|| {
+                    bodies.push(Bodies {
+                        column,
+                        ty: ty.clone(),
+                        starts: Vec::new(),
+                        bytes: Vec::new(),
+                    });
+                    bodies.len() - 1
+                }),
+        )
+    }
+
+    pub(in crate::executor::pipeline) fn joined(
+        types: &[ColType],
+        aliases: &[usize],
+        payload: i64,
+    ) -> Option<Self> {
+        if types
+            .iter()
+            .all(|t| matches!(t, ColType::Scalar(s) if s.is_integer()))
+        {
+            return None;
+        }
+        let mut text = Vec::new();
+        let mut bodies = Vec::new();
+        let lanes = types
+            .iter()
+            .zip(aliases)
+            .map(|(ty, &source)| match ty {
+                ColType::Host(h) if h.is_int() => Lane::Host(h.entry.clone()),
+                ColType::Host(h) => Self::body_lane(&mut bodies, source, &h.entry),
+                ColType::Scalar(t) if t.is_text() => Self::text_lane(&mut text, source),
+                _ => Lane::Integer,
+            })
+            .collect();
+        Some(Self {
+            lanes,
+            bodies,
+            text,
+            payload,
+            decimals: vec![],
+            starts: vec![],
+            slots: vec![None; types.len()],
+            width: 0,
+        })
+    }
+
+    pub(in crate::executor::pipeline) fn append_joined<'a>(
+        &mut self,
+        start: usize,
+        len: usize,
+        body: impl Fn(usize, usize) -> Option<&'a [u8]>,
+    ) {
+        self.starts.push(start);
+        for column in &mut self.bodies {
+            for i in start..start + len {
+                column.starts.push(column.bytes.len());
+                if let Some(v) = body(column.column, i) {
+                    column.bytes.extend_from_slice(v);
+                }
+            }
+        }
+        for column in &mut self.text {
+            for i in start..start + len {
+                column.starts.push(column.data.len());
+                if let Some(v) = body(column.source, i) {
+                    column
+                        .data
+                        .push_str(std::str::from_utf8(v).expect("validated text span"));
+                }
+            }
+        }
+    }
+
     pub(super) fn variable(&self) -> bool {
         !self.bodies.is_empty() || !self.text.is_empty() || !self.decimals.is_empty()
     }
@@ -140,6 +237,7 @@ impl Mixed {
 // admits each output (including aliases), then relinquishes the ones
 // its consumer does not touch. Keep the original column ordinals so a
 // filter, OFFSET or LIMIT can measure precisely its surviving spans.
+#[derive(Default)]
 pub(super) struct ReaderPayload {
     pub sources: Vec<Option<usize>>,
     touched: Vec<usize>,
@@ -156,6 +254,27 @@ pub(super) struct ReaderPayload {
 }
 
 impl ReaderPayload {
+    // A direct join is already filtered. No staged selections remain.
+    pub fn joined(plan: &SelectPlan, sizes: &[i64]) -> Self {
+        let total = sizes.iter().sum();
+        let max_keys = plan.group_keys.iter().filter_map(|&c| sizes.get(c)).sum();
+        let max_winners = plan
+            .agg_specs
+            .iter()
+            .filter_map(|s| match (&s.plan, &s.operand) {
+                (AggPlan::Min | AggPlan::Max, Some(RExpr::Column(c))) => sizes.get(*c),
+                _ => None,
+            })
+            .sum();
+        Self {
+            filtered: total,
+            max_projection: total,
+            max_keys,
+            max_winners,
+            ..Self::default()
+        }
+    }
+
     pub fn bind(m: &Mixed, stage: Option<&SelectPlan>, plan: &SelectPlan) -> Self {
         let mut sources = vec![None; plan.rel_masks[0].len()];
         let touched: Vec<_> = stage.unwrap_or(plan).rel_masks[0]
@@ -297,18 +416,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             distinct.push(!std::mem::replace(&mut gathered[*i], true));
         }
         lanes.push(if let Some(source) = aliases[c] {
-            let index = texts
-                .iter()
-                .position(|t| t.source == source)
-                .unwrap_or_else(|| {
-                    texts.push(Text {
-                        source,
-                        starts: Vec::new(),
-                        data: String::new(),
-                    });
-                    texts.len() - 1
-                });
-            Lane::Text(index)
+            Mixed::text_lane(&mut texts, source)
         } else if let Some(slot) = fixed.columns[c] {
             let index = decimals
                 .iter()
@@ -325,19 +433,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
         } else if let Some(ty) = p.word(c) {
             Lane::Word(ty)
         } else if let Some(input) = p.bytes.iter().find(|b| b.slot == c) {
-            let slot = bodies
-                .iter()
-                .position(|b| b.column == input.column)
-                .unwrap_or_else(|| {
-                    bodies.push(Bodies {
-                        column: input.column,
-                        ty: input.ty.entry.clone(),
-                        starts: Vec::new(),
-                        bytes: Vec::new(),
-                    });
-                    bodies.len() - 1
-                });
-            Lane::Body(slot)
+            Mixed::body_lane(&mut bodies, input.column, &input.ty.entry)
         } else if let ColType::Host(h) = &types[c] {
             Lane::Host(h.entry.clone())
         } else {

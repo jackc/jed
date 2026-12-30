@@ -768,6 +768,15 @@ the next step. For a depth-first chain the live positions can stand
 in for the transient evaluation row below. Do not retain a buffer
 of earlier matches for a streaming depth.
 
+Include the ordinary logical size of each touched variable-width
+payload at these boundaries. Size a hash entry, a candidate and
+an accepted output by the values each actually holds. Repeated matches
+and projected aliases each owe their logical payload even if the body
+is shared. Missing positions and NULLs carry no body. Keep the
+per-position lengths needed for admission and release without rereading
+the underlying table. Preserve existing sizes for deferred values. For a spill,
+retain the original values and their order through the handover.
+
 For a complete blocking join of 3–64 non-lateral base tables, stream the
 physical inner chain if every step uses an index nested loop, all joins
 are INNER or CROSS and every ON and WHERE passes the safe-conjunct gate

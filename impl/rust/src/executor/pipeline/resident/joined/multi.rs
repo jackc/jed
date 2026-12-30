@@ -1,4 +1,4 @@
-//! Physical join prefixes over integer columns. Staged steps keep only
+//! Physical join prefixes over bound columns. Staged steps keep only
 //! touched columns in logical slots. A fully indexed chain keeps one
 //! active position per relation and copies columns only at its leaves.
 use super::*;
@@ -22,6 +22,7 @@ struct Step {
 
 pub(super) struct Joined {
     pub(super) input: Input,
+    pub(super) joined_bytes: i64,
     scans: Vec<Scan>,
     steps: Vec<Step>,
     start: i64,
@@ -168,17 +169,33 @@ impl Edge<'_> {
     }
 }
 
-fn clear(input: &mut Input) {
-    input.n = 0;
-    for col in &mut input.cols {
-        col.clear();
-    }
-}
-
 fn empty(width: usize) -> Input {
     Input {
         cols: vec![vec![]; width],
         ..Input::default()
+    }
+}
+
+// Bind each demanded slot once as its relation enters the prefix. A
+// word copy never visits the reference-counted body columns.
+#[derive(Default)]
+struct Projection {
+    words: Vec<usize>,
+    bodies: Vec<usize>,
+}
+
+impl Projection {
+    fn include(&mut self, plan: &SelectPlan, ri: usize, bodies: &[usize]) {
+        for (i, &used) in plan.rel_masks[ri].iter().enumerate() {
+            if used {
+                let c = plan.rels[ri].offset + i;
+                if bodies.binary_search(&c).is_ok() {
+                    self.bodies.push(c);
+                } else {
+                    self.words.push(c);
+                }
+            }
+        }
     }
 }
 
@@ -187,6 +204,7 @@ pub(super) fn produce(
     env: &EvalEnv,
     m: &mut Meter,
     b: &mut Budget,
+    bodies: &[usize],
 ) -> Result<Option<Joined>> {
     let n = plan.rels.len();
     let physical = plan.phys.relation_order.len() == n && plan.phys.join_steps.len() == n - 1;
@@ -208,6 +226,7 @@ pub(super) fn produce(
     let mut edges = Vec::with_capacity(n - 1);
     let mut joined = Joined {
         start: m.accrued,
+        joined_bytes: 0,
         steps: (1..n).map(|_| Step::default()).collect(),
         scans: (0..n).map(|_| Scan::default()).collect(),
         input: empty(plan.rels.iter().map(|r| r.col_count).sum()),
@@ -266,7 +285,7 @@ pub(super) fn produce(
     }
     let driver = optimize::physical_rel_ordinal(plan, 0);
     if b.bounded && plan.indexed_join_chain() {
-        if !joined.depth_first(plan, &mut edges, &mut sources, total, b, m)? {
+        if !joined.depth_first(plan, &mut edges, &mut sources, total, b, m, bodies)? {
             return Ok(None);
         }
     } else {
@@ -275,6 +294,7 @@ pub(super) fn produce(
         let full = b.bounded || physical;
         let data = std::mem::take(&mut sources[driver]);
         joined.input.n = data.n;
+        joined.input.payload = data.payload;
         let offset = plan.rels[driver].offset;
         let mut bytes = data.bytes();
         if full {
@@ -289,20 +309,23 @@ pub(super) fn produce(
         for (c, col) in data.cols.into_iter().enumerate() {
             joined.input.cols[offset + c] = col;
         }
-        let mut active = vec![];
-        let select = |ri: usize| {
-            plan.rel_masks[ri]
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| **v)
-                .map(move |(i, _)| i + plan.rels[ri].offset)
-        };
-        active.extend(select(driver));
+        joined.input.sizes = data.sizes;
+        if !data.bodies.is_empty() {
+            joined
+                .input
+                .bodies
+                .resize_with(joined.input.cols.len(), Vec::new);
+            for (c, body) in data.bodies.into_iter().enumerate() {
+                joined.input.bodies[offset + c] = body;
+            }
+        }
+        let mut active = Projection::default();
+        active.include(plan, driver, bodies);
         for (pos, edge) in edges.iter_mut().enumerate() {
             let ri = edge.inner;
             let rel = &plan.rels[ri];
             let right = &mut sources[ri];
-            active.extend(select(ri));
+            active.include(plan, ri, bodies);
             let row = if full {
                 width(joined.input.cols.len())
             } else {
@@ -324,7 +347,7 @@ pub(super) fn produce(
             };
             step.matches = next.n;
             step.work = m.accrued - start - if edge.lookup.is_some() { scan.cost } else { 0 };
-            bytes = row * next.n as i64;
+            bytes = row * next.n as i64 + next.payload;
             joined.input = next;
             if b.bounded && edge.lookup.is_none() {
                 total -= right.bytes();
@@ -332,23 +355,18 @@ pub(super) fn produce(
             *right = Input::default();
         }
     }
+    joined.joined_bytes = joined.input.bytes();
     if let Some(f) = filter {
         let input = &mut joined.input;
         let mut kept = 0;
         for i in 0..input.n {
             m.poll()?;
             if passes(&f.conjuncts, m, |c| input.get(c, i))? {
-                if kept != i {
-                    for col in &mut input.cols {
-                        if !col.is_empty() {
-                            col[kept] = col[i];
-                        }
-                    }
-                }
+                input.retain_at(kept, i);
                 kept += 1;
             }
         }
-        input.n = kept;
+        input.truncate(kept);
     }
     Ok(Some(joined))
 }
@@ -357,7 +375,7 @@ pub(super) fn produce(
 // Only active columns need storage. Every logical slot contributes
 // to the width, including slots reserved for later physical inputs.
 struct Stage<'a> {
-    active: &'a [usize],
+    active: &'a Projection,
     offset: usize,
     row: i64,
     prior: i64,
@@ -388,7 +406,11 @@ fn extend(
         for j in 0..right.n {
             if let Some(hash) = edge.hash(right, j, true, &mut frame, m)? {
                 bytes += if b.bounded {
-                    MEMORY_ENTRY + 2 * MEMORY_VALUE + inner_width + frame.len() as i64
+                    MEMORY_ENTRY
+                        + 2 * MEMORY_VALUE
+                        + inner_width
+                        + frame.len() as i64
+                        + right.extra(j)
                 } else {
                     MEMORY_ENTRY + edge.keys.len() as i64 * MEMORY_VALUE
                 };
@@ -408,14 +430,14 @@ fn extend(
         m.checkpoint()?;
         let mut candidates = 0;
         if let Some(lookup) = &mut edge.lookup {
-            clear(right);
+            right.truncate(0);
             let start = m.accrued;
             if !lookup.append(
                 left.get(lookup.key, i),
                 right,
                 m,
                 b,
-                prior + row * next.n as i64,
+                prior + row * next.n as i64 + next.payload,
             )? {
                 return Ok(None);
             }
@@ -437,8 +459,12 @@ fn extend(
                         .all(|&(l, r, _)| left.get(l, i) == right.get(r, j))
                     {
                         if b.bounded {
-                            candidates += inner_width;
-                            if !b.phase_with(m, prior + row * next.n as i64, &[candidates]) {
+                            candidates += inner_width + right.extra(j);
+                            if !b.phase_with(
+                                m,
+                                prior + row * next.n as i64 + next.payload,
+                                &[candidates],
+                            ) {
                                 return Ok(None);
                             }
                         }
@@ -456,11 +482,22 @@ fn extend(
             }
         };
         let mut append = |j: usize, m: &Meter, next: &mut Input| {
-            if !b.phase_with(m, prior + candidates, &[(next.n + 1) as i64 * row]) {
+            let mut bytes = (next.n + 1) as i64 * row;
+            if !active.bodies.is_empty() {
+                bytes += next.payload + left.extra(i) + right.extra(j);
+            }
+            if !b.phase_with(m, prior + candidates, &[bytes]) {
                 return false;
             }
-            for &c in active {
+            for &c in &active.words {
                 next.cols[c].push(at(c, j));
+            }
+            for &c in &active.bodies {
+                if range.contains(&c) {
+                    next.copy_body(c, right, c - offset, j);
+                } else {
+                    next.copy_body(c, left, c, i);
+                }
             }
             next.n += 1;
             true
@@ -491,15 +528,14 @@ impl Joined {
         mut live: i64,
         b: &mut Budget,
         m: &mut Meter,
+        bodies: &[usize],
     ) -> Result<bool> {
         let order = &plan.phys.relation_order;
         let mut slot = vec![];
-        let mut used = vec![];
+        let mut used = Projection::default();
         for (ri, mask) in plan.rel_masks.iter().enumerate() {
-            for (c, &read) in mask.iter().enumerate() {
-                if read {
-                    used.push(slot.len());
-                }
+            used.include(plan, ri, bodies);
+            for c in 0..mask.len() {
                 slot.push((ri, c));
             }
         }
@@ -513,7 +549,7 @@ impl Joined {
                     return Ok(true);
                 }
                 live -= inputs[ri].bytes();
-                clear(&mut inputs[ri]);
+                inputs[ri].truncate(0);
                 depth -= 1;
                 pos[order[depth]] += 1;
                 continue;
@@ -534,11 +570,23 @@ impl Joined {
                 step.matches += 1;
             }
             if depth == edges.len() {
-                if !b.phase_with(m, live, &[self.input.bytes() + row]) {
+                let mut size = self.input.bytes() + row;
+                if !used.bodies.is_empty() {
+                    size += inputs
+                        .iter()
+                        .zip(&pos)
+                        .map(|(r, &i)| r.extra(i))
+                        .sum::<i64>();
+                }
+                if !b.phase_with(m, live, &[size]) {
                     return Ok(false);
                 }
-                for &c in &used {
+                for &c in &used.words {
                     self.input.cols[c].push(at(c));
+                }
+                for &c in &used.bodies {
+                    let (r, i) = slot[c];
+                    self.input.copy_body(c, &inputs[r], i, pos[r]);
                 }
                 self.input.n += 1;
                 pos[ri] += 1;

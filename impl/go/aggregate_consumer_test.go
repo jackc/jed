@@ -90,12 +90,20 @@ func TestAggregateConsumer(t *testing.T) {
 func TestJoinLaneConsumer(t *testing.T) {
 	t.Parallel()
 	calls := &hostCalls{}
-	path, env := filepath.Join(t.TempDir(), "join.jed"), envWith(t, twiceLane(calls, -1))
+	b := NewEnvironmentBuilder()
+	if err := b.RegisterType(NewHostCodecType("blobkey", "test/bytes", "bytea_io")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterFunction(twiceLane(calls, -1)); err != nil {
+		t.Fatal(err)
+	}
+	path, env := filepath.Join(t.TempDir(), "join.jed"), b.Build()
 	createGeoFile(t, path, env,
-		"CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64, b i32, unused text)",
-		"INSERT INTO s SELECT g, nullif(g%64,0), CASE WHEN g%7<>0 THEN (g-42)::i64 END, g%8, 'a' FROM generate_series(1,512) g",
-		"CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64, unused text)",
-		"INSERT INTO d SELECT g, (g-1)%48+1, CASE WHEN g%11<>0 THEN g::i64 END, 'b' FROM generate_series(1,96) g",
+		"CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64, b i32, note text, body blobkey)",
+		"INSERT INTO s SELECT g, nullif(g%64,0), CASE WHEN g%7<>0 THEN (g-42)::i64 END, g%8, CASE WHEN g%4>1 THEN 'é' END,"+
+			"CASE WHEN g%2=0 THEN '\\x'::blobkey ELSE '\\xff00'::blobkey END FROM generate_series(1,512) g",
+		"CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64, note text, body bytea)",
+		"INSERT INTO d SELECT g, (g-1)%48+1, CASE WHEN g%11<>0 THEN g::i64 END, (g%11)::text, CASE WHEN g%5<>0 THEN '\\x00ff'::bytea END FROM generate_series(1,96) g",
 		"ANALYZE s", "ANALYZE d")
 	db := openGeoFile(t, path, env)
 	t.Cleanup(func() { db.Close() })
@@ -120,6 +128,9 @@ func TestJoinLaneConsumer(t *testing.T) {
 		// preserves multiplicity and the callback still sees no NULLs.
 		"SELECT s.b%4,sum(host_twice(s.v+d.w+e.w)) FILTER (WHERE s.v>0),count(e.w),count(*)" + join + " LEFT JOIN d e ON e.id=d.id GROUP BY s.b%4",
 		"WITH p AS MATERIALIZED (SELECT e.w AS z,s.v AS x,d.w AS w,s.b AS y" + join + " LEFT JOIN d e ON e.id=d.id) SELECT y%4,sum(host_twice(x+w+z)) FILTER (WHERE x>0),count(z),count(*) FROM p GROUP BY y%4",
+		// Variable bodies must not force the callback back to one row per call.
+		"SELECT s.note,s.body,sum(host_twice(s.v+d.w)) FILTER (WHERE s.v>0),count(d.body)" + join + " GROUP BY s.note,s.body",
+		"WITH p AS MATERIALIZED (SELECT s.note,s.body,s.v,d.w,e.w AS z,d.body AS raw,e.note AS detail" + join + " LEFT JOIN d e ON e.id=d.id) SELECT note,body,sum(host_twice(v+w+z)) FILTER (WHERE v>0),count(raw),count(detail) FROM p GROUP BY note,body",
 	} {
 		before := len(calls.get())
 		rows, err := s.Query(context.Background(), sql)

@@ -255,6 +255,57 @@ test("joined lane inputs preserve duplicates, independent filters and strict NUL
   }
 });
 
+test("joined lane callbacks share nullable byte keys and repeated payload aliases", () => {
+  const calls: number[] = [];
+  const inputs: bigint[] = [];
+  const b = withLaneTypes();
+  const twice = twiceLane(calls, null);
+  b.registerFunction({
+    ...twice,
+    laneKernel: (ctx, args, out, n) => {
+      inputs.push(...(args[0] as BigInt64Array));
+      twice.laneKernel!(ctx, args, out, n);
+    },
+  });
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 1_000_000n, lifetimeMaxCost: 2_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64, t text)");
+    s.execute("CREATE TABLE d(k i32, w i64, l lvar, m bytea)");
+    s.execute(
+      "INSERT INTO s SELECT g,g%4,g,CASE WHEN g%4=1 THEN '' WHEN g%4=3 THEN '漢' END FROM generate_series(1,512) g",
+    );
+    s.execute("INSERT INTO d VALUES(1,1,'','\\x00ff'),(1,2,'é','\\x'),(3,3,'é',NULL)");
+    const want: bigint[] = [];
+    for (let i = 257; i < 512; i += 4) want.push(BigInt(i + 1), BigInt(i + 2), BigInt(i + 5));
+    const body = "SELECT d.l AS a,s.t,d.m,d.l AS b,s.v,d.w FROM s LEFT JOIN d ON s.k=d.k";
+    for (const mode of ["NOT MATERIALIZED", "MATERIALIZED"]) {
+      inputs.length = calls.length = 0;
+      const sql = `WITH p AS ${mode} (${body})
+        SELECT t,a,m,count(b),count(*),sum(host_twice(v+w)) FILTER (WHERE v>256)
+        FROM p GROUP BY t,a,m`;
+      const rows = s.query(sql, []);
+      assert.deepEqual(
+        [...rows].map((r) => r.map(show)).sort(),
+        [
+          ["", "", "\\x00ff", "128", "128", "49152"],
+          ["", "é", "\\x", "128", "128", "49280"],
+          ["NULL", "NULL", "NULL", "0", "256", "NULL"],
+          ["漢", "é", "NULL", "128", "128", "49664"],
+        ].sort(),
+      );
+      rows.close();
+      assert.equal(rows.stats.paths.find((p) => p.path === "join/typed")?.materializedRows, 0n);
+      assert.equal(rows.stats.paths.find((p) => p.path === "group/typed")?.rows, 640n);
+      assert.ok(largest(calls) > 1);
+      assert.deepEqual(inputs, want);
+    }
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
 test("joined lanes keep exact computed integers and hand off wide input before callbacks", () => {
   const calls: number[] = [];
   const b = Environment.builder();

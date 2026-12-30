@@ -24,12 +24,20 @@ enum BoundSlot {
     Payload(usize),
 }
 
+// Only payload slots need access to the producer. Keep its descriptor
+// once per window, outside the column view passed through the fold.
+#[derive(Clone, Copy)]
+enum PayloadSource<'a> {
+    Leaf(&'a crate::pmap::Node, usize),
+    Owned(&'a chain::Mixed, &'a owned::Block, usize),
+    Joined(resident::Window<'a>),
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct BoundColumns<'a> {
     columns: &'a [&'a [Option<i64>]],
     slots: &'a [Option<BoundSlot>],
-    owned: Option<(&'a chain::Mixed, &'a owned::Block, usize)>,
-    leaf: Option<(&'a crate::pmap::Node, usize)>,
+    payload: Option<&'a PayloadSource<'a>>,
     pub rows: &'a [u8],
     pub types: &'a [ColType],
 }
@@ -46,9 +54,10 @@ impl BoundColumns<'_> {
     pub fn present(self, c: usize, i: usize) -> bool {
         let row = self.rows[i] as usize;
         match self.slots[c] {
-            Some(BoundSlot::Payload(source)) => match self.leaf {
-                Some((node, start)) => !node.col_is_null(start + row, source),
-                None => self.owned.unwrap().1[source][row].is_some(),
+            Some(BoundSlot::Payload(c)) => match *self.payload.unwrap() {
+                PayloadSource::Joined(_) => self.columns[c][row].is_some(),
+                PayloadSource::Leaf(node, start) => !node.col_is_null(start + row, c),
+                PayloadSource::Owned(_, block, _) => block[c][row].is_some(),
             },
             Some(BoundSlot::Word(slot)) => self.columns[slot][row].is_some(),
             None => false,
@@ -56,26 +65,26 @@ impl BoundColumns<'_> {
     }
 
     pub fn decimal(self, c: usize, i: usize) -> Result<Option<Decimal>> {
-        if self.leaf.is_some() {
-            return Ok(match self.value(c, i)? {
-                Value::Decimal(d) => Some(d),
-                _ => None,
-            });
-        }
         let Some(BoundSlot::Payload(source)) = self.slots[c] else {
             unreachable!("bound decimal slot")
         };
-        let (m, _, b) = self.owned.unwrap();
-        Ok(m.decimal(source, b, self.rows[i] as usize))
+        if let PayloadSource::Owned(m, _, b) = *self.payload.unwrap() {
+            return Ok(m.decimal(source, b, self.rows[i] as usize));
+        }
+        Ok(match self.value(c, i)? {
+            Value::Decimal(d) => Some(d),
+            _ => None,
+        })
     }
 
     pub fn value(self, c: usize, i: usize) -> Result<Value> {
         if let Some(BoundSlot::Payload(source)) = self.slots[c] {
-            if let Some((node, start)) = self.leaf {
-                return node.col_at_resolved(start + self.rows[i] as usize, source);
-            }
-            let (m, block, b) = self.owned.unwrap();
-            return Ok(m.value(source, b, self.rows[i] as usize, &block[source]));
+            let row = self.rows[i] as usize;
+            return match *self.payload.unwrap() {
+                PayloadSource::Joined(window) => Ok(window.value(source, row, &self.types[c])),
+                PayloadSource::Leaf(node, start) => node.col_at_resolved(start + row, source),
+                PayloadSource::Owned(m, block, b) => Ok(m.value(source, b, row, &block[source])),
+            };
         }
         Ok(match self.get(c, i) {
             None => Value::Null,

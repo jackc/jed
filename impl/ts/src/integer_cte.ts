@@ -44,9 +44,13 @@ export type FloatLane = {
 // One arena per sealed block. A present slot addresses (block, row)
 // at stride INTEGER_BATCH even when a block ends early. Empty payloads
 // have equal offsets. Only NULL_INTEGER represents a missing value.
-type ByteLane = {
+export type ByteBody = { bytes: Uint8Array; points: number };
+export type ByteLane = {
   kind: "bytes";
   host?: HostTypeEntry;
+  // A joined view addresses immutable input bodies by match position.
+  // Sealing an owned result replaces this view with packed blocks.
+  at?: (ordinal: number) => ByteBody | undefined;
   blocks: { bytes: Uint8Array; offsets: Uint32Array; points?: Uint32Array }[];
   payload: number;
 };
@@ -97,6 +101,10 @@ export function payloadValue(lane: PayloadLane, ordinal: number) {
   if (ordinal === NULL_INTEGER) return nullValue();
   if (lane.kind === "decimal")
     return decimalValue(Decimal.fromCoefficient(coefficientAt(lane, ordinal), lane.scale));
+  if (lane.at) {
+    const { bytes } = lane.at(ordinal)!;
+    return lane.host ? hostValueOf(lane.host, bytes.slice()) : textValue(decoder.decode(bytes));
+  }
   const { bytes, offsets } = lane.blocks[Math.floor(ordinal / INTEGER_BATCH)]!;
   const j = ordinal % INTEGER_BATCH;
   if (!lane.host) return textValue(decoder.decode(bytes.subarray(offsets[j], offsets[j + 1])));

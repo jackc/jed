@@ -64,6 +64,28 @@ end
 nodes[2][6][0] = 191
 check(reason.call, "accepted the wrong intermediate cardinality")
 check(inputs.fetch("join_multi_nullable_whole_plain_direct_sql").matches == 320, "lost NULL extensions")
+
+# A missing position has NULL bodies, never the zero-length bodies of
+# a present match. Check actual bytes separately from presence counts.
+payload = BenchJoinInputs.match(7, [5, 11, nil], :both)
+check(payload.bodies == ["", "\x00".b, "", "\xff".b, "é3", "".b, nil, nil], "payload validity or ordering")
+check(inputs.count { |name, _| name.start_with?("join_payload_") } == 798, "incomplete payload matrix")
+counts = inputs.fetch("join_payload_hash_left_whole_plain_direct_counts")
+check(counts.query["sql"].start_with?("SELECT count(s.t),count(s.r),count(d.l),count(d.m),count(*) FROM"),
+      "count-only control must not depend on another expression")
+owned = inputs.fetch("join_payload_hash_left_whole_filtered_materialized_lane")
+check(owned.checksum == inputs.fetch("join_payload_fetch_left_whole_filtered_inline_sql").checksum,
+      "fetch or CTE changed the expected answer")
+nodes = [[0, 1, 0, 0, "Aggregate", "", [1, 224]], [1, 224, 0, 0, "CTE p", "materialized", [224]],
+         [2, 224, 0, 0, "Hash Join", "", [224, 224]]]
+paths = [["scan/column", 2, 224, 0, -1], ["join/hash", 1, 128, -1, -1], ["join/typed", 1, 224, 0, -1],
+         ["aggregate/typed", 1, 224, 0, -1], ["project/typed", 1, 224, 0, -1]]
+reason = -> { BenchJoinInputs.failure(owned, {owned.pair => nodes}, nodes, paths) }
+check(!reason.call, "complete projected payload")
+paths.last[2] = 223
+check(reason.call, "accepted incomplete payload projection")
+paths.pop
+check(reason.call, "accepted missing payload projection")
 %w[0 -1 0.5 3600001 junk].each { |s| rejected("--time-ms") { BenchRun.time_ms(s) } }
 corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")
 cases = corpus.fetch("bench")

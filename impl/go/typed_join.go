@@ -187,10 +187,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		if types[j].Scalar == scalarNone && types[j].Host == nil && j < len(mask) && !mask[j] {
 			continue
 		}
-		class, ok := typedLayout(&store.colTypes[j])
-		if !ok && leafIntegerLayout(&store.colTypes[j]) {
-			class, ok = typedValueLayout(&store.colTypes[j])
-		}
+		class, ok := typedValueLayout(&store.colTypes[j])
 		if !ok {
 			if !single && p.isAgg && len(p.groupKeys) == 0 && retainedBinary(&store.colTypes[j]) {
 				binary = true
@@ -200,6 +197,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		}
 		if !pushed && (j >= len(mask) || mask[j]) {
 			x := inputs.input(j, class)
+			inputs.batch.columns[x.slot].host = store.colTypes[j].Host
 			if class == layoutDecimal {
 				inputs.batch.columns[x.slot].initDecimal(&store.colTypes[j])
 			}
@@ -362,7 +360,7 @@ func bindHashOutput(p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwne
 	on := p.joinOn(0)
 	var matches *typedMatches
 	if (out.native != nil || out.pairs != nil) && on != nil && len(combinedTypes) <= maxTypedSlots &&
-		!slices.ContainsFunc(combinedTypes, func(t colType) bool { return retainedBinary(&t) }) {
+		!slices.ContainsFunc(combinedTypes, func(t colType) bool { return retainedBinary(&t) && !typedHostSpan(&t) }) {
 		matches = bindMatches(p, env, combinedTypes, step.onIndices)
 	}
 	return matches
@@ -382,7 +380,7 @@ func (db *engine) joinTyped(p *selectPlan, step typedHashStep, env *evalEnv, m *
 	var placed, released int64
 	if !step.prefix {
 		released = probes.retained
-		placed = released + int64(probes.count)*int64(len(right.types))*memoryValue
+		placed = probes.placementBytes(len(left.types) + len(right.types))
 		if placed > budget {
 			return nil, nil
 		}
@@ -761,7 +759,7 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, onIndices []int) 
 			return nil
 		}
 		x.touched[i] = true
-		if t.DecSlot != 0 || t.Scalar.IsText() {
+		if t.DecSlot != 0 || x.input.columns[i].class == layoutVarbytes {
 			x.payload = append(x.payload, i)
 		}
 	}

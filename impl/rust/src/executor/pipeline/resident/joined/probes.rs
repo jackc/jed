@@ -39,6 +39,7 @@ pub(super) fn existence(
     let joined = input.bytes();
     let mut positions = Vec::new();
     let mut hits = 0;
+    let mut retained = 0;
     for i in 0..input.n {
         m.checkpoint()?;
         if anti {
@@ -49,15 +50,8 @@ pub(super) fn existence(
         let found = join.probe_integer(inner, input.get(c, i), env, m)?;
         hits += i64::from(found);
         if found != anti {
-            if b.bounded
-                && !b.phase(
-                    m,
-                    &[
-                        joined,
-                        width(input.cols.len()) * (positions.len() + 1) as i64,
-                    ],
-                )
-            {
+            retained += width(input.cols.len()) + input.extra(i);
+            if b.bounded && !b.phase(m, &[joined, retained]) {
                 return Ok(None);
             }
             positions.push((i, usize::MAX));
@@ -123,9 +117,11 @@ pub(super) struct Lookup<'a> {
     pub(super) key: usize,
     seek: Seek<'a>,
     table: &'a TableStore,
+    mask: &'a [bool],
     index: Option<&'a TableStore>,
     slots: crate::storage::IndexSlots<'a>,
     columns: Vec<(usize, ScalarType)>,
+    bodies: Vec<(usize, Payload)>,
     operands: Option<Vec<access_encode::CoveredInteger<'a>>>,
 }
 
@@ -153,13 +149,21 @@ impl<'a> Lookup<'a> {
         let snapshot = db.relation_snap(rel.db.as_deref(), &rel.table_name);
         let table = snapshot.store(&rel.table_name);
         let mask = &plan.rel_masks[inner];
-        let columns: Vec<_> = table
-            .col_types()
-            .iter()
-            .enumerate()
-            .filter(|(c, _)| mask[*c])
-            .map(|(c, t)| (c, integer_slot(t).expect("bound integer slot")))
-            .collect();
+        let mut columns = Vec::new();
+        let mut bodies = Vec::new();
+        for (c, ty) in table.col_types().iter().enumerate() {
+            if !mask[c] {
+                continue;
+            }
+            if let Some(slot) = Payload::bind(ty) {
+                if cover.is_some() {
+                    return None;
+                }
+                bodies.push((c, slot));
+            } else {
+                columns.push((c, integer_slot(ty)?));
+            }
+        }
         let index = match seek {
             Seek::Secondary(ib) => Some(snapshot.index_store(&ib.name_key)),
             _ => None,
@@ -170,8 +174,10 @@ impl<'a> Lookup<'a> {
             key,
             seek,
             table,
+            mask,
             index,
             columns,
+            bodies,
             slots: table.index_slots(),
             operands,
         })
@@ -200,12 +206,22 @@ impl<'a> Lookup<'a> {
         let operands = &self.operands;
         let inner_width = width(right.cols.len());
         let start = right.n;
+        let initial = right.payload;
         let mut failed = false;
         let mut add = |m: &mut Meter, node: &crate::pmap::Node, at: usize| -> Result<bool> {
+            if !self.bodies.is_empty() {
+                let units = node.record_scan_units(at, table.shape(), table.cap(), self.mask);
+                m.charge_block(units.pages, units.decompress);
+            }
             let candidates = (right.n + 1 - start) as i64 * inner_width;
             // The ordinary PK spool first owns a temporary relation
             // row, then transfers ownership to the spillable input.
-            if !b.phase_with(m, prior, &[candidates]) {
+            if !b.phase_with(m, prior, &[candidates + right.payload - initial])
+                || (!self.bodies.is_empty()
+                    && !right.read_bodies(node, at, &self.bodies, true, |payload| {
+                        b.phase_with(m, prior, &[candidates + payload - initial])
+                    })?)
+            {
                 failed = true;
                 return Ok(false);
             }
@@ -326,9 +342,8 @@ pub(super) fn loops(
     let outer = &pairs.inputs[driver];
     let n = outer.n;
     let row = width(pairs.split + plan.rels[1].col_count);
-    let inner_width = width(rel.col_count);
     let running = if b.bounded {
-        row * n as i64
+        row * n as i64 + outer.payload
     } else {
         outer.bytes()
     };
@@ -341,6 +356,7 @@ pub(super) fn loops(
     for i in 0..n {
         m.checkpoint()?;
         let mut start = 0;
+        let prior_bytes = pairs.inputs[inner].bytes();
         if let Some(lookup) = &mut dynamic {
             let x = pairs.inputs[driver].get(lookup.key - plan.rels[driver].offset, i);
             let before = m.accrued;
@@ -353,7 +369,7 @@ pub(super) fn loops(
         }
         let end = pairs.inputs[inner].n;
         let candidates = if dynamic.is_some() {
-            (end - start) as i64 * inner_width
+            pairs.inputs[inner].bytes() - prior_bytes
         } else {
             static_bytes
         };
@@ -366,17 +382,12 @@ pub(super) fn loops(
             {
                 continue;
             }
-            joined += row;
+            joined += row + pairs.inputs[driver].extra(i) + pairs.inputs[inner].extra(j);
             if !b.phase(m, &[running, candidates, joined]) {
                 return Ok(None);
             }
-            if let Some(lookup) = &dynamic
-                && accepted != j
-            {
-                for &(c, _) in &lookup.columns {
-                    let col = &mut pairs.inputs[inner].cols[c];
-                    col[accepted] = col[j];
-                }
+            if dynamic.is_some() {
+                pairs.inputs[inner].retain_at(accepted, j);
             }
             pairs.positions.push(if dynamic.is_some() {
                 pair(i, accepted)
@@ -385,17 +396,11 @@ pub(super) fn loops(
             });
             accepted += 1;
         }
-        if let Some(lookup) = &dynamic
-            && accepted != end
-        {
-            let right = &mut pairs.inputs[inner];
-            for &(c, _) in &lookup.columns {
-                right.cols[c].truncate(accepted);
-            }
-            right.n = accepted;
+        if dynamic.is_some() && accepted != end {
+            pairs.inputs[inner].truncate(accepted);
         }
         if accepted == start && matches!(edge.kind, JoinKind::Left) {
-            joined += row;
+            joined += row + pairs.inputs[driver].extra(i);
             if !b.phase(m, &[running, candidates, joined]) {
                 return Ok(None);
             }

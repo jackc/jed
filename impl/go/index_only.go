@@ -589,10 +589,63 @@ func (p *selectPlan) aggregateRange() *indexBoundPlan {
 }
 
 type indexColumns struct {
-	spool *rowSpool
-	eager *stateCharge
-	width int64
-	first []batchColumn // reusable first block for successive inner probes
+	spool   *rowSpool
+	eager   *stateCharge
+	width   int64
+	first   []batchColumn // reusable first block for successive inner probes
+	payload []indexPayload
+}
+
+// A fetched probe must know the actual logical width before admitting
+// the hit. Stage only the variable columns. Fixed slots still go straight
+// from the leaf to the block and a covering probe has no payload.
+type indexPayload struct {
+	column int
+	value  Value
+}
+
+func (dst *indexColumns) stagePayload(node *pnode, slot int) (int64, error) {
+	var size int64
+	for j := range dst.payload {
+		p := &dst.payload[j]
+		v, err := node.colAtResolved(slot, p.column)
+		if err != nil {
+			return 0, err
+		}
+		p.value = v
+		size += memPayloadBytes(v)
+	}
+	return size, nil
+}
+
+func (dst *indexColumns) storePayload(cols []batchColumn, at int) {
+	for j := range dst.payload {
+		p := &dst.payload[j]
+		dst.spool.native.source.put(&cols[p.column], at, p.value)
+		p.value = Value{}
+	}
+}
+
+// A rejected admission can already have resolved large bodies. Use
+// those same values for the spill row, including a present empty body.
+func (n *pnode) fetchedRow(slot int, touched []bool, row storedRow, payload []indexPayload) error {
+	for c, want := range touched {
+		if !want {
+			continue
+		}
+		if len(payload) != 0 && payload[0].column == c {
+			row[c] = payload[0].value
+			payload[0].value = Value{}
+			payload = payload[1:]
+			continue
+		}
+		v, err := n.colAtResolved(slot, c)
+		if err != nil {
+			return err
+		}
+		row[c] = v
+	}
+	return nil
 }
 
 func (dst *indexColumns) appendSlot() ([]batchColumn, int) {
@@ -722,10 +775,27 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 			return false, err
 		}
 		read := costs.IndexCover
+		var node *pnode
+		var slot int
+		if parts == nil {
+			rowKey := ib.gatherKey(key, prefix, table.shape.keyLen)
+			var err error
+			node, slot, read, err = lookup.hit(rowKey)
+			if err != nil {
+				return false, err
+			}
+		}
 		var cols []batchColumn
 		var at int
+		var extra int64
+		var staged []indexPayload
 		if dst != nil && dst.spool.native != nil {
-			ok, err := dst.spool.admitTyped(dst.width)
+			var err error
+			extra, err = dst.stagePayload(node, slot)
+			if err != nil {
+				return false, err
+			}
+			ok, err := dst.spool.admitTyped(dst.width + extra)
 			if err != nil {
 				return false, err
 			}
@@ -733,6 +803,7 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 				cols, at = dst.appendSlot()
 			} else {
 				materialized += dst.spool.count // the prefix moved to scratch
+				staged = dst.payload
 			}
 		}
 		if cols == nil && (parts != nil || direct) && scratch == nil {
@@ -750,15 +821,11 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 				return false, newError(DataCorrupted, "invalid covering index entry")
 			}
 		} else {
-			rowKey := ib.gatherKey(key, prefix, table.shape.keyLen)
-			node, slot, charge, err := lookup.hit(rowKey)
-			if err != nil {
-				return false, err
-			}
-			read = charge
+			var err error
 			if cols != nil {
+				dst.storePayload(cols, at)
 				for c, want := range touched {
-					if want {
+					if want && cols[c].class != layoutVarbytes {
 						v := NullValue()
 						if word, ok := node.indexInteger(slot, c); ok {
 							v = IntValue(word)
@@ -769,13 +836,8 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 			} else if direct {
 				// Decode touched bodies straight into a private row. A rejected
 				// row donates its allocation to the next hit of this interval.
-				for c, want := range touched {
-					if want {
-						row[c], err = node.colAtResolved(slot, c)
-						if err != nil {
-							return false, err
-						}
-					}
+				if err := node.fetchedRow(slot, touched, row, staged); err != nil {
+					return false, err
 				}
 			} else {
 				if db.paths != nil {
@@ -795,7 +857,7 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 		}
 		m.Charge(read + costs.StorageRowRead)
 		if dst != nil {
-			if err := dst.eager.reserve(m, dst.width); err != nil {
+			if err := dst.eager.reserve(m, dst.width+extra); err != nil {
 				return false, err
 			}
 			if cols != nil {

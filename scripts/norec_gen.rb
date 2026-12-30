@@ -9487,7 +9487,7 @@ def gen_host_fold(seed)
            types.f32 types.f64 cast.string_literal cast.explicit
            null.three_valued resource.cost_limit resource.query_memory]
   req += %w[query.derived_table query.table_alias query.cte query.order_by_pk_scan query.order_by_keys query.limit query.offset types.i16]
-  req += %w[host.type_codecs types.text ddl.secondary_index maintenance.analyze]
+  req += %w[host.type_codecs types.text types.bytea ddl.secondary_index maintenance.analyze]
   req += %w[query.join_left query.hash_join query.index_nested_loop query.qualified_column
             query.subquery_exists query.subquery_correlated query.correlated_pushdown]
   out = header(seed, req, "host kernels over direct and projected inputs")
@@ -9878,6 +9878,7 @@ def gen_host_fold(seed)
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "IIIIITD", "#{sql} GROUP BY b,s,d ORDER BY b,s,d", expected)
   end
+  host_payload_join(out, packets, rng.dup)
 
   # A selected argument, an unfiltered count and a decimal extremum
   # share a computed key. Move the argument across a CTE boundary.
@@ -9946,6 +9947,44 @@ def gen_host_fold(seed)
     host_join_fold(out, probes, by_key, step)
   end
   out.join("\n") + "\n"
+end
+
+def host_payload_join(out, packets, rng)
+  # Compare four independent payload slots through a fanout and a
+  # permutation. Hex strings partition identically to the decoded bytes.
+  stmt(out, "CREATE TABLE tags(id i32 PRIMARY KEY,k i32,w i64,s text,b bytea)")
+  tags = Array.new(180) do |i|
+    [i, rng.rand(144), rng.rand(-30..30), [nil, "", "a", "aa", "漢"].sample(random: rng),
+     [nil, "", "00", "0000", "00ff", "ff00"].sample(random: rng)]
+  end
+  tags.each_slice(100) do |chunk|
+    tuples = chunk.map do |i, k, w, s, b|
+      "(#{i},#{k},#{w},#{s ? "'#{s}'" : 'NULL'},#{b ? "'\\x#{b}'" : 'NULL'})"
+    end
+    stmt(out, "INSERT INTO tags VALUES #{tuples.join(',')}")
+  end
+  by_key = tags.group_by { |r| r[1] }
+  pairs = packets.flat_map do |id, v, label, raw, *|
+    by_key.fetch(id, [[nil] * 5]).map { |_, _, w, s, b| [label, raw, s, b, v, w] }
+  end
+  expected = pairs.group_by { |r| r.take(4) }.values.flat_map do |group|
+    values = group.filter_map { |r| (r[4] + r[5]) * 3 if r[4].positive? && r[5] }
+    [group.size, *4.times.map { |i| group.count { |r| r[i] } }, values.empty? ? "NULL" : values.sum]
+  end.map(&:to_s)
+  src = "FROM packets p LEFT JOIN tags a ON p.id=a.k"
+  keys = "GROUP BY p.t,p.b,a.s,a.b"
+  counts = "count(p.t),count(p.b),count(a.s),count(a.b)"
+  scaled = "sum(lane_scale(p.v+a.w,3)) FILTER (WHERE p.v>0)"
+  direct = "SELECT count(*),#{counts},#{scaled} #{src} #{keys}"
+  owned = "WITH x AS MATERIALIZED (SELECT a.b AS z,p.v,p.b,a.s,p.t,a.w,p.t AS again #{src}) " \
+          "SELECT count(*),count(again),count(b),count(s),count(z)," \
+          "sum(lane_scale(v+w,3)) FILTER (WHERE v>0) FROM x GROUP BY t,b,s,z"
+  ref = "SELECT count(*)#{ROW_FOLD_FILTER},#{counts},sum(CASE WHEN p.v>0 THEN (p.v+a.w)*3 END) #{src} #{keys}"
+  [direct, owned, ref].each do |sql|
+    out << "# max_cost: 200000" << "# max_query_memory_bytes: 4194304"
+    out << "query IIIIIT rowsort" << sql << "----"
+    out.concat(expected) << ""
+  end
 end
 
 def host_join_fold(out, probes, by_key, step)

@@ -1,13 +1,14 @@
 # frozen_string_literal: true
 
-# Join producers supply the same integer slots to each consumer. The
+# Join producers supply the same logical slots to each consumer. The
 # expected multiset comes from the fixture arithmetic, independent of SQL
 # planning, join strategy, output order and the three implementations.
 module BenchJoinInputs
   module_function
 
   Case = Struct.new(:query, :method, :strategy, :probes, :matches, :fold, :groups, :checksum, :pair,
-                    :owned, :access, :hits, :steps, keyword_init: true)
+                    :projected, :owned, :access, :hits, :steps, keyword_init: true)
+  Match = Struct.new(:bucket, :terms, :bodies)
   FORMS = %w[direct derived inline materialized].freeze
   ORDINARY = %w[inner left residual].freeze
   EXISTENCE = %w[semi anti].freeze
@@ -59,7 +60,7 @@ module BenchJoinInputs
 
   # Enumerate matching fixture IDs in logical order. NULL from an
   # earlier LEFT JOIN can miss again or be bypassed by a star edge.
-  def multi_expected(edges, probes)
+  def multi_expected(edges, probes, payload)
     (1..probes).flat_map do |id|
       k = id % 64
       key_hits = k.between?(1, 48) ? [k, k + 48] : []
@@ -79,12 +80,13 @@ module BenchJoinInputs
           hits.map { |hit| prefix + [hit] }
         end
       end
-      v = (id % 7).zero? ? nil : id - 42
-      ids.map { |row| [id % 8, v, *row.map { |i| i - 7 if i && i % 11 != 0 }] }
+      ids.map { |row| match(id, row, payload) }
     end
   end
 
-  def fixture(source, probes)
+  # The covering index keeps its original key and includes only w.
+  # Its probe side still supplies both kinds of variable-width data.
+  def fixture(source, probes, payload)
     key = source == "host" ? "ord16" : "i32"
     outer = "nullif(g%64,0)"
     inner = "CASE WHEN g<=96 THEN (g-1)%48+1 ELSE g END"
@@ -93,11 +95,17 @@ module BenchJoinInputs
       inner = "('#'||(#{inner})::text)::ord16"
     end
     rows = %w[pk cover fetch].include?(source) ? 4096 : 96
+    if payload
+      driver = ",CASE WHEN g%11=0 THEN NULL WHEN g%7=0 THEN '' ELSE '漢'||(g%3)::text END," \
+               "CASE WHEN g%5=0 THEN NULL WHEN g%13=0 THEN '\\x'::rawbytes WHEN g%2=0 THEN '\\x00ff'::rawbytes ELSE '\\x00'::rawbytes END"
+      target = ",CASE WHEN g%13=0 THEN NULL WHEN g%5=0 THEN ''::label ELSE ('é'||(g%4)::text)::label END," \
+               "CASE WHEN g%7=0 THEN NULL WHEN g%11=0 THEN '\\x'::bytea WHEN g%3=0 THEN '\\xff00'::bytea ELSE '\\xff'::bytea END"
+    end
     setup = [
-      "CREATE TABLE s(id i32 PRIMARY KEY, k #{key}, v i64, b i32)",
-      "INSERT INTO s SELECT g,#{outer},CASE WHEN g%7<>0 THEN (g-42)::i64 END,g%8 FROM generate_series(1,#{probes}) g",
-      "CREATE TABLE d(id i32 PRIMARY KEY, k #{key}, w i64)",
-      "INSERT INTO d SELECT g,#{inner},CASE WHEN g%11<>0 THEN (g-7)::i64 END FROM generate_series(1,#{rows}) g"
+      "CREATE TABLE s(id i32 PRIMARY KEY, k #{key}, v i64, b i32#{', t text, r rawbytes' if payload})",
+      "INSERT INTO s SELECT g,#{outer},CASE WHEN g%7<>0 THEN (g-42)::i64 END,g%8#{driver} FROM generate_series(1,#{probes}) g",
+      "CREATE TABLE d(id i32 PRIMARY KEY, k #{key}, w i64#{', l label, m bytea' if payload})",
+      "INSERT INTO d SELECT g,#{inner},CASE WHEN g%11<>0 THEN (g-7)::i64 END#{target} FROM generate_series(1,#{rows}) g"
     ]
     setup << "CREATE INDEX dest ON d(k,w)" if source == "cover"
     setup << "CREATE INDEX dest ON d(k)" if source == "fetch"
@@ -117,7 +125,7 @@ module BenchJoinInputs
   # Each key 1..48 occurs twice, except for unique primary key probes.
   # Key zero denotes NULL on the outer side. Unrelated rows above 96
   # make indexed access competitive without changing any match.
-  def expected(source, kind, probes)
+  def expected(source, kind, probes, payload = nil)
     (1..probes).flat_map do |id|
       k = id % 64
       v = (id % 7).zero? ? nil : id - 42
@@ -132,29 +140,55 @@ module BenchJoinInputs
                 end
       if EXISTENCE.include?(kind)
         next [] unless matches.empty? == (kind == "anti")
-        next [[id % 8, v, 1]]
+        next [match(id, [], payload)]
       end
       hits = matches.filter_map do |i|
         w = (i % 11).zero? ? nil : i - 7
         if kind == "residual"
           next unless source == "nested" ? w && v && w > v : id != i
         end
-        [id % 8, v, w]
+        match(id, [i], payload)
       end
-      hits << [id % 8, v, nil] if kind != "inner" && hits.empty?
+      hits << match(id, [nil], payload) if kind != "inner" && hits.empty?
       hits
     end
   end
 
+  def match(id, ids, payload)
+    terms = [(id % 7).zero? ? nil : id - 42]
+    terms.concat(ids.empty? ? [1] : ids.map { |i| i - 7 if i && i % 11 != 0 })
+    bodies = []
+    if payload
+      bodies << (id % 7 == 0 ? "" : "漢#{id % 3}" unless id % 11 == 0)
+      bodies << (id % 13 == 0 ? "".b : id.even? ? "\x00\xff".b : "\x00".b unless id % 5 == 0)
+      unless payload == :driver
+        ids.each do |i|
+          bodies << (i % 5 == 0 ? "" : "é#{i % 4}" if i && i % 13 != 0)
+          bodies << (i % 11 == 0 ? "".b : i % 3 == 0 ? "\xff\x00".b : "\xff".b if i && i % 7 != 0)
+        end
+      end
+    end
+    Match.new(id % 8, terms, bodies)
+  end
+
+  def body_keys(slots)
+    slots.size <= 2 ? slots : slots.first(2) + slots.last(2)
+  end
+
   def answer(rows, exists, grouped, filtered)
-    groups = rows.group_by { |b, _, _| grouped ? b % 4 : nil }
+    groups = rows.group_by do |row|
+      next unless grouped
+      row.bodies.empty? ? row.bucket % 4 : body_keys(row.bodies)
+    end
     groups.map do |key, group|
-      values = group.filter_map do |_, *args|
+      values = group.filter_map do |row|
+        args = row.terms
         args.sum * 3 if args.all? && (!filtered || args.first.positive?)
       end
-      fields = grouped ? [key] : []
+      fields = grouped && group.first.bodies.empty? ? [key] : []
       fields << (values.empty? ? "NULL" : values.sum)
-      fields << group.count { |row| row.first < 4 && (exists ? row[1] : row.last) } if filtered
+      fields << group.count { |row| row.bucket < 4 && (exists ? row.terms.first : row.terms.last) } if filtered
+      group.first.bodies.each_index { |i| fields << group.count { |row| row.bodies[i] } }
       fields << group.size
     end
   end
@@ -170,12 +204,14 @@ module BenchJoinInputs
     "%016x" % (total & mask)
   end
 
-  def statement(from, exists, form, grouped, filtered, lane, operands)
+  def statement(from, exists, form, grouped, filtered, side, operands, bodies)
     prefix = ""
     b, v = %w[s.b s.v]
     unless form == "direct"
       aliases = %w[z z1 z2 z3].take(operands.size)
       slots = operands.zip(aliases).map { |expr, name| "#{expr} AS #{name}" }
+      slots.concat(bodies.each_with_index.map { |expr, i| "#{expr} AS body#{i}" }.reverse)
+      bodies = bodies.each_index.map { |i| "body#{i}" }
       slots = (slots + ["s.v AS x", "s.b AS y"]).join(",")
       operands = aliases
       body = "SELECT #{slots} FROM #{from}"
@@ -188,20 +224,28 @@ module BenchJoinInputs
       b, v = %w[y x]
     end
     arg = ([v] + (exists ? ["1"] : operands)).join("+")
-    product = lane ? "lane_scale(#{arg},3)" : "(#{arg})*3"
+    product = side == "lane" ? "lane_scale(#{arg},3)" : "(#{arg})*3"
     condition = filtered ? " FILTER (WHERE #{v}>0)" : ""
-    result = grouped ? ["#{b}%4"] : []
-    result << "(sum(#{product})#{condition})::i64"
+    keys = bodies.empty? ? ["#{b}%4"] : body_keys(bodies)
+    result = grouped && bodies.empty? ? keys.dup : []
+    result << "(sum(#{product})#{condition})::i64" unless side == "counts"
     result << "count(#{exists ? v : operands.last}) FILTER (WHERE #{b}<4)" if filtered
+    bodies.each { |expr| result << "count(#{expr})" }
     result << "count(*)"
-    "#{prefix}SELECT #{result.join(',')} FROM #{from}#{" GROUP BY #{b}%4" if grouped}"
+    "#{prefix}SELECT #{result.join(',')} FROM #{from}#{" GROUP BY #{keys.join(',')}" if grouped}"
   end
 
   def cases
     result = {}
+    [false, true].each { |payload| add_sources(result, payload) }
+    raise "incomplete join matrix" unless result.size == 1558
+    result
+  end
+
+  def add_sources(result, payload)
     SOURCES.each do |source, kinds|
       probes = source == "large" ? 4096 : 128
-      setup = fixture(source, probes)
+      setup = fixture(source, probes, payload)
       strategy = case source
                  when "pk", "cover", "fetch" then "index"
                  when "nested" then "nested"
@@ -216,46 +260,55 @@ module BenchJoinInputs
                  else
                    "Nested Loop"
                  end
-        rows = expected(source, kind, probes)
+        bodies = payload && (source == "cover" || exists ? :driver : :both)
+        rows = expected(source, kind, probes, bodies)
         access = exists ? nil : {"cover" => "scan/covering", "fetch" => "scan/index"}[source]
         hits = access && expected(source, "inner", probes).size
         from = relation(source, kind)
         add_consumers(result, source, kind, setup, from, exists ? [] : ["d.w"], rows, probes,
-                      method: method, strategy: strategy, access: access, hits: hits)
+                      method: method, strategy: strategy, access: access, hits: hits, payload: bodies)
       end
     end
     MULTI.each do |name, (source, edges, strategies, sizes, hits)|
       probes = source == "large" ? 4096 : 128
       steps = strategies.zip(sizes, sizes.drop(1))
-      rows = multi_expected(edges, probes)
+      bodies = payload && (source == "cover" ? :driver : :both)
+      rows = multi_expected(edges, probes, bodies)
       raise "bad #{name} cardinality: #{rows.size}" unless rows.size == sizes.last
       from, operands = multi_relation(edges)
       access = {"cover" => "scan/covering", "fetch" => "scan/index"}[source]
-      add_consumers(result, "multi", name, fixture(source, probes), from, operands, rows, steps.sum { |step| step[1] },
-                    steps: steps, access: access, hits: hits)
+      add_consumers(result, "multi", name, fixture(source, probes, payload), from, operands, rows, steps.sum { |step| step[1] },
+                    steps: steps, access: access, hits: hits, payload: bodies)
     end
-    raise "incomplete join matrix" unless result.size == 760
-    result
   end
 
   def add_consumers(result, source, kind, setup, from, operands, rows, probes,
-                    method: nil, strategy: nil, access: nil, hits: nil, steps: nil)
+                    method: nil, strategy: nil, access: nil, hits: nil, steps: nil, payload:)
     exists = operands.empty?
+    bodies = payload ? %w[s.t s.r] : []
+    if payload == :both
+      operands.each { |w| bodies.push(w.sub(/w$/, "l"), w.sub(/w$/, "m")) }
+    end
     [false, true].repeated_permutation(2) do |grouped, filtered|
       output = answer(rows, exists, grouped, filtered)
       groups = output.size
       digest = checksum(output)
       (filtered ? FORMS : ["direct"]).each do |form|
-        stem = ["join", source, kind, grouped ? "group" : "whole", filtered ? "filtered" : "plain", form].join("_")
-        %w[sql lane].each do |side|
+        stem = [payload ? "join_payload" : "join", source, kind, grouped ? "group" : "whole", filtered ? "filtered" : "plain", form].join("_")
+        sides = %w[sql lane]
+        sides << "counts" if payload && !grouped && !filtered
+        sides.each do |side|
           name = "#{stem}_#{side}"
+          # Drop just the sum to isolate a bare validity reduction.
+          expected = side == "counts" ? checksum(output.map { |row| row.drop(1) }) : digest
           query = {"name" => name, "kind" => "query", "dataset" => "scratch", "seed" => 30,
                    "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
                    "expect_rows_per_iter" => groups, "setup_sql" => setup,
-                   "sql" => statement(from, exists, form, grouped, filtered, side == "lane", operands)}
+                   "sql" => statement(from, exists, form, grouped, filtered, side, operands, bodies)}
           result[name] = Case.new(query: query, method: method, strategy: strategy, probes: probes,
             matches: rows.size, fold: grouped ? "group" : "aggregate", groups: groups,
-            checksum: digest, pair: "#{stem}_sql", owned: form == "materialized",
+            checksum: expected, pair: side == "lane" ? "#{stem}_sql" : name,
+            projected: form != "direct", owned: form == "materialized",
             access: access, hits: hits, steps: steps)
         end
       end
@@ -313,6 +366,7 @@ module BenchJoinInputs
     scans = counts.select { |path, _| path.start_with?("scan/") }
     return "missing input scans" unless test.steps || scans.values.sum(&:first) >= test.probes
     return "rebuilt or unmeasured scan input" unless scans.values.all? { |_, rebuilt| rebuilt.zero? }
+    return "incomplete projection" if test.projected && counts["project/typed"] != [test.matches, 0]
     return "fallback" if counts.keys.any? { |path| path.start_with?("fallback/") }
     counts.each do |path, (rows, rebuilt)|
       next if rows.zero? || !path.start_with?("filter/", "project/")

@@ -2,6 +2,7 @@
 // The caller rewinds a declined attempt before opening any scratch files.
 import { chargeOrderInput, hashJoinWork } from "./key_meter.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
+import type { ColType } from "./catalog.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Meter } from "./cost.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
@@ -22,6 +23,7 @@ import {
 } from "./executor.ts";
 import { orderedPositions } from "./group_output.ts";
 import { layoutInClass } from "./host_type.ts";
+import type { ByteBody } from "./integer_cte.ts";
 import {
   INTEGER_BATCH,
   integerColumn,
@@ -30,14 +32,17 @@ import {
   NULL_INTEGER,
 } from "./integer_pipeline.ts";
 import { payloadBytes } from "./memsize.ts";
-import { colAtNow, compareBytes, unboundedBound } from "./pmap.ts";
+import { TextSlot } from "./pipeline_text.ts";
+import { colAtNow, compareBytes, unboundedBound, type PNode } from "./pmap.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { compareInteger } from "./typed_positions.ts";
+import { ByteGroupSlot } from "./typed_group_keys.ts";
 import {
   isBytesCarrier,
   isDecimal,
   isInteger,
+  isText,
   isVarbytesCarrier,
   typeScalar,
   widthBytes,
@@ -104,11 +109,32 @@ export class Budget {
 }
 export class Input {
   cols: number[][];
+  // A dynamic probe can overwrite its slots as soon as a prefix has
+  // taken its own references. Bodies never point into a page or cursor.
+  bodies: ((ByteBody | undefined)[] | undefined)[] = [];
+  sizes: number[] = [];
   n = 0;
   keys: { value: Value; frame: Uint8Array; payload: number }[] = [];
   payload = 0;
   extra(i: number) {
-    return this.keys[i]?.payload ?? 0;
+    if (!this.payload) return 0;
+    return this.sizes[i] ?? this.keys[i]?.payload ?? 0;
+  }
+  appendBody(c: number, body: ByteBody) {
+    this.bodies[c] ??= [];
+    this.bodies[c]![this.n] = body;
+  }
+  truncate(n = 0, payload = 0) {
+    this.n = n;
+    this.payload = payload;
+    for (const col of this.cols) if (col.length) col.length = n;
+    for (const col of this.bodies) if (col) col.length = n;
+    if (this.sizes.length) this.sizes.length = n;
+  }
+  move(i: number, j: number) {
+    for (const col of this.cols) if (col.length) col[j] = col[i]!;
+    for (const col of this.bodies) if (col) col[j] = col[i];
+    if (this.sizes.length) this.sizes[j] = this.sizes[i]!;
   }
   value(c: number, i: number) {
     if (this.framedKey === c) return this.keys[i]?.value ?? nullValue();
@@ -127,6 +153,44 @@ export class Input {
   }
 }
 type Store = (ri: number) => TableStore;
+
+export function joinBodyColumn(t: ColType) {
+  return (
+    t.kind === "scalar" &&
+    (t.host ? t.host.cls === "varbytes" && !t.host.inline && !t.host.storedValid : isText(t.scalar))
+  );
+}
+
+// Bind the same inline readers for scans, point lookups and fetched
+// index hits. Leave compressed or deferred work to the ordinary reader.
+export function bodyReader(types: ColType[], mask: boolean[]) {
+  const slots = types.flatMap<TextSlot | ByteGroupSlot>((t, c) => {
+    if (!mask[c] || t.kind !== "scalar" || !joinBodyColumn(t)) return [];
+    return t.host ? new ByteGroupSlot(c, t.host, t.hostWidth ?? 0) : new TextSlot(c);
+  });
+  if (!slots.length) return null;
+  return {
+    read(node: PNode, i: number) {
+      let size = 0;
+      for (const slot of slots) {
+        if (!slot.read(node, i)) return -1;
+        if (!slot.missing) size += slot.end - slot.start;
+      }
+      return size;
+    },
+    append(input: Input, size: number) {
+      for (const slot of slots) {
+        if (!slot.missing) {
+          const bytes = new Uint8Array(slot.buf.subarray(slot.start, slot.end));
+          input.appendBody(slot.col, { bytes, points: slot instanceof TextSlot ? slot.points : 0 });
+        }
+        slot.release();
+      }
+      input.sizes[input.n] = size;
+      input.payload += size;
+    },
+  };
+}
 
 export function* read(
   plan: SelectPlan,
@@ -179,6 +243,7 @@ export function* read(
     types = store.columnTypes(),
     inputs = new IntegerInputs(types, null, []);
   const readers: { out: number[]; get: ReturnType<IntegerInputs["column"]> }[] = [];
+  let variable = false;
   for (const [c, t] of types.entries()) {
     if (!mask[c]) continue;
     if (c === framedKey) {
@@ -187,12 +252,20 @@ export function* read(
         return null;
       continue;
     }
+    if (typed && joinBodyColumn(t)) {
+      variable = true;
+      continue;
+    }
     if (!integerColumn(t) || (!typed && t.kind === "scalar" && t.host)) return null;
     readers.push({ out: data.cols[c]!, get: inputs.column(c) });
   }
+  const bodies = variable ? bodyReader(types, mask) : null;
+  const row = width(rel.colCount);
+  if (test && !integerColumn(types[test.lhs.index])) return null;
   const pred = test && inputs.column(test.lhs.index);
   const bound = unboundedBound(),
     u = yield* store.overlapScanUnitsSteps(bound, mask);
+  if (bodies && (u.slabs || u.pages !== store.overlapNodeCount(bound))) return null;
   m.charge(
     COSTS.pageRead * BigInt(u.pages) +
       COSTS.valueDecompress * BigInt(u.slabs) +
@@ -208,6 +281,11 @@ export function* read(
       m.charge(cost);
       m.guard();
       for (let i = first; i < end; i++) {
+        const size = bodies?.read(node, i) ?? 0;
+        if (size < 0) {
+          failed = true;
+          return false;
+        }
         if (test && pred) {
           const v = pred(node, i);
           if (Number.isNaN(v)) {
@@ -233,11 +311,12 @@ export function* read(
           data.keys.push({ value: v, payload, frame });
           data.payload += payload;
         }
-        data.n++;
-        if (!b.phase(prior, data.bytes)) {
+        if (!b.phase(prior, (data.n + 1) * row + data.payload + size)) {
           failed = true;
           return false;
         }
+        bodies?.append(data, size);
+        data.n++;
         for (const r of readers) {
           const v = r.get(node, i);
           if (Number.isNaN(v)) {
@@ -581,7 +660,7 @@ export function* hashPositions(
     const k = encoded(build, i, build.get(buildKey, i), COSTS.hashBuild);
     if (!k) continue;
     bytes += b.work
-      ? MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + (framed ? build.extra(i) : 0) + k.length
+      ? MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + build.extra(i) + k.length
       : MEMORY_ENTRY + MEMORY_VALUE;
     if (!b.phase(running, b.work ? build.bytes : 0, bytes)) return null;
     const h = hashJoinFnv1a(k),
@@ -597,6 +676,9 @@ export function* hashPositions(
   }
   function get(i: number, c: number) {
     return c < split ? a!.get(c, left[i]!) : z!.get(c - split, right[i]!);
+  }
+  function body(i: number, c: number) {
+    return c < split ? a!.bodies[c]?.[left[i]!] : z!.bodies[c - split]?.[right[i]!];
   }
   function fill(out: Row, l: number, r: number) {
     for (let c = 0; c < w; c++) out[c] = c < split ? a!.value(c, l) : z!.value(c - split, r);
@@ -619,7 +701,7 @@ export function* hashPositions(
         m.guard();
         const work = framed ? Math.min(k.length, build.keys[j]!.frame.length) : k.length;
         m.charge(COSTS.hashProbe * hashJoinWork(work));
-        if (b.work && equal(j, k, x)) candidates += framed ? buildRow + build.extra(j) : buildRow;
+        if (b.work && equal(j, k, x)) candidates += buildRow + build.extra(j);
       }
       if (!b.phase(running, bytes, candidates, joined)) return null;
       for (const j of bucket) {
@@ -638,13 +720,13 @@ export function* hashPositions(
           );
           m.guard();
         } else if (on && !on(driver ? j : i, driver ? i : j)) continue;
-        joined += framed ? row + probe.extra(i) + build.extra(j) : row;
+        joined += row + probe.extra(i) + build.extra(j);
         if (!b.phase(running, bytes, candidates, joined)) return null;
         push(i, j);
       }
     }
     if (edge.kind === "left" && before === left.length) {
-      joined += framed ? row + probe.extra(i) : row;
+      joined += row + probe.extra(i);
       if (!b.phase(running, bytes, joined)) return null;
       push(i, -1);
     }
@@ -666,9 +748,9 @@ export function* hashPositions(
   }
   b.filtered = m.accrued;
   b.filteredRows = n;
-  const filtered = framed ? joined : row * n;
+  const filtered = filter ? row * n : joined;
   if (b.work && !b.phase(joined, filtered)) return null;
-  return { n, filtered, get, fill, left, right };
+  return { n, filtered, get, body, fill, left, right };
 }
 
 // Consume positions without constructing joined rows. Keep the hot fold

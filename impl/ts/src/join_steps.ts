@@ -21,6 +21,7 @@ import { typeScalar, widthBytes } from "./types.ts";
 
 export type IndexProbe = {
   from: number;
+  variable: boolean;
   access: string;
   seek(x: number, hits: Input, running: number, joined: number): Steps<boolean>;
 };
@@ -129,7 +130,7 @@ function* buildHash(
     if (shouldCooperate()) yield COOPERATE;
     const k = key(j, true);
     if (k === null) continue;
-    bytes += entry;
+    bytes += entry + (stats.work ? right.extra(j) : 0);
     if (!stats.phase(running, bytes)) return null;
     const bucket = buckets.get(k);
     if (bucket) bucket.push(j);
@@ -178,12 +179,15 @@ function* indexedPositions(
   const order = plan.phys.relationOrder;
   const driver = order[0]!;
   const last = order.length - 1;
+  const variable = order.filter((r) => inputs[r]!.payload || probes[r]?.variable);
   const at = plan.rels.map(() => -1);
   const slots = plan.relMasks.flatMap((mask, r) =>
     mask.map((used, c) => (used ? () => inputs[r]!.get(c, at[r]!) : undefined)),
   );
   const output = new Input(slots.length);
-  const columns = slots.flatMap((read, c) => (read ? [{ read, out: output.cols[c]! }] : []));
+  const columns = plan.relMasks.flatMap((mask, r) =>
+    mask.flatMap((used, c) => (used ? [{ r, c, target: plan.rels[r]!.offset + c }] : [])),
+  );
   const tests = [];
   for (const edge of plan.phys.joinSteps) {
     const on = bindOn(plan, edge.onIndices, (c) => slots[c]!, stats);
@@ -202,8 +206,7 @@ function* indexedPositions(
     if (at[r]! >= active.n) {
       stats.prior -= active.bytes;
       at[r] = -1;
-      active.n = 0;
-      for (const col of active.cols) col.length = 0;
+      active.truncate();
       depth--;
       continue;
     }
@@ -216,8 +219,12 @@ function* indexedPositions(
       step.rows++;
     }
     if (depth === last) {
-      if (!stats.phase((output.n + 1) * row)) return null;
-      for (const col of columns) col.out.push(col.read());
+      let size = 0;
+      for (const r of variable) size += inputs[r]!.sizes[at[r]!]!;
+      if (!stats.phase(output.bytes + row + size)) return null;
+      for (const { r, c, target } of columns) copySlot(output, target, inputs[r]!, c, at[r]!);
+      if (size) output.sizes[output.n] = size;
+      output.payload += size;
       output.n++;
       continue;
     }
@@ -226,7 +233,7 @@ function* indexedPositions(
     const probe = probes[inner]!;
     const value = slots[probe.from]!();
     const hits = inputs[inner]!;
-    if (!(yield* probeSteps(stats, inner, probe, value, hits, 0, output.n * row))) return null;
+    if (!(yield* probeSteps(stats, inner, probe, value, hits, 0, output.bytes))) return null;
     stats.prior += hits.bytes;
   }
   let through = stats.scans[driver]!;
@@ -235,6 +242,16 @@ function* indexedPositions(
     step.cost = through;
   }
   return output;
+}
+
+// A position copies only its carrier or the reference to its immutable
+// body. A missing position never inherits an earlier probe's bytes.
+function copySlot(out: Input, target: number, src: Input, c: number, row: number) {
+  const col = src.bodies[c];
+  if (col) {
+    const body = col[row];
+    if (body) out.appendBody(target, body);
+  } else out.cols[target]![out.n] = src.get(c, row);
 }
 
 function* stagedPositions(
@@ -256,19 +273,25 @@ function* stagedPositions(
   const full = bound || plan.phys.joinSteps.length === n - 1;
   let current = new Input(count);
   current.n = base.n;
+  current.payload = base.payload;
+  current.sizes = base.sizes;
   const prefix: number[] = [];
   const extend = (r: number) =>
     plan.relMasks[r]!.flatMap((used, c) => (used ? [plan.rels[r]!.offset + c] : []));
   for (const c of extend(driver)) {
-    current.cols[c] = base.cols[c - plan.rels[driver]!.offset]!;
+    const slot = c - plan.rels[driver]!.offset;
+    current.cols[c] = base.cols[slot]!;
+    if (base.bodies[slot]) current.bodies[c] = base.bodies[slot];
     prefix.push(c);
   }
-  let running = full ? width(count) * current.n : base.bytes;
+  let running = full ? current.bytes : base.bytes;
   if (full && !stats.phase(running)) return null;
   if (bound || !full) stats.prior -= base.bytes;
   // Drop the owner's references. The initial prefix now holds the
   // borrowed columns until the first step consumes them.
   base.cols = [];
+  base.bodies = [];
+  base.sizes = [];
   let through = stats.scans[driver]!;
   for (let p = 0; p < n - 1; p++) {
     const step = stats.steps[p]!;
@@ -302,9 +325,13 @@ function* stagedPositions(
     const buildRow = width(rel.colCount);
     const retained = table?.bytes ?? 0;
     function emit(i: number, j: number, candidates: number) {
-      if (!stats.phase(running, retained, candidates, (next.n + 1) * row)) return false;
-      for (const c of prefix) next.cols[c]!.push(current.get(c, i));
-      for (const c of right) next.cols[c]!.push(inner.get(c - rel.offset, j));
+      const size = current.extra(i) + inner.extra(j);
+      if (!stats.phase(running, retained, candidates, (next.n + 1) * row + next.payload + size))
+        return false;
+      for (const c of prefix) copySlot(next, c, current, c, i);
+      for (const c of right) copySlot(next, c, inner, c - rel.offset, j);
+      if (size) next.sizes[next.n] = size;
+      next.payload += size;
       next.n++;
       return true;
     }
@@ -321,13 +348,23 @@ function* stagedPositions(
             if (shouldCooperate()) yield COOPERATE;
             m.guard();
             m.charge(table.verify);
-            if (bound && table.equal(i, j)) candidates += buildRow;
+            if (bound && table.equal(i, j)) candidates += buildRow + inner.extra(j);
           }
-          if (!stats.phase(running, retained, candidates, next.n * row)) return null;
+          if (!stats.phase(running, retained, candidates, next.n * row + next.payload)) return null;
         }
       } else if (probe) {
         const value = current.get(probe.from, i);
-        if (!(yield* probeSteps(stats, ordinal, probe, value, inner, running, next.n * row)))
+        if (
+          !(yield* probeSteps(
+            stats,
+            ordinal,
+            probe,
+            value,
+            inner,
+            running,
+            next.n * row + next.payload,
+          ))
+        )
           return null;
         candidates = inner.bytes;
       }
@@ -344,16 +381,15 @@ function* stagedPositions(
         if (on(i, j) && !emit(i, j, candidates)) return null;
       }
       if (outer && next.n === before && !emit(i, -1, candidates)) return null;
-      if (probe) {
-        inner.n = 0;
-        for (const c of right) inner.cols[c - rel.offset]!.length = 0;
-      }
+      if (probe) inner.truncate();
     }
     if (bound && !table) stats.prior -= inner.bytes;
     inner.cols = [];
+    inner.bodies = [];
+    inner.sizes = [];
     prefix.push(...right);
     current = next;
-    running = current.n * row;
+    running = current.n * row + current.payload;
     through += m.accrued - start;
     step.cost = through;
     step.rows = current.n;
@@ -396,5 +432,10 @@ export function* prefixPositions(
       ? yield* indexedPositions(plan, stats, inputs, probes)
       : yield* stagedPositions(plan, stats, inputs, probes);
   if (!out || (stats.work && !stats.phase(out.bytes, out.bytes))) return null;
-  return { n: out.n, get: (i: number, c: number) => out.get(c, i) };
+  return {
+    n: out.n,
+    filtered: out.bytes,
+    get: (i: number, c: number) => out.get(c, i),
+    body: (i: number, c: number) => out.bodies[c]?.[i],
+  };
 }

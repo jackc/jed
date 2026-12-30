@@ -39465,15 +39465,7 @@ export class Engine {
       this.vectorizedAggEligible(plan)
     )
       return null;
-    // Leave dedicated dimension reductions and complete ungrouped
-    // reductions on their existing physical shortcuts.
-    if (
-      !child &&
-      (this.groupProbes(plan) ||
-        (plan.phys.hashJoin && !plan.groupKeys.length &&
-          plan.aggSpecs.every((s) => !s.filter && (!s.operand || s.operand.kind === "column"))))
-    )
-      return null;
+    if (!child && this.groupProbes(plan)) return null;
     const work = this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
     const sourceWork = child
       ? this.boundedBlockingEligible(child)
@@ -39496,6 +39488,11 @@ export class Engine {
         meter,
       );
       if (!joined) return null;
+      // The dedicated ungrouped hash reduction reads integer slots.
+      // A bare COUNT over a payload still needs the joined validity view.
+      if (!child && !joined.payloads && plan.phys.hashJoin && !plan.groupKeys.length &&
+          plan.aggSpecs.every((s) => !s.filter && (!s.operand || s.operand.kind === "column")))
+        return null;
       let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
       if (work)
         entry += packedStateBytes(

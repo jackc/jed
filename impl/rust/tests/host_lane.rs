@@ -232,18 +232,48 @@ fn joined_lane_inputs() {
     .session(SessionOptions {
         max_cost: crate::Limit::At(1_000_000),
         lifetime_max_cost: crate::Limit::At(2_000_000),
+        capture_paths: true,
         ..Default::default()
     })
     .unwrap();
     for sql in [
-        "CREATE TABLE a(id i32 PRIMARY KEY, k i32, v i64)",
-        "CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64)",
-        "INSERT INTO a SELECT g, nullif(g%8,0), CASE WHEN g%7<>0 THEN (250-g)::i64 END FROM generate_series(1,512) g",
-        "INSERT INTO d SELECT g, (g-1)%5+1, CASE WHEN g%3<>0 THEN g::i64 END FROM generate_series(1,10) g",
+        "CREATE TABLE a(id i32 PRIMARY KEY, k i32, v i64, t text)",
+        "CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64, m bytea)",
+        "INSERT INTO a SELECT g, nullif(g%8,0), CASE WHEN g%7<>0 THEN (250-g)::i64 END,
+            CASE WHEN g%7=0 THEN '' WHEN g%3=0 THEN 'é' END FROM generate_series(1,512) g",
+        "INSERT INTO d SELECT g, (g-1)%5+1, CASE WHEN g%3<>0 THEN g::i64 END,
+            CASE WHEN g%2=0 THEN '\\x00ff'::bytea ELSE '\\x'::bytea END FROM generate_series(1,10) g",
         "ANALYZE a",
         "ANALYZE d",
     ] {
         s.execute(sql, &[]).unwrap();
+    }
+    // Plain reductions also consume validity, even without a computed
+    // operand to route them through the common consumer.
+    {
+        let mut cursor = s
+            .query(
+                "SELECT count(a.t), count(d.m) FROM a LEFT JOIN d ON d.k=a.k",
+                &[],
+            )
+            .unwrap();
+        let rows = cursor.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let text = (1..=512)
+            .filter(|i| i % 7 == 0 || i % 3 == 0)
+            .map(|i| if (1..=5).contains(&(i % 8)) { 2 } else { 1 })
+            .sum();
+        assert_eq!(rows, [vec![Value::Int(text), Value::Int(640)]]);
+        for path in ["join/typed", "aggregate/typed"] {
+            assert!(
+                cursor
+                    .stats()
+                    .paths
+                    .iter()
+                    .any(|p| p.path == path && p.materialized_rows == Some(0)),
+                "{path}: {:?}",
+                cursor.stats().paths
+            );
+        }
     }
     let expected = (1..250)
         .filter(|i| i % 7 != 0)
@@ -303,6 +333,34 @@ fn joined_lane_inputs() {
     assert_eq!(rows_of(&mut s, &sql).len(), 1);
     assert_eq!(calls.lock().unwrap().iter().sum::<usize>(), expected);
     assert!(largest(&calls) > 1);
+
+    // A variable-width grouping key, including an alias of the same
+    // source, must keep the same selected calls in bounded batches.
+    let alias =
+        format!("SELECT e.m AS k, a.t AS t, d.w AS z, a.v AS x, e.w AS r, e.m AS v FROM {source}");
+    let fold = "SELECT t, k, count(v), sum(host_twice(x+z+r)) FILTER (WHERE x>0) FROM";
+    let mut reference = None;
+    for sql in [
+        format!(
+            "SELECT a.t, e.m, count(e.m), sum(host_twice(a.v+d.w+e.w)) FILTER (WHERE a.v>0) FROM {source} GROUP BY a.t,e.m"
+        ),
+        format!("{fold} ({alias}) p GROUP BY t,k"),
+        format!("WITH p AS MATERIALIZED ({alias}) {fold} p GROUP BY t,k"),
+    ] {
+        calls.lock().unwrap().clear();
+        let rows = rows_of(&mut s, &sql);
+        assert_eq!(
+            &rows,
+            reference.get_or_insert_with(|| rows.clone()),
+            "{sql}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().iter().sum::<usize>(),
+            expected,
+            "{sql}"
+        );
+        assert!(largest(&calls) > 1, "{sql}");
+    }
 }
 
 /// Statements with `host_twice` at the in-hand sites (the buffered projection, aggregate operands,

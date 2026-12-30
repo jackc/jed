@@ -2,7 +2,6 @@
 //! once, then gather only the requested columns in bounded windows. The
 //! consumer may accumulate directly or seal the projection for a CTE.
 use super::*;
-use std::rc::Rc;
 
 mod multi;
 mod probes;
@@ -15,6 +14,8 @@ struct Slots {
     types: Vec<ColType>,
     slots: Vec<Option<BoundSlot>>,
     sources: Vec<usize>,
+    // Logical source ordinals, before aliases or physical reordering.
+    bodies: Vec<usize>,
 }
 
 impl Slots {
@@ -38,19 +39,52 @@ impl Slots {
             return None;
         }
         let mut input = Vec::new();
+        let mut bodies = Vec::new();
         for (i, r) in source.rels.iter().enumerate() {
             let store = db.store_scoped(r.db.as_deref(), &r.table_name);
             for (c, ty) in store.col_types().iter().enumerate() {
                 if source.rel_masks[i][c] {
-                    integer_slot(ty)?;
+                    if Payload::bind(ty).is_some() {
+                        bodies.push(input.len());
+                    } else {
+                        integer_slot(ty)?;
+                    }
                 }
                 input.push(ty.clone());
             }
         }
+        // ON and WHERE still consume integer operands. A payload length
+        // must never leak into a comparison or a probe key.
+        if !bodies.is_empty() && source.rels.len() > 1 {
+            let mut tests = vec![false; input.len()];
+            for f in source
+                .join_ons()
+                .iter()
+                .flatten()
+                .chain(source.post_join_filter().iter())
+            {
+                for expr in &f.conjuncts {
+                    collect_touched(expr, 0, &mut tests);
+                }
+            }
+            for (c, &needed) in tests.iter().enumerate() {
+                if needed {
+                    integer_slot(&input[c])?;
+                }
+            }
+        }
+        let bind = |c: usize, slot| {
+            if Payload::bind(&input[c]).is_some() {
+                BoundSlot::Payload(slot)
+            } else {
+                BoundSlot::Word(slot)
+            }
+        };
         let mut output = Self {
             types: Vec::new(),
             slots: Vec::new(),
             sources: Vec::new(),
+            bodies,
         };
         if source.is_agg {
             let mut used = vec![false; input.len()];
@@ -70,7 +104,7 @@ impl Slots {
             for (c, needed) in used.into_iter().enumerate() {
                 output.slots.push(needed.then(|| {
                     output.sources.push(c);
-                    BoundSlot::Word(output.sources.len() - 1)
+                    bind(c, output.sources.len() - 1)
                 }));
             }
             output.types = input;
@@ -92,11 +126,34 @@ impl Slots {
                         output.sources.push(c);
                         output.sources.len() - 1
                     });
-                output.slots.push(Some(BoundSlot::Word(slot)));
+                output.slots.push(Some(bind(c, slot)));
                 output.types.push(input[c].clone());
             }
         }
         (output.sources.len() <= COLUMNS).then_some(output)
+    }
+
+    // Count a projected alias each time it occurs. Logical widths always
+    // include the full row, even when a downstream reader elides a slot.
+    fn payload(&self, src: &Source, m: &mut Meter) -> Result<Vec<i64>> {
+        if self.bodies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sizes = vec![0; self.types.len()];
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(BoundSlot::Payload(s)) = slot else {
+                continue;
+            };
+            let c = self.sources[*s];
+            for start in (0..src.len()).step_by(INTEGER_BATCH) {
+                m.poll()?;
+                for row in start..src.len().min(start + INTEGER_BATCH) {
+                    let (input, col, at) = src.position(c, row);
+                    sizes[i] += input.get(col, at).unwrap_or(0);
+                }
+            }
+        }
+        Ok(sizes)
     }
 
     fn fill(&self, source: &Source, start: usize, len: usize, columns: &mut [Cell]) {
@@ -130,10 +187,54 @@ enum Source {
     Multi(multi::Joined),
 }
 impl Source {
+    fn position(&self, c: usize, row: usize) -> (&Input, usize, usize) {
+        match self {
+            Self::Multi(src) => (&src.input, c, row),
+            Self::Pairs(src) => {
+                let p = &src.pairs;
+                let (i, j) = p.positions[row];
+                if c < p.split {
+                    (&p.inputs[0], c, i)
+                } else {
+                    (&p.inputs[1], c - p.split, j)
+                }
+            }
+        }
+    }
+
+    fn body(&self, c: usize, row: usize) -> Option<&[u8]> {
+        let (input, col, at) = self.position(c, row);
+        input.bodies.get(col)?.get(at)?.as_deref()
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Pairs(src) => src.pairs.positions.len(),
             Self::Multi(src) => src.input.n,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::executor::pipeline) struct Window<'a> {
+    source: &'a Source,
+    columns: &'a [usize],
+    start: usize,
+}
+
+impl Window<'_> {
+    pub(in crate::executor::pipeline) fn value(
+        self,
+        slot: usize,
+        row: usize,
+        ty: &ColType,
+    ) -> Value {
+        let Some(body) = self.source.body(self.columns[slot], self.start + row) else {
+            return Value::Null;
+        };
+        match ty {
+            ColType::Host(h) => crate::host_type::host_value_of(&h.entry, body.to_vec()),
+            _ => Value::Text(String::from_utf8(body.to_vec()).expect("validated text span")),
         }
     }
 }
@@ -143,6 +244,7 @@ struct Output {
     joined_rows: usize,
     filter_cost: i64,
     held: i64,
+    sizes: Vec<i64>,
 }
 
 impl Output {
@@ -220,7 +322,12 @@ impl Output {
     }
 }
 
-fn produce(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter) -> Result<Option<Output>> {
+fn produce(
+    plan: &SelectPlan,
+    slots: &Slots,
+    env: &EvalEnv,
+    m: &mut Meter,
+) -> Result<Option<Output>> {
     let bounded = env.exec.blocking_spill_eligible(plan);
     let mut b = Budget {
         work: if bounded {
@@ -233,11 +340,11 @@ fn produce(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter) -> Result<Option<Out
         held: 0,
     };
     let (src, joined, joined_rows) = if plan.rels.len() >= 3 {
-        let Some(src) = multi::produce(plan, env, m, &mut b)? else {
+        let Some(src) = multi::produce(plan, env, m, &mut b, &slots.bodies)? else {
             return Ok(None);
         };
         let rows = src.joined_rows();
-        let bytes = width(src.input.cols.len()) * rows as i64;
+        let bytes = src.joined_bytes;
         (Source::Multi(src), bytes, rows)
     } else {
         let Some(mut src) = (if plan.rels.len() == 1 {
@@ -264,16 +371,33 @@ fn produce(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter) -> Result<Option<Out
     };
     let filter_cost = m.accrued;
     let n = src.len() as i64;
-    let kept = n * width(plan.rels.iter().map(|r| r.col_count).sum());
+    let kept = match &src {
+        Source::Multi(src) => src.input.bytes(),
+        Source::Pairs(_) if joined_rows == src.len() => joined,
+        Source::Pairs(p) => {
+            let mut size = n * width(plan.rels.iter().map(|r| r.col_count).sum());
+            let [left, right] = &p.pairs.inputs;
+            if left.payload != 0 || right.payload != 0 {
+                for batch in p.pairs.positions.chunks(INTEGER_BATCH) {
+                    m.poll()?;
+                    for &(i, j) in batch {
+                        size += left.extra(i) + right.extra(j);
+                    }
+                }
+            }
+            size
+        }
+    };
     if bounded && !b.phase(m, &[joined, kept]) {
         return Ok(None);
     }
+    let sizes = slots.payload(&src, m)?;
     let held = if plan.is_agg {
         kept
     } else {
         // The nested query's fully projected result overlaps its input.
         // A collector owns this output, outside the spillable spools.
-        let projected = n * width(plan.projections.len());
+        let projected = n * width(plan.projections.len()) + sizes.iter().sum::<i64>();
         if b.held < kept + projected {
             if !m.query.try_reserve(kept + projected - b.held) {
                 return Ok(None);
@@ -292,6 +416,7 @@ fn produce(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter) -> Result<Option<Out
         joined_rows,
         filter_cost,
         held,
+        sizes,
     }))
 }
 
@@ -339,20 +464,22 @@ pub(in crate::executor) fn aggregate_join(
     {
         return Ok(None);
     }
-    // Preserve direct reductions and streaming grouped PK probes.
+    let Some(slots) = Slots::bind(source, env.exec) else {
+        return Ok(None);
+    };
+    // Preserve direct integer reductions and streaming grouped PK probes.
+    // A plain COUNT of a payload needs this reader's validity lane.
     if source.is_agg
         && ((plan.phys.hash_join.is_some()
             && plan.group_keys.is_empty()
             && plan.having.is_none()
             && bare_reduction(plan)
+            && slots.bodies.is_empty()
             && env.exec.blocking_spill_eligible(plan))
             || env.exec.streams_grouped_join(plan))
     {
         return Ok(None);
     }
-    let Some(slots) = Slots::bind(source, env.exec) else {
-        return Ok(None);
-    };
     let Some(mut reader) = chain::Joined::bind(plan, &slots.types, env, meter) else {
         return Ok(None);
     };
@@ -360,17 +487,26 @@ pub(in crate::executor) fn aggregate_join(
     let mut nested = (!source.is_agg).then(|| env.exec.session.new_meter());
     // A derived body owns its existence state through its final projection.
     let _sets = (!source.is_agg).then(|| existence::ExecutionSets(source));
-    let attempt = produce(source, env, nested.as_mut().unwrap_or(meter))?;
-    let Some(out) = attempt else {
+    let attempt = produce(source, &slots, env, nested.as_mut().unwrap_or(meter))?;
+    let Some(mut out) = attempt else {
         source.release_existence_sets();
         meter.rewind(mark);
         return Ok(None);
     };
     if nested.is_some() {
         source.release_existence_sets();
+        // The complete projection was admitted above. Rebase a derived
+        // relation under its consumer's touched mask (memory.md §5.2).
+        for (size, &used) in out.sizes.iter_mut().zip(&plan.rel_masks[0]) {
+            if !used {
+                meter.release_query(*size);
+                out.held -= *size;
+                *size = 0;
+            }
+        }
     }
     let n = out.produced.len();
-    if !reader.admit(n, out.held, meter) {
+    if !reader.admit(n, out.held, &out.sizes, meter) {
         env.exec.observe_path("fallback/join", n as i64, 0, -1);
         source.release_existence_sets();
         meter.rewind(mark);
@@ -399,8 +535,11 @@ pub(in crate::executor) fn aggregate_join(
             *column = cells;
         }
         let input = BoundColumns {
-            leaf: None,
-            owned: None,
+            payload: Some(&PayloadSource::Joined(Window {
+                source: &out.produced,
+                columns: &slots.sources,
+                start,
+            })),
             slots: &slots.slots,
             types: &slots.types,
             columns: &columns[..slots.sources.len()],
@@ -418,7 +557,7 @@ pub(in crate::executor) fn project_join(
     env: &EvalEnv,
     visible: bool,
 ) -> Result<Option<(CteBuffer, i64)>> {
-    if plan.is_agg || integer_types(plan).is_none() {
+    if plan.is_agg {
         return Ok(None);
     }
     let Some(slots) = Slots::bind(plan, env.exec) else {
@@ -427,7 +566,7 @@ pub(in crate::executor) fn project_join(
     let mut m = env.exec.session.new_meter();
     let mark = m.mark();
     let _sets = existence::ExecutionSets(plan);
-    let Some(out) = produce(plan, env, &mut m)? else {
+    let Some(out) = produce(plan, &slots, env, &mut m)? else {
         plan.release_existence_sets();
         m.rewind(mark);
         return Ok(None);
@@ -437,16 +576,22 @@ pub(in crate::executor) fn project_join(
         .slots
         .iter()
         .map(|s| match s {
-            Some(BoundSlot::Word(c)) => *c,
+            Some(BoundSlot::Word(c) | BoundSlot::Payload(c)) => *c,
             _ => unreachable!(),
         })
         .collect();
+    let mut mixed = chain::Mixed::joined(&slots.types, &aliases, out.sizes.iter().sum());
     let mut blocks = Vec::with_capacity(n.div_ceil(INTEGER_BATCH));
     for start in (0..n).step_by(INTEGER_BATCH) {
         let len = (n - start).min(INTEGER_BATCH);
         m.poll()?;
         let mut columns = vec![None; slots.sources.len() * INTEGER_BATCH];
         slots.fill(&out.produced, start, len, &mut columns);
+        if let Some(data) = &mut mixed {
+            data.append_joined(start, len, |slot, row| {
+                out.produced.body(slots.sources[slot], row)
+            });
+        }
         blocks.push(owned::Block::Packed {
             aliases: aliases.clone(),
             columns,
@@ -456,7 +601,7 @@ pub(in crate::executor) fn project_join(
     out.record(plan, env.exec, visible);
     env.exec.observe_path("join/typed", n as i64, 0, -1);
     let data = owned::IntegerBlocks {
-        mixed: None,
+        mixed,
         blocks,
         len: n,
         row_bytes: width(slots.types.len()),

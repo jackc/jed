@@ -807,6 +807,10 @@ always true and the row constructor is outside the direct fold's
   Compare the composed callback against CASE arithmetic over the
   independently enumerated tuples, including duplicate keys and
   missing intermediate positions.
+  Group joined payloads by built-in and registered variable-width
+  bodies from both inputs. Compare direct, permuted materialized
+  and guarded arithmetic forms, including empty bodies, NULLs and
+  high bytes. Check unmatched probes and repeated aliases separately.
   Combine binary, text and decimal keys in one tuple, compare exact
   sums with integer cents and move a repeated alias through the reader.
   Compare exact, real and narrow host operands in the same reduction

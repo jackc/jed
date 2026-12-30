@@ -41,16 +41,16 @@ func (db *engine) loopTypes(p *selectPlan) []colType {
 		}
 		for j, used := range p.relMasks[ri] {
 			t := &store.colTypes[j]
-			if _, ok := typedValueLayout(t); used && !ok {
+			class, ok := typedValueLayout(t)
+			if used && !ok {
 				return nil
 			}
 			switch {
 			case !used:
 				types = append(types, colType{Scalar: scalarNone})
-			case leafIntegerLayout(t), leafFloatType(t), leafBool(t):
-				if sb != nil && sb.index != nil && !leafIntegerLayout(t) {
-					return nil // the covering/fetch reader writes integer slots
-				}
+			case class == layoutVarbytes, leafIntegerLayout(t):
+				types = append(types, *t)
+			case (sb == nil || sb.index == nil) && (leafFloatType(t) || leafBool(t)):
 				types = append(types, *t)
 			default:
 				return nil
@@ -82,6 +82,12 @@ func (db *engine) bindLoopStep(p *selectPlan, env *evalEnv, types []colType, bas
 		}
 		if !initBlockColumns(x.dst.first, x.hits.source.types, true, nil) {
 			return nil
+		}
+		for j, col := range x.dst.first {
+			if col.class == layoutVarbytes {
+				x.dst.payload = append(x.dst.payload, indexPayload{column: j})
+				x.dst.first[j].resetText(0)
+			}
 		}
 	}
 	return x
@@ -161,7 +167,14 @@ func (x *typedLoop) point(m *costMeter) error {
 	if err != nil {
 		return err
 	}
-	m.Charge(int64(store.descentFetches()) * costs.IndexFetch)
+	mask := x.plan.relMasks[x.inner]
+	var slabs int
+	if slot >= 0 && len(x.dst.payload) != 0 {
+		external, compressed := node.recordScanUnits(slot, store.colTypes, store.cap, mask)
+		pages += external
+		slabs = compressed
+	}
+	m.Charge(int64(store.descentFetches())*costs.IndexFetch + int64(slabs)*costs.ValueDecompress)
 	if err := m.Guard(); err != nil {
 		return err
 	}
@@ -171,7 +184,12 @@ func (x *typedLoop) point(m *costMeter) error {
 	}
 	m.Charge(costs.StorageRowRead)
 	dst := &x.dst
-	if err := dst.spool.charge.reserve(m, dst.width); err != nil {
+	extra, err := dst.stagePayload(node, slot)
+	if err != nil {
+		return err
+	}
+	size := dst.width + extra
+	if err := dst.spool.charge.reserve(m, size); err != nil {
 		return err
 	}
 	if err := m.Guard(); err != nil {
@@ -180,20 +198,20 @@ func (x *typedLoop) point(m *costMeter) error {
 	if !x.eager {
 		dst.spool.release()
 	}
-	mask := x.plan.relMasks[x.inner]
-	if ok, err := dst.spool.admitTyped(dst.width); err != nil {
+	if ok, err := dst.spool.admitTyped(size); err != nil {
 		return err
 	} else if !ok {
-		row, err := node.maskedRowAt(slot, mask)
-		if err != nil {
+		row := make(storedRow, len(mask))
+		if err := node.fetchedRow(slot, mask, row, dst.payload); err != nil {
 			return err
 		}
 		db.paths.add("scan/row", 1, 1, -1)
 		return dst.spool.push(row)
 	}
 	cols, at := dst.appendSlot()
+	dst.storePayload(cols, at)
 	for j, used := range mask {
-		if used {
+		if used && cols[j].class != layoutVarbytes {
 			v, err := node.colAtResolved(slot, j)
 			if err != nil {
 				return err
@@ -214,6 +232,9 @@ func (x *typedLoop) seek(left *typedBlock, at int, m *costMeter) error {
 	s.native = &x.hits
 	s.count, s.bytes, s.writer = 0, 0, nil
 	x.hits.count, x.hits.retained = 0, 0
+	for _, p := range x.dst.payload {
+		clear(x.dst.first[p.column].text[:min(x.hits.source.n, typedBatchRows)])
+	}
 	clear(x.hits.source.blocks)
 	x.hits.source.n, x.hits.source.blocks = 0, x.hits.source.blocks[:0]
 	var err error
@@ -254,8 +275,14 @@ func (x *typedLoop) window(m *costMeter) (bool, error) {
 	n := x.input.rows
 	// A preflight decline leaves every candidate in this window
 	// untouched. An eager admission may fail before the next ON.
-	ordered := m.pendingTrips(int64(n)*(unit+x.bound)) ||
-		x.eager && m.queryMemoryActive() && m.query.limit-*m.query.used < int64(n)*x.out.native.source.rowBytes()
+	ordered := m.pendingTrips(int64(n) * (unit + x.bound))
+	if x.eager && m.queryMemoryActive() {
+		size := int64(n) * x.out.native.source.rowBytes()
+		for _, j := range x.payload {
+			size += x.input.columns[j].selectedPayload(n, nil)
+		}
+		ordered = ordered || m.query.limit-*m.query.used < size
+	}
 	var keep [4]uint64
 	if !ordered {
 		valid, cost, ok := x.selection()
