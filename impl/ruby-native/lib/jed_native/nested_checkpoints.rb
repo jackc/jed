@@ -56,6 +56,16 @@ module JedNative
       mark_nested_checkpoint(fallback, after)
     end
 
+    # A write evaluates each value it stores and each condition by itself.
+    def mark_mutation_checkpoints(plan)
+      merge = plan.merge
+      clauses = merge ? merge[:clauses] : []
+      single = [plan.on, plan.target&.filter, plan.conflict_filter, *plan.assignments.to_a.map(&:last)]
+      clauses.each { |clause| single.push(clause[:condition], *clause[:assignments].to_a.map(&:last), *clause.dig(:insert, :provided)) }
+      single.compact.each { |expression| mark_nested_checkpoint(expression, false) }
+      plan
+    end
+
     # The test of the node after a subquery that answered `value`.
     def nested_checkpoint(expression, value)
       return unless cost_limited?

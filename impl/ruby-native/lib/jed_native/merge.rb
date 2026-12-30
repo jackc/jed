@@ -635,6 +635,7 @@ module JedNative
       end
       projections = expand_stars(items, scope)
       expressions = projections.map { |projection| merge_expression_check(projection[:expr], scope) || fold_constants(compile(projection[:expr], scope)) }
+      mark_nested_checkpoints(expressions)
       columns = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       [scope, expressions, columns]
     end

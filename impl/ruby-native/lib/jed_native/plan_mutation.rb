@@ -15,9 +15,11 @@ module JedNative
       end
     end
 
-    def plan_mutation(statement)
+    def plan_mutation(statement) = @engine.send(:mark_mutation_checkpoints, plan_row_mutation(statement))
+
+    def plan_row_mutation(statement)
       if @engine.send(:plain_view?, statement[:table])
-        return @engine.send(:rewrite_view_mutation, statement, statement[:kind]) { |rewritten| plan_mutation(rewritten) }
+        return @engine.send(:rewrite_view_mutation, statement, statement[:kind]) { |rewritten| plan_row_mutation(rewritten) }
       end
 
       stored = @engine.send(:table, statement[:table])
@@ -119,7 +121,7 @@ module JedNative
       plan = QueryPlan::MutationPlan.new(kind: :merge, merge: merge, source: plan_query(merge[:query]), on: merge[:on], target: target_scan(table, merge[:probe], merge[:touched]),
                                          unmatched: merge[:by_source] ? target_scan(table, merge[:filter], merge[:touched]) : nil)
       plan.hash_keys = merge_hash_keys(plan, target.length, merge[:source_scope]) if plan.target.access.full? && !plan.target.contradiction
-      plan
+      @engine.send(:mark_mutation_checkpoints, plan)
     end
 
     # The equalities of ON as HashKeys, `left` a source column and `right` a
