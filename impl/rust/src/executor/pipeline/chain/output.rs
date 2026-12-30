@@ -339,9 +339,9 @@ pub(super) fn finalize(
                 (
                     Column::Numeric(v),
                     Fold::Decimal {
-                        slot, index, avg, ..
+                        input, index, avg, ..
                     },
-                ) => v.push(totals[*index][at].finish(*slot, *avg)?),
+                ) => v.push(totals[*index][at].finish(input.scale(), *avg)?),
                 _ => unreachable!("bound aggregate layout"),
             }
         }

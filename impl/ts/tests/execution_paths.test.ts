@@ -306,6 +306,60 @@ test("path capture preserves packed execution, plans, charges and results", () =
   }
 });
 
+test("projected integer reductions keep typed paths across aliases and sealed blocks", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "jed-paths-exact-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "s.jed");
+  const seed = createDatabase(file, { skipFsync: true });
+  const initial = seed.session();
+  initial.execute("CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64)");
+  // Inputs are safe integers. Each non-null group's total must widen
+  // before finalization, and successive blocks have different values.
+  initial.execute(`INSERT INTO s SELECT g,g%4,
+    CASE WHEN g%4<>3 AND g%7<>0 THEN 100000000000000::i64+g END
+    FROM generate_series(1,1024) g`);
+  initial.close();
+  seed.close();
+  const db = openDatabase(file, { skipFsync: true });
+  const typed = db.session({ ...limits, capturePaths: true, capturePlan: true });
+  const small = db.session({ ...limits, capturePaths: true, capturePlan: true });
+  small.setWorkMem(256);
+  const queries = [
+    "SELECT k,sum(v)::i64,avg(v),count(v),min(v),max(v),avg(k) FROM (SELECT k,v FROM s WHERE k>0) d GROUP BY k ORDER BY k",
+    "WITH d AS NOT MATERIALIZED (SELECT v AS x,k AS g FROM s LIMIT 900) SELECT k,sum(v+v)::i64,count(*) FROM (SELECT g AS k,x AS v FROM d WHERE g>0) p GROUP BY k ORDER BY k",
+    "WITH d AS MATERIALIZED (SELECT k,v FROM s) SELECT k,sum(v+v)::i64,count(*) FROM d GROUP BY k ORDER BY k",
+    "WITH d AS MATERIALIZED (SELECT v AS x,k AS g FROM s) SELECT k,sum(v)::i64,avg(v),count(v),min(v),max(v) FROM (SELECT g AS k,x AS v FROM d WHERE g>0) p GROUP BY k ORDER BY k",
+    "SELECT sum(v)::i64,avg(v),count(v),count(*) FROM (SELECT v FROM s WHERE k>0) d",
+    "WITH d AS MATERIALIZED (SELECT v FROM s) SELECT sum(v)::i64,avg(v),count(v),count(*) FROM d",
+    "WITH d AS MATERIALIZED (SELECT v FROM s WHERE k>5) SELECT sum(v),avg(v),count(*) FROM d",
+  ];
+  for (const sql of queries) {
+    const stmt = typed.prepareStatement(sql);
+    const observe = (s: typeof typed) => {
+      const before = s.lifetimeCost();
+      const r = s.queryPrepared(stmt, []);
+      const values = [...r];
+      r.close();
+      assert.equal(r.cost, s.lifetimeCost() - before);
+      return { values, ...r.stats };
+    };
+    const a = observe(typed);
+    const kind = sql.includes("GROUP BY") ? "group" : "aggregate";
+    assert.equal(a.paths.find((p) => p.path === kind + "/typed")?.materializedRows, 0n, sql);
+    assert.ok(!a.paths.some((p) => p.path.startsWith("fallback/")), sql);
+    const b = observe(small);
+    if (kind === "group")
+      assert.ok(
+        b.paths.some((p) => p.path === "fallback/group"),
+        sql,
+      );
+    assert.deepEqual({ ...a, paths: [] }, { ...b, paths: [] }, sql);
+  }
+  typed.close();
+  small.close();
+  db.close();
+});
+
 test("byte hash collisions and mixed typed keys agree with spill under both ceilings", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-paths-bytes-"));
   try {

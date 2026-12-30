@@ -196,7 +196,10 @@ impl<'a> IntegerGroups<'a> {
                 continue;
             }
             if let Fold::Decimal {
-                slot, index, first, ..
+                input: ExactInput::Decimal(slot),
+                index,
+                first,
+                ..
             } = op
             {
                 if *first {
@@ -544,7 +547,7 @@ impl<'a> IntegerGroups<'a> {
                     };
                     let total = &mut totals[id];
                     if first {
-                        total.add(i128::from(x), t.slot)?;
+                        total.add(i128::from(x), t.slot.scale)?;
                     }
                     extra += total.charge;
                     let (old, new) = total.payload();

@@ -10,6 +10,18 @@ module BenchPaths
 
   LABELS = JSON.parse(File.read(File.expand_path("../../spec/design/execution-paths.json", __dir__))).freeze
 
+  # Same table and 64 groups as the hash-key audit. Inputs v and o hold
+  # identical integers. The aggregate casts let the drivers checksum i64s.
+  KERNEL_SETUP = [
+    "CREATE TABLE s(id i32 PRIMARY KEY, k i32 NOT NULL, v i64 NOT NULL, a inet NOT NULL, " \
+    "c cidr NOT NULL, o ord64 NOT NULL, t text NOT NULL, b bytea NOT NULL)",
+    "INSERT INTO s SELECT g, g%64, (g%64)::i64, ('10.'||(g%64)::text||'.0.7')::inet, " \
+    "('10.'||(g%64)::text||'.0.0/16')::cidr, ord64((g%64)::i64), (g%64)::text, " \
+    "((g%64)::text)::bytea FROM generate_series(1,4096) g",
+    "CREATE FUNCTION add32(i32,i32) RETURNS i32 LANGUAGE internal AS 'int32_add'",
+    "CREATE FUNCTION chars(text) RETURNS i32 LANGUAGE internal AS 'text_length'"
+  ].freeze
+
   def check_paths(paths, context)
     valid = paths.is_a?(Array) && paths.all? do |entry|
       next false unless entry.is_a?(Array) && entry.size == 5

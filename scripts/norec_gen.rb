@@ -8758,7 +8758,35 @@ def gen_leaf_pipeline_group(seed)
   extra += %w[query.join_inner query.hash_join query.window query.order_by_window query.union
               query.aggregate_distinct query.distinct expr.coalesce query.subquery_in query.subquery_quantified
               types.i16 cast.explicit]
-  out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra)
+  out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra + ROW_FOLD_REQ + %w[types.i64])
+  # A projected integer feeds both the exact accumulator and ordinary
+  # operators. Use values outside the exact range of a double, totals
+  # wider than i64, a NULL key and a group with no non-NULL values.
+  stmt(out, "CREATE TABLE wide (id i32 PRIMARY KEY, k i32, v i64)")
+  wide = rows.map do |id, k, _, v|
+    key = k&.remainder(9)
+    value = (500_000_000_000_000_001 + (key || 0)) * (key&.negative? ? -1 : 1) if v && key != 4
+    [id, key, value]
+  end
+  wide.each_slice(200) do |chunk|
+    values = chunk.map { |row| "(#{row.map(&str).join(',')})" }
+    stmt(out, "INSERT INTO wide VALUES #{values.join(',')}")
+  end
+  expected = wide.reverse.drop(13).take(987).select { |id,| id > 177 }
+    .group_by { |_, key,| key }.sort_by { |key,| key || 10 }.flat_map do |key, rs|
+      xs = rs.filter_map(&:last)
+      [key, rs.size, xs.size, xs.empty? ? nil : xs.sum, xs.first, xs.min, xs.max].map(&str)
+    end
+  source = "SELECT v AS x,id,k AS g FROM wide ORDER BY id DESC LIMIT 987 OFFSET 13"
+  ["NOT MATERIALIZED", "MATERIALIZED"].each do |mode|
+    ["", ROW_FOLD_FILTER].each do |guard|
+      out << "# max_cost: 100000"
+      out << "# max_query_memory_bytes: 4000000"
+      sql = "WITH a AS #{mode} (#{source}) SELECT k,count(*)#{guard},count(v),sum(v),avg(v)::i64,min(v),max(v) " \
+            "FROM (SELECT g AS k,x AS v FROM a WHERE id>177) d GROUP BY k ORDER BY k"
+      q(out, "IIIDIII", sql, expected)
+    end
+  end
   # Compare positions with expression keys or a forced row fold. NULL
   # operands, ties and duplicates cross leaf and window boundaries.
   keys = rows.map { |r| r[1] }.uniq.compact.sort

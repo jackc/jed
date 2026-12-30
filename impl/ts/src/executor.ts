@@ -39232,6 +39232,7 @@ export class Engine {
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
     const grouped = plan.groupKeys.length > 0;
+    const wholeExact = !grouped && plan.aggSpecs.some(s => s.plan === "sumDecimal" || s.plan === "avg");
     let source: ChainSource;
     let producers: SelectPlan[];
     if (chain) {
@@ -39239,13 +39240,14 @@ export class Engine {
       if (scan.phys.relBounds[0] !== null) return null;
       const base = scan.rels[0]!;
       const store = this.relationSnap(base.db, base.tableName).store(base.tableName);
-      if (!grouped && !chain.stages.length &&
+      if (!grouped && !wholeExact && !chain.stages.length &&
           !plan.aggSpecs.some(s => s.plan === "min" || s.plan === "max") &&
           !store.columnTypes().some((t, c) => scan.relMasks[0]![c] && t.kind === "scalar" && (t.fixedDec || isText(t.scalar))))
         return null;
       source = { store };
       producers = [scan, ...chain.stages.map(s => s.plan)];
     } else {
+      if (!grouped && !wholeExact) return null;
       const edge = plan.rels[0]!;
       const stage = edge.derived ? pipelineChild(plan, env.ctes) : null;
       if (edge.derived && (!stage || stage.order.length || pushedFilter(stage, 0).local !== null))
@@ -39255,7 +39257,7 @@ export class Engine {
       const data = env.ctes.buffers[ci]!;
       const set = plan.groupSets[0];
       if (Array.isArray(data) || !pipelineBlock(plan) || pushedFilter(plan, 0).local !== null ||
-          !grouped || !set || plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
+          !set || plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
           set.keyCols.length !== plan.groupKeys.length || set.slotSrc.length !== plan.groupKeys.length ||
           plan.groupKeys.some((c, i) => set.keyCols[i] !== c || set.slotSrc[i] !== i) ||
           plan.groupExprs.some((e, i) => (plan.groupExprTypes[i]!.kind !== "int" &&
@@ -39265,7 +39267,7 @@ export class Engine {
       producers = stage ? [stage] : [];
       source = { data };
     }
-    const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
+    const work = (grouped || "data" in source) && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
     const groups = yield* this.tryTypedGroupsSteps(plan, producers, source, work, meter);
     if (!groups) return null;
     return yield* this.emitGroupColumnsSteps(plan, groups, work, env, meter);
@@ -39524,8 +39526,8 @@ export class Engine {
       if (typed) return typed;
     }
     const chain = pipelineChain(plan, env);
-    if (fast && plan.isAgg && plan.rels.length === 1 && (chain || (plan.groupKeys.length &&
-        (plan.rels[0]!.derived || plan.rels[0]!.cte !== undefined)))) {
+    if (fast && plan.isAgg && plan.rels.length === 1 &&
+        (chain || plan.rels[0]!.derived || plan.rels[0]!.cte !== undefined)) {
       const typed = yield* this.typedChainAggregateSteps(plan, chain, env, meter);
       if (typed) return typed;
     }

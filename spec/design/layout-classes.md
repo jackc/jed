@@ -930,6 +930,25 @@ output can be retained in owned blocks for the next reader. Physical path
 capture reports the grouping route that completed the work. Native plan
 capture and EXPLAIN ANALYZE preserve eligibility and logical charges.
 
+**Exact reductions over projected integers.** Bind a consumer to the
+resolved layout of its immediate input, including a renamed, reordered
+or duplicated slot. A projected integer can feed a key, COUNT or extremum
+in its original representation and an exact SUM or AVG as a scale-zero
+integer. Keep both uses available. This widening is private to the
+reduction. Preserve the SQL result type, checked intermediate widths,
+NULLs, exact prefix charges and the ordinary AVG finalization rules.
+An outer result cast still runs at emission. Use the same rules for
+whole and grouped folds over inline chains and owned CTE readers.
+
+Forward a slot only for its producer's lifetime. Apply each stage's
+selection and window before its expressions. Keep every logical
+projection, predicate and transition charge, including repeated uses
+of a shared input. Account for changing exact totals and finalized
+payloads in the appropriate group and result phases. Each reader of
+a sealed block retains its own positions and reservations. Use the
+ordinary ordered path on an unsupported layout, arithmetic trap or
+spill boundary, preserving error precedence and both cost ceilings.
+
 **Go resident hash joins.** For eligible two-table inner and left hash
 joins in the bounded executor, load the touched base columns into owned
 blocks. A build entry retains canonical framed key bytes and its row

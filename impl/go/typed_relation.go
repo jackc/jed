@@ -642,6 +642,9 @@ func filterScratch(f *rExpr, width int) *typedRowScratch {
 func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader {
 	r := &typedReader{plan: p, env: env}
 	r.nativeInputs = true
+	// A single-source reader points directly into an owned or upstream
+	// block. Reserve writable lanes only for a gather or a computed slot.
+	r.borrowInputs = len(p.rels) == 1 && !p.hasWindow
 	if f := p.postJoinFilter(); f != nil {
 		mask := p.relMasks[0]
 		if len(p.relMasks) > 1 {
@@ -1108,7 +1111,7 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 			return false, nil
 		}
 		d.selected = *active
-		t.prepare(*active, nil, d)
+		t.probeProjected(*active, d, n, 0, math.MaxInt64)
 		peak = max(peak, size+t.rowPeak)
 		if peak > free {
 			m.rewind(mark)
@@ -1129,6 +1132,7 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 	}
 	groups.charge.release(peak - size)
 	groups.bytes += size
+	r.env.exec.paths.add("aggregate/typed", int64(r.count), 0, -1)
 	return true, nil
 }
 

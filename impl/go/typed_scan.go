@@ -97,8 +97,10 @@ func (s *typedScan) acceptsLeaf(n *pnode) bool {
 func (s *typedScan) prepare(first, rows int, reverse bool, passed int64) bool {
 	l := s.node.packed.dirs
 	s.load(l, first, rows)
-	clear(s.charges[:rows])
-	b := predicateBatch{regions: l.regions, first: first, rows: rows, native: &s.batch, perRow: &s.charges}
+	if s.batch.perRow != nil {
+		clear(s.charges[:rows])
+	}
+	b := predicateBatch{regions: l.regions, first: first, rows: rows, native: &s.batch, perRow: s.batch.perRow}
 	var active [4]uint64
 	selectionWords(&active, nil, rows, false)
 	if s.filter != nil {
@@ -138,6 +140,7 @@ func (s *typedScan) prepare(first, rows int, reverse bool, passed int64) bool {
 			}
 		}
 	}
+	s.batch.extra += b.charge
 	s.first, s.left = first, rows
 	return true
 }

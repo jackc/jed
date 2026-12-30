@@ -16,6 +16,7 @@ type pendingReductions struct {
 	ids                        [typedBatchRows]int
 	entries                    [typedBatchRows]int64 // sizes of new groups in creation order
 	n                          int
+	denseTotals                bool // scratch indexed by existing group ordinal
 	cost, delta, peak, rowPeak int64
 	// A blocking aggregate writes a separate key row on first sight.
 	// Its map entry exceeds that row by a fixed number of bytes.
@@ -278,6 +279,51 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 	t.probe(active, accs, d, math.MaxInt64)
 }
 
+// Projected groups start empty. Once a small dictionary is stable, its
+// ordinals already index the scratch block. Avoid a second hash lookup
+// and a per-row reservation probe for every SUM and AVG of the same
+// integer input. The logical prefixes grow and shrink together, so their
+// joint peak always occurs at a row boundary.
+func (t *pendingReductions) probeProjected(active [4]uint64, d *denseGroups, kept, added int, left int64) bool {
+	if added != 0 || d.n == 0 || d.n > kept || len(t.ops) == 0 {
+		return t.probe(active, nil, d, left)
+	}
+	first := &t.ops[0]
+	var copies int64
+	for k := range t.ops {
+		op := &t.ops[k]
+		if op.total == nil || op.slot != first.slot {
+			return t.probe(active, nil, d, left)
+		}
+		copies += 1 + op.extra
+	}
+	input := first.input(t)
+	if input.class == layoutDecimal {
+		return t.probe(active, nil, d, left)
+	}
+	rows := first.total.scratch[:d.n]
+	copy(rows, first.total.stats[0])
+	var units, growth, peak int64
+	for j, w := range active {
+		present := w &^ leafBitmapWord(input.nulls[:], j*64)
+		for live := bits.Reverse64(present); live != 0; live &= live - 1 {
+			i := j*64 + bits.TrailingZeros64(live)
+			dst := &rows[d.ids[i]]
+			work, before := dst.sum.addInteger(input.integer(i))
+			dst.count++
+			units += work
+			growth += integerSumGroups(dst.sum.mag) - before
+			peak = max(peak, growth)
+		}
+	}
+	t.cost = units * costs.DecimalWork * copies
+	t.delta = growth * memoryDecimalGroup * copies
+	t.peak = peak * memoryDecimalGroup * copies
+	t.rowPeak, t.spoolPeak = t.peak, t.peak
+	t.denseTotals = true
+	return t.cost < left
+}
+
 // Keep the probe provisional until commit, except for an exhausted
 // budget. Settle that debit immediately, without publishing winners.
 func (t *pendingReductions) preparePacked(active [4]uint64, accs []*acc, d *denseGroups, m *costMeter, pending int64) error {
@@ -394,6 +440,16 @@ func reserveGroupBatch(t *pendingReductions, charge *stateCharge, bounded bool, 
 
 func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 	m.Charge(t.cost)
+	if t.denseTotals {
+		rows := t.ops[0].total.scratch[:d.n]
+		for k := range t.ops {
+			copy(t.ops[k].total.stats[0], rows)
+		}
+		// A later batch can introduce new keys, which use empty scratch.
+		clear(rows)
+		t.denseTotals = false
+		return
+	}
 	for k := 0; k < len(t.ops); k++ {
 		op := &t.ops[k]
 		input := op.input(t)

@@ -357,7 +357,7 @@ impl Project {
                 ),
             };
             if exact {
-                decimal[c] = Some(if leaf && direct.is_some() {
+                decimal[c] = Some(if direct.is_some() {
                     fixed.bind_group(expr, types, &mut bindings)?
                 } else {
                     fixed.bind(expr, types, &mut bindings)?
@@ -666,6 +666,24 @@ enum IntegerFold {
     Word(usize, Word, bool),
 }
 
+// An alias keeps its integer column even when SUM or AVG needs an exact
+// coefficient. A decimal expression slot and an integer column with the
+// same ordinal belong to different inputs, and cannot share a total.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExactInput {
+    Integer(usize),
+    Decimal(fixed::Slot),
+}
+
+impl ExactInput {
+    fn scale(self) -> u32 {
+        match self {
+            Self::Integer(_) => 0,
+            Self::Decimal(slot) => slot.scale,
+        }
+    }
+}
+
 // Each result has one column indexed by group creation order. SUM
 // and AVG reference a shared total column by index.
 enum Fold {
@@ -681,7 +699,7 @@ enum Fold {
         values: Vec<Option<i128>>,
     },
     Decimal {
-        slot: fixed::Slot,
+        input: ExactInput,
         index: usize,
         first: bool,
         avg: bool,
@@ -693,7 +711,7 @@ impl Fold {
         operand: Option<usize>,
         text: &[Option<usize>],
         fixed: &fixed::Program,
-        totals: &mut Vec<usize>,
+        totals: &mut Vec<ExactInput>,
         floats: &mut Vec<floats::Input>,
         word: Option<Word>,
     ) -> Option<Self> {
@@ -734,9 +752,24 @@ impl Fold {
                 _ => None,
             };
         }
+        let slot = operand.and_then(|c| fixed.columns.get(c).copied().flatten());
         if let Some(c) = operand
-            && let Some(&Some(slot)) = fixed.columns.get(c)
+            && matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg)
         {
+            let input = slot.map_or(ExactInput::Integer(c), ExactInput::Decimal);
+            let prev = totals.iter().position(|&other| other == input);
+            let index = prev.unwrap_or_else(|| {
+                totals.push(input);
+                totals.len() - 1
+            });
+            return Some(Self::Decimal {
+                input,
+                index,
+                first: prev.is_none(),
+                avg: matches!(spec.plan, AggPlan::Avg),
+            });
+        }
+        if let Some(slot) = slot {
             if matches!(spec.plan, AggPlan::Count) {
                 return integer(IntegerFold::CountDecimal(slot.index));
             }
@@ -747,20 +780,7 @@ impl Fold {
                     values: Vec::new(),
                 });
             }
-            if !matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg) {
-                return None;
-            }
-            let prev = totals.iter().position(|&n| n == slot.index);
-            let index = prev.unwrap_or_else(|| {
-                totals.push(slot.index);
-                totals.len() - 1
-            });
-            return Some(Self::Decimal {
-                slot,
-                index,
-                first: prev.is_none(),
-                avg: matches!(spec.plan, AggPlan::Avg),
-            });
+            return None;
         }
         match (&spec.plan, operand) {
             (AggPlan::CountStar, None) => integer(IntegerFold::Star),
@@ -818,7 +838,8 @@ struct Budget {
     variable: i64,
     key_payload: i64,
     key_row: i64,
-    output: i64,
+    peak_state: i64,
+    peak_map_and_keys: i64,
     held: i64,
 }
 impl Budget {
@@ -862,7 +883,22 @@ impl Budget {
         self.held -= released;
         true
     }
-    fn reader(&mut self, meter: &Meter, stage: Option<&Project>, kept: i64, n: i64) -> bool {
+    // A sealed reader's map commits one packed replacement per row.
+    // A later cancellation in SUM may shrink it before the block ends.
+    fn reader_state(&mut self, n: i64) {
+        let state = n * self.state + self.key_payload + self.variable;
+        self.peak_state = self.peak_state.max(state);
+        let keys = n * self.key_row + self.key_payload;
+        self.peak_map_and_keys = self.peak_map_and_keys.max(state + keys);
+    }
+    fn reader(
+        &mut self,
+        meter: &Meter,
+        stage: Option<&Project>,
+        kept: i64,
+        n: i64,
+        output: i64,
+    ) -> bool {
         let input = match stage {
             Some(s) => {
                 let size = s.count * self.input_width;
@@ -875,20 +911,22 @@ impl Budget {
         };
         let filtered = kept * self.input_width;
         let decorated = filtered + kept * self.decoration_width + self.decoration_payload;
-        let output = n * self.output + self.key_payload;
-        let state = n * self.state + self.key_payload;
+        let state = n * self.state + self.key_payload + self.variable;
         if let Some(w) = self.work {
             // The ordinary key pass keeps the filtered spool until
             // the last decorated row is admitted. Only the decorated
             // input remains while the map and output are built.
+            let keys = n * self.key_row + self.key_payload;
             input <= w
                 && decorated <= w
                 && output <= w
+                && state.max(self.peak_state) <= w
+                && keys <= w
                 && self.admit(meter, input + filtered)
                 && (self.decoration_width == 0 || self.admit(meter, filtered + decorated))
                 && self.admit(
                     meter,
-                    decorated + state + n * self.key_row + self.key_payload + output,
+                    decorated + self.peak_map_and_keys.max(state + keys + output),
                 )
         } else {
             // The eager fold replaces one fixed-size entry at a time.
@@ -1146,9 +1184,12 @@ impl Chain {
             .collect::<Option<Vec<_>>>()?;
         if computed
             && data.is_some()
-            && !folds
-                .iter()
-                .all(|f| matches!(f, Fold::Integer(..) | Fold::Float { .. }))
+            && !folds.iter().all(|f| {
+                matches!(
+                    f,
+                    Fold::Integer(..) | Fold::Float { .. } | Fold::Decimal { .. }
+                )
+            })
         {
             return None;
         }
@@ -1201,8 +1242,8 @@ impl Chain {
                 text_keys.rendered,
             )),
         };
-        let work =
-            (width != 0 && db.blocking_spill_eligible(plan)).then_some(db.session.work_mem as i64);
+        let work = ((width != 0 || data.is_some()) && db.blocking_spill_eligible(plan))
+            .then_some(db.session.work_mem as i64);
         let state = if work.is_some() {
             blocking_spill::lane_group_base_bytes(&plan.agg_specs, &db.session.time_zone, width)
         } else {
@@ -1221,7 +1262,8 @@ impl Chain {
             input_width: MEMORY_ROW + schema.len() as i64 * MEMORY_VALUE,
             decoration_width: plan.group_exprs.len() as i64 * MEMORY_VALUE,
             decoration_payload: 0,
-            output: MEMORY_ROW + (width + folds.len()) as i64 * MEMORY_VALUE,
+            peak_state: 0,
+            peak_map_and_keys: 0,
         };
         Some(Self {
             scanned: 0,
@@ -1242,6 +1284,17 @@ impl Chain {
             kept: 0,
             done: false,
         })
+    }
+
+    // A whole-table fold owns one group even if WHERE rejects every row.
+    fn start(&mut self, meter: &Meter) -> bool {
+        if matches!(self.groups, Groups::Whole) {
+            if !self.budget.groups(meter, 1, 0) {
+                return false;
+            }
+            Self::create(&mut self.folds, &mut self.totals, &mut self.floats);
+        }
+        true
     }
 
     fn create(folds: &mut [Fold], totals: &mut [Vec<fixed::Total>], floats: &mut [floats::Input]) {
@@ -1391,16 +1444,23 @@ impl Chain {
                     *winner = Some(x);
                 }
                 Fold::Decimal {
-                    slot, index, first, ..
+                    input,
+                    index,
+                    first,
+                    ..
                 } => {
-                    if let Some(x) = self.fixed.values[slot.index] {
+                    let coefficient = match input {
+                        ExactInput::Integer(c) => get(c).map(i128::from),
+                        ExactInput::Decimal(slot) => self.fixed.values[slot.index],
+                    };
+                    if let Some(x) = coefficient {
                         let t = &mut self.totals[index][at];
                         if first {
-                            t.add(x, slot)?;
+                            t.add(x, input.scale())?;
                         }
                         *pending += t.charge;
                         let (old, new) = t.payload();
-                        if !self.budget.replace(meter, old, new) {
+                        if old != new && !self.budget.replace(meter, old, new) {
                             return Err(());
                         }
                     }
@@ -1494,10 +1554,17 @@ pub(super) fn inline(
     // Leave the single integer producer to its dedicated SUM/COUNT fold.
     if inputs.len() == 1
         && plan.group_keys.is_empty()
-        && !plan
-            .agg_specs
-            .iter()
-            .any(|s| matches!(s.plan, AggPlan::Min | AggPlan::Max))
+        && base.projections.len() == 1
+        && base.limit.is_none()
+        && base.offset.is_none()
+        && !base.phys.pk_reverse
+        && plan.agg_specs.iter().all(|s| {
+            matches!(
+                (&s.plan, &s.operand),
+                (AggPlan::CountStar, None)
+                    | (AggPlan::Count | AggPlan::SumInt, Some(RExpr::Column(0)))
+            )
+        })
         && !store
             .col_types()
             .iter()
@@ -1566,12 +1633,8 @@ fn scan_leaves(
     mut batch: Option<Batch<'_>>,
     meter: &mut Meter,
 ) -> Result<Option<i64>> {
-    // A whole-table fold owns one group even if WHERE rejects every row.
-    if matches!(fold.groups, Groups::Whole) {
-        if !fold.budget.groups(meter, 1, 0) {
-            return Ok(None);
-        }
-        Chain::create(&mut fold.folds, &mut fold.totals, &mut fold.floats);
+    if !fold.start(meter) {
+        return Ok(None);
     }
     // The leaf readers check every borrowed span, including filtered
     // rows. Plain packed spans cannot add chain or decompression units.
@@ -1838,7 +1901,6 @@ pub(super) fn materialized(
         || plan.pushed_filter(0).is_some()
         || plan.group_sets.len() != 1
         || plan.group_sets[0].key_cols != plan.group_keys
-        || plan.group_keys.is_empty()
         || !plan.group_sets[0]
             .slot_src
             .iter()
@@ -1876,7 +1938,8 @@ pub(super) fn materialized(
     let mark = meter.mark();
     let scan = COSTS.cte_scan_row * data.len as i64;
     fold.scanned = data.len;
-    if !fold.budget.admit(meter, fold.budget.original) {
+    if !fold.budget.admit(meter, fold.budget.original) || !fold.start(meter) {
+        meter.rewind(mark);
         return Ok(None);
     }
     meter.charge(scan);
@@ -1899,6 +1962,9 @@ pub(super) fn materialized(
                 meter.rewind(mark);
                 return Ok(None);
             }
+            if !fold.totals.is_empty() && fold.budget.work.is_some() {
+                fold.budget.reader_state(fold.groups.len() as i64);
+            }
         }
         if !fold.budget.reader(
             meter,
@@ -1907,18 +1973,41 @@ pub(super) fn materialized(
             stage.and_then(|_| fold.stages.first()),
             fold.kept,
             fold.groups.len() as i64,
+            0,
         ) {
             meter.rewind(mark);
             return Ok(None);
         }
         meter.charge(pending);
     }
-    meter.release_query(fold.budget.held);
+    let n = fold.groups.len() as i64;
     let Some(output) = fold.finalize(plan, meter)? else {
         meter.rewind(mark);
         return Ok(None);
     };
-    env.exec.observe_path("group/typed", data.len as i64, 0, -1);
+    // AVG can finish at a different scale than its running sum. Admit
+    // the finalized sizes while the input, map and key spool still overlap.
+    if !fold.budget.reader(
+        meter,
+        stage.and_then(|_| fold.stages.first()),
+        fold.kept,
+        n,
+        output.row_bytes(),
+    ) {
+        meter.rewind(mark);
+        return Ok(None);
+    }
+    meter.release_query(fold.budget.held);
+    env.exec.observe_path(
+        if plan.group_keys.is_empty() {
+            "aggregate/typed"
+        } else {
+            "group/typed"
+        },
+        data.len as i64,
+        0,
+        -1,
+    );
     fold.record(env, plan, stage.as_slice(), scan);
     output.emit(fold.budget.work, plan, env, meter).map(Some)
 }

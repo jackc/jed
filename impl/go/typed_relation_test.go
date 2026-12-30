@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"strings"
@@ -864,6 +865,59 @@ func TestLeafTypedPipelineCeilings(t *testing.T) {
 		}
 		s.setMaxQueryMemoryBytesRaw(high)
 		laneSweepLifetime(t, s, sql, max(1, base.cost/7))
+	}
+}
+
+// A stable dictionary can use direct ordinal scratch. Add a late group
+// to exercise the return to ordinary admission with a wide prefix.
+func TestLeafTypedProjectedIntegerPaths(t *testing.T) {
+	s := laneSession(t, "projected-integers.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32,v i64)",
+		"INSERT INTO r SELECT g, CASE WHEN g>1500 THEN 17 ELSE g%8 END, CASE WHEN g%8=6 OR g%11=0 THEN NULL WHEN g%23=0 THEN -9000000000000000000::i64 ELSE 9000000000000000000::i64 END FROM generate_series(1,1792) g",
+	})
+	s.setMaxCostRaw(1_000_000)
+	s.setLifetimeMaxCostRaw(20_000_000)
+	s.setMaxQueryMemoryBytesRaw(1 << 24)
+	s.engine.session.capturePlan = true
+	s.engine.session.capturePaths = true
+	run := func(sql string, ordered bool) (string, ExecutionStats) {
+		t.Helper()
+		s.engine.session.lane.relationsOff = ordered
+		rows, err := s.Query(context.Background(), sql)
+		if err != nil {
+			t.Fatal(sql, err)
+		}
+		out, err := drainOutcome(rows)
+		if err != nil {
+			t.Fatal(sql, err)
+		}
+		return laneRows(out, sql), rows.Stats()
+	}
+	const body = "(SELECT v AS x,k AS g FROM r WHERE id%2=0)"
+	const grouped = "SELECT k,sum(v),avg(v),count(v),min(v),max(v) FROM "
+	for _, tc := range []struct{ sql, kind string }{
+		{grouped + "(SELECT g AS k,x AS v FROM " + body + " p) d GROUP BY k ORDER BY k", "group"},
+		{"WITH c AS MATERIALIZED " + body + " " + grouped + "(SELECT g AS k,x AS v FROM c) d GROUP BY k ORDER BY k", "group"},
+		{"WITH c AS MATERIALIZED " + body + " SELECT sum(x),avg(x),count(*) FROM c", "aggregate"},
+		{"WITH c AS NOT MATERIALIZED " + body + " SELECT sum(x),avg(x),count(*) FROM c", "aggregate"},
+	} {
+		got, typed := run(tc.sql, false)
+		want, rows := run(tc.sql, true)
+		if got != want || typed.ActualCost != rows.ActualCost || !reflect.DeepEqual(typed.Plan, rows.Plan) {
+			t.Fatalf("%s: typed %s %+v, ordered %s %+v", tc.sql, got, typed, want, rows)
+		}
+		var folded int64
+		for _, p := range typed.Paths {
+			if strings.HasPrefix(p.Path, tc.kind+"/") {
+				if p.Path != tc.kind+"/typed" || p.MaterializedRows != 0 {
+					t.Fatal(tc.sql, typed.Paths)
+				}
+				folded += p.Rows
+			}
+		}
+		if folded != 896 {
+			t.Fatal(tc.sql, typed.Paths)
+		}
 	}
 }
 

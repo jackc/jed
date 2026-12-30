@@ -99,6 +99,23 @@ empty strings. `binary_length_filter` compares bytes and bits in the
 same conjunction. Check filter and scan costs separately in native
 profiles. Keep integer and ordinary text predicates as controls.
 
+### Projections and subqueries
+
+`mise run bench:projection_pairs` compares each direct aggregate with a
+derived table, an inline CTE, a chain of renamed projections, a materialized
+CTE and a projection over a materialized reader. The chain narrows the
+selection in two stages. Also move a checked addition from the producer
+to the aggregate operand. Include the narrow integer control, exact totals,
+whole-table and grouped folds, mixed consumers and all-NULL inputs.
+
+Hold the 4,096-row fixture and output fixed within each family. Check
+answers across forms and cores, and compare plans, cardinalities and
+charges across cores for the same SQL. Each logical projection and CTE
+scan keeps its charge. Collect native paths separately from timed runs.
+A fused window counts the positions entering its first stage. A separate
+fold counts positions supplied by its producer. Neither needs materialized
+aggregate input rows, even when the CTE itself owns a result.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

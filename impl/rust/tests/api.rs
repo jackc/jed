@@ -1084,6 +1084,79 @@ fn execution_paths_array_reductions() {
 }
 
 #[test]
+fn execution_paths_projected_exact_integers() {
+    let path = tmp("paths-projected-exact.jed");
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Database::create(&path, CreateOptions::default()).unwrap();
+        let mut s = db.session(SessionOptions::default()).unwrap();
+        s.execute("CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64)", &[])
+            .unwrap();
+        s.execute(
+            "INSERT INTO t SELECT g,g%17,CASE WHEN g%7=0 OR g%17=11 THEN NULL \
+             ELSE (g-350)::i64*1000000000000 END FROM generate_series(1,700) AS g",
+            &[],
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let mut s = db
+        .session(SessionOptions {
+            capture_paths: true,
+            capture_plan: true,
+            max_cost: crate::Limit::At(100_000),
+            lifetime_max_cost: crate::Limit::At(1_000_000),
+            max_query_memory_bytes: crate::Limit::At(1 << 20),
+            ..Default::default()
+        })
+        .unwrap();
+    for (sql, path) in [
+        (
+            "SELECT k,sum(v)::i64,avg(v),min(v),count(v),count(*) FROM \
+             (SELECT k,v FROM t WHERE k>3) d GROUP BY k ORDER BY 1",
+            "group/typed",
+        ),
+        (
+            "WITH c AS MATERIALIZED (SELECT v AS x,k AS g FROM t) \
+             SELECT k,sum(v+v),avg(v),max(v),count(v),count(*) FROM \
+             (SELECT g AS k,x AS v FROM c WHERE g>3) d GROUP BY k ORDER BY 1",
+            "group/typed",
+        ),
+        (
+            "WITH c AS MATERIALIZED (SELECT v AS x,k AS g FROM t) \
+             SELECT sum(v),avg(v),count(v),count(*) FROM \
+             (SELECT g AS k,x AS v FROM c WHERE g>3) d",
+            "aggregate/typed",
+        ),
+        (
+            "WITH c AS MATERIALIZED (SELECT v,k FROM t) \
+             SELECT sum(v),avg(v),count(*) FROM c WHERE k>18",
+            "aggregate/typed",
+        ),
+    ] {
+        // Compare the native profile with a forced handover / reader spill.
+        s.set_work_mem(crate::Limit::At(1 << 20)).unwrap();
+        let mut typed = s.query(sql, &[]).unwrap();
+        let actual = typed.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let stats = typed.stats();
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == path && p.rows == Some(700) && p.materialized_rows == Some(0)),
+            "{sql}: {:?}",
+            stats.paths
+        );
+        s.set_work_mem(crate::Limit::At(1024)).unwrap();
+        let mut spilled = s.query(sql, &[]).unwrap();
+        let expected = spilled.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(stats.plan, spilled.stats().plan, "{sql}");
+        assert_eq!(stats.actual_cost, spilled.stats().actual_cost, "{sql}");
+    }
+}
+
+#[test]
 fn execution_paths_buffered_integer_groups() {
     let path = tmp("paths-buffered-groups.jed");
     let _ = std::fs::remove_file(&path);

@@ -15,6 +15,7 @@ const maxTypedSlots = 64
 type typedExpressions struct {
 	branchBound  int64 // maximum variable work per row
 	nativeInputs bool  // read the bound columns directly, including simple comparisons
+	borrowInputs bool  // input payloads supplied by another block
 	batch        typedBatch
 	inputs       []typedInput
 }
@@ -38,12 +39,16 @@ type typedExpr struct {
 }
 
 func (p *typedExpressions) add(class layoutClass) *typedExpr {
+	return p.addSlot(class, false)
+}
+
+func (p *typedExpressions) addSlot(class layoutClass, borrowed bool) *typedExpr {
 	n := len(p.batch.columns)
 	if n >= maxTypedSlots {
 		return nil
 	}
 	var c batchColumn
-	if class == layoutVarbytes || class == layoutDecimal {
+	if borrowed || class == layoutVarbytes || class == layoutDecimal {
 		c.class = class
 	} else if !c.init(class) {
 		return nil
@@ -67,7 +72,7 @@ func (p *typedExpressions) input(column int, class layoutClass) *typedExpr {
 	if x := p.boundInput(column); x != nil {
 		return x
 	}
-	x := p.add(class)
+	x := p.addSlot(class, p.borrowInputs)
 	if x != nil {
 		p.inputs = append(p.inputs, typedInput{column, x})
 	}

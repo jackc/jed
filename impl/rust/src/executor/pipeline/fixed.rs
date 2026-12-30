@@ -6,10 +6,10 @@ use crate::costs::MEMORY_DECIMAL_GROUP;
 use crate::decimal::Decimal;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Slot {
     pub index: usize,
-    scale: u32,
+    pub scale: u32,
 }
 
 // Keep the operand program separate from every other short-circuit
@@ -116,7 +116,7 @@ pub(in crate::executor) fn checked_integer(
 }
 
 impl Program {
-    // Only direct group operands admit these nodes. Other decimal
+    // Only aggregate inputs admit these nodes. Other decimal
     // programs retain their own arithmetic and variable-work rules.
     pub fn bind_group(
         &mut self,
@@ -372,10 +372,10 @@ fn coefficient_groups(x: i128) -> u32 {
 
 impl Total {
     #[inline]
-    pub fn add(&mut self, x: i128, slot: Slot) -> std::result::Result<(), ()> {
+    pub fn add(&mut self, x: i128, scale: u32) -> std::result::Result<(), ()> {
         self.before = self.groups;
         let old = if self.count == 0 {
-            work(slot.scale)
+            work(scale)
         } else {
             self.groups
         };
@@ -391,11 +391,11 @@ impl Total {
         (self.before as usize * unit, self.groups as usize * unit)
     }
 
-    pub fn finish(&self, slot: Slot, avg: bool) -> Result<Option<Decimal>> {
+    pub fn finish(&self, scale: u32, avg: bool) -> Result<Option<Decimal>> {
         if self.count == 0 {
             return Ok(None);
         }
-        let d = Decimal::from_unscaled_i128(self.sum, slot.scale as i32);
+        let d = Decimal::from_unscaled_i128(self.sum, scale as i32);
         Ok(Some(if avg {
             d.div(&Decimal::from_i64(self.count))?
         } else {
@@ -410,8 +410,6 @@ impl Total {
 pub(in crate::executor) struct IntegerSum(Total);
 
 impl IntegerSum {
-    const INPUT: Slot = Slot { index: 0, scale: 0 };
-
     /// A packed window may follow an ordinary row or a deferred value.
     /// SUM only needs to know whether any prior value was present.
     pub fn resume(sum: &Decimal, seen: bool) -> Option<Self> {
@@ -435,7 +433,7 @@ impl IntegerSum {
 
     pub fn add(&mut self, value: i64) -> Result<i64> {
         self.0
-            .add(i128::from(value), Self::INPUT)
+            .add(i128::from(value), 0)
             .map_err(|_| overflow(ScalarType::Int64))?;
         Ok(self.0.charge)
     }
@@ -452,10 +450,7 @@ impl IntegerSum {
     }
 
     pub fn finish(self) -> Result<Value> {
-        Ok(self
-            .0
-            .finish(Self::INPUT, false)?
-            .map_or(Value::Null, Value::Decimal))
+        Ok(self.0.finish(0, false)?.map_or(Value::Null, Value::Decimal))
     }
 }
 

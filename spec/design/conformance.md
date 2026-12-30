@@ -758,6 +758,10 @@ always true and the row constructor is outside the direct fold's
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against
   the same independently grouped values, including under forced spill.
+  Compare an ordered row fold with exact SUM and AVG over renamed
+  integer slots, both inline and above a materialization boundary.
+  Include values beyond binary64's exact integer range, totals beyond
+  signed 64 bits, a NULL key and an all-NULL group.
   **leaf_float_operand** checks a real and double precision group with
   independent NULL masks against an ordinary aggregate FILTER, including
   a permuted reader and a neighboring integer total. Compare inline and

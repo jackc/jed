@@ -1,0 +1,88 @@
+# Exact totals and ordinary consumers of projected integers share one input.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.derived_table, query.table_alias, query.cte, query.subquery_scalar, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.having, query.order_by, query.order_by_pk_scan, query.limit, query.offset, expr.arithmetic, cast.operator, types.i32, types.i64, types.decimal, resource.cost_limit, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE amounts (id i32 PRIMARY KEY, k i32, v i64)
+
+statement ok
+INSERT INTO amounts VALUES (1,1,5000000000000000001),(2,2,NULL),(3,1,5000000000000000003),(4,2,NULL),(5,NULL,-9007199254740993),(6,1,NULL),(7,NULL,9007199254740995)
+
+# A wide prefix, an all-NULL group, and cancellation beyond binary64 precision.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IIIDDI nosort
+SELECT k,count(*),count(v),sum(v),avg(v),max(v) FROM (SELECT v,k FROM amounts) d GROUP BY k ORDER BY k
+----
+1
+3
+2
+10000000000000000004
+5000000000000000002
+5000000000000000003
+2
+2
+0
+NULL
+NULL
+NULL
+NULL
+2
+2
+2
+1.00000000000000000000
+9007199254740995
+
+# Multiple aliases of one exact input survive chained windows and HAVING.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IDDI nosort
+WITH p AS NOT MATERIALIZED (SELECT v AS x,k,id FROM amounts ORDER BY id DESC LIMIT 6 OFFSET 1) SELECT g,avg(a),sum(b),min(b) FROM (SELECT k AS g,x AS a,x AS b FROM p WHERE id>1) d GROUP BY g HAVING count(a)>0 ORDER BY g
+----
+1
+5000000000000000003
+5000000000000000003
+5000000000000000003
+NULL
+-9007199254740993.0000
+-9007199254740993
+-9007199254740993
+
+# Both projections above the owned input preserve the source ordinals.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IDDI nosort
+WITH p AS MATERIALIZED (SELECT id,v,k FROM amounts) SELECT g,sum(x+1),avg(x),count(x) FROM (SELECT k AS g,v AS x FROM p WHERE id<5) d GROUP BY g ORDER BY g
+----
+1
+10000000000000000006
+5000000000000000002
+2
+2
+NULL
+NULL
+0
+
+# Independent readers of the sealed result select different inputs.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query DDI nosort
+WITH d AS MATERIALIZED (SELECT k,v FROM amounts) SELECT (SELECT sum(v) FROM d WHERE k=1),(SELECT avg(v) FROM d WHERE k=2),(SELECT count(v) FROM d)
+----
+10000000000000000004
+NULL
+4
+
+# An empty whole-table reduction still produces a result.
+query DDI nosort
+SELECT sum(v),avg(v),count(*) FROM (SELECT v FROM amounts LIMIT 0) d
+----
+NULL
+NULL
+0
+
+# Widen the accumulator only after evaluating the checked operand.
+statement error 22003
+SELECT sum(v+v) FROM (SELECT v FROM amounts) d
+
+statement error 22003
+WITH p AS MATERIALIZED (SELECT v FROM amounts) SELECT sum(v+v) FROM p

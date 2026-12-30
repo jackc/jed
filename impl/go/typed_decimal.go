@@ -415,6 +415,23 @@ func (op *pendingReduction) compareDecimal(v, prior u128, scale int16, row, slot
 // Visit selected coefficients in source order so the exact running prefix
 // and its work charge match the row fold.
 func (a *acc) addSlots(col *batchColumn, active *[4]uint64, unitCost int64, m *costMeter) error {
+	// Integer inputs stay at scale zero, and a 256-row batch has a
+	// bounded amount of prefix work. Keep the per-input checkpoints
+	// when cancellation can observe them.
+	if layoutClasses[col.class].integer && m.cancel == nil && a.sumDec.wide == nil && a.sumDec.scale == 0 {
+		var units int64
+		for j, w := range active {
+			present := w &^ binary.BigEndian.Uint64(col.nulls[8*j:])
+			for live := bits.Reverse64(present); live != 0; live &= live - 1 {
+				i := 64*j + bits.TrailingZeros64(live)
+				work, _ := a.sumDec.addInteger(col.integer(i))
+				units += work
+				a.markDecimal()
+			}
+		}
+		m.Charge(units * unitCost)
+		return m.Guard()
+	}
 	for j, w := range active {
 		present := w &^ binary.BigEndian.Uint64(col.nulls[8*j:])
 		for live := bits.Reverse64(present); live != 0; live &= live - 1 {

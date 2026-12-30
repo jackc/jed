@@ -90,7 +90,13 @@ export type GroupFold =
       payload: number;
     }
   | { kind: "float"; word: Word; totals: FloatTotals; first: boolean; op: FloatOp }
-  | { kind: "numeric"; slot: DecimalSlot; totals: DecimalTotals; first: boolean; avg: boolean };
+  | {
+      kind: "numeric";
+      input: DecimalSlot | number;
+      totals: DecimalTotals;
+      first: boolean;
+      avg: boolean;
+    };
 
 function grow(folds: GroupFold[], capacity: number) {
   for (const fold of folds) {
@@ -218,8 +224,11 @@ function aggregateFields(plan: SelectPlan, store: TableStore | null, prior: Deci
   const operands = plan.aggSpecs.map((spec) => {
     const expr = spec.operand;
     if (!expr) return undefined;
+    // Store readers can decode directly into a coefficient. An integer
+    // from an earlier projection stays available in its original slot.
     const exact =
-      spec.plan === "sumDecimal" || spec.plan === "avg" || decimalOperand(expr, store, prior);
+      (!!store && (spec.plan === "sumDecimal" || spec.plan === "avg")) ||
+      decimalOperand(expr, store, prior);
     const slots = exact ? decimals : columns;
     if (expr.kind === "column") {
       const prev = slots.get(expr.index);
@@ -846,7 +855,7 @@ export function* typedChainSteps(
   const project =
     base ||
     plan.groupExprs.length > 0 ||
-    plan.aggSpecs.some((s) => s.operand?.kind === "arith" || s.operand?.kind === "constDecimal");
+    plan.aggSpecs.some((s) => s.operand && s.operand.kind !== "column");
   if (mixed && project) return null;
   for (const p of project ? [...producers, plan] : producers) {
     if (p === plan) {
@@ -900,7 +909,7 @@ export function* typedChainSteps(
       if (type?.kind === "host") key.host = type.t;
     }
   }
-  const totals = new Map<DecimalSlot, DecimalTotals>();
+  const totals = new Map<DecimalSlot | number, DecimalTotals>();
   const floatTotals = new Map<Word, FloatTotals>();
   const folds: GroupFold[] = [];
   for (const [i, spec] of plan.aggSpecs.entries()) {
@@ -948,11 +957,14 @@ export function* typedChainSteps(
       });
     } else if (slot && !spec.collation && (op === "min" || op === "max")) {
       folds.push({ kind: "extremum", slot, min: op === "min", values: [], payload: 0 });
-    } else if (slot && (op === "sumDecimal" || op === "avg")) {
-      const prior = totals.get(slot);
-      const state = prior ?? new DecimalTotals(slot.scale);
-      if (!prior) totals.set(slot, state);
-      folds.push({ kind: "numeric", slot, totals: state, first: !prior, avg: op === "avg" });
+    } else if ((slot || (values[c] && !lane && !word)) && (op === "sumDecimal" || op === "avg")) {
+      // Bind the ordinal, not a specific array. A materialized reader
+      // advances its slots to the next sealed block between batches.
+      const input = slot ?? c;
+      const prior = totals.get(input);
+      const state = prior ?? new DecimalTotals(slot?.scale ?? 0);
+      if (!prior) totals.set(input, state);
+      folds.push({ kind: "numeric", input, totals: state, first: !prior, avg: op === "avg" });
     } else if (lane && !spec.collation && (op === "min" || op === "max")) {
       folds.push({
         kind: "text",
@@ -981,7 +993,7 @@ export function* typedChainSteps(
   }
   let variableBytes = 0;
   function replace(change: number) {
-    if (mixed) {
+    if (data) {
       variableBytes += change;
       return true;
     }
@@ -1018,15 +1030,16 @@ export function* typedChainSteps(
           admit(original + state + keyBytes + bytes)
       : admit(original + Math.max(state, bytes));
   }
-  function resident(reader: Owned) {
-    if (mixed) return mixedOverlap(0);
+  let statePeak = 0;
+  function resident(reader: Owned, finalized?: number) {
+    if (mixed) return mixedOverlap(finalized ?? 0);
     const stage = producers.length ? stages[0] : undefined;
     const bytes = stage ? stage.emitted * width : original;
     if (stage && !admit(stage.matches * reader.rowBytes + bytes)) return false;
     const filtered = width * kept;
     const extended = filtered + kept * plan.groupExprs.length * MEMORY_VALUE + decoratedPayload;
-    const state = groups.size * entry + groups.retained;
-    const rows = groups.size * output + groups.retained;
+    const state = groups.size * entry + groups.retained + variableBytes;
+    const rows = finalized ?? groups.size * output + groups.retained;
     const keyBytes = groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + groups.retained;
     if (!work) return admit(extended + Math.max(state, rows));
     // The ordinary blocking path copies survivors, then appends key
@@ -1034,11 +1047,12 @@ export function* typedChainSteps(
     return (
       bytes <= work &&
       extended <= work &&
+      state <= work &&
       keyBytes <= work &&
       rows <= work &&
       admit(bytes + filtered) &&
       (!plan.groupExprs.length || admit(filtered + extended)) &&
-      admit(extended + state + keyBytes + rows)
+      admit(extended + Math.max(statePeak, state + keyBytes + rows))
     );
   }
 
@@ -1175,10 +1189,16 @@ export function* typedChainSteps(
             continue;
           }
           if (fold.kind === "numeric") {
-            const x = fold.slot.value;
-            if (x === null) continue;
             const t = fold.totals;
-            if (fold.first && !t.add(at, x)) return false;
+            if (typeof fold.input === "number") {
+              const x = values[fold.input]![j]!;
+              if (x === NULL_INTEGER) continue;
+              if (fold.first && !t.addInteger(at, x)) return false;
+            } else {
+              const x = fold.input.value;
+              if (x === null) continue;
+              if (fold.first && !t.add(at, x)) return false;
+            }
             dynamic.decimal += t.work;
             if (work && !replace(t.change)) return false;
             continue;
@@ -1251,6 +1271,14 @@ export function* typedChainSteps(
         }
       }
       if (mixed && !mixedOverlap(0)) return false;
+      // An exact total can shrink on the next row. Retain the highest
+      // simultaneous state and key spool size for the complete reader.
+      if (data && !mixed && work && totals.size) {
+        const state = groups.size * entry + groups.retained + variableBytes;
+        if (state > work) return false;
+        const keyBytes = groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + groups.retained;
+        statePeak = Math.max(statePeak, state + keyBytes);
+      }
       if (work && !data && held > work) return false;
     }
     kept += folded;
@@ -1327,6 +1355,8 @@ export function* typedChainSteps(
     if (!admit(mixed && (work || producers.length) ? 2 * original : original)) return null;
     meter.charge(scan);
     if (costs) costs.scan = scan;
+    if (!keys.length && create() < 0) return null;
+    if (!data.length) meter.paths?.record(keys.length ? "group/typed" : "aggregate/typed", 0, 0);
     for (const [b, block] of data.blocks.entries()) {
       const n = block[0]!.length;
       if (shouldCooperate(n)) yield COOPERATE;
@@ -1350,7 +1380,7 @@ export function* typedChainSteps(
     if (e instanceof EngineError && e.state === "numeric_value_out_of_range") return null;
     throw e;
   }
-  if (mixed && !mixedOverlap(groupBytes(result))) return null;
+  if (data && !resident(data, groupBytes(result))) return null;
   meter.releaseQuery(held);
   if (eager) {
     const overlap = survivors + groupBytes(result);

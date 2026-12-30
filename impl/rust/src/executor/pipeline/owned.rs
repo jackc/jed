@@ -435,7 +435,12 @@ impl Engine {
         let [rel] = plan.rels.as_slice() else {
             return Ok(None);
         };
-        if !plan.group_keys.is_empty() {
+        if !plan.group_keys.is_empty()
+            || plan
+                .agg_specs
+                .iter()
+                .any(|s| matches!(s.plan, AggPlan::SumDecimal | AggPlan::Avg))
+        {
             return chain::materialized(plan, env, meter);
         }
         let Some(ci) = rel.cte else { return Ok(None) };

@@ -107,6 +107,9 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		tools.typed.declinedExpression++
 		return nil
 	}
+	// Only lazy pulls need a per-position cost prefix. This producer
+	// always admits its complete window or advances nothing.
+	scan.batch.perRow = nil
 	r := chain[len(chain)-1].reader
 	var reuse aggregateReuse
 	if accs != nil {
@@ -167,10 +170,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 			produced = 0
 		}
 		var active [4]uint64
-		charge := int64(n)*costs.StorageRowRead + produced*(costs.RowProduced+scan.projectCost)
-		for _, cost := range scan.charges[:n] {
-			charge += cost
-		}
+		charge := int64(n)*costs.StorageRowRead + produced*(costs.RowProduced+scan.projectCost) + scan.batch.extra
 		producerCharge := charge
 		if charge >= left {
 			tools.typed.replayed++
@@ -366,7 +366,15 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 		}
 		link.reader = r
 		for _, in := range r.inputs {
-			link.inputs = append(link.inputs, &source.columns[roots[in.column].slot])
+			src := &source.columns[roots[in.column].slot]
+			dst := &r.batch.columns[in.expr.slot]
+			// Reverse reads and widened constants gather into scratch
+			// instead of borrowing the producer's input lanes.
+			if r.borrowInputs && (i == 0 && p.child.scan.cur.reverse || dst.class != src.class) &&
+				dst.class != layoutDecimal && dst.class != layoutVarbytes && !dst.init(dst.class) {
+				return nil
+			}
+			link.inputs = append(link.inputs, src)
 		}
 		if i < len(p.stages) {
 			producer, source, roots = plan, &r.batch, r.roots

@@ -1,0 +1,106 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Compare direct aggregates with derived, inline and materialized projections under both cost limits"
+#MISE depends=["bench:workloads:build"]
+#USAGE flag "--time-ms <ms>" help="Target per query and core (default 100)"
+#USAGE flag "--resume <dir>" help="Resume a saved projection comparison"
+
+require_relative "../../scripts/lib/bench_paths"
+require "tmpdir"
+
+# A chain reverses the input slots and changes their names. Its second
+# predicate references the first projection. A sealed reader consumes a
+# projection of the same columns after the materialization boundary.
+nullable = [
+  "CREATE TABLE s(id i32 PRIMARY KEY, k i32 NOT NULL, v i64)",
+  "INSERT INTO s SELECT g,g%64,CASE WHEN g%7=0 OR g%64=47 THEN NULL ELSE (g-2048)::i64 END FROM generate_series(1,4096) g"
+]
+families = {
+  "sum" => "sum(v)::i64",
+  "narrow" => "sum(k)",
+  "whole" => "sum(v)::i64,count(v),count(*)",
+  "mixed" => "sum(v)::i64,avg(v)::i64,count(v),min(v),max(v)",
+  "computed" => "sum(v)::i64,count(*)",
+  "nullable" => "sum(v)::i64,avg(v)::i64,count(v),count(*)"
+}
+cases = families.flat_map do |family, aggregates|
+  grouped = family != "whole"
+  key = grouped ? "k," : ""
+  tail = grouped ? " GROUP BY k" : ""
+  operand = family == "computed" ? "v+v" : "v"
+  value = family == "computed" ? "v+v AS v" : "v"
+  body = "SELECT k,#{value} FROM s WHERE k>31"
+  outer = "SELECT #{key}#{aggregates} FROM"
+  direct = family == "computed" ? "SELECT k,sum(v+v)::i64,count(*) FROM" : outer
+  variants = {
+    "direct" => "#{direct} s WHERE k>31",
+    "derived" => "#{outer} (#{body}) d",
+    "inline" => "WITH d AS NOT MATERIALIZED (#{body}) #{outer} d",
+    "chain" => "#{outer} (SELECT g AS k,x AS v FROM (SELECT #{operand} AS x,k AS g FROM s WHERE k>=16 LIMIT 4096) p WHERE g>31) d",
+    "materialized" => "WITH d AS MATERIALIZED (#{body}) #{outer} d",
+    "reader" => "WITH c AS MATERIALIZED (SELECT #{operand} AS x,k AS g FROM s WHERE k>=16) #{outer} (SELECT g AS k,x AS v FROM c WHERE g>31) d"
+  }
+  if family == "computed"
+    # Move the addition across the boundary, keeping both the input
+    # and the result fixed. Materialization must still happen once.
+    variants["outer"] = "#{direct} (SELECT k,v FROM s WHERE k>31) d"
+    variants["sealed"] = "WITH d AS MATERIALIZED (SELECT k,v FROM s WHERE k>31) #{direct} d"
+  end
+  variants.map do |variant, query|
+    {"name" => "projection_#{family}_#{variant}", "kind" => "query", "dataset" => "scratch",
+     "seed" => 30, "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
+     "expect_rows_per_iter" => grouped ? 32 : 1,
+     "setup_sql" => family == "nullable" ? nullable : BenchPaths::KERNEL_SETUP, "sql" => query + tail}
+  end
+end
+
+resume = ENV["usage_resume"]
+abort "resume restores the time target" if resume && ENV["usage_time_ms"]
+dir = resume || "bench/results/projection-pairs-#{Tasks.stamp}"
+ms = resume ? BenchRun.saved(dir, "cost").fetch("time_ms") : BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
+ENV["JED_BENCH_KEY_EXTENSIONS"] = "1"
+BenchRun.lock do
+  Dir.mktmpdir("projection-pairs-", "bench/data") do |source|
+    FileUtils.cp("bench/corpus/datasets.toml", source)
+    BenchRun.write("#{source}/benchmarks.toml", TomlRB.dump({"schema_version" => 1, "bench" => cases}))
+    BenchCost.collect(dir, source, "bench/data", ms, [], resume, paths: true)
+  end
+  profiles = nil
+  paths = BenchCost::DRIVERS.to_h do |driver|
+    file = "#{dir}/profiles/#{driver.key}.jsonl"
+    nodes = File.foreach(file).to_h { |line| JSON.parse(line).take(2) }
+    profiles ||= nodes
+    abort "projection profile mismatch on #{driver.lang}" unless nodes == profiles
+    [driver.lang, BenchPaths.verify(file, "plan_paths", profiles)]
+  end
+  checksums = {}
+  report = [%w[case core us estimate cost paths]]
+  BenchResults.load_dir(dir).each do |row|
+    name = row.fetch("bench")
+    _, family, variant = name.split("_")
+    core = row.fetch("lang")
+    checksums[family] ||= row.fetch("checksum")
+    abort "#{name} answer mismatch on #{core}" unless row.fetch("checksum") == checksums.fetch(family)
+    _, cost, events = paths.fetch(core).fetch(name).first
+    kind = family == "whole" ? "aggregate" : "group"
+    folds = events.select { |event| event.first.start_with?("#{kind}/") }
+    # Fused producer + consumer windows count all positions entering
+    # the window. A separate consumer sees just the selected positions.
+    inputs = case variant
+    when "direct" then [4096]
+    when "materialized", "sealed" then [2048]
+    when "reader" then [2048, 3072]
+    else [2048, 4096]
+    end
+    allowed = ["#{kind}/typed"]
+    allowed << "#{kind}/packed" if variant == "direct"
+    abort "#{name} lost batch #{kind} on #{core}: #{events.inspect}" unless
+      folds.all? { |event| allowed.include?(event.first) && event[3] == 0 } &&
+      inputs.include?(folds.sum { |event| event[2] }) && events.none? { |event| event.first == "fallback/#{kind}" }
+    report << [name, core, format("%.2f", row.fetch("ns_per_op") / 1000.0), profiles.fetch(name).first[2],
+               cost, events.map(&:first).join(" ")]
+  end
+  lines = report.map { |r| r.join("\t") }
+  BenchRun.write("#{dir}/report.tsv", lines.join("\n") + "\n")
+  puts lines
+end
