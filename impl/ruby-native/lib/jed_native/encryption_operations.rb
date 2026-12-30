@@ -25,16 +25,20 @@ module JedNative
 
   # Credential change and rekey on a file database (spec/fileformat/encrypted.md §5, §12).
   module StorageEncryption
-    # Rewrap the data key for a new credential, writing only the key block: the new copy over the
-    # one not selected, then over the other, each followed by a barrier (encrypted.md §5).
-    def change_credential(credential, kdf = nil)
+    # The key block of `credential`. Its draws and the KDF come before the change asks for the writer
+    # slot (encrypted.md §8).
+    def credential_block(credential, kdf = nil)
       ensure_open(write: true)
       raise Error.new('55000', 'a page client cannot change its owner\'s credential') if @service_remote
       raise Error.new('28P03', 'the database is not encrypted') unless encrypted?
       raise Error.new('22023', 'a credential must be a JedNative::Credential') unless credential.is_a?(Credential)
+      @codec.crypto.rewrap(credential, kdf)
+    end
+
+    # Rewrap the data key for a new credential, writing only the key block: the new copy over the
+    # one not selected, then over the other, each followed by a barrier (encrypted.md §5).
+    def change_credential(block)
       crypto = @codec.crypto
-      # The KDF runs before the writer gate is taken.
-      block = crypto.rewrap(credential, kdf)
       operation = lambda do
         @mutex.synchronize do
           ensure_open(write: true)
@@ -69,10 +73,9 @@ module JedNative
       nil
     end
 
-    # Rewrite the file under a new data key, encrypted for credential (nil: plaintext), every tree
-    # rebuilt by ascending insertion at the target layout (encrypted.md §12). Like compaction it never
-    # waits and replaces the file by rename.
-    def rekey(credential, kdf = nil, scratch_sealed: false)
+    # The codec of a file rekeyed for `credential`, nil for plaintext. Its draws and the KDF come before
+    # the rekey asks for the writer slot, as a credential change's do.
+    def rekey_target(credential, kdf = nil, scratch_sealed: false)
       ensure_open(write: true)
       raise Error.new('55006', 'a page client cannot rekey its owner') if @service_remote
       unless credential.nil? || credential.is_a?(Credential)
@@ -82,9 +85,12 @@ module JedNative
         raise Error.new('55000', 'encrypting needs scratch_encryption = on') unless scratch_sealed
         raise Error.new('0A000', 'an encrypted database needs a page size of at least 1024') if @page_size < Crypto::MIN_PAGE_SIZE
       end
-      # The target's key block (and its KDF) is derived before anything is held.
-      random = encrypted? ? @codec.crypto.random : @key_random
-      target = credential && PageCodec.create(credential, kdf, random)
+      credential && PageCodec.create(credential, kdf, encrypted? ? @codec.crypto.random : @key_random)
+    end
+
+    # Rewrite the file under the target's data key, every tree rebuilt by ascending insertion at its
+    # layout (encrypted.md §12). Like compaction it never waits and replaces the file by rename.
+    def rekey(target)
       operation = lambda do
         flush(shrink: false)
         load
@@ -179,12 +185,19 @@ module JedNative
 
   # Database#change_credential and Database#rekey (spec/design/api.md, "Encryption at rest").
   module DatabaseEncryption
-    def change_credential(name, credential, kdf = nil) = encryption_operation(name) { |storage, _| storage.change_credential(credential, kdf) }
+    def change_credential(name, credential, kdf = nil)
+      block = nil
+      encryption_operation(name, before: ->(storage) { block = storage.credential_block(credential, kdf) }) do |storage, _|
+        storage.change_credential(block)
+      end
+    end
 
     def rekey(name, credential, kdf = nil)
-      encryption_operation(name, rekey: true) do |storage, attachment|
-        storage.rekey(credential, kdf, scratch_sealed: @engine.scratch_sealed?)
-        @engine.send(:adopt_storage_pages, storage, attachment ? String(name) : nil)
+      target = nil
+      prepare = ->(storage) { target = storage.rekey_target(credential, kdf, scratch_sealed: @engine.scratch_sealed?) }
+      encryption_operation(name, rekey: true, before: prepare) do |storage, attachment|
+        storage.rekey(target)
+        @engine.send(:adopt_storage_pages, storage, attachment ? String(name) : nil, loaded: true)
         if attachment
           attachment[:storage_signature] = @engine.send(:storage_signature, @engine.export_attachment_storage(String(name)))
         else
@@ -200,7 +213,7 @@ module JedNative
 
     private
 
-    def encryption_operation(name, rekey: false)
+    def encryption_operation(name, rekey: false, before: nil)
       name = String(name)
       @shared_mutex.synchronize do
         shared_open!
@@ -209,6 +222,7 @@ module JedNative
         storage = attachment ? attachment[:storage] : @engine.instance_variable_get(:@storage)
         raise Error.new('55000', 'an in-memory database is not encrypted') unless storage
         raise Error.new('25006', 'database is read-only') if attachment&.dig(:read_only) || storage.read_only?
+        before&.call(storage)
         raise Error.new('55006', 'database is in use') unless @writer.nil? && (!rekey || @pins.empty?)
         storage.load
         yield storage, attachment

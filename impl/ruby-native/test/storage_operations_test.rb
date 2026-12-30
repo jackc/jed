@@ -35,6 +35,36 @@ Dir.mktmpdir('jed-ruby-operations') do |directory|
   copy.close
   db.close
 
+  # Pages a relaxed batch held back belong to the image that compaction replaced.
+  path = File.join(directory, 'relaxed')
+  db = JedNative.create(path, synchronous: :off, flush_interval_ms: 0)
+  db.execute('CREATE TABLE t (id i64 PRIMARY KEY, a i32[])')
+  db.execute('CREATE INDEX ON t USING gin (a)')
+  db.execute('INSERT INTO t SELECT g, ARRAY[g % 5, g % 9] FROM generate_series(1, 24) g')
+  db.compact
+  db.execute('INSERT INTO t (id) VALUES (100)')
+  db.close
+  JedNative.open(path) { |reopened| assert(reopened.integrity_check.ok?, 'the commit after a compaction freed a live page') }
+
+  # Compaction reads its image back, so a row id counter starts over as it does at an open (format.md
+  # *Rowid reconstruction*).
+  images = [false, true].map do |reopen|
+    path = File.join(directory, "rowids-#{reopen}")
+    db = JedNative.create(path)
+    db.execute('CREATE TABLE u (d i32)')
+    db.execute('INSERT INTO u SELECT g FROM generate_series(1, 20) g')
+    db.execute('TRUNCATE u')
+    db.compact
+    if reopen
+      db.close
+      db = JedNative.open(path)
+    end
+    db.execute('INSERT INTO u VALUES (1)')
+    db.close
+    File.binread(path)
+  end
+  assert(images[0] == images[1], 'a compaction kept a row id counter')
+
   path = File.join(directory, 'file')
   db = JedNative.create(path, synchronous: :off)
   db.execute('CREATE TABLE t (id i64 PRIMARY KEY)')

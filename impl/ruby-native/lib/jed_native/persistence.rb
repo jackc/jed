@@ -179,7 +179,9 @@ module JedNative
 
     private
 
-    def adopt_storage_pages(storage, domain)
+    # `loaded`: the file was written anew and read back, so each row id counter starts over from the
+    # stored keys (format.md *Rowid reconstruction*).
+    def adopt_storage_pages(storage, domain, loaded: false)
       catalog = storage.load[:tables].to_h { |entry| [entry[:name], entry] }
       catalog_types = storage_type_registry
       @tables.transform_values! do |table|
@@ -198,6 +200,7 @@ module JedNative
         raw_indexes.each_value { |index| indexes << import_index(entry, index) }
         rowids = entry[:pk].empty? ? rows.rowids(FileFormat.new) : PageSequence.new(rows.length, ->(index) { index })
         clean = table.reject { |key, _| key == :index_rebuild_generation || key.to_s.start_with?('native_') }
+        clean[:next_rowid] = next_stored_rowid(rows, rowids) if loaded && entry[:pk].empty?
         clean.merge(storage_entry: entry, rows: rows, rowids: rowids, indexes: indexes,
                     storage_rows: rows, storage_statistics: entry[:statistics], storage_tree_profile: rows.profile,
                     storage_tree_rows: rows, storage_keys: rows.keys)

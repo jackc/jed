@@ -14,7 +14,7 @@ module JedNative
         if storage
           storage.load
           storage.compact
-          @engine.send(:adopt_storage_pages, storage, name == 'main' ? nil : name)
+          @engine.send(:adopt_storage_pages, storage, name == 'main' ? nil : name, loaded: true)
           if attachment
             attachment[:storage_signature] = @engine.send(:storage_signature, @engine.export_attachment_storage(name))
           else

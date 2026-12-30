@@ -373,9 +373,48 @@ module RubyEncryptionTest
     end
   end
 
+  # A page-identical backup reads the interiors that a commit kept in place, whose own pointers are old.
+  def self.backup_after_a_kept_interior
+    Dir.mktmpdir('ruby-native-encryption') do |dir|
+      path = File.join(dir, 'a.jed')
+      JedNative.create(path, credential: golden_key, fsync: false) do |db|
+        db.execute('CREATE TABLE t (id i64 PRIMARY KEY, v i64, s text)')
+        db.execute('CREATE INDEX ON t (v)')
+        db.execute('INSERT INTO t SELECT g, g * 7919 % 1000, repeat(g::text, 200) FROM generate_series(225, 256) g')
+        db.execute('UPDATE t SET s = 5 || s WHERE id % 5 = 0')
+      end
+      JedNative.open(path, credential: golden_key, fsync: false) do |db|
+        db.execute('REINDEX TABLE t')
+        db.backup("#{path}.bak", form: :page_identical)
+      end
+      JedNative.open("#{path}.bak", credential: golden_key) { |db| assert(db.integrity_check.ok?, 'the backup is damaged') }
+    end
+  end
+
+  # A credential change draws its salt and nonce when it is called, also when it is then refused
+  # (encrypted.md §8), so the next change draws others.
+  def self.refused_changes_draw
+    Dir.mktmpdir('ruby-native-encryption') do |dir|
+      environment = JedNative::Environment.new.send(:insecure_seeded_key_entropy, GOLDEN_SEED)
+      blocks = [false, true].map do |refused|
+        JedNative.create(File.join(dir, refused.to_s), credential: golden_key, fsync: false, environment: environment) do |db|
+          if refused
+            writer = db.session
+            writer.execute('BEGIN')
+            error('55006') { db.change_credential('main', golden_key) }
+            writer.execute('ROLLBACK')
+          end
+          db.change_credential('main', golden_key)
+          db.engine.instance_variable_get(:@storage).crypto.key_block
+        end
+      end
+      assert(blocks[0] != blocks[1], 'a refused credential change drew nothing')
+    end
+  end
+
   def self.run
     tests = %i[vector_xaes vector_keys golden_roundtrip golden_sql golden_rekey credential_errors credential_change
-               compaction_and_backup scratch_and_attachments]
+               compaction_and_backup scratch_and_attachments backup_after_a_kept_interior refused_changes_draw]
     tests.each do |name|
       public_send(name)
       puts "ruby-native encryption: #{name} passed"
