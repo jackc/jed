@@ -682,6 +682,11 @@ module JedNative
         end
         return Expression.new(kind: :cast, type: target, args: [operand], extra: node)
       end
+      if text_target && target_name == 'bpchar'
+        # The output is a text, and the padding a cast of that text.
+        output = Expression.new(kind: :cast, type: 'text', args: [operand], extra: { kind: :cast, type: 'text', host_output: true })
+        return node.merge(expr: { kind: :resolved_expression, expression: output })
+      end
       if text_target || %w[text bpchar varchar].include?(target_name)
         return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [operand], extra: node.merge(host_output: true))
       end

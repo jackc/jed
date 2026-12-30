@@ -65,6 +65,9 @@ module NativeHostTypeTests
       assert(row.all? { |value| value.is_a?(JedNative::HostValue) }, "host columns read as host values: #{row.inspect}")
       assert(row.map(&:to_s) == ['10.0.0.1', '#5', 'yes'], "host values render by their output: #{row.map(&:to_s).inspect}")
       assert(row[1].int == 5 && row[2].bool == true, 'lanes of the integer and bool classes')
+      # A length cuts or pads the output, whether or not a cast to text is registered.
+      cast = db.execute('SELECT a::varchar(4), a::char(12), a::char, o::varchar(1), o::char(3), a::varchar FROM h').rows.first.map(&:to_s)
+      assert(cast == ['10.0', '10.0.0.1    ', '1', '#', '#5 ', '10.0.0.1/32'], "host values cast to limited strings: #{cast.inspect}")
       # A host value binds as a parameter of its type.
       found = db.query('SELECT id FROM h WHERE o = $1', JedNative::HostValue.int('ord64', 5)).rows
       assert(found == [[1]], "a host value binds by type: #{found.inspect}")
