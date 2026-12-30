@@ -6,8 +6,8 @@ require_relative 'memory_storage'
 module JedNative
   module StorageLimits
     attr_accessor :max_temp_storage_bytes
-    # Returns the oldest main version a live reader pins (nil for none), the committed main version,
-    # and whether this session has an open cursor.
+    # Returns the oldest main version a live reader pins (nil for none), and whether this session has an
+    # open cursor.
     attr_writer :readers_provider
 
     def initialize(max_storage_bytes: 0, max_temp_storage_bytes: 0, page_size: 8192, **options)
@@ -36,7 +36,7 @@ module JedNative
     def seed_memory_image(bytes, decoded)
       meta = decoded[:meta]
       @memory_domains['main'] = MemoryStorage.new(statistics_codec, page_size: storage_page_size, image: bytes, state: export_storage,
-                                                  version: meta[:txid], live: meta[:live], free_pages: decoded[:free_pages])
+                                                  version: meta[:txid], meta: meta, free_pages: decoded[:free_pages])
     end
 
     def dispatch(statement)
@@ -52,27 +52,28 @@ module JedNative
       # COMMIT can apply ON COMMIT DELETE ROWS after the last statement's
       # inventory refresh. Publish the resulting tree, including an empty root.
       refresh_primary_indexes
+      # Limits are checked in this order: attachments by name, then main (memory.md §8.3).
       states = {}
-      states['main'] = export_storage unless @storage
-      @attachments.each do |name, attachment|
+      @attachments.sort_by { |name, _| name.b }.each do |name, attachment|
         states[name] = export_attachment_storage(name) unless attachment[:storage]
       end
+      states['main'] = export_storage unless @storage
       temporary = @tables.values.any? { |table| table[:temporary] } || @memory_domains.key?('temp')
       states['temp'] = export_temp_storage if temporary
       staged = []
-      oldest, version, cursors = @readers_provider ? @readers_provider.call : [nil, 0, false]
+      oldest, cursors = @readers_provider ? @readers_provider.call : [nil, false]
       states.each do |name, state|
         domain = @memory_domains[name] ||= MemoryStorage.new(statistics_codec, page_size: storage_page_size)
         signature, committed = storage_signature(state), storage_signature(domain.state)
         next if signature == committed && !(name != 'temp' && @changed_domains.include?(name == 'main' ? nil : name))
         limit = name == 'temp' ? 0 : @storage_limits.fetch(name, 0)
-        plan = domain.prepare(state, limit: limit, oldest: (oldest if name == 'main'), compact: oldest.nil? || oldest >= version, version: version)
+        plan = domain.prepare(state, merge: mergeable_version(name, oldest, cursors), limit: limit, name: name)
         set = commit_table_set(committed, signature, name == 'main' ? nil : name) if @commit_listener && name != 'temp'
         staged << [domain, plan, state, name, set]
       end
       super
       staged.each do |domain, plan, state, name|
-        domain.adopt(plan, state, compact: name == 'temp' ? !cursors : oldest.nil?, version: version + 1)
+        domain.adopt(plan, state, quiet: name == 'temp' ? !cursors : oldest.nil?)
       end
       # In-memory domains report their commits through the handle's notifier (change-notifications.md §4).
       staged.select { |*, set| set }.sort_by { |_, _, _, name| [name == 'main' ? 0 : 1, name.b] }.each do |domain, _, _, name, set|
@@ -81,6 +82,14 @@ module JedNative
     end
 
     private
+
+    # The newest version whose orphans no reader needs any more (transactions.md §8). A reader pins the
+    # handle's version, which main's commits number. The commits of an attachment and of the temp domain
+    # have numbers of their own, so they reuse all of their orphans or none.
+    def mergeable_version(name, oldest, cursors)
+      return oldest || Float::INFINITY if name == 'main'
+      (name == 'temp' ? cursors : oldest) ? -1 : Float::INFINITY
+    end
 
     def export_temp_storage
       base = export_storage

@@ -518,7 +518,7 @@ module JedNative
     def reclamation_due?
       leaked = @meta[:page_count] - @codec.first_body - @free_pages.length - @meta[:live] -
                (@meta[:free_chain] || []).length - (@meta[:manifest_pages] || []).length - (@held_orphans || []).length
-      @live_at_compaction.zero? || leaked > FreeListPlan::COMPACT_MIN_PAGES && leaked * FreeListPlan::LEAK_DEN > @meta[:live]
+      @live_at_compaction.zero? || leaked > Reclamation::COMPACT_MIN_PAGES && leaked * Reclamation::LEAK_DEN > @meta[:live]
     end
 
     def plan_commit(snapshot)

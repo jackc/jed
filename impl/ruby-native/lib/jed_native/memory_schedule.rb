@@ -56,6 +56,12 @@ module JedNative
     CONTINUATIONS_PER_BLOCK = 8
   end
 
+  # The backstop rebuild of a free list (spec/cost/schedule.toml [reclamation]).
+  module Reclamation
+    COMPACT_MIN_PAGES = 16
+    LEAK_DEN = 16
+  end
+
   # Integer estimator constants (spec/cost/estimator.toml).
   module EstimatorData
     SCHEMA_VERSION = 1

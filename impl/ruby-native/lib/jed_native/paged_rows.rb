@@ -91,7 +91,7 @@ module JedNative
     def overflow_of(leaf) = @overflow_ids && @overflow_ids[leaf] || leaf[:overflow_pages] || []
     def claim(reached, page)
       raise Error.new('XX001', 'a committed node has no page') unless page
-      raise Error.new('XX001', "page #{page} has multiple owners") unless reached.add?(page)
+      raise Error.new('XX001', 'a page is referenced twice') unless reached.add?(page)
     end
   end
 

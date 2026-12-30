@@ -250,7 +250,7 @@ module JedNative
     end
     # The readers a commit of this session's in-memory domains must wait for.
     def shared_readers(child)
-      @shared_mutex.synchronize { [@pins.values.map(&:first).min, @logical_version, child.open_cursors?] }
+      @shared_mutex.synchronize { [@pins.values.map(&:first).min, child.open_cursors?] }
     end
     def shared_unpin(child) = @shared_mutex.synchronize { @pins.delete(child.object_id) }
     def shared_acquire(child)

@@ -10,6 +10,9 @@ lines.concat(["  end", "", "  # Cost-unit weights (spec/cost/schedule.toml [[uni
 data.fetch('unit').each { |unit| lines << "    #{unit.fetch('id').upcase} = #{unit.fetch('weight')}" }
 lines.concat(["  end", "", "  # Block sizes of character work (spec/cost/schedule.toml [character_work]).", "  module CharacterWork"])
 data.fetch('character_work').each { |key, value| lines << "    #{key.upcase} = #{value}" }
+# compact_growth is retired from the supported cores, and this core follows them (incremental-reclaim.md §10).
+lines.concat(["  end", "", "  # The backstop rebuild of a free list (spec/cost/schedule.toml [reclamation]).", "  module Reclamation"])
+data.fetch('reclamation').each { |key, value| lines << "    #{key.upcase} = #{value}" unless key == 'compact_growth' }
 estimator = TomlRB.load_file(File.join(root, 'spec/cost/estimator.toml'))
 lines.concat(["  end", "", "  # Integer estimator constants (spec/cost/estimator.toml).", "  module EstimatorData"])
 estimator.each { |key, value| lines << "    #{key.upcase} = #{value}" if value.is_a?(Integer) }

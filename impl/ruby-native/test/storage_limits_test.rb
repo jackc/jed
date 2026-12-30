@@ -50,7 +50,7 @@ module NativeStorageLimitsTest
       database.execute("UPDATE t SET v = #{value}")
       counts << pages.call
     end
-    raise "page counts #{counts}" unless counts == [18, 18, 20, 22, 24, 30, 30, 16, 18, 20]
+    raise "page counts #{counts}" unless counts == [17, 18, 18, 18, 18, 22, 22, 16, 18, 18]
     database.close
   end
 

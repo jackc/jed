@@ -1,11 +1,9 @@
 # frozen_string_literal: true
 
+require_relative 'memory_schedule'
+
 module JedNative
-  # spec/cost/schedule.toml [reclamation], frozen with this experiment.
   class FreeListPlan
-    COMPACT_MIN_PAGES = 16
-    COMPACT_GROWTH = 2
-    LEAK_DEN = 16
     attr_reader :free, :head, :live_at_compaction, :protected, :compacted, :manifest_ids, :remap, :free_chain, :held_orphans
 
     def initialize(codec, commit, page_size, previous_live, txid, slot, truncate: true, reclaim: true, pending: {}, deferred_free: [], orphans: nil, held_orphans: [], rebuild: false)
