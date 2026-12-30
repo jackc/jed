@@ -60,16 +60,16 @@ module JedNative
     end
 
     def gist_range_contains_range?(elem, outer, inner)
-      return true if inner == :empty
-      return false if outer == :empty
+      return true if inner.equal?(:empty)
+      return false if outer.equal?(:empty)
       gist_compare_ends(elem, outer, inner, :lower) <= 0 && gist_compare_ends(elem, inner, outer, :upper) <= 0
     end
 
     # The union of two components. An end of `a` gives way only to one that is strictly wider.
     def gist_comp_union(op, a, b)
       if op[:kind] == :range
-        return a if b == :empty
-        return b if a == :empty
+        return a if b.equal?(:empty)
+        return b if a.equal?(:empty)
         elem = op[:elem]
         low = gist_compare_ends(elem, b, a, :lower).negative? ? b : a
         high = gist_compare_ends(elem, b, a, :upper).positive? ? b : a
@@ -88,10 +88,6 @@ module JedNative
       when :range then gist_range_contains_range?(op[:elem], cover, bound)
       else cover[0] <= bound[0] && bound[1] <= cover[1]
       end
-    end
-
-    def gist_union(ops, a, b)
-      ops.each_index.map { |k| gist_comp_union(ops[k], a[k], b[k]) }
     end
 
     def gist_encode_bound(ops, bound)
@@ -121,7 +117,38 @@ module JedNative
     # The cover of a node's entries, folded in slot order.
     def gist_node_union(ops, node)
       items = node[:leaf] ? node[:entries] : node[:children]
-      items.each.with_index.reduce(nil) { |cover, ((bound, _), i)| i.zero? ? bound : gist_union(ops, cover, bound) }
+      return items.dig(0, 0) if items.length < 2
+      ops.each_with_index.map do |op, k|
+        next gist_ranges_union(op[:elem], items, k) if op[:kind] == :range
+        cover = nil
+        items.each_with_index { |(bound, _), i| cover = i.zero? ? bound[k] : gist_comp_union(op, cover, bound[k]) }
+        cover
+      end
+    end
+
+    # gist_comp_union folded over component `k` of `items`.
+    def gist_ranges_union(elem, items, k)
+      low = high = nil
+      items.each do |item|
+        range = item[0][k]
+        next if range.equal?(:empty)
+        next low = high = range unless low
+        lower, least = range[:lower], low[:lower]
+        if lower.is_a?(Integer) && least.is_a?(Integer) && lower != least
+          low = range if lower < least
+        elsif gist_compare_ends(elem, range, low, :lower).negative?
+          low = range
+        end
+        upper, greatest = range[:upper], high[:upper]
+        if upper.is_a?(Integer) && greatest.is_a?(Integer) && upper != greatest
+          high = range if upper > greatest
+        elsif gist_compare_ends(elem, range, high, :upper).positive?
+          high = range
+        end
+      end
+      return :empty unless low
+      return low if low.equal?(high)
+      { lower: low[:lower], upper: high[:upper], lower_inc: low[:lower_inc], upper_inc: high[:upper_inc] }
     end
 
     def gist_row_size_error(size, limit)
@@ -246,17 +273,17 @@ module JedNative
       best = 0
       top = nil
       children.each_with_index do |(cover, _), i|
-        merged = gist_union(ops, cover, bound)
-        candidate = ops.each_index.map { |k| [gist_comp_covers?(ops[k], cover[k], bound[k], merged[k]), merged[k]] }
-        if top
-          comparison = 0
-          ops.each_index do |k|
-            comparison = gist_compare_candidates(ops[k], candidate[k], top[k])
-            break unless comparison.zero?
-          end
-          next if comparison.positive?
+        candidate = Array.new(ops.length)
+        worse = decided = false
+        ops.each_with_index do |op, k|
+          merged = gist_comp_union(op, cover[k], bound[k])
+          candidate[k] = [gist_comp_covers?(op, cover[k], bound[k], merged), merged]
+          next if top.nil? || decided
+          comparison = gist_compare_candidates(op, candidate[k], top[k])
+          break worse = true if comparison.positive?
+          decided = comparison.negative?
         end
-        best, top = i, candidate
+        best, top = i, candidate unless worse
       end
       best
     end
