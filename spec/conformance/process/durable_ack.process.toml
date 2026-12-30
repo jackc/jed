@@ -1,0 +1,137 @@
+schema_version = 1
+name = "durable-ack"
+description = "The durable floor under the page service (spec/design/validated-cow.md §4.2, spec/design/api.md §2.11). A synchronous = off owner reports the floor behind its commits until it flushes. Its relaxed page client cannot see the floor, flush, or commit from a session whose commit durability is local (0A000 each), while its ordinary commits join the owner's batch and the owner's flush covers them. A synchronous = on client's commit runs its own barrier on the owner, so it moves the owner's floor, and a local session is allowed there. The owner's own local commit returns durable."
+requires = ["file.page_service"]
+
+[[step]]
+actor = "a"
+command = "start"
+argument = "create synchronous=off"
+
+[[step]]
+actor = "a"
+command = "durable_version"
+expect = "1"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE TABLE t (id i64 PRIMARY KEY, v text)"
+
+[[step]]
+actor = "a"
+command = "data_version"
+expect = "2"
+
+[[step]]
+actor = "a"
+command = "flush"
+
+[[step]]
+actor = "a"
+command = "durable_version"
+expect = "2"
+
+# A relaxed page client: the owner holds the floor, and the client is told nothing of it.
+[[step]]
+actor = "b"
+command = "start"
+argument = "open synchronous=off"
+
+[[step]]
+actor = "b"
+command = "role"
+expect = "client"
+
+[[step]]
+actor = "b"
+command = "durable_version"
+expect_error = "0A000"
+
+[[step]]
+actor = "b"
+command = "flush"
+expect_error = "0A000"
+
+[[step]]
+actor = "b"
+command = "exec_local"
+sql = "INSERT INTO t VALUES (1, 'refused')"
+expect_error = "0A000"
+
+# Its ordinary commit joins the owner's batch. The owner's flush covers it before any session of the
+# owner has read it.
+[[step]]
+actor = "b"
+command = "exec"
+sql = "INSERT INTO t VALUES (2, 'b')"
+
+[[step]]
+actor = "a"
+command = "flush"
+
+[[step]]
+actor = "a"
+command = "durable_version"
+expect = "3"
+
+[[step]]
+actor = "a"
+command = "data_version"
+expect = "3"
+
+# A synchronous client's commit runs its own barrier on the owner: the owner's floor follows it, and
+# the commit already meets `local`.
+[[step]]
+actor = "c"
+command = "start"
+argument = "open"
+
+[[step]]
+actor = "c"
+command = "role"
+expect = "client"
+
+[[step]]
+actor = "c"
+command = "exec_local"
+sql = "INSERT INTO t VALUES (3, 'c')"
+
+[[step]]
+actor = "a"
+command = "data_version"
+expect = "4"
+
+[[step]]
+actor = "a"
+command = "durable_version"
+expect = "4"
+
+# The owner's own local commit returns durable.
+[[step]]
+actor = "a"
+command = "exec_local"
+sql = "INSERT INTO t VALUES (4, 'a')"
+
+[[step]]
+actor = "a"
+command = "durable_version"
+expect = "5"
+
+[[step]]
+actor = "a"
+command = "query_i64"
+sql = "SELECT count(*), sum(id)::i64 FROM t"
+expect = "3:9"
+
+[[step]]
+actor = "c"
+command = "close"
+
+[[step]]
+actor = "b"
+command = "close"
+
+[[step]]
+actor = "a"
+command = "close"

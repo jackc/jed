@@ -601,6 +601,14 @@ async function runOne(
         ? await eng.queryInt(`SELECT count(*) FROM ${writeTable(b.sql)}`)
         : 0n;
 
+    if (b.kind === "concurrent_write") {
+      // One engine thread: sessions never queue on the writer gate, so there is nothing to
+      // measure (benchmarks.md §8.1.1).
+      process.stderr.write(
+        `  skip: ${cfg.engine}/${cfg.lang}/${cfg.variant} has no concurrent_write support\n`,
+      );
+      return null;
+    }
     if (b.kind === "concurrent_read") {
       if (eng.concurrentRead === undefined) {
         process.stderr.write(

@@ -156,6 +156,35 @@ until its next batch fills or it closes. The interval is measured on the databas
 a test that installs a manual clock controls exactly when it fires. This is different from `skip_fsync`, which skips
 the flushes entirely and can leave a corrupted file after an OS crash: use it only for scratch data.
 
+### Waiting for a commit to be durable
+
+A server that handles many requests at once usually wants both: no acknowledged write lost, and
+more than one commit per flush. Open the database with `synchronous` off and give the sessions that
+must not lose a commit the commit durability `local`: `commit_durability: CommitDurability::Local`
+(Rust), `CommitDurability: jed.CommitLocal` (Go), or `{ commitDurability: "local" }` (TypeScript).
+Such a session's commit is written and published like any other, lets the next writer in, and
+returns once a flush covers it. Commits that arrive while a flush is running share the next one, so
+the busier the database, the more commits each flush carries. With one writer at a time it costs
+the same as `synchronous` on.
+
+<CodeTabs topic="durable-commits" />
+
+- **Other sessions can read the commit before it is durable.** A request that also writes and waits
+  is safe, because commits become durable in order. A request that only reads, and must not show
+  a user something a power loss could take back, waits for what it read: take `data_version` and
+  pass it to `wait_durable`.
+- **`durable_version`** is the newest commit known durable, at most `data_version`. After an open it
+  is `0` until the first flush, because jed cannot tell whether the last process to write the file
+  closed it cleanly.
+- **`flush`** makes every commit durable now.
+- **A failed flush** is reported as `58030` to every commit and call waiting for it, and the handle
+  then refuses reads and writes until you reopen it. A commit that fails this way was already
+  visible to other sessions and may not have survived, unlike any other failed commit.
+- These calls are not available in a process that reaches the file through another process's
+  handle (`0A000`); see [sharing a file](#sharing-a-file-between-processes).
+
+The setting belongs to the host: no SQL statement reads or changes it.
+
 ## Opening a file from a newer jed
 
 Different file-format versions cannot be opened this way: v0.3.0 uses format 54 and cannot open
@@ -169,6 +198,8 @@ the check or apply the default, a write to a table with such an index, and `ALTE
 that would rewrite the stored text. Reads skip the index and return the same rows. Each object can
 still be dropped, along with its table, and a view can be redefined with `CREATE OR REPLACE VIEW`.
 The stored text is never changed, so the newer jed reads the original definition back.
+
+<span id="sharing-a-file-between-processes"></span>
 
 ## Sharing a file between processes
 

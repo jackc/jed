@@ -1,6 +1,10 @@
 # Operational durability — design PROPOSAL
 
-> **Status: PROPOSAL, not ratified. Nothing here is built.** It records a design discussion with the
+> **Status: PROPOSAL, not ratified.** Two of its build steps (§13) are built and specified in the
+> docs they belong to: the public backup ([api.md](api.md) §2.6) and the local durable
+> acknowledgement with group commit ([validated-cow.md](validated-cow.md) §4.2, [api.md](api.md)
+> §2.11; §4.5 here says how the built design differs from this proposal). Nothing else is built. It
+> records a design discussion with the
 > maintainer (2026-12-29) so the agreed direction is not lost. Each point is marked **agreed** (the
 > maintainer chose it in that discussion) or **proposed** (a detail filled in here, not yet
 > confirmed). No ratified doc has been edited: until this is ratified,
@@ -149,6 +153,28 @@ must not choose how durable a host's data is ([session.md](session.md)).
 
 Whether batched commits with a `local` wait should become the default instead of `synchronous =
 on` is left open until it is measured (§12).
+
+### 4.5 As built
+
+Built 2026-12-30 and specified in [validated-cow.md](validated-cow.md) §4.2, [api.md](api.md) §2.11
+and [session.md](session.md) §3. Where it differs from §4.3–§5 above, those docs are right:
+
+- **No flusher thread.** Each waiter runs the flush itself, under the lock every commit of the
+  domain takes. A waiter that finds the floor already past its `txid` runs nothing, so the waiters
+  one barrier covered return together without a leader being chosen.
+- **The drain test** is "no session holds or awaits the writer gates", and the **maximum delay** is
+  a 2 ms compatibility pin (the *waiter delay*). An in-process writer does not delay the flush
+  otherwise; only a relaxed page client that is planning against the batch does.
+- **The level is a session setting**, `commit_durability` (`visible` or `local`), set by the host.
+  There is no per-commit override yet.
+- **A commit's wait has no timeout and cannot be cancelled**, so no "committed, not confirmed"
+  result exists yet (§12). `wait_durable` takes the host's timeout or cancellation.
+- **`durable_version` and `wait_durable` take no level**: `local` is the only floor until §9.
+- **A page client** is refused `0A000` for the three calls and for a `local` session's write when
+  its handle is relaxed. The owner's floor notice (§5) is not built.
+
+Not built from §5–§6: a commit that reports its `txid` (a host reads `data_version` after its
+commit), the floor-advance hook event, and the begin after durability.
 
 ## 5. The acknowledgement surface
 
@@ -352,10 +378,11 @@ mutation layer, as replication.md §7 sketches.
 
 ## 12. Open
 
-- The maximum waiter delay, and whether "no session waiting for the gate" is the right drain test
-  under long transactions (§4.3). Set by benchmark.
+- The maximum waiter delay is 2 ms as built (§4.5), chosen without a benchmark sweep. Whether "no
+  session holds or awaits the gate" is the right drain test under long transactions is still open.
 - Whether batched commits with a `local` wait replace `synchronous = on` as the default (§4.4).
-- Names: the session default for the level, the per-core spelling of every call in §5 and §7.
+- Names: §5's as built are in [api.md](api.md) §2.11 and await the maintainer's confirmation; §7's
+  are open.
 - The result or SQLSTATE of a wait that did not confirm (§5) and of a rejected paused write (§7).
 - Whether a credential change is refused while paused (§7).
 - Which subscribers count toward the replica floor and how many are required (§9.1).
@@ -371,6 +398,7 @@ Each step is testable on its own (CLAUDE.md §11).
 
 1. **Public backup API and CLI.** The code exists; it gives a recovery story at once.
 2. **Local durable acknowledgement and group commit** (§3–§6), with `flush`. Stands alone.
+   **Built**, except the three items §4.5 lists.
 3. **`pause_writes`** (§7). Small; needed before step 5 is useful.
 4. **Phase 7 replication, asynchronous**, with acknowledged cursors and the status probe
    (§9.1, §9.3, §9.4).

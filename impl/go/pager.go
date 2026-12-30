@@ -90,6 +90,9 @@ type pager struct {
 	// lists besides its own pages. Empty under synchronous = on.
 	floorSlot uint32
 	pending   map[uint32]uint64
+	// floorTxid is the local floor (validated-cow.md §4.2): the txid of the newest generation this pager
+	// knows durable. 0 until this handle creates the file or runs a barrier. It only grows.
+	floorTxid uint64
 	// shrinkPending is set when a commit of the current batch lowered the high-water (format.md *Trailing
 	// truncation*) and the file has not been shortened yet: the shrink waits for the barrier that makes
 	// the newest generation durable. shrinkPages is that newest generation's high-water.

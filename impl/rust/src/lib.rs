@@ -137,8 +137,8 @@ pub use decimal::Decimal;
 pub use ergonomic::{Array, FromValue, Params, Row, ToValue};
 pub use error::{EngineError, Result, SqlState};
 pub use executor::{
-    CollationInfo, DEFAULT_MAX_SQL_LENGTH, DEFAULT_MAX_TEMP_STORAGE_BYTES, DEFAULT_PAGE_SIZE,
-    DEFAULT_TEMP_BUFFERS, ScriptSummary, SessionOptions, TxStatus,
+    CollationInfo, CommitDurability, DEFAULT_MAX_SQL_LENGTH, DEFAULT_MAX_TEMP_STORAGE_BYTES,
+    DEFAULT_PAGE_SIZE, DEFAULT_TEMP_BUFFERS, ScriptSummary, SessionOptions, TxStatus,
 };
 // The host kernel call context (spec/design/extensibility.md §4.2.4): every host kernel's first
 // parameter, and the call's resolved types it describes (§4.2.8).

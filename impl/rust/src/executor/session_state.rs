@@ -4,6 +4,18 @@
 
 use super::*;
 
+/// Whether a session's commits wait until they are durable (spec/design/api.md §2.11,
+/// validated-cow.md §4.2). A host and session setting only: no SQL statement reads or sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitDurability {
+    /// A commit returns once it is published. Under `synchronous = off` its barrier is deferred.
+    #[default]
+    Visible,
+    /// A commit returns once a durable barrier covers it in its own file. Concurrent committers
+    /// share that barrier.
+    Local,
+}
+
 /// The relocatable session settings (spec/design/session.md §3 — the bucket-A envelope subset that
 /// has landed in S1): the per-statement cost ceiling, the input-size limit, and the work-memory
 /// budget. Passed to [`Engine::session`] to mint an additional session; an absent field takes its
@@ -33,6 +45,9 @@ pub struct SessionOptions {
     pub max_sql_length: usize,
     /// Cross-process writer-gate deadline in milliseconds (`0` = wait without a deadline).
     pub lock_timeout_ms: u64,
+    /// Whether the session's commits wait until they are durable in their own file
+    /// (spec/design/api.md §2.11). The default is [`CommitDurability::Visible`].
+    pub commit_durability: CommitDurability,
     /// Work-memory budget in bytes; `0` ⇒ **the default**, same as unset (unlike its
     /// `max_cost`/`lifetime_max_cost` siblings, whose default genuinely is `0` ⇒ unlimited). For a
     /// session minted by [`Database::session`](crate::Database::session) the default is the handle's
@@ -94,6 +109,7 @@ impl Default for SessionOptions {
             lifetime_max_cost: 0,
             max_sql_length: DEFAULT_MAX_SQL_LENGTH,
             lock_timeout_ms: 0,
+            commit_durability: CommitDurability::Visible,
             // `0` = unset: the minting handle's budget (api.md §2.1), else DEFAULT_WORK_MEM.
             work_mem: 0,
             default_privileges: PrivilegeSet::ALL_TABLE,
@@ -201,6 +217,8 @@ pub struct SessionState {
     pub(crate) max_sql_length: usize,
     /// Cross-process writer-gate deadline in milliseconds (`0` = wait without a deadline).
     pub(crate) lock_timeout_ms: u64,
+    /// Whether the session's commits wait for the local durable floor (validated-cow.md §4.2).
+    pub(crate) commit_durability: CommitDurability,
     /// The work-memory budget in **bytes** (spec/design/spill.md §2): the memory a blocking operator
     /// (the `ORDER BY` external merge sort) holds resident before it spills. `0` ⇒ unlimited (never
     /// spill); default [`DEFAULT_WORK_MEM`](crate::spill::DEFAULT_WORK_MEM). Never changes what a
@@ -432,6 +450,7 @@ impl SessionState {
             cancel: None,
             max_sql_length: opts.max_sql_length,
             lock_timeout_ms: opts.lock_timeout_ms,
+            commit_durability: opts.commit_durability,
             // `0` means "the default budget", not "unlimited" — the zero value stays a safe finite
             // budget (matching Go/TS). Unbounded/never-spill is reached via `set_work_mem(0)`.
             work_mem: if opts.work_mem == 0 {
@@ -551,6 +570,16 @@ impl SessionState {
 
     pub fn lock_timeout_ms(&self) -> u64 {
         self.lock_timeout_ms
+    }
+
+    /// Set whether the session's commits wait until they are durable (spec/design/api.md §2.11).
+    pub fn set_commit_durability(&mut self, durability: CommitDurability) {
+        self.commit_durability = durability;
+    }
+
+    /// Whether the session's commits wait until they are durable.
+    pub fn commit_durability(&self) -> CommitDurability {
+        self.commit_durability
     }
     /// Set the work-memory budget in bytes; `0` ⇒ unlimited.
     pub fn set_work_mem(&mut self, bytes: usize) {

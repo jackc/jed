@@ -174,6 +174,10 @@ pub struct Bench {
     pub engines: Vec<String>,
     pub batch: usize,
     pub readers: usize,
+    /// concurrent_write: how many writer sessions commit at once (benchmarks.md §8.1.1).
+    pub writers: usize,
+    /// concurrent_write: the writers' `commit_durability`, `visible` (the default) or `local`.
+    pub commit_durability: String,
     /// The bench calls the bench host functions (benchmarks.md §8.2); drivers without them skip it.
     pub host_functions: bool,
     /// `write_durable` under each engine's relaxed-durability mode (benchmarks.md §8).
@@ -333,6 +337,8 @@ pub fn load_corpus(corpus_dir: &str) -> BoxResult<Vec<Bench>> {
             engines: str_list(t, "engines"),
             batch: int_field(t, "batch") as usize,
             readers: int_field(t, "readers") as usize,
+            writers: int_field(t, "writers") as usize,
+            commit_durability: str_field(t, "commit_durability"),
             host_functions: t
                 .get("host_functions")
                 .and_then(|v| v.as_bool())
@@ -573,6 +579,22 @@ pub trait Engine {
         let _ = (sql, warm, meas, expect_rows);
         Ok(None)
     }
+
+    /// Run a concurrent_write bench (spec/design/benchmarks.md §8.1.1): one writer session per
+    /// block on the bench's database, each committing every statement of its block on its own
+    /// thread. `local` gives the sessions `commit_durability = local`. Returns the merged
+    /// per-commit latencies and the wall clock of the timed phase. The default returns `None`,
+    /// so a driver without it skips the bench.
+    fn concurrent_write(
+        &mut self,
+        sql: &str,
+        warm: Vec<Vec<Vec<Arg>>>,
+        meas: Vec<Vec<Vec<Arg>>>,
+        local: bool,
+    ) -> BoxResult<Option<ConcurrentOutcome>> {
+        let _ = (sql, warm, meas, local);
+        Ok(None)
+    }
 }
 
 /// The result of a concurrent_read run (benchmarks.md §8.1). `block_hexes` are the
@@ -803,6 +825,9 @@ fn run_one(
 
     if b.kind == "concurrent_read" {
         return run_concurrent(cfg, b, eng.as_mut(), want);
+    }
+    if b.kind == "concurrent_write" {
+        return run_concurrent_write(cfg, b, eng.as_mut(), want);
     }
     if b.host_functions && !eng.host_functions() {
         eprintln!(
@@ -1100,6 +1125,70 @@ fn run_concurrent(
         p99_ns: percentile(&elapsed, 99),
         rows_total: out.rows_total,
         checksum: combined.hex(),
+        fingerprint: want.to_string(),
+        started_at,
+    }))
+}
+
+/// run_concurrent_write drives a concurrent_write bench through the driver's `concurrent_write`
+/// hook (benchmarks.md §8.1.1): the param stream is split into `writers` contiguous blocks and
+/// each block commits on its own session and thread. total_ns is the wall clock of the timed
+/// phase, so ns_per_op is throughput latency; the percentiles are per-commit latencies as each
+/// writer saw them. The checksum is the post-run row count, as for every write kind.
+fn run_concurrent_write(
+    cfg: &Config,
+    b: &Bench,
+    eng: &mut dyn Engine,
+    want: &str,
+) -> BoxResult<Option<ResultLine>> {
+    if b.writers == 0 || b.dataset != "scratch" || !is_insert(&b.sql) {
+        return Err("concurrent_write requires writers, the scratch dataset and an INSERT".into());
+    }
+    let started_at = utc_now_rfc3339();
+    let mut stream = ParamStream::new(b);
+    let warm: Vec<Vec<Arg>> = (0..b.warmup).map(|_| stream.next_args()).collect();
+    let meas: Vec<Vec<Arg>> = (0..b.iterations).map(|_| stream.next_args()).collect();
+    let count = format!("SELECT count(*) FROM {}", write_table(&b.sql));
+    let before = eng.query_int(&count)?;
+
+    let outcome = eng.concurrent_write(
+        b.sql_for(cfg.engine),
+        partition(warm, b.writers),
+        partition(meas, b.writers),
+        b.commit_durability == "local",
+    )?;
+    let Some(out) = outcome else {
+        eprintln!(
+            "  skip: {}/{}/{} has no concurrent_write support",
+            cfg.engine, cfg.lang, cfg.variant
+        );
+        return Ok(None);
+    };
+
+    let n = eng.query_int(&count)?;
+    let expect = before + (b.warmup + b.iterations) as i64;
+    if n != expect {
+        return Err(format!("post-run count(*): got {n}, want {expect}").into());
+    }
+    let mut sum = Checksum::new();
+    sum.int(n);
+    sum.end_row();
+    let mut elapsed = out.elapsed;
+    elapsed.sort_unstable();
+    Ok(Some(ResultLine {
+        bench: b.name.clone(),
+        dataset: b.dataset.clone(),
+        iterations: b.iterations,
+        warmup: b.warmup,
+        readers: b.writers,
+        total_ns: out.wall_ns,
+        ns_per_op: out.wall_ns / b.iterations as i64,
+        min_ns: elapsed[0],
+        p50_ns: percentile(&elapsed, 50),
+        p90_ns: percentile(&elapsed, 90),
+        p99_ns: percentile(&elapsed, 99),
+        rows_total: 0,
+        checksum: sum.hex(),
         fingerprint: want.to_string(),
         started_at,
     }))

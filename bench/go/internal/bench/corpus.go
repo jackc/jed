@@ -25,7 +25,7 @@ type Bench struct {
 	Name              string              `toml:"name"`
 	Description       string              `toml:"description"`
 	Dataset           string              `toml:"dataset"`
-	Kind              string              `toml:"kind"` // query | transaction | write_rollback | write_durable | concurrent_read | cold_open
+	Kind              string              `toml:"kind"` // query | transaction | write_rollback | write_durable | concurrent_read | concurrent_write | cold_open
 	SQL               string              `toml:"sql"`
 	Warmup            int                 `toml:"warmup"`
 	Iterations        int                 `toml:"iterations"`
@@ -38,6 +38,8 @@ type Bench struct {
 	Engines           []string            `toml:"engines"`              // empty = all
 	Batch             int                 `toml:"batch"`                // write kinds: statements per iteration
 	Readers           int                 `toml:"readers"`              // concurrent_read: reader Sessions
+	Writers           int                 `toml:"writers"`              // concurrent_write: writer Sessions (benchmarks.md §8.1.1)
+	CommitDurability  string              `toml:"commit_durability"`    // concurrent_write: visible (default) | local
 	HostFunctions     bool                `toml:"host_functions"`       // calls the bench host functions (benchmarks.md §8.2)
 	Relaxed           bool                `toml:"relaxed"`              // write_durable under relaxed durability (benchmarks.md §8)
 	CacheBytes        int                 `toml:"cache_bytes"`          // jed page-cache budget for this bench; 0 = default (benchmarks.md §8.1)
@@ -133,7 +135,7 @@ func LoadCorpus(corpusDir string) (*Corpus, error) {
 					}
 				}
 			}
-		case "query", "write_rollback", "write_durable", "concurrent_read", "cold_open":
+		case "query", "write_rollback", "write_durable", "concurrent_read", "concurrent_write", "cold_open":
 		default:
 			return nil, fmt.Errorf("bench %q: unknown kind %q", b.Name, b.Kind)
 		}
@@ -142,6 +144,9 @@ func LoadCorpus(corpusDir string) (*Corpus, error) {
 		}
 		if b.Kind == "write_rollback" && b.Batch <= 0 {
 			return nil, fmt.Errorf("bench %q: write_rollback requires batch > 0", b.Name)
+		}
+		if b.Kind == "concurrent_write" && (b.Writers <= 0 || b.Dataset != "scratch" || !isInsert(b.SQL)) {
+			return nil, fmt.Errorf("bench %q: concurrent_write requires writers > 0, the scratch dataset and an INSERT", b.Name)
 		}
 		if b.Kind == "concurrent_read" && b.Readers <= 0 {
 			return nil, fmt.Errorf("bench %q: concurrent_read requires readers > 0", b.Name)

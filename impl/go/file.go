@@ -161,8 +161,9 @@ func createVia(files fileHost, path string, opts databaseOptions) (*engine, erro
 		_ = store.close()
 		return nil, err
 	}
-	// Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot alternation*).
-	p.floorSlot = uint32(db.committed.txid & 1)
+	// Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot alternation*),
+	// and the image is durable, so that txid is the local floor (validated-cow.md §4.2).
+	p.setCreatedFloor(db.committed.txid)
 	p.codec = codec
 	cacheBytes := opts.cacheBytes
 	if cacheBytes <= 0 {

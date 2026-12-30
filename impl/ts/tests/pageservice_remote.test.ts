@@ -119,3 +119,57 @@ test("remote: a transport that cannot run fails the open naming it", () => {
       error.message.includes("could not run /nonexistent/jed-transport"),
   );
 });
+
+// A page client cannot see its owner's durable floor (validated-cow.md §4.2; api.md §2.11): the three
+// host calls are 0A000. Under synchronous = off its commit returns before any barrier, so a
+// commitDurability = "local" session's write is refused up front; under synchronous = on the commit
+// returned after the owner's barrier, and local changes nothing.
+test("remote: a page client has no floor, and a relaxed one refuses a local commit", () => {
+  for (const synchronous of ["off", "on"] as const) {
+    const path = join(scratch, `remote-floor-${synchronous}.jed`);
+    const owner = createDatabase(path, { pageSize: 4096, skipFsync: true });
+    owner.run("CREATE TABLE t (id i64 PRIMARY KEY, v text)");
+    const record = readOwnerRecord(canonicalOpenPath(path));
+    if (!record?.serving) throw new Error("the owner wrote no serving owner record");
+    const remote = openRemoteDatabase(
+      [process.execPath, "-e", RELAY, record.endpoint],
+      `remote:${path}`,
+      { fileLockTimeoutMs: 5000, synchronous },
+    );
+    try {
+      assert.equal(pageServiceRoleForTesting(remote), "client");
+      const refused = (fn: () => void): void => {
+        assert.throws(fn, (error: EngineError) => error.code() === "0A000");
+      };
+      refused(() => remote.durableVersion("main"));
+      refused(() => remote.flush("main"));
+      refused(() => remote.waitDurable("main", remote.dataVersion("main")));
+
+      const local = remote.session({ commitDurability: "local" });
+      try {
+        if (synchronous === "off") {
+          assert.throws(
+            () => local.execute("INSERT INTO t VALUES (1, 'a')"),
+            (error: EngineError) =>
+              error.message ===
+              "0A000: feature not supported: commit_durability = local on a page client with synchronous = off",
+          );
+          // A read-write block takes the writer gate at BEGIN, where the write is refused.
+          refused(() => local.execute("BEGIN"));
+          // A read needs no gate, and the refusal released the one it took.
+          local.execute("SELECT count(*) FROM t");
+          assert.deepEqual(drain(remote, "SELECT count(*) FROM t").first, [intValue(0n)]);
+          local.commitDurability = "visible";
+        }
+        local.execute("INSERT INTO t VALUES (1, 'a')");
+      } finally {
+        local.close();
+      }
+      remote.run("INSERT INTO t VALUES (2, 'b')");
+      assert.deepEqual(drain(owner, "SELECT count(*) FROM t").first, [intValue(2n)]);
+    } finally {
+      remote.close();
+      owner.close();
+    }
+  }
+});

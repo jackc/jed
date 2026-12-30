@@ -263,6 +263,8 @@ generation (in the slot it was written to) and the pending set empties. The flus
 - **Compaction** writes a new, already durable image and empties the pending set.
 - **Stabilization** of an adopted generation (§3) is a flush.
 - **The batch deadline** (the time-based flush, §4.1).
+- **A durable wait or an explicit `flush`** (§4.2): a commit, or a host call, that waits for the
+  floor to reach a `txid`.
 
 **Trailing truncation** ([fileformat/format.md](../fileformat/format.md) *Trailing truncation*) runs
 only at a durable barrier, with nothing pending. Two rules keep it inside the batch protocol:
@@ -367,6 +369,111 @@ plans the file's pending batch as it stands, even when the commit will flush it 
 the answer is the same either way, because the file form limits live pages (§8.7), whose count does
 not depend on which page ids a commit takes. A flush that a page client's `begin_write`, the cap,
 close, or compaction performs ends the batch and its deadline with it.
+
+### 4.2 The durable floor, and waiting for it
+
+The floor has a `txid`: the newest generation of the file domain known durable. Call it the
+**local floor**. It only grows, and it never exceeds the domain's committed `txid`. These move it,
+and nothing else does:
+
+- a flush, at any flush point above: the floor becomes the newest generation;
+- a commit that runs its own barrier (`synchronous = on`, and a `synchronous = on` page client's
+  commit on its owner): the floor becomes that commit;
+- stabilization: the floor becomes the adopted generation;
+- `create`: the floor is the bootstrap generation, which `create` made durable before it returned.
+
+A generation a handle adopted is **not** known durable until a barrier of that handle covers it,
+whether or not it awaits stabilization (§3). So a handle reports floor `0` from an open until its
+first barrier: the opener cannot tell a clean close from a crashed process whose writes still sit
+in the operating system's cache, nor whether a created or compacted file's directory entry is
+durable. Compaction, a rekey and a page-service role
+change replace the image the handle works on, and the new image is adopted the same way: the
+floor stays where it was until that image's first barrier. A read-only handle runs no barrier, so
+its floor does not move: its `flush` does nothing, and its `wait_durable` for a `txid` above the
+floor is `25006`. An in-memory database has no barrier, so its floor is its committed
+`txid`.
+
+`durable_version(database)` reads the local floor ([api.md](api.md) §2.11). In Rust and Go it
+waits for a barrier in flight on that database, and so does every commit. Three operations wait
+for it, and all three run the same **waiter flush**:
+
+- a commit whose session runs `commit_durability = local` ([session.md](session.md) §3): it commits
+  exactly as a relaxed commit does, releases the writer gate, and returns once the floor of each
+  file domain it changed has reached the `txid` the commit gave that domain. A commit that changed
+  an attachment waits for every attached file database at its committed `txid`, so it may also
+  flush a batch another session left in an attachment this commit did not write (a pin: the
+  commit does not record which attachment it wrote);
+- `wait_durable(database, txid)`;
+- `flush(database)`, which waits for the newest generation in the file when it runs, including a
+  page client's commit the owner's sessions have not read yet.
+
+A waiter whose `txid` is at or below the floor returns at once. Otherwise it runs a flush, which
+is an ordinary flush point: on success the floor becomes the newest generation and every waiter at
+or below it returns. A waiter flush always ends with the adopted generation as the floor. With
+nothing pending and nothing to stabilize, a handle that has run no barrier since its open runs one
+here, after making the file's directory entry durable as the first commit does (§3). The rules for when that flush runs:
+
+1. **Never inside another commit of the domain.** The flush excludes the domain's commits, as the
+   idle flusher does (§4.1 rule 5): a commit that began waits for nothing, and the next commit waits
+   for the barrier. So a commit lands wholly before a flush or wholly after it.
+2. **Never under a planning relaxed page client.** On a page-service owner, a relaxed client that
+   holds the writer gate was told the pending set in `write_begun` and plans against it
+   ([page-service.md](page-service.md) §6). The flush waits until that client commits or ends its
+   write. A writer of the owner's own process plans at its commit, under rule 1, so it does not
+   delay the flush, however long its transaction stays open.
+3. **After the writers queue drains.** A commit's wait and `wait_durable` first wait until no
+   session holds or awaits the domain's writer gate (the in-process gate, and the owner's gate on a
+   page-service owner), for at most the **waiter delay**: 2 ms from when the wait began. Then they
+   flush. `flush(database)` skips this wait. Rule 2 has no such limit.
+
+Rule 3 is what makes one barrier serve many commits. The domain's next commit waits for an
+in-flight barrier (rule 1), so sessions pile up behind each one. Without rule 3 the first waiter
+would flush alone and each barrier would cover one commit. With it, under light load a commit
+flushes as soon as it returns the gate and costs one barrier, as under `synchronous = on`; under
+load one barrier covers every commit that arrived during the last one. The delay bounds the wait
+when the gate is never idle or its holder sits in a long transaction.
+
+The waiter delay is a compatibility pin ([spec-tiers.md](spec-tiers.md)): nothing but latency
+depends on it. The `insert_commit_group_*` lanes measure its effect
+([benchmarks.md](benchmarks.md) §8.1.1).
+
+**Cores.** Rust and Go run the waiter flush on the waiting thread or goroutine; several waiters
+share a barrier because all but the first find the floor already past their `txid`. The TypeScript
+core has one engine thread, so its sessions never queue on the gate: a `local` commit there flushes
+before it releases the gate, and gains nothing over `synchronous = on`. On a TypeScript
+page-service owner, `flush` and `wait_durable` cannot wait out a client that holds the gate: `flush`
+fails `55P03`, and `wait_durable` reports that the floor was not reached.
+
+**Failure.** A waiter flush that fails revokes the storage, as a failed cap flush does (§4): the
+waiter gets `58030`, and so does every later read, commit, wait and probe until the database is
+reopened through recovery. A `local` commit that fails this way **is committed and was visible**;
+it may or may not have survived. The error says so.
+
+**A page client** cannot see its owner's floor: its own pager records every commit as durable,
+because the owner runs the barriers. Until the owner sends a floor notice (a protocol version bump,
+[operational-durability.md](operational-durability.md) §5), `durable_version`, `wait_durable` and
+`flush` on a page client's main database, and on an attachment it reaches as a page client, fail
+`0A000`. A session running `commit_durability = local` cannot write through such a handle when
+it is `synchronous = off`: taking the writer gate fails `0A000`, for an autocommit write and for
+the `BEGIN` of a read-write block alike, whichever database the transaction would have written,
+if main or any writable file attachment is reached as a relaxed page client. Under
+`synchronous = on` the client's commit returns after the owner's barrier, so `local` holds by
+construction and the commit succeeds.
+
+**Visibility before durability.** Another session can read a `local` commit while its committer
+still waits. This is a deliberate PostgreSQL divergence: PostgreSQL makes a transaction visible
+only after its WAL flush. It matches PostgreSQL's `synchronous_commit = off` and jed's own
+`synchronous = off`. Hiding the commit until its barrier would need the next writer to build on an
+unpublished snapshot ([transactions.md](transactions.md) §12). The exposure is a read-only request
+that reads an undurable commit and answers a user before a power loss removes it; such a read calls
+`wait_durable` on its snapshot's `txid` (`data_version`) before it answers. A request that also
+writes and waits is safe without that, because the floor moves in `txid` order.
+
+**Determinism.** Which commits a flush covers decides meta slots and page reuse, so a file's bytes
+depend on when waiters ran, as they already depend on the clock readings of the time-based flush
+(§4.1). Results, plans and cost do not. Given the same sequence of commits and flushes every core
+writes the same bytes. The deterministic simulator runs every waiter flush as an explicit `flush`
+step ([simulation-testing.md](simulation-testing.md) §5), with no gate wait and no delay.
 
 ## 5. Integration and verification
 

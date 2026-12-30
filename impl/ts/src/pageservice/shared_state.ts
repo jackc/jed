@@ -136,7 +136,11 @@ const FLUSH_INTERVAL = 8;
 // HELD_PAGES is how many orphans the engine thread holds back from a relaxed batch when it last
 // published (incremental-reclaim.md §3.4): its maintenance trigger does not count them as leaked.
 const HELD_PAGES = 9;
-const BIG_SLOTS = 10;
+// DURABLE_TXID is the local floor (validated-cow.md §4.2): the txid of the newest generation either
+// thread made durable. It is not FLOOR_TXID, which names the meta in FLOOR_SLOT from the moment the
+// engine thread adopts a generation, before that generation's stabilizing barrier. It only grows.
+const DURABLE_TXID = 10;
+const BIG_SLOTS = 11;
 
 // Byte offsets of the other regions (each 8-byte aligned).
 const BIG_OFFSET = HEADER_I32 * 4;
@@ -432,6 +436,21 @@ export class ServiceState {
   // floorAt records a durable client commit: its meta, in slot, is the floor, and nothing is pending.
   floorAt(slot: number, txid: bigint): void {
     this.publishBatch(slot, txid, []);
+    this.raiseDurable(txid);
+  }
+
+  // durableTxid is the local floor (validated-cow.md §4.2); read without a lock.
+  durableTxid(): bigint {
+    return Atomics.load(this.big, DURABLE_TXID);
+  }
+
+  // raiseDurable moves the local floor up to txid; it never moves back.
+  raiseDurable(txid: bigint): void {
+    for (;;) {
+      const seen = Atomics.load(this.big, DURABLE_TXID);
+      if (txid <= seen) return;
+      if (Atomics.compareExchange(this.big, DURABLE_TXID, seen, txid) === seen) return;
+    }
   }
 
   // addPending records a relaxed client commit (README §3.5): its own body pages join the pending set.
@@ -462,8 +481,10 @@ export class ServiceState {
     this.lockBatch();
     try {
       const committed = Atomics.load(this.big, COMMITTED_TXID);
+      const floor = newest > committed ? newest : committed;
       Atomics.store(this.header, FLOOR_SLOT, Atomics.load(this.header, FLOOR_SLOT) ^ 1);
-      Atomics.store(this.big, FLOOR_TXID, newest > committed ? newest : committed);
+      Atomics.store(this.big, FLOOR_TXID, floor);
+      this.raiseDurable(floor);
       Atomics.store(this.header, PENDING_COUNT, 0);
       // The flush ends the batch and its deadline (validated-cow.md §4.1).
       Atomics.store(this.big, BATCH_DEADLINE, -1n);

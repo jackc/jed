@@ -515,6 +515,14 @@ database-level **`synchronous`** setting governs *when* the fsync fires relative
   follows ([validated-cow.md](validated-cow.md) §4.1), so an idle relaxed handle becomes durable
   about one interval after its last commit.
 
+  A session that must not lose an acknowledged commit sets **`commit_durability = local`**
+  ([session.md](session.md) §3): its commit is published as a relaxed commit, releases the writer
+  gate, and returns once a barrier covers it. Concurrent committers share that barrier (group
+  commit), where `synchronous = on` runs one barrier per commit inside the gate. The commit is
+  visible to other sessions before it is durable, which PostgreSQL does not allow for a commit
+  that waits; the rules, the divergence and the host calls beside it (`durable_version`,
+  `wait_durable`, `flush`) are [validated-cow.md](validated-cow.md) §4.2.
+
 **The seam, default `on`.** The fsync is the single chokepoint at the commit boundary; `off`
 (batching/group-commit) is an additive change behind it and can land later. **Phase 5** kept
 durability whole-image (the §3 recipe behind the §2 block seam); **P6.1** changed the
@@ -725,7 +733,9 @@ a")` drives the same mechanism ([api.md](api.md) §2.2).
   maintenance commits) — successive commits share one barrier — and the **time-based** flush
   (`flush_interval_ms`, default 1000, [validated-cow.md](validated-cow.md) §4.1), while page clients'
   commits coalesce too: a relaxed client's `begin_write` carries its setting, and its commits join the
-  owner's batch (page-service.md §6). Under
+  owner's batch (page-service.md §6). A commit can also
+  **wait** for the batch's barrier after releasing the gate (`commit_durability = local`,
+  [validated-cow.md](validated-cow.md) §4.2), which is group commit with a durable acknowledgement. Under
   `synchronous=on` a commit holds the writer gate through its barrier, as PostgreSQL makes a commit
   visible only once durable; overlapping the next writer with that barrier would need it to build on
   an unpublished snapshot (early lock release), which is not foreclosed and not planned.

@@ -435,6 +435,47 @@ func (e *engine) NewReaderPool(n int) (bench.ReaderPool, error) {
 	return &jedPool{readers: readers}, nil
 }
 
+// NewWriterPool mints n writer Sessions from the Database already opened for this run
+// (spec/design/benchmarks.md §8.1.1). local gives each commit_durability = local, so on a
+// synchronous = off database the commits that queue behind a barrier share the next one
+// (spec/design/validated-cow.md §4.2).
+func (e *engine) NewWriterPool(n int, local bool) (bench.WriterPool, error) {
+	options := limits
+	if local {
+		options.CommitDurability = jed.CommitLocal
+	}
+	writers := make([]*jed.Session, n)
+	for i := range writers {
+		s, err := e.db.Session(options)
+		if err != nil {
+			return nil, err
+		}
+		writers[i] = s
+	}
+	return &jedWriters{writers: writers}, nil
+}
+
+type jedWriters struct {
+	writers []*jed.Session
+}
+
+func (p *jedWriters) Writer(i int) bench.Writer { return jedWriter{s: p.writers[i]} }
+
+func (p *jedWriters) Close() error {
+	for _, s := range p.writers {
+		s.Close()
+	}
+	return nil
+}
+
+// jedWriter runs one autocommit statement through a writer Session.
+type jedWriter struct{ s *jed.Session }
+
+func (w jedWriter) Exec(sql string, args []any) error {
+	_, err := w.s.Exec(context.Background(), sql, args...)
+	return err
+}
+
 type jedPool struct {
 	readers []*jed.Session
 }

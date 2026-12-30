@@ -94,13 +94,43 @@ func (p *pager) beginValidatedCommit() error {
 		return err
 	}
 	p.commitInProgress = true
-	if p.recoverySync {
-		if err := p.sync(); err != nil {
-			return err
-		}
-		p.recoverySync = false
+	return p.stabilize()
+}
+
+// stabilize runs the stabilizing barrier of an adopted generation, if it still awaits one
+// (validated-cow.md §3): the generation is then the floor.
+func (p *pager) stabilize() error {
+	if !p.recoverySync {
+		return nil
 	}
+	if err := p.sync(); err != nil {
+		return err
+	}
+	p.recoverySync = false
+	p.raiseFloor(p.validatedTxid())
 	return nil
+}
+
+// raiseFloor moves the local floor up to txid; it never moves back (validated-cow.md §4.2).
+func (p *pager) raiseFloor(txid uint64) {
+	p.floorTxid = max(p.floorTxid, txid)
+}
+
+// validatedTxid is the txid of the generation this pager last adopted or committed (the meta header's
+// txid, format.md), 0 before either.
+func (p *pager) validatedTxid() uint64 {
+	if len(p.validatedMeta) < 20 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(p.validatedMeta[12:20])
+}
+
+// setCreatedFloor sets the floor directly: create's bootstrap image carries txid in both slots, so the
+// floor slot is txid & 1 (format.md, *Slot alternation*), and create made the image durable before
+// returning, so txid is the local floor (validated-cow.md §4.2).
+func (p *pager) setCreatedFloor(txid uint64) {
+	p.floorSlot = uint32(txid & 1)
+	p.raiseFloor(txid)
 }
 
 // abandonValidatedCommit ends a commit whose meta was never written: the pages it wrote are unreachable
@@ -122,6 +152,7 @@ func (p *pager) finishValidatedCommit(m []byte, slot uint32, durable bool, dirty
 	if durable {
 		p.floorSlot = slot
 		p.pending = nil
+		p.raiseFloor(p.validatedTxid())
 		return
 	}
 	if p.pending == nil {
@@ -160,8 +191,30 @@ func (p *pager) flushPending(shrink bool) error {
 	}
 	p.floorSlot ^= 1
 	p.pending = nil
+	// The newest generation is the last commit's: an adoption empties the pending set.
+	p.raiseFloor(p.validatedTxid())
 	if shrink {
 		p.shrinkAfterBarrier()
+	}
+	return nil
+}
+
+// flushToFloor runs a waiter flush's barriers (validated-cow.md §4.2): afterwards the adopted generation
+// is the floor. Stabilization and the pending set's flush each run their own barrier. A handle that has
+// run no barrier since it adopted a generation with nothing pending (an opened image) runs one here,
+// because only its own barrier proves that generation durable.
+func (p *pager) flushToFloor() error {
+	if err := p.stabilize(); err != nil {
+		return err
+	}
+	if err := p.flushPending(true); err != nil {
+		return err
+	}
+	if txid := p.validatedTxid(); p.floorTxid < txid {
+		if err := p.sync(); err != nil {
+			return err
+		}
+		p.raiseFloor(txid)
 	}
 	return nil
 }
@@ -267,6 +320,9 @@ func (p *pager) selectValidatedMeta() (meta, error) {
 				// so the next commit writes the other slot exactly as txid parity would.
 				p.floorSlot = floorSlot
 				p.pending = nil
+				// Not the local floor yet (validated-cow.md §4.2): this handle has run no barrier over
+				// the generation, and cannot tell whether its writer did, nor whether a compacted or
+				// created image's directory entry is durable.
 			}
 		}
 		return m, nil

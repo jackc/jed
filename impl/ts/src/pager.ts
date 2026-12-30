@@ -155,6 +155,10 @@ export interface BatchMirror {
   publishBatch(floorSlot: number, floorTxid: bigint, entries: ManifestEntry[]): number;
   // batchFlushed records a flush: the newest meta (newest, or a newer published one) is the floor.
   batchFlushed(newest: bigint): void;
+  // durableTxid is the local floor the mirror knows (validated-cow.md §4.2): the newest generation the
+  // engine thread or the service made durable. raiseDurable moves it up to txid; it never moves back.
+  durableTxid(): bigint;
+  raiseDurable(txid: bigint): void;
 }
 
 // A block device: fixed-size pages addressed by index, over a BlockStore host kept open for the
@@ -196,6 +200,13 @@ export class Pager {
   // this pager last read or wrote.
   private floorSlot = 1;
   private floorTxid = 0n;
+  // durableTxid is the local floor (validated-cow.md §4.2): the txid of the newest generation this
+  // pager knows durable. It is not floorTxid, which names the meta in the floor slot from the moment a
+  // generation is adopted: an adopted generation is not known durable until its stabilizing barrier,
+  // so durableTxid stays 0 from an open until the first barrier. It only grows. adoptedTxid is the
+  // generation adoptedNeedsSync speaks of.
+  private durableTxid = 0n;
+  private adoptedTxid = 0n;
   private pending = new Map<number, bigint>();
   private publishedMeta = "";
   private publishedTxid = 0n;
@@ -688,7 +699,13 @@ export class Pager {
     bothSlots: boolean,
   ): void {
     const identity = `${txid}:${checksum}`;
-    if (identity !== this.acknowledgedMeta) this.adoptedNeedsSync = needsSync;
+    if (identity !== this.acknowledgedMeta) {
+      this.adoptedNeedsSync = needsSync;
+      this.adoptedTxid = txid;
+      // Not the local floor yet (validated-cow.md §4.2): this handle has run no barrier over the
+      // generation, and cannot tell whether its writer did, nor whether a compacted or created
+      // image's directory entry is durable.
+    }
     if (identity !== this.publishedMeta) {
       this.publishedMeta = identity;
       this.publishedTxid = txid;
@@ -709,6 +726,7 @@ export class Pager {
   // setBatchMirror mirrors the batch state into a page-service owner's shared state (null: none).
   setBatchMirror(mirror: BatchMirror | null): void {
     this.batchMirror = mirror;
+    mirror?.raiseDurable(this.durableTxid);
     this.publishBatch();
   }
 
@@ -745,11 +763,28 @@ export class Pager {
   }
 
   // setFloorSlot sets the floor of a freshly created file (both slots carry the bootstrap txid).
+  // create made the image durable before returning, so txid is the local floor too (validated-cow.md
+  // §4.2).
   setFloorSlot(slot: number, txid: bigint): void {
     this.floorSlot = slot;
     this.floorTxid = txid;
     this.publishedTxid = txid;
+    this.raiseDurable(txid);
     this.publishBatch();
+  }
+
+  // localFloor is the local floor (validated-cow.md §4.2): the txid of the newest generation known
+  // durable, 0 from an open until the first barrier. Under a batch mirror the service's barriers count
+  // (a flush for a client's begin_write or at the cap, a synchronous client's commit). Meaningless on a
+  // page client's pager, which records every commit as durable; the caller handles that.
+  localFloor(): bigint {
+    const mirrored = this.batchMirror?.durableTxid() ?? 0n;
+    return mirrored > this.durableTxid ? mirrored : this.durableTxid;
+  }
+
+  private raiseDurable(txid: bigint): void {
+    if (txid > this.durableTxid) this.durableTxid = txid;
+    this.batchMirror?.raiseDurable(txid);
   }
 
   // floorMetaSlot is the slot holding the floor's meta; floorMetaTxid is its txid.
@@ -799,6 +834,7 @@ export class Pager {
       this.floorSlot = slot;
       this.floorTxid = txid;
       this.pending.clear();
+      this.raiseDurable(txid);
     } else {
       for (const e of dirty) this.pending.set(e.index, e.checksum);
     }
@@ -837,7 +873,8 @@ export class Pager {
       throw e;
     }
     if (this.batchMirror !== null) {
-      // The newest meta may be a client commit this pager has not adopted yet: the mirror knows.
+      // The newest meta may be a client commit this pager has not adopted yet: the mirror knows, and
+      // records it as the local floor.
       this.batchMirror.batchFlushed(this.publishedTxid);
       this.reconcileBatch();
     } else {
@@ -845,7 +882,22 @@ export class Pager {
       this.floorTxid = this.publishedTxid;
       this.pending.clear();
     }
+    this.raiseDurable(this.publishedTxid);
     yield* this.shrinkAfterBarrierSteps();
+  }
+
+  // flushToFloorSteps runs a waiter flush's barriers (validated-cow.md §4.2): afterwards the newest
+  // generation this pager adopted or committed is the local floor. Stabilization and the pending set's
+  // flush each run their own barrier. A handle that has run no barrier since it adopted a generation
+  // with nothing pending (an opened image) runs one here, because only its own barrier proves that
+  // generation durable.
+  *flushToFloorSteps(): Steps<void> {
+    yield* this.stabilizeSteps();
+    yield* this.flushPendingSteps();
+    if (this.localFloor() < this.publishedTxid) {
+      yield* this.syncSteps();
+      this.raiseDurable(this.publishedTxid);
+    }
   }
 
   // settleTruncation records the high-water pageCount a commit published. lowered is whether the commit
@@ -966,6 +1018,11 @@ export class Pager {
     this.poisoned = true;
   }
 
+  // isPoisoned reports whether a failed barrier, a revocation, or poison refused every later commit.
+  isPoisoned(): boolean {
+    return this.poisoned;
+  }
+
   // Begin after serialization succeeds, before any reserve/write or recovery sync.
   beginDurableCommit(): void {
     runSync(this.beginDurableCommitSteps());
@@ -978,10 +1035,16 @@ export class Pager {
     this.durableCommitActive = true;
     this.validatedMeta = null;
     this.validatedPages = null;
-    if (this.adoptedNeedsSync) {
-      yield* this.syncSteps();
-      this.adoptedNeedsSync = false;
-    }
+    yield* this.stabilizeSteps();
+  }
+
+  // stabilizeSteps runs the stabilizing barrier of an adopted generation, if it still awaits one
+  // (validated-cow.md §3): the generation is then the local floor (§4.2).
+  *stabilizeSteps(): Steps<void> {
+    if (!this.adoptedNeedsSync) return;
+    yield* this.syncSteps();
+    this.adoptedNeedsSync = false;
+    this.raiseDurable(this.adoptedTxid);
   }
 
   // abandonDurableCommit ends a commit whose meta never reached the storage: a page client's commit

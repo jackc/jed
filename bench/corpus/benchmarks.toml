@@ -9160,6 +9160,151 @@ gen = "int_uniform"
 min = 1
 max = 1000000
 
+# Concurrent committers (benchmarks.md §8.1.1; validated-cow.md §4.2): `writers` sessions of one
+# Database each commit one INSERT at a time, as the requests of a web server do. The sync lanes pay
+# one barrier per commit under the writer gate. The local lanes return a commit only once it is
+# durable too, but release the gate first, so the commits that arrive during a barrier share the
+# next one. The visible lane does not wait. Read a w8 lane against its w1 lane for the scaling, and
+# local_w8 against sync_w8 for what group commit buys at equal durability. jed only.
+[[bench]]
+name = "insert_commit_group_sync_w1"
+description = "Concurrent single-row commits: synchronous = on, one writer: each commit runs its own barrier"
+dataset = "scratch"
+kind = "concurrent_write"
+engines = ["jed"]
+writers = 1
+sql = "INSERT INTO scratch (id, v) VALUES ($1, $2)"
+warmup = 16
+iterations = 600
+seed = 4351
+setup_sql = ["CREATE TABLE scratch (id bigint PRIMARY KEY, v integer)"]
+
+[[bench.param]]
+gen = "serial"
+start = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
+[[bench]]
+name = "insert_commit_group_sync_w8"
+description = "Concurrent single-row commits: synchronous = on, 8 writers: each commit holds the writer gate through its own barrier"
+dataset = "scratch"
+kind = "concurrent_write"
+engines = ["jed"]
+writers = 8
+sql = "INSERT INTO scratch (id, v) VALUES ($1, $2)"
+warmup = 32
+iterations = 600
+seed = 4352
+setup_sql = ["CREATE TABLE scratch (id bigint PRIMARY KEY, v integer)"]
+
+[[bench.param]]
+gen = "serial"
+start = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
+[[bench]]
+name = "insert_commit_group_local_w1"
+description = "Concurrent single-row commits: synchronous = off with commit_durability = local, one writer: one barrier per commit, as synchronous = on"
+dataset = "scratch"
+kind = "concurrent_write"
+engines = ["jed"]
+writers = 1
+relaxed = true
+commit_durability = "local"
+sql = "INSERT INTO scratch (id, v) VALUES ($1, $2)"
+warmup = 16
+iterations = 600
+seed = 4353
+setup_sql = ["CREATE TABLE scratch (id bigint PRIMARY KEY, v integer)"]
+
+[[bench.param]]
+gen = "serial"
+start = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
+[[bench]]
+name = "insert_commit_group_local_w8"
+description = "Concurrent single-row commits: synchronous = off with commit_durability = local, 8 writers: commits that queue behind a barrier share the next one"
+dataset = "scratch"
+kind = "concurrent_write"
+engines = ["jed"]
+writers = 8
+relaxed = true
+commit_durability = "local"
+sql = "INSERT INTO scratch (id, v) VALUES ($1, $2)"
+warmup = 32
+iterations = 4000
+seed = 4354
+setup_sql = ["CREATE TABLE scratch (id bigint PRIMARY KEY, v integer)"]
+
+[[bench.param]]
+gen = "serial"
+start = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
+[[bench]]
+name = "insert_commit_group_local_w32"
+description = "Concurrent single-row commits: synchronous = off with commit_durability = local, 32 writers"
+dataset = "scratch"
+kind = "concurrent_write"
+engines = ["jed"]
+writers = 32
+relaxed = true
+commit_durability = "local"
+sql = "INSERT INTO scratch (id, v) VALUES ($1, $2)"
+warmup = 128
+iterations = 8000
+seed = 4355
+setup_sql = ["CREATE TABLE scratch (id bigint PRIMARY KEY, v integer)"]
+
+[[bench.param]]
+gen = "serial"
+start = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
+[[bench]]
+name = "insert_commit_group_visible_w8"
+description = "Concurrent single-row commits: synchronous = off, 8 writers that do not wait: the ceiling a durable wait is measured against"
+dataset = "scratch"
+kind = "concurrent_write"
+engines = ["jed"]
+writers = 8
+relaxed = true
+sql = "INSERT INTO scratch (id, v) VALUES ($1, $2)"
+warmup = 32
+iterations = 8000
+seed = 4356
+setup_sql = ["CREATE TABLE scratch (id bigint PRIMARY KEY, v integer)"]
+
+[[bench.param]]
+gen = "serial"
+start = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
 # Parent-side FK reverse match (ddl.foreign_key_child_index; constraints.md §6.5). Each iteration
 # deletes ten childless parents in one transaction, then rolls back. Every delete must confirm that
 # none of the 100k child rows still references the parent. With fk_ri_child_parent_idx on the FK

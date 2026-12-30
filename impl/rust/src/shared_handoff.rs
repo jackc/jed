@@ -317,8 +317,17 @@ impl Shared {
                     .then(|| Box::new(move || owner.gate.release()) as Box<dyn FnOnce() + Send>)
             }) as crate::idle_flush::FlushGate
         }));
+        st.set_client_planning(next.owner.as_ref().map(|owner| {
+            let owner = Arc::downgrade(owner);
+            Arc::new(move || {
+                owner
+                    .upgrade()
+                    .is_some_and(|owner| owner.gate.client_planning())
+            }) as crate::shared::ClientPlanning
+        }));
         if let Some(engine) = engine {
             st.end_timed_batch();
+            st.carry_floor();
             st.paging = engine
                 .paging
                 .clone()

@@ -308,6 +308,32 @@ fn run() -> Result<(), EngineError> {
                     argument
                 })
                 .map(|v| v.to_string()),
+            // Durable acknowledgement (spec/design/api.md §2.11): DURABLE_VERSION [database],
+            // FLUSH [database], and EXEC_LOCAL <sql>, one autocommit statement on a session whose
+            // commit durability is `local`.
+            "DURABLE_VERSION" => database
+                .durable_version(if argument.is_empty() {
+                    "main"
+                } else {
+                    argument
+                })
+                .map(|v| v.to_string()),
+            "FLUSH" => database
+                .flush(if argument.is_empty() {
+                    "main"
+                } else {
+                    argument
+                })
+                .map(|_| String::new()),
+            "EXEC_LOCAL" => decode_sql(argument).and_then(|sql| {
+                let mut session = database.session(SessionOptions {
+                    commit_durability: jed::CommitDurability::Local,
+                    ..SessionOptions::default()
+                });
+                let result = session.execute(&sql, &[]).map(|_| String::new());
+                session.close();
+                result
+            }),
             "COMMIT_HOOK" => {
                 let sink = std::sync::Arc::clone(&events);
                 database.set_commit_hook(Some(std::sync::Arc::new(move |e: &jed::CommitEvent| {

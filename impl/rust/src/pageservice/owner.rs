@@ -364,6 +364,11 @@ pub(crate) struct WriterGate {
 
 struct GateState {
     held: bool,
+    /// The holder is a relaxed page client, which plans against the owner's pending batch
+    /// (validated-cow.md §4.2 rule 2). Cleared at release.
+    client_planning: bool,
+    /// How many callers wait in [`acquire`](WriterGate::acquire).
+    waiting: usize,
     /// The owner stopped serving: waiters give up.
     closing: bool,
 }
@@ -373,6 +378,8 @@ impl WriterGate {
         WriterGate {
             state: Mutex::new(GateState {
                 held: false,
+                client_planning: false,
+                waiting: 0,
                 closing: false,
             }),
             freed: Condvar::new(),
@@ -385,19 +392,20 @@ impl WriterGate {
     pub(crate) fn acquire(&self, timeout_ms: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
         let deadline = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
         let mut state = self.state.lock().expect("writer gate lock poisoned");
-        loop {
+        state.waiting += 1;
+        let result = loop {
             if !state.held {
                 state.held = true;
-                return Ok(());
+                break Ok(());
             }
             if state.closing {
-                return Err(EngineError::new(
+                break Err(EngineError::new(
                     SqlState::ConnectionFailure,
                     "the database owner is closing",
                 ));
             }
             if cancelled() {
-                return Err(EngineError::new(
+                break Err(EngineError::new(
                     SqlState::ConnectionFailure,
                     "the connection closed while waiting for the writer gate",
                 ));
@@ -409,7 +417,7 @@ impl WriterGate {
                 Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
-                        return Err(EngineError::new(
+                        break Err(EngineError::new(
                             SqlState::LockNotAvailable,
                             "could not obtain the database writer lock",
                         ));
@@ -421,6 +429,44 @@ impl WriterGate {
                         .0;
                 }
             }
+        };
+        state.waiting -= 1;
+        result
+    }
+
+    /// Record that the holder is a relaxed page client about to plan against the pending batch.
+    pub(crate) fn set_client_planning(&self) {
+        self.state
+            .lock()
+            .expect("writer gate lock poisoned")
+            .client_planning = true;
+    }
+
+    /// Whether a relaxed page client holds the gate (validated-cow.md §4.2 rule 2).
+    pub(crate) fn client_planning(&self) -> bool {
+        self.state
+            .lock()
+            .expect("writer gate lock poisoned")
+            .client_planning
+    }
+
+    /// Wait until nobody holds or awaits the gate, or `deadline` passes (validated-cow.md §4.2
+    /// rule 3). Returns whether the gate is idle.
+    pub(crate) fn wait_idle(&self, deadline: Instant) -> bool {
+        let mut state = self.state.lock().expect("writer gate lock poisoned");
+        loop {
+            if !state.held && state.waiting == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline || state.closing {
+                return false;
+            }
+            state = self
+                .freed
+                .wait_timeout(state, deadline - now)
+                .expect("writer gate lock poisoned")
+                .0;
         }
     }
 
@@ -440,7 +486,11 @@ impl WriterGate {
     }
 
     pub(crate) fn release(&self) {
-        self.state.lock().expect("writer gate lock poisoned").held = false;
+        {
+            let mut state = self.state.lock().expect("writer gate lock poisoned");
+            state.held = false;
+            state.client_planning = false;
+        }
         self.freed.notify_all();
     }
 
@@ -1505,6 +1555,12 @@ impl PageServiceOwner {
         // any cap flush in progress has finished. A failed flush poisons the owner, which stops
         // serving.
         let mut flush_failed = false;
+        if result.is_ok() && relaxed {
+            // Set before the storage tells this client the pending set, so a waiter flush that
+            // finds it clear under the storage lock runs wholly before the client plans
+            // (validated-cow.md §4.2 rule 2).
+            self.gate.set_client_planning();
+        }
         let result = match (result, &shared) {
             (Ok(()), Some(core)) => match core.page_service_flush(relaxed) {
                 Ok(()) => Ok(()),

@@ -41,6 +41,15 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **Group commit: a commit can wait until it is durable without holding up the next writer**
+  ([validated-cow.md §4.2](spec/design/validated-cow.md), [api.md §2.11](spec/design/api.md)). On a
+  database opened with `synchronous` off, a session whose commit durability is `local` gets each
+  commit back once a flush covers it, and commits that arrive during a flush share the next one. The
+  host also gets `durable_version` (the newest commit known durable), `wait_durable` and `flush`.
+  Other sessions can read such a commit before it is durable. In TypeScript, which has one engine
+  thread, a `local` commit flushes before it returns and costs what `synchronous` on costs. The
+  setting has no SQL form. Not available to a process that reaches the file through another
+  process's handle.
 - **`UPDATE … FROM`, `DELETE … USING` and target aliases** ([grammar.md §64](spec/design/grammar.md)):
   join the target of an `UPDATE` or `DELETE` to tables, subqueries, views or CTEs. A target row that
   several source rows match is changed once, by the first match in source order.
@@ -376,6 +385,9 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **TypeScript: a serving owner's idle flusher could flush without the writer gate.** A process
+  that opened a file as its page-service owner (the common case) ran its timed flush beside the
+  service thread's own flushes and client commits; only an owner promoted later took the gate.
 - **Rust, Go: `lock_timeout_ms` now bounds the wait for the writer gate inside one process.** A writer
   waiting behind another session of the same handle waited without limit, whatever the setting; it
   now fails `55P03` at the timeout, as it already did when waiting on another process

@@ -184,6 +184,22 @@ type estimatorTouchedRelation struct {
 	table    string
 }
 
+// CommitDurability is whether a session's commits wait until they are durable. It is a host and
+// session setting only: no SQL statement reads or sets it.
+type CommitDurability uint8
+
+// The commit durability modes.
+const (
+	// CommitVisible, the default, returns from a commit once it is published. Under SynchronousOff
+	// its data reaches the disk later, at the next flush.
+	CommitVisible CommitDurability = iota
+	// CommitLocal returns from a commit once it is durable in its own file. Under SynchronousOff
+	// the commit is published, releases the writer slot, and then waits for a flush that it shares
+	// with the other commits waiting at the same time. Under SynchronousOn and in an in-memory
+	// database it changes nothing.
+	CommitLocal
+)
+
 // SessionOptions configures a Session made by Database.Session. The zero value is a session
 // with every default: unrestricted privileges, DDL allowed, UTC, and the default limits.
 //
@@ -228,6 +244,11 @@ type SessionOptions struct {
 	// waits without limit; a negative value is invalid. Positive fractions of a millisecond round
 	// up.
 	LockTimeout time.Duration
+	// CommitDurability is whether the session's commits wait until they are durable in their own
+	// file. Default: CommitVisible. With CommitLocal on a handle that reaches a SynchronousOff
+	// database through another process (LockingAuto, when that process owns the file), a write
+	// fails with SQLSTATE 0A000.
+	CommitDurability CommitDurability
 	// DefaultPrivileges is the set of table privileges every table grants the session. nil grants
 	// all four; PrivSetEmpty.With(PrivSelect) makes a read-only session. Session.Grant and
 	// Session.Revoke adjust single objects.
@@ -365,6 +386,9 @@ type sessionState struct {
 	maxSQLLength int
 	// lockTimeoutMs bounds the shared cross-process writer gate; zero waits indefinitely.
 	lockTimeoutMs uint64
+	// commitDurability is whether the session's commits wait for the local durable floor
+	// (validated-cow.md §4.2).
+	commitDurability CommitDurability
 	// workMem is the work-memory budget in bytes (spec/design/spill.md §2): the memory a blocking
 	// operator (the ORDER BY external merge sort) holds before it spills. 0 = unlimited; default
 	// DefaultWorkMem. Never changes what a query observes (spill.md §6); an in-memory database
@@ -478,6 +502,7 @@ func newSessionWithOptions(opts SessionOptions, env *Environment) (sessionState,
 		lane:                new(laneTooling),
 		maxSQLLength:        opts.MaxSQLLength,
 		lockTimeoutMs:       durationMillis(opts.LockTimeout),
+		commitDurability:    opts.CommitDurability,
 		workMem:             opts.WorkMem,
 		privileges:          newPrivileges(),
 		allowDDL:            true,

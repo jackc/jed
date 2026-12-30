@@ -402,9 +402,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   [operational-durability.md](spec/design/operational-durability.md) proposal (2026-12-29), then
   apply its §11 amendments. Its build order, each step testable alone:
   - [x] the public backup API and `jed backup` (landed, see the backup item above);
-  - [ ] the local durable acknowledgement and group commit: a commit level, `wait_durable`,
-    `durable_version`, `flush`, the waiter-driven flush, and a begin after durability. Adds a
-    concurrent-committer benchmark. _(size: L)_
+  - [x] the local durable acknowledgement and group commit: the `commit_durability` session
+    setting, `wait_durable`, `durable_version`, `flush` and the waiter flush
+    → [validated-cow.md §4.2](spec/design/validated-cow.md), [api.md §2.11](spec/design/api.md)
+    - [ ] _follow-on:_ a commit that reports its `txid`; a hook event per floor advance; a begin
+      after durability; a per-commit override of the level; a commit wait the host can cancel,
+      with its "committed, not confirmed" result; the floor notice that lets a page client wait.
+      _(size: M)_
+    - [ ] _decide (maintainer):_ the names in api.md §2.11, the 2 ms waiter delay, and whether
+      batched commits with a `local` wait become the default.
   - [ ] `pause_writes` / `resume_writes`; _(size: M)_
   - [ ] phase 7 with acknowledged subscriber cursors and a replication status probe;
   - [ ] the `replica` commit level (a commit waits for a replica's acknowledgement);

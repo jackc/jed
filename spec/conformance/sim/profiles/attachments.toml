@@ -19,6 +19,7 @@ attachments = 2
 attached_writes = 600   # the chance a write transaction (or a new table) targets an attachment
 
 [weights]
+flush = 2
 attach = 6
 compact = 1
 open_read = 8

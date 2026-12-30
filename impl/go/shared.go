@@ -111,6 +111,9 @@ type sharedCore struct {
 	// writeMu is the single-writer gate: a goroutine holds it for its whole write transaction, so a
 	// second Write blocks until the holder commits or rolls back (CLAUDE.md §3 — at most one writer).
 	writeMu writerGate
+	// waiterDelayNanos is the waiter delay (waiterDelay) in nanoseconds; a test lengthens it so that a
+	// queue always drains before the flush, whatever the machine's load.
+	waiterDelayNanos atomic.Int64
 	// liveMu guards live, the live-reader registry (transactions.md §8): pinned version → refcount.
 	// Its minimum key is the reclamation watermark (several readers may pin the same version).
 	liveMu sync.Mutex
@@ -410,6 +413,76 @@ type storage struct {
 	// deadline is the time-based flush of a relaxed batch (validated-cow.md §4.1): the handle's
 	// FlushInterval, its clock, and the batch deadline its commits and idle flusher share.
 	deadline deadlineFlush
+	// floorBase is the local floor this domain reached before its paging was last replaced (compaction,
+	// a rekey, a page-service role change): the floor never moves back (validated-cow.md §4.2).
+	floorBase uint64
+	// clientPlanning reports, on a page-service owner, whether a relaxed page client holds the writer
+	// gate, and so plans against the pending batch; nil on a domain that is not an owner. A waiter flush
+	// never runs then (validated-cow.md §4.2 rule 2). Set by the role change.
+	clientPlanning func() bool
+}
+
+// waiterDelay is how long a durable wait lets the writers queue drain before it flushes
+// (validated-cow.md §4.2 rule 3). A compatibility pin.
+const waiterDelay = 2 * time.Millisecond
+
+// waiterFlushOutcome is what a waiter flush did (validated-cow.md §4.2).
+type waiterFlushOutcome int
+
+const (
+	// waiterFlushed: the floor is the newest generation.
+	waiterFlushed waiterFlushOutcome = iota
+	// waiterDeferred: a relaxed page client is planning against the batch; try again once it ends its
+	// write.
+	waiterDeferred
+)
+
+// floorTxid is the local floor (validated-cow.md §4.2): the txid of the newest generation of this file
+// domain known durable. Meaningless for an in-memory domain and for a page client's storage, whose
+// pager records every commit as durable; the caller handles both. It waits for a barrier in flight.
+// Caller holds st.mu.
+func (st *storage) floorTxid() uint64 {
+	floor := st.floorBase
+	if st.paging != nil {
+		_ = st.paging.withPager(func(p *pager) error { floor = max(floor, p.floorTxid); return nil })
+	}
+	return floor
+}
+
+// carryFloor keeps the floor across a replacement of the paging: the new image is adopted as an opened
+// one is, so its own floor starts over. Caller holds st.mu, before it replaces st.paging.
+func (st *storage) carryFloor() {
+	if !st.serviceClient {
+		st.floorBase = st.floorTxid()
+	}
+}
+
+// waiterFlush is a waiter flush (validated-cow.md §4.2): stabilize an adopted generation and make every
+// pending commit durable, so that the newest generation is the floor, unless a relaxed page client is
+// planning against the batch. A failed barrier revokes the storage, as a failed cap flush does. A
+// read-only handle runs no barrier. Caller holds st.mu, which every commit of the domain holds from its
+// plan to its publish (rule 1) and under which the planning check is made (rule 2).
+func (st *storage) waiterFlush() (waiterFlushOutcome, error) {
+	if err := st.awaitFlush(); err != nil {
+		return waiterFlushed, err
+	}
+	if st.readOnly || st.paging == nil {
+		return waiterFlushed, nil
+	}
+	if st.clientPlanning != nil && st.clientPlanning() {
+		return waiterDeferred, nil
+	}
+	// The floor is a claim about the file a reader of this name opens, so its directory entry must be
+	// durable too, as before the first commit.
+	st.syncDirectoryOnce()
+	paging := st.paging
+	err := paging.withPager(func(p *pager) error { return p.flushToFloor() })
+	if err != nil {
+		paging.revoke(newError(IOError, "a deferred durability flush failed; reopen the database: "+err.Error()))
+		return waiterFlushed, err
+	}
+	st.deadline.clear()
+	return waiterFlushed, nil
 }
 
 // backgroundFlush is one background cap flush (validated-cow.md §4).
@@ -1284,6 +1357,7 @@ func (st *storage) compact(snap *snapshot, txid uint64) (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	st.carryFloor()
 	st.paging = paging
 	st.deadline.clear() // the new image is durable: no batch is pending (validated-cow.md §4.1)
 	st.pageCount = loaded.pageCount
@@ -1358,6 +1432,7 @@ func (st *storage) rekey(snap *snapshot, txid uint64, target *pageCodec, spill s
 	if err != nil {
 		return nil, err
 	}
+	st.carryFloor()
 	st.paging = paging
 	st.deadline.clear() // the new image is durable: no batch is pending (validated-cow.md §4.1)
 	st.pageCount = loaded.pageCount
@@ -1864,6 +1939,7 @@ func sharedCoreFromEngineCoordinated(e *engine, coordinator *fileCoordinator) *s
 	// The opened engine's work_mem is the handle's default (OpenOptions.WorkMem, applied by
 	// applyOpenWorkMem); every session minted from the handle starts from it (api.md §2.1).
 	c := &sharedCore{live: make(map[uint64]int), coordinator: coordinator, env: e.session.env, workMem: e.session.workMem}
+	c.waiterDelayNanos.Store(int64(waiterDelay))
 	c.roots.Store(&roots{committed: e.committed})
 	c.storage = &storage{
 		pageSize:  e.pageSize,
@@ -3041,6 +3117,9 @@ type Session struct {
 	access accessMode
 	// gateHeld is whether this session currently holds the single-writer gate.
 	gateHeld bool
+	// commitWaits is what the commit just published waits for once the writer gate is released: each
+	// changed database and the txid the commit gave it (a CommitLocal session only).
+	commitWaits []commitWait
 	// pinned is whether a watermark pin is registered (a read session, or an open READ ONLY block);
 	// pinVersion is the version it registered. Deregistered on Close/end.
 	pinned     bool
@@ -3058,6 +3137,12 @@ type Session struct {
 	// generation the session's open transaction or pinned snapshot began under (README.md §6.5).
 	pinGen  uint64
 	roleGen uint64
+}
+
+// commitWait is one database a CommitLocal commit waits for, and the txid the commit gave it.
+type commitWait struct {
+	database string
+	txid     uint64
 }
 
 // queryValues is the unexported raw (sql, []Value) -> *Rows seam this session's ergonomic
@@ -3302,6 +3387,9 @@ func (s *Session) dispatch(stmt statement, params []Value, ic *insertStmtCache) 
 	if err := s.core.acquireWriterCancel(s.engine.session.lockTimeoutMs, s.engine.session.cancel); err != nil {
 		return outcome{}, err
 	}
+	if err := s.checkLocalCommit(); err != nil {
+		return outcome{}, err
+	}
 	s.gateHeld = true
 	s.refreshCommitted()
 	out, err := s.engine.executeStmtParamsCached(stmt, params, ic)
@@ -3312,7 +3400,7 @@ func (s *Session) dispatch(stmt statement, params []Value, ic *insertStmtCache) 
 	s.core.releaseWriter()
 	s.gateHeld = false
 	s.deliverCommitEvents()
-	return out, err
+	return out, s.commitWait(err)
 }
 
 // beginBlock opens an explicit transaction block (spec/design/session.md §2.4). A writable block
@@ -3333,6 +3421,9 @@ func (s *Session) beginBlock(writable, modeSet bool) (outcome, error) {
 	}
 	if rw {
 		if err := s.core.acquireWriterCancel(s.engine.session.lockTimeoutMs, s.engine.session.cancel); err != nil {
+			return outcome{}, err
+		}
+		if err := s.checkLocalCommit(); err != nil {
 			return outcome{}, err
 		}
 		s.gateHeld = true
@@ -3397,7 +3488,7 @@ func (s *Session) endBlock(commit bool) (outcome, error) {
 	}
 	s.finishBlock()
 	s.deliverCommitEvents()
-	return out, err
+	return out, s.commitWait(err)
 }
 
 // finishBlock releases the writer gate (if held) and deregisters the watermark pin (if registered) —
@@ -3531,6 +3622,7 @@ func (s *Session) publish() error {
 			// committed state already holds the commit, so this copy of it is not published.
 			s.engine.committed = s.core.roots.Load().committed
 			s.core.liveMu.Unlock()
+			s.noteCommitWait(changes.main, changes.attached)
 			return nil
 		}
 	}
@@ -3555,6 +3647,69 @@ func (s *Session) publish() error {
 		s.core.clientAdoptOwnCommit(r.client, snap.txid, s.core.storage.lastMeta)
 	}
 	s.core.adoptAttachments(staged, s.engine.attachedCommitted)
+	s.noteCommitWait(changes.main, changes.attached)
+	return nil
+}
+
+// noteCommitWait records what a CommitLocal commit waits for once it has released the writer gate
+// (validated-cow.md §4.2): the txid it gave each database it changed. A transaction changes at most one
+// file database, so naming every attachment costs one floor read each. In name order, so the waits run
+// in the same order every time.
+func (s *Session) noteCommitWait(main, attached bool) {
+	if s.engine.session.commitDurability != CommitLocal {
+		return
+	}
+	if main {
+		s.commitWaits = append(s.commitWaits, commitWait{database: "main", txid: s.baseVersion})
+	}
+	if attached {
+		names := make([]string, 0, len(s.engine.attachedCommitted))
+		for name := range s.engine.attachedCommitted {
+			if name != "temp" {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			s.commitWaits = append(s.commitWaits, commitWait{database: name, txid: s.engine.attachedCommitted[name].txid})
+		}
+	}
+}
+
+// checkLocalCommit refuses a write whose CommitLocal commit could not learn when it is durable; the
+// writer gate just taken is released.
+func (s *Session) checkLocalCommit() error {
+	if s.engine.session.commitDurability != CommitLocal {
+		return nil
+	}
+	if err := s.core.checkLocalCommit(); err != nil {
+		s.core.releaseWriter()
+		return err
+	}
+	return nil
+}
+
+// commitWait runs after a commit released the writer gate: it waits until the commit is durable, when
+// the session asks for that (validated-cow.md §4.2). err is the commit's own outcome; a failed commit
+// published nothing and waits for nothing. A failed barrier turns the commit's success into 58030: the
+// commit was published and may not have survived. The wait has no timeout and is not cancellable
+// (api.md §2.11).
+func (s *Session) commitWait(err error) error {
+	waits := s.commitWaits
+	s.commitWaits = nil
+	if err != nil {
+		return err
+	}
+	for _, w := range waits {
+		if werr := s.core.waitCommitFloor(w.database, w.txid); werr != nil {
+			const published = "the commit was published, but it may not be durable: "
+			var ee *EngineError
+			if errors.As(werr, &ee) {
+				return newError(ee.State, published+ee.Message)
+			}
+			return newError(IOError, published+werr.Error())
+		}
+	}
 	return nil
 }
 
@@ -3835,6 +3990,9 @@ func (s *Session) SetDefaultCollation(ctx context.Context, name string) error {
 	if err := s.core.acquireWriterCancel(s.engine.session.lockTimeoutMs, done); err != nil {
 		return contextError(ctx, err)
 	}
+	if err := s.checkLocalCommit(); err != nil {
+		return err
+	}
 	s.gateHeld = true
 	s.refreshCommitted()
 	err := s.engine.SetDefaultCollation(name)
@@ -3845,7 +4003,7 @@ func (s *Session) SetDefaultCollation(ctx context.Context, name string) error {
 	s.core.releaseWriter()
 	s.gateHeld = false
 	s.deliverCommitEvents()
-	return err
+	return s.commitWait(err)
 }
 
 // --- The relocated envelope (spec/design/session.md §3): each setter/getter delegates to the
@@ -3881,6 +4039,18 @@ func (s *Session) SetLockTimeout(timeout time.Duration) error {
 	}
 	s.engine.session.lockTimeoutMs = durationMillis(timeout)
 	return nil
+}
+
+// CommitDurability reports whether the session's commits wait until they are durable.
+func (s *Session) CommitDurability() CommitDurability { return s.engine.session.commitDurability }
+
+// SetCommitDurability sets whether the session's commits wait until they are durable in their own
+// file, from the next commit on. With [CommitLocal] a commit under SynchronousOff is published,
+// releases the writer slot, and returns once a flush it shares with the other waiting commits has
+// made it durable. Such a commit can fail with SQLSTATE 58030 after it was published: the commit
+// was visible and may or may not have survived, and the database must be reopened.
+func (s *Session) SetCommitDurability(durability CommitDurability) {
+	s.engine.session.commitDurability = durability
 }
 
 // workMemRaw / SetWorkMem — the work-memory budget in bytes (0 ⇒ unlimited).
@@ -3982,6 +4152,9 @@ func (s *Session) UpgradeCollations(ctx context.Context) (int, error) {
 	if err := s.core.acquireWriterCancel(s.engine.session.lockTimeoutMs, done); err != nil {
 		return 0, contextError(ctx, err)
 	}
+	if err := s.checkLocalCommit(); err != nil {
+		return 0, err
+	}
 	s.gateHeld = true
 	s.refreshCommitted()
 	n, err := s.engine.UpgradeCollations()
@@ -3995,7 +4168,7 @@ func (s *Session) UpgradeCollations(ctx context.Context) (int, error) {
 	s.core.releaseWriter()
 	s.gateHeld = false
 	s.deliverCommitEvents()
-	return n, err
+	return n, s.commitWait(err)
 }
 
 // maxScalarBytesRaw is the cumulative scalar-allocation budget per statement.

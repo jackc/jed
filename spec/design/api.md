@@ -376,7 +376,8 @@ transactions.md §1). The commit boundary and durability are **decoupled** (tran
   snapshot) — by the batched-durability rules of [validated-cow.md](validated-cow.md) §4 (§2.1).
   **`skip_fsync`** (§2.1) *skips* the fsync outright: the full speedup, but **DEV/TESTING ONLY**
   (durable across a process crash, not an OS crash). Production that cannot lose a commit uses the
-  default `synchronous=on`.
+  default `synchronous=on`, or `synchronous=off` with sessions that wait for the shared barrier
+  (`commit_durability = local`, §2.11).
 
 The `Transaction` surface + SQL `BEGIN`/`COMMIT`/`ROLLBACK` (with `READ ONLY`/`READ WRITE` and
 failed-block poisoning) have landed; their semantics
@@ -840,6 +841,53 @@ API the call runs in the execution worker, which does nothing else until it retu
 For the same committed history, each form is byte-identical in every core (for an encrypted
 database, up to the fresh salts a compacted copy's reseal draws). The CLI command is `jed backup`
 ([cli.md](cli.md) §3.3).
+
+### 2.11 Durable acknowledgement (`durable_version` / `wait_durable` / `flush`)
+
+A `synchronous = off` handle batches its barriers (§2.2), so a commit that has returned may not be
+durable yet. These let a host learn when it is, and so run many concurrent committers over one
+barrier (group commit). The rules are [validated-cow.md](validated-cow.md) §4.2.
+
+- **`commit_durability`**, a session setting ([session.md](session.md) §3): `visible` (the default)
+  or `local`. A `local` session's commit returns only once it is durable in its own file. It commits
+  as a relaxed commit does, releases the writer gate, then waits for a barrier it shares with the
+  other waiting commits. Every commit the session makes waits: an autocommit statement, `COMMIT`,
+  a closure `update`, and the host operations that commit. Under `synchronous = on`, and in an
+  in-memory database, every commit already meets `local` and the setting changes nothing.
+- **`durable_version(database) -> u64`**: the `txid` of the newest commit to `database` known durable
+  in its file, beside `data_version` (§2.9). It is at most `data_version`, and `0` from an open
+  until the handle's first barrier. An in-memory database reports its committed `txid`. `temp` and a name that is not attached are `42704`.
+- **`wait_durable(database, txid)`**: wait until `durable_version(database) >= txid`, with the
+  host's timeout or cancellation. It reports whether the floor was reached before that. A `txid`
+  above the database's committed `txid` is `22023`. On a read-only handle, whose floor never
+  moves, a `txid` above the floor is `25006`.
+- **`flush(database)`**: make every commit to `database` durable now, including a page client's
+  that this handle's sessions have not read yet. Afterwards `durable_version` is at least the
+  committed `txid` the caller could see before the call. With nothing pending it runs a barrier
+  only when the handle has run none since its open. A no-op in memory and on a read-only handle,
+  whose floor never moves.
+
+A wait or commit whose flush fails reports `58030`; the storage is then revoked until the database
+is reopened. For a `local` commit that means the commit **was published and may not have
+survived**, which is different from every other commit failure, where nothing was committed.
+
+A `local` commit's wait has no timeout and is not cancellable: it is bounded by one barrier, as
+the barrier inside a `synchronous = on` commit is.
+
+On a page client these calls are `0A000` until the owner sends floor notices (validated-cow.md
+§4.2).
+
+| | Rust | Go | TS (synchronous core) |
+|---|---|---|---|
+| setting | `SessionOptions { commit_durability: CommitDurability::Local, .. }`, `session.set_commit_durability(..)` | `SessionOptions{CommitDurability: jed.CommitLocal}`, `session.SetCommitDurability(..)` | `{ commitDurability: "local" }`, `session.commitDurability = "local"` |
+| probe | `db.durable_version("main")? -> u64` | `db.DurableVersion("main") (uint64, error)` | `db.durableVersion("main"): bigint` |
+| wait | `db.wait_durable("main", txid, timeout: Option<Duration>)? -> bool` | `db.WaitDurable(ctx, "main", txid) error` (the context's error when it ends first) | `db.waitDurable("main", txid): boolean` |
+| flush | `db.flush("main")?` | `db.Flush(ctx, "main") error` | `db.flush("main")` |
+
+Not built yet, from [operational-durability.md](operational-durability.md) §5–§6: a commit that
+reports its own `txid` (a host reads `data_version` after its commit, which is at or above it), a
+hook event per floor advance, the begin option that flushes under the writer gate, and page
+clients.
 
 ## 3. Persistence & durability
 

@@ -92,6 +92,14 @@ type pageServiceOwner struct {
 	// gate is the writer gate: a one-slot semaphore, held by whoever is writing the database (an owner
 	// write transaction, a compaction, or a client between write_begun and its commit's publication).
 	gate chan struct{}
+	// gateMu guards the gate's side state. gateWaiting counts the callers waiting in acquireGate.
+	// gatePlanning is set while the holder is a relaxed page client, which plans against the owner's
+	// pending batch (validated-cow.md §4.2 rule 2); the release clears it. gateChanged, when a waitGateIdle
+	// waits on it, is closed at the next release or when a waiter leaves.
+	gateMu       sync.Mutex
+	gateWaiting  int
+	gatePlanning bool
+	gateChanged  chan struct{}
 	// commitMu is held from a client commit's point of no return through its publication, and by
 	// adoption, so neither observes a half-published commit and commit_status can wait for one.
 	commitMu sync.Mutex
@@ -463,6 +471,15 @@ func (o *pageServiceOwner) acquireGate(timeoutMs uint64, done <-chan struct{}) e
 		defer timer.Stop()
 		expired = timer.C
 	}
+	o.gateMu.Lock()
+	o.gateWaiting++
+	o.gateMu.Unlock()
+	defer func() {
+		o.gateMu.Lock()
+		o.gateWaiting--
+		o.gateNotifyLocked()
+		o.gateMu.Unlock()
+	}()
 	select {
 	case o.gate <- struct{}{}:
 		return nil
@@ -472,6 +489,63 @@ func (o *pageServiceOwner) acquireGate(timeoutMs uint64, done <-chan struct{}) e
 		return newError(ConnectionFailure, "the connection closed while waiting for the writer gate")
 	case <-o.closing:
 		return newError(ConnectionFailure, "the database owner is closing")
+	}
+}
+
+// gateNotifyLocked wakes every waitGateIdle. Caller holds gateMu.
+func (o *pageServiceOwner) gateNotifyLocked() {
+	if o.gateChanged != nil {
+		close(o.gateChanged)
+		o.gateChanged = nil
+	}
+}
+
+// setClientPlanning records that the gate's holder is a relaxed page client about to plan against the
+// pending batch. Called by that holder.
+func (o *pageServiceOwner) setClientPlanning() {
+	o.gateMu.Lock()
+	o.gatePlanning = true
+	o.gateMu.Unlock()
+}
+
+// clientPlanning reports whether a relaxed page client holds the gate (validated-cow.md §4.2 rule 2).
+func (o *pageServiceOwner) clientPlanning() bool {
+	o.gateMu.Lock()
+	defer o.gateMu.Unlock()
+	return o.gatePlanning
+}
+
+// waitGateIdle waits until nobody holds or awaits the gate, or deadline passes, or done closes, or the
+// owner stops serving (validated-cow.md §4.2 rule 3). It reports whether the gate is idle.
+func (o *pageServiceOwner) waitGateIdle(deadline time.Time, done <-chan struct{}) bool {
+	for {
+		o.gateMu.Lock()
+		if len(o.gate) == 0 && o.gateWaiting == 0 {
+			o.gateMu.Unlock()
+			return true
+		}
+		if o.gateChanged == nil {
+			o.gateChanged = make(chan struct{})
+		}
+		changed := o.gateChanged
+		o.gateMu.Unlock()
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return false
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		case <-done:
+			timer.Stop()
+			return false
+		case <-o.closing:
+			timer.Stop()
+			return false
+		}
 	}
 }
 
@@ -485,7 +559,15 @@ func (o *pageServiceOwner) tryGate() bool {
 	}
 }
 
-func (o *pageServiceOwner) releaseGate() { <-o.gate }
+// releaseGate releases the writer gate. The planning flag is cleared with it, under gateMu, so the
+// next holder's flag is never cleared by this release.
+func (o *pageServiceOwner) releaseGate() {
+	o.gateMu.Lock()
+	o.gatePlanning = false
+	<-o.gate
+	o.gateNotifyLocked()
+	o.gateMu.Unlock()
+}
 
 // stopServing stops accepting and closes every connection (clients see EOF, releasing their pins and
 // the gate). A client commit past its point of no return still finishes on its connection's goroutine;
@@ -1039,6 +1121,11 @@ func (sc *psServerConn) waitForGate(requestID uint32, m psBeginWrite) {
 	c := o.core
 	relaxed := m.flags&psBeginWriteRelaxed != 0
 	err := o.acquireGate(m.lockTimeoutMs, sc.done)
+	if err == nil && relaxed {
+		// Set before the storage tells this client the pending set, so a waiter flush that finds it
+		// clear under the storage lock runs wholly before the client plans (validated-cow.md §4.2 rule 2).
+		o.setClientPlanning()
+	}
 	if err == nil {
 		// The owner's batch (README.md §3.5): a synchronous client plans against a durable floor, so the
 		// pending set is flushed first; a relaxed one is told the pending set instead, once any cap flush

@@ -15,6 +15,7 @@ page_sizes = [256, 512]
 max_readers = 4
 
 [weights]
+flush = 1
 truncate = 1
 backup = 3
 spawn = 8

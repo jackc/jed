@@ -243,6 +243,30 @@ func run() error {
 			var v uint64
 			v, err = db.DataVersion(name)
 			value = strconv.FormatUint(v, 10)
+		// Durable acknowledgement (spec/design/api.md §2.11): DURABLE_VERSION [database],
+		// FLUSH [database], and EXEC_LOCAL <sql>, one autocommit statement on a session whose
+		// commit durability is local.
+		case "DURABLE_VERSION":
+			name := argument
+			if name == "" {
+				name = "main"
+			}
+			var v uint64
+			v, err = db.DurableVersion(name)
+			value = strconv.FormatUint(v, 10)
+		case "FLUSH":
+			name := argument
+			if name == "" {
+				name = "main"
+			}
+			err = db.Flush(context.Background(), name)
+		case "EXEC_LOCAL":
+			var local *jed.Session
+			local, err = db.Session(jed.SessionOptions{CommitDurability: jed.CommitLocal})
+			if err == nil {
+				_, err = local.Exec(context.Background(), sql(argument))
+				local.Close()
+			}
 		case "COMMIT_HOOK":
 			db.SetCommitHook(func(e jed.CommitEvent) {
 				eventsMu.Lock()

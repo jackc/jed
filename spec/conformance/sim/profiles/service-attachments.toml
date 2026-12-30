@@ -20,6 +20,7 @@ attachments = 2
 attached_writes = 500
 
 [weights]
+flush = 1
 backup = 2
 spawn = 8
 exit = 1

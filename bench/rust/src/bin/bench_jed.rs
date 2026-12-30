@@ -3,9 +3,9 @@
 use std::time::Instant;
 
 use jed::{
-    CreateOptions, Database, Environment, HostFunction, HostType, HostTypeHandle, Lane, LaneOut,
-    Locking, OpenOptions, PreparedStatement, ScalarType, Session, SessionOptions, Synchronous,
-    Value, Volatility,
+    CommitDurability, CreateOptions, Database, Environment, HostFunction, HostType, HostTypeHandle,
+    Lane, LaneOut, Locking, OpenOptions, PreparedStatement, ScalarType, Session, SessionOptions,
+    Synchronous, Value, Volatility,
 };
 
 use jed_bench::{
@@ -523,6 +523,60 @@ impl Engine for JedEngine {
 
     fn stored_fingerprint(&mut self) -> BoxResult<String> {
         Ok(read_sidecar(&self.data_dir, &self.dataset, "jed"))
+    }
+
+    // concurrent_write runs each param block on its own thread and Session over the bench's
+    // Database, one autocommit statement per commit. Under synchronous = on each commit holds the
+    // writer gate through its own barrier; with `local` on a synchronous = off database the
+    // commits that queue behind a barrier share the next one (validated-cow.md §4.2).
+    fn concurrent_write(
+        &mut self,
+        sql: &str,
+        warm: Vec<Vec<Vec<Arg>>>,
+        meas: Vec<Vec<Vec<Arg>>>,
+        local: bool,
+    ) -> BoxResult<Option<ConcurrentOutcome>> {
+        let pass = |blocks: Vec<Vec<Vec<Arg>>>| -> Result<(Vec<i64>, i64), String> {
+            let start = Instant::now();
+            let handles: Vec<_> = blocks
+                .into_iter()
+                .map(|block| {
+                    let db = self.db.clone();
+                    let sql = sql.to_string();
+                    std::thread::spawn(move || -> Result<Vec<i64>, String> {
+                        let mut options = session_options();
+                        if local {
+                            options.commit_durability = CommitDurability::Local;
+                        }
+                        let mut sess = db.session(options);
+                        let stmt = sess.prepare(&sql).map_err(|e| e.to_string())?;
+                        let mut elapsed = Vec::with_capacity(block.len());
+                        for args in &block {
+                            let params = bind_args(args);
+                            let t0 = Instant::now();
+                            sess.execute_prepared(&stmt, &params)
+                                .map_err(|e| e.to_string())?;
+                            elapsed.push(t0.elapsed().as_nanos() as i64);
+                        }
+                        sess.close();
+                        Ok(elapsed)
+                    })
+                })
+                .collect();
+            let mut elapsed = Vec::new();
+            for h in handles {
+                elapsed.extend(h.join().map_err(|_| "writer panicked".to_string())??);
+            }
+            Ok((elapsed, start.elapsed().as_nanos() as i64))
+        };
+        pass(warm)?;
+        let (elapsed, wall_ns) = pass(meas)?;
+        Ok(Some(ConcurrentOutcome {
+            block_hexes: Vec::new(),
+            elapsed,
+            rows_total: 0,
+            wall_ns,
+        }))
     }
 
     // concurrent_read opens ONE Database over the dataset file and runs each param block

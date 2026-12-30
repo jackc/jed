@@ -15,6 +15,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -637,4 +640,691 @@ func TestRelaxedStoragePrecheckIgnoresTheDeadline(t *testing.T) {
 			t.Fatalf("%s moved a 54P06:\n on: %v\n got: %v", name, runs[0], runs[k])
 		}
 	}
+}
+
+// ---- The durable floor and waiting for it (validated-cow.md §4.2) ----
+
+func localSession(t *testing.T, db *Database) *Session {
+	t.Helper()
+	s, err := db.Session(SessionOptions{CommitDurability: CommitLocal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// floorAndCommitted reads the durable and the committed version of main.
+func floorAndCommitted(t *testing.T, db *Database) (floor, committed uint64) {
+	t.Helper()
+	floor, err := db.DurableVersion("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed, err = db.DataVersion("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return floor, committed
+}
+
+func requireDurable(t *testing.T, db *Database) {
+	t.Helper()
+	if floor, committed := floorAndCommitted(t, db); floor != committed {
+		t.Fatalf("durable version %d, want the committed version %d", floor, committed)
+	}
+}
+
+func requireCode(t *testing.T, err error, code string) {
+	t.Helper()
+	var engine *EngineError
+	if !errors.As(err, &engine) || engine.Code() != code {
+		t.Fatalf("got %v, want %s", err, code)
+	}
+}
+
+func TestDurableVersionTrailsRelaxedCommitsUntilAFlush(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "floor.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	// Create made its image durable before it returned.
+	requireDurable(t, db)
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	mustExec(t, db, "INSERT INTO t VALUES (1)")
+	floor, committed := floorAndCommitted(t, db)
+	if floor != committed-2 {
+		t.Fatalf("durable version %d after two relaxed commits, want %d", floor, committed-2)
+	}
+
+	count := countCommitIO(t, db.core.storage)
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+	if count.syncs != 1 {
+		t.Fatalf("the flush issued %d barriers, want 1", count.syncs)
+	}
+	// Nothing pending: no barrier.
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WaitDurable(ctx, "main", committed); err != nil {
+		t.Fatal(err)
+	}
+	if count.syncs != 1 {
+		t.Fatalf("a flush and a wait with nothing pending issued %d barriers, want none", count.syncs-1)
+	}
+
+	requireCode(t, db.WaitDurable(ctx, "main", committed+1), "22023")
+	_, err := db.DurableVersion("temp")
+	requireCode(t, err, "42704")
+	_, err = db.DurableVersion("nope")
+	requireCode(t, err, "42704")
+	requireCode(t, db.Flush(ctx, "nope"), "42704")
+}
+
+func TestWaitDurableRunsTheFlush(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wait.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	count := countCommitIO(t, db.core.storage)
+	mustExec(t, db, "INSERT INTO t VALUES (1)")
+	_, first := floorAndCommitted(t, db)
+	mustExec(t, db, "INSERT INTO t VALUES (2)")
+	if count.syncs != 0 {
+		t.Fatalf("relaxed commits issued %d barriers, want 0", count.syncs)
+	}
+	// One barrier covers both commits, so the later one needs none.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := db.WaitDurable(ctx, "main", first); err != nil {
+		t.Fatal(err)
+	}
+	if count.syncs != 1 {
+		t.Fatalf("the wait issued %d barriers, want 1", count.syncs)
+	}
+	if err := db.WaitDurable(ctx, "main", first+1); err != nil {
+		t.Fatal(err)
+	}
+	if count.syncs != 1 {
+		t.Fatalf("the wait for a covered commit issued %d more barriers, want none", count.syncs-1)
+	}
+	if floor, _ := floorAndCommitted(t, db); floor != first+1 {
+		t.Fatalf("durable version %d, want %d", floor, first+1)
+	}
+}
+
+func TestALocalCommitReturnsDurable(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "local.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	count := countCommitIO(t, db.core.storage)
+	plain := mustSession(db, SessionOptions{})
+	defer plain.Close()
+	if d := plain.CommitDurability(); d != CommitVisible {
+		t.Fatalf("a default session has commit durability %d, want CommitVisible", d)
+	}
+	s := localSession(t, db)
+	defer s.Close()
+	if s.CommitDurability() != CommitLocal {
+		t.Fatal("the session option did not set CommitLocal")
+	}
+	syncs := func(want int, what string) {
+		t.Helper()
+		if count.syncs != want {
+			t.Fatalf("%s: %d barriers, want %d", what, count.syncs, want)
+		}
+	}
+	// Autocommit, an explicit block, and a closure all wait.
+	mustExec(t, s, "INSERT INTO t VALUES (1)")
+	requireDurable(t, db)
+	syncs(1, "an autocommit statement")
+	mustExec(t, s, "BEGIN")
+	mustExec(t, s, "INSERT INTO t VALUES (2)")
+	syncs(1, "a statement inside a block")
+	mustExec(t, s, "COMMIT")
+	requireDurable(t, db)
+	syncs(2, "COMMIT")
+	if err := s.BeginFunc(ctx, TxOptions{}, func(tx *Transaction) error {
+		_, err := tx.Exec(ctx, "INSERT INTO t VALUES (3)")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+	syncs(3, "a closure")
+	// A commit that changes nothing has nothing to wait for; a rollback neither.
+	mustExec(t, s, "BEGIN")
+	mustExec(t, s, "ROLLBACK")
+	mustExec(t, s, "DELETE FROM t WHERE id = 99")
+	syncs(3, "an empty commit and a rollback")
+	// The setting is per session: another session's commit stays pending.
+	mustExec(t, db, "INSERT INTO t VALUES (4)")
+	syncs(3, "another session's commit")
+	if floor, committed := floorAndCommitted(t, db); floor >= committed {
+		t.Fatalf("durable version %d is not below the committed version %d", floor, committed)
+	}
+	s.SetCommitDurability(CommitVisible)
+	mustExec(t, s, "INSERT INTO t VALUES (5)")
+	syncs(3, "a commit after SetCommitDurability(CommitVisible)")
+}
+
+func TestLocalChangesNothingInMemoryOrUnderSynchronousOn(t *testing.T) {
+	ctx := context.Background()
+	mem := memDB()
+	defer mem.Close()
+	ms := localSession(t, mem)
+	defer ms.Close()
+	mustExec(t, ms, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	mustExec(t, ms, "INSERT INTO t VALUES (1)")
+	requireDurable(t, mem)
+	_, committed := floorAndCommitted(t, mem)
+	if err := mem.WaitDurable(ctx, "main", committed); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Create(filepath.Join(t.TempDir(), "on.jed"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := localSession(t, db)
+	defer s.Close()
+	mustExec(t, s, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	count := countCommitIO(t, db.core.storage)
+	mustExec(t, s, "INSERT INTO t VALUES (1)")
+	barriers := count.syncs
+	requireDurable(t, db)
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if count.syncs != barriers {
+		t.Fatalf("a flush under synchronous = on issued %d barriers, want none", count.syncs-barriers)
+	}
+}
+
+func TestTheFloorIsUnknownAfterOpenUntilABarrier(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reopen.jed")
+	created := relaxedDB(t, path, 0, false)
+	mustExec(t, created, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	if err := created.Close(); err != nil {
+		t.Fatal(err)
+	}
+	interval := time.Duration(0)
+	db, err := Open(path, OpenOptions{Synchronous: SynchronousOff, FlushInterval: &interval})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// The opener cannot tell a clean close from a crashed process whose writes sit in the OS cache.
+	floor, committed := floorAndCommitted(t, db)
+	if floor != 0 {
+		t.Fatalf("durable version %d right after open, want 0", floor)
+	}
+	if err := db.Flush(context.Background(), "main"); err != nil {
+		t.Fatal(err)
+	}
+	if floor, _ := floorAndCommitted(t, db); floor != committed {
+		t.Fatalf("durable version %d after the first barrier, want %d", floor, committed)
+	}
+}
+
+func TestTheFloorNeverMovesBackAcrossCompaction(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "compact.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	mustExec(t, db, "INSERT INTO t VALUES (1)")
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	floor, _ := floorAndCommitted(t, db)
+	if err := db.Compact(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := floorAndCommitted(t, db); after < floor {
+		t.Fatalf("compaction moved the durable version back from %d to %d", floor, after)
+	}
+	mustExec(t, db, "INSERT INTO t VALUES (2)")
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+}
+
+func TestAFailedWaiterFlushReportsTheCommitAsPublished(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fail.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.core.storage.paging.withPager(func(p *pager) error {
+		p.store = failingSyncStore{p.store}
+		return nil
+	})
+	s := localSession(t, db)
+	defer s.Close()
+	_, err := queryOutcome(s, "INSERT INTO t VALUES (1)", nil)
+	requireCode(t, err, "58030")
+	var engine *EngineError
+	if errors.As(err, &engine); !strings.HasPrefix(engine.Message, "the commit was published, but it may not be durable: ") {
+		t.Fatalf("the error does not say the commit was published: %v", err)
+	}
+	// The storage is revoked: reads, probes and waits fail until the database is reopened.
+	_, err = db.DurableVersion("main")
+	requireCode(t, err, "58030")
+	requireCode(t, db.Flush(ctx, "main"), "58030")
+	_, err = queryOutcome(s, "INSERT INTO t VALUES (2)", nil)
+	requireCode(t, err, "58030")
+}
+
+// slowSyncStore is a store whose barrier takes a while, as a real one does, so concurrent committers
+// queue.
+type slowSyncStore struct {
+	blockStore
+	syncs *atomic.Int64
+}
+
+func (s slowSyncStore) sync() error {
+	s.syncs.Add(1)
+	time.Sleep(3 * time.Millisecond)
+	return s.blockStore.sync()
+}
+
+// slowSync swaps in a store that counts barriers and makes each take a while.
+func slowSync(db *Database) *atomic.Int64 {
+	barriers := new(atomic.Int64)
+	_ = db.core.storage.paging.withPager(func(p *pager) error {
+		p.store = slowSyncStore{blockStore: p.store, syncs: barriers}
+		return nil
+	})
+	return barriers
+}
+
+// setWaiterDelay replaces the waiter delay.
+func (c *sharedCore) setWaiterDelay(delay time.Duration) {
+	c.waiterDelayNanos.Store(int64(delay))
+}
+
+// writersWaiting is how many sessions wait for the in-process writer gate.
+func (c *sharedCore) writersWaiting() int {
+	c.writeMu.mu.Lock()
+	defer c.writeMu.mu.Unlock()
+	return c.writeMu.waiting
+}
+
+// TestQueuedLocalCommitsShareOneBarrier is the batching itself, without a clock: writers that queued
+// behind a held gate all commit before any of them flushes (validated-cow.md §4.2 rule 3), so one
+// barrier covers them and the commit they queued behind. The waiter delay is lengthened so that a
+// loaded machine cannot cut the drain short.
+func TestQueuedLocalCommitsShareOneBarrier(t *testing.T) {
+	const writers = 4
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "queue.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	db.core.setWaiterDelay(120 * time.Second)
+	barriers := slowSync(db)
+
+	holder, err := db.Session(SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	mustExec(t, holder, "BEGIN")
+	mustExec(t, holder, "INSERT INTO t VALUES (0)")
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for writer := 1; writer <= writers; writer++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := db.Session(SessionOptions{CommitDurability: CommitLocal})
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer s.Close()
+			if _, err := s.Exec(ctx, "INSERT INTO t VALUES ("+strconv.Itoa(writer)+")"); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	for db.core.writersWaiting() < writers {
+		time.Sleep(time.Millisecond)
+	}
+	mustExec(t, holder, "COMMIT")
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := barriers.Load(); got != 1 {
+		t.Fatalf("%d barriers for %d queued commits, want 1", got, writers)
+	}
+	requireDurable(t, db)
+}
+
+// TestConcurrentLocalCommitsAreAllDurable: many sessions committing at once with the real waiter
+// delay. How many commits a barrier covers here depends on the machine's load, so only the outcome is
+// checked: every commit returned, and all of them are durable.
+func TestConcurrentLocalCommitsAreAllDurable(t *testing.T) {
+	const goroutines, commits = 8, 25
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "group.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	barriers := slowSync(db)
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := db.Session(SessionOptions{CommitDurability: CommitLocal})
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer s.Close()
+			for i := 0; i < commits; i++ {
+				if _, err := s.Exec(ctx, "INSERT INTO t VALUES ("+strconv.Itoa(g*1000+i)+")"); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+	total := int64(goroutines * commits)
+	if got := barriers.Load(); got > total {
+		t.Fatalf("%d barriers for %d commits", got, total)
+	}
+	if got := queryInts(t, db, "SELECT count(*) FROM t"); got != total {
+		t.Fatalf("%d rows, want %d", got, total)
+	}
+}
+
+// TestWaitDurableEndsWithItsContext: a wait whose flush a planning page client holds back
+// (validated-cow.md §4.2 rule 2) ends with its context, and the commit stays pending.
+func TestWaitDurableEndsWithItsContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "held.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	st := db.core.storage
+	count := countCommitIO(t, st)
+	_, committed := floorAndCommitted(t, db)
+	// Stand in for a page-service owner whose relaxed client holds the writer gate.
+	var planning atomic.Bool
+	planning.Store(true)
+	st.mu.Lock()
+	st.clientPlanning = planning.Load
+	st.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	requireContextError(t, db.WaitDurable(ctx, "main", committed), context.DeadlineExceeded)
+	requireContextError(t, db.Flush(ctx, "main"), context.DeadlineExceeded)
+	canceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	requireContextError(t, db.WaitDurable(canceled, "main", committed), context.Canceled)
+	if count.syncs != 0 {
+		t.Fatalf("a held-back wait issued %d barriers, want 0", count.syncs)
+	}
+	if floor, _ := floorAndCommitted(t, db); floor >= committed {
+		t.Fatalf("durable version %d reached the commit %d the flush was held back from", floor, committed)
+	}
+
+	// Once the client ends its write, a waiter still waiting flushes.
+	waited := make(chan error, 1)
+	go func() { waited <- db.WaitDurable(context.Background(), "main", committed) }()
+	time.Sleep(10 * time.Millisecond)
+	planning.Store(false)
+	if err := <-waited; err != nil {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+}
+
+// TestAFlushCoversAnOpenedImageWithNothingPending: a file nobody committed to after Create holds an
+// image with no manifest, which needs no stabilization. Its opener still knows no floor, and a flush or
+// a wait must run a barrier to reach one: with nothing pending, neither used to move the floor at all.
+func TestAFlushCoversAnOpenedImageWithNothingPending(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bootstrap.jed")
+	if err := relaxedDB(t, path, 0, false).Close(); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Database {
+		t.Helper()
+		interval := time.Duration(0)
+		db, err := Open(path, OpenOptions{Synchronous: SynchronousOff, FlushInterval: &interval})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	floor, committed := floorAndCommitted(t, db)
+	if floor != 0 {
+		t.Fatalf("durable version %d right after open, want 0", floor)
+	}
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db = open()
+	defer db.Close()
+	if floor, _ := floorAndCommitted(t, db); floor != 0 {
+		t.Fatalf("durable version %d right after the second open, want 0", floor)
+	}
+	if err := db.WaitDurable(ctx, "main", committed); err != nil {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+}
+
+// TestAFlushEndsWithTheNewestGenerationAsTheFloor: a waiter flush with nothing pending and nothing to
+// stabilize still runs the barrier that proves an adopted image durable (validated-cow.md §4.2) — a
+// created file reopened before its first commit, and a compacted image. A read-only handle runs no
+// barrier, so its floor stays unknown.
+func TestAFlushEndsWithTheNewestGenerationAsTheFloor(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "adopted.jed")
+	created := relaxedDB(t, path, 0, false)
+	if err := created.Close(); err != nil {
+		t.Fatal(err)
+	}
+	interval := time.Duration(0)
+	relaxed := OpenOptions{Synchronous: SynchronousOff, FlushInterval: &interval}
+	db, err := Open(path, relaxed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := countCommitIO(t, db.core.storage)
+	floor, committed := floorAndCommitted(t, db)
+	if floor != 0 {
+		t.Fatalf("durable version %d right after open, want 0", floor)
+	}
+	if err := db.WaitDurable(ctx, "main", committed); err != nil {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+	if count.syncs != 1 {
+		t.Fatalf("the wait issued %d barriers, want 1", count.syncs)
+	}
+	// The compacted image is adopted the same way: the floor stays until its first barrier.
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	if err := db.Compact(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if floor, committed := floorAndCommitted(t, db); floor >= committed {
+		t.Fatalf("durable version %d reached the compacted version %d with no barrier of this handle", floor, committed)
+	}
+	if err := db.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	requireDurable(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	relaxed.ReadOnly = true
+	ro, err := Open(path, relaxed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if err := ro.Flush(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	floor, committed = floorAndCommitted(t, ro)
+	if floor != 0 {
+		t.Fatalf("a read-only handle reports durable version %d, want 0", floor)
+	}
+	requireCode(t, ro.WaitDurable(ctx, "main", committed), "25006")
+}
+
+// TestALocalCommitWaitsForTheAttachmentItChanged: each file domain has its own floor, and a local
+// commit waits for the one it changed (validated-cow.md §4.2) — an attachment under the page service
+// through its inner handle's gates, an uncoordinated one through the handle's own.
+func TestALocalCommitWaitsForTheAttachmentItChanged(t *testing.T) {
+	ctx := context.Background()
+	for _, locking := range []Locking{LockingAuto, LockingNone} {
+		dir := t.TempDir()
+		side, err := Create(filepath.Join(dir, "side.jed"), CreateOptions{Open: OpenOptions{Locking: locking}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustExec(t, side, "CREATE TABLE u (id i32 PRIMARY KEY)")
+		if err := side.Close(); err != nil {
+			t.Fatal(err)
+		}
+		interval := time.Duration(0)
+		db, err := Create(filepath.Join(dir, "main.jed"), CreateOptions{Open: OpenOptions{Synchronous: SynchronousOff, FlushInterval: &interval, Locking: locking}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Attach(ctx, "a1", AttachFile(filepath.Join(dir, "side.jed"), AttachFileOptions{Locking: locking}), AttachOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		versions := func() (floor, committed uint64) {
+			t.Helper()
+			floor, err := db.DurableVersion("a1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			committed, err = db.DataVersion("a1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return floor, committed
+		}
+		// An attached file is adopted as an opened one is.
+		if floor, _ := versions(); floor != 0 {
+			t.Fatalf("locking %d: durable version %d right after attach, want 0", locking, floor)
+		}
+		mustExec(t, db, "INSERT INTO a1.u VALUES (1)")
+		if floor, committed := versions(); floor >= committed {
+			t.Fatalf("locking %d: durable version %d reached the relaxed commit %d", locking, floor, committed)
+		}
+		s := localSession(t, db)
+		mustExec(t, s, "INSERT INTO a1.u VALUES (2)")
+		if floor, committed := versions(); floor != committed {
+			t.Fatalf("locking %d: durable version %d after a local commit, want %d", locking, floor, committed)
+		}
+		// Main was not changed: its floor is still the created image's.
+		requireDurable(t, db)
+		mustExec(t, db, "INSERT INTO a1.u VALUES (3)")
+		_, committed := versions()
+		if err := db.WaitDurable(ctx, "a1", committed); err != nil {
+			t.Fatal(err)
+		}
+		if floor, _ := versions(); floor != committed {
+			t.Fatalf("locking %d: durable version %d after the wait, want %d", locking, floor, committed)
+		}
+		_ = s.Close()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestAPageClientCannotSeeTheFloor: a page client's pager records every commit as durable, so the
+// floor calls are 0A000 there, and a CommitLocal session's write is refused up front under
+// synchronous = off, at every place a session takes the writer gate, which it then releases
+// (validated-cow.md §4.2). The storage is marked a page client's by hand: the refusal reads only that
+// mark, and a real client needs a second process.
+func TestAPageClientCannotSeeTheFloor(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "client.jed")
+	db := relaxedDB(t, path, 0, false)
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	_, committed := floorAndCommitted(t, db)
+	st := db.core.storage
+	asClient := func(client bool) {
+		st.mu.Lock()
+		st.serviceClient = client
+		st.mu.Unlock()
+	}
+	asClient(true)
+	_, err := db.DurableVersion("main")
+	requireCode(t, err, "0A000")
+	requireCode(t, db.WaitDurable(ctx, "main", committed), "0A000")
+	requireCode(t, db.Flush(ctx, "main"), "0A000")
+	s := localSession(t, db)
+	defer s.Close()
+	_, err = queryOutcome(s, "INSERT INTO t VALUES (1)", nil)
+	requireCode(t, err, "0A000")
+	_, err = queryOutcome(s, "BEGIN", nil)
+	requireCode(t, err, "0A000")
+	_, err = s.Begin(ctx, TxOptions{})
+	requireCode(t, err, "0A000")
+	requireCode(t, s.SetDefaultCollation(ctx, "C"), "0A000")
+	_, err = s.UpgradeCollations(ctx)
+	requireCode(t, err, "0A000")
+	if s.InTransaction() {
+		t.Fatal("a refused BEGIN left a transaction open")
+	}
+	// A read needs no floor, and a read-only block takes no gate.
+	mustExec(t, s, "SELECT count(*) FROM t")
+	mustExec(t, s, "BEGIN READ ONLY")
+	mustExec(t, s, "COMMIT")
+	asClient(false)
+	// Every refusal released the gate it had taken: the next writer does not wait.
+	if !db.core.writeMu.TryLock() {
+		t.Fatal("a refused write kept the writer gate")
+	}
+	db.core.writeMu.Unlock()
+	mustExec(t, s, "INSERT INTO t VALUES (1)")
+	requireDurable(t, db)
 }

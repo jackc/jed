@@ -458,6 +458,35 @@ pub(crate) struct Storage {
     /// The time-based flush of a relaxed batch (validated-cow.md §4.1): the handle's
     /// `flush_interval_ms`, its clock, and the batch deadline its commits and idle flusher share.
     deadline: crate::idle_flush::DeadlineFlush,
+    /// The local floor this domain reached before its paging was last replaced (compaction, a
+    /// rekey, a page-service role change): the floor never moves back (validated-cow.md §4.2).
+    floor_base: u64,
+    /// On a page-service owner: whether a relaxed page client holds the writer gate, and so plans
+    /// against the pending batch. A waiter flush never runs then (validated-cow.md §4.2 rule 2).
+    client_planning: Option<ClientPlanning>,
+}
+
+/// The in-process writer gate: whether a session holds it, and how many wait for it.
+#[derive(Default)]
+struct LocalGate {
+    active: bool,
+    waiting: usize,
+}
+
+/// How long a durable wait lets the writers queue drain before it flushes (validated-cow.md §4.2
+/// rule 3). A compatibility pin.
+const WAITER_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Whether a relaxed page client is planning against its owner's pending batch.
+pub(crate) type ClientPlanning = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What a waiter flush did (validated-cow.md §4.2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaiterFlush {
+    /// The floor is the newest generation.
+    Flushed,
+    /// A relaxed page client is planning against the batch: try again once it ends its write.
+    Deferred,
 }
 
 /// One cap flush (validated-cow.md §4). A failed barrier may have dropped pending pages from the OS
@@ -619,6 +648,8 @@ impl Storage {
             flushing: None,
             inline_flush: false,
             floor_free: None,
+            floor_base: 0,
+            client_planning: None,
             service_pending: Vec::new(),
             service_reuse: None,
             deadline: crate::idle_flush::DeadlineFlush::default(),
@@ -1020,6 +1051,64 @@ impl Storage {
             batch.clear();
         }
         Ok(())
+    }
+
+    /// The local floor (validated-cow.md §4.2): the `txid` of the newest generation of this file
+    /// domain known durable. Meaningless for an in-memory domain and for a page client's storage,
+    /// whose pager records every commit as durable; the caller handles both.
+    pub(crate) fn floor_txid(&self) -> u64 {
+        self.floor_base.max(self.paging.pager().floor_txid())
+    }
+
+    /// Keep the floor across a replacement of the paging: the new image is adopted as an opened
+    /// one is, so its own floor starts over.
+    pub(crate) fn carry_floor(&mut self) {
+        if !self.service_client {
+            self.floor_base = self.floor_txid();
+        }
+    }
+
+    /// A waiter flush (validated-cow.md §4.2): stabilize an adopted generation and make every
+    /// pending commit durable, unless a relaxed page client is planning against the batch. A failed
+    /// barrier revokes the storage, as a failed cap flush does. A read-only handle runs no barrier.
+    pub(crate) fn waiter_flush(&mut self) -> Result<WaiterFlush> {
+        let held = self.deadline.hold();
+        let batch = held.as_ref().map(crate::idle_flush::Held::lock);
+        self.await_flush()?;
+        if self.read_only {
+            return Ok(WaiterFlush::Flushed);
+        }
+        if self
+            .client_planning
+            .as_ref()
+            .is_some_and(|planning| planning())
+        {
+            return Ok(WaiterFlush::Deferred);
+        }
+        // The floor is a claim about the file a reader of this name opens, so its directory entry
+        // must be durable too, as before the first commit.
+        self.sync_directory_once();
+        let result = self.paging.pager().flush_to_floor();
+        if let Err(e) = &result {
+            self.paging.revoke(EngineError::new(
+                SqlState::IoError,
+                format!(
+                    "a deferred durability flush failed; reopen the database: {}",
+                    e.message
+                ),
+            ));
+        }
+        result?;
+        if let Some(mut batch) = batch {
+            batch.clear();
+        }
+        Ok(WaiterFlush::Flushed)
+    }
+
+    /// Set how a page-service owner's domain learns that a relaxed page client is planning.
+    #[cfg(unix)]
+    pub(crate) fn set_client_planning(&mut self, planning: Option<ClientPlanning>) {
+        self.client_planning = planning;
     }
 
     /// A relaxed page client's `begin_write` on the owner (validated-cow.md §4.1 rule 4): the
@@ -1844,6 +1933,7 @@ impl Storage {
         // handle needing a reopen; an in-memory domain keeps its old store untouched.
         let engine = Engine::open_shared_paging(Arc::clone(&paging), &snap.env)?;
         self.end_timed_batch();
+        self.carry_floor();
         self.paging = paging;
         self.page_count = engine.page_count;
         self.free_pages = engine.free_pages.clone();
@@ -1915,6 +2005,7 @@ impl Storage {
         )?;
         let engine = Engine::open_shared_paging(Arc::clone(&paging), &snap.env)?;
         self.end_timed_batch();
+        self.carry_floor();
         self.paging = paging;
         self.page_count = engine.page_count;
         self.free_pages = engine.free_pages.clone();
@@ -1986,8 +2077,14 @@ pub(crate) struct Shared {
     roots: RwLock<Roots>,
     /// The single-writer gate: `true` while a write transaction is open. A second `write()` waits
     /// on the condvar until the holder commits or rolls back (CLAUDE.md §3 — at most one writer).
-    writer_active: Mutex<bool>,
+    writer_active: Mutex<LocalGate>,
     writer_free: Condvar,
+    /// Signalled when the in-process writer gate is released with nobody waiting for it: a
+    /// durable wait flushes then (validated-cow.md §4.2 rule 3).
+    writer_idle: Condvar,
+    /// The waiter delay in microseconds ([`WAITER_DELAY`]); a test lengthens it so that a queue
+    /// always drains before the flush, whatever the machine's load.
+    waiter_delay_us: AtomicU64,
     /// The live-reader registry (transactions.md §8): pinned versions → the reclamation watermark.
     live: Mutex<LiveRegistry>,
     /// The storage identity (§2.4) — since B3 every core has one (file- or memory-backed). Mutated
@@ -2051,29 +2148,32 @@ impl Shared {
     fn acquire_local_writer(&self, timeout_ms: u64) -> Result<()> {
         let deadline = (timeout_ms > 0)
             .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
-        let mut active = self.writer_active.lock().expect("writer lock not poisoned");
-        while *active {
+        let mut gate = self.writer_active.lock().expect("writer lock not poisoned");
+        gate.waiting += 1;
+        while gate.active {
             let Some(deadline) = deadline else {
-                active = self
+                gate = self
                     .writer_free
-                    .wait(active)
+                    .wait(gate)
                     .expect("writer lock not poisoned");
                 continue;
             };
             let now = std::time::Instant::now();
             if now >= deadline {
+                gate.waiting -= 1;
                 return Err(EngineError::new(
                     SqlState::LockNotAvailable,
                     "could not obtain the database writer lock",
                 ));
             }
-            active = self
+            gate = self
                 .writer_free
-                .wait_timeout(active, deadline - now)
+                .wait_timeout(gate, deadline - now)
                 .expect("writer lock not poisoned")
                 .0;
         }
-        *active = true;
+        gate.waiting -= 1;
+        gate.active = true;
         Ok(())
     }
 
@@ -2158,12 +2258,201 @@ impl Shared {
 
     fn release_local_writer(&self) {
         // Reached from `Drop for Session`, so never panic on a poisoned lock (see `ReaderPin`).
-        let mut active = self
+        let mut gate = self
             .writer_active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active = false;
+        gate.active = false;
+        if gate.waiting == 0 {
+            self.writer_idle.notify_all();
+        }
         self.writer_free.notify_one();
+    }
+
+    /// Wait until no session holds or awaits a writer gate of this handle (the in-process gate,
+    /// and the owner's gate when this handle serves the page service), or `deadline` passes
+    /// (validated-cow.md §4.2 rule 3).
+    fn wait_writers_idle(&self, deadline: std::time::Instant) {
+        loop {
+            {
+                let mut gate = self.writer_active.lock().expect("writer lock not poisoned");
+                while gate.active || gate.waiting > 0 {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return;
+                    }
+                    gate = self
+                        .writer_idle
+                        .wait_timeout(gate, deadline - now)
+                        .expect("writer lock not poisoned")
+                        .0;
+                }
+            }
+            #[cfg(unix)]
+            if let Some(owner) = self.service_owner() {
+                if !owner.gate.wait_idle(deadline) {
+                    return;
+                }
+                // The owner's gate went idle; a session of this process may have queued meanwhile.
+                let gate = self.writer_active.lock().expect("writer lock not poisoned");
+                if gate.active || gate.waiting > 0 {
+                    continue;
+                }
+            }
+            return;
+        }
+    }
+
+    /// Replace the waiter delay.
+    #[cfg(test)]
+    pub(crate) fn set_waiter_delay(&self, delay: std::time::Duration) {
+        self.waiter_delay_us
+            .store(delay.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// How many sessions wait for the in-process writer gate.
+    #[cfg(test)]
+    pub(crate) fn writers_waiting(&self) -> usize {
+        self.writer_active
+            .lock()
+            .expect("writer lock not poisoned")
+            .waiting
+    }
+
+    /// The local floor of `database` (validated-cow.md §4.2): `None` for an in-memory database,
+    /// which has no barrier. A page client cannot see its owner's floor (`0A000`).
+    fn local_floor(&self, database: &str) -> Result<Option<u64>> {
+        self.with_storage(database, |st| {
+            if st.path.is_none() {
+                return Ok(None);
+            }
+            if st.service_client {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    "feature not supported: the durable floor of a database reached as a page client",
+                ));
+            }
+            if st.paging.pager().is_poisoned() {
+                return Err(EngineError::new(
+                    SqlState::IoError,
+                    "a durability barrier failed; reopen the database",
+                ));
+            }
+            Ok(Some(st.floor_txid()))
+        })
+    }
+
+    /// Wait until the local floor of `database` reaches `target`, running a waiter flush if it has
+    /// not (validated-cow.md §4.2). A `target` of `None` is the newest generation in the file,
+    /// whatever this handle has adopted of it: an explicit flush. `drain` first lets the writers
+    /// queue empty, for at most the waiter delay (rule 3). Returns whether the floor was reached by
+    /// `deadline` (`None`: no deadline). A failed flush is `58030` and revokes the storage.
+    pub(crate) fn wait_floor(
+        &self,
+        database: &str,
+        target: Option<u64>,
+        drain: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool> {
+        let reached = |floor: Option<u64>| match (floor, target) {
+            (None, _) => true, // in memory: no barrier
+            (Some(floor), Some(txid)) => floor >= txid,
+            (Some(_), None) => false,
+        };
+        if reached(self.local_floor(database)?) {
+            return Ok(true);
+        }
+        // A file attachment under the page service is its own handle, with its own gates.
+        let inner = (database != "main")
+            .then(|| {
+                self.service_attachments()
+                    .into_iter()
+                    .find(|att| att.name == database)
+            })
+            .flatten()
+            .map(|att| att.inner);
+        let domain = inner.as_deref().unwrap_or(self);
+        if drain {
+            let delay =
+                std::time::Duration::from_micros(self.waiter_delay_us.load(Ordering::Relaxed));
+            let limit = std::time::Instant::now() + delay;
+            domain.wait_writers_idle(deadline.map_or(limit, |d| d.min(limit)));
+        }
+        loop {
+            let (outcome, read_only) = self.with_storage(database, |st| {
+                if target.is_some_and(|txid| st.floor_txid() >= txid) {
+                    // Another waiter's barrier, or a cap or idle flush, already covered it.
+                    return Ok((WaiterFlush::Flushed, st.read_only));
+                }
+                Ok((st.waiter_flush()?, st.read_only))
+            })?;
+            if outcome == WaiterFlush::Flushed {
+                if target.is_none() || reached(self.local_floor(database)?) {
+                    return Ok(true);
+                }
+                // A waiter flush ends with the newest generation as the floor, so only a handle
+                // that runs no barrier gets here: its floor does not move, and waiting is no use.
+                let _ = read_only;
+                return Err(EngineError::new(
+                    SqlState::ReadOnlySqlTransaction,
+                    format!(
+                        "cannot make commit {} of read-only database \"{database}\" durable",
+                        target.unwrap_or(0)
+                    ),
+                ));
+            }
+            // A relaxed page client is planning against the batch (rule 2): wait for the owner's
+            // gate to change hands, then try again.
+            let now = std::time::Instant::now();
+            if deadline.is_some_and(|d| now >= d) {
+                return Ok(false);
+            }
+            let retry = now + std::time::Duration::from_millis(50);
+            let until = deadline.map_or(retry, |d| d.min(retry));
+            #[cfg(unix)]
+            match domain.service_owner() {
+                Some(owner) => {
+                    owner.gate.wait_idle(until);
+                }
+                None => std::thread::sleep(until.saturating_duration_since(now)),
+            }
+            #[cfg(not(unix))]
+            std::thread::sleep(until.saturating_duration_since(now));
+        }
+    }
+
+    /// A `local` commit's wait for `database` (validated-cow.md §4.2). An in-memory database has no
+    /// barrier, and a page client reaches here only under `synchronous = on`, where its commit
+    /// returned after its owner's barrier.
+    fn wait_commit_floor(&self, database: &str, txid: u64) -> Result<()> {
+        let waits =
+            self.with_storage(database, |st| Ok(st.path.is_some() && !st.service_client))?;
+        if waits {
+            self.wait_floor(database, Some(txid), true, None)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse a write by a `commit_durability = local` session that could not learn when its commit
+    /// is durable (validated-cow.md §4.2): a relaxed page client of main or of an attached file.
+    /// Called holding the writer gates, so the roles cannot change under the transaction.
+    fn check_local_commit(&self) -> Result<()> {
+        let relaxed_client = |core: &Shared| {
+            let st = core.storage.lock().expect("storage lock not poisoned");
+            st.service_client && st.relaxed
+        };
+        let blocked = relaxed_client(self)
+            || self
+                .service_attachments()
+                .iter()
+                .any(|att| att.mode != AttachMode::ReadOnly && relaxed_client(&att.inner));
+        if blocked {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "feature not supported: commit_durability = local on a page client with synchronous = off",
+            ));
+        }
+        Ok(())
     }
 
     /// Bring a transaction begin up to date with other processes: a page-service owner adopts its
@@ -2733,11 +3022,11 @@ impl Shared {
     /// Claim the in-process writer barrier only if it is free right now (compaction never waits —
     /// spec/design/api.md §2.6).
     fn try_acquire_local_writer(&self) -> bool {
-        let mut active = self.writer_active.lock().expect("writer lock not poisoned");
-        if *active {
+        let mut gate = self.writer_active.lock().expect("writer lock not poisoned");
+        if gate.active {
             return false;
         }
-        *active = true;
+        gate.active = true;
         true
     }
 
@@ -3681,6 +3970,8 @@ impl Database {
             flushing: None,
             inline_flush: false,
             floor_free: None,
+            floor_base: 0,
+            client_planning: None,
             service_pending: Vec::new(),
             service_reuse: None,
             deadline: crate::idle_flush::DeadlineFlush::default(),
@@ -3690,8 +3981,10 @@ impl Database {
                 committed: Arc::new(engine.committed),
                 attached: HashMap::new(),
             }),
-            writer_active: Mutex::new(false),
+            writer_active: Mutex::new(LocalGate::default()),
             writer_free: Condvar::new(),
+            writer_idle: Condvar::new(),
+            waiter_delay_us: AtomicU64::new(WAITER_DELAY.as_micros() as u64),
             live: Mutex::new(LiveRegistry::default()),
             facts: RwLock::new(EngineFacts {
                 page_size: storage.page_size,
@@ -3871,6 +4164,51 @@ impl Database {
     /// the on-disk-format name for the same monotonic counter.
     pub fn txid(&self) -> u64 {
         self.version()
+    }
+
+    /// The `txid` of the newest commit to `database` known durable in its own file: its local floor
+    /// (spec/design/api.md §2.11). At most [`data_version`](Database::data_version). Under
+    /// `synchronous = off` it trails the newest commit until a flush; after an open it is `0` until
+    /// the first barrier this handle runs. An in-memory database reports its committed `txid`.
+    /// `temp` or a name not attached is `42704`; a page client is `0A000`.
+    pub fn durable_version(&self, database: &str) -> Result<u64> {
+        if let Some(floor) = self.0.local_floor(database)? {
+            return Ok(floor);
+        }
+        let (main, attached) = self.0.pin_roots();
+        if database == "main" {
+            return Ok(main.txid);
+        }
+        Ok(attached.get(database).map_or(0, |snap| snap.txid))
+    }
+
+    /// Wait until [`durable_version`](Database::durable_version) of `database` reaches `txid`,
+    /// running the flush that gets it there (spec/design/api.md §2.11). Returns whether it was
+    /// reached within `timeout` (`None`: no limit). A `txid` above the database's committed `txid`
+    /// is `22023`; a failed flush is `58030` and the database must be reopened.
+    pub fn wait_durable(
+        &self,
+        database: &str,
+        txid: u64,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<bool> {
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
+        if txid > self.data_version(database)? {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!("database \"{database}\" has no commit {txid} to wait for"),
+            ));
+        }
+        self.0.wait_floor(database, Some(txid), true, deadline)
+    }
+
+    /// Make every commit to `database` durable now (spec/design/api.md §2.11): an explicit flush
+    /// point for a `synchronous = off` handle. It covers the newest commit in the file, including
+    /// one by another process that this handle has not read yet. A no-op with nothing pending, in
+    /// memory, and on a read-only handle.
+    pub fn flush(&self, database: &str) -> Result<()> {
+        self.0.wait_floor(database, None, false, None)?;
+        Ok(())
     }
 
     /// The `txid` of the newest commit to `database` (`main` or an attachment) this handle can see
@@ -4785,6 +5123,8 @@ impl Database {
                 flushing: None,
                 inline_flush,
                 floor_free: None,
+                floor_base: 0,
+                client_planning: None,
                 service_pending: Vec::new(),
                 service_reuse: None,
                 deadline,
@@ -4999,7 +5339,16 @@ impl Database {
             // read-only one — a write through it is `25006`, mirroring PostgreSQL hot standby.
             return self.read_session_with(opts);
         }
-        if let Err(error) = self.0.acquire_writer(opts.lock_timeout_ms) {
+        let acquired = self.0.acquire_writer(opts.lock_timeout_ms).and_then(|()| {
+            if opts.commit_durability != crate::CommitDurability::Local {
+                return Ok(());
+            }
+            // A `local` commit a relaxed page client could not confirm is refused up front.
+            self.0
+                .check_local_commit()
+                .inspect_err(|_| self.0.release_writer())
+        });
+        if let Err(error) = acquired {
             let mut session = self.read_session_with(opts);
             session.pending_error = Some(error);
             return session;
@@ -5017,6 +5366,7 @@ impl Database {
             engine,
             access: Access::ReadWrite,
             gate_held: true,
+            commit_waits: Vec::new(),
             pinned: None,
             pin_gen: 0,
             pin_atts: attach::AttachPins::default(),
@@ -5081,6 +5431,7 @@ impl Database {
             engine,
             access,
             gate_held: false,
+            commit_waits: Vec::new(),
             pinned,
             pin_gen: generation,
             pin_atts,
@@ -5147,6 +5498,9 @@ pub struct Session {
     /// Whether this session currently holds the single-writer gate (an eager write session, an open
     /// writable block, or mid-autocommit-write).
     gate_held: bool,
+    /// What the commit just published waits for once the writer gate is released: each changed
+    /// database and the `txid` the commit gave it (a `commit_durability = local` session only).
+    commit_waits: Vec<(String, u64)>,
     /// The live-registry version this session has registered (a read session, or an open READ ONLY
     /// block); `None` otherwise. Deregistered on `close`/end/`Drop`, advancing the watermark.
     pinned: Option<u64>,
@@ -5468,6 +5822,7 @@ impl Session {
         // persist I/O failure surfaces as the statement's error and publishes nothing.
         self.shared
             .acquire_writer(self.engine.session.lock_timeout_ms())?;
+        self.check_local_commit()?;
         self.gate_held = true;
         self.refresh_committed();
         let result = match self
@@ -5480,7 +5835,7 @@ impl Session {
         self.shared.release_writer();
         self.gate_held = false;
         self.deliver_commit_events();
-        result
+        self.commit_wait(result)
     }
 
     /// Open an explicit transaction block (spec/design/session.md §2.4). A writable block acquires
@@ -5499,6 +5854,7 @@ impl Session {
         if rw {
             self.shared
                 .acquire_writer(self.engine.session.lock_timeout_ms())?;
+            self.check_local_commit()?;
             self.gate_held = true;
             self.role_gen = self.shared.writer_gen();
             self.refresh_committed();
@@ -5565,7 +5921,7 @@ impl Session {
         };
         self.finish_block();
         self.deliver_commit_events();
-        result
+        self.commit_wait(result)
     }
 
     /// Release the writer gate (if held) and deregister the watermark pin (if registered) — the
@@ -5675,8 +6031,10 @@ impl Session {
                 .publish_attached(self.engine.attached_committed.clone());
             self.shared
                 .adopt_attachments(staged, &self.engine.attached_committed);
+            self.note_commit_wait(false, true);
             return Ok(());
         }
+        let attached_changed = changes.attached;
         let mut snap = self.engine.committed.clone();
         snap.txid = self.base_version + 1; // main-domain version and reclamation watermark
         // Main's table set: a page client sends it with the commit, a serving owner to its watchers.
@@ -5725,11 +6083,66 @@ impl Session {
             self.base_version = committed.txid;
             self.engine.committed = (*committed).clone();
             self.engine.attached_committed = attached;
+            self.note_commit_wait(true, attached_changed);
             return Ok(());
         }
         self.shared
             .adopt_attachments(staged, &self.engine.attached_committed);
+        self.note_commit_wait(true, attached_changed);
         Ok(())
+    }
+
+    /// Record what a `commit_durability = local` commit waits for once it has released the writer
+    /// gate (validated-cow.md §4.2): the `txid` it gave each database it changed. A transaction
+    /// changes at most one file database, so naming every attachment costs one floor read each.
+    fn note_commit_wait(&mut self, main: bool, attached: bool) {
+        if self.engine.session.commit_durability() != crate::CommitDurability::Local {
+            return;
+        }
+        if main {
+            self.commit_waits
+                .push(("main".to_string(), self.base_version));
+        }
+        if attached {
+            for (name, snap) in &self.engine.attached_committed {
+                if name != "temp" {
+                    self.commit_waits.push((name.clone(), snap.txid));
+                }
+            }
+        }
+    }
+
+    /// Refuse a write whose `local` commit could not learn when it is durable; the writer gate
+    /// just taken is released.
+    fn check_local_commit(&self) -> Result<()> {
+        if self.engine.session.commit_durability() != crate::CommitDurability::Local {
+            return Ok(());
+        }
+        if let Err(e) = self.shared.check_local_commit() {
+            self.shared.release_writer();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After a commit released the writer gate: wait until it is durable, when the session asks
+    /// for that (validated-cow.md §4.2). A failed barrier turns the commit's success into `58030`:
+    /// the commit was published and may not have survived.
+    fn commit_wait<T>(&mut self, result: Result<T>) -> Result<T> {
+        let waits = std::mem::take(&mut self.commit_waits);
+        let value = result?;
+        for (database, txid) in waits {
+            if let Err(e) = self.shared.wait_commit_floor(&database, txid) {
+                return Err(EngineError::new(
+                    e.state,
+                    format!(
+                        "the commit was published, but it may not be durable: {}",
+                        e.message
+                    ),
+                ));
+            }
+        }
+        Ok(value)
     }
 
     /// Queue a durable commit's events with their txids: main's is `main_txid`, an attachment's its
@@ -6072,6 +6485,7 @@ impl Session {
         }
         self.shared
             .acquire_writer(self.engine.session.lock_timeout_ms())?;
+        self.check_local_commit()?;
         self.gate_held = true;
         self.refresh_committed();
         let result = match self.engine.set_default_collation(name) {
@@ -6085,7 +6499,7 @@ impl Session {
         self.shared.release_writer();
         self.gate_held = false;
         self.deliver_commit_events();
-        result
+        self.commit_wait(result)
     }
 
     /// The session's current default collation name.
@@ -6151,6 +6565,21 @@ impl Session {
 
     pub fn lock_timeout_ms(&self) -> u64 {
         self.engine.session.lock_timeout_ms()
+    }
+
+    /// Set whether this session's commits wait until they are durable in their own file
+    /// (spec/design/api.md §2.11). With [`CommitDurability::Local`] a commit under
+    /// `synchronous = off` is published, releases the writer gate, and returns once a barrier it
+    /// shares with the other waiting commits covers it.
+    ///
+    /// [`CommitDurability::Local`]: crate::CommitDurability::Local
+    pub fn set_commit_durability(&mut self, durability: crate::CommitDurability) {
+        self.engine.session.set_commit_durability(durability);
+    }
+
+    /// Whether this session's commits wait until they are durable.
+    pub fn commit_durability(&self) -> crate::CommitDurability {
+        self.engine.session.commit_durability()
     }
     /// Set the work-memory budget in bytes; `0` ⇒ unlimited.
     /// Cumulative scalar allocation budget per statement; non-positive restores the default.
@@ -6262,6 +6691,7 @@ impl Session {
         }
         self.shared
             .acquire_writer(self.engine.session.lock_timeout_ms())?;
+        self.check_local_commit()?;
         self.gate_held = true;
         self.refresh_committed();
         let result = match self.engine.upgrade_collations() {
@@ -6279,7 +6709,7 @@ impl Session {
         self.shared.release_writer();
         self.gate_held = false;
         self.deliver_commit_events();
-        result
+        self.commit_wait(result)
     }
     /// Parse `sql` once into a reusable [`PreparedStatement`] (spec/design/api.md §2.4); run it with
     /// [`execute_prepared`](Session::execute_prepared) / [`query_prepared`](Session::query_prepared).

@@ -98,10 +98,10 @@ pub(crate) struct GateRef {
 }
 
 /// A file attachment under the page service, as the gate and pin loops see it.
-struct ServiceAttachment {
-    name: String,
-    inner: Arc<Shared>,
-    mode: AttachMode,
+pub(crate) struct ServiceAttachment {
+    pub(crate) name: String,
+    pub(crate) inner: Arc<Shared>,
+    pub(crate) mode: AttachMode,
     real_path: PathBuf,
 }
 
@@ -113,7 +113,7 @@ fn path_key(path: &Path) -> &[u8] {
 
 impl Shared {
     /// The attachments under the page service in real-path byte order.
-    fn service_attachments(&self) -> Vec<ServiceAttachment> {
+    pub(crate) fn service_attachments(&self) -> Vec<ServiceAttachment> {
         if self.service_attach_count.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }

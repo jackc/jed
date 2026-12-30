@@ -140,6 +140,7 @@ check
 | `replay <kind>` | Encrypted traces only (S13): every process ends cleanly; a page of main that a bound pointer of `kind` names gets back an older genuine version of its bytes; a new process opens and reads everything; then the page is restored and the database must reopen exactly as it was. Kinds and the oracle: §8.3 *Replays*. |
 | `restore <j>` | Main's `j`-th newest successful backup (clamped to the oldest; skipped with none) is copied over it as a host would restore a file: every process ends cleanly, the copy replaces `sim.jed` durably, and p0 reopens (S13, §8.3 *Restores*). |
 | `corrupt flips=N [reseal=1]` | Bit rot in the main file (§6.3). Ends every session cleanly, flips bits, opens and reads, then repairs. |
+| `flush [<db>] [p<N>]` | A waiter flush of `main` or file attachment `db` (validated-cow.md §4.2) by process `p` (default: the lowest running): the host's `flush(database)`. A name of the form `p<N>` is read as the process. Skipped while a session of another process holds a write transaction: that may be a relaxed page client planning against the batch, which a threaded core's flush would wait for (validated-cow.md §4.2 rule 2). In a page client it is `0A000`, recorded like any outcome. After it the process must report a `durable_version(database)` at or above the version it has published (§8.2). |
 | `check` | Runs the integrity checkers (§8.3). |
 | `clock +<micros>` | Advances simulated time. |
 | `spawn <p>`, `exit <p>`, `kill <p>`, `disconnect <p>` | Multi-process traces only (S8): start process `p` (owner when none runs, else a page client), close it cleanly (an owner drains its clients for its shutdown grace), crash it alone, or end its connection to main's owner (not the connections it serves as an owner, nor those to an attachment's owner). `open <sid> <mode> p<N>` opens a session in `p` (default `p0`). |
@@ -418,6 +419,15 @@ belongs to the corpus.
   generation an owner adopted without stabilizing it (a read-only adoption needs no sync,
   validated-cow.md §3) is above the floor, and a failed stabilization sync before the owner's next
   write may drop part of it from the cache (`io_error op=sync`, §6.3).
+- **The reported floor** ([validated-cow.md](validated-cow.md) §4.2). After every step with no fault
+  armed, each process that is not a page client reports `durable_version` for every database it has
+  open. Three things are violations: a reported floor above the published version; a reported floor
+  equal to the published version while a write to a meta slot of the file is still pending on the
+  disk; and a reported floor lower than the same handle reported before (a handle is new after an
+  open or an attach). The runner's own floor is what barriers alone prove, so it may trail the
+  engine's: the runner raises its floor to each reported one, which makes any later crash that
+  recovers below a reported floor a durability violation. After a `flush` step the reported floor
+  must be at or above the version the flushing process has published.
 - **Recovering below the floor is a durability violation.** Recovering above the latest attempted
   version, or failing with `XX001` outside corruption mode, is a corruption violation.
 - Each database has its own floor. An attachment's floor is **0** from the moment `attach` starts

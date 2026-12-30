@@ -2915,7 +2915,7 @@ schema_version = 1
 name        = "point_lookup_pk"     # fully-hot lane; point_lookup_pk_ramp keeps the short warmup
 description = "Fully-hot PK point lookup on 1M rows after warming the leaf working set"
 dataset     = "large"               # "small" | "large" | "scratch" (§8)
-kind        = "query"               # "query" | "write_rollback" | "write_durable" | "concurrent_read" (§8.1) | "cold_open" (§8.3)
+kind        = "query"               # "query" | "write_rollback" | "write_durable" | "concurrent_read" (§8.1) | "concurrent_write" (§8.1.1) | "cold_open" (§8.3)
 sql         = "SELECT id, customer_id, amount, note FROM orders WHERE id = $1"
 warmup      = 50000                 # enough random probes to touch essentially every leaf
 iterations  = 170000                # timed iterations (see "Iteration counts" below)
@@ -3129,6 +3129,9 @@ Optional keys:
   a benchmark only some engines can run.
 - `batch = N` — write kinds only: statements per iteration (§8). For `write_durable`, N > 1
   wraps them in one durable commit.
+- `writers = N` and `commit_durability = "visible" | "local"` — `concurrent_write` only (§8.1.1):
+  the number of writer `Session`s minted from the bench's `Database`, and their commit durability
+  (default `visible`).
 - `readers = N` — `concurrent_read` only: the number of reader `Session`s minted from the
   one shared `Database` (§8.1).
 - `setup_sql = ["..."]` — write kinds only: statements run once before warmup.
@@ -3351,7 +3354,8 @@ benchmark:
  "fingerprint":"<sha256 hex>","started_at":"2026-06-12T14:03:11Z"}
 ```
 
-`readers` is the concurrency level (`concurrent_read` only; `0` for the other kinds). For
+`readers` is the concurrency level (`concurrent_read`'s reader count, `concurrent_write`'s writer
+count; `0` for the other kinds). For
 `concurrent_read`, `total_ns` is the **wall clock of the timed phase** (so `ns_per_op =
 wall / iterations` is the *throughput* latency that falls as readers scale), and `min_ns` /
 `p50_ns` / `p90_ns` / `p99_ns` are the merged per-query latency distribution across readers (§8.1).
@@ -3660,6 +3664,64 @@ text once per connection (pgx's statement cache, a per-connection `sql.Stmt`), w
 re-parses every call. And every PostgreSQL query crosses the Unix socket (§8). The Rust and TS
 PostgreSQL and SQLite harnesses have no reader pool and skip the pair; a single-threaded event loop
 would add nothing to the Go measurement.
+
+### 8.1.1 Concurrent-writer benchmarks (the `concurrent_write` kind)
+
+`concurrent_write` measures **commit throughput when several sessions of one `Database` commit at
+once**: the web-server shape, where each request commits on its own
+([validated-cow.md](validated-cow.md) §4.2). The dataset is `scratch` and the statement an
+`INSERT`. The runner materializes the param stream, splits the warmup and the measured params into
+`writers` contiguous blocks, and the driver's hook runs each block on its own session and thread
+(Rust) or goroutine (Go), one autocommit statement per commit. The warmup pass is untimed.
+
+`total_ns` is the wall clock of the measured pass, so `ns_per_op = wall / iterations` is throughput
+latency, and the percentiles are per-commit latencies as each writer saw them: under
+`commit_durability = local` a commit's latency includes its wait for the barrier. The result
+line's `readers` field carries the writer count. The checksum is the post-run row count, which
+must equal the count before the run plus `warmup + iterations`.
+
+`relaxed = true` opens the scratch database with `synchronous = off`, as for `write_durable` (§8),
+and `commit_durability = "local"` gives every writer session that setting. The corpus ships six
+lanes, `insert_commit_group_*`:
+
+| Lane | Database | Writers wait for | What it shows |
+|---|---|---|---|
+| `sync_w1`, `sync_w8` | `synchronous = on` | their own barrier, inside the writer gate | one barrier per commit however many writers |
+| `local_w1` | `synchronous = off` | the floor (`local`) | the cost of the wait with nobody to share it |
+| `local_w8`, `local_w32` | `synchronous = off` | the floor (`local`) | commits per barrier growing with the load |
+| `visible_w8` | `synchronous = off` | nothing | the ceiling: the same commits with no durable wait |
+
+Read `local_w8` against `sync_w8` for what group commit buys at equal durability.
+
+**First measurement (2026-12-30), provisional.** Commits per second, the median of seven runs of
+each lane, on a 12-core Linux host with an NVMe disk on ext4. Another session was running
+CPU-bound work on the host throughout, and benchmarks are not to overlap other work (CLAUDE.md
+§10), so read the ratios and not the absolute figures. The disk's barrier was bimodal: about 2.5–3 ms in most runs
+and about 0.3 ms in a few.
+
+| Lane | Rust | Go |
+|---|---|---|
+| `sync_w1` | 369 | 366 |
+| `sync_w8` | 350 | 339 |
+| `local_w1` | 412 | 321 |
+| `local_w8` | 2,120 | 1,662 |
+| `local_w32` | 3,004 | 1,967 |
+| `visible_w8` | 6,328 | 2,656 |
+
+At equal durability, eight writers commit about six times faster in Rust and five times faster in
+Go under `local` than under `synchronous = on`, and one writer pays nothing for it. The median
+per-commit latency at eight writers is about that of one barrier (3.2 ms in Rust, 4.3 ms in Go),
+and the 99th percentile fell from 173 ms to 9 ms in Rust and from 102 ms to 11 ms in Go, because
+writers no longer queue behind one another's barriers. In the runs where the barrier took 0.3 ms
+the gain at eight writers was 1.8 times in Rust and 1.3 times in Go: a commit's own cost (about
+0.1 ms in Rust and 0.2–0.3 ms in Go, the `visible_w8` ceiling) then dominates. The 2 ms waiter
+delay (validated-cow.md §4.2) was not swept. To redo on a quiet host.
+
+**Scope.** jed's Go and Rust drivers only (Go `ConcurrentWriteEngine`, Rust
+`Engine::concurrent_write`). The TypeScript core has one engine thread, so its sessions never
+queue on the writer gate and its driver skips the kind, as the wrapped hosts do. The PostgreSQL
+and SQLite harnesses have no writer pool yet, so there is no cross-engine lane. No cross-core
+answer gate applies beyond the row count.
 
 ## 8.2 Host-function benchmarks (`host_functions = true`)
 

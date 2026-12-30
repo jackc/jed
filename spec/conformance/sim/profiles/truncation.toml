@@ -20,6 +20,7 @@ max_readers = 1
 batch = [20, 120]
 
 [weights]
+flush = 2
 open_write = 14
 open_read = 1
 close_read = 8

@@ -80,7 +80,7 @@ module SimGen
       "create_table" => 2, "drop_table" => 1, "create_index" => 2, "drop_index" => 1,
       "add_column" => 1, "drop_column" => 0, "analyze" => 1, "reindex" => 1, "sequence" => 1, "invalid" => 1,
       "commit" => 9, "rollback" => 2, "check" => 2, "reopen" => 1, "clock" => 1,
-      "crash_power" => 1, "crash_process" => 1, "compact" => 0, "backup" => 0,
+      "crash_power" => 1, "crash_process" => 1, "compact" => 0, "backup" => 0, "flush" => 0,
       "spawn" => 0, "exit" => 0, "kill" => 0, "disconnect" => 0,
       "attach" => 0, "corrupt" => 0, "temp_table" => 0, "temp_insert" => 0, "temp_read" => 0,
       "change_key" => 0, "rekey" => 0, "replay" => 0, "restore" => 0, "enum_label" => 0,
@@ -419,6 +419,7 @@ module SimGen
       when "crash_power" then crash_power
       when "crash_process" then crash_process
       when "compact" then compact
+      when "flush" then flush
       when "change_key" then key_step("change_key") if @encrypted
       when "rekey" then key_step("rekey") if @encrypted
       when "replay" then replay if @encrypted
@@ -595,6 +596,26 @@ module SimGen
       processes_restarted
       emit("reopen")
       flushed # a clean close flushes every database's batch (validated-cow.md §4)
+    end
+
+    # The host's flush of one database (api.md §2.11; validated-cow.md §4.2). In one process it always
+    # runs, so the model learns that database is durable. In a service trace the step names a process:
+    # the runner skips it while another process writes, and a page client is refused, so the model
+    # learns nothing there.
+    def flush
+      dbs = @attached.select { |_, v| v == :yes }.keys.sort
+      db = dbs.empty? || @rng.chance(600) ? nil : @rng.pick(dbs)
+      if @service
+        emit(["flush", db, "p#{@rng.pick(@procs)}"].compact.join(" "))
+        return
+      end
+      emit(db ? "flush #{db}" : "flush")
+      return unless @relaxed
+
+      # Tables of an attachment are keyed `aN.tM`; main's have no prefix.
+      in_db = ->(table) { db ? table.start_with?("#{db}.") : !table.include?(".") }
+      kept = @unflushed.reject { |table, _| in_db.call(table) }
+      @unflushed = kept.merge(@committed.select { |table, _| in_db.call(table) }.transform_values(&:deep_dup))
     end
 
     # Host compaction (api.md §2.6). An open session makes it fail 55006, which is worth seeing too. A

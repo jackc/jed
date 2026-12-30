@@ -208,6 +208,20 @@ export function parseTrace(text: string): SimTrace {
         st.mode = f[1]!;
         st.pid = f.length === 3 ? parsePid(f[2]!, n + 1) : -1; // no p<N>: the lowest running process
         break;
+      case "flush": {
+        // flush [<db>] [p<N>]: a last field of the form p<N> names the process.
+        let rest = f.slice(1);
+        st.pid = -1; // no p<N>: the lowest running process
+        if (rest.length > 0 && isPid(rest[rest.length - 1]!)) {
+          st.pid = parsePid(rest[rest.length - 1]!, n + 1);
+          rest = rest.slice(0, -1);
+        }
+        if (rest.length > 1 || rest[0] === "temp") {
+          throw new Error(`line ${n + 1}: flush [<database>] [p<N>]`);
+        }
+        st.sid = rest.length === 1 ? rest[0]! : "main";
+        break;
+      }
       case "revoke":
         // revoke: now; revoke commit: inside the next page client's commit, after its plan.
         if (f.length > 2 || (f.length === 2 && f[1] !== "commit")) {
@@ -236,6 +250,11 @@ function parseParams(st: SimStep, kvs: string[], line: number): void {
     if (eq < 0) throw new Error(`line ${line}: bad parameter ${JSON.stringify(kv)}`);
     st.params.set(kv.slice(0, eq), kv.slice(eq + 1));
   }
+}
+
+// isPid reports whether name is a process name, p<N>.
+function isPid(name: string): boolean {
+  return /^p\+?[0-9]+$/.test(name);
 }
 
 // parsePid parses a process name, p<N>.
@@ -668,6 +687,9 @@ export class SimRunner {
   diagnostics = new Map<string, string>(); // artifact name → contents, written on a violation
   imagePrefix = ""; // when set, each recovery's image is written to <prefix>.step<N>[.<db>].img
   private backups = 0; // backup steps run, naming each destination
+  // reported is the local floor each process last reported for each database it has open (§8.2), by
+  // pid then database name.
+  private reported = new Map<number, Map<string, bigint>>();
 
   // Encryption at rest (slices S12–S13, spec/fileformat/encrypted.md): an encrypted trace creates main
   // and every attachment encrypted, seals every process's scratch files, and gives each process opening
@@ -881,6 +903,8 @@ export class SimRunner {
   // page service in a service trace (owner or page client of the file, README.md §6.6), uncoordinated
   // otherwise.
   private attach(name: string): void {
+    // A new attachment handle knows no floor until its first barrier.
+    this.reported.get(this.cur)?.delete(name);
     const locking = this.service ? "auto" : "none";
     const d = this.dbs.get(name)!;
     this.database.attach(
@@ -893,6 +917,8 @@ export class SimRunner {
   // openProc starts process pid. A service trace elects it through the simulated lock host and
   // network, exactly as openDatabase does through the OS host.
   private openProc(pid: number): void {
+    // A new handle knows no floor until its first barrier.
+    this.reported.delete(pid);
     let host: SimLockHost | null = null;
     let db: Database;
     const env = this.newEnv(pid);
@@ -1329,8 +1355,8 @@ export class SimRunner {
         this.emit(`{"i":${i},"op":"open","sid":${goQuote(st.sid)},"skip":true}`);
         return true;
       }
-      if (st.kind === "backup") {
-        this.emit(`{"i":${i},"op":"backup","pid":${st.pid},"skip":true}`);
+      if (st.kind === "backup" || st.kind === "flush") {
+        this.emit(`{"i":${i},"op":"${st.kind}","pid":${st.pid},"skip":true}`);
         return true;
       }
       if (this.procs.size === 0) {
@@ -1374,6 +1400,9 @@ export class SimRunner {
         break;
       case "backup":
         this.stepBackup(i, st);
+        break;
+      case "flush":
+        this.stepFlush(i, st.sid);
         break;
       case "attach":
         this.stepAttach(i, st.sid);
@@ -1451,7 +1480,7 @@ export class SimRunner {
     }
     if (armed === null) {
       this.clearKeyChanges();
-      return true;
+      return this.checkReportedFloors(i);
     }
     if (armed.kind === "disconnect") {
       this.clearKeyChanges();
@@ -2344,6 +2373,114 @@ export class SimRunner {
     d.version = now;
     d.floor = now; // the rename and the directory barrier completed
     this.observeGrowth(d);
+  }
+
+  // stepFlush is `flush [<db>] [p<N>]`: the host's flush(database), a waiter flush (validated-cow.md
+  // §4.2). Skipped while a session of another process holds a write transaction: that may be a relaxed
+  // page client planning against the batch, which a threaded core's flush would wait for. A page
+  // client's own flush is 0A000, recorded like any outcome.
+  private stepFlush(i: number, name: string): void {
+    const dbField = name === "main" ? "" : `,"db":${goQuote(name)}`;
+    const d = this.dbs.get(name);
+    let foreignWriter = false;
+    for (const ss of this.sessions.values())
+      if (ss.write && ss.pid !== this.cur) foreignWriter = true;
+    if (d === undefined || this.dbVersion(d) === 0n || foreignWriter) {
+      this.emit(`{"i":${i},"op":"flush"${dbField},"skip":true}`);
+      return;
+    }
+    try {
+      this.database.flush(name);
+    } catch (e) {
+      if (e instanceof SimDeadlock) throw e;
+      const code = errCode(e);
+      if (code.startsWith("non-engine")) {
+        this.fail(i, code);
+        return;
+      }
+      this.emit(`{"i":${i},"op":"flush"${dbField},"error":${goQuote(code)}}`);
+      if (code === "XX001") this.fail(i, "corruption: flush reported XX001: " + errText(e));
+      return;
+    }
+    const committed = this.dbVersion(d);
+    const floor = this.reportedFloor(this.database, name) ?? 0n;
+    this.emit(`{"i":${i},"op":"flush"${dbField},"floor":${floor}}`);
+    if (floor < committed) {
+      this.fail(
+        i,
+        `durability: after a flush of ${name} the engine reports version ${floor} durable, but it has published version ${committed}`,
+      );
+    }
+  }
+
+  // reportedFloor is db's durableVersion(name), or null when it has none to report: a page client
+  // cannot see the floor (0A000), and a database may not be attached there.
+  private reportedFloor(db: Database, name: string): bigint | null {
+    try {
+      return db.durableVersion(name);
+    } catch (e) {
+      if (isEngineError(e)) return null;
+      throw e;
+    }
+  }
+
+  // checkReportedFloors checks the reported floor (simulation-testing.md §8.2): no process reports a
+  // floor above what is published, a meta the disk still holds pending, or a floor lower than it
+  // reported before; and the runner's floor rises to each claim, so the crash oracle tests it.
+  private checkReportedFloors(i: number): boolean {
+    const handles: [number, Database][] = [];
+    if (this.service) {
+      for (const pid of this.livePids()) handles.push([pid, this.procs.get(pid)!.db]);
+    } else if (this.db !== null) handles.push([0, this.db]);
+    for (const [pid, db] of handles) {
+      for (const d of this.order()) {
+        const name = d.name;
+        const floor = this.reportedFloor(db, name);
+        if (floor === null) {
+          this.reported.get(pid)?.delete(name);
+          continue;
+        }
+        // A floor above what the process has published is a claim about nothing. One at the published
+        // version says the newest meta is durable, which the disk can confirm.
+        const version = d.version;
+        const known = d.floor;
+        if (floor > version) {
+          this.fail(
+            i,
+            `durability: p${pid} reports version ${floor} of ${name} durable, but only version ${version} is published`,
+          );
+          return false;
+        }
+        if (floor === version && floor > known) {
+          const f = this.fs.files.get(d.file);
+          if (f !== undefined && !this.fs.dead && f.metaPending()) {
+            this.fail(
+              i,
+              `durability: p${pid} reports version ${floor} of ${name} durable, but no barrier covered its meta`,
+            );
+            return false;
+          }
+        }
+        // The runner's own floor is what barriers alone prove, so it may trail the engine's. Hold the
+        // engine to its claim: a crash that recovers below it is then a durability violation (§8.2).
+        if (floor > known) d.floor = floor;
+        let byName = this.reported.get(pid);
+        if (byName === undefined) {
+          byName = new Map();
+          this.reported.set(pid, byName);
+        }
+        const before = byName.get(name);
+        if (before !== undefined && floor < before) {
+          this.fail(
+            i,
+            `durability: p${pid}'s reported floor of ${name} moved back from ${before} to ${floor}`,
+          );
+          return false;
+        }
+        byName.set(name, floor);
+      }
+    }
+    return true;
   }
 
   // stepBackup is `backup page_identical|compacted [p<N>]` (spec/design/page-service.md §9): the
@@ -3268,6 +3405,7 @@ export class SimRunner {
       case "kill":
         return st.pid;
       case "backup":
+      case "flush":
         if (st.pid >= 0) return st.pid;
         break;
       case "on":

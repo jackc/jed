@@ -16,6 +16,8 @@ const CollationFull CollationVerdict
 const CollationMismatch SQLState
 const CollationSkewed CollationVerdict
 const CollationVersionMismatch SQLState
+const CommitLocal CommitDurability
+const CommitVisible CommitDurability
 const ConnectionFailure SQLState
 const CostLimitExceeded SQLState
 const CredentialNotApplicable SQLState
@@ -437,6 +439,7 @@ field SessionOptions.AllowTempDDL *bool
 field SessionOptions.Bindings []SessionBinding
 field SessionOptions.CapturePaths bool
 field SessionOptions.CapturePlan bool
+field SessionOptions.CommitDurability CommitDurability
 field SessionOptions.DefaultPrivileges *PrivilegeSet
 field SessionOptions.LifetimeMaxCost int64
 field SessionOptions.LockTimeout time.Duration
@@ -570,10 +573,12 @@ method (*Database) Close() error
 method (*Database) Compact(context.Context, string) error
 method (*Database) DataVersion(string) (uint64, error)
 method (*Database) Detach(string) error
+method (*Database) DurableVersion(string) (uint64, error)
 method (*Database) Environment() *Environment
 method (*Database) Exec(context.Context, string, ...any) (Result, error)
 method (*Database) ExecPrepared(context.Context, *PreparedStatement, ...any) (Result, error)
 method (*Database) ExecuteScript(context.Context, string) (ScriptSummary, error)
+method (*Database) Flush(context.Context, string) error
 method (*Database) IntegrityCheck(context.Context, string, IntegrityCheckOptions) (IntegrityReport, error)
 method (*Database) LoadedCollations() []CollationInfo
 method (*Database) LoadedTimeZones() []TimeZoneInfo
@@ -593,6 +598,7 @@ method (*Database) SetMaxStorageBytes(string, int64) error
 method (*Database) StorageBytes(string) (int64, error)
 method (*Database) UpgradeCollations(context.Context) (int, error)
 method (*Database) Version() uint64
+method (*Database) WaitDurable(context.Context, string, uint64) error
 method (*EngineError) Code() string
 method (*EngineError) Error() string
 method (*EngineError) Unwrap() error
@@ -744,6 +750,7 @@ method (*Session) Begin(context.Context, TxOptions) (*Transaction, error)
 method (*Session) BeginFunc(context.Context, TxOptions, func(tx *Transaction) error) error
 method (*Session) Close() error
 method (*Session) Collations() []CollationInfo
+method (*Session) CommitDurability() CommitDurability
 method (*Session) DefaultCollation() string
 method (*Session) Environment() *Environment
 method (*Session) Exec(context.Context, string, ...any) (Result, error)
@@ -777,6 +784,7 @@ method (*Session) Revoke(PrivilegeSet, string)
 method (*Session) SetAllowDDL(bool)
 method (*Session) SetAllowHostKernels(bool)
 method (*Session) SetAllowTempDDL(bool)
+method (*Session) SetCommitDurability(CommitDurability)
 method (*Session) SetDefaultCollation(context.Context, string) error
 method (*Session) SetDefaultPrivileges(PrivilegeSet)
 method (*Session) SetLifetimeMaxCost(int64) error
@@ -862,6 +870,7 @@ type CastContext int
 type ClockSource interface
 type CollationInfo struct
 type CollationVerdict int
+type CommitDurability uint8
 type CommitEvent struct
 type CreateOptions struct
 type Credential struct

@@ -1,4 +1,5 @@
 import { runSync, type Steps, uncancelableSteps } from "./execution.ts";
+import { checkCommitDurability, type CommitDurability } from "./snapshot.ts";
 // Shared database core + the per-caller Session handle for the TS core (CLAUDE.md §3,
 // spec/design/session.md §2.4, transactions.md §8/§10).
 //
@@ -113,6 +114,8 @@ import { SharedPaging } from "./paging.ts";
 import {
   adoptStaged,
   type BudgetCtx,
+  carriedFloor,
+  domainFloor,
   persistImpl,
   persistSteps,
   precheckBudgetSteps,
@@ -121,6 +124,7 @@ import {
   durabilityOf,
   stopIdleFlush,
   storageBytes,
+  waiterFlushSteps,
   writeKeyBlockSteps,
 } from "./persist.ts";
 import { incrActive, incrDue, incrForeign, incrVerify, reuseGeneration } from "./incr_reclaim.ts";
@@ -914,8 +918,18 @@ class SharedCore {
     this.yieldTimer = null;
     if (role.engine !== null) {
       const engine = role.engine;
+      engine.storageBudget.limit = this.storage.storageBudget.limit;
+      // The new role's image is adopted as an opened one is; the floor never moves back
+      // (validated-cow.md §4.2).
+      engine.floorBase = carriedFloor(this.storage);
+      this.storage = engine;
+      this.committed = engine.committed;
+    }
+    if (role.kind !== "none") {
       // An owner's idle flusher takes the writer gate, so it never flushes beside a client's
-      // begin_write flush or commit (validated-cow.md §4.1).
+      // begin_write flush or commit (validated-cow.md §4.1). The role opened with the handle keeps
+      // its engine (role.engine is null), so the gate is set on the storage in place either way.
+      const engine = this.storage;
       const service = role.service;
       engine.flushGate =
         service === null
@@ -925,9 +939,6 @@ class SharedCore {
               noteServiceHighWater(engine, service);
               return () => service.releaseGate();
             };
-      engine.storageBudget.limit = this.storage.storageBudget.limit;
-      this.storage = engine;
-      this.committed = engine.committed;
     }
     this.planEpoch++;
     this.watchRole();
@@ -1829,6 +1840,121 @@ class SharedCore {
     return this.storage.path !== null;
   }
 
+  // --- the durable floor, and waiting for it (spec/design/validated-cow.md §4.2) ---
+
+  // floorAttachment is the file attachment under the page service that database names, or null: such
+  // an attachment is its own handle, with its own floor and gate.
+  private floorAttachment(database: string): ServiceAttachment | null {
+    if (database === "main" || database === "temp") return null;
+    return (this.attachments.get(database)?.svc ?? null) as ServiceAttachment | null;
+  }
+
+  // localFloor is the local floor of database: the txid of its newest generation known durable, or
+  // null for an in-memory database, which has no barrier. `temp` or a name not attached is 42704. A
+  // page client cannot see its owner's floor (0A000), and storage a failed barrier poisoned is 58030.
+  localFloor(database: string): bigint | null {
+    const svc = this.floorAttachment(database);
+    if (svc !== null) return svc.core.localFloor("main");
+    const st = this.storageFor(database);
+    if (st.persistHook === null) return null;
+    const paging = st.paging;
+    if (paging === null) throw engineError("io_error", "database storage is closed");
+    if (paging.trustsMeta()) {
+      throw engineError(
+        "feature_not_supported",
+        "feature not supported: the durable floor of a database reached as a page client",
+      );
+    }
+    if (paging.isPoisoned()) {
+      throw engineError("io_error", "a durability barrier failed; reopen the database");
+    }
+    return domainFloor(st);
+  }
+
+  // flushDomainSteps runs a waiter flush of file database database: it stabilizes an adopted generation
+  // and makes every pending commit durable. A read-only handle runs no barrier. On a page-service
+  // owner the flush runs under the writer gate, taken without waiting unless this thread's writer
+  // holds it already: a holder may be a relaxed page client planning against the batch (rule 2), and
+  // the engine thread cannot wait it out, so the flush is then deferred (false). A failed barrier
+  // revokes the storage and is 58030.
+  private *flushDomainSteps(database: string): Steps<boolean> {
+    const svc = this.floorAttachment(database);
+    if (svc !== null) return yield* svc.core.flushDomainSteps("main");
+    const st = this.storageFor(database);
+    const readOnly = database === "main" ? this.readOnly : this.attachments.get(database)!.readOnly;
+    if (readOnly) return true;
+    const service = database === "main" ? this.service : null;
+    if (service === null || this.gateService === service) {
+      yield* waiterFlushSteps(st);
+      return true;
+    }
+    // A gate handed over for a maintenance commit is not a client's: run that commit first.
+    this.serviceHandoff();
+    if (!service.tryGate()) return false;
+    try {
+      // The newest generation may be a client commit this thread has not adopted.
+      noteServiceHighWater(st, service);
+      yield* waiterFlushSteps(st);
+    } finally {
+      service.releaseGate();
+    }
+    return true;
+  }
+
+  // waitFloorSteps brings the local floor of database to target, running a waiter flush if it is not
+  // there. A null target is the newest generation in the file, whatever this handle has adopted of it:
+  // an explicit flush, which always runs the waiter flush. It returns "reached", or "deferred" when a
+  // page-service owner's writer gate was busy. A waiter flush ends with the newest generation as the
+  // floor, so only a handle that runs no barrier is still under target after it: a read-only handle,
+  // whose floor does not move, and waiting is no use (25006). The TypeScript core has one engine
+  // thread, so there is no writers queue to drain first (rule 3) and nothing to wait for.
+  *waitFloorSteps(database: string, target: bigint | null): Steps<"reached" | "deferred"> {
+    const reached = (floor: bigint | null): boolean =>
+      floor === null || (target !== null && floor >= target);
+    if (reached(this.localFloor(database))) return "reached";
+    if (!(yield* this.flushDomainSteps(database))) return "deferred";
+    if (target === null || reached(this.localFloor(database))) return "reached";
+    throw engineError(
+      "read_only_sql_transaction",
+      `cannot make commit ${target} of read-only database "${database}" durable`,
+    );
+  }
+
+  // commitFloorSteps is a `local` commit's wait for database, to which the commit gave txid. An
+  // in-memory database has no barrier, and a page client reaches here only under synchronous = on,
+  // where its commit returned after its owner's barrier. The committing session still holds the
+  // writer gate, so the flush is never deferred behind a page client.
+  *commitFloorSteps(database: string, txid: bigint): Steps<void> {
+    const svc = this.floorAttachment(database);
+    if (svc !== null) {
+      yield* svc.core.commitFloorSteps("main", txid);
+      return;
+    }
+    const st = this.storageFor(database);
+    if (st.persistHook === null || st.paging === null || st.paging.trustsMeta()) return;
+    if ((yield* this.waitFloorSteps(database, txid)) === "deferred") {
+      throw engineError("lock_not_available", "could not obtain the database writer lock");
+    }
+  }
+
+  // checkLocalCommit refuses a write by a commitDurability = "local" session that could not learn when
+  // its commit is durable: a relaxed page client of main or of an attached file. Called holding the
+  // writer gates, so the roles cannot change under the transaction.
+  checkLocalCommit(): void {
+    const relaxedClient = (core: SharedCore): boolean =>
+      core.client !== null && (core.handoff?.relaxed ?? false);
+    let blocked = relaxedClient(this);
+    for (const svc of this.serviceAttachments()) {
+      if (!svc.readOnly && relaxedClient(svc.core)) blocked = true;
+    }
+    if (blocked) {
+      throw engineError(
+        "feature_not_supported",
+        "feature not supported: commit_durability = local on a page client with synchronous = off",
+      );
+    }
+  }
+
   register(version: bigint): void {
     this.live.set(version, (this.live.get(version) ?? 0) + 1);
   }
@@ -2124,6 +2250,9 @@ function* adoptRewrittenSteps(st: Engine, paging: SharedPaging): Steps<Snapshot>
     paging.close();
     throw error;
   }
+  // The new image is adopted as an opened one is, so its own floor starts over; the floor never moves
+  // back (validated-cow.md §4.2).
+  st.floorBase = carriedFloor(st);
   st.paging = paging;
   st.pageCount = loaded.pageCount;
   st.freePages = loaded.freePages;
@@ -2413,6 +2542,59 @@ export class Database {
       throw engineError("undefined_object", `database "${database}" is not attached`);
     }
     return snap.txid;
+  }
+
+  // durableVersion is the `txid` of the newest commit to database (`main` or an attachment) known
+  // durable in its own file: its local floor (spec/design/api.md §2.11). At most dataVersion. Under
+  // synchronous = off it trails the newest commit until a flush; after an open it is 0 until the first
+  // barrier this handle runs. An in-memory database reports its committed `txid`. `temp` or a name
+  // not attached is 42704; a page client is 0A000.
+  durableVersion(database: string): bigint {
+    this.core.checkPid();
+    const floor = this.core.localFloor(database);
+    if (floor !== null) return floor;
+    if (database === "main") return this.core.committed.txid;
+    return this.core.attachedRoot(database)?.txid ?? 0n;
+  }
+
+  // waitDurable brings durableVersion(database) to txid, running the flush that gets it there
+  // (spec/design/api.md §2.11), and returns whether it was reached. The engine has one thread, so
+  // the call never waits: on a page-service owner whose writer gate a page client holds it returns
+  // false ("not yet"), and the host tries again. A read-only handle runs no barrier, so a `txid`
+  // above its floor is 25006. A `txid` above the database's committed `txid` is 22023; a failed
+  // flush is 58030 and the database must be reopened.
+  waitDurable(database: string, txid: bigint): boolean {
+    return runSync(this.waitDurableSteps(database, txid));
+  }
+
+  // waitDurableSteps is waitDurable as a continuation (ts-runtime.md §11.1): an asynchronous device's
+  // barrier is awaited. It cannot be canceled.
+  *waitDurableSteps(database: string, txid: bigint): Steps<boolean> {
+    if (txid > this.dataVersion(database)) {
+      throw engineError(
+        "invalid_parameter_value",
+        `database "${database}" has no commit ${txid} to wait for`,
+      );
+    }
+    return (yield* uncancelableSteps(this.core.waitFloorSteps(database, txid))) === "reached";
+  }
+
+  // flush makes every commit to database durable now (spec/design/api.md §2.11): an explicit flush
+  // point for a synchronous = off handle. It covers the newest commit in the file, including one by
+  // another process that this handle has not read yet. A no-op with nothing pending, in memory, and
+  // on a read-only handle. On a page-service owner whose writer gate a page client holds it fails
+  // 55P03 rather than wait; a failed flush is 58030 and the database must be reopened.
+  flush(database: string): void {
+    runSync(this.flushSteps(database));
+  }
+
+  // flushSteps is flush as a continuation (ts-runtime.md §11.1). It cannot be canceled.
+  *flushSteps(database: string): Steps<void> {
+    this.core.checkPid();
+    const outcome = yield* uncancelableSteps(this.core.waitFloorSteps(database, null));
+    if (outcome === "deferred") {
+      throw engineError("lock_not_available", "could not obtain the database writer lock");
+    }
   }
 
   // setCommitHook installs, replaces (a function) or removes (null) the handle's commit hook
@@ -3012,6 +3194,8 @@ export class Database {
     const state = opts === undefined ? undefined : this.core.newSessionState(opts);
     this.core.acquireWriter(state?.lockTimeoutMs ?? 0);
     try {
+      // A `local` commit a relaxed page client could not confirm is refused up front.
+      if (state?.commitDurability === "local") this.core.checkLocalCommit();
       const base = this.core.committed;
       // committed = the immutable base; beginTx clones it to working.
       const engine = databaseFromSnapshot(base, this.core);
@@ -4005,8 +4189,18 @@ export class Session {
 
   // acquireGate takes the single-writer flag, throwing 25001 if another writer is open (JS cannot
   // block its one thread — the faithful single-writer analog is to reject, transactions.md §10).
+  // A write whose `local` commit could not learn when it is durable is refused here, and the gate
+  // just taken released (validated-cow.md §4.2).
   private acquireGate(): void {
     this.core.acquireWriter(this.engine.session.lockTimeoutMs);
+    if (this.engine.session.commitDurability === "local") {
+      try {
+        this.core.checkLocalCommit();
+      } catch (error) {
+        this.core.releaseWriter();
+        throw error;
+      }
+    }
     this.gateHeld = true;
   }
 
@@ -4091,6 +4285,7 @@ export class Session {
         // committed state already holds the commit, so this copy of it is not published.
         this.engine.committed = this.core.committed;
         this.baseVersion = this.core.committed.txid;
+        yield* this.commitWaitSteps(true, changes.attached);
         return;
       }
       if (afterPersistHook !== null) {
@@ -4130,6 +4325,38 @@ export class Session {
     // single-root publish.
     this.core.attached = this.engine.attachedCommitted;
     this.core.adoptAttachments(staged, this.engine.attachedCommitted);
+    yield* this.commitWaitSteps(changes.main, changes.attached);
+  }
+
+  // commitWaitSteps makes the commit just published durable when the session runs commitDurability =
+  // "local" (validated-cow.md §4.2): it brings the floor of each database the commit changed to the
+  // `txid` the commit gave it. The TypeScript core has one engine thread, so no other session queues
+  // behind this one and the flush runs here, before the writer gate is released. A transaction changes
+  // at most one file database, so naming every attachment costs one floor read each. A failed barrier
+  // turns the commit's success into 58030: the commit was published and may not have survived.
+  private *commitWaitSteps(main: boolean, attached: boolean): Steps<void> {
+    if (this.engine.session.commitDurability !== "local") return;
+    const waits: [string, bigint][] = [];
+    if (main) waits.push(["main", this.baseVersion]);
+    if (attached) {
+      const names = [...this.engine.attachedCommitted.keys()].sort(compareTextC);
+      for (const name of names) {
+        if (name !== "temp") waits.push([name, this.engine.attachedCommitted.get(name)!.txid]);
+      }
+    }
+    for (const [database, txid] of waits) {
+      try {
+        yield* this.core.commitFloorSteps(database, txid);
+      } catch (error) {
+        const state = error instanceof EngineError ? error.state : "io_error";
+        const message = error instanceof Error ? error.message : String(error);
+        throw engineError(
+          state,
+          "the commit was published, but it may not be durable: " +
+            message.replace(/^[0-9A-Z]{5}: /, ""),
+        );
+      }
+    }
   }
 
   // queueCommitEvents queues a durable commit's events with their txids: main's is mainTxid, an
@@ -4300,6 +4527,17 @@ export class Session {
   }
   set lockTimeoutMs(milliseconds: number) {
     this.engine.session.lockTimeoutMs = milliseconds;
+  }
+
+  // commitDurability is whether this session's commits wait until they are durable in their own file
+  // (spec/design/api.md §2.11). With "local" a commit under synchronous = off is published, then made
+  // durable by a flush before it returns; "visible" (the default) leaves the barrier to a later
+  // flush. Any other value is 22023.
+  get commitDurability(): CommitDurability {
+    return this.engine.session.commitDurability;
+  }
+  set commitDurability(durability: CommitDurability) {
+    this.engine.session.commitDurability = checkCommitDurability(durability);
   }
   setMaxSqlLength(bytes: number): void {
     this.engine.session.maxSqlLength = bytes;

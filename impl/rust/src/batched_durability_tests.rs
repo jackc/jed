@@ -828,3 +828,404 @@ fn relaxed_storage_precheck_ignores_the_deadline() {
     assert!(runs[0] == runs[2], "the deadline flush moved a 54P06");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- The durable floor and waiting for it (validated-cow.md §4.2) ----
+
+fn local_session(db: &Database) -> Session {
+    db.session(SessionOptions {
+        commit_durability: crate::CommitDurability::Local,
+        ..SessionOptions::default()
+    })
+}
+
+fn run(session: &mut Session, sql: &str) {
+    if let Err(e) = session.query_outcome(sql, &[]) {
+        panic!("{sql}: {}", e.message);
+    }
+}
+
+#[test]
+fn durable_version_trails_relaxed_commits_until_a_flush() {
+    let dir = scratch("floor");
+    let path = dir.join("floor.jed");
+    let mut db = relaxed_db(&path, 0, false);
+    // `create` made its image durable before it returned.
+    assert_eq!(
+        db.durable_version("main").unwrap(),
+        db.data_version("main").unwrap()
+    );
+    exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    exec(&mut db, "INSERT INTO t VALUES (1)");
+    let committed = db.data_version("main").unwrap();
+    assert_eq!(db.durable_version("main").unwrap(), committed - 2);
+
+    let ops = record(&db, false);
+    db.flush("main").unwrap();
+    assert_eq!(db.durable_version("main").unwrap(), committed);
+    assert_eq!(syncs(&ops), 1);
+    // Nothing pending: no barrier.
+    db.flush("main").unwrap();
+    assert!(db.wait_durable("main", committed, None).unwrap());
+    assert_eq!(syncs(&ops), 1);
+
+    assert_eq!(
+        db.wait_durable("main", committed + 1, None)
+            .unwrap_err()
+            .code(),
+        "22023"
+    );
+    assert_eq!(db.durable_version("temp").unwrap_err().code(), "42704");
+    assert_eq!(db.durable_version("nope").unwrap_err().code(), "42704");
+    assert_eq!(db.flush("nope").unwrap_err().code(), "42704");
+}
+
+#[test]
+fn wait_durable_runs_the_flush() {
+    let dir = scratch("wait");
+    let path = dir.join("wait.jed");
+    let mut db = relaxed_db(&path, 0, false);
+    exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    let ops = record(&db, false);
+    exec(&mut db, "INSERT INTO t VALUES (1)");
+    let first = db.data_version("main").unwrap();
+    exec(&mut db, "INSERT INTO t VALUES (2)");
+    assert_eq!(syncs(&ops), 0);
+    // One barrier covers both commits, so the later one needs none.
+    let timeout = Some(std::time::Duration::from_secs(30));
+    assert!(db.wait_durable("main", first, timeout).unwrap());
+    assert_eq!(syncs(&ops), 1);
+    assert!(db.wait_durable("main", first + 1, timeout).unwrap());
+    assert_eq!(syncs(&ops), 1);
+    assert_eq!(db.durable_version("main").unwrap(), first + 1);
+}
+
+#[test]
+fn a_local_commit_returns_durable() {
+    let dir = scratch("local");
+    let path = dir.join("local.jed");
+    let mut db = relaxed_db(&path, 0, false);
+    exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    let ops = record(&db, false);
+    let mut s = local_session(&db);
+    assert_eq!(s.commit_durability(), crate::CommitDurability::Local);
+    // Autocommit, an explicit block, and a closure all wait.
+    run(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(
+        db.durable_version("main").unwrap(),
+        db.data_version("main").unwrap()
+    );
+    assert_eq!(syncs(&ops), 1);
+    run(&mut s, "BEGIN");
+    run(&mut s, "INSERT INTO t VALUES (2)");
+    assert_eq!(syncs(&ops), 1);
+    run(&mut s, "COMMIT");
+    assert_eq!(
+        db.durable_version("main").unwrap(),
+        db.data_version("main").unwrap()
+    );
+    assert_eq!(syncs(&ops), 2);
+    s.update(|tx| {
+        tx.query_outcome("INSERT INTO t VALUES (3)", &[])
+            .map(|_| ())
+    })
+    .unwrap();
+    assert_eq!(
+        db.durable_version("main").unwrap(),
+        db.data_version("main").unwrap()
+    );
+    assert_eq!(syncs(&ops), 3);
+    // A commit that changes nothing has nothing to wait for; a rollback neither.
+    run(&mut s, "BEGIN");
+    run(&mut s, "ROLLBACK");
+    run(&mut s, "DELETE FROM t WHERE id = 99");
+    assert_eq!(syncs(&ops), 3);
+    // The setting is per session: another session's commit stays pending.
+    exec(&mut db, "INSERT INTO t VALUES (4)");
+    assert_eq!(syncs(&ops), 3);
+    assert!(db.durable_version("main").unwrap() < db.data_version("main").unwrap());
+    s.set_commit_durability(crate::CommitDurability::Visible);
+    run(&mut s, "INSERT INTO t VALUES (5)");
+    assert_eq!(syncs(&ops), 3);
+}
+
+#[test]
+fn local_changes_nothing_in_memory_or_under_synchronous_on() {
+    let mem = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut s = local_session(&mem);
+    run(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    run(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(
+        mem.durable_version("main").unwrap(),
+        mem.data_version("main").unwrap()
+    );
+    assert!(
+        mem.wait_durable("main", mem.data_version("main").unwrap(), None)
+            .unwrap()
+    );
+    mem.flush("main").unwrap();
+
+    let dir = scratch("sync-on");
+    let db = Database::create(dir.join("on.jed"), CreateOptions::default()).unwrap();
+    let mut s = local_session(&db);
+    run(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    let ops = record(&db, false);
+    run(&mut s, "INSERT INTO t VALUES (1)");
+    let barriers = syncs(&ops);
+    assert_eq!(
+        db.durable_version("main").unwrap(),
+        db.data_version("main").unwrap()
+    );
+    db.flush("main").unwrap();
+    assert_eq!(syncs(&ops), barriers);
+}
+
+#[test]
+fn the_floor_is_unknown_after_open_until_a_barrier() {
+    let dir = scratch("reopen");
+    let path = dir.join("reopen.jed");
+    {
+        let mut db = relaxed_db(&path, 0, false);
+        exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+        db.close().unwrap();
+    }
+    let db = Database::open_with_options(
+        &path,
+        OpenOptions {
+            synchronous: Synchronous::Off,
+            flush_interval_ms: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let committed = db.data_version("main").unwrap();
+    // The opener cannot tell a clean close from a crashed process whose writes sit in the OS cache.
+    assert_eq!(db.durable_version("main").unwrap(), 0);
+    db.flush("main").unwrap();
+    assert_eq!(db.durable_version("main").unwrap(), committed);
+}
+
+/// A file nobody committed to after `create` holds an image with no manifest, which needs no
+/// stabilization. Its opener still knows no floor, and a flush or a wait must run a barrier to
+/// reach one: with nothing pending, neither used to move the floor at all.
+#[test]
+fn a_flush_covers_an_opened_image_with_nothing_pending() {
+    let dir = scratch("reopen-bootstrap");
+    let path = dir.join("bootstrap.jed");
+    relaxed_db(&path, 0, false).close().unwrap();
+    let open = || {
+        Database::open_with_options(
+            &path,
+            OpenOptions {
+                synchronous: Synchronous::Off,
+                flush_interval_ms: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let db = open();
+    let committed = db.data_version("main").unwrap();
+    assert_eq!(db.durable_version("main").unwrap(), 0);
+    db.flush("main").unwrap();
+    assert_eq!(db.durable_version("main").unwrap(), committed);
+    db.close().unwrap();
+
+    let db = open();
+    assert_eq!(db.durable_version("main").unwrap(), 0);
+    assert!(db.wait_durable("main", committed, None).unwrap());
+    assert_eq!(db.durable_version("main").unwrap(), committed);
+}
+
+/// A read-only handle runs no barrier: its floor stays unknown, its flush does nothing, and a wait
+/// for a commit it cannot prove durable fails at once.
+#[test]
+fn a_read_only_handle_cannot_move_the_floor() {
+    let dir = scratch("read-only-floor");
+    let path = dir.join("ro.jed");
+    {
+        let mut db = relaxed_db(&path, 0, false);
+        exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+        db.close().unwrap();
+    }
+    let db = Database::open_with_options(
+        &path,
+        OpenOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let committed = db.data_version("main").unwrap();
+    assert_eq!(db.durable_version("main").unwrap(), 0);
+    db.flush("main").unwrap();
+    assert_eq!(db.durable_version("main").unwrap(), 0);
+    assert!(db.wait_durable("main", 0, None).unwrap());
+    assert_eq!(
+        db.wait_durable("main", committed, None).unwrap_err().code(),
+        "25006"
+    );
+}
+
+#[test]
+fn the_floor_never_moves_back_across_compaction() {
+    let dir = scratch("compact-floor");
+    let path = dir.join("compact.jed");
+    let mut db = relaxed_db(&path, 0, false);
+    exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    exec(&mut db, "INSERT INTO t VALUES (1)");
+    db.flush("main").unwrap();
+    let floor = db.durable_version("main").unwrap();
+    db.compact("main").unwrap();
+    assert!(db.durable_version("main").unwrap() >= floor);
+    exec(&mut db, "INSERT INTO t VALUES (2)");
+    db.flush("main").unwrap();
+    assert_eq!(
+        db.durable_version("main").unwrap(),
+        db.data_version("main").unwrap()
+    );
+}
+
+#[test]
+fn a_failed_waiter_flush_reports_the_commit_as_published() {
+    let dir = scratch("fail-local");
+    let path = dir.join("fail.jed");
+    let mut db = relaxed_db(&path, 0, false);
+    exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    db.flush("main").unwrap();
+    let _ops = record(&db, true);
+    let mut s = local_session(&db);
+    let err = s
+        .query_outcome("INSERT INTO t VALUES (1)", &[])
+        .unwrap_err();
+    assert_eq!(err.code(), "58030");
+    assert!(err.message.contains("was published"), "{}", err.message);
+    // The storage is revoked: reads, probes and waits fail until the database is reopened.
+    assert_eq!(db.durable_version("main").unwrap_err().code(), "58030");
+    assert_eq!(db.flush("main").unwrap_err().code(), "58030");
+    assert_eq!(
+        s.query_outcome("INSERT INTO t VALUES (2)", &[])
+            .unwrap_err()
+            .code(),
+        "58030"
+    );
+}
+
+/// A store whose barrier takes a while, as a real one does, so concurrent committers queue.
+struct SlowSync {
+    base: Box<dyn BlockStore>,
+    syncs: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl BlockStore for SlowSync {
+    fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.base.read_at(offset, len)
+    }
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.base.write_at(offset, bytes)
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        self.base.sync()
+    }
+    fn size(&mut self) -> Result<u64> {
+        self.base.size()
+    }
+    fn set_size(&mut self, bytes: u64) -> Result<()> {
+        self.base.set_size(bytes)
+    }
+    fn skips_sync(&self) -> bool {
+        self.base.skips_sync()
+    }
+}
+
+/// Swap in a store that counts barriers and makes each take a while.
+fn slow_sync(db: &Database) -> Arc<std::sync::atomic::AtomicUsize> {
+    let barriers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let st = db.0.storage.lock().unwrap();
+    let mut pager = st.paging.pager();
+    let base = pager.swap_store(Box::new(ClosedBlockStore));
+    pager.swap_store(Box::new(SlowSync {
+        base,
+        syncs: Arc::clone(&barriers),
+    }));
+    barriers
+}
+
+/// The batching itself, without a clock: writers that queued behind a held gate all commit before
+/// any of them flushes (rule 3), so one barrier covers them and the commit they queued behind.
+/// The waiter delay is lengthened so that a loaded machine cannot cut the drain short.
+#[test]
+fn queued_local_commits_share_one_barrier() {
+    const WRITERS: usize = 4;
+    let dir = scratch("group-queue");
+    let path = dir.join("queue.jed");
+    let mut db = relaxed_db(&path, 0, false);
+    exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    db.flush("main").unwrap();
+    db.0.set_waiter_delay(std::time::Duration::from_secs(120));
+    let barriers = slow_sync(&db);
+
+    let mut holder = db.session(SessionOptions::default());
+    run(&mut holder, "BEGIN");
+    run(&mut holder, "INSERT INTO t VALUES (0)");
+    std::thread::scope(|scope| {
+        for writer in 1..=WRITERS {
+            let db = &db;
+            scope.spawn(move || {
+                let mut s = local_session(db);
+                run(&mut s, &format!("INSERT INTO t VALUES ({writer})"));
+            });
+        }
+        while db.0.writers_waiting() < WRITERS {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        run(&mut holder, "COMMIT");
+    });
+    assert_eq!(barriers.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        db.durable_version("main").unwrap(),
+        db.data_version("main").unwrap()
+    );
+}
+
+/// Many sessions committing at once with the real waiter delay. How many commits a barrier covers
+/// here depends on the machine's load, so only the outcome is checked: every commit returned, and
+/// all of them are durable.
+#[test]
+fn concurrent_local_commits_are_all_durable() {
+    const THREADS: usize = 8;
+    const COMMITS: usize = 25;
+    let dir = scratch("group");
+    let path = dir.join("group.jed");
+    let mut db = relaxed_db(&path, 0, false);
+    exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    db.flush("main").unwrap();
+    let barriers = slow_sync(&db);
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let db = &db;
+            scope.spawn(move || {
+                let mut s = local_session(db);
+                for i in 0..COMMITS {
+                    run(
+                        &mut s,
+                        &format!("INSERT INTO t VALUES ({})", thread * 1000 + i),
+                    );
+                }
+            });
+        }
+    });
+    assert_eq!(
+        db.durable_version("main").unwrap(),
+        db.data_version("main").unwrap()
+    );
+    let total = THREADS * COMMITS;
+    assert!(barriers.load(Ordering::SeqCst) <= total);
+    let mut check = db.session(SessionOptions::default());
+    match check.query_outcome("SELECT count(*) FROM t", &[]).unwrap() {
+        Outcome::Query { rows, .. } => {
+            assert_eq!(rows, vec![vec![Value::Int(total as i64)]]);
+        }
+        _ => panic!("expected a query result"),
+    }
+}

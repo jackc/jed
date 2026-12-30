@@ -1637,6 +1637,20 @@ export type SavepointFrame = {
 // envelope subset landed in S1): the cost ceiling, the input-size limit, and the work-memory budget.
 // Passed to (db.newSession). An absent field takes its default. The entropy/clock sources are the
 // handle's Environment's (spec/design/environment.md §4), not a session setting.
+// CommitDurability is whether a session's commits wait until they are durable (spec/design/api.md
+// §2.11, validated-cow.md §4.2). A host and session setting only: no SQL statement reads or sets it.
+// "visible": a commit returns once it is published; under synchronous = off its barrier is deferred.
+// "local": a commit returns once a durable barrier covers it in its own file.
+export type CommitDurability = "visible" | "local";
+
+// checkCommitDurability returns value as a CommitDurability; any other value is 22023.
+export function checkCommitDurability(value: unknown): CommitDurability {
+  if (value !== "visible" && value !== "local") {
+    throw engineError("invalid_parameter_value", 'a commit durability is "visible" or "local"');
+  }
+  return value;
+}
+
 export type SessionOptions = {
   /** Include the selected read plan and estimates in Rows.stats. */
   capturePlan?: boolean;
@@ -1656,6 +1670,9 @@ export type SessionOptions = {
   lifetimeMaxCost?: bigint;
   maxSqlLength?: number;
   lockTimeoutMs?: number;
+  // Whether the session's commits wait until they are durable in their own file (spec/design/api.md
+  // §2.11); absent ⇒ "visible".
+  commitDurability?: CommitDurability;
   // The work-memory budget in bytes before a blocking operator spills (spill.md §3). 0 (or absent) ⇒
   // the default: the handle's OpenOptions.workMem for a session minted from a Database (256 MiB unless
   // set) — use setWorkMem(0) for the 0 ⇒ unlimited (never-spill) form.

@@ -42,4 +42,4 @@ issue 1 tells the hook that the `issues` table changed.
 <CodeTabs topic="change-notifications" />
 
 In TypeScript the synchronous core has `db.setCommitHook(fn)` and `db.dataVersion("main")`. The async
-runtime does not expose them yet.
+runtime has `await db.dataVersion("main")` and does not expose the hook yet.

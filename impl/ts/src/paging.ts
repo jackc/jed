@@ -289,6 +289,9 @@ export class SharedPaging {
   flushPendingSteps(): Steps<void> {
     return this.pager.flushPendingSteps();
   }
+  flushToFloorSteps(): Steps<void> {
+    return this.pager.flushToFloorSteps();
+  }
   beginDurableCommitSteps(): Steps<void> {
     return this.pager.beginDurableCommitSteps();
   }
@@ -370,6 +373,13 @@ export class SharedPaging {
   }
   floorMetaTxid(): bigint {
     return this.pager.floorMetaTxid();
+  }
+  // localFloor is the newest generation known durable (validated-cow.md §4.2; pager.ts localFloor).
+  localFloor(): bigint {
+    return this.pager.localFloor();
+  }
+  isPoisoned(): boolean {
+    return this.pager.isPoisoned();
   }
   commitSlot(): number {
     return this.pager.commitSlot();

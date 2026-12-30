@@ -261,6 +261,21 @@ fn parse(text: &str) -> Result<Trace, String> {
                 }
                 st.sid = fields.get(1).copied().unwrap_or("main").to_string();
             }
+            "flush" => {
+                // flush [<db>] [p<N>]: a last field of the form p<N> names the process.
+                let mut rest = &fields[1..];
+                if let Some(last) = rest.last()
+                    && let Ok(pid) = parse_pid(last)
+                {
+                    st.pid = pid;
+                    st.has_pid = true;
+                    rest = &rest[..rest.len() - 1];
+                }
+                if rest.len() > 1 || rest.first() == Some(&"temp") {
+                    return Err(format!("line {}: flush [<database>] [p<N>]", n + 1));
+                }
+                st.sid = rest.first().copied().unwrap_or("main").to_string();
+            }
             "backup" => {
                 if (fields.len() != 2 && fields.len() != 3)
                     || (fields[1] != "page_identical" && fields[1] != "compacted")
@@ -802,6 +817,9 @@ struct Runner<'a> {
     image_prefix: Option<PathBuf>,
     /// Backup steps run, naming each destination.
     backups: usize,
+    /// The local floor each process last reported for each database it has open
+    /// ([`check_reported_floors`](Runner::check_reported_floors)).
+    reported: HashMap<(u32, String), u64>,
 
     // Encryption at rest (slices S12–S13, spec/fileformat/encrypted.md): an encrypted trace creates
     // main and every attachment encrypted, seals every process's scratch files, and gives each
@@ -1034,6 +1052,7 @@ impl<'a> Runner<'a> {
             diagnostics: Vec::new(),
             image_prefix: None,
             backups: 0,
+            reported: HashMap::new(),
             encrypted,
             opens: 0,
             backups_ok: Vec::new(),
@@ -1280,7 +1299,9 @@ impl<'a> Runner<'a> {
     /// Attach the existing file of attachment `name` read-write to the current process: under the
     /// page service in a service trace (owner or page client of the file, README.md §6.6),
     /// uncoordinated otherwise.
-    fn attach(&self, name: &str) -> Result<(), EngineError> {
+    fn attach(&mut self, name: &str) -> Result<(), EngineError> {
+        // A new attachment handle knows no floor until its first barrier.
+        self.reported.remove(&(self.cur, name.to_string()));
         let file = &self.dbs[name].file;
         let locking = if self.service {
             Locking::Auto
@@ -1297,6 +1318,8 @@ impl<'a> Runner<'a> {
     /// Start process `pid`. A service trace elects it through the simulated lock host and network,
     /// exactly as `Database::open_with_options` does through the OS host.
     fn open_proc(&mut self, pid: u32) -> Result<(), EngineError> {
+        // A new handle knows no floor until its first barrier.
+        self.reported.retain(|(p, _), _| *p != pid);
         let env = self.new_env(pid);
         let db = if self.service {
             self.open_service_proc(pid, env.clone())?
@@ -1699,7 +1722,7 @@ impl<'a> Runner<'a> {
     fn step_pid(&self, st: &Step) -> Option<u32> {
         match st.kind.as_str() {
             "open" | "spawn" | "exit" | "kill" => Some(st.pid),
-            "backup" if st.has_pid => Some(st.pid),
+            "backup" | "flush" if st.has_pid => Some(st.pid),
             "on" | "commit" | "rollback" | "close" => self.sessions.get(&st.sid).map(|ss| ss.pid),
             _ => self.procs.keys().next().copied(),
         }
@@ -2174,10 +2197,10 @@ impl<'a> Runner<'a> {
                 ));
                 return true;
             }
-            if st.kind == "backup" {
+            if st.kind == "backup" || st.kind == "flush" {
                 self.emit(format!(
-                    "{{\"i\":{i},\"op\":\"backup\",\"pid\":{},\"skip\":true}}",
-                    st.pid
+                    "{{\"i\":{i},\"op\":\"{}\",\"pid\":{},\"skip\":true}}",
+                    st.kind, st.pid
                 ));
                 return true;
             }
@@ -2208,6 +2231,7 @@ impl<'a> Runner<'a> {
             "rekey" => self.step_rekey(i, &st.sid, target_key(&st.mode)),
             "change_key" => self.step_change_key(i, &st.sid, target_key(&st.mode)),
             "backup" => self.step_backup(i, st),
+            "flush" => self.step_flush(i, &st.sid),
             "attach" => self.step_attach(i, &st.sid),
             "reopen" if !self.step_reopen(i) => {
                 return false;
@@ -2319,7 +2343,7 @@ impl<'a> Runner<'a> {
         }
         let Some(armed) = armed else {
             self.clear_key_changes();
-            return true;
+            return self.check_reported_floors(i);
         };
         if armed.kind == FaultKind::Disconnect {
             self.clear_key_changes();
@@ -3248,6 +3272,114 @@ impl<'a> Runner<'a> {
         d.version = now;
         d.floor = now; // the rename and the directory barrier completed
         self.observe_growth(name);
+    }
+
+    /// `flush [<db>] [p<N>]`: the host's `flush(database)`, a waiter flush (validated-cow.md §4.2).
+    /// Skipped while a session of another process holds a write transaction: that may be a relaxed
+    /// page client planning against the batch, which a threaded core's flush would wait for. A page
+    /// client's own flush is `0A000`, recorded like any outcome.
+    fn step_flush(&mut self, i: usize, name: &str) {
+        let db_field = if name == "main" {
+            String::new()
+        } else {
+            format!(",\"db\":{}", go_quote(name))
+        };
+        let cur = self.cur;
+        let foreign_writer = self.sessions.values().any(|ss| ss.write && ss.pid != cur);
+        if !self.dbs.contains_key(name) || self.db_version(name) == 0 || foreign_writer {
+            self.emit(format!(
+                "{{\"i\":{i},\"op\":\"flush\"{db_field},\"skip\":true}}"
+            ));
+            return;
+        }
+        if let Err(e) = self.db().flush(name) {
+            let code = engine_code(&e);
+            self.emit(format!(
+                "{{\"i\":{i},\"op\":\"flush\"{db_field},\"error\":{}}}",
+                go_quote(&code)
+            ));
+            if code == "XX001" {
+                self.fail(i, format!("corruption: flush reported XX001: {e}"));
+            }
+            return;
+        }
+        let committed = self.db_version(name);
+        let floor = self.db().durable_version(name).unwrap_or(0);
+        self.emit(format!(
+            "{{\"i\":{i},\"op\":\"flush\"{db_field},\"floor\":{floor}}}"
+        ));
+        if floor < committed {
+            self.fail(
+                i,
+                format!("durability: after a flush of {name} the engine reports version {floor} durable, but it has published version {committed}"),
+            );
+        }
+    }
+
+    /// The reported floor (simulation-testing.md §8.2): no process reports a floor above what is
+    /// published, a meta the disk still holds pending, or a floor lower than it reported before; and
+    /// the runner's floor rises to each claim, so the crash oracle tests it.
+    fn check_reported_floors(&mut self, i: usize) -> bool {
+        let handles: Vec<(u32, Database)> = if self.service {
+            self.procs
+                .iter()
+                .map(|(pid, p)| (*pid, p.db.clone()))
+                .collect()
+        } else {
+            self.db.iter().map(|db| (0, db.clone())).collect()
+        };
+        for (pid, db) in handles {
+            for name in self.order() {
+                // A page client cannot see the floor (0A000); a database may not be attached here.
+                let Ok(floor) = db.durable_version(&name) else {
+                    self.reported.remove(&(pid, name));
+                    continue;
+                };
+                // A floor above what the process has published is a claim about nothing. One at the
+                // published version says the newest meta is durable, which the disk can confirm.
+                let d = &self.dbs[&name];
+                let (version, known) = (d.version, d.floor);
+                if floor > version {
+                    self.fail(
+                        i,
+                        format!("durability: p{pid} reports version {floor} of {name} durable, but only version {version} is published"),
+                    );
+                    return false;
+                }
+                if floor == version && floor > known {
+                    let disk = self.fs.lock().unwrap_or_else(|e| e.into_inner());
+                    let pending = disk
+                        .file(&d.file)
+                        .is_some_and(|id| !disk.dead() && disk.meta_pending(id));
+                    drop(disk);
+                    if pending {
+                        self.fail(
+                            i,
+                            format!("durability: p{pid} reports version {floor} of {name} durable, but no barrier covered its meta"),
+                        );
+                        return false;
+                    }
+                }
+                // The runner's own floor is what barriers alone prove, so it may trail the
+                // engine's. Hold the engine to its claim: a crash that recovers below it is then a
+                // durability violation (§8.2).
+                if floor > known {
+                    self.sdb(&name).floor = floor;
+                }
+                let key = (pid, name.clone());
+                if let Some(&before) = self.reported.get(&key)
+                    && floor < before
+                {
+                    self.fail(
+                        i,
+                        format!("durability: p{pid}'s reported floor of {name} moved back from {before} to {floor}"),
+                    );
+                    return false;
+                }
+                self.reported.insert(key, floor);
+            }
+        }
+        true
     }
 
     /// `change_key <n> [<db>]` (S12–S13, encrypted.md §5): the credential of main or a file

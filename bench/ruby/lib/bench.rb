@@ -228,8 +228,8 @@ module Bench
       # concurrent_read needs the host session API + true parallelism; the gem is autocommit
       # with no Session handle and Ruby's GIL precludes parallel readers, so it opts out
       # (spec/design/benchmarks.md §8.1). The native cores carry that bench.
-      if w.kind == "concurrent_read"
-        warn "  skip: #{cfg[:engine]}/#{cfg[:lang]}/#{cfg[:variant]} has no concurrent_read support"
+      if w.kind == "concurrent_read" || w.kind == "concurrent_write"
+        warn "  skip: #{cfg[:engine]}/#{cfg[:lang]}/#{cfg[:variant]} has no #{w.kind} support"
         next
       end
       # The gem harness binds Integers and Strings only, so it skips a bench with an int_array

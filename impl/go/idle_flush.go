@@ -94,6 +94,16 @@ func (st *storage) setFlushGate(o *pageServiceOwner) {
 	}
 }
 
+// setClientPlanning sets how a page-service owner's domain learns that a relaxed page client is planning
+// against its batch, or clears it (validated-cow.md §4.2 rule 2). Caller holds st.mu.
+func (st *storage) setClientPlanning(o *pageServiceOwner) {
+	if o == nil {
+		st.clientPlanning = nil
+		return
+	}
+	st.clientPlanning = o.clientPlanning
+}
+
 // beginClientBatch is a relaxed page client's begin_write on the owner (validated-cow.md §4.1 rule 4):
 // the client is about to plan against the pending batch, so a batch past its deadline is flushed first,
 // as the owner's own commit would (shrinking nothing, like the flush before a synchronous client).

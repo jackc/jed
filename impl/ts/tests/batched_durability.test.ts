@@ -16,13 +16,14 @@ import { manifestInlineCapacity } from "../src/commit_manifest.ts";
 import { Environment } from "../src/environment.ts";
 import { EngineError, engineError } from "../src/errors.ts";
 import type { Engine } from "../src/executor.ts";
-import { createDatabase, openDatabase } from "../src/file.ts";
+import { createDatabase, createMemoryDatabase, openDatabase } from "../src/file.ts";
 import { BatchDeadline } from "../src/idle_flush.ts";
 import { setDurability } from "../src/persist.ts";
 import { type ManualClock, manualClock } from "../src/seam.ts";
 import type { SharedPaging } from "../src/paging.ts";
 import { ServiceState } from "../src/pageservice/shared_state.ts";
-import { attachMemory, Database } from "../src/shared.ts";
+import { attachFile, attachMemory, Database } from "../src/shared.ts";
+import { specPath } from "./tomlmini.ts";
 import { errCode } from "./util.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "jed-relaxed-"));
@@ -595,4 +596,452 @@ test("the storage precheck ignores the deadline", () => {
   }
   assert.deepEqual(runs[1], runs[0], "batching moved a 54P06");
   assert.deepEqual(runs[2], runs[0], "the deadline flush moved a 54P06");
+});
+
+// ---- The durable floor and waiting for it (validated-cow.md §4.2) ----
+
+test("durableVersion trails relaxed commits until a flush", () => {
+  const { db } = relaxedDb("floor.jed");
+  try {
+    // create made its image durable before it returned.
+    assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+    db.execute("INSERT INTO t VALUES (1)");
+    const committed = db.dataVersion("main");
+    assert.equal(db.durableVersion("main"), committed - 2n);
+
+    const rec = record(db);
+    db.flush("main");
+    assert.equal(db.durableVersion("main"), committed);
+    assert.equal(rec.syncs, 1);
+    // Nothing pending: no barrier.
+    db.flush("main");
+    assert.equal(db.waitDurable("main", committed), true);
+    assert.equal(rec.syncs, 1);
+
+    assert.equal(
+      errCode(() => db.waitDurable("main", committed + 1n)),
+      "22023",
+    );
+    assert.equal(
+      errCode(() => db.durableVersion("temp")),
+      "42704",
+    );
+    assert.equal(
+      errCode(() => db.durableVersion("nope")),
+      "42704",
+    );
+    assert.equal(
+      errCode(() => db.flush("nope")),
+      "42704",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("waitDurable runs the flush", () => {
+  const { db } = relaxedDb("wait.jed");
+  try {
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+    const rec = record(db);
+    db.execute("INSERT INTO t VALUES (1)");
+    const first = db.dataVersion("main");
+    db.execute("INSERT INTO t VALUES (2)");
+    assert.equal(rec.syncs, 0);
+    // One barrier covers both commits, so the later one needs none.
+    assert.equal(db.waitDurable("main", first), true);
+    assert.equal(rec.syncs, 1);
+    assert.equal(db.waitDurable("main", first + 1n), true);
+    assert.equal(rec.syncs, 1);
+    assert.equal(db.durableVersion("main"), first + 1n);
+  } finally {
+    db.close();
+  }
+});
+
+test("a local commit returns durable", () => {
+  const { db } = relaxedDb("local.jed");
+  try {
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+    const rec = record(db);
+    const s = db.session({ commitDurability: "local" });
+    try {
+      assert.equal(s.commitDurability, "local");
+      // Autocommit, an explicit block, and a closure all wait, each for exactly one barrier: the
+      // engine has one thread, so no other commit shares it.
+      s.execute("INSERT INTO t VALUES (1)");
+      assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+      assert.equal(rec.syncs, 1);
+      s.execute("BEGIN");
+      s.execute("INSERT INTO t VALUES (2)");
+      assert.equal(rec.syncs, 1);
+      s.execute("COMMIT");
+      assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+      assert.equal(rec.syncs, 2);
+      s.update((tx) => {
+        tx.execute("INSERT INTO t VALUES (3)");
+      });
+      assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+      assert.equal(rec.syncs, 3);
+      // A commit that changes nothing has nothing to wait for; a rollback neither.
+      s.execute("BEGIN");
+      s.execute("ROLLBACK");
+      s.execute("DELETE FROM t WHERE id = 99");
+      assert.equal(rec.syncs, 3);
+      // The setting is per session: another session's commit stays pending.
+      db.execute("INSERT INTO t VALUES (4)");
+      assert.equal(rec.syncs, 3);
+      assert.ok(db.durableVersion("main") < db.dataVersion("main"));
+      s.commitDurability = "visible";
+      s.execute("INSERT INTO t VALUES (5)");
+      assert.equal(rec.syncs, 3);
+      assert.equal(
+        errCode(() => {
+          s.commitDurability = "eventually" as "local";
+        }),
+        "22023",
+      );
+      assert.equal(
+        errCode(() => db.session({ commitDurability: "eventually" as "local" })),
+        "22023",
+      );
+    } finally {
+      s.close();
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("a local session's host operations that commit wait too", () => {
+  const environment = Environment.builder()
+    .loadUnicodeData(readFileSync(specPath("collation/fixtures/unicode.jucd")))
+    .build();
+  const { db } = relaxedDbTimed("local-host.jed", undefined, 0, environment);
+  try {
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+    const rec = record(db);
+    const s = db.session({ commitDurability: "local" });
+    try {
+      const before = db.dataVersion("main");
+      s.setDefaultCollation("unicode");
+      assert.equal(db.dataVersion("main"), before + 1n);
+      assert.equal(db.durableVersion("main"), before + 1n);
+      assert.equal(rec.syncs, 1);
+      // Nothing is skewed, so the upgrade commits nothing and waits for nothing.
+      assert.equal(s.upgradeCollations(), 0);
+      assert.equal(rec.syncs, 1);
+    } finally {
+      s.close();
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("a local commit waits for the file attachment it changed", () => {
+  const { db } = relaxedDb("local-main.jed");
+  const other = relaxedDb("local-att.jed");
+  other.db.execute("CREATE TABLE u (id i32 PRIMARY KEY)");
+  other.db.close();
+  try {
+    db.attach("att", attachFile(other.path, { locking: "none" }), false);
+    const att = (
+      db as unknown as { core: { attachments: Map<string, { storage: Engine }> } }
+    ).core.attachments.get("att")!.storage.paging!;
+    const rec = new RecordingStore(att.swapStore(new ClosedBlockStore()));
+    att.swapStore(rec);
+    // The attachment was opened, not created: its floor is unknown until a barrier.
+    assert.equal(db.durableVersion("att"), 0n);
+    const s = db.session({ commitDurability: "local" });
+    try {
+      s.execute("INSERT INTO att.u VALUES (1)");
+    } finally {
+      s.close();
+    }
+    assert.equal(db.durableVersion("att"), db.dataVersion("att"));
+    // The stabilizing barrier of the adopted generation, then the flush.
+    assert.equal(rec.syncs, 2);
+    db.execute("INSERT INTO att.u VALUES (2)");
+    assert.ok(db.durableVersion("att") < db.dataVersion("att"));
+    db.flush("att");
+    assert.equal(db.durableVersion("att"), db.dataVersion("att"));
+    assert.equal(rec.syncs, 3);
+  } finally {
+    db.close();
+  }
+});
+
+test("local changes nothing in memory or under synchronous = on", () => {
+  const mem = createMemoryDatabase();
+  try {
+    const s = mem.session({ commitDurability: "local" });
+    try {
+      s.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+      s.execute("INSERT INTO t VALUES (1)");
+    } finally {
+      s.close();
+    }
+    assert.equal(mem.durableVersion("main"), mem.dataVersion("main"));
+    assert.equal(mem.waitDurable("main", mem.dataVersion("main")), true);
+    mem.flush("main");
+    // An in-memory attachment reports its committed txid too.
+    mem.attach("m", attachMemory(), false);
+    mem.execute("CREATE TABLE m.t (id i32 PRIMARY KEY)");
+    assert.equal(mem.durableVersion("m"), mem.dataVersion("m"));
+    mem.flush("m");
+  } finally {
+    mem.close();
+  }
+
+  const db = createDatabase(join(dir, "sync-on.jed"), { locking: "none" });
+  try {
+    const s = db.session({ commitDurability: "local" });
+    try {
+      s.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+      const rec = record(db);
+      s.execute("INSERT INTO t VALUES (1)");
+      const barriers = rec.syncs;
+      assert.equal(barriers, 1);
+      assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+      db.flush("main");
+      assert.equal(rec.syncs, barriers);
+    } finally {
+      s.close();
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("the floor is unknown after open until a barrier", () => {
+  const { db: created, path } = relaxedDb("reopen-floor.jed");
+  created.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+  created.close();
+  const db = openDatabase(path, { synchronous: "off", flushIntervalMs: 0, locking: "none" });
+  try {
+    const committed = db.dataVersion("main");
+    // The opener cannot tell a clean close from a crashed process whose writes sit in the OS cache.
+    assert.equal(db.durableVersion("main"), 0n);
+    db.flush("main");
+    assert.equal(db.durableVersion("main"), committed);
+  } finally {
+    db.close();
+  }
+});
+
+// A read-only handle runs no barrier: its floor stays unknown, its flush does nothing, and a wait for
+// a commit it cannot prove durable fails at once. Mirrors the Rust test.
+test("a read-only handle cannot move the floor", () => {
+  const { db: created, path } = relaxedDb("ro-floor.jed");
+  created.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+  created.close();
+  const db = openDatabase(path, { readOnly: true, locking: "none" });
+  try {
+    const committed = db.dataVersion("main");
+    assert.equal(db.durableVersion("main"), 0n);
+    db.flush("main");
+    assert.equal(db.durableVersion("main"), 0n);
+    assert.equal(db.waitDurable("main", 0n), true);
+    assert.throws(
+      () => db.waitDurable("main", committed),
+      (e: unknown) =>
+        e instanceof EngineError &&
+        e.message === `25006: cannot make commit ${committed} of read-only database "main" durable`,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+// A waiter flush always ends with the adopted generation as the floor (validated-cow.md §4.2): a
+// handle that has run no barrier since its open runs one, with nothing pending and nothing to
+// stabilize. Mirrors the Rust test.
+test("a flush covers an opened image with nothing pending", () => {
+  const { db: created, path } = relaxedDb("reopen-bootstrap.jed");
+  created.close();
+  const open = (): Database =>
+    openDatabase(path, { synchronous: "off", flushIntervalMs: 0, locking: "none" });
+  let db = open();
+  let committed: bigint;
+  try {
+    committed = db.dataVersion("main");
+    assert.equal(db.durableVersion("main"), 0n);
+    const rec = record(db);
+    db.flush("main");
+    assert.equal(db.durableVersion("main"), committed);
+    assert.equal(rec.syncs, 1);
+    // The floor is there now: a second flush runs no barrier.
+    db.flush("main");
+    assert.equal(rec.syncs, 1);
+  } finally {
+    db.close();
+  }
+  db = open();
+  try {
+    assert.equal(db.durableVersion("main"), 0n);
+    assert.equal(db.waitDurable("main", committed), true);
+    assert.equal(db.durableVersion("main"), committed);
+  } finally {
+    db.close();
+  }
+});
+
+test("the floor never moves back across compaction", () => {
+  const { db } = relaxedDb("compact-floor.jed");
+  try {
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+    db.execute("INSERT INTO t VALUES (1)");
+    db.flush("main");
+    const floor = db.durableVersion("main");
+    db.compact("main");
+    assert.ok(db.durableVersion("main") >= floor);
+    db.execute("INSERT INTO t VALUES (2)");
+    db.flush("main");
+    assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+  } finally {
+    db.close();
+  }
+});
+
+test("a failed waiter flush reports the commit as published", () => {
+  const { db } = relaxedDb("fail-local.jed");
+  db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+  db.flush("main");
+  const rec = record(db);
+  rec.failSync = true;
+  const s = db.session({ commitDurability: "local" });
+  try {
+    assert.throws(
+      () => s.execute("INSERT INTO t VALUES (1)"),
+      (e: unknown) =>
+        e instanceof EngineError &&
+        e.code() === "58030" &&
+        e.message.startsWith("58030: the commit was published, but it may not be durable: "),
+    );
+    // The storage is revoked: reads, probes and waits fail until the database is reopened.
+    assert.equal(
+      errCode(() => db.durableVersion("main")),
+      "58030",
+    );
+    assert.equal(
+      errCode(() => db.flush("main")),
+      "58030",
+    );
+    assert.equal(
+      errCode(() => s.execute("INSERT INTO t VALUES (2)")),
+      "58030",
+    );
+  } finally {
+    s.close();
+    assert.throws(() => db.close());
+  }
+});
+
+test("a failed explicit flush revokes the storage", () => {
+  const { db } = relaxedDb("fail-flush.jed");
+  db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+  const rec = record(db);
+  rec.failSync = true;
+  assert.equal(
+    errCode(() => db.flush("main")),
+    "58030",
+  );
+  assert.equal(
+    errCode(() => db.execute("INSERT INTO t VALUES (1)")),
+    "58030",
+  );
+  assert.throws(() => db.close());
+});
+
+// A page-service owner's waiter flush runs under the writer gate, which the engine thread takes
+// without waiting (validated-cow.md §4.2): while another holder has it (here the gate is taken
+// directly, as a page client's begin_write would), flush is 55P03 and waitDurable reports the floor
+// not reached; a local commit, whose session holds the gate itself, flushes all the same.
+test("a serving owner's flush never waits for the writer gate", () => {
+  const path = join(dir, "owner-gate.jed");
+  createDatabase(path, { synchronous: "off", flushIntervalMs: 0, locking: "none" }).close();
+  const db = openDatabase(path, { synchronous: "off", flushIntervalMs: 0 });
+  try {
+    const core = (
+      db as unknown as {
+        core: { service: { tryGate(): boolean; releaseGate(): void } | null; storage: Engine };
+      }
+    ).core;
+    const service = core.service;
+    assert.ok(service !== null, "the handle is not a serving owner");
+    // The role opened with the handle has its idle flusher's gate too.
+    assert.ok(core.storage.flushGate !== null);
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+    const committed = db.dataVersion("main");
+    assert.equal(db.durableVersion("main"), 0n);
+
+    assert.ok(service.tryGate());
+    try {
+      assert.equal(
+        errCode(() => db.flush("main")),
+        "55P03",
+      );
+      assert.equal(db.waitDurable("main", committed), false);
+      assert.equal(db.durableVersion("main"), 0n);
+    } finally {
+      service.releaseGate();
+    }
+    assert.equal(db.waitDurable("main", committed), true);
+    assert.equal(db.durableVersion("main"), committed);
+
+    const s = db.session({ commitDurability: "local" });
+    try {
+      s.execute("INSERT INTO t VALUES (1)");
+      assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+      s.execute("BEGIN");
+      s.execute("INSERT INTO t VALUES (2)");
+      s.execute("COMMIT");
+      assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+    } finally {
+      s.close();
+    }
+    db.execute("INSERT INTO t VALUES (3)");
+    assert.ok(db.durableVersion("main") < db.dataVersion("main"));
+    db.flush("main");
+    assert.equal(db.durableVersion("main"), db.dataVersion("main"));
+  } finally {
+    db.close();
+  }
+});
+
+// A file attachment under the page service is its own handle, with its own floor and writer gate
+// (page-service.md §5.5): the three host calls and a local commit reach it by the attachment's name.
+test("a page-service attachment has its own floor", () => {
+  const { db: created, path } = relaxedDb("svc-main.jed");
+  created.close();
+  const other = relaxedDb("svc-att.jed");
+  other.db.execute("CREATE TABLE u (id i32 PRIMARY KEY)");
+  other.db.close();
+  const db = openDatabase(path, { synchronous: "off", flushIntervalMs: 0 });
+  try {
+    db.attach("att", attachFile(other.path), false);
+    const core = (db as unknown as { core: { attachments: Map<string, { svc: unknown }> } }).core;
+    assert.ok(core.attachments.get("att")!.svc !== null, "the attachment is not under the service");
+    assert.equal(db.durableVersion("att"), 0n);
+    const s = db.session({ commitDurability: "local" });
+    try {
+      s.execute("INSERT INTO att.u VALUES (1)");
+      assert.equal(db.durableVersion("att"), db.dataVersion("att"));
+      // Main did not change, so the commit ran no barrier there.
+      assert.equal(db.durableVersion("main"), 0n);
+    } finally {
+      s.close();
+    }
+    db.execute("INSERT INTO att.u VALUES (2)");
+    assert.ok(db.durableVersion("att") < db.dataVersion("att"));
+    assert.equal(db.waitDurable("att", db.dataVersion("att")), true);
+    assert.equal(db.durableVersion("att"), db.dataVersion("att"));
+    db.execute("INSERT INTO att.u VALUES (3)");
+    db.flush("att");
+    assert.equal(db.durableVersion("att"), db.dataVersion("att"));
+  } finally {
+    db.close();
+  }
 });

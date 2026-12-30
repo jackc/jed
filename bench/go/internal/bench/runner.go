@@ -67,6 +67,26 @@ type Reader interface {
 	Query(sql string, args []any, sum *Checksum) (int, error)
 }
 
+// ConcurrentWriteEngine is the OPTIONAL capability a driver implements to run the
+// concurrent_write kind (spec/design/benchmarks.md §8.1.1): NewWriterPool opens n independent
+// writers on the bench's database. For jed these are n Sessions of one Database; local gives
+// them commit_durability = local (validated-cow.md §4.2). A driver without it SKIPS the bench.
+type ConcurrentWriteEngine interface {
+	NewWriterPool(n int, local bool) (WriterPool, error)
+}
+
+// WriterPool is a set of independent writers, one per concurrency slot, each safe to drive
+// from its own goroutine.
+type WriterPool interface {
+	Writer(i int) Writer
+	Close() error
+}
+
+// Writer runs one statement as one commit.
+type Writer interface {
+	Exec(sql string, args []any) error
+}
+
 // HostFunctionEngine is the OPTIONAL capability of a driver that registered the bench host
 // functions (bench_mix_row / bench_mix_batch / bench_mix_lane, spec/design/benchmarks.md §8.2). A
 // driver without it makes the runner SKIP a host_functions bench.
@@ -113,7 +133,7 @@ type Result struct {
 	Variant     string  `json:"variant"`
 	Iterations  int     `json:"iterations"`
 	Warmup      int     `json:"warmup"`
-	Readers     int     `json:"readers"` // concurrent_read: reader count; 0 for the other kinds
+	Readers     int     `json:"readers"` // concurrent_read: reader count; concurrent_write: writer count; 0 for the other kinds
 	AllocsPerOp float64 `json:"allocs_per_op,omitempty"`
 	BytesPerOp  float64 `json:"bytes_per_op,omitempty"`
 	TotalNs     int64   `json:"total_ns"`
@@ -294,6 +314,15 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 			return res, errSkip
 		}
 		return runConcurrent(cfg, b, ce, res)
+	}
+
+	if b.Kind == "concurrent_write" {
+		we, ok := eng.(ConcurrentWriteEngine)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "  skip: %s/%s/%s has no concurrent_write support\n", cfg.Engine, cfg.Lang, cfg.Variant)
+			return res, errSkip
+		}
+		return runConcurrentWrite(cfg, b, eng, we, res)
 	}
 
 	if b.HostFunctions {
@@ -717,6 +746,97 @@ func percentile(sorted []int64, pct int) int64 {
 
 // partition tiles items into n contiguous blocks (the first len%n blocks get one extra),
 // the deterministic per-reader split the concurrent checksum folds over.
+// runConcurrentWrite runs a concurrent_write bench (spec/design/benchmarks.md §8.1.1): the param
+// stream is split into `writers` contiguous blocks and each block commits on its own writer and
+// goroutine, one statement per commit. total_ns is the wall clock of the measured phase, so
+// ns_per_op is throughput latency; the percentiles are per-commit latencies as each writer saw
+// them. The checksum is the post-run row count, as for every write kind.
+func runConcurrentWrite(cfg Config, b *Bench, eng Engine, we ConcurrentWriteEngine, res Result) (Result, error) {
+	res.Readers = b.Writers
+	sql := b.SQLFor(cfg.Engine)
+	count := "SELECT count(*) FROM " + writeTable(b.SQL)
+	before, err := eng.QueryInt(count)
+	if err != nil {
+		return res, err
+	}
+
+	stream := NewParamStream(b)
+	warm := make([][]any, b.Warmup)
+	for i := range warm {
+		warm[i] = stream.Next()
+	}
+	meas := make([][]any, b.Iterations)
+	for i := range meas {
+		meas[i] = stream.Next()
+	}
+
+	pool, err := we.NewWriterPool(b.Writers, b.CommitDurability == "local")
+	if err != nil {
+		return res, err
+	}
+	defer pool.Close()
+
+	// pass runs every writer's block concurrently; elapsed is nil during warmup.
+	pass := func(blocks [][][]any, elapsed [][]int64) error {
+		errs := make([]error, b.Writers)
+		var wg sync.WaitGroup
+		for w := 0; w < b.Writers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				wr := pool.Writer(w)
+				for _, args := range blocks[w] {
+					t0 := time.Now()
+					if err := wr.Exec(sql, args); err != nil {
+						errs[w] = err
+						return
+					}
+					if elapsed != nil {
+						elapsed[w] = append(elapsed[w], time.Since(t0).Nanoseconds())
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		return errors.Join(errs...)
+	}
+
+	if err := pass(partition(warm, b.Writers), nil); err != nil {
+		return res, fmt.Errorf("warmup: %w", err)
+	}
+	elapsed := make([][]int64, b.Writers)
+	start := time.Now()
+	if err := pass(partition(meas, b.Writers), elapsed); err != nil {
+		return res, err
+	}
+	wall := time.Since(start).Nanoseconds()
+
+	n, err := eng.QueryInt(count)
+	if err != nil {
+		return res, err
+	}
+	if expect := before + int64(b.Warmup+b.Iterations); n != expect {
+		return res, fmt.Errorf("post-run count(*): got %d, want %d", n, expect)
+	}
+	sum := NewChecksum()
+	sum.Int(n)
+	sum.EndRow()
+
+	var all []int64
+	for _, e := range elapsed {
+		all = append(all, e...)
+	}
+	slices.Sort(all)
+	res.TotalNs = wall
+	res.NsPerOp = wall / int64(b.Iterations)
+	res.MinNs = all[0]
+	res.P50Ns = percentile(all, 50)
+	res.P90Ns = percentile(all, 90)
+	res.P99Ns = percentile(all, 99)
+	res.Checksum = sum.Hex()
+	return res, nil
+}
+
 func partition[T any](items []T, n int) [][]T {
 	blocks := make([][]T, n)
 	base, extra := len(items)/n, len(items)%n

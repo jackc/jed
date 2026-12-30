@@ -1,13 +1,13 @@
 import { SpillSet } from "./blocking.ts";
 import { PathProfile } from "./execution_paths.ts";
-import type { ActiveTx, SessionOptions, TxStatus } from "./snapshot.ts";
+import type { ActiveTx, CommitDurability, SessionOptions, TxStatus } from "./snapshot.ts";
 import { LifetimeBudget, Meter, newQueryAccount, type QueryAccount } from "./cost.ts";
 import { newSessionBindings } from "./session_binding.ts";
 import type { Environment } from "./environment.ts";
 import { StmtRng, type TxClock, newTxClock } from "./seam.ts";
 import type { ColType, SequenceDef } from "./catalog.ts";
 import { Privileges } from "./privileges.ts";
-import { Snapshot, txStatusOf } from "./snapshot.ts";
+import { checkCommitDurability, Snapshot, txStatusOf } from "./snapshot.ts";
 import type { ZoneRef } from "./timezone.ts";
 import {
   DEFAULT_MAX_SQL_LENGTH,
@@ -115,6 +115,8 @@ export class SessionState {
   maxSqlLength: number;
   // Cross-process writer-gate deadline in milliseconds; zero waits indefinitely.
   lockTimeoutMs: number;
+  // Whether the session's commits wait for the local durable floor (validated-cow.md §4.2).
+  commitDurability: CommitDurability;
   // The work-memory budget in bytes (spec/design/spill.md §2): the memory a blocking operator holds
   // before it spills. 0 = unlimited; default DEFAULT_WORK_MEM. Never changes what a query observes.
   workMem: number;
@@ -192,6 +194,7 @@ export class SessionState {
     this.lifetime = new LifetimeBudget(opts.lifetimeMaxCost ?? 0n);
     this.maxSqlLength = opts.maxSqlLength ?? DEFAULT_MAX_SQL_LENGTH;
     this.lockTimeoutMs = opts.lockTimeoutMs ?? 0;
+    this.commitDurability = checkCommitDurability(opts.commitDurability ?? "visible");
     // 0 (or unset) ⇒ the default budget, not unlimited — the zero value stays a safe finite budget
     // (unlike maxCost/lifetimeMaxCost, whose default genuinely is 0 ⇒ unlimited). Unbounded/never-spill
     // is reached at runtime via setWorkMem(0). Matches Go/Rust (api.md §2.1).
@@ -243,6 +246,7 @@ export class SessionState {
     frozen.lifetime = source.lifetime;
     frozen.maxSqlLength = source.maxSqlLength;
     frozen.lockTimeoutMs = source.lockTimeoutMs;
+    frozen.commitDurability = source.commitDurability;
     frozen.workMem = source.workMem;
     frozen.environment = source.environment; // the handle's environment (environment.md §3)
     frozen.sessionSeq = source.sessionSeq;

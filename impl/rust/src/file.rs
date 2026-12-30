@@ -382,7 +382,7 @@ impl Engine {
         }
         // Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot
         // alternation*).
-        pager.set_floor_slot((db.committed.txid & 1) as u32);
+        pager.set_created_floor(db.committed.txid);
         let paging = SharedPaging::with_codec(pager, cache_budget(cache_bytes), codec);
         db.committed.set_store_paging(paging.clone());
         // The image's catalog tree (one leaf holding the database entry) is the database's from here

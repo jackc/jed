@@ -1,0 +1,60 @@
+# The host's flush and the reported floor (validated-cow.md §4.2; api.md §2.11; simulation-testing.md
+# §8.2). Main and a file attachment each batch their commits; no timed flush runs, and the tables fit
+# the files' preallocated pages, so only the `flush` steps move a floor. A flush of main leaves the
+# attachment's batch pending (the first power loss takes its table), a flush by name covers the
+# attachment alone, a flush with a write transaction open in the same process covers what
+# was committed before it, and a flush with nothing pending does nothing. Each power loss keeps no
+# pending write, so it loses exactly the commits no flush covered: an engine whose flush reported a
+# floor it had not made durable fails the crash that follows. Hand-written.
+# format: simulation
+# profile: relaxed
+# seed: 4243
+# page_size: 512
+# synchronous: off
+# flush_interval_ms: 0
+# clock: 1700000000000000
+attach a1
+open w1 write
+on w1 CREATE TABLE t (id i64 PRIMARY KEY, v text)
+commit w1
+open w2 write
+on w2 CREATE TABLE a1.u (id i64 PRIMARY KEY, v text)
+commit w2
+open w3 write
+on w3 INSERT INTO t SELECT g, repeat('x', 40) FROM generate_series(1, 30) g
+commit w3
+open w4 write
+on w4 INSERT INTO a1.u SELECT g, repeat('y', 40) FROM generate_series(1, 30) g
+commit w4
+flush
+flush
+crash power survive=0 tear=0
+check
+open r1 read
+on r1 SELECT count(*) FROM t
+open w4b write
+on w4b CREATE TABLE a1.u (id i64 PRIMARY KEY, v text)
+commit w4b
+flush a1
+open w5 write
+on w5 UPDATE t SET v = 'committed before the flush' WHERE id = 3
+commit w5
+open w6 write
+on w6 UPDATE t SET v = 'open across the flush' WHERE id = 4
+flush
+commit w6
+crash power survive=0 tear=0
+check
+open w7 write
+on w7 INSERT INTO a1.u VALUES (100, 'flushed by name')
+commit w7
+open w8 write
+on w8 UPDATE t SET v = 'not flushed' WHERE id = 5
+commit w8
+flush a1
+flush a9
+crash power survive=0 tear=0
+check
+open r2 read
+on r2 SELECT id, v FROM a1.u
+on r2 SELECT v FROM t WHERE id IN (3, 4, 5) ORDER BY id

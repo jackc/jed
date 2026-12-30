@@ -3213,6 +3213,10 @@ export class Engine {
   // flushGate takes a page-service owner's writer gate for the idle flusher, returning its release, or
   // null when the gate is busy; null on every other domain, whose commits the in-commit guard excludes.
   flushGate: (() => (() => void) | null) | null;
+  // floorBase is the local floor this domain reached before its paging was last replaced (compaction,
+  // a rekey, a page-service role change): the floor never moves back (spec/design/validated-cow.md
+  // §4.2; persist.ts domainFloor).
+  floorBase: bigint;
   // commitStagesRows is whether the last commitTx staged any record version into main (memory.md
   // §8.3): a commit that stages none — pure deletes and drops — may exceed max_storage_bytes so a full
   // database can be repaired. Read by Session.publish, which persists main after commitTx.
@@ -3301,6 +3305,7 @@ export class Engine {
     this.serviceBatch = null;
     this.batchDeadline = new BatchDeadline();
     this.flushGate = null;
+    this.floorBase = 0n;
     this.commitStagesRows = false;
   }
 

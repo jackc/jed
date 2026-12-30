@@ -219,6 +219,25 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       case "DATA_VERSION":
         value = database.dataVersion(argument === "" ? "main" : argument).toString();
         break;
+      // Durable acknowledgement (spec/design/api.md §2.11): DURABLE_VERSION [database],
+      // FLUSH [database], and EXEC_LOCAL <sql>, one autocommit statement on a session whose commit
+      // durability is "local".
+      case "DURABLE_VERSION":
+        value = database.durableVersion(argument === "" ? "main" : argument).toString();
+        break;
+      case "FLUSH":
+        database.flush(argument === "" ? "main" : argument);
+        break;
+      case "EXEC_LOCAL": {
+        const statement = sql(argument);
+        const session = database.session({ commitDurability: "local" });
+        try {
+          session.execute(statement);
+        } finally {
+          session.close();
+        }
+        break;
+      }
       case "COMMIT_HOOK":
         database.setCommitHook((e) => {
           events.push(renderEvent(e));

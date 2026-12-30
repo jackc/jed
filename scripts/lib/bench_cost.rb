@@ -22,7 +22,7 @@ module BenchCost
     when "query", "concurrent_read", "cold_open"
       warmup = b.fetch("warmup", 0)
       count = params.empty? ? 1 : [8, b.fetch("check_iterations", b.fetch("iterations"))].min
-    when "transaction", "write_rollback", "write_durable"
+    when "transaction", "write_rollback", "write_durable", "concurrent_write"
       setup << "BEGIN"
       count = b.fetch("batch", 1)
       # A separate observer sees the pre-edit state in this first transaction.

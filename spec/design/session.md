@@ -256,6 +256,7 @@ because they have different conformance contracts**:
 | `lifetime_max_cost` | A — envelope | `0` (unlimited) | per-session cumulative abort (`54P02`) | concurrency-style schedule |
 | `idle_in_transaction_timeout` | A — envelope | `0` (off) | auto-rollback of an idle open txn (`25P03`, §2.2) | ordered schedule *(deferred, §11)* |
 | `lock_timeout_ms` | A — envelope | `0` (no deadline) | writer-gate wait, local or the page-service owner's (`55P03`, locking.md §7.1) | real-process coordination suite |
+| `commit_durability` | A — envelope | `visible` | whether the session's commits wait for the local durable floor (`visible`, `local`; validated-cow.md §4.2); results never depend on it | per-core host tests, simulation `flush` step |
 | `work_mem` | A — envelope | 256 MiB | *when* an operator spills (never results) | invariant (spill.md §6) |
 | `max_scalar_bytes` | A — envelope | 64 MiB | cumulative scalar allocation per statement (`54P04`) | `# max_scalar_bytes:` |
 | `max_query_memory_bytes` | A — envelope | `0` (unlimited) | live row-buffer and operator-state memory per statement (`54P05`, memory.md) | `# max_query_memory_bytes:` |
@@ -694,6 +695,7 @@ Extends the [api.md §6](api.md) table; same shape across cores, idiomatic spell
 | run a script | `session.execute_script(sql) -> Result<ScriptSummary>` | `session.ExecuteScript(ctx, sql) (ScriptSummary, error)` | `session.executeScript(sql): ScriptSummary` |
 | set lifetime budget | `session.set_lifetime_max_cost(n)` | `session.SetLifetimeMaxCost(n)` | `session.setLifetimeMaxCost(n)` |
 | set writer-lock timeout | `session.set_lock_timeout_ms(n)` | `session.SetLockTimeout(n)` | `session.setLockTimeoutMs(n)` |
+| set commit durability | `session.set_commit_durability(d)` | `session.SetCommitDurability(d)` | `session.commitDurability = d` |
 | cumulative cost gauge | `session.lifetime_cost() -> i64` | `session.LifetimeCost() int64` | `session.lifetimeCost: number` |
 | default privileges | `SessionOptions { default_privileges }` | `SessionOptions{ DefaultPrivileges }` | `{ defaultPrivileges }` |
 | grant / revoke | `session.grant(privs, on)` / `session.revoke(privs, on)` | `session.Grant` / `session.Revoke` | `session.grant` / `session.revoke` |
@@ -712,6 +714,9 @@ and its session-level *authorization* role is superseded by the privilege model 
 `lock_timeout_ms` is an additive host-only Bucket-A setting from [locking.md](locking.md) §7.1: it
 controls only how long a writer waits for the writer gate (the local one, or the page-service owner's
 for a page client) and uses monotonic host time.
+`commit_durability` is host-only in the same way: untrusted SQL must not choose how durable a
+host's data is, so no SQL statement reads or sets it (PostgreSQL lets a transaction
+`SET LOCAL synchronous_commit`; a deliberate divergence, CLAUDE.md §1).
 
 ## 9. Determinism & the conformance contract
 

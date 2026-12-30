@@ -134,6 +134,120 @@ test("backup writes both forms while the database stays open", async () => {
   }
 });
 
+// The durable floor on the async API (api.md §2.9, §2.11): dataVersion, durableVersion, waitDurable,
+// flush and the commitDurability session setting reach the same engine calls as the synchronous API, whose contract
+// batched_durability.test.ts covers.
+test("the durable floor crosses the worker boundary", async () => {
+  const path = join(scratch, "floor.jed");
+  const db = await createDatabase(path, {
+    pageSize: PAGE,
+    skipFsync: true,
+    synchronous: "off",
+    flushIntervalMs: 0,
+    locking: "none",
+  });
+  try {
+    assert.equal(await db.dataVersion("main"), 1n);
+    assert.equal(await db.durableVersion("main"), 1n);
+    await db.execute("CREATE TABLE t (id i64 PRIMARY KEY, note text)");
+    await db.execute("INSERT INTO t VALUES (1, 'a')");
+    const committed = await db.dataVersion("main");
+    assert.equal(committed, 3n);
+    assert.equal(await db.durableVersion("main"), 1n);
+    assert.equal(await db.waitDurable("main", committed), true);
+    assert.equal(await db.durableVersion("main"), committed);
+    await assert.rejects(db.waitDurable("main", committed + 1n), sqlstate("22023"));
+
+    await db.execute("INSERT INTO t VALUES (2, 'b')");
+    assert.equal(await db.durableVersion("main"), 3n);
+    await db.flush("main");
+    assert.equal(await db.durableVersion("main"), 4n);
+
+    // A local session's commits return durable; the setting can change between commits.
+    const session = await db.session({ commitDurability: "local" });
+    try {
+      await session.execute("INSERT INTO t VALUES (3, 'c')");
+      assert.equal(await db.durableVersion("main"), 5n);
+      const tx = await session.begin();
+      await tx.execute("INSERT INTO t VALUES (4, 'd')");
+      assert.equal(await db.durableVersion("main"), 5n);
+      await tx.commit();
+      assert.equal(await db.durableVersion("main"), 6n);
+      await session.configure({ commitDurability: "visible" });
+      await session.execute("INSERT INTO t VALUES (5, 'e')");
+      assert.equal(await db.durableVersion("main"), 6n);
+      await session.configure({ commitDurability: "local" });
+      await session.execute("INSERT INTO t VALUES (6, 'f')");
+      assert.equal(await db.durableVersion("main"), 8n);
+      assert.equal(await db.dataVersion("main"), 8n);
+      await assert.rejects(
+        session.configure({ commitDurability: "eventually" as "local" }),
+        sqlstate("22023"),
+      );
+    } finally {
+      await session.close();
+    }
+    await assert.rejects(
+      db.session({ commitDurability: "eventually" as "local" }),
+      sqlstate("22023"),
+    );
+
+    await assert.rejects(db.durableVersion("temp"), sqlstate("42704"));
+    await assert.rejects(db.dataVersion("temp"), sqlstate("42704"));
+    await assert.rejects(
+      db.dataVersion(7 as unknown as string),
+      (error: unknown) => error instanceof TransportError && error.code === "PROTOCOL",
+    );
+    await assert.rejects(db.flush("nope"), sqlstate("42704"));
+    await assert.rejects(
+      db.durableVersion(7 as unknown as string),
+      (error: unknown) => error instanceof TransportError && error.code === "PROTOCOL",
+    );
+    await assert.rejects(
+      db.waitDurable("main", 7 as unknown as bigint),
+      (error: unknown) => error instanceof TransportError && error.code === "PROTOCOL",
+    );
+    assert.equal(await count(db), 6n);
+  } finally {
+    await db.close();
+  }
+
+  // An opened handle's floor is unknown until its first barrier, which a flush runs.
+  const reopened = await openDatabase(path, {
+    skipFsync: true,
+    synchronous: "off",
+    locking: "none",
+  });
+  try {
+    assert.equal(await reopened.durableVersion("main"), 0n);
+    await reopened.flush("main");
+    assert.equal(await reopened.durableVersion("main"), 8n);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("an in-memory database is durable at its committed txid", async () => {
+  const db = await createMemoryDatabase();
+  try {
+    const session = await db.session({ commitDurability: "local" });
+    try {
+      await session.execute("CREATE TABLE t (id i64 PRIMARY KEY, note text)");
+      await session.execute("INSERT INTO t VALUES (1, 'a')");
+    } finally {
+      await session.close();
+    }
+    const floor = await db.durableVersion("main");
+    assert.equal(floor, await db.dataVersion("main"));
+    assert.equal(await db.waitDurable("main", floor), true);
+    await assert.rejects(db.waitDurable("main", floor + 1n), sqlstate("22023"));
+    await db.flush("main");
+    assert.equal(await db.durableVersion("main"), floor);
+  } finally {
+    await db.close();
+  }
+});
+
 test("an in-memory database has only the compacted backup", async () => {
   const db = await createMemoryDatabase();
   try {
@@ -277,6 +391,11 @@ test("a read-only handle refuses maintenance", async () => {
     await assert.rejects(ro.compact("main"), sqlstate("25006"));
     await assert.rejects(ro.changeCredential("main", KEY), sqlstate("25006"));
     await assert.rejects(ro.rekey("main", null), sqlstate("25006"));
+    // It runs no barrier either: its floor stays unknown, and a wait above it fails at once.
+    await ro.flush("main");
+    assert.equal(await ro.durableVersion("main"), 0n);
+    assert.equal(await ro.waitDurable("main", 0n), true);
+    await assert.rejects(ro.waitDurable("main", await ro.dataVersion("main")), sqlstate("25006"));
   } finally {
     await ro.close();
   }

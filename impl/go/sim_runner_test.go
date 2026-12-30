@@ -102,7 +102,7 @@ func simTracePaths(in string) ([]string, error) {
 type simStep struct {
 	line   int
 	kind   string
-	pid    int // open (the session's process), spawn, exit, kill
+	pid    int // open (the session's process), spawn, exit, kill; backup and flush (-1: the lowest running)
 	sid    string
 	mode   string
 	sql    string
@@ -237,6 +237,23 @@ func simParse(text string) (simTrace, error) {
 					return tr, fmt.Errorf("line %d: %v", n+1, err)
 				}
 				st.pid = pid
+			}
+		case "flush":
+			// flush [<db>] [p<N>]: a last field of the form p<N> names the process.
+			rest := fields[1:]
+			st.pid = -1 // no p<N>: the lowest running process
+			if len(rest) > 0 {
+				if pid, err := simPid(rest[len(rest)-1]); err == nil {
+					st.pid = pid
+					rest = rest[:len(rest)-1]
+				}
+			}
+			if len(rest) > 1 || (len(rest) == 1 && rest[0] == "temp") {
+				return tr, fmt.Errorf("line %d: flush [<database>] [p<N>]", n+1)
+			}
+			st.sid = "main"
+			if len(rest) == 1 {
+				st.sid = rest[0]
 			}
 		case "revoke":
 			// revoke: now; revoke commit: inside the next page client's commit, after its plan.
@@ -539,6 +556,9 @@ type simRunner struct {
 	diagnostics    map[string]string // artifact name → contents, written on a violation
 	imagePrefix    string            // when set, each recovery's image is written to <prefix>.step<N>[.<db>].img
 	backups        int               // backup steps run, naming each destination
+	// reported is the local floor each process last reported for each database it has open
+	// (checkReportedFloors).
+	reported map[simFloorKey]uint64
 
 	// Encryption at rest (slices S12–S13, spec/fileformat/encrypted.md): an encrypted trace creates main
 	// and every attachment encrypted, seals every process's scratch files, and gives each process its
@@ -548,6 +568,12 @@ type simRunner struct {
 	// backupsOK are main's successful backups in order, the ones a restore may copy back (S13).
 	backupsOK []simBackup
 	stepIndex int // the step running, for reopenStale's transcript line
+}
+
+// simFloorKey names one process's handle on one database.
+type simFloorKey struct {
+	pid  int
+	name string
 }
 
 // simBackup is a successful backup of main (S13): its file, the version and contents a new process
@@ -741,6 +767,7 @@ func newSimRunner(tr simTrace) *simRunner {
 		net:             newSimNet(),
 		procs:           map[int]*simProc{},
 		dbs:             map[string]*simDB{},
+		reported:        map[simFloorKey]uint64{},
 		violationStep:   -1,
 	}
 	r.random = NewSeededRandom(0)
@@ -839,6 +866,8 @@ func (r *simRunner) open() error {
 // page service in a service trace (owner or page client of the file, README.md §6.6), uncoordinated
 // otherwise.
 func (r *simRunner) attach(name string) error {
+	// A new attachment handle knows no floor until its first barrier.
+	delete(r.reported, simFloorKey{pid: r.cur, name: name})
 	locking := LockingNone
 	if r.service {
 		locking = LockingAuto
@@ -850,6 +879,12 @@ func (r *simRunner) attach(name string) error {
 // openProc starts process pid. A service trace elects it through the simulated lock host and
 // network, exactly as Open does through the OS host.
 func (r *simRunner) openProc(pid int) error {
+	// A new handle knows no floor until its first barrier.
+	for key := range r.reported {
+		if key.pid == pid {
+			delete(r.reported, key)
+		}
+	}
 	var db *Database
 	var err error
 	env := r.newEnv(pid)
@@ -1256,8 +1291,8 @@ func (r *simRunner) step(i int) (cont bool) {
 				r.emit(`{"i":%d,"op":"open","sid":%q,"skip":true}`, i, st.sid)
 				return true
 			}
-			if st.kind == "backup" {
-				r.emit(`{"i":%d,"op":"backup","pid":%d,"skip":true}`, i, st.pid)
+			if st.kind == "backup" || st.kind == "flush" {
+				r.emit(`{"i":%d,"op":%q,"pid":%d,"skip":true}`, i, st.kind, st.pid)
 				return true
 			}
 			if len(r.procs) == 0 {
@@ -1295,6 +1330,8 @@ func (r *simRunner) step(i int) (cont bool) {
 		r.stepChangeKey(i, st.sid, simTargetKey(st.mode))
 	case "backup":
 		r.stepBackup(i, st)
+	case "flush":
+		r.stepFlush(i, st.sid)
 	case "attach":
 		r.stepAttach(i, st.sid)
 	case "reopen":
@@ -1366,7 +1403,7 @@ func (r *simRunner) step(i int) (cont bool) {
 	}
 	if armed == nil {
 		r.clearKeyChanges()
-		return true
+		return r.checkReportedFloors(i)
 	}
 	if armed.kind == simDisconnect {
 		r.clearKeyChanges()
@@ -2407,6 +2444,100 @@ func (r *simRunner) stepCompact(i int, name string, rekey bool, target int) {
 	r.observeGrowth(d)
 }
 
+// stepFlush is `flush [<db>] [p<N>]`: the host's Flush(database), a waiter flush (validated-cow.md
+// §4.2). Skipped while a session of another process holds a write transaction: that may be a relaxed
+// page client planning against the batch, which a threaded core's flush would wait for. A page client's
+// own flush is 0A000, recorded like any outcome.
+func (r *simRunner) stepFlush(i int, name string) {
+	dbField := ""
+	if name != "main" {
+		dbField = fmt.Sprintf(`,"db":%q`, name)
+	}
+	foreignWriter := false
+	for _, ss := range r.sessions {
+		if ss.write && ss.pid != r.cur {
+			foreignWriter = true
+		}
+	}
+	d := r.dbs[name]
+	if d == nil || r.dbVersion(d) == 0 || foreignWriter {
+		r.emit(`{"i":%d,"op":"flush"%s,"skip":true}`, i, dbField)
+		return
+	}
+	if err := r.db.Flush(context.Background(), name); err != nil {
+		code := simCode(err)
+		if strings.HasPrefix(code, "non-engine") {
+			r.fail(i, "%s", code)
+			return
+		}
+		r.emit(`{"i":%d,"op":"flush"%s,"error":%q}`, i, dbField, code)
+		if code == "XX001" {
+			r.fail(i, "corruption: flush reported XX001: %v", err)
+		}
+		return
+	}
+	committed := r.dbVersion(d)
+	floor, _ := r.db.DurableVersion(name)
+	r.emit(`{"i":%d,"op":"flush"%s,"floor":%d}`, i, dbField, floor)
+	if floor < committed {
+		r.fail(i, "durability: after a flush of %s the engine reports version %d durable, but it has published version %d", name, floor, committed)
+	}
+}
+
+// checkReportedFloors is the reported-floor oracle (simulation-testing.md §8.2): no process reports a
+// floor above what is published, a meta the disk still holds pending, or a floor lower than it reported
+// before; and the runner's floor rises to each claim, so the crash oracle tests it.
+func (r *simRunner) checkReportedFloors(i int) bool {
+	type handle struct {
+		pid int
+		db  *Database
+	}
+	var handles []handle
+	if r.service {
+		for _, pid := range r.livePids() {
+			handles = append(handles, handle{pid: pid, db: r.procs[pid].db})
+		}
+	} else if r.db != nil {
+		handles = append(handles, handle{pid: 0, db: r.db})
+	}
+	for _, h := range handles {
+		for _, d := range r.order() {
+			key := simFloorKey{pid: h.pid, name: d.name}
+			// A page client cannot see the floor (0A000); a database may not be attached here.
+			floor, err := h.db.DurableVersion(d.name)
+			if err != nil {
+				delete(r.reported, key)
+				continue
+			}
+			// A floor above what the process has published is a claim about nothing. One at the
+			// published version says the newest meta is durable, which the disk can confirm.
+			version, known := d.version, d.floor
+			if floor > version {
+				r.fail(i, "durability: p%d reports version %d of %s durable, but only version %d is published", h.pid, floor, d.name, version)
+				return false
+			}
+			if floor == version && floor > known {
+				if f := r.fs.files[d.file]; f != nil && !r.fs.dead && f.metaPending() {
+					r.fail(i, "durability: p%d reports version %d of %s durable, but no barrier covered its meta", h.pid, floor, d.name)
+					return false
+				}
+			}
+			// The runner's own floor is what barriers alone prove, so it may trail the engine's. Hold
+			// the engine to its claim: a crash that recovers below it is then a durability violation
+			// (§8.2).
+			if floor > known {
+				d.floor = floor
+			}
+			if before, ok := r.reported[key]; ok && floor < before {
+				r.fail(i, "durability: p%d's reported floor of %s moved back from %d to %d", h.pid, d.name, before, floor)
+				return false
+			}
+			r.reported[key] = floor
+		}
+	}
+	return true
+}
+
 // stepChangeKey is `change_key <n> [<db>]` (S12–S13, encrypted.md §5): the credential of main or a
 // file attachment changes to simulation key n. Only the key block is written, so no version or content
 // moves. A plaintext database refuses it (28P03).
@@ -3257,7 +3388,7 @@ func (r *simRunner) stepPid(st simStep) (int, bool) {
 	switch st.kind {
 	case "open", "spawn", "exit", "kill":
 		return st.pid, true
-	case "backup":
+	case "backup", "flush":
 		if st.pid >= 0 {
 			return st.pid, true
 		}

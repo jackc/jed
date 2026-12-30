@@ -1484,6 +1484,7 @@ export type { TimeZoneInfo } from "./timezone.ts";
 // stays exported from executor.ts for the core's own use + the test-facing tooling.ts re-export.
 export { SessionKey, type SessionBinding } from "./session_binding.ts";
 export type { CollationInfo, SessionOptions, TxStatus } from "./executor.ts";
+export type { CommitDurability } from "./snapshot.ts";
 export { intValue, nullValue, render } from "./value.ts";
 export type { ThreeValued, Value } from "./value.ts";
 export { EngineError, sqlStateCode } from "./errors.ts";

@@ -6,7 +6,11 @@ import type { Value } from "../value.ts";
 import { hostOutput } from "../host_type.ts";
 import type { JsonNode } from "../json.ts";
 import { toValue, valueToJs, type JsParam, type Row, type RunResult } from "../ergonomic.ts";
-import type { SessionOptions as CoreSessionOptions, TxStatus } from "../snapshot.ts";
+import type {
+  CommitDurability,
+  SessionOptions as CoreSessionOptions,
+  TxStatus,
+} from "../snapshot.ts";
 import type { Argon2Params, Credential } from "../crypto.ts";
 import type { ScriptSummary } from "../split.ts";
 import type { IntegrityCheckOptions, IntegrityReport } from "../integrity.ts";
@@ -40,6 +44,8 @@ export type SessionSettings = {
   maxQueryMemoryBytes?: bigint;
   workMem?: number;
   timeZone?: string;
+  /** Whether the session's commits wait until they are durable (spec/design/api.md §2.11). */
+  commitDurability?: CommitDurability;
 };
 
 let workerCount = 0;
@@ -1103,6 +1109,45 @@ export class AsyncDatabase extends AsyncHandle {
    */
   async backup(destination: string, form: BackupForm): Promise<void> {
     await this.call("backup", { destination, form });
+  }
+  /**
+   * The `txid` of the newest commit to database `name` (`"main"` or an attachment, matched exactly)
+   * this handle can see now, after bringing it up to date with other processes as a read begin does
+   * (spec/design/api.md §2.9). Equal values mean nothing committed to it in between. `42704` for
+   * `temp` or an unknown name.
+   */
+  async dataVersion(name: string): Promise<bigint> {
+    return (await this.call("dataVersion", { name })) as bigint;
+  }
+  /**
+   * The `txid` of the newest commit to database `name` (`"main"` or an attachment, matched exactly)
+   * known durable in its own file (spec/design/api.md §2.11). Under `synchronous: "off"` it trails
+   * the newest commit until a flush, and after an open it is `0n` until this handle's first barrier.
+   * An in-memory database reports its committed `txid`. `42704` for `temp` or an unknown name,
+   * `0A000` for a database reached as a page client.
+   */
+  async durableVersion(name: string): Promise<bigint> {
+    return (await this.call("durableVersion", { name })) as bigint;
+  }
+  /**
+   * Bring `durableVersion(name)` to `txid`, running the flush that gets it there, and resolve whether
+   * it was reached (spec/design/api.md §2.11). It never waits for another process: on a page-service
+   * owner whose writer gate a page client holds it resolves `false` (not yet), and the host tries
+   * again. A read-only handle runs no barrier, so a `txid` above its floor is `25006`. `22023` for a
+   * `txid` above the database's committed `txid`; `58030` when the flush fails, after which the
+   * database must be reopened.
+   */
+  async waitDurable(name: string, txid: bigint): Promise<boolean> {
+    return (await this.call("waitDurable", { name, txid })) as boolean;
+  }
+  /**
+   * Make every commit to database `name` durable now (spec/design/api.md §2.11): an explicit flush
+   * point for a `synchronous: "off"` handle. A no-op with nothing pending, in memory and on a
+   * read-only handle. `55P03` on a page-service owner whose writer gate a page client holds; `58030`
+   * when the flush fails, after which the database must be reopened.
+   */
+  async flush(name: string): Promise<void> {
+    await this.call("flush", { name });
   }
   /**
    * Export database `name` (`"main"` or an attachment, matched exactly) as bytes (spec/design/api.md

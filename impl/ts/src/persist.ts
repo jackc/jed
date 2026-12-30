@@ -16,7 +16,7 @@ import {
 } from "./commit_manifest.ts";
 import { capFirstBody } from "./cap.ts";
 import { unselectedKeyPage } from "./crypto.ts";
-import { engineError } from "./errors.ts";
+import { EngineError, engineError } from "./errors.ts";
 import { runSync, type Steps } from "./execution.ts";
 import type { FileHost } from "./filehost.ts";
 import {
@@ -42,7 +42,7 @@ import {
   type MemReclaim,
   mergeSorted,
 } from "./incr_reclaim.ts";
-import { cacheBudget } from "./paging.ts";
+import { cacheBudget, type SharedPaging } from "./paging.ts";
 import {
   capacity as remapCapacity,
   deferOn as remapDeferOn,
@@ -737,10 +737,60 @@ function* capFlushSteps(db: Engine): Steps<void> {
   try {
     yield* paging.flushPendingSteps();
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    paging.revoke(
-      engineError("io_error", "a deferred durability flush failed; reopen the database: " + msg),
-    );
+    revokeAfterFlush(paging, e);
+  }
+}
+
+// revokeAfterFlush revokes paging after its deferred barrier failed with e (validated-cow.md §4).
+function revokeAfterFlush(paging: SharedPaging, e: unknown): void {
+  const msg = e instanceof Error ? e.message : String(e);
+  paging.revoke(
+    engineError("io_error", "a deferred durability flush failed; reopen the database: " + msg),
+  );
+}
+
+// domainFloor is the local floor of file domain db (validated-cow.md §4.2): the txid of its newest
+// generation known durable. Meaningless for an in-memory domain and for a page client's storage, whose
+// pager records every commit as durable; the caller handles both.
+export function domainFloor(db: Engine): bigint {
+  const floor = db.paging?.localFloor() ?? 0n;
+  return floor > db.floorBase ? floor : db.floorBase;
+}
+
+// carriedFloor is the floor base of the storage that replaces db's (compaction, a rekey, a
+// page-service role change): the new image is adopted as an opened one is, so its own floor starts
+// over, and the floor never moves back (validated-cow.md §4.2). A page client's storage carries only
+// the base it was given.
+export function carriedFloor(db: Engine): bigint {
+  if (db.persistHook === null || db.paging === null || db.paging.trustsMeta()) return db.floorBase;
+  return domainFloor(db);
+}
+
+// waiterFlushSteps is a waiter flush of file domain db (validated-cow.md §4.2): the stabilizing barrier
+// of an adopted generation, then a flush of the pending batch, which shortens the file like the cap
+// flush, then a barrier of its own when the handle has run none since its open; afterwards the adopted
+// generation is the floor. A failed barrier revokes the storage, as a failed cap flush does, and is the
+// waiter's 58030. The caller excludes the domain's commits: on a page-service owner it holds the writer
+// gate.
+export function* waiterFlushSteps(db: Engine): Steps<void> {
+  const paging = db.paging;
+  if (paging === null) throw engineError("io_error", "database storage is closed");
+  // The floor is a claim about the file a reader of this name opens, so its directory entry must be
+  // durable too, as before the first commit.
+  syncDirectoryOnce(db);
+  // A barrier may await, so the idle flusher is held off as it is from a commit (§4.1 rule 5).
+  const deadline = timedFile(db) ? db.batchDeadline : null;
+  deadline?.enter();
+  try {
+    yield* paging.flushToFloorSteps();
+    // The flush ended the batch and its deadline (validated-cow.md §4.1).
+    deadline?.clear();
+  } catch (e) {
+    revokeAfterFlush(paging, e);
+    if (e instanceof EngineError) throw e;
+    throw engineError("io_error", e instanceof Error ? e.message : String(e));
+  } finally {
+    deadline?.leave();
   }
 }
 

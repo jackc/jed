@@ -48,6 +48,20 @@ const cases: Record<string, Example> = {
     database: "tracker.jed",
     seed: true,
   },
+  "durable-commits": {
+    output: [
+      "after a local commit, durable: true",
+      "after a default commit, durable: false",
+      "after waiting, durable: true",
+    ],
+    database: "tracker.jed",
+    seed: true,
+    query: "SELECT id, priority FROM issues WHERE id IN (3, 4) ORDER BY id",
+    rows: [
+      { id: 3n, priority: 1n },
+      { id: 4n, priority: 2n },
+    ],
+  },
   queries: {
     output: [
       "Insert issues",

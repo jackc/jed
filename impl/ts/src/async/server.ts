@@ -6,6 +6,7 @@ import { COOPERATE, runAsync, shouldCooperate, type Steps } from "../execution.t
 import { EngineError, engineError } from "../errors.ts";
 import { type Argon2Params, type Credential, DEFAULT_ARGON2_PARAMS } from "../crypto.ts";
 import type { SessionOptions } from "../executor.ts";
+import type { CommitDurability } from "../snapshot.ts";
 import type { IntegrityCheckOptions } from "../integrity.ts";
 import { PrivilegeSet } from "../privileges.ts";
 import type { BackupForm, Database, Session } from "../shared.ts";
@@ -501,6 +502,21 @@ export class RuntimeServer {
       db.backup(destination, form as BackupForm);
       return null;
     }
+    if (op === "dataVersion" || op === "durableVersion" || op === "waitDurable" || op === "flush") {
+      if (sessionId !== 0 || job.request.transaction !== undefined)
+        throw new TransportError("PROTOCOL", "durability controls belong to the database handle");
+      const name = args.name;
+      if (typeof name !== "string") throw new TransportError("PROTOCOL", "a database name is text");
+      if (op === "dataVersion") return db.dataVersion(name);
+      if (op === "durableVersion") return db.durableVersion(name);
+      if (op === "flush") {
+        yield* db.flushSteps(name);
+        return null;
+      }
+      if (typeof args.txid !== "bigint")
+        throw new TransportError("PROTOCOL", "a transaction ID must be a bigint");
+      return yield* db.waitDurableSteps(name, args.txid);
+    }
     if (op === "serialize") {
       if (sessionId !== 0)
         throw new TransportError("PROTOCOL", "database maintenance belongs to the database handle");
@@ -770,6 +786,8 @@ export class RuntimeServer {
     if (args.workMem !== undefined) session.setWorkMem(args.workMem as number);
     if (args.timeZone !== undefined) session.setTimeZone(args.timeZone as string);
     if (args.lockTimeoutMs !== undefined) session.lockTimeoutMs = args.lockTimeoutMs as number;
+    if (args.commitDurability !== undefined)
+      session.commitDurability = args.commitDurability as CommitDurability;
   }
 
   private closeCursor(id: number): void {

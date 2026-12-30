@@ -18,6 +18,14 @@
 # exposes these functions. Embedded hosts configure typed session bindings and
 # choose which functions to expose. The suite is excluded from oracle replay.
 
+# Commit durability (validated-cow.md §4.2; session.md §3). Two divergences that no
+# corpus record can reach, so they have no entry and are recorded here. A commit
+# whose session runs commit_durability = local is visible to other sessions before
+# it is durable; PostgreSQL shows a transaction only after its WAL flush. And no
+# SQL statement reads or sets the level; PostgreSQL has SET synchronous_commit.
+# The level is a host setting because untrusted SQL must not choose how durable a
+# host's data is.
+
 [[override]]
 file = "types/typmod_typed_literal.test"
 sql = "SELECT numeric(10,2,3) '1.25'"

@@ -79,6 +79,9 @@ pub(crate) struct Pager {
     /// Batched durability (validated-cow.md §4): the meta slot holding the newest durable meta;
     /// every commit writes the other one.
     floor_slot: u32,
+    /// The local floor (validated-cow.md §4.2): the `txid` of the newest generation this pager
+    /// knows durable. `0` until a generation is adopted that needs no stabilization. It only grows.
+    floor_txid: u64,
     /// The CRC-64 digest of every body page (never a meta or manifest page) written by a commit
     /// after the floor, by page id — what a pending commit's manifest lists besides its own pages.
     /// Empty under synchronous = on.
@@ -170,6 +173,7 @@ impl Pager {
             poisoned: false,
             trust_meta: false,
             floor_slot: 0,
+            floor_txid: 0,
             pending: BTreeMap::new(),
             shrink_pending: false,
             shrink_pages: 0,
@@ -261,6 +265,9 @@ impl Pager {
             self.needs_stabilize = descriptor && self.acknowledged != generation;
             self.floor_slot = floor_slot;
             self.pending.clear();
+            // Not the floor yet (validated-cow.md §4.2): this handle has run no barrier over the
+            // generation, and cannot tell whether its writer did, nor whether a compacted or
+            // created image's directory entry is durable.
         }
     }
 
@@ -285,12 +292,30 @@ impl Pager {
     pub(crate) fn begin_commit(&mut self) -> Result<()> {
         self.check_commit()?;
         self.commit_in_progress = true;
+        self.stabilize()
+    }
+
+    /// Run the stabilizing barrier of an adopted generation, if it still awaits one
+    /// (validated-cow.md §3): the generation is then the floor.
+    pub(crate) fn stabilize(&mut self) -> Result<()> {
         if self.needs_stabilize {
             self.sync()?;
             self.needs_stabilize = false;
             self.acknowledged = self.adopted;
+            if let Some((txid, _)) = self.adopted {
+                self.raise_floor(txid);
+            }
         }
         Ok(())
+    }
+
+    /// The local floor (validated-cow.md §4.2).
+    pub(crate) fn floor_txid(&self) -> u64 {
+        self.floor_txid
+    }
+
+    fn raise_floor(&mut self, txid: u64) {
+        self.floor_txid = self.floor_txid.max(txid);
     }
 
     /// End a commit whose meta was never written: the pages it wrote are unreachable orphans of the
@@ -335,6 +360,9 @@ impl Pager {
         if durable {
             self.floor_slot = slot;
             self.pending.clear();
+            if let Some((txid, _)) = generation {
+                self.raise_floor(txid);
+            }
             return;
         }
         for &(id, digest) in dirty {
@@ -348,10 +376,12 @@ impl Pager {
         self.floor_slot ^ 1
     }
 
-    /// Set the floor slot directly: `create`'s bootstrap image carries the same txid in both slots,
-    /// so the floor is `txid & 1` (format.md, *Slot alternation*).
-    pub(crate) fn set_floor_slot(&mut self, slot: u32) {
-        self.floor_slot = slot;
+    /// Set the floor directly: `create`'s bootstrap image carries `txid` in both slots, so the floor
+    /// slot is `txid & 1` (format.md, *Slot alternation*), and `create` made the image durable
+    /// before returning, so `txid` is the local floor (validated-cow.md §4.2).
+    pub(crate) fn set_created_floor(&mut self, txid: u64) {
+        self.floor_slot = (txid & 1) as u32;
+        self.raise_floor(txid);
     }
 
     /// Whether a relaxed batch is pending a flush.
@@ -374,7 +404,6 @@ impl Pager {
     }
 
     /// Whether a failed write or barrier poisoned this pager.
-    #[cfg(feature = "sim")]
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -398,8 +427,27 @@ impl Pager {
         self.sync()?;
         self.floor_slot ^= 1;
         self.pending.clear();
+        if let Some((txid, _)) = self.acknowledged {
+            self.raise_floor(txid);
+        }
         if shrink {
             self.shrink_after_barrier();
+        }
+        Ok(())
+    }
+
+    /// A waiter flush's barriers (validated-cow.md §4.2): afterwards the adopted generation is the
+    /// floor. Stabilization and the pending set's flush each run their own barrier. A handle that
+    /// has run no barrier since it adopted a generation with nothing pending (an opened image)
+    /// runs one here, because only its own barrier proves that generation durable.
+    pub(crate) fn flush_to_floor(&mut self) -> Result<()> {
+        self.stabilize()?;
+        self.flush_pending(true)?;
+        if let Some((txid, _)) = self.adopted
+            && self.floor_txid < txid
+        {
+            self.sync()?;
+            self.raise_floor(txid);
         }
         Ok(())
     }
