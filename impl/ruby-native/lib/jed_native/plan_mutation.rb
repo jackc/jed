@@ -60,7 +60,8 @@ module JedNative
       target.dup.tap { |settled| settled.access = target_access(target.table, known) }
     end
 
-    # The filter with each source that has run as `= ANY` over its values.
+    # The filter with each source that has run as `= ANY` over its values, which prove nothing of a
+    # partial index's predicate (indexes.md §9.1).
     def with_source_values(node)
       case shape(node).kind
       when :and, :or, :in_list
@@ -72,7 +73,7 @@ module JedNative
         type = 'text' if type == 'unknown'
         type = 'f64' if member_types?(operand, type) && !point_types?(operand, type)
         values = literal("#{type}[]", ArrayValue.new(rows.map(&:first), element_type: type))
-        copy = Expression.new(kind: :quantified, type: 'boolean', args: [node.args.first, values], extra: { op: '=', quantifier: 'any' })
+        copy = Expression.new(kind: :quantified, type: 'boolean', args: [node.args.first, values], extra: { op: '=', quantifier: 'any', source_values: true })
         copy.instance_variable_set(:@native_collation, node.instance_variable_get(:@native_collation))
         copy
       else node

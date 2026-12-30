@@ -236,7 +236,7 @@ module JedNative
     # the array is a constant array, a one-dimensional ARRAY[...], or a $N,
     # at most 100 elements, each NULL, a prover constant or (in ARRAY[...]) $N.
     def any_premise(premise)
-      return nil unless premise.kind == :quantified && premise.extra[:op] == '=' && premise.extra[:quantifier] != 'all' && !premise.extra[:row_value]
+      return nil unless premise.kind == :quantified && premise.extra[:op] == '=' && premise.extra[:quantifier] != 'all' && !premise.extra[:row_value] && !premise.extra[:source_values]
       array = premise.args[1]
       elements = if array.kind == :array
         array.args
