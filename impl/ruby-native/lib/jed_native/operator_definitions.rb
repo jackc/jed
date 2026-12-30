@@ -8,43 +8,54 @@ module JedNative
     end
 
     def create_operator_statement
-      unsupported('operator classes') if at?('class') || at?('family')
+      unsupported('operator classes are not supported') if at?('class') || at?('family')
       name = definition_operator
       expect('(')
       options = {}
-      separated do
-        attribute = identifier
-        unsupported("operator attribute #{attribute}") if %w[join hashes merges].include?(attribute)
-        attribute = 'function' if attribute == 'procedure'
-        syntax('duplicate operator attribute') if options.key?(attribute)
-        expect('=')
-        options[attribute] = case attribute
-                             when 'function', 'restrict' then identifier
-                             when 'leftarg', 'rightarg' then type_name.first
-                             when 'commutator', 'negator' then definition_operator
-                             else syntax('invalid operator attribute')
-                             end
-      end
+      places = {}
+      separated { operator_attribute(options, places) }
       expect(')')
-      raise Error.new('42P13', 'FUNCTION and RIGHTARG are required') unless options['function'] && options['rightarg']
-      restrict = OperatorDefinitions::RESTRICTIONS.index(options.fetch('restrict', 'opaque'))
-      raise Error.new('22023', 'unknown selectivity class') unless restrict
-      { kind: :create_operator, name: name, function: options['function'],
-        args: [options.fetch('leftarg', ''), options['rightarg']], commutator: options.fetch('commutator', ''),
-        negator: options.fetch('negator', ''), restrict: restrict }
+      semantic('0A000', "operator #{name} cannot be overloaded") if options['leftarg'] && OperatorDefinitions::CLOSED.include?(name)
+      semantic('42P13', 'operator function must be specified') unless options['function']
+      unless options['rightarg']
+        semantic('42P13', 'operator right argument type must be specified', detail: 'Postfix operators are not supported.') if options['leftarg']
+        semantic('42P13', 'operator argument types must be specified')
+      end
+      args = placed([options.fetch('leftarg', ''), options['rightarg']], nil, types: places.values_at('leftarg', 'rightarg'))
+      { kind: :create_operator, name: name, function: options['function'], args: args, commutator: options.fetch('commutator', ''),
+        negator: options.fetch('negator', ''), restrict: options['restrict'] }
+    end
+
+    # A repeated attribute takes its last value, as in PostgreSQL.
+    def operator_attribute(options, places)
+      word = definition_attribute
+      word = 'function' if word == 'procedure'
+      valued = accept('=')
+      code, message = if %w[join hashes merges].include?(word) then ['0A000', "CREATE OPERATOR ... #{word.upcase} is not supported"]
+                      elsif !%w[function leftarg rightarg commutator negator restrict].include?(word) then ['42601', "operator attribute \"#{word}\" not recognized"]
+                      end
+      valued ? reject(code, message) : raise(Error.new(code, message)) if code
+      syntax("#{word} requires a parameter") unless valued
+      options[word] = case word
+                      when 'function', 'restrict' then identifier
+                      when 'leftarg', 'rightarg'
+                        type, places[word] = definition_type
+                        type
+                      else definition_operator
+                      end
     end
 
     def drop_operator_statement
-      skip = accept('if')
-      expect('exists') if skip
+      unsupported('operator classes are not supported') if at?('class') || at?('family')
+      skip = if_exists
       targets = separated do
         name = definition_operator
         expect('(')
-        left = accept('none') ? '' : type_name.first
-        expect(',')
-        right = type_name.first
+        left = at?('none') && at?(',', 1) && accept('none') ? ['', nil] : definition_type
+        raise Error.new('42601', 'missing argument', hint: 'Use NONE to denote the missing argument of a unary operator.') unless accept(',')
+        right = definition_type
         expect(')')
-        { name: name, args: [left, right] }
+        { name: name, args: [left, right].map(&:first) }
       end
       cascade = accept('cascade')
       accept('restrict') unless cascade
@@ -62,6 +73,8 @@ module JedNative
 
   module OperatorDefinitions
     RESTRICTIONS = %w[opaque match matching].freeze
+    # Comparisons and pattern matches, whose meaning comes from the types (builtin-registration.md D8).
+    CLOSED = %w[= <> != < > <= >= ~ ~* !~ !~* ~~ ~~* !~~ !~~*].freeze
 
     def operator_definitions
       (@stored_definitions || []).select { |d| d[:group] == FileFormat::CAT_OPERATOR }
@@ -104,7 +117,6 @@ module JedNative
         env = env.register_prefix_operator(name, defn[:function], right)
         fn = env.host.prefix_operators_for(name).last
       else
-        raise Error.new('0A000', 'closed pattern operator') if %w[~ ~~].include?(name)
         raise Error.new('42723', 'built-in operator already exists') if builtin_operator_signature?(name, defn[:args])
         links = {}
         %i[commutator negator].each do |fact|
@@ -138,45 +150,15 @@ module JedNative
       end
     end
 
-    def drop_bound_operators(targets, cascade)
-      return if targets.empty?
-      used = lambda do |deps|
-        (deps || []).any? do |dep|
-          targets.any? do |d|
-            d[:function] == dep[:name] && d[:args].reject(&:empty?) == dep[:arg_types] && dep.fetch(:roles, []).include?(d[:name])
-          end
-        end
-      end
-      tables = @tables.values.any? do |t|
-        (t[:constraints] + t[:indexes]).any? { |obj| used.call(obj[:host_deps]) } ||
-          t[:columns].any? { |column| used.call(column[:generated_deps]) }
-      end
-      raise Error.new(cascade ? '0A000' : '2BP01', 'stored expression depends on operator') if tables
-      views = targets.flat_map { |d| function_view_dependencies(d) }.uniq
-      if views.any?
-        raise Error.new('2BP01', 'view depends on operator') unless cascade
-        cascade_definition_views(views)
-      end
-      @stored_definitions = (@stored_definitions - targets).map do |d|
-        next d unless d[:group] == FileFormat::CAT_OPERATOR
-        cleared = {}
-        %i[commutator negator].each do |fact|
-          args = fact == :commutator ? d[:args].reverse : d[:args]
-          cleared[fact] = '' if targets.any? { |t| t[:name] == d[fact] && t[:args] == args }
-        end
-        cleared.empty? ? d : FileFormat.new.operator_entry(d.merge(cleared))
-      end
-    end
-
     def change_operator(stmt)
       if stmt[:kind] == :create_operator
-        stmt[:args].reject(&:empty?).each do |type|
-          base = type.delete_suffix('[]')
-          next if @tables.key?(base) || TypeDirectory.preloaded?(base) || host_registry.type?(base) || @types.key?(base) || enum_type(base) || domain_type(base) || Types::RANGES.key?(base)
-          raise Error.new('0A000', 'polymorphic operator type') if base.start_with?('any')
-          raise Error.new('42704', "unknown type #{base}")
+        stmt[:args].each_with_index do |type, i|
+          check_concrete_type(type, SourcePosition.part(stmt[:args], :types)&.[](i), 'an operator') unless type.empty?
         end
+        restrict = RESTRICTIONS.index(stmt[:restrict] || 'opaque')
+        stmt = stmt.merge(restrict: restrict || 0)
         bind_operator(stmt, host_registry)
+        raise Error.new('22023', 'unknown selectivity class (RESTRICT takes match, matching or opaque)') unless restrict
         entry = FileFormat.new.operator_entry(stmt)
         defs = (@stored_definitions || []).map do |d|
           next d unless d[:group] == FileFormat::CAT_OPERATOR
@@ -196,6 +178,7 @@ module JedNative
         @stored_definitions = defs + [entry]
       else
         targets = stmt[:targets].filter_map do |target|
+          next if signature_type_missing?(target[:args].reject(&:empty?), stmt[:if_exists])
           d = operator_definitions.find { |op| op[:name] == target[:name] && op[:args] == target[:args] }
           if !d
             preloaded = host_registry.operators_for(target[:name]).any? { |op| [op.left, op.right] == target[:args] }
@@ -203,9 +186,9 @@ module JedNative
           end
           raise Error.new('42883', 'operator does not exist') unless d || stmt[:if_exists]
           d
-        end
+        end.uniq
         return Result.new if targets.empty?
-        drop_bound_operators(targets, stmt[:cascade])
+        drop_definitions(targets, stmt[:cascade])
       end
       catalog_changed
       Result.new

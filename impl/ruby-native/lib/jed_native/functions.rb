@@ -645,7 +645,8 @@ when 'hex'
             buffer = position = 0
           end
         end
-        raise Error.new('22023', 'invalid base64 end sequence') unless position.zero?
+        raise Error.new('22023', 'invalid base64 end sequence',
+                        hint: 'Input data is missing padding, is truncated, or is otherwise corrupted.') unless position.zero?
         Bytea.new(output)
       when 'escape' then Types.cast(text, 'bytea')
       else raise Error.new('22023', 'unrecognized encoding')

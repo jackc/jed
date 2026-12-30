@@ -5,15 +5,14 @@ module JedNative
     def cast_statement(drop)
       skip = if_exists if drop
       expect('(')
-      source, = type_name
+      source = definition_type
       expect('as')
-      target, = type_name
+      types = [source, definition_type]
       expect(')')
-      args = [source, target]
       if drop
         cascade = accept('cascade')
         accept('restrict') unless cascade
-        return { kind: :drop_cast, args: args, cascade: cascade, if_exists: skip }
+        return { kind: :drop_cast, args: types.map(&:first), cascade: cascade, if_exists: skip }
       end
       unsupported('cast without function') if at?('without')
       expect('with')
@@ -29,7 +28,7 @@ module JedNative
           context = 1
         end
       end
-      { kind: :create_cast, args: args, function: fn[:name], signature: fn[:args], context: context }
+      { kind: :create_cast, args: definition_types(types), function: fn[:name], signature: fn[:args], context: context }
     end
   end
 
@@ -69,59 +68,65 @@ module JedNative
       end
     end
 
-    def drop_bound_casts(targets, cascade)
-      return if targets.empty?
-      used = lambda do |deps|
-        Array(deps).any? do |dep|
-          dep[:roles]&.include?('::') && targets.any? do |d|
-            dep[:name] == d[:function] && [dep[:arg_types].first, dep[:result]] == d[:args]
-          end
-        end
-      end
-      if @tables.values.any? { |t| (t[:constraints] + t[:indexes]).any? { |obj| used.call(obj[:host_deps]) } ||
-        t[:columns].any? { |col| used.call(col[:generated_deps]) } }
-        raise Error.new(cascade ? '0A000' : '2BP01', 'stored expression depends on cast')
-      end
-      views = targets.flat_map { |d| function_view_dependencies(d) }.uniq
-      if views.any?
-        raise Error.new('2BP01', 'view depends on cast') unless cascade
-        cascade_definition_views(views)
-      end
-      @stored_definitions = @stored_definitions - targets
-    end
-
     def change_cast(stmt)
-      source, target = stmt[:args]
-      existing = cast_definitions.select { |d| d[:args] == stmt[:args] }
-      if stmt[:kind] == :drop_cast
-        if existing.empty?
-          raise Error.new('2BP01', 'preloaded cast') if registered_cast(source, target)
-          raise Error.new('42704', 'cast does not exist') unless stmt[:if_exists]
-          return Result.new
-        end
-        drop_bound_casts(existing, stmt[:cascade])
-      else
-        owned = stmt[:args].map do |type|
-          type = type.delete_suffix('[]')
-          next false if TypeDirectory.preloaded?(type) || Types::RANGES.key?(type)
-          next true if host_type?(type) || enum_type(type) || domain_type(type) || @types.key?(type)
-          raise Error.new('42704', "unknown type #{type}")
-        end
-        raise Error.new('42501', 'cannot create a cast between built-in types') unless owned.any?
-        raise Error.new('42710', 'cast already exists') if existing.any? || registered_cast(source, target)
-        name = stmt[:function]
-        candidates = host_functions_named(name)
-        candidates = candidates.select { |fn| (fn.is_a?(InternalFunction) ? fn.definition[:args] : fn.args) == stmt[:signature] } if stmt[:signature]
-        if candidates.empty? && !function_definition({ name: name, args: stmt[:signature] }, skip: true)
-          raise Error.new('42883', 'function does not exist')
-        end
-        unless source != target && candidates.any? { |fn| (fn.is_a?(InternalFunction) ? fn.definition[:args] : fn.args) == [source] && fn.result == target }
-          raise Error.new('42P17', 'invalid cast function')
-        end
-        @stored_definitions = (@stored_definitions || []) + [FileFormat.new.cast_entry(stmt)]
-      end
+      stmt[:kind] == :drop_cast ? drop_cast(stmt) : create_cast(stmt)
       catalog_changed
       Result.new
+    end
+
+    def drop_cast(stmt)
+      return if signature_type_missing?(stmt[:args], stmt[:if_exists])
+      existing = cast_definitions.select { |d| d[:args] == stmt[:args] }
+      return drop_definitions(existing, stmt[:cascade]) unless existing.empty?
+      source, target = stmt[:args]
+      if registered_cast(source, target) || FunctionCatalog::CAST_MODES.key?(stmt[:args])
+        raise Error.new('2BP01', "cannot drop cast from #{source} to #{target} because it is required by the database system")
+      end
+      raise Error.new('42704', "cast from type #{source} to type #{target} does not exist") unless stmt[:if_exists]
+    end
+
+    def create_cast(stmt)
+      source, target = stmt[:args]
+      places = SourcePosition.part(stmt[:args], :types) || []
+      stmt[:args].zip(places) { |type, position| check_concrete_type(type, position, 'a cast') }
+      if stmt[:args].all? { |type| preloaded_cast_type?(type.delete_suffix('[]')) }
+        raise Error.new('42501', "must be owner of type #{source} or type #{target}")
+      end
+      raise Error.new('42P17', 'source data type and target data type are the same') if source == target
+      args, result = cast_function(stmt)
+      raise Error.new('42P17', 'argument of cast function must match or be binary-coercible from source data type') unless args.first == source
+      raise Error.new('42P17', 'return data type of cast function must match or be binary-coercible to target data type') unless result == target
+      if cast_definitions.any? { |d| d[:args] == stmt[:args] } || registered_cast(source, target)
+        raise Error.new('42710', "cast from type #{source} to type #{target} already exists")
+      end
+      @stored_definitions = (@stored_definitions || []) + [FileFormat.new.cast_entry(stmt)]
+    end
+
+    def preloaded_cast_type?(type)
+      (TypeDirectory.preloaded?(type) || Types::RANGES.key?(type)) && !host_type?(type) && !domain_type(type)
+    end
+
+    # The argument types and the result of the function a cast names, by its signature or by a name
+    # that only one function has.
+    def cast_function(stmt)
+      name, signature = stmt.values_at(:function, :signature)
+      found = host_functions_named(name).map { |fn| fn.is_a?(InternalFunction) ? fn.definition.values_at(:args, :result) : [fn.args, fn.result] }
+      if signature
+        raise Error.new('0A000', "a cast function taking #{signature.length} arguments is not supported: it takes the source value alone") if signature.length != 1
+        check_concrete_type(signature.first, SourcePosition.part(signature, :types)&.first, 'a cast function')
+        found.select! { |args, _| args == signature }
+        window = (@stored_definitions || []).any? { |d| d[:group] == FileFormat::CAT_FUNCTION && d[:name] == name && d[:args] == signature && d[:returns] == 3 }
+        raise Error.new('42P17', 'cast function must be a normal function') if found.empty? && window
+        raise Error.new('42883', "function #{name}(#{signature.first}) does not exist") if found.empty?
+      end
+      raise Error.new('42883', "could not find a function named \"#{name}\"") if found.empty?
+      if found.length > 1
+        raise Error.new('42725', "function name \"#{name}\" is not unique", hint: 'Specify the argument list to select the function unambiguously.')
+      end
+      unless found.first.first.length == 1 && found.first.first.none? { |type| FunctionDefinitions::PSEUDO_TYPES.include?(type) }
+        raise Error.new('0A000', "function #{name} cannot back a cast: it takes the source value alone, of a concrete type")
+      end
+      found.first
     end
   end
 end

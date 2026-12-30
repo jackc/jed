@@ -2,79 +2,123 @@
 
 module JedNative
   class Parser
+    # `( [args] [ORDER BY args] )` or `(*)`; `direct` counts the arguments before ORDER BY.
     def aggregate_signature
       name = identifier
       expect('(')
-      args = []
+      if accept('*')
+        expect(')')
+        return { name: name, args: [], direct: nil, star: true }
+      end
+      params = []
       direct = nil
-      unsupported('old-style aggregate') if at?('basetype')
-      unless accept('*')
+      unless at?(')')
         loop do
-          if accept('order')
-            expect('by')
-            direct = args.length
+          if direct.nil? && at?('order') && at?('by', 1)
+            direct = params.length
+            @index += 2
           end
-          unsupported('variadic aggregate') if at?('variadic')
-          args << type_name.first
-          next if !direct && at?('order')
+          param = definition_parameter
+          unsupported('a VARIADIC aggregate is not supported') if param[:variadic]
+          params << param
+          next if direct.nil? && at?('order') && at?('by', 1)
           break unless accept(',')
         end
       end
       expect(')')
-      { name: name, args: args, direct: direct }
+      { name: name, args: parameter_types(params), direct: direct }
     end
 
     AGG_OPTIONS = { 'sfunc' => :step, 'stype' => :state, 'finalfunc' => :final, 'initcond' => :initial,
                     'msfunc' => :moving_step, 'minvfunc' => :inverse, 'mstype' => :moving_state,
                     'mfinalfunc' => :moving_final, 'minitcond' => :moving_initial, 'combinefunc' => :combine,
                     'kernel' => :kernel, 'finalfunc_extra' => :extra, 'hypothetical' => :hypothetical }.freeze
+    # PostgreSQL's older spellings.
+    AGG_ALIASES = { 'sfunc1' => 'sfunc', 'stype1' => 'stype', 'initcond1' => 'initcond' }.freeze
+    AGG_UNSUPPORTED = %w[serialfunc deserialfunc msspace mfinalfunc_extra mfinalfunc_modify sortop parallel finalfunc_modify sspace basetype].freeze
+    AGG_MOVING = %i[moving_step inverse moving_state moving_final moving_initial].freeze
 
-    def create_aggregate_statement(replace)
-      unsupported('OR REPLACE AGGREGATE') if replace
+    def create_aggregate_statement
+      if identifier_token? && at?('(', 1) && identifier_token?(2) && at?('=', 3)
+        @index += 2
+        unsupported('the old CREATE AGGREGATE syntax (BASETYPE) is not supported')
+      end
       target = aggregate_signature
       expect('(')
       attrs = {}
-      separated do
-        attr = identifier
-        unsupported(attr) if %w[parallel serialfunc deserialfunc sortop finalfunc_modify mfinalfunc_modify mfinalfunc_extra].include?(attr)
-        key = AGG_OPTIONS[attr] || syntax('unknown aggregate option')
-        syntax('duplicate aggregate option') if attrs.key?(key)
-        if %i[extra hypothetical].include?(key)
-          attrs[key] = true
-        else
-          expect('=')
-          attrs[key] = if %i[state moving_state].include?(key)
-                         type_name.first
-                       elsif current.kind == :string
-                         advance.value
-                       else
-                         identifier
-                       end
-        end
-      end
+      places = {}
+      separated { aggregate_attribute(attrs, places) }
       expect(')')
-      if attrs[:kernel]
-        raise Error.new('42P13', 'KERNEL specifies the whole aggregate') if attrs.size > 1 || target[:direct]
-      else
-        raise Error.new('42P13', 'expected SFUNC and STYPE') unless attrs[:step] && attrs[:state]
-        moving = %i[moving_step inverse moving_state moving_final moving_initial].any? { |key| attrs.key?(key) }
-        if moving
-          unsupported('moving implementation for ordered or polymorphic aggregate') if target[:direct] || target[:args].any? { |t| t.start_with?('any') }
-          raise Error.new('42P13', 'incomplete moving aggregate') unless attrs[:moving_state] && attrs[:moving_step] && attrs[:inverse]
-        end
-        if attrs[:hypothetical]
-          n = target[:direct]
-          unless n && n.positive? && target[:args].take(n) == target[:args].drop(n)
-            raise Error.new('42P13', 'invalid hypothetical arguments')
-          end
-        end
+      attrs.reject! { |key, value| value == false && %i[extra hypothetical].include?(key) }
+      attrs[:kernel] ? check_kernel_attributes(target, attrs) : check_aggregate_attributes(target, attrs)
+      semantic('42601', 'an aggregate of no arguments is written name(*)') if target[:args].empty? && !target[:star]
+      target.delete(:star)
+      placed(target.merge(attrs).merge(kind: :create_aggregate), nil, **places)
+    end
+
+    # A repeated attribute takes its last value, as in PostgreSQL.
+    def aggregate_attribute(attrs, places)
+      word = definition_attribute
+      word = AGG_ALIASES.fetch(word, word)
+      valued = accept('=')
+      if AGG_UNSUPPORTED.include?(word) || !(key = AGG_OPTIONS[word])
+        code, message = AGG_UNSUPPORTED.include?(word) ? ['0A000', "CREATE AGGREGATE ... #{word.upcase} is not supported"] : ['42601', "aggregate attribute \"#{word}\" not recognized"]
+        valued ? reject(code, message) : raise(Error.new(code, message))
       end
-      target.merge(attrs).merge(kind: :create_aggregate)
+      return attrs[key] = !valued || attribute_boolean(word) if %i[extra hypothetical].include?(key)
+      syntax("#{word} requires a parameter") unless valued
+      attrs[key] = case key
+                   when :state, :moving_state
+                     type, places[key] = definition_type
+                     type
+                   when :initial, :moving_initial, :kernel then attribute_text
+                   else identifier
+                   end
+    end
+
+    def definition_attribute = identifier.downcase
+
+    def attribute_boolean(name)
+      value = advance
+      case value.value.to_s.downcase
+      when 'true', 'on', '1' then true
+      when 'false', 'off', '0' then false
+      else reject('42601', "#{name} requires a Boolean value")
+      end
+    end
+
+    # A literal value of an attribute as text: a string, a signed number, or a word.
+    def attribute_text
+      sign = accept('-') ? '-' : ''
+      number = %i[integer decimal].include?(current.kind)
+      syntax('expected a value') unless number || sign.empty? && (current.kind == :string || identifier_token?)
+      return advance.value unless number
+      sign + DefinitionText.render([advance])
+    end
+
+    def check_kernel_attributes(target, attrs)
+      extra = attrs.keys.find { |key| key != :kernel }
+      semantic('42P13', "aggregate #{AGG_OPTIONS.key(extra)} must not be specified with kernel") if extra
+      semantic('42P13', 'an ordered-set aggregate cannot be computed by a kernel') if target[:direct]
+    end
+
+    # The rules of PostgreSQL's DefineAggregate, in its order.
+    def check_aggregate_attributes(target, attrs)
+      semantic('42P13', 'only ordered-set aggregates can be hypothetical') if attrs[:hypothetical] && !target[:direct]
+      moving = AGG_MOVING.select { |key| attrs.key?(key) }
+      semantic('0A000', 'an ordered-set aggregate has no moving-aggregate implementation') if target[:direct] && !moving.empty?
+      semantic('42P13', 'aggregate stype must be specified') unless attrs[:state]
+      semantic('42P13', 'aggregate sfunc must be specified') unless attrs[:step]
+      if attrs[:moving_state]
+        semantic('42P13', 'aggregate msfunc must be specified when mstype is specified') unless attrs[:moving_step]
+        semantic('42P13', 'aggregate minvfunc must be specified when mstype is specified') unless attrs[:inverse]
+      elsif !moving.empty?
+        semantic('42P13', "aggregate #{AGG_OPTIONS.key(moving.first)} must not be specified without mstype")
+      end
     end
 
     def drop_aggregate_statement
-      skip = accept('if')
-      expect('exists') if skip
+      skip = if_exists
       targets = separated { aggregate_signature }
       cascade = accept('cascade')
       accept('restrict') unless cascade
@@ -215,17 +259,31 @@ module JedNative
       end
     end
 
+    def preloaded_aggregate?(name) = Functions::AGGREGATES.include?(name) || AggregateCatalog::EXTRA_AGGREGATES.include?(name)
+
+    def check_aggregate_types(stmt)
+      args = stmt[:args]
+      kernel = stmt[:kernel]
+      args.each_with_index { |type, i| check_aggregate_type(type, SourcePosition.part(args, :types)&.[](i), kernel) }
+      n = stmt[:direct].to_i
+      if stmt[:hypothetical] && args.take(n).last(args.length - n) != args.drop(n)
+        raise Error.new('42P13', 'a hypothetical-set aggregate must have direct arguments matching its aggregated arguments')
+      end
+      polymorphic = args.any? { |type| FunctionDefinitions::PSEUDO_TYPES.include?(type) }
+      raise Error.new('0A000', 'a polymorphic aggregate has no moving-aggregate implementation') if polymorphic && stmt[:moving_state]
+      %i[state moving_state].each { |key| check_aggregate_type(stmt[key], SourcePosition.part(stmt, key), kernel) if stmt[key] }
+    end
+
+    def check_aggregate_type(type, position, kernel)
+      check_signature_type(type, position)
+      raise Error.new('0A000', "an aggregate over pseudo-type #{type} is not supported", position: position) if type == 'any' && !kernel
+    end
+
     def change_aggregate(stmt)
       defs = @stored_definitions || []
       if stmt[:kind] == :create_aggregate
-        (stmt[:args] + [stmt[:state], stmt[:moving_state]].compact).each do |type|
-          type = type.delete_suffix('[]')
-          next if %w[anycompatible anycompatiblearray anyenum anyrange].include?(type)
-          next if %w[any anyelement anyarray].include?(type) || TypeDirectory.preloaded?(type) || host_registry.type?(type) ||
-                  domain_type(type) || enum_type(type) || @types.key?(type)
-          raise Error.new('42704', "unknown aggregate argument type #{type}")
-        end
         name, args = stmt.values_at(:name, :args)
+        refuse_reserved_function_name(name)
         if aggregate_definitions.any? { |d| d[:name] == name && d[:direct].nil? != stmt[:direct].nil? }
           raise Error.new('42723', 'aggregate kind conflict')
         end
@@ -234,6 +292,7 @@ module JedNative
            host_registry.aggregates.fetch(name, []).any? { |entry| entry.args == args }
           raise Error.new('42723', 'aggregate already exists')
         end
+        check_aggregate_types(stmt)
         entry = FileFormat.new.aggregate_entry(stmt)
         bound = bind_kernel_aggregate(entry, host_registry)
         if bound.is_a?(TransitionAggregate) && bound.initial && domain_erase(entry[:state])
@@ -242,21 +301,20 @@ module JedNative
         @stored_definitions = defs + [entry]
       else
         targets = stmt[:targets].filter_map do |target|
+          next if signature_type_missing?(target[:args], stmt[:if_exists])
           entry = aggregate_definitions.find { |d| d[:name] == target[:name] && d[:args] == target[:args] }
+          text = "#{target[:name]}(#{target[:args].join(', ')})"
           unless entry
-            raise Error.new('42809', 'not an aggregate') if function_definition(target, skip: true)
-            if Functions.aggregate?(target[:name])
-              raise Error.new('2BP01', 'cannot drop preloaded aggregate')
+            raise Error.new('42809', "function #{text} is not an aggregate") if function_definition(target, skip: true)
+            if preloaded_aggregate?(target[:name]) || host_registry.aggregates.fetch(target[:name], []).any? { |aggregate| aggregate.args == target[:args] }
+              raise Error.new('2BP01', "cannot drop function #{text} because it is required by the database system")
             end
-            raise Error.new('42883', 'aggregate does not exist') unless stmt[:if_exists]
+            raise Error.new('42883', "aggregate #{text} does not exist") unless stmt[:if_exists]
           end
           entry
-        end
+        end.uniq
         return Result.new if targets.empty?
-        views = targets.flat_map { |d| function_view_dependencies(d) }.uniq
-        raise Error.new('2BP01', 'view depends on aggregate') if !views.empty? && !stmt[:cascade]
-        cascade_definition_views(views) unless views.empty?
-        @stored_definitions = defs - targets
+        drop_definitions(targets, stmt[:cascade])
       end
       catalog_changed
       Result.new

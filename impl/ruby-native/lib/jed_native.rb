@@ -418,6 +418,7 @@ require_relative 'jed_native/host_registration'
 require_relative 'jed_native/host_engine'
 require_relative 'jed_native/hostext'
 require_relative 'jed_native/function_definitions'
+require_relative 'jed_native/definition_dependents'
 JedNative::Engine.prepend(JedNative::FunctionDefinitions)
 require_relative 'jed_native/operator_definitions'
 JedNative::Engine.prepend(JedNative::OperatorDefinitions)

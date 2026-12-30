@@ -20,11 +20,11 @@ module JedNative
       begin
         super
       rescue Error => error
-        if error.sqlstate == '2BP01' && !error.hint && !error.detail
+        if error.sqlstate == '2BP01' && !error.detail && [nil, CASCADE_HINT].include?(error.hint)
           current = [@tables, @views, @sequences]
           @tables, @views, @sequences = before
           error.detail = dependents_detail(statement)
-          error.hint = CASCADE_HINT if CASCADING_DROPS.include?(statement[:kind])
+          error.hint ||= CASCADE_HINT if CASCADING_DROPS.include?(statement[:kind])
           @tables, @views, @sequences = current
         end
         raise

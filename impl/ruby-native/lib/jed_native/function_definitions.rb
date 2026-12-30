@@ -3,85 +3,147 @@
 module JedNative
   # grammar.md §62. Type spellings in a signature omit typmods.
   class Parser
-    def definition_parameters(defaults:)
+    # A type of a definition without its modifier, and the index of its first token.
+    def definition_type
+      at = @index
+      [type_name.first, at]
+    end
+
+    # A list of types that keeps where each was written.
+    def definition_types(types)
+      placed(types.map(&:first), nil, types: types.map(&:last))
+    end
+
+    def definition_parameter(defaults: false)
+      accept('in') if at?('in') && identifier_token?(1)
+      unsupported('OUT and INOUT parameters are not supported') if (at?('out') || at?('inout')) && identifier_token?(1)
+      variadic = at?('variadic') && identifier_token?(1) && accept('variadic')
+      name = identifier if parameter_name?
+      type, at = definition_type
+      param = { name: name, type: type, variadic: variadic }
+      if defaults && (accept('default') || accept('='))
+        default = written { expression }
+        param[:default], param[:default_expression] = default.text, default
+      end
+      placed(param, nil, type: at)
+    end
+
+    # A word names the parameter unless what follows it ends or continues a type.
+    def parameter_name?
+      return false unless identifier_token? && identifier_token?(1)
+      return false if at?('default', 1) || at?('array', 1) || at?('order', 1) && at?('by', 2)
+      return true if current.kind == :identifier
+      rest = case current.value
+             when 'double' then %w[precision]
+             when 'character', 'char', 'nchar', 'national' then %w[varying character char]
+             when 'timestamp', 'time' then %w[with without]
+             when 'interval' then %w[year month day hour minute second]
+             else return true
+             end
+      rest.none? { |word| at?(word, 1) }
+    end
+
+    def definition_parameters(defaults: false)
       expect('(')
       return [] if accept(')')
-      params = separated do
-        unsupported('OUT parameters') if at?('out') || at?('inout')
-        variadic = !!accept('variadic')
-        named = identifier_token?(1) && !at?('default', 1) &&
-                !%w[double character time timestamp interval].include?(current.value)
-        name = identifier if named
-        type, = type_name
-        param = { name: name, type: type, variadic: variadic }
-        if defaults && (accept('default') || accept('='))
-          start = @index
-          expression
-          param[:default] = DefinitionText.render(@tokens[start...@index])
-        end
-        param
-      end
+      params = separated { definition_parameter(defaults: defaults) }
       expect(')')
       params
     end
 
     def create_function_statement(replace)
       name = identifier
-      params = definition_parameters(defaults: true)
-      expect('returns')
-      mode = accept('setof') ? 1 : 0
+      statement = { kind: :create_function, name: name, params: definition_parameters(defaults: true), result: nil,
+                    version: 0, returns: 0, columns: nil, replace: replace }
+      options = {}
+      result_at = nil
+      while identifier_token?
+        if at?('returns') && !at?('null', 1)
+          redundant_function_option if statement[:result]
+          advance
+          result_at = function_result(statement)
+        else
+          function_option(options)
+        end
+      end
+      syntax('unexpected trailing token') unless current.kind == :eof || at?(';')
+      raise Error.new('42P13', 'function result type must be specified') unless statement[:result]
+      raise Error.new('42P13', 'no language specified') unless options.delete('language')
+      raise Error.new('42P13', 'no function body specified') unless options.key?('as')
+      if options.delete('window')
+        semantic('42P13', 'window functions cannot return sets') unless statement[:returns].zero?
+        statement[:returns] = 3
+      end
+      statement[:args] = statement[:params].map { |param| param[:type] }
+      placed(statement.merge(kernel: options.delete('as'), options: options), nil, result: result_at)
+    end
+
+    # RETURNS: a type, a set of one, or a table of named columns.
+    def function_result(statement)
       if at?('table') && at?('(', 1)
         advance
-        columns = definition_parameters(defaults: false)
-        syntax('expected table columns') if columns.empty? || columns.any? { |c| !c[:name] }
-        mode = 2
-        result = ''
-      else
-        result, = type_name
+        columns = definition_parameters
+        reject('42601', 'a RETURNS TABLE column is a name and a type') if columns.empty? || columns.any? { |column| !column[:name] || column[:variadic] }
+        statement.update(result: '', returns: 2, columns: columns)
+        return
       end
-      options = {}
-      until current.kind == :eof || at?(';')
-        key = identifier
-        case key
-        when 'language'
-          value = identifier
-          syntax('expected LANGUAGE internal') unless value == 'internal'
-        when 'as'
-          syntax('expected a kernel name') unless current.kind == :string
-          value = advance.value
-          raise Error.new('42P13', 'expected one kernel name') if at?(',')
-        when 'immutable', 'stable', 'volatile'
-          key, value = 'volatility', key
-        when 'returns', 'called'
-          expect('null') if key == 'returns'
-          expect('on')
-          expect('null')
-          expect('input')
-          key, value = 'strict', key == 'returns'
-        when 'strict', 'window' then value = true
-        when 'cost', 'rows' then value = signed_integer
-        when 'not', 'leakproof'
-          expect('leakproof') if key == 'not'
-          key, value = 'traps', key == 'not'
-        when 'security', 'set', 'support', 'transform', 'parallel' then unsupported("function option #{key}")
-        else syntax('unknown function option')
-        end
-        syntax('redundant function option') if options.key?(key)
-        options[key] = value
+      statement[:returns] = 1 if accept('setof')
+      statement[:result], at = definition_type
+      at
+    end
+
+    def redundant_function_option
+      raise Error.new('42601', 'conflicting or redundant options')
+    end
+
+    def function_option(options)
+      word = current.value
+      case word
+      when 'security', 'external', 'set', 'parallel', 'support', 'transform'
+        unsupported("#{word.upcase} is not supported in CREATE FUNCTION")
+      when 'return', 'begin' then syntax('a SQL function body is not supported: only LANGUAGE internal is')
+      when 'returns', 'called', 'language', 'as', 'immutable', 'stable', 'volatile', 'strict', 'leakproof', 'not', 'cost', 'rows', 'window'
+        advance
+      else syntax('unknown function option')
       end
-      raise Error.new('42P13', 'expected LANGUAGE and AS') unless options.delete('language') && options.key?('as')
-      if options.delete('window')
-        raise Error.new('42P13', 'window function cannot return a set') unless mode.zero?
-        mode = 3
+      key, value = word, true
+      case word
+      when 'language'
+        language = advance
+        named = %i[word identifier string].include?(language.kind)
+        reject('42601', 'only LANGUAGE internal is supported') unless named && language.value.downcase == 'internal'
+      when 'as'
+        syntax('expected a kernel name') unless current.kind == :string
+        value = advance.value
+      when 'immutable', 'stable', 'volatile' then key, value = 'volatility', word
+      when 'returns', 'called'
+        expect('null') if word == 'returns'
+        %w[on null input].each { |part| expect(part) }
+        key, value = 'strict', word == 'returns'
+      when 'leakproof', 'not'
+        expect('leakproof') if word == 'not'
+        key, value = 'traps', word == 'not'
+      when 'cost'
+        value = advance
+        reject('42601', 'COST takes an integer') unless value.kind == :integer
+        value = value.value
+      when 'rows' then value = signed_integer
       end
-      { kind: :create_function, name: name, params: params, args: params.map { |p| p[:type] }, result: result,
-        kernel: options.delete('as'), version: 0, returns: mode, columns: columns, options: options, replace: replace }
+      reject('42601', 'conflicting or redundant options') if options.key?(key)
+      raise Error.new('42P13', 'only one AS item needed for language "internal"') if key == 'as' && at?(',')
+      options[key] = value
     end
 
     def function_target
       name = identifier
-      types = definition_parameters(defaults: false).map { |p| p[:type] } if at?('(')
-      { name: name, args: types }
+      return { name: name, args: nil } unless at?('(')
+      params = definition_parameters
+      { name: name, args: parameter_types(params) }
+    end
+
+    # The parameters' types, with where each was written.
+    def parameter_types(params)
+      SourcePosition.mark(params.map { |param| param[:type] }, nil, types: params.map { |param| SourcePosition.part(param, :type) })
     end
 
     def drop_function_statement
@@ -139,6 +201,17 @@ module JedNative
       super.merge(origin: 1, arg_types: @definition[:args], result: @definition[:result])
     end
 
+    FACT_NAMES = { 'volatility' => 'volatility', 'strict' => 'strictness', 'traps' => 'leakproofness', 'cost' => 'cost', 'rows' => 'row estimate' }.freeze
+
+    # A definition's facts are its kernel's, so a clause that states one is a check of it.
+    def self.check_restated_facts(defn, facts)
+      FACT_NAMES.each do |key, name|
+        next if !defn[:options]&.key?(key) || defn[:options][key] == facts[key]
+        raise Error.new('22023', "function #{defn[:name]}: kernel #{defn[:kernel]} has another #{name}",
+                        detail: "A function's #{name} is its kernel's: a definition may restate it, not change it.")
+      end
+    end
+
     def self.bind(definition, registry, engine)
       defn = definition.merge(args: definition[:args].map { |t| engine.domain_param_type(t) },
                               result: engine.domain_param_type(definition[:result]))
@@ -165,10 +238,7 @@ module JedNative
           raise Error.new('22023', "type #{type} does not match kernel #{name}")
         end
       end
-      defn.fetch(:options, {}).each do |key, value|
-        expected = key == 'cost' ? 1 : facts[key]
-        raise Error.new('22023', "option #{key} does not match kernel") unless value == expected
-      end
+      check_restated_facts(defn, facts.merge('cost' => 1))
       target = defn[:result]
       host = registry.type(target)
       if (match = /\Aint(?:16|32|64)_(add|sub|mul|div|mod|neg|abs|to_int16|to_int32|to_int64)\z/.match(name))
@@ -249,7 +319,7 @@ module JedNative
 
     def definitions_for_type(name)
       (@stored_definitions || []).select do |d|
-        (d[:args] + [d[:result], d[:state]] + Array(d[:columns]).map(&:last)).compact.any? do |type|
+        (d[:args] + [d[:result], d[:state], d[:moving_state]] + Array(d[:columns]).map(&:last)).compact.any? do |type|
           type.delete_suffix('[]') == name
         end
       end
@@ -259,25 +329,36 @@ module JedNative
       return super if !@stored_definitions || @stored_definitions.empty?
       case statement[:kind]
       when :drop_type, :drop_domain, :drop_table
-        deps = (statement[:names] || [statement[:name]]).flat_map { |name| definitions_for_type(name) }
-        if deps.any?
-          raise Error.new('2BP01', 'type used in a definition') unless statement[:cascade]
-          cascade_definition_views(deps.flat_map { |d| function_view_dependencies(d) }.uniq)
-          @stored_definitions = @stored_definitions - deps
-        end
+        drop_type_definitions(statement)
       when :alter_table, :alter_type
-        deps = definitions_for_type(statement[:name])
-        if deps.any?
-          raise Error.new('0A000', 'table row type is in use') if statement[:action] == :rename
-          structural = statement[:kind] == :alter_type || statement[:action] == :rename_column ||
-            Array(statement[:actions]).any? { |a| %i[set_type drop_column add_column].include?(a[:kind]) }
-          if structural && deps.any? { |d| %w[pair_text later label_of].include?(d[:kernel].to_s.split('.').last) }
-            raise Error.new('2BP01', 'kernel requires the current type shape')
-          end
-          @stored_definitions = @stored_definitions.dup
-        end
+        return keep_kernel_shapes(statement) { super } unless definitions_for_type(statement[:name]).empty?
       end
       super
+    end
+
+    # A changed row type or enum must still have the shape that the kernels over it declare.
+    def keep_kernel_shapes(statement)
+      name = statement[:name]
+      raise Error.new('0A000', "cannot rename #{name} because a definition names its type") if statement[:action] == :rename
+      shaped = definitions_for_type(name).select { |defn| meets_kernel?(defn) }
+      result = yield
+      @stored_definitions = @stored_definitions.dup
+      if (broken = shaped.find { |defn| !meets_kernel?(defn) })
+        table = statement[:kind] == :alter_table
+        what, use, shape = table ? ['table', 'row type', 'fields of the composite'] : ['type', 'labels', 'labels of the enum']
+        raise Error.new('2BP01', "cannot alter #{what} #{name} because #{definition_text(broken)} depends on its #{use}",
+                        detail: "Kernel #{broken[:kernel]} declares the #{shape} it takes.")
+      end
+      result
+    end
+
+    def meets_kernel?(defn)
+      return false unless defn[:group] == FileFormat::CAT_FUNCTION && defn[:returns].zero? && host_registry.kernels.key?(defn[:kernel])
+      InternalFunction.bind(defn, host_registry, self)
+      true
+    rescue Error => error
+      raise unless error.sqlstate == '22023'
+      false
     end
 
     def special_function(node)
@@ -367,31 +448,20 @@ module JedNative
         defn[:group] == FileFormat::CAT_FUNCTION && defn[:name] == target[:name] &&
           (!target[:args] || defn[:args] == target[:args])
       end
-      raise Error.new('42725', 'function name is ambiguous') if defs.size > 1
-      if defs.empty? && !skip && aggregate_definitions.any? { |d| d[:name] == target[:name] && (!target[:args] || target[:args] == d[:args]) }
-        raise Error.new('42809', 'routine is an aggregate')
+      return defs.first if defs.size == 1
+      if defs.size > 1
+        raise Error.new('42725', "function name \"#{target[:name]}\" is not unique", hint: 'Specify the argument list to select the function unambiguously.')
       end
-      raise Error.new('42883', 'function does not exist') if defs.empty? && !skip
-      defs.first
+      return if skip
+      if aggregate_definitions.any? { |d| d[:name] == target[:name] && (!target[:args] || target[:args] == d[:args]) }
+        raise Error.new('42809', "\"#{target[:name]}\" is an aggregate function", hint: 'Use DROP AGGREGATE to drop aggregate functions.')
+      end
+      raise Error.new('42883', "function #{target[:name]} does not exist")
     end
 
-    def check_function_dependents(defn, altering: false)
-      used = lambda do |deps|
-        (deps || []).any? { |dep| dep[:origin] == 1 && dep[:name] == defn[:name] && dep[:arg_types] == defn[:args] }
-      end
-      tables = @tables.values.any? do |t|
-        (t[:constraints] + t[:indexes]).any? { |object| used.call(object[:host_deps]) } ||
-          t[:columns].any? { |column| used.call(column[:generated_deps]) }
-      end
-      dependent = (@stored_definitions || []).any? do |other|
-        if other[:group] == FileFormat::CAT_OPERATOR
-          next other[:function] == defn[:name] && other[:args].reject(&:empty?) == defn[:args]
-        end
-        next aggregate_depends_on?(other, defn) if other[:group] == FileFormat::CAT_AGGREGATE
-        [other[:function], other[:step], other[:final], other[:moving_step], other[:moving_final],
-         other[:inverse], other[:combine]].include?(defn[:name])
-      end
-      raise Error.new(altering ? '0A000' : '2BP01', 'stored expression depends on function') if tables || dependent
+    def check_function_dependents(defn, reason)
+      return if definition_uses(defn, [defn]).empty?
+      raise Error.new('0A000', "cannot #{reason} #{definition_text(defn)} because other objects depend on it")
     end
 
     # DROP resolves a late-bound view against the current overload set.
@@ -405,6 +475,12 @@ module JedNative
 
       def depends?
         query_columns
+        @matched
+      end
+
+      # Whether an expression that reads no column uses the target.
+      def reads_in?(node)
+        expression(node, [])
         @matched
       end
 
@@ -467,17 +543,7 @@ module JedNative
     def function_view_dependencies(defn)
       @views.filter_map do |name, view|
         next unless view[:query]
-        candidates = false
-        visit_view_nodes(view[:query]) do |node|
-          candidates ||= if defn[:group] == FileFormat::CAT_CAST
-                           node[:kind] == :cast && node[:type] == defn[:args].last
-                         elsif defn[:group] == FileFormat::CAT_OPERATOR
-                           %i[binary unary].include?(node[:kind]) && node[:op] == defn[:name]
-                         else
-                           node[:kind] == :call && node[:name] == defn[:name]
-                         end
-        end
-        next unless candidates
+        next unless names_definition?(view[:query], defn)
         begin
           name if ViewBindings.new(self, view[:query], defn).depends?
         rescue Error
@@ -516,56 +582,101 @@ module JedNative
       end
     end
 
+    PSEUDO_TYPES = %w[any anyelement anyarray anyenum anyrange anycompatible anycompatiblearray].freeze
+
+    # A type that a definition's signature names exists.
+    def check_signature_type(type, position)
+      base = type.delete_suffix('[]')
+      return if PSEUDO_TYPES.include?(type) || host_registry.type?(base) || @types.key?(base) || enum_type(base) || domain_type(base) ||
+                TypeDirectory.preloaded?(base) || Types::RANGES.key?(base) || type == base && @tables.key?(type)
+      raise Error.new('0A000', "an array of table #{base}'s row type in a signature is not supported", position: position) if @tables.key?(base)
+      raise Error.new('42704', "type #{type} does not exist", position: position)
+    end
+
+    def check_concrete_type(type, position, use)
+      check_signature_type(type, position)
+      raise Error.new('0A000', "#{use} over pseudo-type #{type} is not supported", position: position) if PSEUDO_TYPES.include?(type)
+    end
+
+    # Whether the signature of a DROP IF EXISTS names a type that does not exist.
+    def signature_type_missing?(types, if_exists)
+      types.each_with_index { |type, i| check_signature_type(type, SourcePosition.part(types, :types)&.[](i)) }
+      false
+    rescue Error => error
+      raise unless if_exists && error.sqlstate == '42704'
+      true
+    end
+
+    def check_function_signature(stmt)
+      stmt[:params].each { |param| check_signature_type(param[:type], SourcePosition.part(param, :type)) }
+      columns = stmt[:columns]
+      columns&.each_with_index do |column, i|
+        at = SourcePosition.part(column, :type)
+        raise Error.new('42P13', "parameter name \"#{column[:name]}\" used more than once", position: at) if columns.take(i).any? { |other| other[:name] == column[:name] }
+        check_concrete_type(column[:type], at, 'a RETURNS TABLE column')
+      end
+      return if columns || stmt[:returns] == 1 && stmt[:result] == 'record'
+      at = SourcePosition.part(stmt, :result)
+      check_signature_type(stmt[:result], at)
+      if stmt[:returns] == 1 && (@types.key?(stmt[:result]) || @tables.key?(stmt[:result]))
+        raise Error.new('0A000', "RETURNS SETOF #{stmt[:result]} is not supported: declare its columns with RETURNS TABLE", position: at)
+      end
+    end
+
+    def replace_error(message, existing, **fields)
+      Error.new('42P13', message, hint: "Use DROP FUNCTION #{definition_text(existing).delete_prefix('function ')} first.", **fields)
+    end
+
+    # What CREATE OR REPLACE FUNCTION may not change (PostgreSQL's ProcedureCreate).
+    def check_replacement(existing, stmt)
+      window = existing[:returns] == 3
+      if window != (stmt[:returns] == 3)
+        raise Error.new('42809', 'cannot change routine kind', detail: "\"#{existing[:name]}\" is a #{'window ' if window}function.")
+      end
+      kinds, results = [existing, stmt].map { |defn| [1, 2].include?(defn[:returns]) }, [existing, stmt].map { |defn| row_result(defn) }
+      message = 'cannot change return type of existing function'
+      raise replace_error(message, existing) if kinds.uniq.size > 1 || results.map(&:first).uniq.size > 1
+      raise replace_error(message, existing, detail: 'Row type defined by OUT parameters is different.') if results.uniq.size > 1
+      existing[:params].zip(stmt[:params]) do |old, param|
+        raise replace_error("cannot change name of input parameter \"#{old[:name]}\"", existing) if old[:name] && old[:name] != param[:name]
+      end
+      defaults = [existing, stmt].map { |defn| defn[:params].count { |param| param[:default] } }
+      raise replace_error('cannot remove parameter defaults from existing function', existing) if defaults.last < defaults.first
+    end
+
+    # A function's result type, and the columns of one that returns rows of several.
+    def row_result(defn)
+      columns = defn[:columns]
+      return [defn[:result]] unless columns
+      columns.length == 1 ? [columns.first.last] : ['record', columns]
+    end
+
+    # A call form that changes could move a stored call to another overload (extensibility.md §8.0).
+    def check_call_forms(existing, stmt)
+      forms = [existing, stmt].map { |defn| defn[:params].map { |param| param.values_at(:name, :default).push(!!param[:variadic]) } }
+      return if forms.uniq.size == 1
+      bound = each_stored_expression.any? { |_, bindings| bindings&.any? { |binding| binds_definition?(binding, existing) } }
+      raise Error.new('2BP01', "cannot change call forms of #{definition_text(existing)} because stored expressions depend on it") if bound
+    end
+
     def change_function(stmt)
       defs = @stored_definitions || []
       case stmt[:kind]
       when :create_function
+        refuse_reserved_function_name(stmt[:name])
         if !@allow_host_kernels && host_registry.kernels.key?(stmt[:kernel])
           raise Error.new('42501', 'binding host kernels is not permitted')
         end
-        if stmt[:columns]
-          stmt = stmt.merge(columns: stmt[:columns].map { |column| column.values_at(:name, :type) })
-        end
-        (stmt[:args] + [stmt[:result]] + Array(stmt[:columns]).map(&:last)).each do |type|
-          next if type.empty? || %w[anyelement anyarray anyenum anyrange anycompatible anycompatiblearray any record].include?(type)
-          if type.end_with?('[]') && @tables.key?(type.delete_suffix('[]'))
-            raise Error.new('0A000', 'array of table row types')
-          end
-          type = type.delete_suffix('[]')
-          next if @tables.key?(type)
-          next if TypeDirectory.preloaded?(type) || host_registry.type?(type) || @types.key?(type) || enum_type(type) || domain_type(type) || Types::RANGES.key?(type)
-          raise Error.new('42704', "unknown type #{type}")
-        end
-        existing = function_definition(stmt, skip: true)
-        if (existing && !stmt[:replace]) || Functions.aggregate?(stmt[:name])
-          raise Error.new('42723', 'function already exists')
-        end
-        if existing && (stmt[:returns] == 3) != (existing[:returns] == 3)
-          raise Error.new('42809', 'cannot change routine kind')
-        end
-        if existing && (existing[:returns] != stmt[:returns] || existing[:columns] != stmt[:columns])
-          raise Error.new('42P13', 'cannot change function result')
-        end
-        if stmt[:columns] && stmt[:columns].map(&:first).uniq.size != stmt[:columns].size
-          raise Error.new('42P13', 'duplicate table column')
-        end
-        if stmt[:returns] == 1 && @types.key?(stmt[:result])
-          raise Error.new('0A000', 'named composite set result')
-        end
+        check_function_signature(stmt)
+        rows = stmt[:options]['rows']
+        raise Error.new('22023', 'ROWS must be positive') if rows && rows < 1
+        raise Error.new('22023', 'ROWS is not applicable when function does not return a set') if rows && ![1, 2].include?(stmt[:returns])
+        stmt = stmt.merge(columns: stmt[:columns].map { |column| column.values_at(:name, :type) }) if stmt[:columns]
         check_routine_kind(stmt)
+        existing = function_definition(stmt, skip: true)
         if existing
-          if existing[:params].map { |p| p[:variadic] } != stmt[:params].map { |p| p[:variadic] }
-            check_function_dependents(existing)
-          end
-          if existing[:params].zip(stmt[:params]).any? { |old, param| old.values_at(:name, :default) != param.values_at(:name, :default) }
-            check_function_dependents(existing)
-          end
-          existing[:params].zip(stmt[:params]).each do |old, param|
-            if (old[:name] && param[:name] != old[:name]) || (old[:default] && !param[:default])
-              raise Error.new('42P13', 'cannot change parameter name or remove default')
-            end
-          end
-          raise Error.new('42P13', 'cannot change result') if existing[:result] != stmt[:result]
+          raise Error.new('42723', "#{definition_text(existing)} already exists with same argument types") unless stmt[:replace]
+          check_replacement(existing, stmt)
         end
         if stmt[:params][0...-1].any? { |p| p[:variadic] } ||
            (stmt[:result].start_with?('any') && !stmt[:args].any? { |t| t.start_with?('any') })
@@ -580,7 +691,6 @@ module JedNative
           end
           if p[:default]
             seen_default = true
-            validate_function_default(p)
           elsif seen_default
             raise Error.new('42P13', 'required parameter after a default')
           end
@@ -593,38 +703,21 @@ module JedNative
         else
           InternalFunction.bind(stmt, host_registry, self)
         end
+        stmt[:params].each { |param| validate_function_default(param) if param[:default] }
+        check_call_forms(existing, stmt) if existing
         @stored_definitions = (defs - [existing]) + [FileFormat.new.function_entry(stmt)]
       when :drop_function
-        targets = stmt[:targets].filter_map { |t| function_definition(t, skip: stmt[:if_exists]) }
+        targets = stmt[:targets].filter_map do |target|
+          function_definition(target, skip: stmt[:if_exists]) unless signature_type_missing?(target[:args] || [], stmt[:if_exists])
+        end.uniq
         return Result.new if targets.empty?
-        if stmt[:cascade]
-          operators = operator_definitions.select do |op|
-            targets.any? { |fn| fn[:name] == op[:function] && fn[:args] == op[:args].reject(&:empty?) }
-          end
-          dependent = aggregate_definitions.select do |d|
-            targets.any? { |fn| aggregate_depends_on?(d, fn) }
-          end
-          unless dependent.empty?
-            change_aggregate(kind: :drop_aggregate, targets: dependent, cascade: true)
-          end
-          drop_bound_operators(operators, true)
-          drop_bound_casts(cast_definitions.select do |cast|
-            targets.any? { |fn| fn[:name] == cast[:function] && fn[:args] == cast[:args].take(1) }
-          end, true)
-          defs = @stored_definitions || []
-        end
-        targets.each { |d| check_function_dependents(d, altering: stmt[:cascade]) }
-        views = targets.flat_map { |defn| function_view_dependencies(defn) }.uniq
-        if views.any?
-          raise Error.new('2BP01', 'view depends on function') unless stmt[:cascade]
-          cascade_definition_views(views)
-        end
-        @stored_definitions = defs - targets
+        drop_definitions(targets, stmt[:cascade])
       when :alter_function
+        signature_type_missing?(stmt[:target][:args] || [], false)
         old = function_definition(stmt[:target])
+        refuse_reserved_function_name(stmt[:new_name])
         check_routine_kind(old.merge(name: stmt[:new_name]))
-        check_function_dependents(old, altering: true)
-        raise Error.new('0A000', 'view depends on function') unless function_view_dependencies(old).empty?
+        check_function_dependents(old, 'rename')
         replacement = old.merge(name: stmt[:new_name])
         raise Error.new('42723', 'function already exists') if function_definition(replacement, skip: true)
         @stored_definitions = (defs - [old]) + [FileFormat.new.function_entry(replacement)]
@@ -637,12 +730,16 @@ module JedNative
       %i[scalar set set window].fetch(stmt[:returns])
     end
 
+    def refuse_reserved_function_name(name)
+      raise Error.new('42939', "function name #{name} is reserved (the jed_ prefix is reserved for system objects)") if name.start_with?('jed_')
+    end
+
     def check_routine_kind(stmt)
       name = stmt[:name]
       kind = routine_kind(stmt)
-      raise Error.new('42723', 'name belongs to an aggregate') if aggregate_definitions.any? { |d| d[:name] == name }
-      conflict = (@stored_definitions || []).any? do |d|
-        d[:group] == FileFormat::CAT_FUNCTION && d[:name] == name && routine_kind(d) != kind
+      raise Error.new('42723', 'name belongs to an aggregate') if host_registry.aggregates.key?(name) || aggregate_definitions.any? { |d| d[:name] == name }
+      conflict = preloaded_aggregate?(name) && kind != :window || (@stored_definitions || []).any? do |d|
+        d[:group] == FileFormat::CAT_FUNCTION && d[:name] == name && d[:args] != stmt[:args] && routine_kind(d) != kind
       end
       conflict ||= kind != :window && (WindowExecution::WINDOW_ARITIES.key?(name) || host_registry.windows.key?(name))
       conflict ||= kind != :set && (GeneratedColumns::SET_RETURNING.include?(name) || host_registry.sets.key?(name))
@@ -651,21 +748,21 @@ module JedNative
     end
 
     def validate_function_default(param)
-      node = Parser.new(param[:default]).parse_expression
-      stack = [node]
-      until stack.empty?
-        item = stack.pop
-        if item.is_a?(Hash)
-          raise Error.new('0A000', 'column or subquery in function default') if %i[column subquery].include?(item[:kind])
-          raise Error.new('42803', 'aggregate in function default') if item[:kind] == :call && Functions.aggregate_call?(item)
-          stack.concat(item.values)
-        elsif item.is_a?(Array)
-          stack.concat(item)
+      node = param[:default_expression]
+      visit_view_nodes(node) do |child|
+        case child[:kind]
+        when :column then raise Error.new('0A000', 'cannot use column reference in DEFAULT expression')
+        when :subquery, :exists, :array_query then raise Error.new('0A000', 'cannot use subquery in DEFAULT expression')
+        when :param then raise Error.new('42P02', "there is no parameter $#{child[:index]}")
+        when :call then raise Error.new('42803', 'aggregate functions are not allowed in DEFAULT expressions') if Functions.aggregate_call?(child)
         end
       end
+      type = domain_param_type(param[:type])
+      raise Error.new('0A000', "a default for a parameter of type #{type} is not supported (a call decides its type)") if PSEUDO_TYPES.include?(type)
       value = compile(node, [])
-      return if host_slot_cost(value, host_argument_kind(value), domain_param_type(param[:type]))
-      raise Error.new('42804', 'function default type mismatch')
+      cast_value(node[:value], type) if Types.untyped_string?(node)
+      return if host_slot_cost(value, host_argument_kind(value), type)
+      raise Error.new('42804', "argument of DEFAULT must be type #{type}, not type #{value.type}")
     end
   end
 end

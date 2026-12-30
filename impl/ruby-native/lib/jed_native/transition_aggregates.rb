@@ -62,8 +62,8 @@ module JedNative
         end
         functions[key] = f
       end
-      if d[:flags].anybits?(64) && (!functions[:final] || functions[:final].strict)
-        raise Error.new('42P13', 'FINALFUNC_EXTRA needs a non-strict final function')
+      if d[:flags].anybits?(64) && functions[:final]&.strict
+        raise Error.new('42P13', 'final function with extra arguments must not be declared STRICT')
       end
       args = d[:args].map { |type| domain_param_type(type) }
       build = lambda do |prefix|
@@ -92,11 +92,8 @@ module JedNative
     end
 
     def transition_catalog_row(d)
-      args = d[:args].join(', ')
+      args = aggregate_arguments(d)
       args = '*' if args.empty?
-      if (n = d[:direct])
-        args = [d[:args].take(n).join(', '), "ORDER BY #{d[:args].drop(n).join(', ')}"].reject(&:empty?).join(' ')
-      end
       options = []
       names = Parser::AGG_OPTIONS.invert
       %i[step state final extra initial moving_step inverse moving_state moving_final moving_initial combine hypothetical].each do |key|

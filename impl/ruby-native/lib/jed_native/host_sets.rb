@@ -12,9 +12,10 @@ module JedNative
 
     def validate_definition(stmt)
       expected = { 'cost' => cost, 'rows' => rows, 'strict' => strict, 'volatility' => 'immutable', 'traps' => true }
-      return if stmt[:returns] == (columns ? 2 : 1) && stmt[:args] == args && stmt[:result] == result &&
-                stmt[:columns] == columns && stmt[:options].all? { |key, value| expected[key] == value }
-      raise Error.new('22023', 'definition does not match set kernel')
+      unless stmt[:returns] == (columns ? 2 : 1) && stmt[:args] == args && stmt[:result] == result && stmt[:columns] == columns
+        raise Error.new('22023', 'definition does not match set kernel')
+      end
+      InternalFunction.check_restated_facts(stmt, expected)
     end
   end
 

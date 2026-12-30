@@ -11,9 +11,8 @@ module JedNative
 
     def validate_definition(stmt)
       expected = { 'cost' => cost, 'volatility' => 'immutable', 'strict' => strict, 'traps' => true }
-      return if stmt[:returns] == 3 && stmt[:args] == args && stmt[:result] == result &&
-                stmt[:options].all? { |key, value| expected[key] == value }
-      raise Error.new('22023', 'definition does not match window kernel')
+      raise Error.new('22023', 'definition does not match window kernel') unless stmt[:returns] == 3 && stmt[:args] == args && stmt[:result] == result
+      InternalFunction.check_restated_facts(stmt, expected)
     end
   end
 

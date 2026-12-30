@@ -332,10 +332,7 @@ module JedNative
         unless kernel && resolved[:result] == result && definition[:returns].zero? && (!definition[:params].last&.dig(:variadic) || args.last.end_with?('[]'))
           raise Error.new('22023', "signature does not match kernel #{name}")
         end
-        facts = { 'cost' => cost, 'volatility' => volatility, 'strict' => strict, 'traps' => false }
-        definition.fetch(:options, {}).each do |key, value|
-          raise Error.new('22023', "option #{key} does not match kernel") unless value == facts[key]
-        end
+        InternalFunction.check_restated_facts(definition, { 'cost' => cost, 'volatility' => volatility, 'strict' => strict, 'traps' => false })
         raise Error.new('XX002', 'kernel version changed') unless definition[:version].zero?
         args = args.each_with_index.map { |t, i| signature[i][:table] ? 'record' : t }
         InternalFunction.new(definition[:name], definition: definition, args: args, returns: result, component_id: name,
