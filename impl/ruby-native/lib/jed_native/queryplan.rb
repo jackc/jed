@@ -625,8 +625,23 @@ module JedNative
       "row(#{fields.join(', ')})"
     end
 
+    # A long AND or OR chain is a deep left spine, so its text is built upward.
+    def plan_connective(expression)
+      operator = expression.value
+      operands = []
+      while expression.kind == :binary && expression.value == operator
+        operands << expression.args[1]
+        expression = expression.args[0]
+      end
+      text = '(' * operands.length + plan_expression(expression)
+      operands.reverse_each { |operand| text << " #{operator} #{plan_expression(operand)})" }
+      text
+    end
+
     def plan_binary(expression, args)
       operator = expression.value
+      return plan_connective(expression) if operator == 'and' || operator == 'or'
+
       if args.any? { |argument| argument.type.to_s.end_with?('[]') } && (name = PLAN_ARRAY_OPERATORS[operator])
         return plan_named_call(name, args)
       end
