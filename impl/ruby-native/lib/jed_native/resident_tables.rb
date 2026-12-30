@@ -136,10 +136,11 @@ module JedNative
 
     def published_scan_units(base, edits, tree)
       units = base[:native_primary_metadata][:scan_units]
+      codec, capacity = statistics_codec, storage_capacity(base)
       changed = nil
       edits.each do |key, row|
         before = stored_point(base, key)
-        added = row && record_scan_units(tree_record(tree, key), storage_capacity(base))
+        added = row && record_scan_units(tree_record(codec, tree, key), capacity)
         next unless added || before && units.key?(before)
         changed ||= units.dup
         changed.delete(before) if before
@@ -148,8 +149,8 @@ module JedNative
       changed ? changed.freeze : units
     end
 
-    def tree_record(node, key)
-      node = node[:children][statistics_codec.child_slot(node, key)] until node[:children].empty?
+    def tree_record(codec, node, key)
+      node = node[:children][codec.child_slot(node, key)] until node[:children].empty?
       node[:recs][node[:keys].bsearch_index { |stored| stored >= key }]
     end
 

@@ -43,6 +43,27 @@ module RubyTableWritesTest
     database&.close
   end
 
+  # Ascending keys enter a writer's last leaf in place: the tree must be the one that separate writers
+  # give, and a root that was read must keep its records.
+  def self.appended_leaves
+    codec = JedNative::FileFormat.new
+    keys = [5, 1, *6..400, 3, 900, 450, *901..1300].map { |n| [n].pack('N') }
+    apart = nil
+    keys.each { |key| apart = JedNative::IndexWriter.new(codec, apart, 256).tap { |writer| writer.add(key) }.root }
+    writer = JedNative::IndexWriter.new(codec, nil, 256)
+    read = keys.each_with_index.filter_map do |key, index|
+      writer.add(key)
+      [index + 1, writer.root] if (index % 97).zero?
+    end
+    raise 'appended keys gave another tree' unless tree_keys(writer.root) == tree_keys(apart)
+    read.each do |count, root|
+      raise 'a root changed after it was read' unless leaf_keys(root) == keys.first(count).sort
+    end
+  end
+
+  def self.tree_keys(node) = [node[:keys], node[:children].map { |child| tree_keys(child) }]
+  def self.leaf_keys(node) = node[:children].empty? ? node[:keys] : node[:children].flat_map { |child| leaf_keys(child) }
+
   # Counts the storage and index keys an engine computes for rows.
   module CountKeys
     attr_accessor :computed_keys
@@ -209,6 +230,7 @@ module RubyTableWritesTest
 
   def self.run
     one_row_keys
+    appended_leaves
     Dir.mktmpdir('jed-ruby-table-writes') do |directory|
       one_row_pages(directory)
       emptied_indexes(directory)
