@@ -196,6 +196,7 @@ module JedNative
       keys = slots.empty? ? AggregateExecution::EMPTY_GROUP_KEYS : ->(row, _) { slots.map { |slot| evaluate(slot, row) } }
       owners = {} if @query_memory
       rows, units = lane_scan(stored, predicate, statement)
+      predicate = residual_filter(stored, predicate, statement)
       groups, runs = fold_lane(rows, predicate, keys, plan.aggregates, scan_units: units, whole: set.empty?, owners: owners)
       return unless groups
       finish_groups(plan, set, groups, runs, owners, scope.length)

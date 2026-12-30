@@ -89,6 +89,7 @@ module JedNative
       @native_stream_scan, @native_reverse_scan, @native_ordered_scan = true, reverse && !wanted.nil?, true
       start = @cost
       input = execute_scan_access(stored, predicate, access) || storage_stream_rows(stored, reverse: reverse && !wanted.nil?)
+      predicate = residual_filter(stored, predicate, statement, access)
       owner, mask = query_memory_owner, query_memory_mask(scope) if @query_memory
       rows = []
       filter_work = 0

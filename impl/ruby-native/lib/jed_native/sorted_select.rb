@@ -20,7 +20,8 @@ module JedNative
       view_query_columns(statement, nil, @outer.flat_map(&:first)) if @environment && !@environment.collations.empty?
       keys = sorted_order_keys(orders, expressions, columns, projections, scope)
       keys.each { |expression| ensure_comparable_type(expression.type) }
-      kernels = native_compiled_kernels(resolved, predicate, expressions, keys, orders: orders)
+      filter = residual_filter(stored, predicate, statement, access)
+      kernels = native_compiled_kernels(resolved, filter, expressions, keys, orders: orders)
       predicate_kernel, projection_kernel, key_kernel = kernels&.predicate, kernels&.projection, kernels&.keys
       offset = statement[:offset] ? evaluate(compile(statement[:offset], []), []) || 0 : 0
       limit = statement[:limit] ? evaluate(compile(statement[:limit], []), []) : nil
@@ -39,6 +40,7 @@ module JedNative
       return super if @query_memory && !spill_available? && keys.any? { |expression| computed_sort_key?(expression) }
       scan_start = @cost if @explain_profile_frames
       input = execute_scan_access(stored, predicate, access)
+      predicate = filter
       unless input
         debit(full_scan_pages(stored))
         charge_scan_payload(stored)

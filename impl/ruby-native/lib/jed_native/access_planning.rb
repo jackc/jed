@@ -60,6 +60,42 @@ module JedNative
       candidates.min_by { |candidate| scan_candidate_rank(candidate) }
     end
 
+    # What a single table's rows are still tested against. An interval set that is the whole WHERE,
+    # `id IN (1, 2, 3)` over an integer primary key, needs no recheck (cost.md "Exact primary-key
+    # membership").
+    def residual_filter(stored, predicate, statement, access = nil)
+      return predicate unless predicate && predicate.instance_variable_get(:@native_in_list)
+      return predicate unless (members = integer_key_members(predicate))
+
+      access ||= scan_access_plan(stored, predicate, statement)
+      return predicate unless access[:kind] == :primary_interval && access[:tuple_members].nil?
+
+      access[:intervals] == members ? nil : predicate
+    end
+
+    # How many members an IN list has when each one is an integer key, else nil.
+    def integer_key_members(expression)
+      count = 0
+      pending = [expression]
+      while (node = pending.pop)
+        if node.kind == :binary && node.value == 'or'
+          pending.concat(node.args)
+        else
+          return nil unless integer_key_member?(node)
+          count += 1
+        end
+      end
+      count
+    end
+
+    def integer_key_member?(member)
+      return false unless member.kind == :binary && member.value == '='
+
+      column, literal = member.args
+      column.kind == :column && Types::INTEGER_BITS.key?(column.type) &&
+        literal.kind == :literal && literal.value.is_a?(Integer) && !literal.extra&.dig(:subquery_origin)
+    end
+
     # Minimum cost; on an exact tie a provably empty candidate wins, else the
     # §9 inventory order (estimator.md §9.1).
     def scan_candidate_rank(candidate)

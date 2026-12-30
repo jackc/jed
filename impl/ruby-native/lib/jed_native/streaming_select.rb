@@ -38,7 +38,8 @@ module JedNative
       pipeline_mode = :stream unless resolved.point || statement[:distinct] || @query_memory ||
                                       @explain_profile_frames || @native_pipeline_disabled
       covered = predicate && access && access[:kind] == :gin && gin_integer_cover?(stored, statement, predicate, expressions, access)
-      kernels = native_compiled_kernels(resolved, predicate, expressions, pipeline: pipeline_mode,
+      filter = access ? residual_filter(stored, predicate, statement, access) : predicate
+      kernels = native_compiled_kernels(resolved, filter, expressions, pipeline: pipeline_mode,
         offset: !!statement[:offset], limit: !!statement[:limit]) unless covered
       pipeline = kernels&.pipeline if pipeline_mode
       predicate_kernel, projection_kernel = kernels&.predicate, kernels&.projection
@@ -59,7 +60,7 @@ module JedNative
         execute_scan_access(stored, predicate, access)
       end
       # Its postings already decided the whole filter.
-      predicate = nil if covered && input
+      predicate = covered && input ? nil : filter
       unless input
         if %i[forward reverse].include?(order)
           input = storage_stream_rows(stored, reverse: order == :reverse)

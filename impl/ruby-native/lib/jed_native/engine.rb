@@ -514,7 +514,10 @@ module JedNative
           predicate = compile_filter(stmt[:where], scope)
           windowed_scan, reverse_windowed = window_ordered_relation(stmt, stored, scope, predicate)
           folded = limited_fold(stmt, stored, scope, predicate) unless windowed_scan
-          scan = primary_scan(stored, predicate) unless windowed_scan || folded
+          unless windowed_scan || folded
+            scan = primary_scan(stored, predicate)
+            predicate = where_node = nil if scan && residual_filter(stored, predicate, stmt).nil?
+          end
           if folded
             rel = Relation.new(columns: scope, rows: [])
           elsif windowed_scan

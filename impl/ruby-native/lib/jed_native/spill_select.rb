@@ -120,7 +120,9 @@ module JedNative
         end
         profile_checkpoint(:scan) if @explain_profile_frames
         filtered = spill_owner(owners, RowSpool)
-        rows.each { |row| filtered.push(row) if !predicate || evaluate(predicate, row) == true }
+        table = single_table_source(sources, joins)
+        filter = table ? residual_filter(table, predicate, statement) : predicate
+        rows.each { |row| filtered.push(row) if !filter || evaluate(filter, row) == true }
         rows.close
         rows = filtered
         profile_checkpoint(:filter) if @explain_profile_frames
@@ -217,6 +219,7 @@ module JedNative
       else
         access = scan_access_plan(stored, predicate, statement)
         selected = execute_scan_access(stored, predicate, access)
+        predicate = residual_filter(stored, predicate, statement, access)
         unless selected
           debit(full_scan_pages(stored))
           charge_scan_payload(stored)
@@ -424,6 +427,12 @@ module JedNative
       else
         ParameterBindings.new(self, {}).relation_columns(source, @outer.flat_map(&:first))
       end
+    end
+
+    def single_table_source(sources, joins)
+      return nil unless sources.length == 1 && joins.empty? && sources.first[:kind] == :table && !@ctes.key?(sources.first[:name])
+
+      @tables[sources.first[:name]]
     end
 
     def spill_source(source, scope, statement, owners)

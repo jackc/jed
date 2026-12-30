@@ -89,6 +89,7 @@ module JedNative
         # An omitted column's default is evaluated in its place among the columns, so that sequence
         # defaults in an ON CONFLICT update interleave with the next candidate's.
         candidate = assignment_columns.each_with_index.map do |column, ordinal|
+          next if column[:generated]
           position = positions[ordinal]
           next default_value(t, defaults[ordinal], column) unless position
           expression = source ? prepared[position] : prepared[row_index][position]

@@ -6,7 +6,7 @@ module JedNative
   # replacing it on any write invalidates this plan and its lookup map together.
   # Other relational shapes continue through the general executor.
   module PreparedSelect
-    Plan = Struct.new(:table, :source, :columns, :projections, :predicate,
+    Plan = Struct.new(:table, :source, :columns, :projections, :predicate, :filter,
                       :parameters, :parameter_types, :lookup, :index, :context, keyword_init: true)
     ReadPlan = Struct.new(:table, :scope, :projections, :expressions, :columns, :predicate,
                           :parameters, :context, :scan_columns, :point, keyword_init: true)
@@ -43,7 +43,7 @@ module JedNative
       bare = plan.projections.all? { |expression| expression.kind == :column }
       pipeline_mode = :array if stored && !plan.lookup && bare &&
                                 !cursor_output? && !@query_memory && !@explain_profile_frames && !@native_pipeline_disabled
-      kernels = native_compiled_kernels(plan, plan.predicate, plan.projections, pipeline: pipeline_mode)
+      kernels = native_compiled_kernels(plan, plan.filter, plan.projections, pipeline: pipeline_mode)
       pipeline = kernels&.pipeline if pipeline_mode
       predicate_kernel, projection_kernel = kernels&.predicate, kernels&.projection
       input = if where_contradiction?(plan.predicate)
@@ -79,7 +79,7 @@ module JedNative
           query_memory_add(gathered_owner, MemorySchedule::ROW) unless input.empty? || plan.predicate&.kind == :literal && plan.predicate.value != true
         end
       end
-      if stored && !plan.predicate && bare &&
+      if stored && !plan.filter && bare &&
          (@query_memory || columnar_cursor?(statement))
         if @max_cost.positive? || @lifetime_max_cost.positive? || @explain_profile_frames
           # Preserve the eager metered/profile lane's original incremental
@@ -120,7 +120,7 @@ module JedNative
           row = input[row_index]
           row_index += 1
           filter_start = @cost if @explain_profile_frames
-          accepted = !plan.predicate || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(plan.predicate, row)) == true
+          accepted = !plan.filter || (predicate_kernel ? predicate_kernel.call(self, row, @params) : evaluate(plan.filter, row)) == true
           profile_accumulate(:filter, @cost - filter_start) if @explain_profile_frames
           next unless accepted
           charge_checked unless settle_rows # row_produced
@@ -340,7 +340,7 @@ module JedNative
         end
       end
       Plan.new(table: stored, source: source, columns: outputs, projections: expressions,
-               predicate: predicate, parameters: parameters,
+               predicate: predicate, filter: stored ? residual_filter(stored, predicate, statement) : predicate, parameters: parameters,
                parameter_types: types, lookup: lookup, index: index)
     end
   end
