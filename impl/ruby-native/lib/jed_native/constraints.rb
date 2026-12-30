@@ -145,8 +145,10 @@ module JedNative
         end
       when :json_image
         reject_index_dependency if expression.args.any? { |argument| json_zoned_argument?(argument) }
-      when :text_builder
+      when :text_builder, :enum_function
         reject_index_dependency
+      when :datetime_format
+        reject_index_dependency if expression.args[0].type == 'timestamptz'
       when :jsonpath_function
         reject_index_dependency unless JsonPathFunctions.volatility(expression.value) == 'immutable'
       when :call
@@ -157,7 +159,9 @@ module JedNative
           index = FunctionCatalog::SIGNATURES[name].index(signature)
           volatility = entries[index][1]
           epoch = name == 'date_part' && expression.args[0].kind == :literal && expression.args[0].value.to_s.downcase == 'epoch'
-          reject_index_dependency unless volatility == 'immutable' || epoch
+          # An explicit zone makes the instant independent of the session.
+          zoned = name == 'make_timestamptz' && types.length == 7
+          reject_index_dependency unless volatility == 'immutable' || epoch || zoned
         end
         if %w[to_json to_jsonb array_to_json row_to_json json_scalar json_build_array jsonb_build_array json_build_object jsonb_build_object].include?(name)
           reject_index_dependency if types.any? { |type| type_contains_timestamptz?(type) }
@@ -170,10 +174,11 @@ module JedNative
       when :cast
         source = expression.args[0]
         target = expression.type
-        crosses_zone = (source.type == 'timestamptz' && %w[date timestamp text].include?(target)) ||
+        crosses_zone = (source.type == 'timestamptz' && %w[date timestamp time text].include?(target)) ||
                        (%w[date timestamp].include?(source.type) && target == 'timestamptz') ||
                        (target == 'text' && type_contains_timestamptz?(source.type))
-        runtime_date = source.type == 'text' && %w[date timestamp timestamptz].include?(target) && source.kind != :literal
+        runtime_date = source.kind != :literal && (%w[text bpchar].include?(source.type) && %w[date time timestamp timestamptz].include?(target) ||
+                                                   source.type == 'bpchar' && target == 'interval')
         reject_index_dependency if crosses_zone || runtime_date
         # An enum's text casts (and their element-wise array forms) read the
         # catalog: they are stable (enum.md §2).

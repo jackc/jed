@@ -130,7 +130,7 @@ module JedNative
         next false unless operand && repeatable_literal?(literal)
 
         prior = seen[[literal.kind, literal.type, literal.value]]
-        next true if prior.any? { |other| same?(operand, other) }
+        next true if prior.any? { |other| same_operand?(operand, other) }
 
         prior << operand
         false

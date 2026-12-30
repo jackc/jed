@@ -320,7 +320,7 @@ module JedNative
     end
 
     def equal?(left, right)
-      @engine.send(:same_key_expression?, left, right) && ordering_collation(left) == ordering_collation(right)
+      @engine.send(:same_expression?, left, right) && ordering_collation(left) == ordering_collation(right)
     end
 
     def ordering_collation(expression)

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'plan_shape'
+
 module JedNative
   # Collect into one fresh result instead of building and concatenating arrays
   # at every node. Expression identity, duplicates and traversal order survive.
@@ -116,6 +118,57 @@ module JedNative
       end
       true
     end
+
+    # Structural equality for the implication prover, conflict inference and the
+    # estimator, which recognize fewer shapes than an access path's key match
+    # (indexes.md §5.1). An unrecognized shape equals nothing, itself included.
+    def same_expression?(left, right) = same_key_expression?(left, right) && comparable_shape?(left)
+
+    COMPARED_ARITHMETIC = %w[+ - * / % & | # << >> ||].freeze
+    COMPARED_TESTS = ['not', 'is null', 'is not null', '-', '~', *PlanShape::BOOLEAN_TESTS].freeze
+    COMPARED_CASTS = [*Types::INTEGER_BITS.keys, 'boolean', 'decimal', 'f32', 'f64', 'json', 'jsonb', 'jsonpath'].freeze
+    # Calls whose resolved node is no plain scalar call.
+    UNCOMPARED_CALLS = [*Types::RANGES.keys, 'int4range', 'int8range', 'range_merge', 'isempty', 'lower_inc', 'upper_inc', 'lower_inf', 'upper_inf',
+                        'cardinality', 'string_to_array', 'date_trunc', 'extract', 'timezone', 'num_nulls', 'num_nonnulls', 'pi'].freeze
+
+    def comparable_shape?(expression)
+      pending = [expression]
+      until pending.empty?
+        node = pending.pop
+        return false unless node.is_a?(Expression) && comparable_node?(node)
+        pending.concat(node.args) if node.args
+      end
+      true
+    end
+
+    def comparable_node?(node)
+      case node.kind
+      when :column, :collate, :numeric_context, :aggregate_lane, :datetime_format, :number_format then true
+      when :literal
+        node.value.nil? || %w[text unknown boolean].include?(node.type) || Types::INTEGER_BITS.key?(node.type) ||
+          node.extra.is_a?(Hash) && !node.extra[:native_integer_bound].nil?
+      when :unary then COMPARED_TESTS.include?(node.value)
+      when :binary
+        %w[and or].include?(node.value) || PlanShape::COMPARISONS.key?(node.value) ||
+          COMPARED_ARITHMETIC.include?(node.value) && node.args.none? { |arg| container_type?(arg.type) }
+      when :call
+        !UNCOMPARED_CALLS.include?(node.value) && !node.value.start_with?('array_') &&
+          !(%w[lower upper].include?(node.value) && Types::RANGES.key?(node.args[0].type))
+      when :cast then node.extra&.dig(:type_mod).nil? && comparable_cast?(node.args[0].type, node.type)
+      else false
+      end
+    end
+
+    def comparable_cast?(source, target)
+      case target
+      when 'text' then source != 'timestamptz' && !container_type?(source) && !@types.key?(source) && !enum_type(source)
+      when 'uuid' then source == 'bytea'
+      when 'bytea' then source == 'uuid'
+      else COMPARED_CASTS.include?(target)
+      end
+    end
+
+    def container_type?(type) = type.end_with?('[]') || Types::RANGES.key?(type)
   end
   Engine.prepend(ExpressionWalks)
 end

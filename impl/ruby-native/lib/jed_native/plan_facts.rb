@@ -86,6 +86,9 @@ module JedNative
 
     def same?(left, right) = @engine.send(:same_key_expression?, left, right)
 
+    # The narrower equality of the estimator (indexes.md §5.1).
+    def same_operand?(left, right) = @engine.send(:same_expression?, left, right)
+
     # The AND or OR chain under a node, left to right.
     def flatten(expression, *kinds)
       parts = []
@@ -296,7 +299,7 @@ module JedNative
         operand, operator, literal = comparison_parts(part)
         next unless operand
         return true if null_constant?(literal)
-        return true if seen.any? { |other, prior, bound| same?(operand, other) && bounds_contradict?(prior, bound, operator, literal) }
+        return true if seen.any? { |other, prior, bound| same_operand?(operand, other) && bounds_contradict?(prior, bound, operator, literal) }
 
         seen << [operand, operator, literal]
       end
@@ -319,7 +322,7 @@ module JedNative
       return false unless operand
 
       other, other_lower = range_operand(right)
-      !other.nil? && lower != other_lower && same?(operand, other)
+      !other.nil? && lower != other_lower && same_operand?(operand, other)
     end
   end
 end

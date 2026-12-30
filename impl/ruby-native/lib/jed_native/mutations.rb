@@ -27,7 +27,10 @@ module JedNative
         end
         # Source types are identical for every row. Keep one descriptor per
         # column instead of allocating rows × columns identical expressions.
-        source.columns.map { |column| Expression.new(kind: :source, type: column[:type]) }
+        source.columns.each_with_index.map do |column, position|
+          adapted = stmt[:adapted_literals]&.key?(position)
+          Expression.new(kind: :source, type: adapted ? t[:columns][indices[position]][:type] : column[:type])
+        end
       else
         # The names of every row resolve before any slot is held to its column's type.
         compiled = inputs.map do |input|
@@ -109,7 +112,11 @@ module JedNative
           expression = source ? prepared[position] : prepared[row_index][position]
           next assign_default(t, values[position], defaults[ordinal], column) unless expression
           next values[position] if source && exact[ordinal]
-          next assign_stored(t, values[position], column, expression) if source
+          if source
+            # A bare literal of the select list was read as its column's type before the source ran.
+            value = stmt[:adapted_literals]&.fetch(position) { values[position] } || values[position]
+            next assign_stored(t, value, column, expression)
+          end
           assign_slot(t, values[position], column, expression, inputs[row_index][position])
         end
         compute_generated(t, candidate, generation)
@@ -504,8 +511,8 @@ module JedNative
           keys = arbiter[:elements].each_with_index.filter_map do |element, position|
             compile_bound(element[:expr], scope, arbiter[:host_deps]) unless arbiter[:columns][position]
           end
-          next false unless expressions.all? { |expression| keys.any? { |key| same_key_expression?(expression[:expr], key) && conflict_decorations_hold?(expression, key) } }
-          next false unless keys.all? { |key| expressions.any? { |expression| same_key_expression?(expression[:expr], key) } }
+          next false unless expressions.all? { |expression| keys.any? { |key| same_expression?(expression[:expr], key) && conflict_decorations_hold?(expression, key) } }
+          next false unless keys.all? { |key| expressions.any? { |expression| same_expression?(expression[:expr], key) } }
           !arbiter[:where] || partial_predicate_implied?(compile_bound(arbiter[:where], scope, arbiter[:host_deps]), premise ? conjunctions(premise) : [])
         end
         raise Error.new('42P10', 'there is no unique or exclusion constraint matching the ON CONFLICT specification') if arbiters.empty?

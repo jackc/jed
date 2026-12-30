@@ -359,7 +359,12 @@ module JedNative
       end
       expression = super
       if expression.is_a?(Expression)
-        enum_check_cast(expression) if expression.kind == :cast
+        if expression.kind == :cast
+          enum_check_cast(expression)
+          # A precision is applied by a cast of its own.
+          inner = expression.args.first
+          enum_check_cast(inner) if inner.kind == :cast && expression.extra&.dig(:type_mod)
+        end
         enum_adapt(expression)
       end
       expression

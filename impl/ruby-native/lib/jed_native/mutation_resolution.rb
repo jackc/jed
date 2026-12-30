@@ -30,25 +30,23 @@ module JedNative
       metadata = query_metadata(query)[:columns]
       raise Error.new('42601', 'INSERT column count mismatch') unless metadata.length == indices.length
       projections = query[:kind] == :select ? query[:columns] : nil
-      changed = false
-      projections = projections&.each_with_index&.map do |projection, index|
+      adapted = {}
+      projections&.each_with_index do |projection, index|
         node = projection[:expr]
-        next projection unless index < indices.length && projection_string_adapts?(query, projection, index)
+        next unless index < indices.length && projection_string_adapts?(query, projection, index)
         target = stored[:columns][indices[index]][:type]
-        next projection unless string_literal_adapts?(target)
+        next unless string_literal_adapts?(target)
         if target == 'date' && DateClock::OFFSETS.key?(node[:value].strip.downcase)
           raise Error.new('22007', 'clock-relative date data requires an explicit cast')
         end
         mod = host_column_typmod(stored[:columns][indices[index]])
         host = host_type(target)
-        value = if mod && host&.typmod_input
-                  read_host_text(node[:value], host, mod, false)
-                else
-                  cast_value(node[:value], target, source_type: 'text')
-                end
+        adapted[index] = if mod && host&.typmod_input
+                           read_host_text(node[:value], host, mod, false)
+                         else
+                           cast_value(node[:value], target, source_type: 'text')
+                         end
         metadata[index] = metadata[index].merge(type: target)
-        changed = true
-        projection.merge(expr: { kind: :literal, type: target, value: value })
       rescue Error => error
         raise place_value_error(error, node)
       end
@@ -61,8 +59,7 @@ module JedNative
                           hint: ErrorDetails::ASSIGNMENT_HINT, position: written && expression_location(written, output_scope(query)))
         end
       end
-      statement = statement.merge(query: query.merge(columns: projections)) if changed
-      super(statement)
+      super(adapted.empty? ? statement : statement.merge(adapted_literals: adapted))
     end
 
     # The string-native types with a class codec (grammar.md, INSERT ... SELECT);
