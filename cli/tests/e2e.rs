@@ -1493,3 +1493,318 @@ fn check_reports_a_file_too_damaged_to_open() {
     );
     remove_db(&db);
 }
+
+/// A database with free pages below its top, so its page-identical and compacted backups differ.
+fn backup_source(path: &std::path::Path) {
+    let r = run(
+        &[
+            "--create",
+            path.to_str().unwrap(),
+            "-q",
+            "-c",
+            "CREATE TABLE t (a i32 PRIMARY KEY, pad text); \
+             INSERT INTO t SELECT g, repeat('x', 200) FROM generate_series(1, 3000) g; \
+             DELETE FROM t WHERE a <= 2900",
+        ],
+        "",
+    );
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+}
+
+fn row_count(path: &std::path::Path) -> String {
+    let r = run(
+        &[
+            "--readonly",
+            path.to_str().unwrap(),
+            "-q",
+            "--format",
+            "csv",
+            "-c",
+            "SELECT count(*) AS n FROM t",
+        ],
+        "",
+    );
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    r.stdout
+}
+
+/// `jed backup` (cli.md §3.3): page-identical by default, `--form compacted` on request, the success
+/// line, and a copy that is a sound database.
+#[test]
+fn backup_writes_both_forms() {
+    let db = tmp("backup_src.jed");
+    backup_source(&db);
+    let db_str = db.to_str().unwrap();
+    let source = std::fs::read(&db).unwrap();
+
+    let identical = tmp("backup_identical.jed");
+    let r = run(&["backup", db_str, identical.to_str().unwrap()], "");
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    let size = std::fs::metadata(&identical).unwrap().len();
+    assert_eq!(
+        r.stdout,
+        format!(
+            "backup written: {} (page_identical, {size} bytes)\n",
+            identical.display()
+        )
+    );
+
+    // Naming the default form writes the same bytes.
+    let named = tmp("backup_named.jed");
+    let r = run(
+        &[
+            "backup",
+            "--form",
+            "page_identical",
+            db_str,
+            named.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    assert!(std::fs::read(&named).unwrap() == std::fs::read(&identical).unwrap());
+
+    let compacted = tmp("backup_compacted.jed");
+    let r = run(
+        &[
+            "backup",
+            db_str,
+            "--form",
+            "compacted",
+            compacted.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    let compacted_size = std::fs::metadata(&compacted).unwrap().len();
+    assert_eq!(
+        r.stdout,
+        format!(
+            "backup written: {} (compacted, {compacted_size} bytes)\n",
+            compacted.display()
+        )
+    );
+    assert!(
+        compacted_size < size,
+        "compacted {compacted_size} >= page-identical {size}"
+    );
+
+    for copy in [&identical, &compacted] {
+        assert_eq!(row_count(copy), "n\n100\n", "{}", copy.display());
+        let r = run(&["check", copy.to_str().unwrap()], "");
+        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{}", r.stdout);
+        assert!(!sibling(copy, ".jedtmp").exists(), "a temp file was left");
+    }
+    assert!(
+        std::fs::read(&db).unwrap() == source,
+        "a backup wrote to its source"
+    );
+    for path in [&db, &identical, &named, &compacted] {
+        remove_db(path);
+    }
+}
+
+fn sibling(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// The source stays in use (cli.md §3.3): an application owns the file and holds an open write
+/// transaction. `jed backup` neither waits for it nor copies its uncommitted row, and the
+/// application commits afterwards.
+#[test]
+fn backup_copies_a_database_another_process_has_open() {
+    let db = tmp("backup_live.jed");
+    backup_source(&db);
+    let app = jed::Database::open_with_options(&db, jed::OpenOptions::default()).unwrap();
+    let mut writer = app.session(jed::SessionOptions::default());
+    writer.begin(true).unwrap();
+    writer
+        .execute("INSERT INTO t VALUES (9000, 'pending')", &[])
+        .unwrap();
+
+    let copy = tmp("backup_live_copy.jed");
+    let r = run(
+        &["backup", db.to_str().unwrap(), copy.to_str().unwrap()],
+        "",
+    );
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    assert_eq!(row_count(&copy), "n\n100\n");
+
+    writer.commit().unwrap();
+    drop(writer);
+    app.close().unwrap();
+    assert_eq!(row_count(&db), "n\n101\n");
+    remove_db(&db);
+    remove_db(&copy);
+}
+
+#[test]
+fn backup_usage_and_failures_exit_1() {
+    let db = tmp("backup_err.jed");
+    backup_source(&db);
+    let db_str = db.to_str().unwrap();
+    let dest = tmp("backup_err_copy.jed");
+    let dest_str = dest.to_str().unwrap();
+
+    let r = run(&["backup"], "");
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("missing SOURCE"), "stderr: {}", r.stderr);
+    let r = run(&["backup", db_str], "");
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("missing DESTINATION"),
+        "stderr: {}",
+        r.stderr
+    );
+    let r = run(&["backup", "--form", "full", db_str, dest_str], "");
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("bad --form"), "stderr: {}", r.stderr);
+    let r = run(&["backup", db_str, "ssh://dbhost/srv/copy.jed"], "");
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("local path"), "stderr: {}", r.stderr);
+    let r = run(&["backup", "--help"], "");
+    assert_eq!(r.code, 0);
+    assert!(r.stdout.starts_with("usage: jed backup"), "{}", r.stdout);
+    assert!(!dest.exists(), "a refused backup left a destination");
+
+    // A missing source is the open's 58P01, and an existing destination is 58P02 and is kept.
+    let missing = tmp("backup_err_missing.jed");
+    let r = run(&["backup", missing.to_str().unwrap(), dest_str], "");
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("ERROR 58P01"), "stderr: {}", r.stderr);
+    assert!(!dest.exists());
+    std::fs::write(&dest, b"keep").unwrap();
+    for form in ["page_identical", "compacted"] {
+        let r = run(&["backup", "--form", form, db_str, dest_str], "");
+        assert_eq!((r.code, r.stdout.as_str()), (1, ""));
+        assert!(r.stderr.contains("ERROR 58P02"), "stderr: {}", r.stderr);
+    }
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+    assert!(!sibling(&dest, ".jedtmp").exists());
+    remove_db(&db);
+    remove_db(&dest);
+}
+
+/// `jed backup ssh://…` (cli.md §3.3): the copy is written on this host from pages fetched over the
+/// stream, and it is the file a local backup writes, in both forms.
+#[cfg(unix)]
+#[test]
+fn backup_over_ssh_matches_the_local_backup() {
+    let bin = fake_ssh_dir("backup_ssh");
+    let db = bin.join("src.jed");
+    backup_source(&db);
+    let db_str = db.to_str().unwrap();
+    let url = format!("ssh://app@dbhost{db_str}");
+    for form in ["page_identical", "compacted"] {
+        let local = bin.join(format!("local.{form}.jed"));
+        let r = run(
+            &["backup", "--form", form, db_str, local.to_str().unwrap()],
+            "",
+        );
+        assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+        let remote = bin.join(format!("remote.{form}.jed"));
+        let r = run_with_path(
+            &bin,
+            &["backup", "--form", form, &url, remote.to_str().unwrap()],
+        );
+        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{form}");
+        assert!(
+            std::fs::read(&remote).unwrap() == std::fs::read(&local).unwrap(),
+            "{form}: the backup over ssh differs from the local one"
+        );
+        assert_eq!(row_count(&remote), "n\n100\n", "{form}");
+    }
+    let log = std::fs::read_to_string(bin.join("log")).unwrap();
+    assert!(
+        log.lines()
+            .all(|line| line == format!("app@dbhost|jed pages '{db_str}'")),
+        "{log}"
+    );
+
+    // A missing remote file is the remote's 58P01, and nothing is written here.
+    let dest = bin.join("never.jed");
+    let missing = format!("ssh://dbhost{}", bin.join("missing.jed").display());
+    let r = run_with_path(&bin, &["backup", &missing, dest.to_str().unwrap()]);
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("ERROR 58P01"), "stderr: {}", r.stderr);
+    assert!(!dest.exists());
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
+/// An encrypted source (cli.md §3.3): the credential flags unlock it, and the copy is encrypted under
+/// the same credential.
+#[test]
+fn backup_keeps_an_encrypted_database_encrypted() {
+    let db = tmp("backup_enc.jed");
+    let db_str = db.to_str().unwrap();
+    let key = tmp("backup_enc.key");
+    std::fs::write(&key, format!("{}\n", "4a".repeat(32))).unwrap();
+    let key_str = key.to_str().unwrap();
+    let r = run(
+        &[
+            "--create",
+            "--key-file",
+            key_str,
+            db_str,
+            "-q",
+            "-c",
+            "CREATE TABLE t (a i32 PRIMARY KEY, s text); INSERT INTO t VALUES (1, 'secret-backup')",
+        ],
+        "",
+    );
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{}", r.stderr);
+
+    let dest = tmp("backup_enc_copy.jed");
+    let dest_str = dest.to_str().unwrap();
+    let r = run(&["backup", db_str, dest_str], "");
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("ERROR 28P02"), "{}", r.stderr);
+    assert!(r.stderr.contains("--key-file"), "{}", r.stderr);
+    assert!(!dest.exists());
+
+    for form in ["page_identical", "compacted"] {
+        remove_db(&dest);
+        let r = run(
+            &[
+                "backup",
+                "--key-file",
+                key_str,
+                "--form",
+                form,
+                db_str,
+                dest_str,
+            ],
+            "",
+        );
+        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{form}");
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(
+            !bytes.windows(13).any(|w| w == b"secret-backup"),
+            "{form}: the copy holds plaintext"
+        );
+        let r = run(&[dest_str, "-c", "SELECT s FROM t"], "");
+        assert_eq!(r.code, 1, "{form}");
+        assert!(r.stderr.contains("ERROR 28P02"), "{}", r.stderr);
+        let r = run(
+            &[
+                "--key-file",
+                key_str,
+                "--readonly",
+                dest_str,
+                "-q",
+                "--format",
+                "csv",
+                "-c",
+                "SELECT s FROM t",
+            ],
+            "",
+        );
+        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{form}");
+        assert_eq!(r.stdout, "s\nsecret-backup\n", "{form}");
+    }
+    remove_db(&db);
+    remove_db(&dest);
+    let _ = std::fs::remove_file(&key);
+}

@@ -13,6 +13,7 @@ export {
   AsyncTransaction,
 } from "../async/client.ts";
 export type { OperationOptions, SessionSettings } from "../async/client.ts";
+export type { BackupForm } from "../shared.ts";
 export type { RuntimeLimits } from "../async/protocol.ts";
 export { TransportError } from "../async/errors.ts";
 export { EngineError } from "../errors.ts";

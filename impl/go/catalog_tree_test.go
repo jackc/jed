@@ -158,7 +158,7 @@ func TestCatalogTreeDefersAndMigrates(t *testing.T) {
 	// A page-identical backup copies the catalog tree's nodes and the overflow chain of the long
 	// view's body with everything else (spec/pageservice/README.md §6.6).
 	dest := filepath.Join(t.TempDir(), "catalog-tree-backup.jed")
-	if err := backupForTesting(db, dest, true); err != nil {
+	if err := db.Backup(context.Background(), dest, BackupPageIdentical); err != nil {
 		t.Fatalf("page-identical backup: %v", err)
 	}
 	cp, err := Open(dest, OpenOptions{SkipFsync: true})

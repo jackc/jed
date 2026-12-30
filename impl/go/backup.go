@@ -15,15 +15,49 @@ package jed
 // page client reads through the owner with read_pages. It never takes the writer gate.
 
 import (
+	"context"
 	"path/filepath"
 	"sort"
 )
 
-// backupForTesting backs up database main to dest, which must not exist: page-identical when
-// pageIdentical is set, compacted otherwise. The host API's name and shape are not yet decided
-// (spec/design/page-service.md §9); this test-only entry point drives the shared implementation.
-func backupForTesting(db *Database, dest string, pageIdentical bool) error {
-	return db.core.backup(dest, pageIdentical)
+// BackupForm is what [Database.Backup] writes. A call names its form; the zero value is not a form.
+type BackupForm uint8
+
+// Backup forms.
+const (
+	// BackupPageIdentical keeps the database's page numbering and transaction ID: the copy holds
+	// every page the snapshot reaches and its free list, each at its own position. It is the form
+	// that can seed a replica. It needs a file database; an in-memory database fails with SQLSTATE
+	// 0A000.
+	BackupPageIdentical BackupForm = iota + 1
+	// BackupCompacted writes the smallest copy: the snapshot rewritten without its free pages, as
+	// [Database.Compact] would leave the database. It cannot seed a replica.
+	BackupCompacted
+)
+
+// Backup copies database "main" into the new file destination while the database stays in use.
+// The copy holds the state committed when Backup started reading: it reads as a read-only
+// transaction does and never waits for a writer, and commits proceed while it runs. It works on a
+// read-only handle and on a handle of a database another process or host owns, and the result is
+// an ordinary database file. Attachments are not copied. An encrypted database's copy is encrypted
+// under the same credential.
+//
+// ctx is checked before Backup starts. destination must not exist (SQLSTATE 58P02); it is written
+// through a temporary file and renamed into place, so a failed Backup leaves no file there. Backup
+// also fails with 22023 for a form that is neither [BackupPageIdentical] nor [BackupCompacted],
+// 0A000 for a page-identical backup of an in-memory database, and XX001 when a copied page is
+// damaged. Backup is not reachable from SQL and is not charged to any cost limit.
+func (db *Database) Backup(ctx context.Context, destination string, form BackupForm) error {
+	if err := doneErr(contextDone(ctx)); err != nil {
+		return contextError(ctx, err)
+	}
+	switch form {
+	case BackupPageIdentical:
+		return db.core.backup(destination, true)
+	case BackupCompacted:
+		return db.core.backup(destination, false)
+	}
+	return newError(InvalidParameterValue, "a backup form is BackupPageIdentical or BackupCompacted")
 }
 
 // backupMetaRetries bounds the re-pins a page-identical backup makes when later commits overwrite its

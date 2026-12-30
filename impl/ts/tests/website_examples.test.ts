@@ -43,6 +43,11 @@ const cases: Record<string, Example> = {
     query: "SELECT count(*) AS n FROM issues",
     rows: [{ n: 20n }],
   },
+  backup: {
+    output: ["backed up 20 issues"],
+    database: "tracker.jed",
+    seed: true,
+  },
   queries: {
     output: [
       "Insert issues",

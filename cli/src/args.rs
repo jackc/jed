@@ -39,6 +39,8 @@ pub struct Args {
 pub const USAGE: &str = "\
 usage: jed [OPTIONS] [DBFILE]
        jed pages [--read-only] DBFILE   (the remote end of ssh://; jed pages --help)
+       jed backup [--form FORM] SOURCE DESTINATION
+                                        (copy a database that stays in use; jed backup --help)
 
   (no DBFILE)             transient in-memory database
   ssh://[user@]host[:port]/path

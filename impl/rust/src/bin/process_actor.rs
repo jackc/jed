@@ -4,8 +4,8 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use jed::{
-    Argon2Params, AttachSource, CreateOptions, Credential, Database, EngineError, Environment,
-    Locking, OpenOptions, Ownership, Session, SessionOptions, Synchronous, Value,
+    Argon2Params, AttachSource, BackupForm, CreateOptions, Credential, Database, EngineError,
+    Environment, Locking, OpenOptions, Ownership, Session, SessionOptions, Synchronous, Value,
 };
 
 fn main() {
@@ -247,12 +247,15 @@ fn run() -> Result<(), EngineError> {
                     argument
                 })
                 .map(|_| String::new()),
-            // The backup test entry point (spec/design/page-service.md §9): BACKUP <form>\t<dest>.
+            // The host backup (spec/design/api.md §2.10): BACKUP <form>\t<dest>.
             "BACKUP" => {
                 let (form, dest) = argument.split_once('\t').unwrap_or((argument, ""));
-                database
-                    .backup_for_testing(dest, form == "page_identical")
-                    .map(|_| String::new())
+                let form = if form == "page_identical" {
+                    BackupForm::PageIdentical
+                } else {
+                    BackupForm::Compacted
+                };
+                database.backup(dest, form).map(|_| String::new())
             }
             // An encrypted database's credential change and rekey (spec/design/encryption.md §5):
             // CHANGE_KEY <hex>, REKEY <hex> (empty: decrypt).

@@ -199,6 +199,8 @@ Node uses a small first-party native helper solely for OS file locks because Nod
 builds do not load the helper. A missing platform artifact fails closed instead of using PID or mtime
 leases.
 
+<span id="opening-a-database-on-another-machine"></span>
+
 ## Opening a database on another machine
 
 The same page service runs over SSH, with no server to install and no port to open. The `jed` CLI
@@ -243,15 +245,70 @@ The CLI writes enums, domains and composite types in dependency order before the
 them. A domain check added with `NOT VALID` goes after the rows so existing values can still
 load.
 
-Close all handles successfully before copying a database file, and prevent another process from
-opening it during the copy. Copying a file while commits are in flight is not a snapshot backup.
-For a live **plaintext** database, `serialize` exports a consistent committed snapshot as bytes
-([below](#a-database-as-bytes)); it does not change the file format. For encrypted files, close the
-database before copying, since byte export does not yet support encryption.
+Do not copy a database file with `cp` while it is open. Copying a file while commits are in flight
+is not a snapshot, and the copy can be unusable. Use a backup (next), which copies a live database
+safely. For a live **plaintext** database, `serialize` exports a consistent committed snapshot as
+bytes ([below](#a-database-as-bytes)).
 
-The engine has tested online-backup machinery, including page-identical and compacted copies, but
-it is currently exposed only through repository test hooks. A public backup API and CLI command
-remain pending.
+<span id="backing-up-a-live-database"></span>
+
+## Backing up a live database
+
+A backup copies a database into a new file while applications keep reading and writing it. The copy
+holds exactly what was committed when the backup began: later commits are not in it, and neither is
+anything from a transaction that was still open. A backup reads the way a read-only transaction
+does. It never waits for a writer, and writers do not wait for it.
+
+From the command line:
+
+```sh
+jed backup tracker.jed tracker-backup.jed
+jed backup --form compacted ssh://app@db1/srv/tracker.jed tracker-small.jed
+```
+
+The source is a database file or an `ssh://` URL
+([above](#opening-a-database-on-another-machine)). The destination is a path on the machine running
+the command. If an application has the file open, `jed backup` reads through it. Otherwise it opens
+the file itself, read-only, and hands it over if an application starts meanwhile. It never writes to
+the source. `--key-file`, `--passphrase-file` or `--passphrase` unlocks an encrypted source.
+
+From a program, call `backup` on an open handle with the destination and the form:
+
+<CodeTabs topic="backup" />
+
+There are two forms, and every call names one:
+
+- **Page-identical** (`jed backup`'s default) keeps every page at its original position and keeps
+  the database's version. Free pages inside the file are written as zeros, so the copy is about as
+  large as the source. Choose it when in doubt. It is the form a replica will be started from when
+  replication lands.
+- **Compacted** rewrites the data without free pages, as
+  [compaction](#reclaiming-space-compaction) would, so it is the smallest file. Its version is one
+  higher than the source's. It is the only form an in-memory database has.
+
+Either way the result is an ordinary database file: open it like any other. Rules that apply to both
+forms:
+
+- The destination must not exist yet (`58P02`). The backup is written to `<destination>.jedtmp`,
+  synced, and renamed into place, so a backup that fails or is interrupted leaves no file at the
+  destination.
+- Only the main database is copied. Attached databases are not; back up each attached file on its
+  own.
+- An encrypted database's backup is encrypted with the same credential.
+- While a backup runs, pages freed by later commits cannot be reused, so the source file can grow,
+  and [compaction](#reclaiming-space-compaction) fails with `55006` until the backup finishes.
+- Any handle can take a backup: read-only handles, handles on a database another process has open,
+  and handles opened on another machine. A page-identical backup of an in-memory database fails with
+  `0A000`.
+- The backup is checked as it is read: a damaged page stops it with `XX001`.
+- `backup` is a host call. SQL cannot reach it, and it is not charged to any cost limit.
+
+In TypeScript, `backup` is available in Node. The browser has no file system to write to, so there
+it fails with `0A000`; use [`serialize`](#a-database-as-bytes) instead. In Node the backup runs in
+the database's worker, and other calls on that database wait until it finishes.
+
+A backup is not an archive format. Like any jed file, it opens only with a jed version that reads
+its file format. To move data across versions, use `--dump`.
 
 <span id="reclaiming-space-compaction"></span>
 

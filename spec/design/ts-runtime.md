@@ -672,8 +672,9 @@ These remain synchronous and are not required by the browser storage stack:
   two-barrier write the WebCrypto codec awaits.
 - `create`'s whole bootstrap image written in place (OPFS) or through a temp file (Node): an
   encrypted create must first define how bootstrap pages are encoded (encryption.md §4).
-- Host backup (`backupForTesting`, Node only and not on the async surface): it walks the snapshot
-  through the synchronous page read.
+- Host backup (`backup`, api.md §2.10; Node only): it walks the snapshot through the synchronous
+  page read and writes through the Node file host. The async API's `backup` runs it inline in the
+  execution worker. A browser host has no backup implementation registered and answers `0A000`.
 - The directory barrier (Node only) and spill device I/O (spill files are not encoded).
 
 ### 11.2 Ordering across awaits

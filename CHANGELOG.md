@@ -542,9 +542,9 @@ contracts. jed remains a preview, without production or compatibility guarantees
   WebCrypto/OPFS support. The security review remains outstanding.
 - **Migration tooling:** baseline/set-version, progress callbacks, and migration
   renumbering support.
-
-Snapshot backup machinery is implemented and tested, including encrypted and remote
-files, but its public host API and CLI command are not yet defined.
+- **Online backup:** `backup(destination, form)` in the Rust, Go and TypeScript APIs and
+  `jed backup <source> <destination>` in the CLI copy a database that stays in use, as a
+  page-identical or a compacted file. Encrypted and remote (`ssh://`) databases are covered.
 
 ### Changed — planning, resources, and storage
 

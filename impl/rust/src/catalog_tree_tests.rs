@@ -222,7 +222,7 @@ fn catalog_tree_defers_and_migrates() {
     // A page-identical backup copies the catalog tree's nodes and the overflow chain of the long
     // view's body with everything else (spec/pageservice/README.md §6.6).
     let dest = tmp("catalog-tree-backup.jed");
-    db.backup_for_testing(&dest, true)
+    db.backup(&dest, BackupForm::PageIdentical)
         .unwrap_or_else(|e| panic!("page-identical backup: {}", e.message));
     let cp = open(&dest);
     assert_clean(&cp, "the backup");

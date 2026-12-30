@@ -389,18 +389,19 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     arriving mid-compaction, symlink/hard-link lanes, and every Windows/macOS packaging lane.
   - [ ] _decide (maintainer):_ how to configure the remote `jed` binary and the `ssh` command (both
     come from `PATH` today): an environment variable, a flag, or a URL query.
-  - [ ] The public backup API and CLI command. _Decided 2026-12-29:_ `backup(destination, form)` and
-    `jed backup <source> <destination>`
-    ([operational-durability.md §8](spec/design/operational-durability.md)). Not built: each core has
-    only a test-only entry point (`BackupForTesting` and equivalents). The CLI writes the
+  - [x] **The public backup API and CLI command.** `backup(destination, form)` in every core
+    ([api.md §2.10](spec/design/api.md)) and `jed backup <source> <destination>`
+    ([cli.md §3.3](spec/design/cli.md)), named 2026-12-29
+    ([operational-durability.md §8](spec/design/operational-durability.md)). The CLI writes the
     page-identical form by default.
   - [ ] _follow-on:_ back up a file attachment, and to an OPFS destination.
+  - [ ] _follow-on:_ backup progress reporting, and cancellation of a running backup.
   - [ ] **Phase 7 — replication**: the tee, retained log, `subscribe`, lineage and timelines (a format
     change), replicas, and the encryption key-block item ([replication.md](spec/design/replication.md)).
 - [ ] **Operational durability for production use.** _decide (maintainer):_ ratify or replace the
   [operational-durability.md](spec/design/operational-durability.md) proposal (2026-12-29), then
   apply its §11 amendments. Its build order, each step testable alone:
-  - [ ] the public backup API and `jed backup` (names decided, see the backup item above);
+  - [x] the public backup API and `jed backup` (landed, see the backup item above);
   - [ ] the local durable acknowledgement and group commit: a commit level, `wait_durable`,
     `durable_version`, `flush`, the waiter-driven flush, and a begin after durability. Adds a
     concurrent-committer benchmark. _(size: L)_

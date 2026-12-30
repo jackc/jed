@@ -22,6 +22,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname } from "node:path";
 
+import { backupCore } from "./backup.ts";
 import { type BlockStore, ClosedBlockStore } from "./blockstore.ts";
 import { FileBlockStore } from "./fileblockstore.ts";
 import { DEFAULT_PAGE_SIZE, Engine, type Snapshot } from "./executor.ts";
@@ -65,6 +66,7 @@ import {
   buildInMemory,
   Database,
   type OpenedAttachment,
+  registerBackup,
   registerFileAttachOpener,
   registerFileCompactor,
   type RekeyTarget,
@@ -745,6 +747,10 @@ export const osFiles: FileHost = {
 // Register the Node file host as the file compactor (spec/design/api.md §2.6), the same injection as the
 // attach opener above: shared.ts stays browser-clean and reaches compactFile only through this hook.
 registerFileCompactor(compactFile);
+
+// Register the Node backup (spec/design/api.md §2.10) the same way: Database.backup reaches backup.ts
+// only through this hook.
+registerBackup(backupCore);
 
 // The directory barrier the first durable commit after open runs (persist.ts syncDirectoryOnce): the
 // file's real directory, through the database's file host (null is the OS).

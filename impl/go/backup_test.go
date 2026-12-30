@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -80,7 +81,7 @@ func TestCompactedBackupIsTheCompactedFile(t *testing.T) {
 	db := backupFixture(t, path)
 	defer db.Close()
 	dest := filepath.Join(dir, "backup.jed")
-	if err := backupForTesting(db, dest, false); err != nil {
+	if err := db.Backup(context.Background(), dest, BackupCompacted); err != nil {
 		t.Fatal(err)
 	}
 	backup := readFile(t, dest)
@@ -102,7 +103,7 @@ func TestPageIdenticalBackupCopiesReachablePagesAtTheirIndices(t *testing.T) {
 	db := backupFixture(t, path)
 	defer db.Close()
 	dest := filepath.Join(dir, "backup.jed")
-	if err := backupForTesting(db, dest, true); err != nil {
+	if err := db.Backup(context.Background(), dest, BackupPageIdentical); err != nil {
 		t.Fatal(err)
 	}
 	source, mt := committedImage(t, path)
@@ -190,7 +191,7 @@ func TestBackupDoesNotWaitForTheWriterOrReaders(t *testing.T) {
 	}
 	for i, pageIdentical := range []bool{true, false} {
 		dest := filepath.Join(dir, "backup"+string(rune('a'+i))+".jed")
-		if err := backupForTesting(db, dest, pageIdentical); err != nil {
+		if err := db.Backup(context.Background(), dest, backupForm(pageIdentical)); err != nil {
 			t.Fatalf("backup (page-identical %v) under an open writer: %v", pageIdentical, err)
 		}
 		copyDB, err := Open(dest, OpenOptions{SkipFsync: true})
@@ -216,7 +217,7 @@ func TestBackupPreconditions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pageIdentical := range []bool{true, false} {
-		if code := backupCode(t, backupForTesting(db, dest, pageIdentical)); code != "58P02" {
+		if code := backupCode(t, db.Backup(context.Background(), dest, backupForm(pageIdentical))); code != "58P02" {
 			t.Fatalf("an existing destination: %s, want 58P02", code)
 		}
 	}
@@ -232,12 +233,12 @@ func TestBackupPreconditions(t *testing.T) {
 	if _, err := mem.Exec(t.Context(), "INSERT INTO m SELECT g, g::text FROM generate_series(1, 50) g"); err != nil {
 		t.Fatal(err)
 	}
-	if code := backupCode(t, backupForTesting(mem, filepath.Join(dir, "mem.jed"), true)); code != "0A000" {
+	if code := backupCode(t, mem.Backup(context.Background(), filepath.Join(dir, "mem.jed"), BackupPageIdentical)); code != "0A000" {
 		t.Fatalf("a page-identical backup of an in-memory database: %s, want 0A000", code)
 	}
 	// The compacted form copies an in-memory database to a file (SQLite's VACUUM INTO from :memory:).
 	memDest := filepath.Join(dir, "mem-compacted.jed")
-	if err := backupForTesting(mem, memDest, false); err != nil {
+	if err := mem.Backup(context.Background(), memDest, BackupCompacted); err != nil {
 		t.Fatal(err)
 	}
 	copyDB, err := Open(memDest, OpenOptions{SkipFsync: true})
@@ -247,5 +248,73 @@ func TestBackupPreconditions(t *testing.T) {
 	defer copyDB.Close()
 	if n := countRows(t, copyDB, "m"); n != 50 {
 		t.Fatalf("the in-memory backup holds %d rows, want 50", n)
+	}
+}
+
+func backupForm(pageIdentical bool) BackupForm {
+	if pageIdentical {
+		return BackupPageIdentical
+	}
+	return BackupCompacted
+}
+
+// A backup changes nothing in its source, so a read-only handle takes one (api.md §2.10), and the
+// copy is the one a writable handle writes.
+func TestBackupFromAReadOnlyHandle(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.jed")
+	db := backupFixture(t, path)
+	forms := []struct {
+		name string
+		form BackupForm
+	}{{"page_identical", BackupPageIdentical}, {"compacted", BackupCompacted}}
+	for _, f := range forms {
+		if err := db.Backup(context.Background(), filepath.Join(dir, "writable."+f.name+".jed"), f.form); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	source := readFile(t, path)
+
+	readOnly, err := Open(path, OpenOptions{ReadOnly: true, SkipFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	for _, f := range forms {
+		dest := filepath.Join(dir, "read-only."+f.name+".jed")
+		if err := readOnly.Backup(context.Background(), dest, f.form); err != nil {
+			t.Fatalf("%s backup from a read-only handle: %v", f.name, err)
+		}
+		if !bytes.Equal(readFile(t, dest), readFile(t, filepath.Join(dir, "writable."+f.name+".jed"))) {
+			t.Fatalf("%s: the read-only handle's copy differs from the writable handle's", f.name)
+		}
+	}
+	if !bytes.Equal(readFile(t, path), source) {
+		t.Fatalf("a backup wrote to its source")
+	}
+}
+
+// The Go surface of Backup (api.md §2.10, §11.8): the form is named in every call, and the context
+// is checked before the backup starts.
+func TestBackupFormAndContext(t *testing.T) {
+	dir := t.TempDir()
+	db := backupFixture(t, filepath.Join(dir, "db.jed"))
+	defer db.Close()
+	dest := filepath.Join(dir, "backup.jed")
+	for _, form := range []BackupForm{0, BackupCompacted + 1} {
+		if code := backupCode(t, db.Backup(context.Background(), dest, form)); code != "22023" {
+			t.Fatalf("form %d: %s, want 22023", form, code)
+		}
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := db.Backup(canceled, dest, BackupCompacted); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a canceled context: %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("a refused backup left a destination")
 	}
 }

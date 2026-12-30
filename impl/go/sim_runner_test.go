@@ -2434,7 +2434,11 @@ func (r *simRunner) stepBackup(i int, st simStep) {
 	d := r.main()
 	r.backups++
 	dest := fmt.Sprintf("%s.backup%d", d.file, r.backups)
-	err := backupForTesting(r.db, dest, st.mode == "page_identical")
+	form := BackupCompacted
+	if st.mode == "page_identical" {
+		form = BackupPageIdentical
+	}
+	err := r.db.Backup(context.Background(), dest, form)
 	if err != nil {
 		code := simCode(err)
 		if strings.HasPrefix(code, "non-engine") {

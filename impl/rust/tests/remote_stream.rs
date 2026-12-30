@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use jed::value::Value;
-use jed::{CreateOptions, Credential, Database, OpenOptions};
+use jed::{BackupForm, CreateOptions, Credential, Database, OpenOptions};
 
 fn tmp(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("remote_stream");
@@ -312,10 +312,13 @@ fn the_owner_serves_its_held_key_block_not_the_stored_pages() {
     let mut remote = open_remote_with(&path, Some(Credential::Key(KEY))).unwrap();
     assert_eq!(remote.page_service_role_for_testing(), "client");
     assert_eq!(scalar(&mut remote, "SELECT count(*) FROM t"), 2000);
-    for (form, page_identical) in [("identical", true), ("compacted", false)] {
+    for (form, backup_form) in [
+        ("identical", BackupForm::PageIdentical),
+        ("compacted", BackupForm::Compacted),
+    ] {
         let dest = path.with_extension(format!("planted.{form}.jed"));
         let _ = std::fs::remove_file(&dest);
-        remote.backup_for_testing(&dest, page_identical).unwrap();
+        remote.backup(&dest, backup_form).unwrap();
         let (page2, page3) = key_pages(&dest);
         assert!(
             page2 == held && page3 == held,
@@ -420,8 +423,8 @@ fn backups(db: &Database, path: &Path, tag: &str) -> (Vec<u8>, Vec<u8>) {
     let compacted = path.with_extension(format!("{tag}.compacted.jed"));
     let _ = std::fs::remove_file(&identical);
     let _ = std::fs::remove_file(&compacted);
-    db.backup_for_testing(&identical, true).unwrap();
-    db.backup_for_testing(&compacted, false).unwrap();
+    db.backup(&identical, BackupForm::PageIdentical).unwrap();
+    db.backup(&compacted, BackupForm::Compacted).unwrap();
     (
         std::fs::read(&identical).unwrap(),
         std::fs::read(&compacted).unwrap(),

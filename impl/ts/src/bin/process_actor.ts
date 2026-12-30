@@ -13,7 +13,6 @@ import {
   type Environment,
   EnvironmentBuilder,
   attachFile,
-  backupForTesting,
   crashBeforeNextPageServiceAckForTesting,
   hangUpNextPageServiceAckForTesting,
   intValue,
@@ -169,11 +168,11 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         database.compact(argument || "main");
         break;
       case "BACKUP": {
-        // The backup test entry point (spec/design/page-service.md §9): BACKUP <form>\t<dest>.
+        // The host backup (spec/design/api.md §2.10): BACKUP <form>\t<dest>.
         const tab = argument.indexOf("\t");
         const form = tab < 0 ? argument : argument.slice(0, tab);
         const dest = tab < 0 ? "" : argument.slice(tab + 1);
-        backupForTesting(database, dest, form === "page_identical");
+        database.backup(dest, form === "page_identical" ? "page_identical" : "compacted");
         break;
       }
       // An encrypted database's credential change and rekey (spec/design/api.md): CHANGE_KEY <hex>,

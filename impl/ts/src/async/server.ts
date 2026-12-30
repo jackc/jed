@@ -8,7 +8,7 @@ import { type Argon2Params, type Credential, DEFAULT_ARGON2_PARAMS } from "../cr
 import type { SessionOptions } from "../executor.ts";
 import type { IntegrityCheckOptions } from "../integrity.ts";
 import { PrivilegeSet } from "../privileges.ts";
-import type { Database, Session } from "../shared.ts";
+import type { BackupForm, Database, Session } from "../shared.ts";
 import type { Value } from "../value.ts";
 import { encodeError, TransportError } from "./errors.ts";
 import {
@@ -488,6 +488,17 @@ export class RuntimeServer {
       if (typeof args.bytes !== "bigint")
         throw new TransportError("PROTOCOL", "storage bytes must be a bigint");
       db.setMaxStorageBytes(args.name, args.bytes);
+      return null;
+    }
+    if (op === "backup") {
+      if (sessionId !== 0)
+        throw new TransportError("PROTOCOL", "database maintenance belongs to the database handle");
+      const { destination, form } = args;
+      if (typeof destination !== "string")
+        throw new TransportError("PROTOCOL", "a backup destination is text");
+      if (typeof form !== "string") throw new TransportError("PROTOCOL", "a backup form is text");
+      // Synchronous in this worker (ts-runtime.md §11.1); an unknown form is the engine's 22023.
+      db.backup(destination, form as BackupForm);
       return null;
     }
     if (op === "serialize") {

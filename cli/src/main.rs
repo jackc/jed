@@ -3,6 +3,7 @@
 //! it links the Rust core through the public embedding API and adds no engine behavior.
 
 mod args;
+mod backup;
 mod check;
 mod credential;
 mod csv;
@@ -47,6 +48,12 @@ fn run() -> u8 {
     // reached as `jed ./check`.
     if argv.first().map(String::as_str) == Some("check") {
         return check::run(&argv[1..]);
+    }
+
+    // `jed backup SOURCE DESTINATION` (cli.md §3.3): the online backup. A database file named
+    // `backup` is reached as `jed ./backup`.
+    if argv.first().map(String::as_str) == Some("backup") {
+        return backup::run(&argv[1..]);
     }
 
     let parsed = match args::parse(argv.into_iter()) {

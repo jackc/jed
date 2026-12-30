@@ -10,6 +10,7 @@ import type { SessionOptions as CoreSessionOptions, TxStatus } from "../snapshot
 import type { Argon2Params, Credential } from "../crypto.ts";
 import type { ScriptSummary } from "../split.ts";
 import type { IntegrityCheckOptions, IntegrityReport } from "../integrity.ts";
+import type { BackupForm } from "../shared.ts";
 import { decodeError, TransportError } from "./errors.ts";
 import { encodeValues, measureValues, WireBudget } from "./wire.ts";
 import { decodePackedRows } from "./packed.ts";
@@ -1088,6 +1089,20 @@ export class AsyncDatabase extends AsyncHandle {
    */
   async compact(name: string): Promise<void> {
     await this.call("compact", { name });
+  }
+  /**
+   * Copy database `"main"` into the new file `destination` while the database stays in use
+   * (spec/design/api.md §2.10). `form` is `"page_identical"` (the copy keeps the database's page
+   * numbering and transaction ID; the form that can seed a replica) or `"compacted"` (the smallest
+   * copy, as `compact` would leave the database). The copy holds what was committed when the backup
+   * began; it reads as a read session does and never waits for a writer. `destination` is a path on
+   * this machine and must not exist (`58P02`); a failed backup leaves no file there. Attachments are
+   * not copied, and an encrypted database's copy is encrypted under the same credential. `22023`
+   * for any other `form`, `0A000` for a page-identical backup of an in-memory database and in the
+   * browser. Other operations on this database wait until the backup finishes.
+   */
+  async backup(destination: string, form: BackupForm): Promise<void> {
+    await this.call("backup", { destination, form });
   }
   /**
    * Export database `name` (`"main"` or an attachment, matched exactly) as bytes (spec/design/api.md

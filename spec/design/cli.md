@@ -51,6 +51,7 @@ binary).
 jed [OPTIONS] [DBFILE]
 jed pages [--read-only] DBFILE
 jed check [--quick] [--constraints] [--max-findings N] [--format text|json] DBFILE   (§3.2)
+jed backup [--form page_identical|compacted] SOURCE DESTINATION                       (§3.3)
 
   (no DBFILE)             transient in-memory database
   ssh://[user@]host[:port]/path
@@ -306,6 +307,44 @@ classic half-applied-migration footgun). It is safe by construction: under autoc
 failed statement already rolled back atomically, and `close()` rolls back any open
 explicit transaction — a failed script never half-commits a block. `--continue-on-error`
 restores the classic behavior and exits `2` if any statement failed.
+
+### 3.3 The `backup` subcommand
+
+`jed backup` is the fourth reserved first-token word: the online backup
+([page-service.md](page-service.md) §9, [api.md](api.md) §2.10) as a command. A database file
+literally named `backup` is reached as `jed ./backup`.
+
+```
+jed backup [--form page_identical|compacted] [credential flags] SOURCE DESTINATION
+
+  --form FORM          page_identical (default) | compacted
+```
+
+It copies the committed state of SOURCE's `main` into the new file DESTINATION while SOURCE stays in
+use: applications keep reading and writing, and the copy holds what was committed when the backup
+began.
+
+- **SOURCE** is a database file or an `ssh://[user@]host[:port]/path` URL (§3). A file is opened
+  **read-only** with `ownership = yield` (page-service.md §8.2): when an application has it open the
+  CLI is a page client of that application, and otherwise it owns the file for the length of the
+  backup and hands it to an application that asks. An `ssh://` source is a read-only page client
+  over `jed pages`, so the pages cross the connection and the copy is written on this host. The
+  backup never writes to SOURCE.
+- **DESTINATION** is a local path that must not exist (`58P02`); an `ssh://` destination is a usage
+  error. It is written through `<DESTINATION>.jedtmp` and renamed into place, so a failed backup
+  leaves nothing there.
+- **`--form`** chooses what is written. `page_identical`, the default (decided 2026-12-29,
+  [operational-durability.md](operational-durability.md) §8), keeps the source's page numbering and
+  `txid`; it is the form that can seed a replica. `compacted` writes the smallest file, the one
+  compaction would leave. The default is one constant in `cli/src/backup.rs`.
+- The §3 credential flags unlock an encrypted SOURCE; the copy is encrypted under the same
+  credential.
+
+On success it prints `backup written: DESTINATION (FORM, N bytes)` to stdout and exits `0`. Every
+failure exits `1`: a usage error, a SOURCE that does not open (`58P01`, `28P02`, …), and a backup that
+fails (`58P02`, `XX001`, …), each reported on stderr as `ERROR CODE: MESSAGE`. If an application takes
+ownership of a file the CLI owns and the backup outlasts the yield grace period, the backup fails
+`08006` and leaves no file; run it again and it copies through the application.
 
 ## 4. The statement splitter
 

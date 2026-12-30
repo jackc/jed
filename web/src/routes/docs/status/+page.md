@@ -63,8 +63,11 @@ jed implements a broad surface, but notable gaps remain. As representative (not 
   composite-typed columns. [Multi-column foreign keys](../sql/tables/) are supported.
 - Browser/OPFS disk spill. Native file hosts spill sorts, hash joins, aggregates, and `DISTINCT`;
   browser and in-memory hosts keep that work resident. Resource budgets are guardrails, not a heap cap.
-- A public online-backup API/CLI command, automatic file-format upgrades, replication, and an
-  outside audit of the encryption (the project's own review is done).
+- Automatic file-format upgrades, replication, and an outside audit of the encryption (the
+  project's own review is done).
+- Backing up an attached database, backing up to browser storage, and backup progress reporting.
+  [Online backup](../api/opening-a-database/#backing-up-a-live-database) of the main database is
+  implemented.
 
 Temporary and recursive views, keyable composites with keyable fields, enum types, domains,
 `time without time zone`, blank-padded `char(n)`, typed arrays (`numeric(p,s)[]`, `varchar(n)[]`),

@@ -396,7 +396,7 @@ func TestEncryptedDatabaseBacksUpInBothForms(t *testing.T) {
 		pageIdentical bool
 	}{{"pages", true}, {"compact", false}} {
 		dest := filepath.Join(dir, "enc_backup_"+form.name+".jed")
-		if err := backupForTesting(db, dest, form.pageIdentical); err != nil {
+		if err := db.Backup(context.Background(), dest, backupForm(form.pageIdentical)); err != nil {
 			t.Fatalf("%s: %v", form.name, err)
 		}
 		copied, err := os.ReadFile(dest)
@@ -433,7 +433,7 @@ func TestEncryptedDatabaseBacksUpInBothForms(t *testing.T) {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(dir, "enc_backup_changed.jed")
-	if err := backupForTesting(db, dest, true); err != nil {
+	if err := db.Backup(context.Background(), dest, BackupPageIdentical); err != nil {
 		t.Fatal(err)
 	}
 	if c := encOpenCode(dest, encKey()); c != "28P01" {
@@ -500,7 +500,7 @@ func TestEncryptedOwnerNeverCopiesAKeyBlockAlteredAtRest(t *testing.T) {
 		pageIdentical bool
 	}{{"pages", true}, {"compact", false}} {
 		dest := filepath.Join(dir, "enc_planted_"+form.name+".jed")
-		if err := backupForTesting(db, dest, form.pageIdentical); err != nil {
+		if err := db.Backup(context.Background(), dest, backupForm(form.pageIdentical)); err != nil {
 			t.Fatalf("%s: %v", form.name, err)
 		}
 		page2, page3 := encKeyPages(t, dest)

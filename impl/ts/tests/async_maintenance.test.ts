@@ -1,5 +1,5 @@
 // Host maintenance on the public async API (spec/design/ts-runtime.md §10; api.md §2.6 and
-// Encryption at rest): compact, changeCredential and rekey cross the worker boundary to the same engine
+// §2.10 and Encryption at rest): compact, backup, changeCredential and rekey cross the worker boundary to the same engine
 // calls the synchronous API makes. The engine contract itself is tested in encryption.test.ts and the
 // compaction tests; these exercise the transport, the never-waits rule against the worker's own
 // sessions and cursors, and SQLSTATEs surviving the boundary. Host-API surface (CLAUDE.md §10).
@@ -83,6 +83,75 @@ test("compact returns dead pages and never waits for a session", async () => {
     assert.equal(await count(reopened), 101n);
   } finally {
     await reopened.close();
+  }
+});
+
+// backup (api.md §2.10) crosses the worker boundary to the engine's synchronous backup.
+test("backup writes both forms while the database stays open", async () => {
+  const path = join(scratch, "backup-source.jed");
+  const db = await createDatabase(path, { pageSize: PAGE, skipFsync: true });
+  try {
+    await populate(db);
+    await db.execute("DELETE FROM t WHERE id > 100");
+
+    // An open write transaction and an open cursor do not block a backup, and the pending row is
+    // not in the copy.
+    const session = await db.session();
+    const tx = await session.begin();
+    await tx.execute("INSERT INTO t VALUES (5000, 'pending')");
+    const rows = await db.query("SELECT id FROM t");
+    const sizes: number[] = [];
+    for (const form of ["page_identical", "compacted"] as const) {
+      const dest = join(scratch, `backup.${form}.jed`);
+      await db.backup(dest, form);
+      sizes.push(statSync(dest).size);
+      await assert.rejects(db.backup(dest, form), sqlstate("58P02"));
+      const copy = await openDatabase(dest, { skipFsync: true });
+      try {
+        assert.equal(await count(copy), 100n, form);
+      } finally {
+        await copy.close();
+      }
+    }
+    assert.ok(sizes[1]! < sizes[0]!, `compacted ${sizes[1]} >= page-identical ${sizes[0]}`);
+    await rows.close();
+    await tx.rollback();
+    await session.close();
+
+    const fresh = join(scratch, "backup-refused.jed");
+    await assert.rejects(db.backup(fresh, "full" as "compacted"), sqlstate("22023"));
+    await assert.rejects(
+      db.backup(7 as unknown as string, "compacted"),
+      (error: unknown) => error instanceof TransportError && error.code === "PROTOCOL",
+    );
+    await assert.rejects(
+      db.backup(fresh, 7 as unknown as "compacted"),
+      (error: unknown) => error instanceof TransportError && error.code === "PROTOCOL",
+    );
+    assert.throws(() => statSync(fresh), "a refused backup left a destination");
+  } finally {
+    await db.close();
+  }
+});
+
+test("an in-memory database has only the compacted backup", async () => {
+  const db = await createMemoryDatabase();
+  try {
+    await populate(db);
+    await assert.rejects(
+      db.backup(join(scratch, "memory.page_identical.jed"), "page_identical"),
+      sqlstate("0A000"),
+    );
+    const dest = join(scratch, "memory.compacted.jed");
+    await db.backup(dest, "compacted");
+    const copy = await openDatabase(dest, { skipFsync: true });
+    try {
+      assert.equal(await count(copy), 2000n);
+    } finally {
+      await copy.close();
+    }
+  } finally {
+    await db.close();
   }
 });
 

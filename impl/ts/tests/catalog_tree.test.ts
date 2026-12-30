@@ -13,7 +13,6 @@ import { CAT_STORE_KEY, catMigrateTarget, catTreeVerify } from "../src/catalog_t
 import type { Engine, Snapshot } from "../src/executor.ts";
 import { PageAlloc, toImage } from "../src/format.ts";
 import {
-  backupForTesting,
   createDatabase,
   createMemoryDatabase,
   type Database,
@@ -166,7 +165,7 @@ test("the catalog tree defers and migrates", () => {
     // A page-identical backup copies the catalog tree's nodes and the overflow chain of the long
     // view's body with everything else (spec/pageservice/README.md §6.6).
     const dest = join(scratch, "catalog-tree-backup.jed");
-    backupForTesting(db, dest, true);
+    db.backup(dest, "page_identical");
     const cp = openDatabase(dest, { skipFsync: true });
     try {
       assertClean(cp, "the backup");

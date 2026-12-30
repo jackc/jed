@@ -212,7 +212,7 @@ pub use seam::{
     manual_clock, os_random_source, seeded_random_source, wall_clock,
 };
 pub use session_bindings::{SessionBinding, SessionBindings, SessionKey};
-pub use shared::{AttachSource, Database, Session};
+pub use shared::{AttachSource, BackupForm, Database, Session};
 pub use spill::DEFAULT_WORK_MEM;
 pub use split::{SplitStatements, StatementSpan, split_statements};
 pub use timezone::TimeZoneInfo;

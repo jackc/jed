@@ -245,6 +245,9 @@ replayed onto. The host API names the form in every call and has no default.
 
 Open: attachments and progress reporting (page-service.md §9 lists them).
 
+Built: the host call is [api.md](api.md) §2.10 and the command is [cli.md](cli.md) §3.3, which opens a
+local source read-only.
+
 ## 9. Replication
 
 The block-shipping design stands (replication.md; page-service.md §10). These points amend it.

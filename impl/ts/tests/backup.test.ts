@@ -16,7 +16,6 @@ import { type CommitMeta, metaChecksum, parseCommitMeta } from "../src/commit_ma
 import { metaPage } from "../src/format.ts";
 import type { SharedPaging } from "../src/paging.ts";
 import {
-  backupForTesting,
   createDatabase,
   createMemoryDatabase,
   type Database,
@@ -101,7 +100,7 @@ test("a compacted backup is the compacted file", () => {
   const path = tmp("compacted.jed");
   const db = backupFixture(path);
   const dest = tmp("compacted-backup.jed");
-  backupForTesting(db, dest, false);
+  db.backup(dest, "compacted");
   const backup = new Uint8Array(readFileSync(dest));
   db.compact("main");
   const compacted = committedImage(path).image;
@@ -114,7 +113,7 @@ test("a page-identical backup copies reachable pages at their indices", () => {
   const path = tmp("identical.jed");
   const db = backupFixture(path);
   const dest = tmp("identical-backup.jed");
-  backupForTesting(db, dest, true);
+  db.backup(dest, "page_identical");
   const { image: source, meta: mt } = committedImage(path);
   assert.notEqual(mt.freeListHead, 0, "the fixture must persist a free list");
   const backup = new Uint8Array(readFileSync(dest));
@@ -176,7 +175,7 @@ test("a backup does not wait for the writer or readers", () => {
   reader.query("SELECT count(*) FROM t").close();
   for (const [i, pageIdentical] of [true, false].entries()) {
     const dest = tmp(`concurrent-backup${"ab"[i]}.jed`);
-    backupForTesting(db, dest, pageIdentical);
+    db.backup(dest, pageIdentical ? "page_identical" : "compacted");
     const copy = openDatabase(dest, { skipFsync: true });
     assert.equal(
       countRows(copy, "t"),
@@ -197,7 +196,7 @@ test("backup preconditions", () => {
   writeFileSync(dest, "keep");
   for (const pageIdentical of [true, false]) {
     assert.equal(
-      errCode(() => backupForTesting(db, dest, pageIdentical)),
+      errCode(() => db.backup(dest, pageIdentical ? "page_identical" : "compacted")),
       "58P02",
       "an existing destination",
     );
@@ -209,15 +208,52 @@ test("backup preconditions", () => {
   mem.execute("CREATE TABLE m (id i64 PRIMARY KEY, v text)");
   mem.execute("INSERT INTO m SELECT g, g::text FROM generate_series(1, 50) g");
   assert.equal(
-    errCode(() => backupForTesting(mem, tmp("mem.jed"), true)),
+    errCode(() => mem.backup(tmp("mem.jed"), "page_identical")),
     "0A000",
     "a page-identical backup of an in-memory database",
   );
   // The compacted form copies an in-memory database to a file (SQLite's VACUUM INTO from :memory:).
   const memDest = tmp("mem-compacted.jed");
-  backupForTesting(mem, memDest, false);
+  mem.backup(memDest, "compacted");
   const copy = openDatabase(memDest, { skipFsync: true });
   assert.equal(countRows(copy, "m"), 50n);
   copy.close();
   mem.close();
+});
+
+// A backup changes nothing in its source, so a read-only handle takes one (api.md §2.10), and the
+// copy is the one a writable handle writes.
+test("backup from a read-only handle", () => {
+  const path = tmp("read-only-source.jed");
+  const db = backupFixture(path);
+  const forms = ["page_identical", "compacted"] as const;
+  for (const form of forms) db.backup(tmp(`writable.${form}.jed`), form);
+  db.close();
+  const source = readFileSync(path);
+
+  const readOnly = openDatabase(path, { readOnly: true, skipFsync: true });
+  for (const form of forms) {
+    const dest = tmp(`read-only.${form}.jed`);
+    readOnly.backup(dest, form);
+    assert.ok(
+      readFileSync(dest).equals(readFileSync(tmp(`writable.${form}.jed`))),
+      `${form}: the read-only handle's copy differs from the writable handle's`,
+    );
+  }
+  readOnly.close();
+  assert.ok(readFileSync(path).equals(source), "a backup wrote to its source");
+});
+
+test("a backup names its form", () => {
+  const db = backupFixture(tmp("form.jed"));
+  const dest = tmp("form-backup.jed");
+  for (const form of ["", "page-identical", "full"]) {
+    assert.equal(
+      errCode(() => db.backup(dest, form as "compacted")),
+      "22023",
+      `form ${JSON.stringify(form)}`,
+    );
+  }
+  assert.ok(!existsSync(dest), "a refused backup left a destination");
+  db.close();
 });

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions};
+use jed::{BackupForm, CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions};
 
 const PAGE: u32 = 4096;
 const PS: usize = PAGE as usize;
@@ -133,7 +133,7 @@ fn compacted_backup_is_the_compacted_file() {
     let path = dir.join("db.jed");
     let db = backup_fixture(&path);
     let dest = dir.join("backup.jed");
-    db.backup_for_testing(&dest, false).unwrap();
+    db.backup(&dest, BackupForm::Compacted).unwrap();
     let backup = std::fs::read(&dest).unwrap();
     db.compact("main").unwrap();
     let (compacted, _) = committed_image(&path);
@@ -156,7 +156,7 @@ fn page_identical_backup_copies_reachable_pages_at_their_indices() {
     let path = dir.join("db.jed");
     let db = backup_fixture(&path);
     let dest = dir.join("backup.jed");
-    db.backup_for_testing(&dest, true).unwrap();
+    db.backup(&dest, BackupForm::PageIdentical).unwrap();
     let (source, meta) = committed_image(&path);
     let txid = be64(&meta, 12);
     let page_count = be32(&meta, 24);
@@ -233,12 +233,13 @@ fn backup_does_not_wait_for_the_writer_or_readers() {
         .unwrap();
     let mut reader = db.read_session();
     reader.execute("SELECT count(*) FROM t", &[]).unwrap();
-    for (i, page_identical) in [true, false].into_iter().enumerate() {
+    for (i, form) in [BackupForm::PageIdentical, BackupForm::Compacted]
+        .into_iter()
+        .enumerate()
+    {
         let dest = dir.join(format!("backup{i}.jed"));
-        db.backup_for_testing(&dest, page_identical)
-            .unwrap_or_else(|e| {
-                panic!("backup (page-identical {page_identical}) under an open writer: {e}")
-            });
+        db.backup(&dest, form)
+            .unwrap_or_else(|e| panic!("backup ({form:?}) under an open writer: {e}"));
         let copy = open_copy(&dest);
         assert_eq!(
             count_rows(&copy, "t"),
@@ -259,9 +260,9 @@ fn backup_preconditions() {
     let db = backup_fixture(&dir.join("db.jed"));
     let dest = dir.join("taken.jed");
     std::fs::write(&dest, b"keep").unwrap();
-    for page_identical in [true, false] {
+    for form in [BackupForm::PageIdentical, BackupForm::Compacted] {
         assert_eq!(
-            code(db.backup_for_testing(&dest, page_identical)),
+            code(db.backup(&dest, form)),
             "58P02",
             "an existing destination"
         );
@@ -284,14 +285,62 @@ fn backup_preconditions() {
         "INSERT INTO m SELECT g, g::text FROM generate_series(1, 50) g",
     );
     assert_eq!(
-        code(mem.backup_for_testing(dir.join("mem.jed"), true)),
+        code(mem.backup(dir.join("mem.jed"), BackupForm::PageIdentical)),
         "0A000",
         "a page-identical backup of an in-memory database"
     );
     // The compacted form copies an in-memory database to a file (SQLite's VACUUM INTO from :memory:).
     let mem_dest = dir.join("mem-compacted.jed");
-    mem.backup_for_testing(&mem_dest, false).unwrap();
+    mem.backup(&mem_dest, BackupForm::Compacted).unwrap();
     let copy = open_copy(&mem_dest);
     assert_eq!(count_rows(&copy, "m"), 50, "the in-memory backup's rows");
     copy.close().unwrap();
+}
+
+/// A backup changes nothing in its source, so a read-only handle takes one (api.md §2.10), and the
+/// copy is the one a writable handle writes.
+#[test]
+fn backup_from_a_read_only_handle() {
+    let dir = tmp_dir("backup-read-only");
+    let path = dir.join("db.jed");
+    let db = backup_fixture(&path);
+    let forms = [
+        ("page_identical", BackupForm::PageIdentical),
+        ("compacted", BackupForm::Compacted),
+    ];
+    for (name, form) in forms {
+        db.backup(dir.join(format!("writable.{name}.jed")), form)
+            .unwrap();
+    }
+    db.close().unwrap();
+    let source = std::fs::read(&path).unwrap();
+
+    let read_only = Database::open_with_options(
+        &path,
+        OpenOptions {
+            read_only: true,
+            skip_fsync: true,
+            ..Default::default()
+        },
+    )
+    .expect("open read-only");
+    for (name, form) in forms {
+        let dest = dir.join(format!("read-only.{name}.jed"));
+        read_only
+            .backup(&dest, form)
+            .unwrap_or_else(|e| panic!("{name} backup from a read-only handle: {e}"));
+        assert!(
+            std::fs::read(&dest).unwrap()
+                == std::fs::read(dir.join(format!("writable.{name}.jed"))).unwrap(),
+            "{name}: the read-only handle's copy differs from the writable handle's"
+        );
+        let copy = open_copy(&dest);
+        assert_eq!(count_rows(&copy, "t"), 100, "{name}");
+        copy.close().unwrap();
+    }
+    read_only.close().unwrap();
+    assert!(
+        std::fs::read(&path).unwrap() == source,
+        "a backup wrote to its source"
+    );
 }

@@ -8338,6 +8338,7 @@ mod attach;
 
 #[path = "backup.rs"]
 mod backup;
+pub use backup::BackupForm;
 
 #[cfg(test)]
 #[path = "cancellation_bench.rs"]

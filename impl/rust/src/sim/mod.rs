@@ -30,7 +30,7 @@ use crate::format::{sim_free_list, sim_meta_of};
 use crate::pager::Pager;
 use crate::paging::{DEFAULT_CACHE_BYTES, cache_budget};
 use crate::seam::{ClockSource, RandomSource, SeededRandom, seeded_random_source};
-use crate::shared::{AttachSource, Database, Session};
+use crate::shared::{AttachSource, BackupForm, Database, Session};
 use disk::{
     Fault, FaultKind, LANE_KEY_SEED, LANE_REPLAY_PAGE, LANE_REPLAY_VERSION, LANE_SESSION,
     MAIN_FILE, SimFs, SimHost, SimSpill, SimStore, decide, fnv,
@@ -3312,10 +3312,12 @@ impl<'a> Runner<'a> {
         self.backups += 1;
         let dest = format!("{}.backup{}", self.main_db().file, self.backups);
         let form = go_quote(&st.mode);
-        if let Err(e) = self
-            .db()
-            .backup_for_testing(&dest, st.mode == "page_identical")
-        {
+        let backup_form = if st.mode == "page_identical" {
+            BackupForm::PageIdentical
+        } else {
+            BackupForm::Compacted
+        };
+        if let Err(e) = self.db().backup(&dest, backup_form) {
             let code = engine_code(&e);
             self.emit(format!(
                 "{{\"i\":{i},\"op\":\"backup\",\"form\":{form},\"error\":{}}}",

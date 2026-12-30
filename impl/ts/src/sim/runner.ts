@@ -29,7 +29,6 @@ import {
   removeStaleTemp,
   repairKeyBlockSteps,
 } from "../file.ts";
-import { backupForTesting } from "../backup.ts";
 import {
   adoptHeldCodecSteps,
   heldKeyStaleSteps,
@@ -2333,7 +2332,7 @@ export class SimRunner {
     this.backups++;
     const dest = `${d.file}.backup${this.backups}`;
     try {
-      backupForTesting(this.database, dest, st.mode === "page_identical");
+      this.database.backup(dest, st.mode === "page_identical" ? "page_identical" : "compacted");
     } catch (e) {
       if (e instanceof SimDeadlock) throw e;
       const code = errCode(e);

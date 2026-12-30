@@ -7,11 +7,6 @@ import "slices"
 // These entry points exist only for repository tooling built with -tags jedtooling.
 // They are excluded from ordinary library builds and are not an embedding API.
 
-// BackupForTesting writes a consistent backup in the requested test format.
-func BackupForTesting(db *Database, dest string, pageIdentical bool) error {
-	return backupForTesting(db, dest, pageIdentical)
-}
-
 // CrashBeforeNextPageServiceAckForTesting injects an owner crash after durability.
 func CrashBeforeNextPageServiceAckForTesting(db *Database) {
 	crashBeforeNextPageServiceAckForTesting(db)

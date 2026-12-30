@@ -3,6 +3,8 @@ const AmbiguousAlias SQLState
 const AmbiguousColumn SQLState
 const AmbiguousFunction SQLState
 const ArraySubscriptError SQLState
+const BackupCompacted BackupForm
+const BackupPageIdentical BackupForm
 const CannotCoerce SQLState
 const CardinalityViolation SQLState
 const CastAssignment CastContext
@@ -560,6 +562,7 @@ method (*AdvancingClock) Reset(int64, int64)
 method (*ArrayVal) Ndim() int
 method (*ArrayVal) Ubound(int) int64
 method (*Database) Attach(context.Context, string, AttachSource, AttachOptions) error
+method (*Database) Backup(context.Context, string, BackupForm) error
 method (*Database) Begin(context.Context, TxOptions) (*Transaction, error)
 method (*Database) BeginFunc(context.Context, TxOptions, func(tx *Transaction) error) error
 method (*Database) ChangeCredential(context.Context, string, *Credential, Argon2Params) error
@@ -854,6 +857,7 @@ type ArrayVal struct
 type AttachFileOptions struct
 type AttachOptions struct
 type AttachSource struct
+type BackupForm uint8
 type CastContext int
 type ClockSource interface
 type CollationInfo struct

@@ -2207,6 +2207,25 @@ export function registerFileCompactor(fn: FileCompactor): void {
   fileCompactor = fn;
 }
 
+// BackupForm is what Database.backup writes (spec/design/api.md §2.10). "page_identical" keeps the
+// database's page numbering and txid: every page the snapshot reaches and its free list, each at its
+// own index; it is the form that can seed a replica, and needs a file database. "compacted" is the
+// smallest copy: the snapshot rewritten without its free pages at txid + 1, as compact would leave it.
+export type BackupForm = "page_identical" | "compacted";
+
+// DatabaseBackup is the host-injected backup behind Database.backup: the Node host (file.ts) registers
+// backup.ts's at load, the same injection as the file compactor, so shared.ts stays browser-clean.
+// core is the handle's shared core.
+type DatabaseBackup = (core: object, destination: string, pageIdentical: boolean) => void;
+
+let databaseBackup: DatabaseBackup | null = null;
+
+// registerBackup installs the host backup that Database.backup uses (called once, at file.ts module
+// load).
+export function registerBackup(fn: DatabaseBackup): void {
+  databaseBackup = fn;
+}
+
 // AttachSource selects the backing for a database attached via Database.attach
 // (spec/design/attached-databases.md §4). A MEMORY source is a fresh, empty in-memory database
 // (Slice 1b); a FILE source opens an existing single-file jed database on disk (Slice 2). Build one with
@@ -2625,6 +2644,34 @@ export class Database {
   // (the browser's WebCrypto, OPFS journal acquisition) is awaited. It cannot be canceled.
   *compactSteps(name: string): Steps<void> {
     yield* uncancelableSteps(this.compactAsSteps(name, name, null));
+  }
+
+  // backup copies database main into the new file destination while the database stays in use
+  // (spec/design/api.md §2.10). The copy holds the state committed when the call pinned it: the call
+  // reads as a read session does and never takes the writer gate, so it never waits and commits
+  // proceed. It works on an owner, a page client (a remote one included) and a read-only handle
+  // alike, and the result is an ordinary database file. Attachments are not copied; an encrypted
+  // database's copy is encrypted under the same credential. form is named in every call (22023 for
+  // any other value). destination must not exist (58P02); it is written through
+  // `<destination>.jedtmp`, synced and renamed into place, so a failure leaves no file there. 0A000
+  // for a page-identical backup of an in-memory database and on a host with no file system (the
+  // browser), XX001 when a copied page is damaged, 08006 when the handle's page-service role changes
+  // during a client's backup. Synchronous (ts-runtime.md §11.1). Not metered and not reachable from
+  // SQL.
+  backup(destination: string, form: BackupForm): void {
+    if (form !== "page_identical" && form !== "compacted") {
+      throw engineError(
+        "invalid_parameter_value",
+        'a backup form is "page_identical" or "compacted"',
+      );
+    }
+    if (databaseBackup === null) {
+      throw engineError(
+        "feature_not_supported",
+        "this host has no file system to write a backup to",
+      );
+    }
+    databaseBackup(this.core, destination, form === "page_identical");
   }
 
   // integrityCheck checks database name — `main` or an attachment, by exact name — and returns its

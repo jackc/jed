@@ -25,13 +25,35 @@ use crate::paging::SharedPaging;
 /// between the pin and the read (each retry pins a newer version).
 const BACKUP_META_RETRIES: usize = 1000;
 
+/// What a backup writes (spec/design/api.md §2.10, spec/design/page-service.md §9). A call names its
+/// form; there is no default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupForm {
+    /// A copy that keeps the database's page numbering and `txid`: every page the snapshot reaches
+    /// and its free list, each at its own index. The form that can seed a replica. A file database
+    /// only: an in-memory database fails with `0A000`.
+    PageIdentical,
+    /// The smallest copy: the snapshot rewritten without its free pages, at `txid + 1`, as
+    /// [`Database::compact`] would leave the database. It cannot seed a replica.
+    Compacted,
+}
+
 impl Database {
-    /// Back up database `main` to `dest`, which must not exist: page-identical when `page_identical`
-    /// is set, compacted otherwise. The host API's name and shape are not yet decided
-    /// (spec/design/page-service.md §9); this test-only entry point drives the shared implementation.
-    #[doc(hidden)]
-    pub fn backup_for_testing(&self, dest: impl AsRef<Path>, page_identical: bool) -> Result<()> {
-        self.0.backup(dest.as_ref(), page_identical)
+    /// Back up database `main` into the new file `destination` while the database stays in use
+    /// (spec/design/api.md §2.10). The copy holds the state committed when the call pinned it: the
+    /// call reads as a read session does and never takes the writer gate, so it never waits and
+    /// commits proceed while it runs. It works on an owner, a page client (a remote one included) and
+    /// a read-only handle alike, and the result is an ordinary database file. Attachments are not
+    /// copied; an encrypted database's copy is encrypted under the same credential.
+    ///
+    /// `destination` must not exist (`58P02`). It is written through `<destination>.jedtmp`, synced
+    /// and renamed into place, so a failure leaves no file there. Other errors: `0A000` for
+    /// [`BackupForm::PageIdentical`] of an in-memory database, `XX001` when a copied page is damaged,
+    /// and `08006` when the handle's page-service role changes during a client's backup. Not metered
+    /// and not reachable from SQL.
+    pub fn backup(&self, destination: impl AsRef<Path>, form: BackupForm) -> Result<()> {
+        self.0
+            .backup(destination.as_ref(), form == BackupForm::PageIdentical)
     }
 
     /// The page-identical backup set of the newest committed version of `main`, ascending, and the

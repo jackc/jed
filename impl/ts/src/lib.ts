@@ -1306,7 +1306,7 @@ export { Database, Session } from "./shared.ts";
 // Host-attached databases (spec/design/attached-databases.md §4): Database.attach/detach + the memory|
 // file source builders. A file source is reserved for Slice 2 (throws 0A000).
 export { attachFile, attachMemory } from "./shared.ts";
-export type { AttachSource, DeserializeOptions } from "./shared.ts";
+export type { AttachSource, BackupForm, DeserializeOptions } from "./shared.ts";
 // Change notifications (spec/design/change-notifications.md): Database.setCommitHook's event and hook.
 export type { CommitEvent, CommitHook } from "./notify.ts";
 export type { ExecutionPath, ExecutionStats } from "./api.ts";

@@ -788,6 +788,59 @@ that receives each commit's database, `txid` and changed tables, SQLite's commit
 commit, never a veto). Both cover other processes' commits through the page service. The contract is
 in [change-notifications.md](change-notifications.md).
 
+### 2.10 Online backup (`backup`)
+
+A host may copy a live database into a new file: **`backup(destination, form)`** (named 2026-12-29).
+`form` is `page_identical` or `compacted`. The mechanism, what each form holds and the rules the copy
+follows are in [page-service.md](page-service.md) §9 and
+[spec/pageservice/README.md](../pageservice/README.md) §6.6; this section is the host call.
+
+| core | spelling |
+|---|---|
+| Rust | `db.backup(destination: impl AsRef<Path>, form: BackupForm) -> Result<()>`; `BackupForm::PageIdentical`, `BackupForm::Compacted` |
+| Go | `db.Backup(ctx, destination string, form BackupForm) error`; `BackupPageIdentical`, `BackupCompacted` |
+| TS | `db.backup(destination: string, form: BackupForm): void` (internal core); `await db.backup(destination, form)` on the Node async API; `BackupForm` is `"page_identical" \| "compacted"` |
+
+- **The form is named in every call.** The host API has no default form
+  ([operational-durability.md](operational-durability.md) §8). Rust's `BackupForm` has no `Default`;
+  Go's zero `BackupForm` is not a form; a value that is neither form is `22023` (Go, TS).
+- **Which form.** The page-identical copy keeps the source's page numbering and `txid`, so it is the
+  form that can seed a replica. The compacted copy is the from-scratch image at `txid + 1`: the
+  smallest file, the one compaction (§2.6) would leave, and the only form an in-memory database has.
+- **It is a reader.** The call pins the committed snapshot as a read session does and never takes the
+  writer gate, so it never waits: commits proceed meanwhile and are not in the copy, and an open
+  transaction's uncommitted changes never are. While it runs its pin holds back the reuse of freed
+  pages and makes compaction fail `55006`, as any reader's does. It changes nothing in the source and
+  works on a read-only handle.
+- **Any role.** An owner, a page client (a remote one included, §2.1) and a handle outside the page
+  service all back up the same way and write the same bytes.
+- **The destination** is a path on this process's file system and must not exist (`58P02`, as
+  `create`). The copy is written to `<destination>.jedtmp`, synced (unless the handle skips fsync),
+  renamed into place, and the directory synced; a failure removes the temp file and leaves no
+  destination. The temp file is made as `create`'s is (§2.6). The result is an ordinary database
+  file, opened with `open`.
+- **`main` only.** Attachments are not copied, and the call takes no database name; backing up a
+  file attachment is a follow-on.
+- **Encrypted databases** are copied encrypted, under the same data key and credential
+  ([encrypted.md](../fileformat/encrypted.md) §13).
+- **A host act**: not metered, no session's cost or memory account is charged, and SQL cannot reach it
+  (CLAUDE.md §13).
+
+Errors: `58P02` when the destination exists; `0A000` for a page-identical backup of an in-memory
+database, and on a host with no file system to write to (the browser; an OPFS destination is a
+follow-on); `22023` for a value that is not a form; `XX001` when a copied page fails its CRC-32 or
+the reachable pages do not match the snapshot's live count; `08006` when the handle's role changes
+during a page client's backup; `58030` for an I/O failure. Nothing is left at the destination after
+an error.
+
+Go's `Backup` takes a context first and checks it before starting (§11.8). On the TypeScript async
+API the call runs in the execution worker, which does nothing else until it returns
+([ts-runtime.md](ts-runtime.md) §11.1); it has no cancellation.
+
+For the same committed history, each form is byte-identical in every core (for an encrypted
+database, up to the fresh salts a compacted copy's reseal draws). The CLI command is `jed backup`
+([cli.md](cli.md) §3.3).
+
 ## 3. Persistence & durability
 
 The on-disk model is the **page-backed copy-on-write B-tree** with **incremental commit**
@@ -1737,7 +1790,7 @@ of an `internal/` package boundary: type aliases would hide the methods from `go
 types would add a conversion to every `Scan`, argument and host-function batch.
 
 Standalone conformance and process actors require the `jedtooling` build tag. The tag enables
-repository-only fault injection, backup test entry points, page-service inspection, spill controls,
+repository-only fault injection, page-service inspection, spill controls,
 and memory/storage invariant instrumentation. Ordinary builds export none of those hooks.
 The standard Go unit task checks both the ordinary library and tagged command packages; corpus,
 mutation, reducer, and page-service tools explicitly build with the tag.
@@ -1775,7 +1828,7 @@ behavior, SQL results, errors and costs are unchanged; only the Go host surface 
   (a composite's fields) as copies; `String()` is the canonical text. `Decimal` exposes
   `ParseDecimal`, `String`, `Cmp` and `IsZero`; its arithmetic, key encoding and codec stay inside
   the core, as do `Interval`'s and the three-valued comparisons.
-- **Host operations.** `Attach`, `Compact`, `Rekey`, `ChangeCredential`, `Serialize`,
+- **Host operations.** `Attach`, `Compact`, `Backup`, `Rekey`, `ChangeCredential`, `Serialize`,
   `UpgradeCollations` and `SetDefaultCollation` take a context first. `Attach` polls it during its
   file-lock wait and page-service election; the collation writes use it for the writer-slot wait;
   the others check it before starting (and after the key derivation). `Attach` takes

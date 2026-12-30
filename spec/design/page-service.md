@@ -579,9 +579,12 @@ through its pager. Common rules ([spec/pageservice/README.md](../pageservice/REA
   index's posting runs (format v47) are records of its entry B+tree, so its tree walk covers them.
 - A backup copies the main database only, also when main has file attachments under the page
   service. It is a host act: not metered, not reachable from SQL.
-- **The host API is not yet named.** Each core exposes a test-only entry point (`BackupForTesting`,
-  `backup_for_testing`, `backupForTesting`); the public name and shape (a destination path and a
-  form; attachments; progress) are a product decision, as is the CLI command.
+- **The host API is `backup(destination, form)`** (decided 2026-12-29), `form` being
+  `page_identical` or `compacted`; the per-core spelling and the call's errors are in
+  [api.md](api.md) §2.10. The CLI command is `jed backup <source> <destination>`
+  ([cli.md](cli.md) §3.3), which opens a local source with `ownership = yield` (§8.2) and an
+  `ssh://` source as a page client, and writes the page-identical form unless `--form` says
+  otherwise. Still open: backing up a file attachment, an OPFS destination, and progress reporting.
 
 ## 10. Replication (amends replication.md)
 
@@ -835,8 +838,9 @@ carries socket and stream connections alike. Unix only, like serving.
    question:** how a deployment configures the remote binary (anything but `jed` on the remote
    `PATH`) and the ssh command — not decided, so nothing is configurable yet.
 6. ✅ **Backup** (landed): page-identical and compacted forms, the client walking its own pinned
-   snapshot (§9, [spec/pageservice/README.md](../pageservice/README.md) §6.6); the host API's public
-   name is open.
+   snapshot (§9, [spec/pageservice/README.md](../pageservice/README.md) §6.6). The public surface
+   landed after it: the host API `backup(destination, form)` in every core ([api.md](api.md) §2.10)
+   and `jed backup` ([cli.md](cli.md) §3.3).
 7. **Replication**: the tee, retained log, `subscribe`, lineage and timelines (format change),
    replicas and read replicas; amend replication.md.
 8. ✅ **Commit notices** (landed in Rust, Go, and TS; protocol version 2): a client commit's table

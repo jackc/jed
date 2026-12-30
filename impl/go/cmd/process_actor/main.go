@@ -184,9 +184,13 @@ func run() error {
 			}
 			err = db.Compact(context.Background(), name)
 		case "BACKUP":
-			// The backup test entry point (spec/design/page-service.md §9): BACKUP <form>\t<dest>.
-			form, dest, _ := strings.Cut(argument, "\t")
-			err = jed.BackupForTesting(db, dest, form == "page_identical")
+			// The host backup (spec/design/api.md §2.10): BACKUP <form>\t<dest>.
+			name, dest, _ := strings.Cut(argument, "\t")
+			form := jed.BackupCompacted
+			if name == "page_identical" {
+				form = jed.BackupPageIdentical
+			}
+			err = db.Backup(context.Background(), dest, form)
 		case "CHANGE_KEY":
 			// An encrypted database's credential change and rekey (spec/design/encryption.md §5):
 			// CHANGE_KEY <hex>, REKEY <hex> (empty: decrypt).

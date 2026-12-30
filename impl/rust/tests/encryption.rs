@@ -10,12 +10,20 @@ use std::path::{Path, PathBuf};
 
 use jed::value::Value;
 use jed::{
-    Argon2Params, CreateOptions, Credential, Database, Environment, MemoryOptions, OpenOptions,
-    SessionOptions,
+    Argon2Params, BackupForm, CreateOptions, Credential, Database, Environment, MemoryOptions,
+    OpenOptions, SessionOptions,
 };
 
 const PAGE: u32 = 1024;
 const KEY: [u8; 32] = [0x4A; 32];
+
+fn backup_form(page_identical: bool) -> BackupForm {
+    if page_identical {
+        BackupForm::PageIdentical
+    } else {
+        BackupForm::Compacted
+    }
+}
 
 fn tmp(name: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -1059,7 +1067,7 @@ fn an_encrypted_database_backs_up_in_both_forms() {
     let source = std::fs::read(&path).unwrap();
     for (form, page_identical) in [("pages", true), ("compact", false)] {
         let dest = tmp(&format!("enc_backup_{form}.jed"));
-        db.backup_for_testing(&dest, page_identical).unwrap();
+        db.backup(&dest, backup_form(page_identical)).unwrap();
         let copy = std::fs::read(&dest).unwrap();
         assert!(!copy.windows(7).any(|w| w == b"secret-"), "{form}");
         let ps = PAGE as usize;
@@ -1088,7 +1096,7 @@ fn an_encrypted_database_backs_up_in_both_forms() {
     db.change_credential("main", Credential::Key([5; 32]), Argon2Params::default())
         .unwrap();
     let dest = tmp("enc_backup_changed.jed");
-    db.backup_for_testing(&dest, true).unwrap();
+    db.backup(&dest, BackupForm::PageIdentical).unwrap();
     assert_eq!(
         open(&dest, Some(Credential::Key(KEY)))
             .err()
@@ -1134,7 +1142,7 @@ fn an_owner_never_copies_a_key_block_altered_at_rest() {
     assert!(page2 == planted && page3 == planted, "the copy is planted");
     for (form, page_identical) in [("pages", true), ("compact", false)] {
         let dest = tmp(&format!("enc_planted_{form}.jed"));
-        db.backup_for_testing(&dest, page_identical).unwrap();
+        db.backup(&dest, backup_form(page_identical)).unwrap();
         let (page2, page3) = key_pages(&dest);
         assert!(
             page2 == held && page3 == held,

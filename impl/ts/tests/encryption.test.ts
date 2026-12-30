@@ -24,7 +24,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { backupForTesting } from "../src/backup.ts";
 import type { Argon2Params, Credential } from "../src/crypto.ts";
 import { crc32Ieee } from "../src/crc32.ts";
 import { PageClient } from "../src/pageservice/client.ts";
@@ -921,7 +920,7 @@ test("an encrypted database backs up in both forms", () => {
     ["compact", false],
   ] as const) {
     const dest = tmp(`enc_backup_${form}.jed`);
-    backupForTesting(db, dest, pageIdentical);
+    db.backup(dest, pageIdentical ? "page_identical" : "compacted");
     const copy = new Uint8Array(readFileSync(dest));
     assert.ok(!contains(copy, "secret-"), form);
     assert.deepEqual(
@@ -953,7 +952,7 @@ test("an encrypted database backs up in both forms", () => {
   // After a credential change the copy carries the new key block.
   db.changeCredential("main", key(5));
   const dest = tmp("enc_backup_changed.jed");
-  backupForTesting(db, dest, true);
+  db.backup(dest, "page_identical");
   assert.equal(openCode(dest, KEY), "28P01");
   const changed = open(dest, key(5));
   assert.deepEqual(summary(changed), before);
@@ -998,7 +997,7 @@ test("an owner never copies a key block altered at rest", () => {
     ["compact", false],
   ] as const) {
     const dest = tmp(`enc_planted_${form}.jed`);
-    backupForTesting(db, dest, pageIdentical);
+    db.backup(dest, pageIdentical ? "page_identical" : "compacted");
     const [page2, page3] = keyPages(dest);
     assert.deepEqual(page2, held, `${form}: page 2 is the owner's held key block`);
     assert.deepEqual(page3, held, `${form}: page 3 is the owner's held key block`);

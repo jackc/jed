@@ -12,8 +12,9 @@
 // works the same in every role: an owner or a handle outside the page service reads its own file, a
 // page client reads through the owner with read_pages. It never takes the writer gate.
 //
-// A Node-host module (it writes through the OS file host by default), reached only from the test
-// barrel (tooling.ts), so the browser bundle never imports it. Mirrors impl/go/backup.go.
+// A Node-host module (it writes through the OS file host by default). file.ts registers backupCore as
+// the host backup behind Database.backup (shared.ts registerBackup), so the browser bundle never
+// imports it. Mirrors impl/go/backup.go.
 
 import { dirname } from "node:path";
 
@@ -52,11 +53,12 @@ type BackupCore = {
   deregister(version: bigint, gen: number): void;
 };
 
-// backupForTesting backs up database main of db to dest, which must not exist: page-identical when
-// pageIdentical is set, compacted otherwise. The host API's name and shape are not yet decided
-// (spec/design/page-service.md §9); this test-only entry point drives the shared implementation.
-export function backupForTesting(db: object, dest: string, pageIdentical: boolean): void {
-  backup((db as { core: BackupCore }).core, dest, pageIdentical);
+// backupCore backs up database main of the handle whose shared core is core to dest, which must not
+// exist: page-identical when pageIdentical is set, compacted otherwise. It is the implementation of
+// Database.backup (spec/design/api.md §2.10), which file.ts registers. A function declaration, so the
+// registration works whichever of the two modules loads first (they import each other).
+export function backupCore(core: object, dest: string, pageIdentical: boolean): void {
+  backup(core as BackupCore, dest, pageIdentical);
 }
 
 // BACKUP_META_RETRIES bounds the re-pins a page-identical backup makes when later commits overwrite its
