@@ -6,7 +6,7 @@
 # row came from projects as NULL. GROUPING(c1,...,ck) returns an integer bitmask: bit (k-1-j) is 1
 # iff c_j was grouped away (NULL because not in this set), 0 if actually grouped. Columns only (the
 # same narrowing as plain GROUP BY); GROUPING() args must be grouping columns (else 42803).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.aggregates, query.group_by, query.having, query.grouping_sets, query.window, query.order_by, query.order_by_expr, query.order_by_grouping, types.i32, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.aggregates, query.group_by, query.having, query.grouping_sets, query.group_by_expr, query.window, query.order_by, query.order_by_expr, query.order_by_grouping, types.i32, resource.cost_metering
 
 statement ok
 CREATE TABLE gt (id i32 PRIMARY KEY, a i32, b i32, v i32)
