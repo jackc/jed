@@ -106,7 +106,7 @@ module JedNative
     end
 
     # Edit the table's trees for the rows a statement writes. `operation` is :insert, :insert_batch,
-    # :upsert, :update, :delete or :merge: each has its own edit order.
+    # :upsert, :update, :rekey, :delete or :merge: each has its own edit order.
     def stage_table_writes(table, writes, operation)
       return if writes.empty?
       if @tables.dig(table[:name], :native_primary_metadata) || table[:native_primary_metadata]
@@ -204,9 +204,13 @@ module JedNative
       staged.primary = writer.root
     end
 
+    # An UPDATE that assigns a key column moves every row it writes, even one that keeps its key; ON
+    # CONFLICT does so when some row has another key (upsert.md §5).
     def rekeyed?(writes, operation)
-      operation != :merge && writes.any? { |write| write.before && write.after && write.moved? }
+      operation == :rekey || operation == :upsert && writes.any? { |write| write.before && write.moved? }
     end
+
+    def update_operation(table, columns) = primary_ordinals(table).intersect?(columns) ? :rekey : :update
 
     # MERGE places rows in action order. ON CONFLICT places every new row before the updated ones.
     def placed_writes(writes, operation)
@@ -290,7 +294,7 @@ module JedNative
       removed = moves.sum { |_, move| move.removals.length }
       added = moves.sum { |_, move| move.insertions.length }
       batched = case operation
-                when :insert_batch, :update, :delete then [removed, added].max >= GinWriter::BATCH_MIN
+                when :insert_batch, :update, :rekey, :delete then [removed, added].max >= GinWriter::BATCH_MIN
                 else false
                 end
       if batched

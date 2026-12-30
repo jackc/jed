@@ -158,6 +158,11 @@ module JedNative
       plan ? compute_generated(t, replacement, plan) : replacement
     end
 
+    # A generated column that the assignments make to be computed again counts as written (§3.2).
+    def assigned_ordinals(assignments)
+      super + (assignments.instance_variable_get(:@native_generated) || []).map(&:first)
+    end
+
     def generation_column_names(node, result = [])
       case node
       when Array then node.each { |child| generation_column_names(child, result) }

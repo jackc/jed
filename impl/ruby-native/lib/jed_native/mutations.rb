@@ -408,6 +408,9 @@ module JedNative
       replacement
     end
 
+    # The columns an UPDATE's SET list writes.
+    def assigned_ordinals(assignments) = assignments.map(&:first)
+
     # What a written row must satisfy: the expression of each virtual NOT NULL column by ordinal, and
     # each CHECK with its name.
     CandidateChecks = Struct.new(:virtual, :checks)

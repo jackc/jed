@@ -124,12 +124,12 @@ module JedNative
           validate_candidate(child, replacement, checks)
           changes << [row, replacement]
         end
-        write = :update
+        write = update_operation(child, locals + (generated || []))
       end
       return if changes.empty?
       rows = pending_rows(child)
       changes.each { |before, after| rows.replace(before, after) }
-      if write == :update
+      unless write == :delete
         validate_rows(child.merge(constraints: child[:constraints].reject { |constraint| %i[check foreign_key].include?(constraint[:kind]) }), rows)
         assigned = foreign[:columns] + (generated || []).map { |index| child[:columns][index][:name] }
         check_written_references(child, rows, changes, assigned: assigned)
@@ -138,7 +138,7 @@ module JedNative
       charge_row_writes(changes, written)
       stage_table_writes(child, written, write)
       @tables[child[:name]] = child.merge(rows: rows, rowids: rows.rowids)
-      enforce_references(child, changes, write)
+      enforce_references(child, changes, write == :delete ? :delete : :update)
       guard
     ensure
       @reference_action_depth = depth if depth

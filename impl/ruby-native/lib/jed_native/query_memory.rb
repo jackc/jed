@@ -130,6 +130,7 @@ module JedNative
         operation = :insert_batch if rows_paid
         operation = :upsert if statement[:on_conflict]
       end
+      operation = update_operation(table, assigned_ordinals(@plan_run.write.assignments)) if operation == :update
       stage_table_writes(table, written, operation)
       result
     end

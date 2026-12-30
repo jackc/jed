@@ -113,6 +113,8 @@ SCENARIOS = {
     s += (1..40).map { |i| "UPDATE p SET a = a + #{i} WHERE id % 97 = #{i}" }
     s << 'UPDATE p SET id = id + 10000 WHERE id > 4000 AND id % 3 = 0'
     s << 'UPDATE p SET id = -id, a = a + 1 WHERE id > 12000'
+    # An assigned key moves the row even when it stays the same.
+    s << 'UPDATE p SET id = id WHERE id % 5 = 1'
     s << 'DELETE FROM p WHERE id BETWEEN 100 AND 3500 AND id % 1024 <> 0'
     s += (1..30).map { |i| "INSERT INTO p VALUES (#{20_000 + i * 13}, #{i}, 'n#{i}')" }
     s << "INSERT INTO p SELECT g, g, 'c' || g::text FROM generate_series(3400, 3700) g ON CONFLICT (id) DO UPDATE SET a = excluded.a + 5"
