@@ -56,6 +56,7 @@ module JedNative
                 (refused[row] ||= {})[position] = error
                 next
               end
+              if (cast = assignment_cast(expression, column)) then next fold_constants(cast) end
               next composite_literal_rows(expression, column[:type]) unless literal_container?(expression)
               expression.extra = expression.extra.merge(values_slot: true) if site_bare_literal?(expression)
               expression
@@ -319,7 +320,8 @@ module JedNative
         else
           expr = fold_constants(compile(node, scope))
           require_written(expr, t[:columns][target], node, scope)
-          expr = assignment_conversion(expr, t[:columns][target])
+          cast = assignment_cast(expr, t[:columns][target])
+          expr = cast ? fold_constants(cast) : assignment_conversion(expr, t[:columns][target])
         end
         if expr.kind == :literal && expr.value.is_a?(String)
           column = t[:columns][target]
@@ -372,6 +374,9 @@ module JedNative
 
       raise Error.new('42804', "column #{column[:name]} is of type #{column[:type]} but expression is of type #{expression.type}")
     end
+
+    # The registered cast a written value takes to its column's type, or nil.
+    def assignment_cast(_expression, _column) = nil
 
     # A SET expression whose conversion to the column's type is a node of its own, metered per row.
     def assignment_conversion(expression, column)

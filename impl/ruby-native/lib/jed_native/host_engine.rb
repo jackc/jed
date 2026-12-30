@@ -464,15 +464,17 @@ module JedNative
       super('decimal', low, value, high, scale)
     end
 
-    # A default is checked against the column's typmod when applied, not when it is shown.
-    def introspection_default(column)
-      return super unless host_column_typmod(column)
+    # A default is checked against the column's typmod when it is applied, not when it is recorded or
+    # shown (PostgreSQL's typmod coercion).
+    def record_default(column, node) = deferring_host_typmod { super }
+
+    def introspection_default(column) = deferring_host_typmod { super }
+
+    def deferring_host_typmod
       deferred, @host_typmod_deferred = @host_typmod_deferred, true
-      begin
-        super
-      ensure
-        @host_typmod_deferred = deferred
-      end
+      yield
+    ensure
+      @host_typmod_deferred = deferred
     end
 
     def introspection_type(column)
@@ -747,6 +749,10 @@ module JedNative
         if value.is_a?(ArrayValue)
           charge_checked
           return render_host_elements(value, expression)
+        end
+        if value.nil?
+          charge_checked
+          return nil
         end
         return super unless value.is_a?(HostValue)
         charge_checked
@@ -1712,13 +1718,7 @@ module JedNative
           raise Error.new('42710', "type \"#{name}\" already exists") if host_type?(name.to_s)
         when :create_table
           host_refuse_incomparable_keys(statement)
-          # A column default is checked at a store, not at CREATE TABLE (PostgreSQL's typmod coercion).
-          begin
-            @host_typmod_deferred = true
-            result = super
-          ensure
-            @host_typmod_deferred = false
-          end
+          result = super
           host_tag_typmod_columns if host_registry.types.each_value.any?(&:class_rule)
           return result
         when :create_index then host_refuse_incomparable_index(statement)
@@ -1842,7 +1842,7 @@ module JedNative
 
     # A host value in JSON is a string of its output (host-types.md §4).
     def json_image_text(value, type, expression = nil, pretty: false)
-      return JsonValue.escape(value.to_s) if value.is_a?(HostValue)
+      return JsonValue.escape(render_value(value, type, meter: true)) if value.is_a?(HostValue)
       super
     end
 
@@ -1880,6 +1880,22 @@ module JedNative
       result
     end
 
+    # A store calls a host type's modifier for every value, whatever expression it came from
+    # (host-types.md §2.5).
+    def store_created_rows(rows, columns)
+      modified = columns.each_index.filter_map do |index|
+        typmod = host_column_typmod(columns[index])
+        [index, host_type(columns[index][:type].to_s.delete_suffix('[]')), typmod] if typmod
+      end
+      return super if modified.empty?
+
+      super(rows.map do |row|
+        row = row.to_a.dup
+        modified.each { |index, host, typmod| row[index] = host_apply_typmod(row[index], host, typmod, false) }
+        row
+      end, columns)
+    end
+
     def host_array_from_text(array, host)
       elements = array.map do |element|
         if element.is_a?(ArrayValue) then host_array_from_text(element, host)
@@ -1906,6 +1922,13 @@ module JedNative
       host_cast_call(cast.function, value)
     end
 
+    # A write's expression converts in a node of its own.
+    def assignment_cast(expression, column)
+      source, target = Types.normalize(expression.type).to_s, column[:type].to_s
+      return super unless !source.end_with?('[]') && host_assignable?(source, target) && !site_bare_literal?(expression)
+      host_cast_expression(registered_cast(source, target.sub(/\(.*\)\z/, '')), expression, target, false, nil)
+    end
+
     def host_assignable?(source, target)
       return false if host_registry.casts.empty? || source == target
       source_array, target_array = source.end_with?('[]'), target.end_with?('[]')
@@ -1923,7 +1946,7 @@ module JedNative
       case expression.kind
       when :host_call then expression.value.volatility == :immutable
       when :host_cast then expression.value.volatility == :immutable && !expression.extra[:array]
-      when :host_conversion then true
+      when :host_conversion then !array_conversion?(expression)
       when :host_typmod, :host_typmod_input then true
       when :binary
         return false if expression.value == '||' && expression.args.any? { |arg| host_type(arg.type)&.codec == 'timestamptz_io' }
@@ -1942,6 +1965,7 @@ module JedNative
 
     def fold_value?(value, type)
       return super unless host_involved?(type.to_s)
+      return false if host_type(type.to_s.delete_suffix('[]'))&.codec == 'timestamptz_io'
       return true if value.nil?
       return value.is_a?(HostValue) unless type.to_s.end_with?('[]')
       value.is_a?(Array) && value.all? { |item| item.nil? || item.is_a?(HostValue) }

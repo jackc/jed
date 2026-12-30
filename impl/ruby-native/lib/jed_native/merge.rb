@@ -381,7 +381,7 @@ module JedNative
         provided[ordinal] = compile(node, scope)
         provided[ordinal] = fold_constants(provided[ordinal]) unless written
         require_written(provided[ordinal], column, node, scope)
-        provided[ordinal] = assignment_conversion(provided[ordinal], column)
+        provided[ordinal] = assignment_cast(provided[ordinal], column) || assignment_conversion(provided[ordinal], column)
       end
       { provided: provided, written: targets, defaults: merge_insert_defaults(t, provided), generation: generation_plan(t) }
     end

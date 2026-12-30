@@ -228,7 +228,7 @@ module JedNative
     def window_operands(expression, entry)
       values = expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, entry[:row], entry[:group]) }
       # Several operands are one row value.
-      debit if AggregateExecution::ROW_OPERANDS.include?(expression.value)
+      debit if row_operand?(expression)
       values
     end
 

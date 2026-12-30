@@ -45,11 +45,15 @@ module JedNative
           next unless column[:domain]
           rows.each { |row| domain_check(row[index], column[:domain]) }
         end
+        rows = store_created_rows(rows, columns)
         @tables[name] = @tables.fetch(name).merge(rows: rows, rowids: (0...rows.length).to_a, next_rowid: rows.length)
       end
       @cte_working_tables = @tables if @cte_working_tables
       Result.new(rows_affected: relation&.rows&.length)
     end
+
+    # A query's values already hold their columns' built-in modifiers.
+    def store_created_rows(rows, _columns) = rows
 
     def expression_name(node)
       node[:kind] == :field ? node[:name] : super

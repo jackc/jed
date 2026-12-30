@@ -205,6 +205,9 @@ module JedNative
     def prefix_window?(plan, window, table)
       return false if !window.partition.empty? || window.order.empty? || primary_order(table, window.order) != plan.physical.primary_order
 
+      # A host window function may read any row of its partition (window.md §5.2a).
+      return false if window.call.extra.is_a?(Hash) && window.call.extra[:host_window]
+
       name = window.call.value
       return true if %w[row_number rank dense_rank].include?(name)
 

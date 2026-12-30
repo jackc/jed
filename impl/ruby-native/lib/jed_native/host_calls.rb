@@ -440,11 +440,19 @@ module JedNative
         return Expression.new(kind: :cast, type: target, args: [argument], extra: { kind: :cast, type: target, implicit: true })
       end
       return host_unify_conversion(argument, target) if host_involved?(argument.type) || host_involved?(target)
-      if argument.kind == :literal
+      conversion = Expression.new(kind: :host_conversion, type: target, args: [argument])
+      if argument.kind == :literal && !array_conversion?(conversion)
         value = cast_value(argument.value, target, source_type: argument.type)
         return Expression.new(kind: :literal, type: target, value: value, extra: { kind: :literal })
       end
-      Expression.new(kind: :host_conversion, type: target, args: [argument])
+      conversion
+    end
+
+    # A conversion of an array's elements is an array cast, which never folds and charges nothing.
+    # Integers of another width are the same values.
+    def array_conversion?(conversion)
+      type = conversion.type.to_s
+      type.end_with?('[]') && !Types::INTEGER_BITS.key?(type.delete_suffix('[]'))
     end
 
     def host_constant(argument, target)

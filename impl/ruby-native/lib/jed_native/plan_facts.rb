@@ -131,6 +131,7 @@ module JedNative
 
         case node.kind
         when :numeric_context, :aggregate_lane, :collate, :host_conversion
+          total += 1 if node.kind == :host_conversion && @engine.array_conversion?(node)
           pending << node.args[0]
           next
         when :cast

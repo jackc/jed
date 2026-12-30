@@ -476,6 +476,13 @@ module JedNative
     # arguments, ORDER BY keys and DISTINCT test. +sink+ receives the argument
     # values, or [values, keys] for an ordered aggregate.
     # +seen+ holds the values a DISTINCT aggregate has taken.
+    def row_operand?(expression)
+      return true if ROW_OPERANDS.include?(expression.value)
+
+      host = expression.extra[:host_aggregate]
+      !!host && expression.args.length > 1
+    end
+
     def aggregate_intake(expression, sink, charged: true, seen: Set.new)
       extra = expression.extra
       orderings = extra[:aggregate_order] || []
@@ -484,7 +491,7 @@ module JedNative
       distinct = extra[:distinct]
       filter = extra[:filter_expr]
       name = expression.value
-      extra_charge = ROW_OPERANDS.include?(name)
+      extra_charge = row_operand?(expression)
       owner = @query_memory && @query_memory_aggregate_owner
       retained = aggregate_retention(expression) if owner && !ordered
       keeps_null = distinct && distinct_keeps_null?(expression)
@@ -495,7 +502,7 @@ module JedNative
         values = argument_kernel ? argument_kernel.call(self, row, @params) : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }
         charge_checked if extra_charge
         if ordered
-          keys = extra[:direct_args] ? values : orderings.map { |compiled, _| evaluate(compiled, row) }
+          keys = orderings.map { |compiled, _| evaluate(compiled, row) }
           charge_sort_keys(keys, labels)
         end
         # Several arguments are one row value to DISTINCT and to the ORDER BY buffer.

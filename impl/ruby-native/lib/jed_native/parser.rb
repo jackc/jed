@@ -1257,7 +1257,7 @@ module JedNative
       end
       type = TYPE_ALIASES.fetch(name, name)
       modifier[:precision] = [modifier[:precision], 6].min if type == 'interval'
-      value = { kind: :cast, expr: string_literal, type: type, type_mod: modifier }
+      value = { kind: :cast, expr: string_literal(true), type: type, type_mod: modifier }
       syntax('no interval qualifier follows a precision') if type == 'interval' && interval_field?
       value
     end
