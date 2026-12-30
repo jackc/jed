@@ -16,6 +16,16 @@ free = cost.call('ROW(2, 1)')
   raise "#{slot} costs #{found} more than a literal ROW" if found != extra
 end
 
+# An ARRAY of string literals is a literal_value too, and a parenthesized field is not.
+db.execute('CREATE TYPE tagged AS (tags text[], n i32)')
+db.execute('CREATE TABLE w (id i32 PRIMARY KEY, v tagged)')
+tagged = ->(slot) { db.execute("INSERT INTO w VALUES (#{id += 1}, #{slot})").cost }
+free = tagged.call('ROW(NULL, 1)')
+{ "ROW(ARRAY['a'], 1)" => 0, "ROW(ARRAY['a', 'b'], 1)" => 0, "ROW(ARRAY['a'], (1))" => 1 }.each do |slot, extra|
+  found = tagged.call(slot) - free
+  raise "#{slot} costs #{found} more than a literal ROW" if found != extra
+end
+
 # A field that no value could fill fails when the statement resolves, though it writes no row.
 db.execute('CREATE TYPE dated AS (d date, a i32[])')
 db.execute('CREATE TABLE u (id i32 PRIMARY KEY, v dated)')

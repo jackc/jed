@@ -281,7 +281,7 @@ module JedNative
       if expression.kind == :array && expression.args.any? { |arg| arg.kind == :row && arg.extra&.dig(:parenthesized) }
         raise Error.new('42804', "column #{column[:name]} is of type #{column[:type]} but expression is of type record[]")
       end
-      read_field_literals(expression, column[:type], node) { |written, type| stored_literal?(written, type) }
+      read_field_literals(expression, column[:type], node) { |written, type| !SourcePosition.expression?(written) && stored_literal?(written, type) }
     rescue Error => error
       bare = node[:kind] == :literal && SourcePosition.of(node) == start
       store_error(error, t) if bare && stored_literal?(node, column[:type])

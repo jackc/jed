@@ -728,11 +728,13 @@ module JedNative
     end
 
     # Whether a constructor is the grammar's literal_value: ROW or ARRAY over literals, parameters
-    # and more of the same. A typed literal or a parenthesized row is an expression.
-    def constructor_facts(node, elements, args)
+    # and more of the same. A typed literal or a parenthesized row is an expression. A node whose
+    # elements are resolved already names the one that was written.
+    def constructor_facts(node, args)
+      node = node[:written] || node
       return { parenthesized: true } if node[:group_row]
       return {} if SourcePosition.expression?(node)
-      literal = elements.zip(args).all? do |element, arg|
+      literal = constructor_elements(node).zip(args).all? do |element, arg|
         next false if SourcePosition.expression?(element)
         case element[:kind]
         when :literal, :param then true
@@ -741,6 +743,8 @@ module JedNative
       end
       literal ? { literal_value: true } : {}
     end
+
+    def constructor_elements(node) = node[:elements] || node[:args] || node[:values]
 
     def site_bare_literal?(expression)
       expression.kind == :literal && expression.extra&.dig(:untyped) && expression.value.is_a?(String) &&
@@ -922,12 +926,11 @@ module JedNative
         Expression.new(kind: kind, type: 'boolean', args: [compile(node[:expr], columns), compile(node[:low] || node[:lower], columns), compile(node[:high] || node[:upper], columns)], extra: node)
       when :array, :row
         raise Error.new('42804', "cannot determine the element type of an empty ARRAY[]; write '{}'::T[]") if empty_array_constructor?(node)
-        elements = node[:elements] || node[:args] || node[:values]
-        args = elements.map { |e| compile(e, columns) }
+        args = constructor_elements(node).map { |e| compile(e, columns) }
         element = site_common_type(args) if kind == :array
         element = 'text' if %w[unknown null].include?(element)
         type = kind == :row ? 'record' : "#{element}[]"
-        Expression.new(kind: kind, type: type, args: args, extra: constructor_facts(node, elements, args))
+        Expression.new(kind: kind, type: type, args: args, extra: constructor_facts(node, args))
       when :subquery, :exists
         Expression.new(kind: kind, type: kind == :exists ? 'boolean' : 'unknown', value: node[:query], extra: { scope: columns, negated: node[:negated] })
       else raise Error.new('0A000', "expression #{kind} is not implemented")

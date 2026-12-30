@@ -1262,7 +1262,7 @@ module JedNative
       when :array
         args = node[:args] || node[:elements]
         return nil unless args.is_a?(Array) && !args.empty?
-        [args, ->(nodes) { node.merge(args: nodes, elements: nil).compact }]
+        [args, ->(nodes) { node.merge(args: nodes, elements: nil, written: node).compact }]
       end
     end
 
