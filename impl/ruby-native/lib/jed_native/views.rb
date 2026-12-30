@@ -754,7 +754,7 @@ module JedNative
                 end
       names = source[:columns] || []
       raise Error.new('42601', 'too many relation column aliases') if names.length > columns.length
-      [source, columns.each_with_index.map { |column, index| column.merge(table: label || column[:table], name: names[index] || column[:name]) }]
+      [source, columns.each_with_index.map { |column, index| column.merge(table: RelationFields.qualifier(source, column), name: names[index] || column[:name]) }]
     end
 
     def freeze_view_expression(value, ctes, scope, dependencies)

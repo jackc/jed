@@ -182,7 +182,7 @@ module JedNative
         columns = columns.reject { |column| column[:qualified_only] }.map { |column| column.except(:function_label) }
       end
       raise Error.new('42P10', 'too many relation column aliases') if source[:columns] && source[:columns].length > columns.length
-      columns = columns.each_with_index.map { |column, index| column.merge(table: label || column[:table], name: source[:columns]&.[](index) || column[:name]) }
+      columns = columns.each_with_index.map { |column, index| column.merge(table: RelationFields.qualifier(source, column), name: source[:columns]&.[](index) || column[:name]) }
       WholeRowColumns.decorate(source, columns, self, ctes)
     end
 

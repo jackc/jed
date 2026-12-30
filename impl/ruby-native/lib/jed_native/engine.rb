@@ -554,7 +554,7 @@ module JedNative
       columns = rel.columns.each_with_index.map do |c, i|
         name = column_names&.dig(i) || (source[:kind] == :function && rel.columns.length == 1 ? source[:alias] : nil) || c[:name]
         type = %w[unknown null].include?(c[:type]) ? 'text' : c[:type]
-        c.merge(table: alias_name || c[:table], name: name, type: type, source_ordinal: i)
+        c.merge(table: RelationFields.qualifier(source, c), name: name, type: type, source_ordinal: i)
       end
       result = Relation.new(columns: columns, rows: rel.rows)
       query_memory_transfer(rel, result) if @query_memory

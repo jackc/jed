@@ -19,6 +19,12 @@ module JedNative
       name
     end
 
+    # The qualifier a FROM item gives its columns. A derived table without an alias has none, and a
+    # parenthesized join without one leaves its members theirs (grammar.md §42, §15).
+    def qualifier(source, column)
+      source[:alias] || source[:name] || (column[:table] unless %i[subquery values].include?(source[:kind]))
+    end
+
     def column(node, relation) = { kind: :column, table: relation, name: node[:name] }
 
     # A stored query may nest deeper than a call stack allows.

@@ -441,7 +441,7 @@ module JedNative
           right = @engine.send(:query_joined_columns, joined, component, join[:kind], scope) { relation(joined, visible) }
           add_relation_labels(joined, labels)
           if join[:on]
-            columns = component + right + outer
+            columns = sibling.call(component + right) + outer
             type = expression(join[:on], columns, 'boolean')
             if known?(type) && !%w[boolean null].include?(type)
               # An operator inside that takes no such operands is reported first.
@@ -506,7 +506,7 @@ module JedNative
       end
       columns = columns.reject { |column| column[:qualified_only] } if node[:kind] == :join_group && name
       raise Error.new('42P10', 'too many relation column aliases') if node[:columns] && node[:columns].length > columns.length
-      columns.each_with_index.map { |column, i| column.merge(table: name || column[:table], name: node[:columns]&.[](i) || column[:name]) }
+      columns.each_with_index.map { |column, i| column.merge(table: RelationFields.qualifier(node, column), name: node[:columns]&.[](i) || column[:name]) }
     end
 
     def expression(node, scope, wanted = nil)
