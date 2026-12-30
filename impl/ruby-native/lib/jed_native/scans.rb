@@ -112,7 +112,7 @@ module JedNative
     # backward walk (indexes.md §11.1) runs backward over tie groups — entries
     # equal before the storage-key suffix — and forward within each, so ties
     # still break PK-ascending; it holds one group, never the whole range.
-    def secondary_walk_entries(stored, name, lower, upper, reverse: @native_reverse_scan)
+    def secondary_walk_entries(stored, name, lower, upper, reverse: false)
       return storage_scan_entries(stored, name, lower: lower, upper: upper) unless reverse
       backward = storage_scan_entries(stored, name, lower: lower, upper: upper, reverse: true)
       Enumerator.new do |output|

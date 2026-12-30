@@ -62,7 +62,7 @@ module JedNative
 
     # The primary keys of a covered GIN scan as rows that hold nothing else, or nil when the operand
     # needs the full scan.
-    def covered_gin_rows(stored, bound, reverse: @native_reverse_scan)
+    def covered_gin_rows(stored, bound, reverse: false)
       keys = gin_candidate_keys(stored, bound) or return nil
       codec = stored[:native_auxiliary_codec]
       primary = primary_ordinals(stored).first

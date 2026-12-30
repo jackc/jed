@@ -25,7 +25,7 @@ module JedNative
 
     def scalar_cursor_plan(statement)
       return unless statement[:kind] == :select && (statement[:from] || []).empty?
-      return if transaction_open? || @max_query_memory_bytes.positive? || @explain_profile_frames
+      return if transaction_open? || @max_query_memory_bytes.positive?
       return unless @outer.empty? && @ctes.empty?
       ast, binding, metadata = cursor_metadata(statement)
       @native_scalar_cursor_plans ||= {}.compare_by_identity

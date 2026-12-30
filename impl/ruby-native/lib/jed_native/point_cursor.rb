@@ -11,7 +11,7 @@ module JedNative
 
     def point_cursor_plan(statement)
       return if transaction_open? || @max_cost.positive? || @lifetime_max_cost.positive? ||
-                @max_query_memory_bytes.positive? || @explain_profile_frames
+                @max_query_memory_bytes.positive?
       return unless @outer.empty? && @ctes.empty?
       return unless statement[:kind] == :select
       source = statement[:from]&.first

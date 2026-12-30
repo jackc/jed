@@ -42,6 +42,9 @@ across independent constant pools through a bounded process cache.
 The [performance checkpoint](PERFORMANCE_CHECKPOINT.md) compares the resulting
 core across query shapes, host callbacks, real file access and spills, including
 fresh supported-core and Ruby Rust-binding measurements.
+The reports below on join planning, physical plans, query setup and planner work
+describe revisions before every statement ran from its selected plan. The code they
+measure is gone, and their diagnostics in `bench/ruby-native` need those revisions.
 The [join planning follow-up](JOIN_PLAN_FOLLOWUP.md) reuses bounded resolved
 expressions and column metadata while retaining per-execution access selection.
 The [multiway join follow-up](MULTIWAY_PLAN_FOLLOWUP.md) extends bounded reuse to

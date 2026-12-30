@@ -9,10 +9,9 @@ module JedNative
     def run(statement, params = [])
       @subquery_hoists = {}.compare_by_identity
       @initplan_values = {}.compare_by_identity
-      @native_top_statement = statement
       super
     ensure
-      @subquery_hoists = @initplan_values = @native_top_statement = nil
+      @subquery_hoists = @initplan_values = nil
     end
 
     # A WHERE / ON's key-bound sources run when its block is set up (cost.md
