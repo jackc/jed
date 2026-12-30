@@ -106,6 +106,7 @@ module JedNative
         raise unless @read_only && Session.statement_writes?(statement)
         raise StatementTags.read_only_error(statement)
       end
+      refuse_attached_conflict(statement[:statement]) if statement[:kind] == :explain
       super
     rescue StandardError => error
       if committing
@@ -357,12 +358,16 @@ module JedNative
       if %i[create_view alter_view drop_view create_sequence alter_sequence drop_sequence create_type alter_type drop_type].include?(kind)
         raise Error.new('0A000', 'attachment catalog operation is not supported')
       end
-      if kind == :insert && statement[:on_conflict]
-        raise Error.new('0A000', 'ON CONFLICT on attachments is not supported')
-      end
+      refuse_attached_conflict(statement)
       if kind == :alter_table && attachment[:views]&.any? { |_, view| (view[:dependencies] || {}).key?(statement[:native_local_name]) }
         raise Error.new('0A000', 'an attached view depends on this table')
       end
+    end
+
+    # A target that does not exist is reported as such.
+    def refuse_attached_conflict(statement)
+      return unless statement[:kind] == :insert && statement[:on_conflict] && statement[:native_database] && @tables.key?(statement[:table])
+      raise Error.new('0A000', 'ON CONFLICT on attachments is not supported')
     end
 
     def refuse_on_commit_reference(parent, truncated)
