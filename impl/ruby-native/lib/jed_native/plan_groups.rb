@@ -141,14 +141,20 @@ module JedNative
     # did: the answer is nil, and the ordinary stages report their own error.
     def columnar_groups(plan, code)
       return finished_groups(plan, folded_columns(plan), code) unless fold_attempt?(plan) && (cost_limited? || @query_memory || @spilling)
-      attempt, opened = meter_mark, @scratch.keys
+      lane_attempt(plan) { finished_groups(plan, folded_columns(plan), code) }
+    end
+
+    # Runs a columnar lane that the ordinary stages may replace (cost.md §6.1).
+    # The answer is nil after a SQL error, which discards all the lane did.
+    def lane_attempt(plan)
+      attempt, opened = meter_mark, @scratch&.keys
       profile = @plan_run.profile
       recorded = profile&.snapshot
       begin
-        finished_groups(plan, folded_columns(plan), code)
+        yield
       rescue Error => error
         raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
-        (@scratch.keys - opened).each { |owner| discard(owner) }
+        (@scratch.keys - opened).each { |owner| discard(owner) } if opened
         meter_rewind(attempt)
         profile&.restore(recorded)
         @paths&.fallback(plan)

@@ -36,7 +36,12 @@ module JedNative
     def project(rows) = add('project/row', rows, rows)
     def sort(keep, rows) = add(keep ? 'sort/top-k' : 'sort/full', rows)
     def aggregate(plan, rows) = add(plan.group_keys.empty? ? 'aggregate/row' : 'group/row', rows)
-    def fallback(plan) = add(plan.group_keys.empty? ? 'fallback/aggregate' : 'fallback/group')
+    def fallback(plan)
+      add(if !plan.aggregate then 'fallback/project'
+          elsif plan.group_keys.empty? then 'fallback/aggregate'
+          else 'fallback/group'
+          end)
+    end
 
     # Yields a meter for one read, which ends with the block however it ends.
     # Its rows are those of `table`, or new ones when there is none.

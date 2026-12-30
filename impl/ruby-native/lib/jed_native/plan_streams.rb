@@ -193,16 +193,23 @@ module JedNative
         charge_checked(output.rows.length) unless output.rows.empty?
         return true
       end
-      rows = scanned_rows(plan, output.code.filter)
+      rows, gathered = cost_limited? && @query_memory ? lane_attempt(plan) { gathered_rows(plan, output) } : gathered_rows(plan, output)
+      return false unless rows
       @plan_run.profile&.at_root
-      if @query_memory
-        gathered = query_memory_owner
-        columns = plan.projections.map { |expression| uncollated(expression).value }.uniq
-        query_memory_add(gathered, rows.sum { |row| query_memory_key_bytes(row.values_at(*columns)) })
-      end
       rows.each { |row| output.project(row) }
       query_memory_release(gathered) if gathered
       true
+    end
+
+    # The rows that columnar projection reads, reserved once all are gathered
+    # (memory.md §6.5).
+    def gathered_rows(plan, output)
+      rows = scanned_rows(plan, output.code.filter)
+      return [rows, nil] unless @query_memory
+      gathered = query_memory_owner
+      columns = plan.projections.map { |expression| uncollated(expression).value }.uniq
+      query_memory_add(gathered, rows.sum { |row| query_memory_key_bytes(row.values_at(*columns)) })
+      [rows, gathered]
     end
 
     # The rows of a block's one base relation that pass its WHERE, unreserved.
