@@ -523,46 +523,33 @@ module JedNative
         if host_aggregate_name?(node[:name]) && Functions.aggregate_call?(node)
           return compile_host_aggregate(node, columns) { |call| super(call, columns) }
         end
-        if host_function_name?(node[:name])
-          resolved = compile_host_function_call(node, columns)
-          return resolved if resolved
-        end
         return host_builtin_slot_call(node, columns) { |call| super(call, columns) }
       when :unary
         op = node[:op].to_s
         candidates = registry.prefix_operators_for(op)
         return super if candidates.empty?
         arg = compile(node[:expr], columns)
-        if op == '-' && (!host_involved?(arg.type) && (BUILTIN_CATEGORIES.dig(arg.type, 0) == 'N' || arg.type == 'interval' ||
-                                                       %i[null string].include?(host_argument_kind(arg))))
+        if op == '-' && !host_involved?(arg.type) && (unknown_operand?(arg) || arg.type == 'interval' || BUILTIN_CATEGORIES.dig(arg.type, 0) == 'N')
           return super(node.merge(expr: { kind: :resolved_expression, expression: arg }), columns)
         end
         return compile_bitwise_not(arg) if op == '~' && Types::INTEGER_BITS.key?(arg.type)
-        function = select_host_candidate(op, candidates, [arg], [host_argument_kind(arg)])
-        raise Error.new('42883', "operator does not exist: #{op} #{arg.type}") unless function
-        return Expression.new(kind: :host_call, type: function.result, value: function,
-                              args: adopt_host_slots([arg], function.args), extra: { operator: op })
+        binding = resolve_host_operator(op, arg)
+        raise Error.new('42883', "operator does not exist: #{op} #{arg.type}") unless binding
+        return build_host_call(binding, [arg], operator: op)
       when :binary
         op = node[:op].to_s.downcase
         return super unless host_text_operator?(op) || HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op) ||
                             COMPARISON_OPERATORS.include?(op) || !registry.operators_for(op).empty?
         left, right = compile(node[:left], columns), compile(node[:right], columns)
-        resolved = compile_host_operator(op, left, right)
-        return resolved if resolved.is_a?(Expression)
-        converted = resolved.is_a?(Array)
-        left, right = resolved if converted
-        rebuilt = host_rebuilt_binary(node, left, right, converted)
-        return super(rebuilt, columns) unless resolved == :builtin_first
-        begin
-          return super(rebuilt, columns)
-        rescue Error => error
-          raise unless %w[42883 42804 0A000].include?(error.sqlstate)
-          operator = resolve_host_operator(op, registry.operators_for(op), left, right)
-          raise error unless operator
-          arguments = adopt_host_slots([left, right], [operator.left, operator.right])
-          return Expression.new(kind: :host_call, type: operator.function.result, value: operator.function, args: arguments,
-                                extra: { operator: op })
+        if COMPARISON_OPERATORS.include?(op)
+          converted = compile_host_comparison(op, left, right)
+          return super(host_rebuilt_binary(node, *(converted || [left, right]), !converted.nil?), columns)
         end
+        answer = rank_operators(op, left, right) do |converted|
+          super(host_rebuilt_binary(node, *(converted || [left, right]), !converted.nil?), columns)
+        end
+        return answer unless answer.is_a?(HostBinding)
+        return build_host_call(answer, [left, right], operator: op)
       end
       super
     end
@@ -584,6 +571,7 @@ module JedNative
                       Functions.aggregate?(node[:name].to_s.downcase)
       # Each argument compiles once (nested calls stay linear); a host argument retries through its cast.
       compiled = node[:args].map do |arg|
+        next arg[:expression] if arg.is_a?(Hash) && arg[:kind] == :resolved_expression
         next nil unless arg.is_a?(Hash) && !SLOT_KEPT_KINDS.include?(arg[:kind]) && !host_subquery?(arg)
         compile(arg, columns)
       end
@@ -634,6 +622,10 @@ module JedNative
     def compile_host_cast(node, columns)
       target_name, target_array = host_cast_types(node[:type])
       target_host = host_type(target_name)
+      # ARRAY[]::T[] is the empty array: the cast supplies the element type (array.md §1).
+      if target_array && node[:expr].is_a?(Hash) && empty_array_constructor?(node[:expr])
+        node = node.merge(expr: { kind: :literal, type: 'text', value: '{}', untyped: true })
+      end
       operand = compile(node[:expr], columns)
       fallback = node[:expr][:kind] == :cast || host_subquery_node?(node[:expr]) ? node.merge(expr: { kind: :resolved_expression, expression: operand }) : node
       source_name, source_array = host_cast_types(operand.type)
@@ -643,6 +635,9 @@ module JedNative
       end
       if target_host && node[:type_mod]
         typmod = host_resolve_typmod(target_host, node[:type_mod])
+        if target_host.typmod_input && !target_array && string_constant?(operand)
+          return Expression.new(kind: :literal, type: target_name, value: read_host_text(operand.value, target_host, typmod, false), extra: { kind: :literal })
+        end
         if target_host.typmod_input && STRING_TYPES.include?(source_name) && !source_array
           return Expression.new(kind: :host_typmod_input, type: Types.normalize(node[:type]), value: target_host,
                                 args: [operand], extra: { typmod: typmod, array: target_array })
@@ -671,13 +666,24 @@ module JedNative
         return host_cast_expression(cast, operand, target, target_array, node)
       end
       if target_host
+        # A string constant is read here; a NULL of no type takes the target's without a cast.
+        return host_constant(operand, target) if string_constant?(operand)
+        if !target_array && %w[unknown null].include?(operand.type) && operand.kind != :param
+          return operand.kind == :literal ? Expression.new(kind: :literal, type: target, value: nil) : operand.dup.tap { |typed| typed.type = target }
+        end
         unless STRING_TYPES.include?(source_name) || %w[unknown null].include?(operand.type)
           raise Error.new('42846', "cannot cast #{operand.type} to #{target}")
         end
         return Expression.new(kind: :cast, type: target, args: [operand], extra: node)
       end
-      return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [operand], extra: node.merge(host_output: true)) if text_target
+      if text_target || %w[text bpchar varchar].include?(target_name)
+        return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [operand], extra: node.merge(host_output: true))
+      end
       raise Error.new('42846', "cannot cast type #{operand.type} to #{target}")
+    end
+
+    def string_constant?(expression)
+      expression.kind == :literal && expression.value.is_a?(String) && (expression.extra&.dig(:untyped) || expression.type == 'unknown')
     end
 
     def host_cast_expression(cast, operand, target, array, node)
@@ -725,9 +731,13 @@ module JedNative
         return super unless expression.extra.is_a?(Hash) && expression.extra[:host_output]
         # anynonarray || text renders the host value through its output, not a registered cast.
         value = evaluate(expression.args[0], row, group)
+        if value.is_a?(ArrayValue)
+          charge_checked
+          return render_host_elements(value, expression)
+        end
         return super unless value.is_a?(HostValue)
         charge_checked
-        render_value(value, expression.args.first.type, meter: true)
+        explicit_modifier(render_value(value, expression.args.first.type, meter: true), expression.type, expression.extra[:type_mod])
       when :binary
         if HOST_VARLEN_COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
           charge_checked
@@ -740,6 +750,16 @@ module JedNative
       end
     end
 
+    # Each element's output, under the target's length.
+    def render_host_elements(array, expression)
+      target, source = expression.type.delete_suffix('[]'), expression.args.first.type.delete_suffix('[]')
+      elements = array.map do |element|
+        next if element.nil?
+        explicit_modifier(cast_value(render_value(element, source, meter: true), target, source_type: 'text'), target, expression.extra[:type_mod])
+      end
+      ArrayValue.new(elements, element_type: target, dimensions: array.dimensions, lower_bounds: array.lower_bounds)
+    end
+
     HOST_VARLEN_COMPARISONS = %w[= <> != < <= > >=].freeze
 
     # The MIN/MAX fold over host values compares each input with the running extreme, metered as
@@ -750,7 +770,7 @@ module JedNative
     # as resident groups. Other host aggregates use the evaluated path.
     def spill_aggregate_supported?(node)
       if host_aggregate_name?(node[:name])
-        return node[:within_group] && host_registry.aggregates[node[:name]].any? { |agg| agg.is_a?(TransitionAggregate) && agg.direct }
+        return node[:within_group] && host_registry.aggregates[node[:name]].any?(&:ordered_set?)
       end
       super
     end
@@ -759,81 +779,6 @@ module JedNative
     def host_aggregate_name?(name)
       aggregates = host_registry.aggregates
       !aggregates.empty? && aggregates.key?(name.to_s.downcase)
-    end
-
-    # The aggregate a call's argument types select: an exact match, else the one candidate that an
-    # untyped literal or NULL argument can take.
-    def select_host_aggregate(name, types)
-      candidates = host_registry.aggregates.fetch(name.to_s.downcase, [])
-      exact = candidates.find { |aggregate| aggregate.args == types }
-      return exact if exact
-      loose = candidates.select do |aggregate|
-        aggregate.args.length == types.length &&
-          aggregate.args.zip(types).all? { |want, have| want == have || %w[unknown null].include?(have) || host_assignable_implicit?(have, want) }
-      end
-      loose.length == 1 ? loose.first : nil
-    end
-
-    def host_assignable_implicit?(source, target)
-      cast = registered_cast(source, target)
-      cast && cast.context == :implicit || FunctionCatalog::ARG_COERCIONS.key?([source, target])
-    end
-
-    # A host aggregate call compiles as a built-in count over its arguments (every clause count takes:
-    # FILTER, DISTINCT, ORDER BY, OVER) and then names the host aggregate; a built-in aggregate of the
-    # name wins an exact signature (sum(i64) stays the built-in).
-    def compile_host_aggregate(node, columns)
-      name = node[:name].to_s.downcase
-      args = node[:args] || []
-      if node[:variadic] || !Array(node[:arg_names]).empty?
-        raise Error.new('42883', "function #{name} does not exist")
-      end
-      if node[:within_group]
-        raise Error.new('42809', 'not an ordered-set aggregate') if host_registry.aggregates[name].any? { |e| e.args.size == args.size + node[:within_group].size } ||
-          host_function_name?(name)
-        raise Error.new('42883', "function #{name} does not exist")
-      end
-      if args.empty? || args.any? { |arg| arg.is_a?(Hash) && arg[:kind] == :star }
-        return yield(node) if FunctionCatalog::SIGNATURES.key?(name) || Functions::AGGREGATES.include?(name)
-        raise Error.new('42883', "function #{name}(*) does not exist")
-      end
-      if Functions::AGGREGATES.include?(name) || AggregateCatalog::EXTRA_AGGREGATES.include?(name)
-        begin
-          return yield(node)
-        rescue Error => error
-          raise unless %w[42883 42804].include?(error.sqlstate)
-        end
-      end
-      compiled = args.map { |arg| compile(arg, columns) }
-      types = compiled.each_with_index.map { |expression, index| untyped_string_node?(args[index]) ? 'unknown' : expression.type }
-      aggregate = select_host_aggregate(name, types)
-      unless aggregate
-        raise Error.new('42883', "function #{name}(#{compiled.map(&:type).join(', ')}) does not exist")
-      end
-      converted = compiled.each_with_index.map do |expression, index|
-        want = aggregate.args[index]
-        if untyped_string_node?(args[index])
-          Expression.new(kind: :literal, type: want, value: cast_value(args[index][:value], want, source_type: 'text'), extra: { kind: :literal })
-        elsif expression.type == want then expression
-        elsif %w[unknown null].include?(expression.type)
-          expression.kind == :literal ? Expression.new(kind: :literal, type: want, value: expression.value.nil? ? nil : cast_value(expression.value, want, source_type: 'text'), extra: { kind: :literal }) : expression
-        elsif FunctionCatalog::ARG_COERCIONS.key?([expression.type, want])
-          # Binding an argument to the aggregate's type charges nothing.
-          Expression.new(kind: :cast, type: want, args: [expression], extra: { kind: :cast, type: want, implicit: true, host_argument: true })
-        else host_unify_conversion(expression, want)
-        end
-      end
-      resolved = converted.map { |expression| { kind: :resolved_expression, expression: expression } }
-      first = converted.first.equal?(compiled.first) && !host_subquery_node?(args.first) ? args.first : { kind: :resolved_expression, expression: converted.first }
-      expression = yield(node.merge(name: 'count', args: [first]))
-      expression.value = name
-      expression.type = aggregate.result
-      expression.args = converted
-      expression.extra = (expression.extra || {}).merge(host_aggregate: aggregate)
-      expression.extra[:aggregate_cache_id] = node.object_id if expression.extra.key?(:aggregate_cache_id)
-      expression.extra[:window_id] = node.object_id if expression.extra.key?(:window_id)
-      _ = resolved
-      expression
     end
 
     # The spilling min/max fold charges a host comparison as the evaluated fold does.
@@ -849,50 +794,6 @@ module JedNative
       end
       super
     end
-
-    # The strict-transition fold (extensibility.md §4.2.3): a NULL argument skips the row; with no
-    # initial state the first passing row's first argument is the state; a NULL state stays NULL.
-    def host_aggregate_state(expression, _group)
-      aggregate = expression.extra[:host_aggregate]
-      state = aggregate.initial
-      started = !state.nil?
-      dead = false
-      add = lambda do |values|
-        next if dead || values.any?(&:nil?)
-        unless started
-          state = values.first
-          started = true
-          next
-        end
-        aggregate.cost.times { charge_checked } if aggregate.cost.positive?
-        state = host_aggregate_step(aggregate, state, values)
-        dead = state.nil?
-      end
-      result = lambda do
-        next if state.nil?
-        host_bind_lane(aggregate.result, aggregate.final ? aggregate.final.call(host_aggregate_copy(state)) : state)
-      end
-      load = lambda do |packed|
-        state, started = packed
-        dead = started && state.nil?
-      end
-      AggregateStates::AggregateState.new(add, result, nil, -> { [host_aggregate_copy(state), started] }, load)
-    end
-
-    def host_aggregate_step(aggregate, state, values)
-      result = if aggregate.lane_step
-                 begin
-                   aggregate.lane_step.call(host_aggregate_copy(state), values.map { |value| [HostFunction.lane_of(value)] })
-                 rescue HostLaneError => failure
-                   raise failure.error.is_a?(Error) ? failure.error : Error.new('22000', failure.message)
-                 end
-               else
-                 aggregate.step.call(host_aggregate_copy(state), values.map { |value| HostValues.copy(value) })
-               end
-      host_bind_lane(aggregate.state, result)
-    end
-
-    def host_aggregate_copy(value) = HostValues.copy(value)
 
     # A host kernel's result bound to its declared type: a host type's value from a lane, a built-in
     # value as is (bytes as bytea, a string as text).
@@ -994,131 +895,8 @@ module JedNative
         return [host.category, host.preferred]
       end
       return ['R', false] if Types::RANGES.key?(type)
+      return ['P', false] if type == 'record'
       BUILTIN_CATEGORIES.fetch(type, ['U', false])
-    end
-
-    # An argument as resolution sees it: its type, and whether it is unknown (NULL, an untyped string
-    # literal, an untyped parameter) or an untyped string literal.
-    def host_argument_kind(expression)
-      untyped = expression.kind == :literal && expression.extra.is_a?(Hash) && expression.extra[:untyped]
-      return :null if %w[unknown null].include?(expression.type)
-      return :string if untyped && expression.value.is_a?(String)
-      return :integer if untyped && expression.value.is_a?(Integer)
-      :typed
-    end
-
-    # The cost of passing an argument into a slot, or nil: 0 exact or unknown, 1 a built-in implicit
-    # widening, 10 a registered implicit cast.
-    def host_slot_cost(expression, kind, slot)
-      type = expression.type
-      return 0 if type == slot
-      case kind
-      when :null then return 0
-      when :string then return 0 if enum_type(slot) || host_type?(slot) || BUILTIN_CATEGORIES.key?(slot) && slot != 'boolean' || slot.end_with?('[]')
-      when :integer
-        return ArgCoercion.cheapest([:integer_literal, expression.value]) { |to| to == slot }&.first if Types::INTEGER_BITS.key?(slot)
-      end
-      cost = FunctionCatalog::ARG_COERCIONS[[type, slot]]
-      return cost if cost
-      # An array argument costs its element widening (arg-coercion.md §4.3).
-      return FunctionCatalog::ARG_COERCIONS[[type.delete_suffix('[]'), slot.delete_suffix('[]')]] if type.end_with?('[]') && slot.end_with?('[]')
-      cast = registered_cast(type, slot)
-      return cast.cost if cast && cast.context == :implicit
-      nil
-    end
-
-    # Selects among candidates (each with #args) for the arguments: exact first, then the cheapest
-    # conversions, unknown positions narrowed by category; nil when none admits the call.
-    def select_host_candidate(name, candidates, arguments, kinds)
-      scored = candidates.filter_map do |candidate|
-        next unless candidate_args(candidate).length == arguments.length
-        total = 0
-        ok = candidate_args(candidate).each_with_index.all? do |slot, index|
-          cost = host_slot_cost(arguments[index], kinds[index], slot)
-          total += cost if cost
-          cost
-        end
-        [candidate, total] if ok
-      end
-      return nil if scored.empty?
-      unknown = kinds.each_index.select { |index| %i[null string].include?(kinds[index]) }
-      if unknown.any? && scored.any? { |_, total| total.positive? }
-        # An unknown argument beside a typed argument that needs a coercion is not resolved (§12).
-        scored = scored.select { |_, total| total.zero? }
-        return nil if scored.empty?
-      end
-      exact = scored.select { |candidate, _| candidate_args(candidate) == arguments.map(&:type) }
-      scored = exact unless exact.empty?
-      minimum = scored.map(&:last).min
-      kept = scored.select { |_, total| total == minimum }.map(&:first)
-      kept = first_component(kept)
-      return kept.first if kept.length == 1
-      raise Error.new('42725', "function #{name} is not unique") if unknown.empty?
-      kept = narrow_by_category(name, kept, unknown)
-      kept.first
-    end
-
-    def candidate_args(candidate) = candidate.respond_to?(:args) ? candidate.args : [candidate.left, candidate.right]
-
-    def first_component(kept)
-      kept.group_by { |op| (op.respond_to?(:function) ? op.function : op).component }.values.first
-    end
-
-    def narrow_by_category(name, kept, unknown)
-      kept = first_component(kept)
-      unknown.each do |index|
-        slots = kept.map { |candidate| candidate_args(candidate)[index] }
-        categories = slots.map { |slot| type_category(slot)[0] }
-        category = if categories.include?('S') then 'S'
-                   elsif categories.uniq.length == 1 then categories.first
-                   else raise Error.new('42725', "function #{name} is not unique")
-                   end
-        kept = kept.select { |candidate| type_category(candidate_args(candidate)[index])[0] == category }
-        preferred = kept.select { |candidate| type_category(candidate_args(candidate)[index])[1] }
-        kept = preferred unless preferred.empty?
-      end
-      raise Error.new('42725', "function #{name} is not unique") unless kept.length == 1
-      kept
-    end
-
-    # Converts compiled arguments into the selected slots.
-    def adopt_host_slots(arguments, slots)
-      arguments.each_with_index.map do |argument, index|
-        slot = slots[index]
-        next argument if argument.type == slot
-        if %w[unknown null].include?(argument.type)
-          argument.type = slot
-          next argument
-        end
-        if argument.kind == :literal && argument.extra.is_a?(Hash) && argument.extra[:untyped]
-          argument.value = cast_value(argument.value, slot, source_type: argument.type)
-          argument.type = slot
-          next argument
-        end
-        if (cast = registered_cast(argument.type, slot))
-          next host_cast_expression(cast, argument, slot, false, nil)
-        end
-        # Built-in widening into a host slot is part of argument binding.
-        Expression.new(kind: :cast, type: slot, args: [argument], extra: { kind: :cast, type: slot, implicit: true, host_argument: true })
-      end
-    end
-
-    def compile_host_function_call(node, columns)
-      functions = host_functions_named(node[:name])
-      return nil if functions.empty?
-      return nil if node[:over] || node[:filter] || node[:distinct] || node[:within_group] || !(node[:order_by] || []).empty?
-      args = node[:args] || []
-      return nil if args.any? { |arg| arg[:kind] == :star }
-      arguments = args.map { |arg| compile(arg, columns) }
-      return nil if builtin_function_signature?(node[:name], arguments.map(&:type))
-      kinds = arguments.map { |argument| host_argument_kind(argument) }
-      function = select_host_candidate(node[:name], functions, arguments, kinds)
-      return nil unless function
-      arguments = adopt_host_slots(arguments, function.args)
-      result = Expression.new(kind: :host_call, type: function.result, value: function, args: arguments)
-      label = CollationRules.combine(arguments.map { |arg| arg.instance_variable_get(:@native_collation) })
-      result.instance_variable_set(:@native_collation, label) if label
-      result
     end
 
     # EXCLUDE and its integrity check compare stored values with the same
@@ -1127,54 +905,140 @@ module JedNative
       return false if left.nil? || right.nil?
       return Types.binary(op, left, right, type: 'boolean') == true unless op == '&&' && left.is_a?(HostValue)
       args = [left, right].map { |v| Expression.new(kind: :literal, type: v.type_name, value: v) }
-      evaluate(compile_host_operator(op, *args), []) == true
+      evaluate(build_host_call(resolve_host_operator(op, *args), args), []) == true
     end
 
-    # A binary operator over a host type, or one the built-in operators reject.
     def host_text_operator?(op)
       op.include?('like') || op.include?('similar') || %w[~ ~* !~ !~* ~~ ~~* !~~ !~~*].include?(op)
     end
 
-    def compile_host_operator(op, left, right)
-      left_host, right_host = host_involved?(left.type.to_s), host_involved?(right.type.to_s)
-      return compile_host_comparison(op, left, right) if COMPARISON_OPERATORS.include?(op)
-      operators = host_registry.operators_for(op)
-      unless left_host || right_host
-        return nil if operators.empty? || HostTypeRegistration::PREDICATE_OPERATORS.include?(op)
-        unknown = [left, right].all? { |operand| %i[null string].include?(host_argument_kind(operand)) }
-        return :builtin_first unless unknown
+    OPERATOR_DECLINES = %w[42883 42804 42725 0A000].freeze
+    # The symbols whose built-in rows the argument types choose among.
+    RANKED_OPERATORS = %w[+ - * / % & | # << >>].freeze
+
+    # The operator that a call's operands select, or nil (host-types.md §6.2). An operand of unknown
+    # type is first read as the other's type, where an operator takes that pair as it is.
+    def resolve_host_operator(symbol, *operands)
+      prefix = operands.length == 1
+      entries = prefix ? host_registry.prefix_operators_for(symbol) : host_registry.operators_for(symbol)
+      return if entries.empty?
+      arguments = operands.map { |operand| host_call_argument(operand) }
+      return if !prefix && HostTypeRegistration::PREDICATE_OPERATORS.include?(symbol) && operands.none? { |operand| host_involved?(operand.type) }
+      forms = HostCallForm.all(entries, operands.length, nil, false, host_registry.tiers)
+      known = arguments.reject { |argument| argument.unknown? || argument.string? }
+      same = forms.find { |form| form.slots == [known.first.type] * 2 } if !prefix && known.length == 1
+      binding = select_host_call(symbol, same ? [same] : forms, arguments, operator: symbol)
+      binding.literal = false if binding && same
+      binding
+    end
+
+    # Ranks the host operators of a symbol with the built-in ones (builtin-registration.md D1). The
+    # block resolves a built-in operator over the operands as written, or over converted ones. Answers
+    # a HostBinding or what the block answered.
+    def rank_operators(symbol, left, right, &builtin)
+      unless [left, right].any? { |operand| host_involved?(operand.type) }
+        return yield(nil) if host_registry.operators_for(symbol).empty?
+        return rank_plain_operators(symbol, left, right, &builtin)
       end
-      operator = operators.empty? ? nil : resolve_host_operator(op, operators, left, right)
-      unless operator
-        # anynonarray || text renders the host value by its output (host-types.md §4).
-        return host_text_concatenation(left, right) if op == '||' && host_text_concatenable?(left, right)
-        if op == '||' || host_text_operator?(op)
-          pair = [left, right].map do |value|
-            registered_cast(value.type, 'text')&.context == :implicit ? host_unify_conversion(value, 'text') : value
-          end
-          if pair != [left, right]
-            return host_text_concatenation(*pair) if op == '||' && host_text_concatenable?(*pair)
-            return pair
-          end
-        end
-        # The array operators over arrays of a host type are the built-in ones.
-        if %w[@> <@ && ||].include?(op) && [left, right].any? { |operand| operand.type.to_s.end_with?('[]') }
-          if %i[string].include?(host_argument_kind(right)) && left.type.to_s.end_with?('[]')
-            right = Expression.new(kind: :literal, type: left.type, value: cast_value(right.value, left.type, source_type: 'text'), extra: { kind: :literal })
-            return [left, right]
-          end
-          if %i[string].include?(host_argument_kind(left)) && right.type.to_s.end_with?('[]')
-            left = Expression.new(kind: :literal, type: right.type, value: cast_value(left.value, right.type, source_type: 'text'), extra: { kind: :literal })
-            return [left, right]
-          end
-          return :builtin_first
-        end
-        raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}")
+      host = resolve_host_operator(symbol, left, right)
+      return host if host && host.score.zero? && !host.literal
+      begin
+        answer, cost = builtin_over_host_operands(symbol, left, right, &builtin)
+      rescue Error => error
+        raise unless OPERATOR_DECLINES.include?(error.sqlstate)
+        return host if host
+        raise Error.new('42883', "operator does not exist: #{left.type} #{symbol} #{right.type}")
       end
-      arguments = adopt_host_slots([left, right], [operator.left, operator.right])
-      Expression.new(kind: :host_call, type: operator.function.result, value: operator.function, args: arguments,
-                     extra: { operator: op, operator_left: operator.left, operator_right: operator.right,
-                              commutator: operator.commutator, restrict: operator.restrict })
+      host && !host.literal && host.score < cost ? host : answer
+    end
+
+    def rank_plain_operators(symbol, left, right)
+      begin
+        # A generic operator has no built-in rows.
+        unless FunctionCatalog::OPERATOR_SLOTS.key?(symbol) || HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(symbol) || host_text_operator?(symbol)
+          raise Error.new('42883', "operator does not exist: #{left.type} #{symbol} #{right.type}")
+        end
+        answer = yield(nil)
+      rescue Error => error
+        raise unless OPERATOR_DECLINES.include?(error.sqlstate)
+        host = resolve_host_operator(symbol, left, right) or raise
+        return host
+      end
+      cost = builtin_operator_cost(symbol, left, right)
+      return answer if cost.zero?
+      host = begin
+        resolve_host_operator(symbol, left, right)
+      rescue Error
+        nil
+      end
+      host && !host.literal && host.score < cost ? host : answer
+    end
+
+    # What the built-in rows of a symbol cost its operands (arg-coercion.md §4).
+    def builtin_operator_cost(symbol, *operands)
+      return 0 unless RANKED_OPERATORS.include?(symbol)
+      sources = operands.map { |operand| host_call_argument(operand) }
+      costs = (FunctionCatalog::OPERATOR_SLOTS[symbol] || []).select { |slots| slots.length == operands.length }.filter_map do |slots|
+        slots.each_with_index.sum do |slot, index|
+          source = sources[index]
+          next 0 if source.unknown? || source.string? || ArgCoercion.slot_matches?(slot, source.type)
+          found = ArgCoercion.cheapest(source.source) { |to| Functions.family(to) == slot } or break
+          found.first
+        end
+      end
+      costs.min || 0
+    end
+
+    # The built-in operators over operands of which one is a host value: as written, where the
+    # operator takes any array or renders the value (host-types.md §4), then with each host operand
+    # converted by its one implicit cast into the operator's families (§5.2).
+    def builtin_over_host_operands(symbol, left, right)
+      if symbol == '||' && host_text_concatenable?(left, right)
+        return [yield(host_text_concatenation(left, right)), 0]
+      end
+      declined = nil
+      if %w[@> <@ && ||].include?(symbol) && [left, right].any? { |operand| operand.type.end_with?('[]') }
+        begin
+          return [yield(adopt_array_operands(left, right)), 0]
+        rescue Error => error
+          raise unless OPERATOR_DECLINES.include?(error.sqlstate) || error.sqlstate == '22P02'
+          declined = error
+        end
+      end
+      cost = 0
+      converted = [left, right].each_with_index.map do |operand, index|
+        cast = builtin_family_cast(operand.type, symbol, index) or next operand
+        cost += cast.cost
+        host_cast_expression(cast, operand, cast.target, false, nil)
+      end
+      declined ||= Error.new('42883', "operator does not exist: #{left.type} #{symbol} #{right.type}")
+      raise declined if cost.zero?
+      begin
+        return [yield(host_text_concatenation(*converted)), cost] if symbol == '||' && host_text_concatenable?(*converted)
+        [yield(converted), cost + builtin_operator_cost(symbol, *converted)]
+      rescue Error
+        raise declined
+      end
+    end
+
+    def adopt_array_operands(left, right)
+      return [left, host_constant(right, left.type)] if left.type.end_with?('[]') && host_call_argument(right).string?
+      return [host_constant(left, right.type), right] if right.type.end_with?('[]') && host_call_argument(left).string?
+      elements = [left, right].map { |operand| operand.type.sub(/(\[\])+\z/, '') }.reject { |type| %w[unknown null].include?(type) }
+      if elements.uniq.length > 1
+        raise Error.new('42883', "operator does not exist: #{left.type} and #{right.type} are not an array and a compatible element or array")
+      end
+      [left, right]
+    end
+
+    def builtin_family_cast(type, symbol, index)
+      return unless host_type?(type)
+      rows = (FunctionCatalog::OPERATOR_SLOTS[symbol] || []).select { |slots| slots.length == 2 }
+      families = rows.empty? && host_text_operator?(symbol) ? ['text'] : rows.map { |slots| slots[index] }
+      casts = host_registry.casts.values.select do |cast|
+        cast.context == :implicit && cast.source == type && !host_type?(cast.target) && families.include?(Functions.family(cast.target))
+      end
+      casts.first if casts.length == 1
     end
 
     # The opclass of a GiST key column of a host type registered with one (host-types.md §7).
@@ -1218,7 +1082,7 @@ module JedNative
     end
 
     def host_text_concatenable?(left, right)
-      text = ->(operand) { operand.type == 'text' || %i[string null].include?(host_argument_kind(operand)) }
+      text = ->(operand) { operand.type == 'text' || unknown_operand?(operand) }
       scalar_host = ->(operand) { !operand.type.end_with?('[]') && host_type?(operand.type) }
       scalar_host.call(left) && text.call(right) || scalar_host.call(right) && text.call(left)
     end
@@ -1254,25 +1118,8 @@ module JedNative
       end
     end
 
-    def resolve_host_operator(op, operators, left, right)
-      kinds = [host_argument_kind(left), host_argument_kind(right)]
-      unknown = kinds.map { |kind| %i[null string].include?(kind) }
-      if unknown[0] ^ unknown[1]
-        other = unknown[0] ? right.type : left.type
-        same = operators.find { |operator| operator.left == other && operator.right == other }
-        return same if same
-      end
-      if unknown[0] && unknown[1]
-        candidates = operators.select { |operator| [operator.left, operator.right].all? { |slot| host_slot_cost(left, :string, slot) } }
-        return nil if candidates.empty?
-        kept = narrow_by_category(op, candidates, [0, 1]) rescue raise(Error.new('42725', "operator is not unique: unknown #{op} unknown"))
-        if builtin_operator_symbol?(op)
-          raise Error.new('42725', "operator is not unique: unknown #{op} unknown")
-        end
-        return kept.first
-      end
-      select_host_candidate(op, operators, [left, right], kinds)
-    end
+    # An operand of no type of its own: a NULL, a parameter, or a bare string constant.
+    def unknown_operand?(operand) = host_call_argument(operand).then { |argument| argument.unknown? || argument.string? }
 
     def builtin_operator_symbol?(op) = %w[<< >> && @> <@ &< &> -|- + - * / % || & | #].include?(op)
 
@@ -1282,8 +1129,7 @@ module JedNative
       left_host, right_host = host_type(lt), host_type(rt)
       return nil unless left_host || right_host
       return nil if %w[unknown null].include?(lt) || %w[unknown null].include?(rt)
-      kinds = [host_argument_kind(left), host_argument_kind(right)]
-      if kinds.include?(:string)
+      if [left, right].any? { |operand| host_call_argument(operand).string? }
         host, literal = left_host ? [left_host, right] : [right_host, left]
         if host.session_read&.call(literal.value.to_s)
           literal.extra = literal.extra.merge(session_input: true)
@@ -1507,6 +1353,7 @@ module JedNative
       target_name, = host_cast_types(type)
       if value.is_a?(ArrayValue)
         return NOT_CONVERTED unless type.end_with?('[]')
+        return host_array_from_text(value, host_type(target_name)) if host_type(target_name) && value.any? { |element| element.is_a?(String) }
         return value unless value.any? { |element| element.is_a?(HostValue) && element.type_name != target_name }
         elements = value.map { |element| element.is_a?(HostValue) ? host_convert_scalar(element, target_name) : element }
         return ArrayValue.new(elements, element_type: target_name, dimensions: value.dimensions, lower_bounds: value.lower_bounds)
@@ -1553,6 +1400,8 @@ module JedNative
         right = host_unify_conversion(right, "#{left.type}[]")
       elsif (cast = registered_cast(left.type, element)) && cast.context == :implicit
         left = host_unify_conversion(left, element)
+      elsif host_type?(element) && string_constant?(left)
+        left = host_constant(left, element)
       else
         return nil
       end
@@ -1788,6 +1637,14 @@ module JedNative
       super
     end
 
+    def ensure_comparable_type(type, seen = {})
+      if (host = host_type(type)) && !host.comparable?
+        raise Error.new('42883', "operator does not exist: #{type} is not comparable", subject: type)
+      end
+      super
+    end
+    public :ensure_comparable_type
+
     def wrap_host_cast_in_place(expression, cast, target)
       return if %i[element source].include?(expression.kind)
       inner = expression.dup
@@ -2014,7 +1871,9 @@ module JedNative
 
     def fold_admitted?(expression)
       case expression.kind
-      when :host_call, :host_cast then expression.value.volatility == :immutable
+      when :host_call then expression.value.volatility == :immutable
+      when :host_cast then expression.value.volatility == :immutable && !expression.extra[:array]
+      when :host_conversion then !expression.type.end_with?('[]')
       when :host_typmod, :host_typmod_input then true
       when :binary
         return false if expression.value == '||' && expression.args.any? { |arg| host_type(arg.type)&.codec == 'timestamptz_io' }
@@ -2057,9 +1916,9 @@ module JedNative
       entries = HostRegistry.current.aggregates[name]
       return true unless entries && !entries.empty?
       count = (node[:args] || []).count { |a| a[:kind] != :star } + Array(node[:within_group]).size
-      return true if node[:within_group] || entries.any? { |entry| entry.args.length == count }
+      return true if node[:within_group] || entries.any? { |entry| entry.takes_count?(count) }
       engine = HostRegistry.engine
-      !engine || !engine.host_functions_named(name).any? { |entry| entry.args.size == count }
+      !engine || !engine.host_functions_named(name).any? { |entry| entry.takes_count?(count) }
     end
 
     def aggregate?(name)
@@ -2091,14 +1950,10 @@ module JedNative
         op = node[:op].to_s
         candidates = @engine.host_registry.prefix_operators_for(op)
         return super if candidates.empty?
-        if host_param?(node[:expr]) && candidates.size == 1 && op != '-'
-          constrain(node[:expr], candidates.first.args.first)
-          return candidates.first.result
-        end
         operand = binding_operand(node[:expr], scope)
         return super if op == '-' && !@engine.host_involved?(operand.type)
-        function = @engine.select_host_candidate(op, candidates, [operand], [@engine.host_argument_kind(operand)])
-        return function.result if function
+        binding = @engine.resolve_host_operator(op, operand)
+        return settle_host_call(binding, [node[:expr]]) if binding
         super
       when :binary
         op = node[:op].to_s.downcase
@@ -2115,80 +1970,18 @@ module JedNative
           return 'boolean'
         end
         return super if comparison
-        operators = @engine.host_registry.operators_for(op)
-        return super if operators.empty?
-        if host
-          # A parameter beside a host operand takes the one slot type the operator's forms agree on.
-          if host_param?(node[:right]) && @engine.host_involved?(left.type)
-            slots = operators.select { |candidate| candidate.left == left.type }.map(&:right).uniq
-            # (T, T) for the other operand's type T is chosen outright (host-types.md §6.2).
-            slots = [left.type] if slots.include?(left.type)
-            if slots.length == 1
-              constrain(node[:right], slots.first)
-              right = Expression.new(kind: :source, type: slots.first)
-            end
-          elsif host_param?(node[:left]) && @engine.host_involved?(right.type)
-            slots = operators.select { |candidate| candidate.right == right.type }.map(&:left).uniq
-            slots = [right.type] if slots.include?(right.type)
-            if slots.length == 1
-              constrain(node[:left], slots.first)
-              left = Expression.new(kind: :source, type: slots.first)
-            end
-          end
+        answer = @engine.rank_operators(op, left, right) do |converted|
+          next super(node, scope, wanted) unless converted
+          super(node.merge(left: binding_source(node[:left], left, converted[0]), right: binding_source(node[:right], right, converted[1])), scope, wanted)
         end
-        if !host && host_param?(node[:left]) && host_param?(node[:right]) && !@engine.builtin_operator_symbol?(op)
-          operator = @engine.resolve_host_operator(op, operators, left, right)
-          if operator
-            constrain(node[:left], operator.left)
-            constrain(node[:right], operator.right)
-            return operator.function.result
-          end
-        end
-        unless host
-          begin
-            return super
-          rescue Error
-            operator = @engine.resolve_host_operator(op, operators, left, right)
-            raise unless operator
-            constrain(node[:left], operator.left) if host_param?(node[:left])
-            constrain(node[:right], operator.right) if host_param?(node[:right])
-            return operator.function.result
-          end
-        end
-        operator = @engine.resolve_host_operator(op, operators, left, right)
-        if !operator && @engine.host_text_operator?(op) && [left, right].any? { |arg| @engine.registered_cast(arg.type, 'text')&.context == :implicit }
-          return 'boolean'
-        end
-        # The array operators over arrays of a host type are the built-in ones.
-        return super if !operator && %w[@> <@ && ||].include?(op) && [left, right].any? { |operand| operand.type.to_s.end_with?('[]') }
-        raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}") unless operator
-        operator.function.result
-      when :call
-        if @engine.host_aggregate_name?(node[:name]) && Functions.aggregate_call?(node) && !(node[:args] || []).empty?
-          types = (node[:args] || []).map { |arg| arg.is_a?(Hash) && arg[:kind] == :star ? nil : expression(arg, scope) }
-          unless types.include?(nil)
-            builtin = begin
-              super
-            rescue Error
-              nil
-            end
-            return builtin if builtin && !(builtin == 'unknown')
-            aggregate = @engine.select_host_aggregate(node[:name], types)
-            return aggregate.result if aggregate
-          end
-        end
-        return super unless @engine.host_function_name?(node[:name])
-        node = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
-        args = node[:args] || []
-        return super if args.any? { |arg| arg[:kind] == :star || arg[:kind] == :param }
-        operands = args.map { |arg| binding_operand(arg, scope) }
-        return super if @engine.builtin_function_signature?(node[:name], operands.map(&:type))
-        functions = @engine.host_functions_named(node[:name])
-        kinds = operands.map { |operand| @engine.host_argument_kind(operand) }
-        function = @engine.select_host_candidate(node[:name], functions, operands, kinds)
-        function ? function.result : super
+        answer.is_a?(HostBinding) ? settle_host_call(answer, [node[:left], node[:right]]) : answer
       else super
       end
+    end
+
+    # An operand that resolution converted, typed as the conversion's result.
+    def binding_source(node, operand, converted)
+      converted.equal?(operand) ? node : { kind: :cast, expr: node, type: converted.type, type_mod: nil }
     end
 
     def host_param?(node) = node.is_a?(Hash) && node[:kind] == :param

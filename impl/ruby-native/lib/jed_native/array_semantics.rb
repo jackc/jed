@@ -57,7 +57,7 @@ module JedNative
           contextual_binary(node[:op], left, element)
           validate_comparison(left, element)
         rescue Error => error
-          raise if error.sqlstate == '42804' && left.kind == :row && @types[element.type]
+          raise if error.sqlstate == '42804' && left.kind == :row && @types[element.type] || error.sqlstate.start_with?('22')
           raise Error.new('42883', error.message)
         end
         return Expression.new(kind: :quantified, type: 'boolean', args: [left, right], extra: node)

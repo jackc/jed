@@ -9,8 +9,8 @@ module JedNative
         env = env.register_type(HostType.new('wordset', COMPONENT_ID, layout: 'varbytes',
           input: ->(text) { text.b }, output: ->(body) { body.dup.force_encoding('UTF-8') }))
         words = ->(body) { body.b.split(',').reject(&:empty?) }
-        operators = { '@>' => 'wordset_contains', '&&' => 'wordset_overlap',
-                      '&#' => 'wordset_nullable_overlap', '&%' => 'wordset_volatile_overlap' }
+        operators = { '@>' => 'wordset_contains', '&&' => 'wordset_overlaps',
+                      '&#' => 'wordset_or_null', '&%' => 'wordset_volatile' }
         operators.each do |symbol, name|
           env = env.register_function(name: name, args: %w[wordset wordset], returns: 'boolean',
             volatility: symbol == '&%' ? :volatile : :immutable, strict: symbol != '&#',

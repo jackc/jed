@@ -309,7 +309,7 @@ module JedNative
         nodes = call[:kind] == :json_table ? [call[:context], *(call[:passing] || []).map { |binding| binding[:expr] }] : call[:args] || []
         compiled = nodes.map { |node| resolve(node, []) }
         candidates = @engine.send(:set_candidates, call) if call[:name]
-        signature = candidates && @engine.send(:bind_host_signature, call, compiled, candidates)&.first
+        signature = candidates && @engine.bind_host_routine(call, compiled, candidates).form.entry
         check_value_function(call) if call[:name] && !signature
         [compiled, signature]
       end

@@ -1,17 +1,6 @@
 # frozen_string_literal: true
 
 module JedNative
-  # Catalog type names govern dependency checks. The execution slots have
-  # domain names erased, with the same checks on inputs as for a scalar call.
-  TransitionAggregate = Struct.new(:name, :args, :state, :result, :step, :initial, :final, :moving, :inverse,
-                                   :definition, :retains, keyword_init: true) do
-    def order_dependent? = true
-    def cost = step.cost
-    def direct = definition[:direct]
-    def extra? = definition[:flags].anybits?(64)
-    def key = definition[:key]
-  end
-
   module TransitionAggregates
     def aggregate_functions(d)
       return {} if d[:kernel]
@@ -29,15 +18,12 @@ module JedNative
       aggregate_functions(d).any? { |key, types| d[key] == fn[:name] && types == fn[:args] }
     end
 
-    def transition_function(registry, name, types)
+    def transition_function(name, types)
       candidates = host_functions_named(name)
       fn = candidates.find { |f| (f.is_a?(InternalFunction) ? f.definition[:args] : f.args) == types }
+      raise Error.new('0A000', 'aggregate function with prepare hook') if fn&.prepare
       return fn if fn
-      sig = registry.signatures.fetch(name, []).find { |s| s.args == types }
-      raise Error.new('42883', "missing aggregate function #{name}(#{types.join(', ')})") unless sig
-      raise Error.new('0A000', 'aggregate function with prepare hook') if sig.prepare
-      HostFunction.new(name, args: sig.args, returns: sig.result, strict: sig.strict, registration: sig,
-                       component_id: sig.component_id, volatility: :immutable) { |*values| sig.kernel.call(values, types) }
+      raise Error.new('42883', "missing aggregate function #{name}(#{types.join(', ')})")
     end
 
     def aggregate_initial(text, state, registry)
@@ -56,7 +42,7 @@ module JedNative
       end
       functions = {}
       aggregate_functions(d).each do |key, types|
-        f = transition_function(registry, d[key], types)
+        f = transition_function(d[key], types)
         if !%i[final moving_final].include?(key) && f.result != domain_param_type(types.first)
           raise Error.new('42804', 'transition function must return state type')
         end
@@ -116,78 +102,6 @@ module JedNative
       [d[:name], args, d[:step], d[:state], d[:final].empty? ? nil : d[:final], d[:initial], nil, sql]
     end
 
-    def concrete_transition(agg, types)
-      return agg unless agg.args.any? { |t| t.start_with?('any') }
-      common = types.reject { |t| %w[unknown null].include?(t) }.reduce { |a, b| common_type(a, b) } || 'text'
-      substitute = lambda do |type|
-        case type
-        when 'anyelement', 'anycompatible' then common
-        when 'anyarray', 'anycompatiblearray' then "#{common}[]"
-        else type
-        end
-      end
-      bound = agg.dup
-      bound.args = agg.args.map(&substitute)
-      bound.state, bound.result = [agg.state, agg.result].map(&substitute)
-      bound.initial = aggregate_initial(agg.definition[:initial], bound.state, host_registry)
-      bound
-    end
-
-    def select_host_aggregate(name, types)
-      found = super
-      return concrete_transition(found, types) if found.is_a?(TransitionAggregate)
-      return found if found
-      generic = host_registry.aggregates.fetch(name, []).find do |agg|
-        agg.is_a?(TransitionAggregate) && agg.args.size == types.size && agg.args.any? { |t| t.start_with?('any') }
-      end
-      concrete_transition(generic, types) if generic
-    end
-
-    def compile_host_aggregate(node, columns, &block)
-      entries = host_registry.aggregates.fetch(node[:name], [])
-      ordered = entries.select { |e| e.is_a?(TransitionAggregate) && e.direct }
-      unless ordered.empty?
-        direct = node[:args].reject { |a| a[:kind] == :star }
-        unless node[:within_group]
-          code = ordered.any? { |e| e.args.size == direct.size } ? '42809' : '42883'
-          raise Error.new(code, 'ordered aggregate needs WITHIN GROUP')
-        end
-        raise Error.new('0A000', 'ordered window function') if node[:over]
-        raise Error.new('42601', 'DISTINCT with WITHIN GROUP') if node[:distinct]
-        keys = node[:within_group].map { |order| order[:expr] }
-        if (direct + keys).any? { |arg| local_aggregate?(arg) }
-          raise Error.new('42803', 'nested aggregate')
-        end
-        inputs = (direct + keys).map { |arg| compile(arg, columns) }
-        agg = ordered.find do |entry|
-          next unless entry.direct == direct.size && inputs.size == entry.args.size
-          inputs.zip(entry.args).all? do |expr, type|
-            type.start_with?('any') || host_slot_cost(expr, host_argument_kind(expr), type) ||
-              (type == 'f64' && %w[i32 i64 decimal].include?(expr.type))
-          end
-        end
-        raise Error.new('42883', 'ordered aggregate mismatch') unless agg
-        agg = concrete_transition(agg, inputs.map(&:type))
-        converted = inputs.zip(agg.args).map do |expr, type|
-          next expr if expr.type == type
-          Expression.new(kind: :host_conversion, type: type, args: [expr])
-        end
-        keys = converted.drop(direct.size)
-        info = node.merge(aggregate_cache_id: node.object_id, host_aggregate: agg, direct_args: converted.take(direct.size),
-                          aggregate_order: keys.zip(node[:within_group]), filter_expr: compile_boolean_value(node[:filter], columns))
-        return Expression.new(kind: :call, type: agg.result, value: agg.name, args: keys, extra: info)
-      end
-      zero = entries.find { |e| e.is_a?(TransitionAggregate) && e.args.empty? }
-      if zero && (node[:args].empty? || node[:args].first[:kind] == :star)
-        raise Error.new('42809', 'use star for zero argument aggregate') if node[:args].empty? && !node[:star]
-        expr = yield(node.merge(name: 'count'))
-        expr.args, expr.type, expr.value = [], zero.result, zero.name
-        expr.extra = expr.extra.merge(host_aggregate: zero, aggregate_cache_id: node.object_id, window_id: node.object_id)
-        return expr
-      end
-      super
-    end
-
     def call_transition(fn, values)
       charge_checked(fn.cost) unless fn.self_charged?
       if fn.is_a?(InternalFunction)
@@ -199,10 +113,7 @@ module JedNative
       host_bind_lane(fn.result, value)
     end
 
-    def host_aggregate_state(expression, group)
-      aggregate = expression.extra[:host_aggregate]
-      aggregate.is_a?(TransitionAggregate) ? transition_state(expression, group, aggregate) : super
-    end
+    def host_aggregate_state(expression, group) = transition_state(expression, group, expression.extra[:host_aggregate])
 
     def fold_transition_rows(expression, group, agg, rows)
       state = transition_state(expression, group, agg)
@@ -258,35 +169,12 @@ module JedNative
       if state.is_a?(ArrayValue) && agg.state.end_with?('[]') && state.element_type != agg.state.delete_suffix('[]')
         state = ArrayValue.new(state.to_a, element_type: agg.state.delete_suffix('[]'))
       end
-      if (collation = agg.definition[:collation])
-        raise Error.new('38004', 'immutable function cannot read collation') if collation == :immutable
-        return expression.args.first.instance_variable_get(:@native_collation)&.name || 'C'
-      end
       return host_bind_lane(agg.result, state) unless agg.final
       direct = direct_arguments(expression, Array(expression.extra[:direct_args]), group)
       inputs = [state, *direct]
       inputs.concat(Array.new(agg.args.size - direct.length)) if agg.extra?
       return nil if agg.final.strict && inputs.any?(&:nil?)
       call_transition(agg.final, inputs)
-    end
-  end
-end
-
-module JedNative
-  module TransitionBindings
-    def resolve_expression(node, scope, wanted = nil)
-      return super unless node.is_a?(Hash) && node[:kind] == :call
-      entries = @engine.host_registry.aggregates[node[:name]]
-      return super unless entries && entries.any? { |e| e.is_a?(TransitionAggregate) }
-      nodes = node[:args].reject { |arg| arg[:kind] == :star } + Array(node[:within_group]).map { |order| order[:expr] }
-      types = nodes.map { |arg| expression(arg, scope) }
-      agg = @engine.select_host_aggregate(node[:name], types)
-      agg ||= entries.find { |entry| entry.is_a?(TransitionAggregate) && entry.args.length == types.length }
-      return super unless agg.is_a?(TransitionAggregate)
-      expression(node[:filter], scope, 'boolean') if node[:filter]
-      Array(node[:order_by]).each { |order| expression(order[:expr], scope) }
-      window_expressions(node[:over], scope) if node[:over].is_a?(Hash)
-      agg.result
     end
   end
 end

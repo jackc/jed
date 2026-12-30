@@ -100,9 +100,10 @@ module JedNative
       definitions = @stored_definitions.select { |d| d[:returns] == 3 && d[:name] == name }
       return if definitions.empty?
       kernels = definitions.map do |definition|
-        registry.kernels.fetch(definition[:kernel]) { raise Error.new('XX002', 'missing window kernel') }
+        kernel = registry.kernels.fetch(definition[:kernel]) { raise Error.new('XX002', 'missing window kernel') }
+        kernel.for_definition(definition)
       end
-      [expand_function_arguments(node.merge(args: args)), kernels]
+      [node.merge(args: args), kernels]
     end
 
     def source_relation(source)
@@ -119,14 +120,14 @@ module JedNative
         raise Error.new('42P20', 'nested window') unless window_nodes(arg).empty?
         compile(arg, columns)
       end
-      sig, ordered, targets, result, spread = bind_host_signature(call, inputs, candidates)
+      binding = bind_host_routine(call, inputs, candidates)
       raise Error.new('42809', 'window function requires OVER') unless node[:over]
       if node[:filter] || node[:distinct] || !Array(node[:order_by]).empty?
         raise Error.new('0A000', 'invalid window function clause')
       end
-      args = convert_signature_arguments(sig, ordered, targets, spread)
-      Expression.new(kind: :call, type: result, value: node[:name], args: args,
-                     extra: node.merge(window_id: node.object_id, host_window: sig))
+      result = settle_host_binding(binding)
+      Expression.new(kind: :call, type: result, value: node[:name], args: convert_host_arguments(binding, inputs),
+                     extra: node.merge(window_id: node.object_id, host_window: binding.form.entry))
     end
 
     def evaluate_window_partition(node, expression, spec, frame, partition)
@@ -157,8 +158,9 @@ module JedNative
       return super unless node.is_a?(Hash) && node[:kind] == :call && (match = @engine.window_candidates(node))
       call, candidates = match
       inputs = call[:args].map { |arg| binding_operand(arg, scope) }
-      _, _, _, result, = @engine.bind_host_signature(call, inputs, candidates)
+      binding = @engine.bind_host_routine(call, inputs, candidates)
       raise Error.new('42809', 'window function requires OVER') unless node[:over]
+      result = settle_host_call(binding, call[:args])
       window_expressions(node[:over], scope) if node[:over].is_a?(Hash)
       result
     end

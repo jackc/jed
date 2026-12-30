@@ -339,7 +339,9 @@ module JedNative
                              volatility: volatility.to_sym, cost: cost, strict: strict, cross_core: true, &kernel)
       end
 
-      def register(env)
+      def register(env) = env.component(COMPONENT_ID) { |scoped| register_all(scoped) }
+
+      def register_all(env)
         kernels = %w[label_of pair_text twice int_sum echo later describe prefix_all versioned nn_sum array_append array_first sum_mark3].to_h { |name| ["#{COMPONENT_ID}.#{name}", method(:bind_kernel)] }
         env = env.with(host: env.host.with(kernels: env.host.kernels.merge(kernels)))
         env = register_sets(register_windows(register_widths(register_codecs(env))))

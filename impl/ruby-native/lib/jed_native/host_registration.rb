@@ -15,7 +15,7 @@ module JedNative
       unless name.b.match?(/\A[a-z_][a-z0-9_]*\z/) && name.bytesize <= 63
         raise Error.new('42602', "invalid host type name \"#{name}\"")
       end
-      if HOST_RESERVED_TYPE_NAMES.include?(name) || Types::RANGES.key?(name)
+      if HOST_RESERVED_TYPE_NAMES.include?(name) || Types::RANGES.key?(name) || HostSlots.polymorphic?(name)
         raise Error.new('42710', "type \"#{name}\" already exists")
       end
       raise Error.new('42710', "type \"#{name}\" already exists") if @host.type?(name)
@@ -43,12 +43,19 @@ module JedNative
           raise Error.new('22023', "host type #{name}: a class rule needs the class's own equality, order and key")
         end
       end
-      with(host: @host.with(types: @host.types.merge(name => type)))
+      with(host: placed_component(@host.with(types: @host.types.merge(name => type), owners: @host.owners.merge(name => @scope))))
     end
 
     def host_type_known?(name)
       name = Types.normalize(name)
       BUILTIN_SCALARS.include?(name) || @host.type?(name)
+    end
+
+    # A cast or an operator class belongs to the component that registered its type.
+    def owns_type?(name) = @host.owners[name] == @scope
+
+    def check_type_owner(type)
+      raise Error.new('42501', "must be owner of type #{type.name}") unless owns_type?(type.name)
     end
 
     def register_cast(source, target, function_name, context = :explicit, cost: nil)
@@ -58,7 +65,9 @@ module JedNative
       [source, target].each do |name|
         raise Error.new('42704', "type \"#{name}\" does not exist") unless host_type_known?(name)
       end
-      raise Error.new('42501', 'a cast must be owned by a registered type') unless @host.type?(source) || @host.type?(target)
+      unless owns_type?(source) || owns_type?(target)
+        raise Error.new('42501', "must be owner of type #{source} or type #{target}")
+      end
       raise Error.new('42P17', 'source and target data types are the same') if source == target
       if !cost.nil? && (context != :implicit || !cost.is_a?(Integer) || cost < 1)
         raise Error.new('22023', 'expected a positive cost on an implicit cast')
@@ -67,7 +76,7 @@ module JedNative
       raise Error.new('42883', "function #{function_name}(#{source}) returning #{target} does not exist") unless function
       raise Error.new('42710', "cast from type #{source} to type #{target} already exists") if @host.cast(source, target)
       cast = HostCast.new(source: source, target: target, function: function, context: context, cost: cost || 10).freeze
-      with(host: @host.with(casts: @host.casts.merge([source, target] => cast)))
+      with(host: placed_component(@host.with(casts: @host.casts.merge([source, target] => cast))))
     end
 
     def register_kernel_cast(source, target, kernel, context = :explicit, cost: nil)
@@ -85,7 +94,7 @@ module JedNative
         n = v.is_a?(HostValue) ? v.int : v
         target_type ? target_type.value(target_type.check_lane(n)) : Types.check_integer(n, target)
       end
-      with(functions: @functions + [fn]).register_cast(source, target, kernel, context, cost: cost).with(functions: @functions)
+      with(functions: @functions + [fn.registered_in(@scope)]).register_cast(source, target, kernel, context, cost: cost).with(functions: @functions)
     end
 
     def register_operator(symbol, function_name, left, right, commutator: nil, negator: nil, restrict: :opaque)
@@ -113,8 +122,9 @@ module JedNative
         raise Error.new('42P13', 'invalid operator facts')
       end
       operator = HostOperator.new(symbol: symbol, function: function, left: left, right: right,
-                                  commutator: commutator&.dup&.freeze, negator: negator&.dup&.freeze, restrict: restrict).freeze
-      with(host: @host.with(operators: @host.operators.merge(symbol => (existing + [operator]).freeze)))
+                                  commutator: commutator&.dup&.freeze, negator: negator&.dup&.freeze, restrict: restrict,
+                                  component: @scope).freeze
+      with(host: placed_component(@host.with(operators: @host.operators.merge(symbol => (existing + [operator]).freeze))))
     end
 
     def register_prefix_operator(symbol, function_name, operand)
@@ -132,38 +142,80 @@ module JedNative
          (symbol == '~' && Types::INTEGER_BITS.key?(operand))
         raise Error.new('42723', "operator #{symbol}(#{operand}) already exists")
       end
-      with(host: @host.with(prefixes: @host.prefixes.merge(symbol => (existing + [function]).freeze)))
+      with(host: placed_component(@host.with(prefixes: @host.prefixes.merge(symbol => (existing + [function.registered_in(@scope)]).freeze))))
     end
 
     # A host aggregate (extensibility.md §4.2.3).
     def register_aggregate(aggregate)
       raise Error.new('22023', 'expected HostAggregate') unless aggregate.is_a?(HostAggregate)
-      name = aggregate.name
-      (aggregate.args + [aggregate.state, aggregate.result]).each do |type|
-        raise Error.new('42704', "type \"#{type}\" does not exist") unless host_type_known?(type)
+      check_aggregate_shape(aggregate)
+      entry = TransitionAggregate.of(aggregate, @scope)
+      add_routine(entry, entry.ordered_set? ? 'ordered-set aggregate' : 'aggregate', :aggregates, [entry.state])
+    end
+
+    # An aggregate over an engine kernel (spec/functions/kernels.toml), which decides its facts,
+    # cost and result: name(*) for a kernel of no argument.
+    def register_kernel_aggregate(name, args, kernel)
+      name = String(name).dup.freeze
+      args = args.map { |slot| HostSlots.normalize(slot) }.freeze
+      entry = AggregateDefinitions.over_kernel(@host, name, args, kernel, key: kernel, component: @scope)
+      add_routine(entry, 'aggregate', :aggregates)
+    end
+
+    # A window function: `kernel` takes one HostWindow for each row (extensibility.md §4.2.10).
+    def register_window(name, **options, &kernel) = add_routine(HostWindowFunction.new(name, **options, &kernel).registered_in(@scope), 'window', :windows)
+
+    # A set-returning function: `kernel` yields each row (extensibility.md §4.2.9).
+    def register_set(name, **options, &kernel) = add_routine(HostSetFunction.new(name, **options, &kernel).registered_in(@scope), 'set-returning', :sets)
+
+    def add_routine(routine, kind, group, types = [])
+      name = routine.name
+      raise Error.new('22023', "host #{kind} function #{name}: an empty component id") if routine.component_id&.empty?
+      check_host_signature_types(routine)
+      types.each { |type| check_host_type_name(type) unless HostSlots.generic?(type) }
+      existing = @host.public_send(group).fetch(name, [])
+      raise Error.new('42723', "#{kind} function #{name} already exists") if existing.any? { |entry| entry.args == routine.args }
+      check_routine_name(routine, kind)
+      with(host: placed_component(@host.with(group => @host.public_send(group).merge(name => (existing + [routine]).freeze))))
+    end
+
+    def check_aggregate_shape(aggregate)
+      invalid = ->(message) { raise Error.new('22023', "host aggregate #{aggregate.name}: #{message}") }
+      invalid.call('a negative cost') unless aggregate.cost.is_a?(Integer) && aggregate.cost >= 0
+      invalid.call('supply one step') unless [aggregate.step, aggregate.lane_step].count(&:itself) == 1
+      invalid.call('a lane step takes no context') if aggregate.lane_step && aggregate.context
+      invalid.call('invalid volatility') unless %i[immutable stable volatile].include?(aggregate.volatility)
+      if aggregate.args.include?('any')
+        raise Error.new('0A000', "host aggregate #{aggregate.name}: an \"any\" parameter is not supported")
       end
-      raise Error.new('22023', "host aggregate #{name}: a negative cost") unless aggregate.cost.is_a?(Integer) && aggregate.cost >= 0
-      raise Error.new('22023', "host aggregate #{name}: no argument types") if aggregate.args.empty?
-      raise Error.new('22023', "host aggregate #{name}: supply one step") unless [aggregate.step, aggregate.lane_step].count(&:itself) == 1
-      if !aggregate.final && aggregate.state != aggregate.result
-        raise Error.new('22023', "host aggregate #{name}: without a final the state type must be the result type")
+      direct = aggregate.direct
+      if direct && !(direct.is_a?(Integer) && direct >= 0 && direct < aggregate.args.length)
+        invalid.call('an ordered-set aggregate needs an aggregated argument after its direct arguments')
       end
-      if aggregate.initial.nil? && aggregate.args.first != aggregate.state
-        raise Error.new('22023', "host aggregate #{name}: without an initial state the first argument must be of the state type")
+      if aggregate.hypothetical && !(direct && aggregate.args.take(direct) == aggregate.args.drop(direct))
+        raise Error.new('42P13', 'a hypothetical-set aggregate must have direct arguments matching its aggregated arguments')
       end
-      existing = @host.aggregates.fetch(name, [])
-      if existing.any? { |entry| entry.args == aggregate.args } || @functions.any? { |entry| entry.name == name }
-        raise Error.new('42723', "aggregate #{name} already exists")
+      check_aggregate_state(aggregate, aggregate.state, aggregate.initial, aggregate.final, aggregate.strict, invalid)
+      return unless (moving = aggregate.moving)
+      unless (moving.keys - HostAggregate::MOVING_PARTS).empty? && moving[:step] && moving[:inverse] && moving[:state]
+        invalid.call('a moving implementation needs a state, a step and an inverse')
       end
-      if FunctionCatalog::SIGNATURES.key?(name) && !Functions.aggregate?(name)
-        raise Error.new('42723', "function #{name} already exists")
+      raise Error.new('0A000', 'a polymorphic aggregate has no moving-aggregate implementation') if aggregate.args.any? { |slot| HostSlots.generic?(slot) }
+      invalid.call('an ordered-set aggregate has no moving implementation') if direct
+      check_aggregate_state(aggregate, moving[:state], moving[:initial], moving[:final], aggregate.strict, invalid)
+    end
+
+    def check_aggregate_state(aggregate, state, initial, final, strict, invalid)
+      invalid.call('without a final the state type must be the result type') if !final && state != aggregate.result
+      if strict && initial.nil? && aggregate.args.drop(aggregate.direct.to_i).first != state
+        invalid.call('without an initial state the first argument must be of the state type')
       end
-      with(host: @host.with(aggregates: @host.aggregates.merge(name => (existing + [aggregate]).freeze)))
     end
 
     def register_gin_opclass(type_name, opclass)
       type = @host.type(Types.normalize(type_name))
       raise Error.new('42704', 'unknown host type') unless type
+      check_type_owner(type)
       raise Error.new('42710', 'duplicate GIN operator class') if @host.gin.key?(type.name)
       raise Error.new('42602', 'a GIN operator class needs a name') if opclass.name.empty?
       raise Error.new('0A000', 'unsupported host GIN layout') unless %i[bytes int bool].include?(type.form)
@@ -175,7 +227,7 @@ module JedNative
         next if @host.operators_for(symbol).any? { |op| op.left == type.name && op.right == right }
         raise Error.new('42883', "operator #{symbol}(#{type.name}, #{right}) does not exist")
       end
-      with(host: @host.with(gin: @host.gin.merge(type.name => opclass)))
+      with(host: placed_component(@host.with(gin: @host.gin.merge(type.name => opclass))))
     end
 
     def register_named_gist_opclass(type_name, opclass)
@@ -185,7 +237,8 @@ module JedNative
     def register_gist_opclass(type_name, opclass, named: false)
       type = @host.type(Types.normalize(type_name))
       raise Error.new('42704', "type \"#{type_name}\" does not exist") unless type
-      raise Error.new('22023', 'missing default GiST operator class') if named && !type.gist
+      check_type_owner(type)
+      raise Error.new('42704', 'register the default GiST operator class first') if named && !type.gist
       raise Error.new('42710', 'duplicate GiST operator class') if @host.gist_class(type.name, named ? opclass.name : nil)
       raise Error.new('42602', 'a GiST operator class needs a name') if opclass.name.empty?
       raise Error.new('22023', 'a GiST operator class needs union and consistent') unless opclass.union && opclass.consistent
@@ -199,9 +252,9 @@ module JedNative
         end
       end
       if named
-        return with(host: @host.with(named_gist: @host.named_gist.merge([type.name, opclass.name] => opclass)))
+        return with(host: placed_component(@host.with(named_gist: @host.named_gist.merge([type.name, opclass.name] => opclass))))
       end
-      with(host: @host.with(types: @host.types.merge(type.name => type.with_gist(opclass))))
+      with(host: placed_component(@host.with(types: @host.types.merge(type.name => type.with_gist(opclass)))))
     end
   end
   Environment.include(HostTypeRegistration)

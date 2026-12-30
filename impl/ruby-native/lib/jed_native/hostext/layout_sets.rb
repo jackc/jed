@@ -6,10 +6,8 @@ module JedNative
       module_function
 
       def register_sets(env)
-        sets = {}
         add = lambda do |name, args, result = '', **opts, &kernel|
-          sig = HostSetFunction.new(name, args: args, returns: result, component_id: component_of(name, args), **opts, &kernel)
-          sets[name] = [sig].freeze
+          env = env.register_set(name, args: args, returns: result, component_id: component_of(name, args), **opts, &kernel)
         end
         series = proc { |args, &emit| args.first.upto(args.last) { |n| emit.call([n]) } }
         pairs = proc { |args, &emit| 1.upto(args.first) { |n| emit.call([n, "##{n}"]) } }
@@ -65,9 +63,9 @@ module JedNative
                                                            cost: 2, rows: 10, component_id: COMPONENT_ID, &series),
           "#{COMPONENT_ID}.pairs" => HostSetFunction.new('pairs', args: %w[i64], returns: '',
                                                           columns: fields, component_id: COMPONENT_ID, &pairs),
-          "#{COMPONENT_ID}.rows_of" => sets['rows_of'].first
+          "#{COMPONENT_ID}.rows_of" => env.host.sets['rows_of'].first
         }
-        env.with(host: env.host.with(sets: env.host.sets.merge(sets), kernels: env.host.kernels.merge(kernels)))
+        env.with(host: env.host.with(kernels: env.host.kernels.merge(kernels)))
       end
     end
   end

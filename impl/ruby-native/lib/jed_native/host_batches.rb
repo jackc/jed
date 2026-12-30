@@ -130,7 +130,7 @@ module JedNative
 
     def host_batch_prefetch(expression, rows)
       size = [rows.length, host_batch_headroom(expression.value.cost) || rows.length].min
-      arguments = expression.args
+      arguments, strict = expression.args, expression.value.strict
       values, selected, columns = Array.new(rows.length, MISSING_OUTCOME), [], Array.new(arguments.length) { [] }
       # Successful values occupy their chunk positions directly. A kernel has
       # at most one failing row, so its error needs no per-row result envelope.
@@ -153,7 +153,7 @@ module JedNative
             when :literal then argument.value
             when :param then @params[argument.value]
             end
-            if value.nil?
+            if strict && value.nil?
               values[row_index] = nil
               next
             end
@@ -166,7 +166,7 @@ module JedNative
               when :param then @params[argument.value]
               end
             end
-            if arguments_values.any?(&:nil?)
+            if strict && arguments_values.any?(&:nil?)
               values[row_index] = nil
               next
             end
@@ -181,7 +181,10 @@ module JedNative
       return outcomes if selected.empty?
       answers, failure = [], nil
       begin
-        expression.value.batch_kernel.call(columns, answers)
+        expression.value.call_batch(columns, answers, self, speculative: true)
+      rescue HostCallContext::Abandoned
+        # What a kernel does through its context belongs to a row, so replay makes each call.
+        return [Array.new(rows.length, MISSING_OUTCOME), nil, nil]
       rescue StandardError => error
         failure = error
       end

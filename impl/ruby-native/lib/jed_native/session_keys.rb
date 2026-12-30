@@ -19,7 +19,7 @@ module JedNative
     def bind(value) = Binding.new(self, value).freeze
 
     # Answers [value, present]; an absent key and a bound nil differ. A kernel's
-    # context is the only way in: a prepare hook or a type input has none.
+    # context is the only way in: a type input has none.
     def get(context)
       raise Error.new('0A000', 'session bindings can be read only by a host function kernel') unless context.is_a?(HostCallContext)
       context.session_value(self)
@@ -40,6 +40,8 @@ module JedNative
         @values[binding.key] = binding.value
       end
     end
+
+    def bound?(key) = @lock.synchronize { @values.key?(key) }
 
     def get(key)
       @lock.synchronize do

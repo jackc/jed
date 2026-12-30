@@ -6,10 +6,8 @@ module JedNative
       module_function
 
       def register_windows(env)
-        windows = {}
         add = lambda do |name, args = [], result = 'i64', **opts, &kernel|
-          sig = HostWindowFunction.new(name, args: args, returns: result, component_id: component_of(name, args), **opts, &kernel)
-          windows[name] = [sig].freeze
+          env = env.register_window(name, args: args, returns: result, component_id: component_of(name, args), **opts, &kernel)
         end
         add.call('win_row_number') { |w| w.position + 1 }
         add.call('win_pos', [], 'text') { |w| "#{w.position}/#{w.size}" }
@@ -54,9 +52,9 @@ module JedNative
           end
         end
         kernels = %w[win_row_number win_lag frame_sum].to_h do |name|
-          ["#{COMPONENT_ID}.#{name.delete_prefix('win_')}", windows[name].first]
+          ["#{COMPONENT_ID}.#{name.delete_prefix('win_')}", env.host.windows[name].first]
         end
-        env.with(host: env.host.with(windows: env.host.windows.merge(windows), kernels: env.host.kernels.merge(kernels)))
+        env.with(host: env.host.with(kernels: env.host.kernels.merge(kernels)))
       end
     end
   end

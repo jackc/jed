@@ -380,6 +380,84 @@ module JedNative
     # Functions with no signature row: each is resolved by its own code.
     HAND_RESOLVED = ["array_to_json", "cume_dist", "date_trunc", "dense_rank", "div", "gcd", "generate_series", "generate_subscripts", "grouping", "json_array_elements", "json_array_elements_text", "json_each", "json_each_text", "json_object", "json_object_keys", "json_populate_record", "json_populate_recordset", "json_scalar", "json_to_record", "json_to_recordset", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text", "jsonb_insert", "jsonb_object", "jsonb_object_keys", "jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match", "jsonb_path_match_tz", "jsonb_path_query", "jsonb_path_query_array", "jsonb_path_query_array_tz", "jsonb_path_query_first", "jsonb_path_query_first_tz", "jsonb_path_query_tz", "jsonb_populate_record", "jsonb_populate_recordset", "jsonb_set", "jsonb_set_lax", "jsonb_to_record", "jsonb_to_recordset", "lcm", "merge_action", "mod", "mode", "percent_rank", "percentile_cont", "percentile_disc", "rank", "regexp_matches", "regexp_split_to_table", "row_to_json", "string_to_table", "timezone", "to_json", "to_jsonb", "unnest", "width_bucket"].freeze
 
+    # The kind of every built-in name that is not a scalar function's.
+    ROUTINE_KINDS = {
+      "array_agg" => "aggregate",
+      "avg" => "aggregate",
+      "bit_and" => "aggregate",
+      "bit_or" => "aggregate",
+      "bit_xor" => "aggregate",
+      "bool_and" => "aggregate",
+      "bool_or" => "aggregate",
+      "corr" => "aggregate",
+      "count" => "aggregate",
+      "count_star" => "aggregate",
+      "covar_pop" => "aggregate",
+      "covar_samp" => "aggregate",
+      "cume_dist" => "window",
+      "dense_rank" => "window",
+      "every" => "aggregate",
+      "first_value" => "window",
+      "generate_series" => "set-returning",
+      "generate_subscripts" => "set-returning",
+      "json_agg" => "aggregate",
+      "json_agg_strict" => "aggregate",
+      "json_array_elements" => "set-returning",
+      "json_array_elements_text" => "set-returning",
+      "json_each" => "set-returning",
+      "json_each_text" => "set-returning",
+      "json_object_agg" => "aggregate",
+      "json_object_keys" => "set-returning",
+      "json_populate_recordset" => "set-returning",
+      "json_to_recordset" => "set-returning",
+      "jsonb_agg" => "aggregate",
+      "jsonb_agg_strict" => "aggregate",
+      "jsonb_array_elements" => "set-returning",
+      "jsonb_array_elements_text" => "set-returning",
+      "jsonb_each" => "set-returning",
+      "jsonb_each_text" => "set-returning",
+      "jsonb_object_agg" => "aggregate",
+      "jsonb_object_keys" => "set-returning",
+      "jsonb_path_query" => "set-returning",
+      "jsonb_path_query_tz" => "set-returning",
+      "jsonb_populate_recordset" => "set-returning",
+      "jsonb_to_recordset" => "set-returning",
+      "lag" => "window",
+      "last_value" => "window",
+      "lead" => "window",
+      "max" => "aggregate",
+      "min" => "aggregate",
+      "mode" => "ordered-set aggregate",
+      "nth_value" => "window",
+      "ntile" => "window",
+      "percent_rank" => "window",
+      "percentile_cont" => "ordered-set aggregate",
+      "percentile_disc" => "ordered-set aggregate",
+      "rank" => "window",
+      "regexp_matches" => "set-returning",
+      "regexp_split_to_table" => "set-returning",
+      "regr_avgx" => "aggregate",
+      "regr_avgy" => "aggregate",
+      "regr_count" => "aggregate",
+      "regr_intercept" => "aggregate",
+      "regr_r2" => "aggregate",
+      "regr_slope" => "aggregate",
+      "regr_sxx" => "aggregate",
+      "regr_sxy" => "aggregate",
+      "regr_syy" => "aggregate",
+      "row_number" => "window",
+      "stddev" => "aggregate",
+      "stddev_pop" => "aggregate",
+      "stddev_samp" => "aggregate",
+      "string_agg" => "aggregate",
+      "string_to_table" => "set-returning",
+      "sum" => "aggregate",
+      "unnest" => "set-returning",
+      "var_pop" => "aggregate",
+      "var_samp" => "aggregate",
+      "variance" => "aggregate",
+    }.freeze
+
     ARGUMENTS = {
       "make_interval" => [[["years", "months", "weeks", "days", "hours", "mins", "secs"], ["integer", "integer", "integer", "integer", "integer", "integer", "float"], ["0", "0", "0", "0", "0", "0", "0"]]],
       "make_timestamp" => [[["year", "month", "mday", "hour", "min", "sec"], ["integer", "integer", "integer", "integer", "integer", "float"], []]],
@@ -981,6 +1059,8 @@ module JedNative
     }.freeze
     OVERLOADABLE_OPERATORS = ["+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"].freeze
     HOST_PREDICATE_OPERATORS = ["~", "~~"].freeze
+    # The operand slots of each operator symbol's rows.
+    OPERATOR_SLOTS = {"=" => [["integer", "integer"], ["text", "text"], ["boolean", "boolean"], ["decimal", "decimal"], ["bytea", "bytea"], ["uuid", "uuid"], ["timestamp", "timestamp"], ["timestamptz", "timestamptz"], ["interval", "interval"], ["float", "float"]], "<>" => [["integer", "integer"], ["text", "text"], ["boolean", "boolean"], ["decimal", "decimal"], ["bytea", "bytea"], ["uuid", "uuid"], ["timestamp", "timestamp"], ["timestamptz", "timestamptz"], ["interval", "interval"], ["float", "float"]], "<" => [["integer", "integer"], ["text", "text"], ["boolean", "boolean"], ["decimal", "decimal"], ["bytea", "bytea"], ["uuid", "uuid"], ["timestamp", "timestamp"], ["timestamptz", "timestamptz"], ["interval", "interval"], ["float", "float"]], ">" => [["integer", "integer"], ["text", "text"], ["boolean", "boolean"], ["decimal", "decimal"], ["bytea", "bytea"], ["uuid", "uuid"], ["timestamp", "timestamp"], ["timestamptz", "timestamptz"], ["interval", "interval"], ["float", "float"]], "<=" => [["integer", "integer"], ["text", "text"], ["boolean", "boolean"], ["decimal", "decimal"], ["bytea", "bytea"], ["uuid", "uuid"], ["timestamp", "timestamp"], ["timestamptz", "timestamptz"], ["interval", "interval"], ["float", "float"]], ">=" => [["integer", "integer"], ["text", "text"], ["boolean", "boolean"], ["decimal", "decimal"], ["bytea", "bytea"], ["uuid", "uuid"], ["timestamp", "timestamp"], ["timestamptz", "timestamptz"], ["interval", "interval"], ["float", "float"]], "~" => [["text", "text"], ["integer"]], "~*" => [["text", "text"]], "+" => [["integer", "integer"], ["decimal", "decimal"], ["interval", "interval"], ["timestamp", "interval"], ["interval", "timestamp"], ["timestamptz", "interval"], ["interval", "timestamptz"], ["date", "integer"], ["integer", "date"], ["date", "interval"], ["interval", "date"], ["time", "interval"], ["interval", "time"], ["date", "time"], ["time", "date"], ["float", "float"], ["anyrange", "anyrange"]], "-" => [["integer", "integer"], ["integer"], ["decimal", "decimal"], ["decimal"], ["interval", "interval"], ["interval"], ["timestamp", "interval"], ["timestamptz", "interval"], ["timestamp", "timestamp"], ["timestamptz", "timestamptz"], ["date", "integer"], ["date", "date"], ["date", "interval"], ["time", "time"], ["time", "interval"], ["float", "float"], ["float"], ["anyrange", "anyrange"]], "*" => [["integer", "integer"], ["decimal", "decimal"], ["interval", "float"], ["float", "interval"], ["float", "float"], ["anyrange", "anyrange"]], "/" => [["integer", "integer"], ["decimal", "decimal"], ["interval", "float"], ["float", "float"]], "%" => [["integer", "integer"], ["decimal", "decimal"], ["float", "float"]], "&" => [["integer", "integer"]], "|" => [["integer", "integer"]], "#" => [["integer", "integer"]], "<<" => [["integer", "integer"], ["integer", "integer"], ["integer", "integer"], ["anyrange", "anyrange"]], ">>" => [["integer", "integer"], ["integer", "integer"], ["integer", "integer"], ["anyrange", "anyrange"]], "||" => [["anycompatiblearray", "anycompatiblearray"], ["anycompatiblearray", "anycompatible"], ["anycompatible", "anycompatiblearray"], ["bytea", "bytea"], ["text", "text"]], "@>" => [["anyarray", "anyarray"], ["anyrange", "anyrange"], ["anyrange", "anyelement"]], "<@" => [["anyarray", "anyarray"], ["anyrange", "anyrange"], ["anyelement", "anyrange"]], "&&" => [["anyarray", "anyarray"], ["anyrange", "anyrange"]], "&<" => [["anyrange", "anyrange"]], "&>" => [["anyrange", "anyrange"]], "-|-" => [["anyrange", "anyrange"]]}.freeze
     # Implicit and literal argument-coercion costs (arg-coercion.md §3).
     ARG_COERCIONS = {["i16", "i32"] => 1, ["i16", "i64"] => 2, ["i32", "i64"] => 1, ["i16", "decimal"] => 3, ["i32", "decimal"] => 3, ["i64", "decimal"] => 3, ["i16", "f64"] => 4, ["i32", "f64"] => 4, ["i64", "f64"] => 4, ["decimal", "f64"] => 4, ["f32", "f64"] => 1, ["i16", "f32"] => 5, ["i32", "f32"] => 5, ["i64", "f32"] => 5, ["decimal", "f32"] => 5, ["bpchar", "text"] => 3, ["text", "bpchar"] => 3, ["integer_literal", "i16"] => 2}.freeze
     SAFE_CASTS = [["i16", "i32"], ["i16", "i64"], ["i32", "i64"], ["i16", "decimal"], ["i32", "decimal"], ["i64", "decimal"], ["i16", "f64"], ["i32", "f64"], ["i64", "f64"], ["f32", "f64"], ["i16", "f32"], ["i32", "f32"], ["i64", "f32"], ["boolean", "i32"], ["i32", "boolean"], ["uuid", "text"], ["i16", "text"], ["i32", "text"], ["i64", "text"], ["decimal", "text"], ["f32", "text"], ["f64", "text"], ["boolean", "text"], ["timestamp", "text"], ["date", "text"], ["interval", "text"], ["bpchar", "text"], ["text", "bpchar"], ["uuid", "bpchar"], ["i16", "bpchar"], ["i32", "bpchar"], ["i64", "bpchar"], ["decimal", "bpchar"], ["f32", "bpchar"], ["f64", "bpchar"], ["boolean", "bpchar"], ["time", "text"]].freeze

@@ -1,89 +1,63 @@
 # frozen_string_literal: true
 
+require_relative 'host_context'
+
 module JedNative
-  # Registered Ruby code is an explicit host boundary. SQL can call these
-  # functions, but cannot register code or obtain arbitrary Ruby dispatch.
-  class HostCallContext
-    def initialize(engine, volatility)
-      @engine, @volatility = engine, volatility
-    end
-
-    def charge = @engine.charge_checked
-
-    def reserve(bytes)
-      raise Error.new('22023', 'invalid reservation') if bytes.negative?
-      @engine.consume_scalar_bytes(bytes)
-    end
-
-    def timezone_offset(instant)
-      raise Error.new('38004', 'immutable function cannot read session state') if @volatility == :immutable
-      charge
-      @engine.timezone_at(instant.micros).first
-    end
-
-    def session_value(key)
-      raise Error.new('38004', 'immutable function cannot read session bindings') if @volatility == :immutable
-      @engine.session_bindings.get(key)
-    end
-
-    def random(count)
-      raise Error.new('38004', 'random input requires volatile function') unless @volatility == :volatile
-      @engine.host_random(count)
-    end
-  end
-
+  # A scalar function a host registers (extensibility.md §4.2). Registered Ruby code is an explicit
+  # host boundary: SQL calls these functions, and cannot register code or reach any other method.
   class HostFunction
-    attr_reader :strict, :component, :context, :size_cost
-    attr_reader :traps, :preserves_equality, :name, :args, :result, :cost, :volatility, :cross_core,
-                :component_id, :semantic_version, :kernel, :batch_kernel, :result_bounds, :lane_kernel
-    def initialize(name, args:, returns:, cost: 1, volatility: :volatile,
-                   cross_core: false, component_id: nil, semantic_version: 0,
-                   kernel: nil, batch_kernel: nil, lane_kernel: nil, strict: true, component: nil,
-                   context: false, size_cost: 0, registration: nil, traps: true, preserves_equality: false, &block)
-      @traps, @preserves_equality = traps, preserves_equality
-      @registration = registration
-      @strict, @component, @context, @size_cost = strict, component&.dup&.freeze, context, size_cost
-      raise Error.new('22023', 'invalid size cost') unless size_cost.is_a?(Integer) && size_cost >= 0
+    include HostRoutine
+
+    attr_reader :name, :args, :result, :names, :defaults, :variadic, :prepare, :strict, :component, :context,
+                :cost, :size_cost, :volatility, :cross_core, :traps, :preserves_equality, :component_id,
+                :semantic_version, :kernel, :batch_kernel, :lane_kernel, :result_bounds, :host_call
+
+    def initialize(name, args:, returns:, cost: 1, volatility: :volatile, cross_core: false, component_id: nil,
+                   semantic_version: 0, kernel: nil, batch_kernel: nil, lane_kernel: nil, strict: true,
+                   context: false, size_cost: 0, traps: true, preserves_equality: false, names: [], defaults: [],
+                   variadic: false, prepare: nil, &block)
       @name = String(name).dup.freeze
-      @args = args.map { |type| Types.normalize(type).freeze }.freeze
-      @result = Types.normalize(returns).freeze
-      unless registration || is_a?(InternalFunction) || (@args + [@result]).all? { |type| HostFunction.slot_name?(type) }
-        raise Error.new('42704', 'host functions require existing types')
-      end
+      normalize_signature(args, returns, names, defaults, variadic)
+      @strict, @component, @context, @prepare = strict, '', context, prepare
+      @traps, @preserves_equality, @cross_core = traps, preserves_equality, !!cross_core
+      raise Error.new('22023', 'invalid size cost') unless size_cost.is_a?(Integer) && size_cost >= 0
       raise Error.new('22023', 'host function cost must be nonnegative') unless cost.is_a?(Integer) && cost >= 0
       raise Error.new('22023', 'invalid host function volatility') unless %i[immutable stable volatile].include?(volatility)
       raise Error.new('22023', 'semantic version must fit u32') unless semantic_version.is_a?(Integer) && semantic_version.between?(0, (1 << 32) - 1)
-      @kernel, @batch_kernel = kernel || block, batch_kernel
-      raise Error.new('22023', 'supply one scalar or batch kernel') unless [@kernel, @batch_kernel, lane_kernel].count(&:itself) == 1
-      @cost, @volatility, @cross_core = cost, volatility, !!cross_core
+      raise Error.new('22023', "host function #{@name}: an empty component id") if component_id && component_id.empty?
+      @kernel, @batch_kernel, @lane_kernel = kernel || block, batch_kernel, lane_kernel
+      raise Error.new('22023', 'supply one scalar or batch kernel') unless [@kernel, @batch_kernel, @lane_kernel].count(&:itself) == 1
+      if @lane_kernel && !(@args + [@result]).all? { |slot| HostSlots.concrete_scalar?(slot) }
+        raise Error.new('22023', "host function #{@name}: a lane kernel takes concrete scalar argument and result types")
+      end
+      @cost, @size_cost, @volatility = cost, size_cost, volatility
       @component_id = component_id && String(component_id).dup.freeze
       @semantic_version = semantic_version
       @result_bounds = Types::INTEGER_BOUNDS[@result]
-      @lane_kernel = lane_kernel
       freeze
-    end
-    # A slot names a fixed scalar type or an array of one (extensibility.md §4.2.6).
-    def self.slot_name?(type)
-      element = type.delete_suffix('[]')
-      TypeDirectory.preloaded?(element) || element.match?(/\A[a-z_][a-z0-9_]*\z/) && !Types::BUILTIN_NAMES.include?(element)
     end
 
     def dependency
       return @registration.dependency if @registration
-      { name: @name, arg_types: @args,
-        result: @result, component_id: @component_id,
-        semantic_version: @semantic_version }
+      { name: @name, arg_types: @args, result: @result, component_id: @component_id, semantic_version: @semantic_version }
     end
+
+    # The function as one call binds it: its own types where a family or a polymorphic slot left
+    # them open, and what the kernel may read of the call.
+    def for_call(host_call)
+      copy = dup
+      copy.bind_call(@registration || self, host_call)
+      copy
+    end
+
     def call(arguments, engine = HostRegistry.engine)
       arguments = arguments.map { |value| HostValues.copy(value) }
-      if @kernel && @context
-        return @kernel.call(HostCallContext.new(engine, @volatility), *arguments)
-      end
+      return call_context(arguments, engine) if @context && @kernel
       return @kernel.call(*arguments) if @kernel
       return call_lane(arguments) if @lane_kernel
       out = []
       begin
-        @batch_kernel.call(arguments.map { |value| [value] }, out)
+        call_batch(arguments.map { |value| [value] }, out, engine)
       rescue StandardError
         raise Error.new('22000', 'batch kernel error does not identify a failing row') unless out.empty?
         raise
@@ -91,6 +65,19 @@ module JedNative
       raise Error.new('22000', 'batch kernel must append one result per row') unless out.length == 1
       out.first
     end
+
+    def call_batch(columns, out, engine, speculative: false)
+      return @batch_kernel.call(columns, out) unless @context
+      context = kernel_context(engine, speculative ? :speculative : nil)
+      @batch_kernel.call(context, columns, out)
+      raise context.failure if context.failure
+    end
+
+    def kernel_context(engine, mode = nil)
+      call = @host_call || HostCall.new(@args, @result)
+      HostCallContext.new(engine, @name, @volatility, call: call, prepared: @prepare && engine.prepared_host_call(self), mode: mode)
+    end
+
     # A lane value of an argument (extensibility.md §4.2.1): a host value's lane, the bytes of a
     # bytes-class built-in, else the value itself.
     def self.lane_of(value)
@@ -132,22 +119,100 @@ module JedNative
       return call([argument], engine) unless @kernel && !@context
       @kernel.call(HostValues.copy(argument))
     end
+
+    protected
+
+    def adopt_component(component)
+      @component = component
+      freeze
+    end
+
+    def bind_call(registration, host_call)
+      @registration, @host_call = registration, host_call
+      @args, @result = host_call.types, host_call.result
+      @result_bounds = Types::INTEGER_BOUNDS[@result]
+      freeze
+    end
+
+    private
+
+    # The kernel's refusals stand even when it returns a result.
+    def call_context(arguments, engine)
+      context = kernel_context(engine)
+      value = @kernel.call(context, *arguments)
+      raise context.failure if context.failure
+      value
+    end
   end
 
   module HostEnvironment
+    # Registers through the block, which takes and answers an environment, as the extension-level
+    # component `id`. Components rank a call's candidates in the order of their first registrations
+    # (builtin-registration.md D1); registrations outside any form the host's default component.
+    def component(id)
+      raise Error.new('22023', 'a component name must not be empty') if id.nil? || id.empty?
+      registered = yield(with(scope: id))
+      raise Error.new('22023', 'a component must answer its environment') unless registered.is_a?(Environment)
+      registered.with(scope: @scope)
+    end
+
+    def placed_component(host = @host)
+      host.components.include?(@scope) ? host : host.with(components: host.components + [@scope])
+    end
+
     def register_function(function = nil, name: nil, **options, &block)
       function ||= HostFunction.new(name, **options, &block)
       raise Error.new('22023', 'expected HostFunction') unless function.is_a?(HostFunction)
       if @functions.any? { |entry| entry.name == function.name && entry.args == function.args }
         raise Error.new('42723', 'host function signature is already registered')
       end
-      (function.args + [function.result]).each do |type|
-        element = type.delete_suffix('[]')
-        raise Error.new('42704', "type \"#{element}\" does not exist") unless TypeDirectory.preloaded?(element) || @host.type?(element)
-      end
-      with(functions: @functions + [function])
+      check_host_signature_types(function)
+      check_routine_name(function, 'scalar')
+      with(functions: @functions + [function.registered_in(@scope)], host: placed_component)
     end
     alias with_function register_function
+
+    def check_host_signature_types(routine)
+      (routine.args + (routine.fixed_result? ? [routine.result] : [])).each do |slot|
+        check_host_type_name(slot) unless HostSlots.generic?(slot)
+      end
+    end
+
+    def check_host_type_name(type)
+      element = type.delete_suffix('[]')
+      return if TypeDirectory.preloaded?(element) || @host.type?(element) || Types::RANGES.key?(element)
+      raise Error.new('42704', "type \"#{element}\" does not exist")
+    end
+
+    # A name has one kind (builtin-registration.md D10). The built-in kinds are fixed, the first
+    # registration fixes any other, and only a scalar function and a plain aggregate share a name,
+    # at argument counts that do not meet.
+    def check_routine_name(routine, kind)
+      name = routine.name
+      reserved = FunctionCatalog::ROUTINE_KINDS[name]
+      builtin = FunctionCatalog::SIGNATURES.key?(name) || FunctionCatalog::HAND_RESOLVED.include?(name) || Types::RANGES.key?(Types.normalize(name))
+      if reserved ? reserved != kind : builtin && kind != 'scalar'
+        raise Error.new('42723', "function \"#{name}\" is a built-in #{reserved || 'scalar'} function")
+      end
+      routine_entries(name).each do |other_kind, entry|
+        next if other_kind == kind
+        shared = [other_kind, kind].sort == %w[aggregate scalar]
+        next if shared && !routines_overlap?(entry, routine)
+        raise Error.new('42723', "function \"#{name}\" is already registered as a #{other_kind} function")
+      end
+    end
+
+    def routine_entries(name)
+      @functions.select { |entry| entry.name == name }.map { |entry| ['scalar', entry] } +
+        @host.aggregates.fetch(name, []).map { |entry| [entry.ordered_set? ? 'ordered-set aggregate' : 'aggregate', entry] } +
+        @host.windows.fetch(name, []).map { |entry| ['window', entry] } +
+        @host.sets.fetch(name, []).map { |entry| ['set-returning', entry] }
+    end
+
+    def routines_overlap?(left, right)
+      counts = [left, right].map { |entry| entry.args.length }.max
+      (0..counts).any? { |count| left.takes_count?(count) && right.takes_count?(count) }
+    end
   end
   Environment.include(HostEnvironment)
 
@@ -155,31 +220,12 @@ module JedNative
     # A function that does not exist is an error before the types of its parameters or result are needed.
     def function(node, scope, wanted)
       name = node[:name]
-      unless @engine.host_function_name?(name) || @engine.builtin_function_name?(name) || Functions.aggregate_call?(node) || node[:over] ||
+      unless @engine.known_function_name?(name) || Functions.aggregate_call?(node) || node[:over] ||
              FunctionCatalog::HAND_RESOLVED.include?(name) || FunctionCatalog::SET_RETURNING.include?(name)
         (node[:args] || []).each { |arg| expression(arg, scope) }
         raise Error.new('42883', "function #{name} does not exist")
       end
-      return super unless @engine.host_function_name?(node[:name]) && !Functions.aggregate_call?(node)
-      node = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
-      types = (node[:args] || []).map { |arg| expression(arg, scope) || 'unknown' }
-      return super if @engine.builtin_function_signature?(node[:name], types)
-      begin
-        entry = @engine.resolve_host_function(node[:name], types)
-      rescue Error => error
-        raise unless error.sqlstate == '42883' && ArgCoercion.eligible?(node)
-        sources = node[:args].each_with_index.map do |arg, i|
-          ArgCoercion.source(arg[:kind], arg[:untyped], types[i], arg[:value])
-        end
-        candidate = ArgCoercion.select(node[:name], sources, types, @engine.host_functions_named(node[:name]))
-        raise unless candidate
-        return super if candidate.entry
-        entry = candidate.host
-      end
-      (node[:args] || []).each_with_index do |arg, index|
-        expression(arg, scope, entry.args[index]) if arg[:kind] == :param
-      end
-      entry.result
+      super
     end
   end
   ParameterBindings.prepend(HostFunctionBindings)
@@ -209,7 +255,7 @@ module JedNative
     end
     def host_function_name?(name) = !host_functions_named(name).empty?
     def builtin_function_name?(name)
-      FunctionCatalog::SIGNATURES.key?(name) || Functions.aggregate?(name) ||
+      FunctionCatalog::SIGNATURES.key?(name) || preloaded_aggregate?(name) ||
         Functions::WINDOWS.include?(name) || Types::RANGES.key?(Types.normalize(name)) ||
         %w[nextval currval setval lastval coalesce greatest least nullif extract grouping
            mode percentile_cont percentile_disc timezone date_trunc mod div gcd lcm width_bucket json_object_agg jsonb_object_agg].include?(name)
@@ -221,61 +267,35 @@ module JedNative
       raise unless error.sqlstate == '42883'
       false
     end
-    def resolve_host_function(name, types)
-      candidate = nil
-      host_functions_named(name).each do |entry|
-        next unless entry.args.length == types.length
-        matches = true
-        index = 0
-        while index < types.length
-          actual = types[index]
-          unless entry.args[index] == actual || actual == 'unknown' || actual == 'null'
-            matches = false
-            break
-          end
-          index += 1
-        end
-        next unless matches
-        next if candidate && entry.component != candidate.component
-        raise Error.new('42725', "function #{name} is ambiguous") if candidate
-        candidate = entry
-      end
-      raise Error.new('42883', "function #{name}(#{types.join(', ')}) does not exist") unless candidate
-      candidate
-    end
     def compile(node, columns)
-      unless node[:kind] == :call && host_function_name?(node[:name])
-        resolved = super
-        if node[:kind] == :call && resolved.kind == :call && !builtin_function_name?(node[:name])
-          raise Error.new('42883', "function #{node[:name]} does not exist")
-        end
-        return resolved
+      resolved = super
+      if node[:kind] == :call && resolved.kind == :call && !known_function_name?(node[:name])
+        raise Error.new('42883', "function #{node[:name]} does not exist")
       end
-      return super if Functions.aggregate_call?(node)
-      arguments = (node[:args] || []).map { |arg| compile(arg, columns) }
-      return super if builtin_function_signature?(node[:name], arguments.map(&:type))
-      begin
-        function = resolve_host_function(node[:name], arguments.map(&:type))
-      rescue Error => error
-        raise unless error.sqlstate == '42883' && ArgCoercion.eligible?(node)
-        # No signature matches as written: the coercion pass ranks built-in rows and host
-        # functions together, a built-in winning a tie (arg-coercion.md §4.2).
-        candidate = ArgCoercion.select(node[:name], ArgCoercion.expression_sources(arguments),
-                                       arguments.map(&:type), host_functions_named(node[:name]))
-        raise unless candidate
-        return super if candidate.entry
-        function = candidate.host
-        arguments = adopt_coercions(arguments, candidate)
-      end
-      if node[:over] || node[:filter] || node[:distinct] || node[:within_group] || !(node[:order_by] || []).empty?
-        raise Error.new('42809', 'host scalar function is not an aggregate or window function')
-      end
-      arguments.each_with_index do |argument, index|
-        argument.type = function.args[index] if %w[unknown null].include?(argument.type)
-      end
-      Expression.new(kind: :host_call, type: function.result, value: function, args: arguments)
+      resolved
     end
+
+    def known_function_name?(name) = host_function_name?(name) || builtin_function_name?(name) || Functions.aggregate?(name)
+
+    # The state of a call's prepare hook, made at its first evaluation in a statement
+    # (extensibility.md §4.2.8). Its failure is the failure of every evaluation.
+    def prepared_host_call(function)
+      @host_prepared ||= {}.compare_by_identity
+      state, error = @host_prepared[function] ||= begin
+        context = HostCallContext.new(self, function.name, function.volatility, call: function.host_call, mode: :prepare)
+        [function.prepare.call(context), context.failure]
+      rescue Error => failure
+        [nil, failure]
+      end
+      raise error if error
+      state
+    end
+
     def evaluate(expression, row, group = nil)
+      if expression.kind == :host_conversion
+        operand = expression.args.first
+        return cast_value(evaluate(operand, row, group), expression.type, source_type: operand.type)
+      end
       return super unless expression.kind == :host_call
       function = expression.value
       charge_checked(function.cost) unless function.self_charged?
@@ -287,7 +307,7 @@ module JedNative
             domain_check(argument, function.definition[:args].first)
           end
           return nil if function.strict && argument.nil?
-          charge_checked(function.size_cost * argument.bytesize) if function.size_cost.positive? && argument
+          charge_checked(function.size_cost * LogicalMemory.payload(argument)) if function.size_cost.positive? && argument
           value = function.call_one(argument, self)
         else
           values = expression.args.map { |argument| evaluate(argument, row, group) }
@@ -297,34 +317,44 @@ module JedNative
             end
           end
           return nil if function.strict && values.any?(&:nil?)
-          charge_checked(function.size_cost * values.compact.sum(&:bytesize)) if function.size_cost.positive?
+          charge_checked(function.size_cost * values.compact.sum { |item| LogicalMemory.payload(item) }) if function.size_cost.positive?
           value = function.call(values, self)
         end
       end
       # LANGUAGE internal checks domain parameters only (builtin-registration.md D12).
       return nil if value.nil?
-      type = function.result
       if (bounds = function.result_bounds)
         unless value.is_a?(Integer)
-          raise Error.new('22000', "host function #{function.name} returned #{Types.infer(value)}, expected #{type}")
+          raise Error.new('22000', "host function #{function.name} returned #{Types.infer(value)}, expected #{function.result}")
         end
+        Types.out_of_range(function.result) if value < bounds[0] || value >= bounds[1]
+        return value
+      end
+      checked_host_value(value, function.result, "host function #{function.name}")
+    end
+
+    # A value that host code returned, checked against its declared type before anything reads it
+    # (extensibility.md §4.2 "A checked result").
+    def checked_host_value(value, type, owner)
+      return nil if value.nil?
+      if type.end_with?('[]')
+        copy = host_array_result(value, type)
+        raise Error.new('22000', "#{owner} did not return #{type}") unless copy
+        return copy
+      end
+      if (bounds = Types::INTEGER_BOUNDS[type])
+        raise Error.new('22000', "#{owner} returned #{Types.infer(value)}, expected #{type}") unless value.is_a?(Integer)
         Types.out_of_range(type) if value < bounds[0] || value >= bounds[1]
         return value
       end
-      if type.end_with?('[]')
-        value = host_array_result(value, type)
-        raise Error.new('22000', "host function #{function.name} did not return #{type}") unless value
-        return value
-      end
-      valid = if type == 'f32' || type == 'f64'
-        value.is_a?(Float)
-      else
-        Types.infer(value) == type
-      end
-      raise Error.new('22000', "host function #{function.name} returned #{Types.infer(value)}, expected #{type}") unless valid
-      value = cast_value(value, type, source_type: type) if type == 'f32'
+      valid = if %w[f32 f64].include?(type) then value.is_a?(Float)
+              else Types.infer(value) == type
+              end
+      raise Error.new('22000', "#{owner} returned #{Types.infer(value)}, expected #{type}") unless valid
+      return cast_value(value, type, source_type: type) if type == 'f32'
       HostValues.copy(value)
     end
+
     # An array a callback returns: its shape and every element are checked
     # (extensibility.md §4.2.6). nil means a value of another type.
     def host_array_result(value, type)
@@ -452,7 +482,8 @@ module JedNative
           function = internal_functions.fetch(dependency[:name], []).find { |fn| fn.definition[:args] == types }
           raise Error.new('XX002', 'SQL function binding is unavailable') unless function
         else
-          function = resolve_host_function(dependency[:name], types)
+          function = host_functions_named(dependency[:name]).find { |fn| !fn.is_a?(InternalFunction) && fn.args == types }
+          raise Error.new('42883', "function #{dependency[:name]}(#{types.join(', ')}) does not exist") unless function
         end
         bound = dependency.fetch(:roles, ['']).all? do |role|
           if role.empty?
@@ -460,7 +491,7 @@ module JedNative
           elsif role == '::'
             host_registry.cast(types.first, function.result)&.function == function
           elsif types.size == 1
-            host_registry.prefix_operators_for(role).include?(function)
+            host_registry.prefix_operators_for(role).any? { |entry| entry.dependency == function.dependency }
           else
             host_registry.operators_for(role).any? { |op| op.function == function }
           end

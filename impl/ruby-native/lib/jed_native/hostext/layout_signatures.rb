@@ -5,67 +5,86 @@ module JedNative
     module Layouts
       module_function
 
+      # The functions of extensibility.md §4.2.6–4.2.8: families, polymorphic slots, call notation and
+      # prepare hooks.
       def register_signatures(env)
-        add = lambda do |name, args, result, **opts, &fn|
-          env = env.register_signature(name, args: args, returns: result, component_id: component_of(name, args), **opts, &fn)
+        add = lambda do |name, args, result, **options, &kernel|
+          env = env.register_function(name: name, args: args, returns: result, component_id: component_of(name, args),
+                                      volatility: :immutable, cross_core: true, **options, &kernel)
         end
-        add.call('fam_double', %w[family:integer], 'same_as_input') { |v| v.first * 2 }
-        add.call('fam_double', %w[i32], 'text') { |v| "exact #{v.first}" }
-        add.call('fam_max', %w[family:integer family:integer], 'promoted') { |v| v.max }
-        add.call('same', %w[anyelement], 'anyelement') { |v| v.first }
-        add.call('first_elem', %w[anyarray], 'anyelement') { |v| v.first.first }
-        add.call('pick', %w[anycompatible anycompatible], 'anycompatible') { |v| v.first }
-        add.call('append_to', %w[anycompatiblearray anycompatible], 'anycompatiblearray') do |v, types|
-          ArrayValue.new(v.first.to_a + [v.last], element_type: types.last)
+        add.call('fam_double', %w[family:integer], 'same_as_input') { |v| v * 2 }
+        add.call('fam_double', %w[i32], 'text') { |v| "exact #{v}" }
+        add.call('fam_max', %w[family:integer family:integer], 'promoted') { |a, b| [a, b].max }
+        add.call('same', %w[anyelement], 'anyelement') { |v| v }
+        add.call('first_elem', %w[anyarray], 'anyelement') { |array| array.first }
+        add.call('pick', %w[anycompatible anycompatible], 'anycompatible') { |a, _| a }
+        add.call('append_to', %w[anycompatiblearray anycompatible], 'anycompatiblearray', context: true) do |ctx, array, value|
+          ArrayValue.new(array.to_a + [value], element_type: ctx.argument_type(1))
         end
-        add.call('range_lo', %w[anyrange], 'anyelement') { |v| v.first.lower unless v.first.empty }
-        add.call('enum_text', %w[anyenum], 'text') { |v| v.first.label }
-        add.call('enum_first', %w[anyenum anyenum], 'anyenum') { |v| v.first }
-        add.call('arr_total', %w[i64[]], 'i64') { |v| v.first.compact.sum }
-        add.call('span_len', %w[i64range], 'i64') { |v| r = v.first; r.upper - r.lower if !r.empty && r.lower && r.upper }
-        add.call('words', %w[text], 'text[]') { |v| ArrayValue.new(v.first.scan(/[^[:space:]]+/), element_type: 'text') }
-        add.call('greet', %w[text text text], 'text', names: %w[name greeting punct], defaults: %w[hello !]) do |v|
-          "#{v[1]}, #{v[0]}#{v[2]}"
+        add.call('range_lo', %w[anyrange], 'anyelement') { |range| range.lower unless range.empty }
+        add.call('enum_text', %w[anyenum], 'text') { |v| v.label }
+        add.call('enum_first', %w[anyenum anyenum], 'anyenum') { |a, _| a }
+        add.call('arr_total', %w[i64[]], 'i64') { |array| array.compact.sum }
+        add.call('span_len', %w[i64range], 'i64') { |r| r.upper - r.lower if !r.empty && r.lower && r.upper }
+        add.call('words', %w[text], 'text[]') { |text| ArrayValue.new(text.scan(/[^[:space:]]+/), element_type: 'text') }
+        add.call('greet', %w[text text text], 'text', names: %w[name greeting punct], defaults: %w[hello !]) do |name, greeting, punct|
+          "#{greeting}, #{name}#{punct}"
         end
-        add.call('span_days', %w[i32 i32], 'i64', names: %w[weeks days], defaults: [0, 0]) { |v| 7 * v[0] + v[1] }
-        add.call('dflt', %w[i64], 'text') { 'one' }
-        add.call('dflt', %w[i64 i64], 'text', defaults: [10]) { |v| "two #{v[1]}" }
-        add.call('total', %w[i64[]], 'i64', variadic: true) { |v| v.first.compact.sum }
-        add.call('joined', %w[text anyarray], 'text', names: %w[sep items], variadic: true) do |v|
-          v[1].compact.map { |item| Types.format(item, v[1].element_type) }.join(v[0])
+        add.call('span_days', %w[i32 i32], 'i64', names: %w[weeks days], defaults: [0, 0]) { |weeks, days| 7 * weeks + days }
+        add.call('dflt', %w[i64], 'text') { |_| 'one' }
+        add.call('dflt', %w[i64 i64], 'text', defaults: [10]) { |_, b| "two #{b}" }
+        add.call('total', %w[i64[]], 'i64', variadic: true) { |array| array.compact.sum }
+        add.call('joined', %w[text anyarray], 'text', names: %w[sep items], variadic: true) do |separator, items|
+          items.compact.map { |item| Types.format(item, items.element_type) }.join(separator)
         end
-        add.call('first_of', %w[anycompatiblearray], 'anycompatible', variadic: true) { |v| v.first.first }
-        add.call('one_or_many', %w[i64], 'text') { 'one' }
-        add.call('one_or_many', %w[i64[]], 'text', variadic: true) { |v| "many #{v.first.length}" }
-        add.call('describe', %w[anyelement], 'text', strict: false) { |_, _, descriptions| descriptions.first }
-        add.call('any_type', %w[any], 'text', strict: false) { |_, types| types.first }
-        add.call('zero_of', %w[anyelement], 'anyelement', strict: false) do |_, types|
-          case types.first
-          when 'i16', 'i32', 'i64' then 0
-          when 'f32', 'f64' then 0.0
-          when 'decimal' then Decimal.new(0)
-          when 'boolean' then false
-          when 'text' then ''
-          end
-        end
-        add.call('join_any', %w[text any], 'text', strict: false, variadic: true) do |v, types, _, explicit|
-          next if v.first.nil?
-          values = explicit ? v[1].to_a : v.drop(1)
-          values.each_with_index.map do |item, i|
-            type = explicit ? types[1].delete_suffix('[]') : types[i + 1]
+        add.call('first_of', %w[anycompatiblearray], 'anycompatible', variadic: true) { |array| array.first }
+        add.call('one_or_many', %w[i64], 'text') { |_| 'one' }
+        add.call('one_or_many', %w[i64[]], 'text', variadic: true) { |array| "many #{array.length}" }
+        add.call('describe', %w[anyelement], 'text', strict: false, context: true) { |ctx, _| describe_type(ctx.argument_info(0)) }
+        add.call('any_type', %w[any], 'text', strict: false, context: true) { |ctx, _| ctx.argument_type(0) }
+        add.call('zero_of', %w[anyelement], 'anyelement', strict: false, context: true) { |ctx, _| zero_value(ctx.result_type) }
+        add.call('join_any', %w[text any], 'text', strict: false, variadic: true, context: true) do |ctx, separator, *values|
+          next if separator.nil?
+          values = values.first.to_a if ctx.variadic?
+          values.each_with_index.map do |item, index|
+            type = ctx.variadic? ? ctx.argument_type(1).delete_suffix('[]') : ctx.argument_type(index + 1)
             "#{item.nil? ? 'NULL' : Types.format(item, type)}::#{type}"
-          end.join(v.first)
+          end.join(separator)
         end
-        prepare = lambda do |engine, text|
-          engine.charge_checked(10)
-          parts = text.split('|', -1)
-          raise Error.new('2201B', 'empty alternative') if parts.empty? || parts.any?(&:empty?)
-          parts
-        end
-        add.call('matches', %w[text text], 'boolean', prepare: prepare) do |v, _, _, _, parts|
-          parts.any? { |pattern| v.first.include?(pattern) }
+        add.call('matches', %w[text text], 'boolean', context: true, prepare: method(:prepare_alternatives)) do |ctx, text, pattern|
+          (ctx.prepared || split_alternatives(ctx, pattern)).any? { |alternative| text.include?(alternative) }
         end
         env
+      end
+
+      def describe_type(info)
+        return "#{info.name}<#{describe_type(info.element)}>" if info.element
+        return "#{info.name}{#{info.labels.join(',')}}" if info.labels
+        return "#{info.name}@#{info.component_id}" if info.component_id
+        return "#{info.name}(#{info.fields.map { |field| field.join(' ') }.join(', ')})" if info.fields
+        info.name
+      end
+
+      def zero_value(type)
+        case type
+        when 'i16', 'i32', 'i64' then 0
+        when 'f32', 'f64' then 0.0
+        when 'decimal' then Decimal.new(0)
+        when 'boolean' then false
+        when 'text' then ''
+        end
+      end
+
+      def prepare_alternatives(ctx)
+        pattern, constant = ctx.constant(1)
+        split_alternatives(ctx, pattern) if constant && pattern
+      end
+
+      def split_alternatives(ctx, pattern)
+        ctx.charge(10)
+        parts = pattern.split('|', -1)
+        raise Error.new('2201B', 'empty alternative') if parts.empty? || parts.any?(&:empty?)
+        parts
       end
     end
   end

@@ -30,19 +30,12 @@ module JedNative
       end
 
       def register_kernel_aggregates(env)
-        defs = [['ksum', %w[ord64], 'int64_sum'], ['kspread', %w[ord64], 'integer_var_pop'],
-                ['kcount', [], 'star_count'], ['kcount', %w[any], 'any_count'],
-                ['kmin', %w[anyelement], 'any_min'], ['kgather', %w[anyelement], 'any_array_agg'],
-                ['kglue', %w[text text], 'text_string_agg'], ['count_rows', [], 'star_count']]
-        aggregates = env.host.aggregates.dup
-        defs.each do |name, args, kernel|
-          facts = FunctionCatalog::KERNELS.fetch(kernel)
-          builtin = facts['builtin'] == 'count_star' ? 'count' : facts['builtin']
-          entry = AggregateDefinitions::KernelAggregate.new(name: name, args: args.freeze, builtin: builtin,
-            result: facts.dig('result', 'types', 0) || facts.dig('result', 'polymorphic'), key: kernel).freeze
-          aggregates[name] = (aggregates.fetch(name, []) + [entry]).freeze
+        [['ksum', %w[ord64], 'int64_sum'], ['kspread', %w[ord64], 'integer_var_pop'],
+         ['kcount', [], 'star_count'], ['kcount', %w[any], 'any_count'],
+         ['kmin', %w[anyelement], 'any_min'], ['kgather', %w[anyelement], 'any_array_agg'],
+         ['kglue', %w[text text], 'text_string_agg']].reduce(env) do |current, (name, args, kernel)|
+          current.register_kernel_aggregate(name, args, kernel)
         end
-        env.with(host: env.host.with(aggregates: aggregates))
       end
 
       def register_widths(env)

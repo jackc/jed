@@ -220,8 +220,8 @@ module JedNative
 
     def moving_aggregate(expression, frame)
       host = expression.extra[:host_aggregate]
-      return expression if frame[:start][:kind] == :unbounded || !host.is_a?(TransitionAggregate)
-      return expression unless host.moving && moving_transition_allowed?(expression)
+      return expression if frame[:start][:kind] == :unbounded
+      return expression unless host&.moving && moving_transition_allowed?(expression)
       expression.dup.tap { |moving| moving.extra = expression.extra.merge(host_aggregate: host.moving) }
     end
 

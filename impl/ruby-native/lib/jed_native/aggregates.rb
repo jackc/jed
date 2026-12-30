@@ -288,8 +288,8 @@ module JedNative
           raise Error.new('42883', 'string_agg arguments must both be text or bytea')
         end
         expression.type = types.include?('bytea') ? 'bytea' : 'text'
-      elsif %w[min max].include?(name) && %w[json jsonpath].include?(types.first)
-        raise Error.new('42883', 'type has no ordering operator')
+      elsif %w[min max].include?(name)
+        ensure_comparable_type(types.first)
       end
       raise Error.new('42883', 'DISTINCT input has no equality operator') if node[:distinct] && types.any? { |type| %w[json jsonpath].include?(type) }
       expression.type = %w[f32 f64].include?(types.first) ? 'f64' : 'decimal' if MOMENTS.include?(name)
@@ -402,7 +402,7 @@ module JedNative
     # A strict DISTINCT transition never sees NULL, so NULL takes no state.
     def distinct_keeps_null?(expression)
       host = expression.extra[:host_aggregate]
-      return !(host.is_a?(TransitionAggregate) && host.step.strict) if host
+      return !host.step.strict if host
       expression.value.match?(/\A(?:array_agg|jsonb?_agg)/)
     end
 
@@ -490,7 +490,6 @@ module JedNative
     def aggregate_retention(expression)
       name = expression.value
       transition = expression.extra[:host_aggregate]
-      transition = nil unless transition.is_a?(TransitionAggregate)
       return unless transition&.retains || name.match?(/\A(?:array_agg|string_agg|jsonb?_agg|jsonb?_object_agg)/)
       types = expression.args.map(&:type)
       lambda do |values|

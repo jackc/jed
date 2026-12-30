@@ -842,7 +842,7 @@ module JedNative
             site_common_type(args)
           rescue Error => error
             # NULLIF compares its arguments, so a mismatch is a missing operator.
-            raise unless name == 'nullif' && error.sqlstate == '42804'
+            raise unless name == 'nullif' && %w[42804 42846].include?(error.sqlstate)
             raise Error.new('42883', "operator does not exist: #{args.map(&:type).join(' = ')}")
           end
         else Functions.return_type(name, args.map(&:type))

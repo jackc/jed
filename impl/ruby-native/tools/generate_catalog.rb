@@ -22,7 +22,15 @@ end
 sets = catalog.fetch('set_returning').map { |row| row.fetch('name') } | catalog.fetch('hand_resolved_set_returning')
 lines.concat(["    }.freeze", "", "    SET_RETURNING = #{sets.sort.inspect}.freeze", "",
               "    # Functions with no signature row: each is resolved by its own code.",
-              "    HAND_RESOLVED = #{catalog.fetch('hand_resolved_functions').inspect}.freeze", "", "    ARGUMENTS = {"])
+              "    HAND_RESOLVED = #{catalog.fetch('hand_resolved_functions').inspect}.freeze", "", "    # The kind of every built-in name that is not a scalar function's.",
+              "    ROUTINE_KINDS = {"])
+kinds = catalog.fetch('window').to_h { |row| [row.fetch('name'), 'window'] }
+catalog.fetch('aggregate').each { |row| kinds[row.fetch('name')] = 'aggregate' }
+%w[json_object_agg jsonb_object_agg].each { |name| kinds[name] = 'aggregate' }
+%w[mode percentile_cont percentile_disc].each { |name| kinds[name] = 'ordered-set aggregate' }
+sets.each { |name| kinds[name] = 'set-returning' }
+kinds.sort.each { |name, kind| lines << "      #{name.inspect} => #{kind.inspect}," }
+lines.concat(["    }.freeze", "", "    ARGUMENTS = {"])
 functions.each do |name, entries|
   named = entries.select { |entry| entry['arg_names'] }
   next if named.empty?
@@ -42,6 +50,8 @@ kernels = TomlRB.load_file(File.join(root, 'spec/functions/kernels.toml')).fetch
 kernel_slots = scalars.select { |s| %w[integer float decimal boolean interval].include?(s['family']) }
                       .to_h { |s| [s.fetch('id'), s.fetch('class')] }
 opclasses = scalars.filter_map { |entry| [entry.fetch('id'), entry['btree_opclass']] if entry['btree_opclass'] }.to_h
+operators = catalog.fetch('operator').select { |entry| entry['symbol'] && entry['kind'] != 'function' }.group_by { |entry| entry.fetch('symbol') }
+operators.transform_values! { |rows| rows.map { |entry| entry.fetch('arg_families') } }
 coercions = ArgCoercions.rows(File.join(root, 'spec'))
 coercions = coercions.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('cost')] }
 lines.concat(["    }.freeze", "    KERNEL_CLASSES = #{kernel_slots.inspect}.freeze", "    KERNELS = {"])
@@ -54,7 +64,7 @@ kernels.each do |kernel|
   lines << "      #{kernel.fetch('name').inspect} => #{facts.inspect},"
 end
 lines.concat(["    }.freeze", "    OVERLOADABLE_OPERATORS = #{catalog.fetch('overloadable_operators').inspect}.freeze",
-              "    HOST_PREDICATE_OPERATORS = #{catalog.fetch('host_predicate_operators').inspect}.freeze", "    # Implicit and literal argument-coercion costs (arg-coercion.md §3).", "    ARG_COERCIONS = #{coercions.inspect}.freeze", "    SAFE_CASTS = #{safe_casts.inspect}.freeze", "    # Casts whose equal sources can give unequal results (casts.toml preserves_equality = false).", "    EQUALITY_LOSSY_CASTS = #{lossy_casts.inspect}.freeze", "    CAST_MODES = #{casts.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('mode')] }.inspect}.freeze", "    BTREE_OPCLASSES = #{opclasses.inspect}.freeze", "  end", "end", ""])
+              "    HOST_PREDICATE_OPERATORS = #{catalog.fetch('host_predicate_operators').inspect}.freeze", "    # The operand slots of each operator symbol's rows.", "    OPERATOR_SLOTS = #{operators.inspect}.freeze", "    # Implicit and literal argument-coercion costs (arg-coercion.md §3).", "    ARG_COERCIONS = #{coercions.inspect}.freeze", "    SAFE_CASTS = #{safe_casts.inspect}.freeze", "    # Casts whose equal sources can give unequal results (casts.toml preserves_equality = false).", "    EQUALITY_LOSSY_CASTS = #{lossy_casts.inspect}.freeze", "    CAST_MODES = #{casts.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('mode')] }.inspect}.freeze", "    BTREE_OPCLASSES = #{opclasses.inspect}.freeze", "  end", "end", ""])
 File.write(File.join(root, 'impl/ruby-native/lib/jed_native/function_catalog.rb'), lines.join("\n"))
 formatting = TomlRB.load_file(File.join(root, 'spec/types/formatting.toml'))
 lines = ["# frozen_string_literal: true", "# Generated from spec/types/formatting.toml; processors are handwritten.", "module JedNative", "  module FormattingTables"]

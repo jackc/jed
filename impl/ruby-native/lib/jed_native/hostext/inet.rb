@@ -38,7 +38,9 @@ module JedNative
       # register adds the inet and cidr types, their functions, casts, operators and the inet_ops
       # GiST operator class to env, returning the new environment. Raises when a registration is
       # rejected.
-      def register(env)
+      def register(env) = env.component(COMPONENT_ID) { |scoped| register_all(scoped) }
+
+      def register_all(env)
         # Both types are of PostgreSQL's network category I, and inet is its preferred type
         # (host-types.md §2.4, §11).
         env = env.register_type(JedNative::HostType.new(

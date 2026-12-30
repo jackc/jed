@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "type_directory"
+require_relative "host_routines"
 
 module JedNative
   # Host types (spec/design/host-types.md): a host registers a scalar type of a layout class on the
@@ -291,19 +292,29 @@ module JedNative
   # A host aggregate (extensibility.md §4.2.3): a strict transition step (row or lane), an optional
   # initial state and final.
   class HostAggregate
-    attr_reader :name, :args, :state, :result, :step, :lane_step, :initial, :final, :cost, :component_id,
-                :semantic_version
-    def initialize(name:, args:, state:, result:, step: nil, lane_step: nil, initial: nil, final: nil,
-                   order_dependent: false, cost: 1, component_id: nil, semantic_version: 0)
+    MOVING_PARTS = %i[state step inverse initial final].freeze
+
+    attr_reader :name, :args, :state, :result, :step, :lane_step, :initial, :final, :strict, :volatility, :context, :moving,
+                :direct, :hypothetical, :keeps_inputs, :cost, :component_id, :semantic_version
+
+    # A step takes the state and one row's arguments; `context: true` puts a HostCallContext before
+    # them. `direct` makes an ordered-set aggregate, whose first arguments the final function takes.
+    # `moving` is a hash of MOVING_PARTS.
+    def initialize(name:, args:, state:, result:, step: nil, lane_step: nil, initial: nil, final: nil, strict: true, volatility: :immutable,
+                   context: false, moving: nil, direct: nil, hypothetical: false, keeps_inputs: false, order_dependent: false, cost: 1,
+                   component_id: nil, semantic_version: 0)
       @name = String(name).dup.freeze
-      @args = args.map { |type| Types.normalize(type).freeze }.freeze
-      @state, @result = Types.normalize(state).freeze, Types.normalize(result).freeze
+      @args = args.map { |slot| HostSlots.normalize(slot) }.freeze
+      @state, @result = HostSlots.normalize(state), HostSlots.normalize(result)
       @step, @lane_step, @initial, @final = step, lane_step, initial, final
+      @strict, @volatility, @context, @moving = strict, volatility, context, moving&.dup&.freeze
+      @direct, @hypothetical, @keeps_inputs = direct, hypothetical, keeps_inputs
       @order_dependent, @cost = !!order_dependent, cost
       @component_id = component_id && String(component_id).dup.freeze
       @semantic_version = semantic_version
       freeze
     end
+
     def order_dependent? = @order_dependent
   end
 
@@ -319,32 +330,37 @@ module JedNative
   end
 
   HostCast = Struct.new(:source, :target, :function, :context, :cost, keyword_init: true)
-  HostOperator = Struct.new(:symbol, :function, :left, :right, :commutator, :negator, :restrict, keyword_init: true)
+  HostOperator = Struct.new(:symbol, :function, :left, :right, :commutator, :negator, :restrict, :component, keyword_init: true) do
+    include HostPlainRoutine
+
+    def args = [left, right]
+    def result = function.result
+  end
 
   # The host part of an Environment: every registered type, cast, operator, GiST opclass and
   # aggregate. Immutable; each registration builds a new registry.
   class HostRegistry
-    attr_reader :gin, :named_gist, :types, :casts, :operators, :aggregates, :prefixes, :kernels, :signatures, :windows, :sets
-    def initialize(types: {}, casts: {}, operators: {}, aggregates: {}, prefixes: {}, kernels: {}, signatures: {}, windows: {}, sets: {}, named_gist: {}, gin: {})
-      @gin = gin.freeze
-      @named_gist = named_gist.freeze
-      @windows, @sets = windows.freeze, sets.freeze
-      @signatures = signatures.freeze
-      @kernels = kernels.freeze
-      @prefixes = prefixes.freeze
-      @types, @casts, @operators, @aggregates = types.freeze, casts.freeze, operators.freeze, aggregates.freeze
+    PARTS = %i[types casts operators aggregates prefixes kernels windows sets named_gist gin owners].freeze
+
+    # `owners` names the component that registered each type; `components` holds the components in
+    # the order of their first registrations.
+    attr_reader(*PARTS, :components, :tiers)
+
+    def initialize(components: [], **parts)
+      PARTS.each { |part| instance_variable_set(:"@#{part}", parts.fetch(part, {}).freeze) }
+      @components = components.freeze
+      # jed's own routines come first and a database's definitions last (builtin-registration.md D1).
+      @tiers = components.each_with_index.to_h.merge(preloaded: -1, database: components.length).freeze
       @stand_ins = {}
       freeze
     end
     EMPTY = new
 
     def with(**changes)
-      HostRegistry.new(gin: changes.fetch(:gin, @gin), named_gist: changes.fetch(:named_gist, @named_gist), windows: changes.fetch(:windows, @windows), sets: changes.fetch(:sets, @sets),
-                       signatures: changes.fetch(:signatures, @signatures), kernels: changes.fetch(:kernels, @kernels), types: changes.fetch(:types, @types), casts: changes.fetch(:casts, @casts),
-                       operators: changes.fetch(:operators, @operators), prefixes: changes.fetch(:prefixes, @prefixes), aggregates: changes.fetch(:aggregates, @aggregates))
+      HostRegistry.new(components: @components, **PARTS.to_h { |part| [part, public_send(part)] }, **changes)
     end
 
-    def empty? = @windows.empty? && @sets.empty? && @signatures.empty? && @types.empty? && @casts.empty? && @operators.empty? && @prefixes.empty? && @aggregates.empty?
+    def empty? = @windows.empty? && @sets.empty? && @types.empty? && @casts.empty? && @operators.empty? && @prefixes.empty? && @aggregates.empty?
 
     # The stand-in of a type string (a host type, or an array of one, with an optional typmod), or nil.
     def stand_in(type, typmod = nil)

@@ -156,7 +156,14 @@ module JedNative
   # In particular the accumulator, window frame and FILTER all keep their
   # native cost schedules. There is no extra function call per input row.
   module AggregateDefinitions
-    KernelAggregate = Struct.new(:name, :args, :result, :builtin, :key, keyword_init: true)
+    KernelAggregate = Struct.new(:name, :args, :result, :builtin, :key, :component, keyword_init: true) do
+      include HostPlainRoutine
+
+      def component_id = nil
+      def ordered_set? = false
+      # The built-in that the kernel names decides the result.
+      def fixed_result? = false
+    end
 
     def aggregate_definitions
       (@stored_definitions || []).select { |d| d[:group] == FileFormat::CAT_AGGREGATE }
@@ -164,23 +171,27 @@ module JedNative
 
     def bind_kernel_aggregate(defn, registry)
       return bind_transition_aggregate(defn, registry) unless defn[:kernel]
-      facts = FunctionCatalog::KERNELS.fetch(defn[:kernel]) { raise Error.new('42883', 'unknown aggregate kernel') }
+      AggregateDefinitions.over_kernel(registry, defn[:name], defn[:args], defn[:kernel], key: defn[:key], component: :database)
+    end
+
+    # The aggregate `name(args)` over the engine kernel `kernel`, checked against its contract.
+    def self.over_kernel(registry, name, args, kernel, key:, component:)
+      facts = FunctionCatalog::KERNELS.fetch(kernel) { raise Error.new('42883', "engine kernel \"#{kernel}\" does not exist") }
       builtin = facts['builtin']
-      raise Error.new('22023', 'expected an aggregate kernel') unless facts['aggregate']
+      raise Error.new('22023', "engine kernel #{kernel} is not an aggregate kernel") unless facts['aggregate']
       if !builtin || AggregateExecution::ORDERED.include?(builtin) || AggregateExecution::HYPOTHETICAL.include?(builtin)
-        raise Error.new('0A000', 'unsupported aggregate kernel')
+        raise Error.new('0A000', "engine kernel #{kernel} is not offered to a registration")
       end
       builtin = 'count' if builtin == 'count_star'
-      args = defn[:args]
-      raise Error.new('22023', 'wrong kernel arity') unless args.size == facts['args'].size
+      raise Error.new('22023', "engine kernel #{kernel} takes #{facts['args'].size} arguments") unless args.size == facts['args'].size
       facts['args'].zip(args).each do |slot, type|
         host = registry.type(type)
         cls = host ? HostType.layout_name(host.cls, host.width) : FunctionCatalog::KERNEL_CLASSES[type]
         next if slot['classes']&.include?(cls) || slot['types']&.include?(type) || slot['polymorphic'] == type
-        raise Error.new('22023', 'aggregate argument does not match kernel')
+        raise Error.new('22023', "engine kernel #{kernel} does not accept #{type}")
       end
       result = facts.dig('result', 'types', 0) || facts.dig('result', 'polymorphic')
-      KernelAggregate.new(name: defn[:name], args: args, result: result, builtin: builtin, key: defn[:key]).freeze
+      KernelAggregate.new(name: name, args: args, result: result, builtin: builtin, key: key, component: component).freeze
     end
 
     def host_registry
@@ -198,46 +209,6 @@ module JedNative
       end
       @aggregate_parent, @aggregate_defs = registry, @stored_definitions
       @aggregate_registry = aggregates.equal?(registry.aggregates) ? registry : registry.with(aggregates: aggregates)
-    end
-
-    def kernel_aggregate_for(name, types)
-      entries = host_registry.aggregates.fetch(name, [])
-      exact = entries.find { |e| e.args == types }
-      return exact.is_a?(KernelAggregate) ? exact : nil if exact
-      entries.find do |e|
-        e.is_a?(KernelAggregate) && e.args.size == types.size &&
-          e.args.zip(types).all? { |slot, type| %w[any anyelement].include?(slot) || slot == type }
-      end
-    end
-
-    def compile_host_aggregate(node, columns, &block)
-      entries = host_registry.aggregates.fetch(node[:name], [])
-      return super unless entries.any? { |e| e.is_a?(KernelAggregate) }
-      args = (node[:args] || []).reject { |arg| arg[:kind] == :star }
-      compiled = args.map { |arg| compile(arg, columns) }
-      entry = kernel_aggregate_for(node[:name], compiled.map(&:type))
-      if entry && args.empty? && (node[:args] || []).empty? && !node[:star]
-        raise Error.new('42809', 'zero-argument aggregate requires star')
-      end
-      unless entry
-        return super if entries.any? { |candidate| !candidate.is_a?(KernelAggregate) }
-        raise Error.new('42883', "aggregate #{node[:name]} does not exist")
-      end
-      # Class-based numeric kernels read the same lane as their built-in
-      # carrier. Adapting the lane is not a SQL conversion or an extra call.
-      inputs = args.each_with_index.map do |arg, i|
-        type = host_registry.type(compiled[i].type)
-        carrier = type && HostType::INT_NAMES[type.cls]
-        next arg unless carrier && entry.args[i] != 'anyelement'
-        lane = Expression.new(kind: :aggregate_lane, type: carrier, args: [compiled[i]])
-        { kind: :resolved_expression, expression: lane }
-      end
-      call = node.merge(name: entry.builtin)
-      call[:args] = inputs unless inputs.empty?
-      expression = yield call
-      expression.extra[:aggregate_cache_id] = node.object_id if expression.extra&.key?(:aggregate_cache_id)
-      expression.extra[:window_id] = node.object_id if node[:over]
-      expression
     end
 
     def evaluate(expression, row, group = nil)
@@ -318,19 +289,6 @@ module JedNative
       end
       catalog_changed
       Result.new
-    end
-  end
-
-  module KernelAggregateBindings
-    def resolve_expression(node, scope, wanted = nil)
-      if node.is_a?(Hash) && node[:kind] == :call && @engine.host_aggregate_name?(node[:name]) &&
-         @engine.host_registry.aggregates[node[:name]].any? { |entry| entry.is_a?(AggregateDefinitions::KernelAggregate) }
-        types = (node[:args] || []).reject { |a| a[:kind] == :star }.map { |a| expression(a, scope) }
-        if (entry = @engine.kernel_aggregate_for(node[:name], types))
-          return super(node.merge(name: entry.builtin), scope, wanted)
-        end
-      end
-      super
     end
   end
 end

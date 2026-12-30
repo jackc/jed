@@ -23,11 +23,7 @@ module JedNative
       restricted = registry.with(
         operators: registry.operators.to_h { |symbol, list| [symbol, list.select { |op| allow.call(op.function, symbol) }] },
         prefixes: registry.prefixes.to_h { |symbol, list| [symbol, list.select { |fn| allow.call(fn, symbol) }] },
-        casts: registry.casts.select { |_, cast| allow.call(cast.function, '::') },
-        signatures: registry.signatures.filter_map do |name, list|
-          kept = list.select { |sig| allow.call(sig, '') }
-          [name, kept] unless kept.empty?
-        end.to_h
+        casts: registry.casts.select { |_, cast| allow.call(cast.function, '::') }
       )
       @stored_binding_scope = [restricted, allow]
       HostRegistry.with_current(restricted, self) { yield }

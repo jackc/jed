@@ -183,7 +183,26 @@ module JedNative
 
     def initialize(name, definition:, builtin: nil, **options, &block)
       @definition, @builtin = definition, builtin
+      @notation = DefinitionNotation.read(definition).freeze
       super(name, **options, &block)
+    end
+
+    def component = :database
+    def names = @notation[0]
+    def defaults = @notation[1]
+    def variadic = @notation[2]
+    def default_expression(engine, index, type) = engine.compile_parameter_default(defaults[index], type)
+
+    # The function over a call's types, where its own are polymorphic.
+    def for_types(engine, types, result)
+      return self unless generic?
+      InternalFunction.bind(@definition.merge(args: types, result: result), engine.host_registry, engine).registered_as(self)
+    end
+
+    def registered_as(function)
+      copy = dup
+      copy.instance_variable_set(:@registration, function)
+      copy.freeze
     end
 
     # The built-in expression charges its own node.
@@ -198,6 +217,7 @@ module JedNative
     def call_one(argument, engine = HostRegistry.engine) = @builtin ? call([argument], engine) : super
 
     def dependency
+      return @registration.dependency if @registration
       super.merge(origin: 1, arg_types: @definition[:args], result: @definition[:result])
     end
 
@@ -361,86 +381,31 @@ module JedNative
       false
     end
 
-    def special_function(node)
-      return unless @stored_definitions && !@stored_definitions.empty?
-      internal_functions.fetch(node[:name], []).find do |fn|
-        fn.args.any? { |t| t.start_with?('any') } || fn.definition[:params].last&.dig(:variadic)
-      end
-    end
-
-    def special_function_arguments(node, fn, inputs)
-      d = fn.definition
-      sig = HostSignature.new(fn.name, args: fn.args, returns: fn.result, component_id: fn.component_id,
-                              variadic: d[:params].last&.dig(:variadic), strict: fn.strict, &fn.kernel)
-      bind_host_signature(node, inputs, [sig])
-    end
-
     def host_functions_named(name)
       additions = internal_functions[name] if @stored_definitions && !@stored_definitions.empty?
-      additions ? (super + additions).uniq(&:args) : super
+      additions ? super + additions : super
     end
 
-    def compile(node, columns)
-      return super unless node.is_a?(Hash) && node[:kind] == :call && internal_functions.key?(node[:name])
+    # A DEFAULT's text, compiled where a call omits the parameter.
+    def compile_parameter_default(param, type)
       @definition_depth ||= 0
       raise Error.new('54001', 'function expansion too deep') if @definition_depth >= 64
       @definition_depth += 1
-      begin
-        if (fn = special_function(node))
-          inputs = node[:args].map { |arg| compile(arg, columns) }
-          sig, ordered, targets, result, spread = special_function_arguments(node, fn, inputs)
-          args = convert_signature_arguments(sig, ordered, targets, spread)
-          if fn.args.any? { |t| t.start_with?('any') }
-            bound = fn.definition.merge(args: args.map(&:type), result: result)
-            fn = InternalFunction.bind(bound, host_registry, self)
-          end
-          return Expression.new(kind: :host_call, value: fn, type: result, args: args)
-        end
-        expanded = expand_function_arguments(node) { |arg| compile(arg, columns) }
-        compile_host_function_call(expanded, columns) || super(expanded, columns)
-      ensure
-        @definition_depth -= 1
-      end
+      value = compile(Parser.new(param[:default]).parse_expression, [])
+      convert_to_parameter(value, type)
+    ensure
+      @definition_depth -= 1
     end
 
-    def expand_function_arguments(node)
-      return node unless node[:kind] == :call && @stored_definitions && !@stored_definitions.empty?
-      supplied = node[:args] || []
-      return node if WindowExecution::WINDOW_ARITIES[node[:name]]&.cover?(supplied.length)
-      names = node[:arg_names] || []
-      candidates = @stored_definitions.select do |d|
-        d[:group] == FileFormat::CAT_FUNCTION && d[:name] == node[:name] && d[:args].size >= supplied.size
+    def convert_to_parameter(value, type)
+      argument = host_call_argument(value)
+      if argument.unknown? || argument.string?
+        return host_constant(value, type) if value.kind == :literal && !value.value.nil?
+        value.type = type
+        return value
       end
-      return node if candidates.empty? || (names.empty? && candidates.all? { |d| d[:args].size == supplied.size })
-      # Rank supplied arguments before expanding defaults. Two overloads
-      # can declare different defaults at the same position.
-      operands = supplied.map { |arg| yield(arg) } if block_given? && candidates.size > 1
-      matches = candidates.filter_map do |d|
-        params = d[:params]
-        values = Array.new(params.size)
-        score = 0
-        valid = supplied.each_with_index.all? do |v, i|
-          k = names[i] ? params.index { |p| p[:name] == names[i] } : i
-          next false if !k || values[k]
-          if operands
-            cost = host_slot_cost(operands[i], host_argument_kind(operands[i]), domain_param_type(params[k][:type]))
-            next false unless cost
-            score += cost
-          end
-          values[k] = v
-        end
-        next unless valid && params.each_index.all? { |i| values[i] || params[i][:default] }
-        [score, d, values]
-      end
-      raise Error.new('42883', 'no matching function arguments') if matches.empty?
-      best = matches.map(&:first).min
-      matches = matches.select { |score, _, _| score == best }
-      if matches.size > 1 && operands
-        raise Error.new('42725', "ambiguous function #{node[:name]}")
-      end
-      _, definition, values = matches.first
-      definition[:params].each_with_index { |param, i| values[i] ||= Parser.new(param[:default]).parse_expression }
-      node.merge(args: values).except(:arg_names)
+      _, _, cast = host_slot_conversion(type, argument)
+      convert_host_value(value, type, cast, scalar: true)
     end
 
     def function_definition(target, skip: false)
@@ -503,19 +468,18 @@ module JedNative
               args = node[:kind] == :unary ? [node[:expr]] : [node[:left], node[:right]]
               operands = args.map { |arg| binding_operand(arg, scope) }
               if operands.size == 2
-                operators = @engine.host_registry.operators_for(node[:op])
-                op = @engine.resolve_host_operator(node[:op], operators, *operands)
-                @matched = op && [op.left, op.right] == @target[:args]
+                op = @engine.resolve_host_operator(node[:op], *operands)&.form&.entry
+                @matched = op && op.args == @target[:args]
               else
-                prefix = @engine.host_registry.prefix_operators_for(node[:op])
-                fn = select_candidate(node[:op], prefix, operands)
+                fn = @engine.resolve_host_operator(node[:op], *operands)&.form&.entry
                 @matched = fn && ['', *fn.args] == @target[:args]
               end
             end
           elsif @target[:group] == FileFormat::CAT_AGGREGATE && node[:kind] == :call && node[:name] == @target[:name]
             args = (node[:args] || []).reject { |a| a[:kind] == :star }
             if @target[:kernel]
-              entry = @engine.kernel_aggregate_for(node[:name], args.map { |a| expression(a, scope) })
+              arguments = args.map { |arg| @engine.host_call_argument(binding_operand(arg, scope)) }
+              entry = @engine.host_aggregate_binding(node, arguments)&.form&.entry
               @matched = entry && entry.key == @target[:key]
             else
               @matched = true
@@ -523,20 +487,13 @@ module JedNative
           elsif node[:kind] == :call && node[:name] == @target[:name] && @target[:returns].to_i.positive?
             @matched = true
           elsif node[:kind] == :call && node[:name] == @target[:name]
-            expanded = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
-            operands = expanded[:args].map { |arg| binding_operand(arg, scope) }
-            unless @engine.builtin_function_signature?(node[:name], operands.map(&:type))
-              fn = select_candidate(node[:name], @engine.host_functions_named(node[:name]), operands)
-              @matched = fn.is_a?(InternalFunction) && fn.definition[:key] == @target[:key]
-            end
+            operands = (node[:args] || []).map { |arg| binding_operand(arg, scope) }
+            binding = @engine.host_function_binding(node, operands.map { |operand| @engine.host_call_argument(operand) })
+            fn = binding&.form&.entry
+            @matched = fn.is_a?(InternalFunction) && fn.definition[:key] == @target[:key]
           end
         end
         super
-      end
-
-      def select_candidate(name, candidates, operands)
-        kinds = operands.map { |op| @engine.host_argument_kind(op) }
-        @engine.select_host_candidate(name, candidates, operands, kinds)
       end
     end
 
@@ -760,8 +717,9 @@ module JedNative
       type = domain_param_type(param[:type])
       raise Error.new('0A000', "a default for a parameter of type #{type} is not supported (a call decides its type)") if PSEUDO_TYPES.include?(type)
       value = compile(node, [])
-      cast_value(node[:value], type) if Types.untyped_string?(node)
-      return if host_slot_cost(value, host_argument_kind(value), type)
+      return cast_value(node[:value], type) if Types.untyped_string?(node)
+      argument = host_call_argument(value)
+      return if argument.unknown? || host_slot_conversion(type, argument)
       raise Error.new('42804', "argument of DEFAULT must be type #{type}, not type #{value.type}")
     end
   end

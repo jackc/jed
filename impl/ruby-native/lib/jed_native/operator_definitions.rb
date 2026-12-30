@@ -111,7 +111,7 @@ module JedNative
       name = defn[:name]
       left, right = defn[:args].map { |t| @tables.key?(t) ? 'record' : domain_param_type(t) }
       functions = host_functions_named(defn[:function])
-      env = (@environment || Environment.new).with(host: registry, functions: functions)
+      env = (@environment || Environment.new).with(host: registry, functions: functions, scope: :database)
       if left.empty?
         raise Error.new('42P13', 'prefix operator cannot have a commutator') unless defn[:commutator].empty?
         env = env.register_prefix_operator(name, defn[:function], right)

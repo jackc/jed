@@ -43,13 +43,13 @@ module JedNative
   end
   module NamedArguments
     def compile(node, columns)
-      node = ArgumentResolution.reorder(expand_function_arguments(node)) if node[:kind] == :call
+      node = ArgumentResolution.reorder(node) if node[:kind] == :call
       super(node, columns)
     end
   end
   Engine.prepend(NamedArguments)
   module NamedBindingArguments
-    def function(node, scope, wanted) = super(ArgumentResolution.reorder(@engine.expand_function_arguments(node)), scope, wanted)
+    def function(node, scope, wanted) = super(ArgumentResolution.reorder(node), scope, wanted)
   end
   ParameterBindings.prepend(NamedBindingArguments)
 end

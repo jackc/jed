@@ -20,6 +20,10 @@ module JedNative
       when ArrayValue
         value.dimensions.length * MemorySchedule::ARRAY_DIM + value.sum { |item| value_bytes(item, value.element_type) }
       when Array then value.sum { |item| value_bytes(item) }
+      when HostValue
+        # A value of a fixed-width class counts as a fixed scalar, another by its body (memory.md §3).
+        return payload(value.lane) unless value.lane.is_a?(String)
+        value.key_type && value.key_type.cls != TypeDirectory::CLASS_VARBYTES ? 0 : value.lane.bytesize
       when RangeValue
         value.empty ? 0 : [value.lower, value.upper].compact.sum { |bound| value_bytes(bound, value.element_type) }
       else 0

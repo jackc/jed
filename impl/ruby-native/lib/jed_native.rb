@@ -411,10 +411,9 @@ require_relative 'jed_native/operator_definitions'
 JedNative::Engine.prepend(JedNative::OperatorDefinitions)
 require_relative 'jed_native/aggregate_definitions'
 JedNative::Engine.prepend(JedNative::AggregateDefinitions)
-JedNative::ParameterBindings.prepend(JedNative::KernelAggregateBindings)
-require_relative 'jed_native/host_signatures'
-JedNative::Engine.prepend(JedNative::HostSignatures)
-JedNative::ParameterBindings.prepend(JedNative::SignatureBindings)
+require_relative 'jed_native/host_calls'
+JedNative::Engine.prepend(JedNative::HostCallResolution)
+JedNative::ParameterBindings.prepend(JedNative::HostCallBindings)
 JedNative::Engine.prepend(JedNative::StarArguments)
 require_relative 'jed_native/host_windows'
 JedNative::Engine.prepend(JedNative::HostWindows)
@@ -428,7 +427,9 @@ require_relative 'jed_native/stored_bindings'
 JedNative::Engine.prepend(JedNative::StoredBindings)
 require_relative 'jed_native/transition_aggregates'
 JedNative::Engine.prepend(JedNative::TransitionAggregates)
-JedNative::ParameterBindings.prepend(JedNative::TransitionBindings)
+require_relative 'jed_native/host_aggregate_calls'
+JedNative::Engine.prepend(JedNative::HostAggregateCalls)
+JedNative::ParameterBindings.prepend(JedNative::HostAggregateBindings)
 
 # Host resolution can compile operands before delegating to the built-in
 # resolver. Count those calls too, so the complete tree gets sliced evaluation.

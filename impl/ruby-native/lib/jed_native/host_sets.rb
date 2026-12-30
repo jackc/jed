@@ -10,6 +10,9 @@ module JedNative
       super(name, **opts, &kernel)
     end
 
+    # Named columns, or a call's column definitions, stand for a result type.
+    def fixed_result? = columns.nil? && result != 'record' && super
+
     def validate_definition(stmt)
       expected = { 'cost' => cost, 'rows' => rows, 'strict' => strict, 'volatility' => 'immutable', 'traps' => true }
       unless stmt[:returns] == (columns ? 2 : 1) && stmt[:args] == args && stmt[:result] == result && stmt[:columns] == columns
@@ -25,9 +28,8 @@ module JedNative
       return super unless source[:kind] == :function && call && (candidates = @engine.set_candidates(call))
       raise Error.new('42883', 'no matching set function') if call[:args].first&.dig(:kind) == :star
       inputs = call[:args].map { |arg| binding_operand(arg, outer) }
-      sig, _, targets, result, = @engine.bind_host_signature(call, inputs, candidates)
-      call[:args].each_with_index { |arg, i| constrain(arg, targets[i]) if arg[:kind] == :param }
-      @engine.set_columns(source, sig, result)
+      binding = @engine.bind_host_routine(call, inputs, candidates)
+      @engine.set_columns(source, binding.form.entry, settle_host_call(binding, call[:args]))
     end
   end
 
@@ -39,7 +41,7 @@ module JedNative
         @stored_definitions.each do |d|
           next unless d[:name] == name && [1, 2].include?(d[:returns])
           kernel = host_registry.kernels.fetch(d[:kernel]) { raise Error.new('XX002', 'missing set kernel') }
-          candidates = Array(candidates) + [kernel]
+          candidates = Array(candidates) + [kernel.for_definition(d)]
         end
       end
       candidates
@@ -67,8 +69,9 @@ module JedNative
       call = source[:expr]
       raise Error.new('42883', 'no matching set function') if call[:args].first&.dig(:kind) == :star
       inputs = call[:args].map { |arg| compile(arg, []) }
-      sig, ordered, targets, result, spread = bind_host_signature(call, inputs, candidates)
-      [sig, set_columns(source, sig, result), convert_signature_arguments(sig, ordered, targets, spread)]
+      binding = bind_host_routine(call, inputs, candidates)
+      sig, result = binding.form.entry, settle_host_binding(binding)
+      [sig, set_columns(source, sig, result), convert_host_arguments(binding, inputs)]
     end
 
     # The rows of a call. A `limit` of zero opens it and asks for none.
