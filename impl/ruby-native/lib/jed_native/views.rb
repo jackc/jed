@@ -615,7 +615,7 @@ module JedNative
       visit_view_nodes(query) do |node|
         add_type.call(node[:type]) if node[:kind] == :cast || node[:type] && node[:name]
         Array(node[:definitions]).each { |definition| add_type.call(definition[:type]) } if node[:kind] == :function
-        if node[:kind] == :call && %w[nextval currval setval].include?(node[:name]) && node[:args]&.first&.dig(:kind) == :literal
+        if node[:kind] == :call && names_sequence?(node)
           name = sequence_name(node[:args].first[:value])
           sequences << name unless sequences.include?(name)
         end
@@ -753,13 +753,18 @@ module JedNative
           matches = scope.select { |column| column[:name] == value[:name] && (value[:table] ? column[:table] == value[:table] : !column[:qualified_only]) }
           value = value.merge(view_binding: matches.map { |column| [column[:view_relation], column[:view_column], column[:table]] })
           matches.each { |column| record_view_dependency(column, dependencies) }
-        elsif value[:kind] == :call && %w[nextval currval setval].include?(value[:name]) && value[:args]&.first&.dig(:kind) == :literal
+        elsif value[:kind] == :call && names_sequence?(value)
           name = sequence_name(value[:args].first[:value])
           raise Error.new('42P01', 'sequence does not exist') unless @sequences.key?(name)
         end
         SourcePosition.rebuild(value) { |child| freeze_view_expression(child, ctes, scope, dependencies) }
       else value
       end
+    end
+
+    def names_sequence?(call)
+      name = call[:args]&.first
+      %w[nextval currval setval].include?(call[:name]) && name && name[:kind] == :literal && name[:value].is_a?(String)
     end
 
     def record_view_dependency(column, dependencies)
