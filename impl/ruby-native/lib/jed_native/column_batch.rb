@@ -14,6 +14,12 @@ module JedNative
     # `widest` is the most bytes a value of a text column has.
     attr_reader :form, :scale, :dense, :codes, :entries, :widest, :bytes
 
+    # Whether a value was left in storage.
+    def stored?
+      return @stored unless @stored.nil?
+      @stored = @form == :text && !@dense && (@entries || @values).any?(StoredReference)
+    end
+
     def initialize(form, values, dense:, scale: nil, codes: nil, entries: nil, widest: 0)
       @form, @values, @dense, @scale, @codes, @entries, @widest = form, values, dense, scale, codes, entries, widest
       @bytes = 8 * (values || codes).length * (codes ? 2 : 1) + (form == :text ? (entries || values).sum { |value| value.is_a?(String) ? 40 + value.bytesize : 40 } : 0)
@@ -244,11 +250,20 @@ module JedNative
     # The row at `slot` as the evaluator reads it.
     def row(slot) = @rows.row_at(@leaf, slot)
 
+    # The rows at `slots`, with the values of `ordinals` alone. nil when one of those has no typed form or
+    # was left in storage.
+    def rows(slots, ordinals, width)
+      return if ordinals.any? { |ordinal| (typed = column(ordinal)).nil? || typed.stored? }
+      return Array.new(slots.length) { Array.new(width) } if ordinals.empty?
+      absent = Array.new(slots.length)
+      Array.new(width) { |ordinal| ordinals.include?(ordinal) ? values(ordinal, slots) : absent }.transpose
+    end
+
     # The engine's values of a column at `slots`.
     def values(ordinal, slots)
       typed = @leaf.column(ordinal)
       return slots.map { |slot| row(slot)[ordinal] } unless typed
-      values = typed.values.values_at(*slots)
+      values = slots.length == length ? typed.values : typed.values.values_at(*slots)
       case typed.form
       when :text then typed.dense ? values : values.map { |value| value.is_a?(StoredReference) ? value.value : value }
       when :integer, :decimal
@@ -361,6 +376,7 @@ module JedNative
       end
     end
 
+    def length = lengths.sum
     def each_range(&) = @ranges.zip(lengths).each(&)
 
     # The rows after the first `skip` as the evaluator reads them.

@@ -14,9 +14,9 @@ module JedNative
       @engine.cursor_yield(row, @columns)
       self
     end
-    # Takes rows that are already projected. Each is paid for as it is delivered when `priced`, and stops
-    # before the row a ceiling refuses.
-    def append(rows, priced: false)
+    # Takes rows that are already projected. Each is paid for as it is delivered: one unit when `priced`,
+    # which stops before the row a ceiling refuses, or what `prices` says, which are known to fit.
+    def append(rows, priced: false, prices: nil)
       index = 0
       while index < rows.length
         taken = [rows.length - index, BATCH].min
@@ -25,11 +25,12 @@ module JedNative
           next @engine.charge_checked if taken < 1
         end
         @count += taken
-        @engine.cursor_yield_all(rows[index, taken], @columns, priced)
+        @engine.cursor_yield_all(rows[index, taken], @columns, prices ? prices[index, taken] : priced && ONE_EACH)
         index += taken
       end
     end
     BATCH = 256
+    ONE_EACH = Array.new(BATCH, 1).freeze
 
     def length = @count
     alias size length
@@ -134,9 +135,9 @@ module JedNative
       @native_cursor_emitted = true
       @native_cursor.accept_row(row, columns)
     end
-    def cursor_yield_all(rows, columns, priced)
+    def cursor_yield_all(rows, columns, prices)
       @native_cursor_emitted = true
-      @native_cursor.accept_rows(rows, columns, priced)
+      @native_cursor.accept_rows(rows, columns, prices)
     end
     def cursor_buffered_result(relation)
       rows = relation.rows
@@ -276,38 +277,46 @@ module JedNative
     end
 
     # Rows that are ready together wait here while the host takes them one by one, so the executor is not
-    # resumed for each. `priced` rows are paid for as they are taken.
-    ReadyRows = Struct.new(:rows, :priced, :position)
+    # resumed for each. What `prices` says is paid for a row as it is taken.
+    ReadyRows = Struct.new(:rows, :prices, :position)
 
-    def accept_rows(rows, columns, priced)
+    def accept_rows(rows, columns, prices)
       if @captured_plan || @collecting && @engine.instance_variable_get(:@query_memory)
-        return rows.each do |row|
-          @engine.debit(1) if priced
+        return rows.each_with_index do |row, index|
+          @engine.debit(prices[index]) if prices
           accept_row(row, columns)
         end
       end
       describe(columns) unless @row_names
-      Fiber.yield(ReadyRows.new(rows, priced, 0))
+      Fiber.yield(ReadyRows.new(rows, prices || nil, 0))
     end
 
     def describe(columns)
       @row_names = columns.map { |column| column[:name].dup.freeze }.freeze
       @columns = @row_names.map(&:dup)
       @column_types = columns.map { |column| Types.result_name(column[:type]) }
+      @plain_row = columns.all? { |column| HostValues::PLAIN_TYPES.include?(column[:type]) }
     end
 
     # The host's own copy of a row.
     def detach(row)
-      Row.new(row.map { |value| value.is_a?(Integer) ? value : HostValues.copy(value) }, @row_names)
+      Row.new(@plain_row ? row : row.map { |value| HostValues.copy(value) }, @row_names)
     end
 
     def take_ready
       ready = @ready
-      row = ready.rows[ready.position]
-      ready.position += 1
+      position = ready.position
+      ready.position = position + 1
       @ready = nil if ready.position == ready.rows.length
-      @engine.debit(1) if ready.priced
-      detach(row)
+      if ready.prices
+        @engine.debit(ready.prices[position])
+        # Another statement of the session may have spent what was left.
+        @engine.guard if @engine.cost_limited? && @engine.cost_headroom < 1
+      end
+      detach(ready.rows[position])
+    rescue Error
+      close
+      raise
     end
     private :describe, :detach, :take_ready
     def next

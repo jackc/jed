@@ -10,17 +10,14 @@ module JedNative
     class ColumnPlan
       attr_reader :folds, :keys, :openings
 
-      def initialize(engine, plan)
-        @types = engine.instance_variable_get(:@types)
-        @definitions = plan.relations.first.stored[:columns]
-        @filter = plan.residual_filter
-        @uses = 0
-        @layouts, @kernels = {}, {}
+      # `priced` is for a projection that streams (column_stream.rb).
+      def initialize(engine, plan, priced: false)
+        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter)
         @parts = ColumnPlan.parts(plan)
         if plan.aggregate
           describe_folds(engine, plan)
         else
-          @outputs, @openings = plan.projections, []
+          @outputs, @openings, @priced = plan.projections, [], priced
         end
       end
 
@@ -56,7 +53,7 @@ module JedNative
       # that no program runs.
       def layout(dense)
         @layouts.fetch(dense) do
-          @layouts[dense] = ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds)
+          @layouts[dense] = ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced)
         end
       end
 
@@ -119,6 +116,13 @@ module JedNative
       end
 
       private
+
+      def prepare(engine, definitions, filter)
+        @types = engine.instance_variable_get(:@types)
+        @definitions, @filter = definitions, filter
+        @uses = 0
+        @layouts, @kernels = {}, {}
+      end
 
       OPERATIONS = { 'sum' => :sum, 'avg' => :average, 'min' => :minimum, 'max' => :maximum }.freeze
 
@@ -252,7 +256,7 @@ module JedNative
             end
             first += count
             @visited += count
-            yield if output
+            yield batch if output
           end
         end
         :done
@@ -364,7 +368,7 @@ module JedNative
       unless columnar
         # A statement planned anew for other parameters mostly has the same block again.
         known = plan.programs&.first
-        columnar = known&.runs?(plan) ? known : ColumnPlan.new(self, plan)
+        columnar = known&.runs?(plan) ? known : ColumnPlan.new(self, plan, priced: !plan.aggregate && streaming_block?(plan))
         plan.programs&.replace([columnar])
         plan.instance_variable_set(:@native_column_plan, columnar)
       end
@@ -374,13 +378,13 @@ module JedNative
       nil
     end
 
-    # Opens the pass of a block, or nil. `width` is what each kept row owes.
-    def column_run(plan, columnar, width: 0)
-      stored = plan.relations.first.stored
-      ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
+    # Opens the pass of a relation of a block, or nil. `width` is what each kept row owes.
+    def column_run(plan, columnar, width: 0, index: 0)
+      stored = plan.relations[index].stored
+      ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
       source = ColumnSource.open(stored, ranges) or return
       inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
-      columns = touched_ordinals(plan, 0)
+      columns = touched_ordinals(plan, index)
       # A projection under a ceiling tests the large values of the rows it has reached.
       return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
       units = ranges.sum { |range| primary_range_units(stored, range, columns) }
@@ -532,7 +536,7 @@ module JedNative
         rows.adopt(key, columnar.folds.map { |fold| packed_fold(fold, run.state, group) })
       end
       resumed = ResumedFold.new(run.source.rows(run.visited), run.visited, run.folded, run.folding, run.units, rows)
-      trace_scan(plan, run)
+      trace_scan(plan, run.source)
       scanned ? scanned_groups(plan, resumed) : streamed_groups(plan, plan.residual_filter, resumed)
     end
 
@@ -548,9 +552,9 @@ module JedNative
       return project_limited_columns(plan, output, run) if cost_limited?
       # The whole scan is paid for before a row leaves it.
       debit(run.units)
-      read = run.source.lengths.sum
+      read = run.source.length
       charge_each(read)
-      trace_scan(plan, run)
+      trace_scan(plan, run.source)
       @paths&.filter(read) if plan.residual_filter
       rows = []
       done = run.call(output: rows) { output.pass_on(rows) }
@@ -561,14 +565,14 @@ module JedNative
       true
     end
 
-    # The same under a ceiling, where what is owed is tested as the scan goes.
+    # As column_projection under a ceiling, where what is owed is tested as the scan goes.
     def project_limited_columns(plan, output, run)
       done = lane_attempt(plan) do
         rows = []
         outcome = run.call(output: rows) { output.pass_on(rows) }
         if outcome == :done
           debit(run.units + run.visited)
-          trace_scan(plan, run)
+          trace_scan(plan, run.source)
           @paths&.filter(run.visited) if plan.residual_filter
         else
           each_unsettled_slice(plan, run) { |slice| output.code.pipeline.call(self, slice, @params, output.rows) }
@@ -604,7 +608,7 @@ module JedNative
           return discard_column_run(attempt) || :declined
         end
       end
-      trace_scan(plan, run)
+      trace_scan(plan, run.source)
       @paths&.filter(run.visited) if plan.residual_filter
       output.pass_all(rows)
       query_memory_release(gathered) if gathered
@@ -614,16 +618,16 @@ module JedNative
     # Reports a finished pass as the lane it stands for does (execution_paths.rb).
     def trace_columns(plan, run)
       return unless @paths
-      trace_scan(plan, run)
+      trace_scan(plan, run.source)
       @paths.filter(run.visited) if plan.residual_filter
       @paths.aggregate(plan, run.folded)
     end
 
-    def trace_scan(plan, run)
+    def trace_scan(plan, source, index = 0)
       return unless @paths
-      built = PathCapture.built(plan.relations.first.stored)
+      built = PathCapture.built(plan.relations[index].stored)
       stream = plan.aggregate && (cost_limited? || @query_memory && !@spilling && !plan.group_keys.empty?)
-      run.source.each_range do |range, length|
+      source.each_range do |range, length|
         @paths.add(range.low || range.high ? 'scan/range' : stream ? 'scan/stream' : 'scan/row', length, built)
       end
     end

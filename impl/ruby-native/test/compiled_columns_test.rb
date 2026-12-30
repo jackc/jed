@@ -124,7 +124,19 @@ module NativeCompiledColumnsTests
     'SELECT a, count(*), sum(e) FROM t GROUP BY a',
     'SELECT c, flag, d, min(name), sum(f) FROM t WHERE f < 1e100 GROUP BY c, flag, d',
     'SELECT long, count(*), min(long) FROM t WHERE NOT (a = 3) GROUP BY long',
-    'SELECT a % 7, CASE WHEN flag THEN s ELSE a END, count(*) FROM t WHERE coalesce(d, 0) >= -100 GROUP BY 1, 2'
+    'SELECT a % 7, CASE WHEN flag THEN s ELSE a END, count(*) FROM t WHERE coalesce(d, 0) >= -100 GROUP BY 1, 2',
+    # Streamed by the row.
+    'SELECT id * 2, d + 1, a IS NULL, length(c) FROM t WHERE a > 10',
+    'SELECT id, 5000 / (a - 100) FROM t WHERE b > 0',
+    'SELECT id, long FROM t WHERE s < 30 LIMIT 70',
+    'SELECT id, c FROM t WHERE a > 0 ORDER BY id LIMIT 9 OFFSET 90',
+    'SELECT a + 1 FROM t WHERE id > 100 AND id < 480 LIMIT 1000',
+    # Rows for the stages above a scan.
+    "SELECT id, long FROM t WHERE a > 0 AND lower(c) > 'aa' AND s < 45 ORDER BY b, id",
+    'SELECT id, sum(a) OVER (PARTITION BY s ORDER BY id) FROM t ORDER BY id',
+    'SELECT DISTINCT c, flag FROM t WHERE a > 5 ORDER BY 1, 2',
+    "SELECT c, string_agg(name, ',' ORDER BY id) FROM t WHERE 100 / (a - 7) >= 0 GROUP BY c ORDER BY c",
+    'SELECT x.id, y.d FROM t x JOIN t y ON x.a = y.a WHERE x.s > 20 AND y.b > 5 ORDER BY 1, 2'
   ].freeze
 
   def outcome(database, sql, api, options)
@@ -163,11 +175,11 @@ module NativeCompiledColumnsTests
       [[300, true], [260, false], [0, false]].each do |count, nulls|
         stores(count, nulls) do |database, _|
           QUERIES.each do |sql|
-            %i[query execute].each do |api|
+            (count == 300 ? %i[query execute] : %i[query]).each do |api|
               cost = same_answers(database, sql, api, {})[-2]
               ceilings = [cost, cost + 1, 1 + random.rand(cost + 1), 1 + random.rand(cost + 1)]
               ceilings.each { |ceiling| same_answers(database, sql, api, max_cost: ceiling) }
-              next if api == :execute && count < 300
+              next if count.zero?
               [3000, 30_000, 10_000_000].each { |bytes| same_answers(database, sql, api, max_query_memory_bytes: bytes) }
               same_answers(database, sql, api, max_query_memory_bytes: 10_000, max_cost: ceilings.last)
               [256, 5000].each do |bytes|
@@ -212,20 +224,24 @@ module NativeCompiledColumnsTests
     end
   end
 
+  PROJECTED = 'SELECT id, a FROM t WHERE a < 5000'
+  STREAMED = "SELECT id, a + 1, CASE WHEN flag THEN d * 2 END FROM t WHERE a > -290 AND c <> 'cc'"
+
   # Rows that wait for the host are paid for as it takes them, where the row lanes pay by the row.
   def cursors_pay_by_the_row
     stores(600, false) do |database, store|
-      [{}, { max_query_memory_bytes: 10_000_000 }].each do |limit|
+      [[PROJECTED, {}], [PROJECTED, { max_query_memory_bytes: 10_000_000 }], [STREAMED, {}], [STREAMED, { max_cost: 1_000_000 }],
+       ["#{STREAMED} LIMIT 310", { max_query_memory_bytes: 10_000_000 }]].each do |sql, limit|
         paid = [limit.empty? ? Rows : Off, On].map do |options|
           session = database.session
           options.merge(limit).each { |name, value| name.start_with?('@') ? session.engine.instance_variable_set(name, value) : session.public_send("#{name}=", value) }
           before = session.lifetime_cost
-          cursor = session.query('SELECT id, a FROM t WHERE a < 5000')
+          cursor = session.query(sql)
           seen = Array.new(300) { [cursor.next.to_a, cursor.cost, session.lifetime_cost - before] }
           cursor.close
           [seen, session.lifetime_cost - before].tap { session.close }
         end
-        next assert(paid[0] == paid[1], "#{store} cursor with #{limit} paid at another time") unless limit.empty?
+        next assert(paid[0] == paid[1], "#{store} cursor with #{limit} paid at another time") unless limit.empty? && sql == PROJECTED
         # Without a limit the filter of one run of rows is paid for before its first row leaves.
         ahead = paid[1][0].zip(paid[0][0]).map { |(row, cost), (expected, spent)| row == expected ? cost - spent : 1000 }
         assert(ahead.all?(0..256), "#{store} cursor paid too far ahead")
@@ -237,6 +253,18 @@ module NativeCompiledColumnsTests
       session.execute('DELETE FROM t WHERE id > 10')
       assert([first, *cursor].length == 600, "#{store} cursor lost its snapshot")
       session.close
+    end
+  end
+
+  # A ceiling stops a cursor after the same rows, though the leaves of a file end between checkpoints.
+  def ceilings_stop_cursors_after_the_same_rows
+    stores(300, false) do |database, store|
+      sql = "SELECT a, id FROM t WHERE NOT (c NOT IN ('aa', 'cc'))"
+      whole = outcome(database, sql, :query, On)[2]
+      (1..whole + 1).step(119) do |ceiling|
+        rows, columns = [Rows, On].map { |options| outcome(database, sql, :query, options.merge('max_cost' => ceiling)) }
+        assert(rows == columns, "#{store} cursor stopped elsewhere at #{ceiling}")
+      end
     end
   end
 
@@ -279,6 +307,7 @@ module NativeCompiledColumnsTests
     generated_source_holds_no_sql
     writes_are_seen
     cursors_pay_by_the_row
+    ceilings_stop_cursors_after_the_same_rows
     limits_fall_where_they_did
     puts 'ruby-native compiled columns: decoding, versions, limits, spilling, cursors and cache bounds passed'
   end

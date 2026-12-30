@@ -4,6 +4,9 @@ module JedNative
   # A result and a binding are owned by the caller. Mutable containers and
   # strings must never alias a stored cell or a retained prepared expression.
   module HostValues
+    # Types whose values nothing can change, so that a caller may hold the engine's own.
+    PLAIN_TYPES = %w[i16 i32 i64 boolean f32 f64 decimal date time timestamp timestamptz].freeze
+
     module_function
     def copy(value, validate: true)
       case value

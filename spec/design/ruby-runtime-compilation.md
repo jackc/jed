@@ -267,9 +267,22 @@ left. A grouped fold tests before each run whether its groups would still fit th
 work_mem if every row opened one. If not, its groups and the rows left go to the row lane, which tests each
 group as it opens and hands groups over to scratch.
 
+**Rows for later stages** (`column_scans.rb`). A sort, window, DISTINCT, join or other stage that needs
+rows gets them from the same columns. A program answers the slots that pass the conditions of a WHERE, and
+only those rows are built, with only the values the block reads. Conditions without a program are left to
+the evaluator on the surviving rows, provided that they come after the compiled ones. This path declines a
+query-memory limit, and a scan that a ceiling would stop is read by the row lanes.
+
+**Streamed blocks** (`column_stream.rb`). A computed projection or a LIMIT owes for each row as it leaves.
+Its program also records what was owed at each output row, so a cursor pays for exactly the rows it has
+passed. A run is prepared ahead and committed only if all of it fits: at a trap or a ceiling the rows of
+that run are processed one by one. With a LIMIT the first run is as long as the LIMIT, and later runs double
+up to 256 rows. An OFFSET qualifies only when every output is a bare column, since the rows it drops are
+not projected.
+
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
 so the executor's Fiber resumes once per run. A row that is priced by delivery is paid for when the host
-takes it.
+takes it. A cursor whose types are all immutable hands out the engine's values without copying them.
 
 The tier follows the second-use policy below, and its generated classes share the process-wide cache.
 A statement planned again for other parameters keeps its programs while its expression trees stay the same.

@@ -51,8 +51,9 @@ module JedNative
 
     # `columns` are the definitions of the table's columns. `dense` leaves out every NULL test of a
     # column and of an input. Answers the program and its layout, or nil.
-    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil)
-      new(types, columns, dense).prepare(filter, outputs, keys, folds)
+    # A `priced` projection also tells what was owed when each row left, and the slot it came from.
+    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false)
+      new(types, columns, dense).prepare(filter, outputs, keys, folds, priced)
     rescue Unsupported
       nil
     end
@@ -71,8 +72,8 @@ module JedNative
       @work = 'work'
     end
 
-    def prepare(filter, outputs, keys, folds)
-      line('def call(columns, first, last, inputs, state, groups, output)')
+    def prepare(filter, outputs, keys, folds, priced = false)
+      line("def call(columns, first, last, inputs, state, #{priced ? 'prices' : 'groups'}, output)")
       @indent += 1
       prologue = @lines.length
       line('pool = @pool')
@@ -85,7 +86,7 @@ module JedNative
       @indent += 1
       line('row += 1')
       open_segment('(last - first)')
-      emit_filter(filter) if filter
+      filter.is_a?(Array) ? emit_steps(filter) : emit_filter(filter) if filter
       kept = @segments.last
       kept[:needed] = true
       if folds
@@ -94,11 +95,17 @@ module JedNative
         open_segment(kept[:count])
       end
       emit_output(outputs) if outputs
+      price = @lines.length
+      line('prices') if priced
       emit_folds(keys, folds) if folds
       @indent -= 1
       line('end')
       store_folds(folds) if folds && keys.nil?
       filtering, folding = @segments.partition { |segment| segment[:filter] }
+      if priced
+        spent = ['work', *charges(filtering)].join(' + ').sub('(last - first)', '(row - first + 1)')
+        @lines[price] = "#{'  ' * @indent}  prices << #{spent} << row\n"
+      end
       line("state[#{FILTERING}] += #{['work', *charges(filtering)].join(' + ')}")
       line("state[#{FOLDING}] += #{['folding', *charges(folding)].join(' + ')}") if folds
       line("state[#{KEPT}] += #{kept[:count]}")
@@ -535,6 +542,9 @@ module JedNative
     end
 
     # The top AND of a WHERE stops at whatever is not true.
+    # A filter in the steps its rows take: what ANDs owe on the way, and the conditions to test.
+    def emit_steps(steps) = steps.each { |step| step.is_a?(Integer) ? owe(step) : emit_filter(step) }
+
     def emit_filter(expression, depth = 1)
       if expression.is_a?(Expression) && expression.instance_variable_defined?(:@native_filter_conjunction)
         visit(expression, depth)
@@ -657,11 +667,12 @@ module JedNative
     # Output ------------------------------------------------------------------------------
 
     # Bare columns, as the engine's values.
+    # Each kept row as an Array of the engine's values, or its slot alone for :slots.
     def emit_output(expressions)
+      return line('output << row') if expressions == :slots
       raise Unsupported if expressions.length > MAX_NODES
       values = expressions.map do |expression|
         expression = expression.args.first while expression.kind == :collate
-        raise Unsupported unless expression.kind == :column
         read = loaded(expression)
         type = expression.type
         if read.form == :decimal

@@ -546,8 +546,10 @@ module JedNative
     end
 
     def filtered_rows(plan)
-      rows = joined_rows(plan)
       filter = plan.residual_filter
+      rows = column_rows(plan, 0, nil, filter, residual: true) if filter && plan.relations.length == 1 && plan.relations.first.base?
+      return rows if rows
+      rows = joined_rows(plan)
       unless filter
         # The filter stage copies a spool even when it has nothing to test (memory.md §6.6).
         rows.keep { true } if @query_memory && rows.is_a?(SpooledRows)
@@ -792,6 +794,15 @@ module JedNative
       return if rows.empty?
       @rows.is_a?(CursorOutput) ? @rows.append(rows) : @rows.concat(rows)
       rows.clear
+    end
+
+    # Hands over projected rows, for each of which `prices` says what is owed before it leaves.
+    def stream(rows, prices)
+      return if rows.empty?
+      return rows.each_with_index { |values, index| @engine.debit(prices[index]); emit(values) } if @spool || @owner
+      return @rows.append(rows, prices: prices) if @rows.is_a?(CursorOutput)
+      @engine.debit(prices.sum)
+      @rows.concat(rows)
     end
 
     # Pays for each of the rows, already projected, as it leaves.

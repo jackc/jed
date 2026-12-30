@@ -32,6 +32,7 @@ module JedNative
         stream_counts(plan, 0, 0, 0) if profile
         return true
       end
+      return true if stream_columns(plan, output, covered)
       if output.code.pipeline
         source = PlanKernels::UnpaidRows.new(self, plan)
         output.code.pipeline.call(self, source, @params, output.rows, plan.offset || 0, plan.limit)
@@ -245,8 +246,10 @@ module JedNative
       units, read, owed = begun.units, begun.visited, begun.visited if begun
       slice = []
       take = lambda do
-        guard
-        charge_checked(owed) if owed.positive? && owed >= cost_headroom
+        if (read % FoldOrder::CHECKPOINT_ROWS).zero?
+          guard
+          charge_checked(owed) if owed.positive? && owed >= cost_headroom
+        end
         block.call(slice)
         read += slice.length
         owed += slice.length + primary_scan_units(stored, slice, columns).sum
@@ -254,10 +257,10 @@ module JedNative
       end
       add = lambda do |row|
         slice << row
-        take.call if slice.length == FoldOrder::CHECKPOINT_ROWS
+        take.call if ((read + slice.length) % FoldOrder::CHECKPOINT_ROWS).zero?
       end
       if begun
-        trace_scan(plan, begun)
+        trace_scan(plan, begun.source)
         begun.source.rows(begun.visited).each(&add)
       else
         primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|

@@ -401,7 +401,7 @@ module JedNative
     def relation_rows(plan, index, left: nil)
       relation = plan.relations[index]
       filter = block_facts(plan).filters[index]
-      return base_rows(plan, index, left, filter) if relation.base?
+      return column_rows(plan, index, left, filter) || base_rows(plan, index, left, filter) if relation.base?
       rows = computed_rows(plan, index, left)
       read = rows.length
       keep_rows(rows, filter) if filter
