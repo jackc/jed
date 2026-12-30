@@ -161,6 +161,18 @@ for two thin, partially overlapping sets of rows. Compare grouped
 results with the ungrouped `float_interleaved` and integer `shared_mixed`
 pairs to distinguish argument gathering from grouped transitions.
 
+Measure the cost of changing one part of a direct aggregate. Compare
+`ratio_single` with `ratio_true`, then `ratio_where` with `ratio_filter`.
+The latter two agree because every group in this fixture has qualifying
+rows. Compare `ratio_counted` with `ratio_star` on non-NULL inputs and
+`ratio_sibling` with a separate integer total. Pair each SQL expression
+with a typed callback. Check independent, overlapping and disjoint
+aggregate selections with and without grouping, including strict NULLs,
+empty selections and an unfiltered sibling. Compare `count_filter` with
+conditional SUM over the same nonempty groups. Require matching answers
+and complete input coverage with no aggregate input materialization.
+The SQL forms can have different operator charges.
+
 The `selected_4`, `selected_32` and `selected_60` families send 4, 32
 and 60 of every 64 rows to the same sum. Compare the direct operand
 with `filtered`, where arithmetic consumes the callback result, and

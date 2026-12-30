@@ -17,7 +17,7 @@ type hostPackedColumn struct {
 
 // Intern ordered argument prefixes once per fold, so even interleaved
 // calls need neither a search per window nor pairwise comparisons.
-// The leaf, selection and bindings are common to one setInput call.
+// Raw columns can be shared even when compact selections differ.
 func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) []*hostPackedColumn {
 	type source struct {
 		prefix       int
@@ -63,6 +63,11 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) []*hostPackedCol
 		id := 0
 		if call.hostStrict(hf) {
 			id = 1
+		}
+		// Only calls within the same filtered operand have the same
+		// guaranteed compact positions. Raw column caches remain shared.
+		if slot.filtered {
+			id -= 2 * (slot.operand + 1)
 		}
 		for j, arg := range call.sargs {
 			key := source{prefix: id, kind: arg.kind, sig: call.hostArgs[j], form: hf.laneArgs[j]}
@@ -200,18 +205,18 @@ func (s *hostBatchSlot) stagePacked(src *hostBatchSlot, forms []laneForm, rows i
 // Intersect WHERE with all strict arguments before numbering any rows.
 // The visitor needs the forward map. Numeric gathers also use its inverse
 // to visit just the surviving source positions, without a branch per row.
-func (s *hostBatchSlot) packedPositions(p *paxLeaf, strict bool, filter *typedScan, positions *[typedBatchRows]uint8) (int, bool) {
+func (s *hostBatchSlot) packedPositions(p *paxLeaf, strict bool, filter hostInputMask, positions *[typedBatchRows]uint8) (int, bool) {
 	first, n := s.base, len(s.member)
 	var active [4]uint64
 	selectionWords(&active, nil, n, false)
-	if filter != nil {
+	if filter.words != nil {
 		// A refill after a partial answer can start inside the selection.
 		for j := 0; j < n; j += 64 {
 			at := first + j - filter.first
 			word, shift := at/64, at%64
-			mask := filter.batch.selected[word] << shift
+			mask := filter.words[word] << shift
 			if shift != 0 && word+1 < len(active) {
-				mask |= filter.batch.selected[word+1] >> (64 - shift)
+				mask |= filter.words[word+1] >> (64 - shift)
 			}
 			active[j/64] &= mask
 		}
@@ -278,7 +283,7 @@ func (s *hostBatchSlot) packedPositions(p *paxLeaf, strict bool, filter *typedSc
 // gatherPacked fills a lane call from a direct fold's current window.
 // A decline is still speculative. No host code has run, so gatherValues
 // can handle any conversion, deferred body or fallible decoder as usual.
-func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter, filter *typedScan) (int, bool) {
+func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter, filter hostInputMask) (int, bool) {
 	if len(s.member) > typedBatchRows {
 		return 0, false
 	}

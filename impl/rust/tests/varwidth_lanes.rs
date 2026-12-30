@@ -959,6 +959,33 @@ fn lane_under_a_ceiling_matches_row_path(file: Option<&str>) {
         }
         sweep_lifetime(&mut db, q, 41);
     }
+    // FILTER masks change the number of charged transitions, including
+    // on an empty input, a partial window and a spill suffix. Exercise
+    // both budget users across the 256th-row checkpoint.
+    if path.is_some() {
+        for memory in [64, jed::DEFAULT_WORK_MEM] {
+            db.set_work_mem(crate::Limit::At(memory as u64)).unwrap();
+            for q in [
+                "SELECT n, sum(big) FILTER (WHERE n<2), count(*) FILTER (WHERE id%3<>0) FROM ct GROUP BY n",
+                "SELECT count(*), sum(id) FILTER (WHERE n<0), max(s) FILTER (WHERE n>0 AND d<20) FROM ct",
+                "SELECT sum(1000 / (id-260)) FILTER (WHERE id<>260), count(*) FROM ct",
+            ] {
+                let before = attempts();
+                sweep_max_cost(&mut db, q, 31);
+                sweep_lifetime(&mut db, q, 97);
+                assert!(
+                    attempts().0 > before.0,
+                    "filtered fold was never attempted: {q}"
+                );
+                assert_eq!(attempts().1, before.1, "unexpected replay: {q}");
+            }
+        }
+        // An early FILTER error must not hide a later WHERE error.
+        unmetered_matches_row_path(
+            &mut db,
+            "SELECT count(*) FILTER (WHERE 1000 / (id-10)>1) FROM ct WHERE (id+2147483380)>0",
+        );
+    }
     // The grouped fold handing over to the spill structures part-way (file only).
     if path.is_some() {
         for work_mem in [1usize, 400, 3_000] {

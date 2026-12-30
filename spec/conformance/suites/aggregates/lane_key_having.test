@@ -1,6 +1,6 @@
 # The columnar aggregate lane over an integer grouping EXPRESSION and a HAVING (memory.md §5.4,
-# cost.md §6.1). Each lane query is paired with a form that keeps the row path — a no-op
-# `FILTER (WHERE TRUE)` on one aggregate — and both must give the same rows and the same cost. In
+# cost.md §6.1). Pair each query with a no-op `FILTER (WHERE TRUE)` on one aggregate.
+# Both take the lane and must give the same rows and the same cost. In
 # disk mode the grouped lane is the bounded form (§6.6.1), whose HAVING and ORDER BY are the
 # bounded-spill lane's own stages.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.aggregates, query.group_by, query.group_by_expr, query.having, query.order_by, query.limit, query.aggregate_filter, expr.arithmetic, expr.case, error.overflow_trap, types.i32, resource.cost_metering, resource.cost_limit

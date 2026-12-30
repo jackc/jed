@@ -2763,6 +2763,15 @@ the existing memory checks, ordered transitions and cancellation polling.
 If the proof fails, use the usual checks from the next unconsumed input.
 No reservation, refund, replay or additional callback invocation is needed.
 
+**Direct aggregate filters.** Charge each aggregate's `FILTER` as a
+Boolean value on every input reaching it after `WHERE`. Attribute this
+work to the aggregate, independently of any scan predicate. Charge
+the operand and `aggregate_accumulate` only for TRUE, including a
+selected NULL operand. Keep group admission and key charges independent
+of these selections. The same bounded debits and scan checkpoints apply.
+Treat a filtered fold as an expression attempt even without a ceiling,
+since its condition can fail before a later scan predicate.
+
 **Stored-length filters.** A [length predicate](packed-leaf.md) may share
 the header read used to compute overflow and decompression units. Keep
 the full touched-column charge even on a miss. A bounded count reduction
@@ -2834,7 +2843,7 @@ no observable. When a checkpoint can change which error wins, pin the order in a
 
 **Eligibility: the lane's work must be safe to discard.** A discarded attempt must leave nothing
 behind, so an attempt additionally requires that the expressions the lane evaluates (its `WHERE`,
-any expression operand or grouping key, its `HAVING`, and any `ORDER BY` expression over its groups)
+any aggregate filter, expression operand or grouping key, its `HAVING`, and any `ORDER BY` expression over its groups)
 contain:
 
 - no volatile call — entropy (`uuidv4`, `uuidv7`), `clock_timestamp()`, a sequence

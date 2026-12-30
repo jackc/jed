@@ -102,7 +102,7 @@ func extractIntColumn(rows []storedRow, idx int) colBatch {
 }
 
 // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a
-// single-base-table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER
+// single-base-table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / window (a HAVING and an ORDER
 // BY are allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY)
 // OR grouped by eligible columns and expressions (memory.md §5.4).
 // This plan and column type check charges nothing.
@@ -167,6 +167,11 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 	if len(plan.aggSpecs) == 0 {
 		return false
 	}
+	// Only the direct page visitor carries an independent aggregate
+	// selection. Unpacked working stores use ordinary aggregation.
+	if hasAggregateFilter(plan.aggSpecs) && !db.laneBaseRelPaged(plan) {
+		return false
+	}
 	for i := range plan.aggSpecs {
 		if !vectorizedSpecEligible(&plan.aggSpecs[i], true) {
 			return false
@@ -176,14 +181,14 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 }
 
 // vectorizedSpecEligible reports whether one aggregate is a specialized numeric kernel: a plain
-// (non-DISTINCT, non-FILTER, non-ordered-set, non-hypothetical) COUNT(*) / COUNT(col) / SUM / AVG /
+// (non-DISTINCT, non-ordered-set, non-hypothetical) COUNT(*) / COUNT(col) / SUM / AVG /
 // MIN(col) / MAX(col) over a bare column or a discard-safe expression. The decimal folds
 // — SUM(i64|decimal) → planSumDecimal and AVG over an integer or decimal → planAvg — charge a
 // running-sum-dependent decimal_work, but inside the shared acc.fold, and each accumulator meets its
 // group's survivors in scan order on either path, so every fold charges the same amount; MIN/MAX
 // fold ANY type through valueCmp.
 func vectorizedSpecEligible(spec *aggSpec, direct bool) bool {
-	if spec.distinct || spec.filter != nil || spec.osaFrac != nil || spec.hypo != nil || spec.order != nil {
+	if spec.distinct || spec.filter != nil && (!direct || !discardSafe(spec.filter)) || spec.osaFrac != nil || spec.hypo != nil || spec.order != nil {
 		return false
 	}
 	switch spec.plan {
@@ -438,7 +443,7 @@ func emitAggSyntheticRows(plan *selectPlan, srows []storedRow) emitter {
 // needed column index is out of range / unmasked (a safety net, never expected for an eligible plan —
 // e.g. a non-zero relation offset). Cost-neutral by construction: same page_read (same node visits,
 // plus each admitted record's chain pages), value_decompress, storage_row_read (× rowCount),
-// operator_eval (the filter over each scanned row), aggregate_accumulate (× survivors), and
+// operator_eval (the filter over each scanned row), aggregate_accumulate (× selected inputs), and
 // row_produced as the row path.
 //
 // On a spill-capable host a grouped fold is bounded (memory.md §6.6.1): its group table is measured
@@ -561,6 +566,17 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	opCol := make([]int, len(plan.aggSpecs))
 	operandInputs := make([]laneInputs, len(plan.aggSpecs))
 	exprOps := laneEvaluatesExpressions(plan)
+	var filterInputs []laneInputs
+	if hasAggregateFilter(plan.aggSpecs) {
+		filterInputs = make([]laneInputs, len(plan.aggSpecs))
+		for i := range plan.aggSpecs {
+			if f := plan.aggSpecs[i].filter; f != nil {
+				reads := newColumnReads(store.colTypes)
+				reads.collect(f)
+				filterInputs[i] = reads.inputs(mask)
+			}
+		}
+	}
 	stampInputs := exprOps
 	if span == nil && len(gset.keyCols)+len(opRead) > 1 {
 		for c, touched := range mask {
@@ -633,18 +649,23 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	// What the folds themselves have charged (decimal work, long comparisons), and whether the scan
 	// stopped on a filter error — for the exact accounting of a failed statement below.
 	var foldLive int64
+	var run hostFoldRun
+	// Every survivor creates or finds its group, even on a complete
+	// FILTER miss. Only selected transitions receive this charge.
+	accumulation := func() int64 {
+		return costs.AggregateAccumulate * (int64(nsurv)*int64(len(plan.aggSpecs)) - run.skipped)
+	}
 	filterFailed := false
 	if scan {
 		var batch *hostBatch
 		var outputs []hostFoldOutput
-		var run hostFoldRun
 		var keySlot *hostBatchSlot
 		var keyFunc *hostFuncEntry
 		if exprOps {
 			batch = newFoldBatch(plan.groupExprs, plan.aggSpecs, db.session.env.hosts, store.colTypes, env)
 			if batch != nil {
 				outputs = batch.outputs
-				if len(keys) == 1 && keyIdx == len(mask) && len(plan.groupExprs) == 1 && batch.slots[0].node == plan.groupExprs[0] {
+				if len(keys) == 1 && keyIdx == len(mask) && len(plan.groupExprs) == 1 && len(batch.slots) > 0 && batch.slots[0].node == plan.groupExprs[0] {
 					keySlot = &batch.slots[0]
 					keyFunc = keySlot.node.hostEntry(db.session.env.hosts)
 					if keyFunc.typedResult(keySlot.node) {
@@ -654,10 +675,27 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				if span != nil {
 					batch.filter = compileTypedWhere(plan, store.colTypes, env)
 				}
-				if len(plan.groupExprs) == 0 {
-					run.bound = batch.foldBound(plan.aggSpecs, store.colTypes, gset.keyCols, span != nil)
-				}
 			}
+		}
+		// The visitor handles predicates that cannot be precomputed, a
+		// partial window and the entire spill suffix in operand order.
+		keep := func(n *pnode, i, s int) (bool, error) {
+			f := plan.aggSpecs[s].filter
+			if f == nil {
+				return true, nil
+			}
+			if err := filterInputs[s].fill(n, i, scratch); err != nil {
+				return false, err
+			}
+			v, err := f.eval(scratch.vals, env, meter)
+			if err != nil {
+				return false, err
+			}
+			if !v.isTrue() {
+				run.skipped++
+				return false, nil
+			}
+			return true, nil
 		}
 		// operand reads aggregate s's operand for record i of n.
 		operand := func(n *pnode, i, s int) (Value, error) {
@@ -699,7 +737,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		// foldOperand folds record i's operand of aggregate s into a.
 		foldOperand := func(a *acc, n *pnode, i, s int) error {
-			if outputs != nil {
+			if plan.aggSpecs[s].filter != nil {
+				if apply, err := keep(n, i, s); !apply {
+					return err
+				}
+			} else if outputs != nil {
 				var pending *int64
 				if run.end != 0 {
 					pending = &run.fold
@@ -731,7 +773,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return err
 			}
 			pending := costs.StorageRowRead*int64(visited) + costs.PageRead*int64(unitPages) +
-				costs.ValueDecompress*int64(unitSlabs) + costs.AggregateAccumulate*int64(nsurv)*int64(len(plan.aggSpecs))
+				costs.ValueDecompress*int64(unitSlabs) + accumulation()
 			if meter.pendingTrips(pending) {
 				meter.Charge(pending)
 				return meter.Guard()
@@ -841,10 +883,14 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		var counts []int
 		var lengthTests []lengthTest
-		if !grouped && !spillable && plan.filter == nil {
-			counts = countColumns(plan.aggSpecs, store.colTypes)
-		} else if !grouped && spillable {
-			lengthTests = span.lengthCounts(plan.aggSpecs, unitCols)
+		// These specialized reductions require one selection for all
+		// outputs. Independent inputs use the window bound below.
+		if filterInputs == nil && !grouped {
+			if !spillable && plan.filter == nil {
+				counts = countColumns(plan.aggSpecs, store.colTypes)
+			} else if spillable {
+				lengthTests = span.lengthCounts(plan.aggSpecs, unitCols)
+			}
 		}
 		coverage := db.paths.newLeafCoverage()
 		path := "aggregate/packed"
@@ -909,7 +955,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				return last - first, nil
 			}
-		} else if col, calls := packedCardinality(lengths, plan.aggSpecs); calls > 0 && plan.filter == nil {
+		} else if col, calls := packedCardinality(lengths, plan.aggSpecs); calls > 0 && plan.filter == nil && filterInputs == nil {
 			leaf = func(n *pnode, first, last int) (int, error) {
 				if n.packed == nil {
 					return 0, nil
@@ -940,7 +986,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				return last - first, nil
 			}
-		} else if packed {
+		} else if packed && filterInputs == nil {
 			stageTotals := bounded && charge.active() && meter.cancel == nil
 			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, keyCols, stageTotals)
 			// Preserve ordered cancellation checks for exact additions.
@@ -1172,14 +1218,20 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		var selected *typedScan
 		if batch != nil {
 			selected = batch.filter
-			reduce := !grouped && !spillable && run.bound != 0
+			reduce := !grouped && !spillable && filterInputs == nil && len(outputs) > 0
 			for i := range outputs {
 				reduce = reduce && outputs[i].direct != nil
 			}
 			var window *hostFoldWindow
 			label := "aggregate/typed"
-			if !reduce && !spillable && run.bound != 0 {
-				window = batch.bindWindow(gset.keyCols, store.colTypes, plan.aggSpecs, env)
+			if len(plan.groupExprs) == 0 {
+				if !reduce && !spillable && len(outputs) > 0 {
+					window = batch.bindWindow(gset.keyCols, store.colTypes, plan.aggSpecs, env)
+				}
+				run.bound = batch.foldBound(plan.aggSpecs, store.colTypes, gset.keyCols, span != nil)
+				if run.bound == 0 {
+					reduce, window = false, nil
+				}
 				if window != nil && grouped {
 					label = "group/typed"
 					index.compact = window.group
@@ -1368,6 +1420,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return e
 				}
 				for s := range opRead {
+					if apply, err := keep(n, i, s); !apply {
+						if err != nil {
+							return err
+						}
+						continue
+					}
 					v, e := operand(n, i, s)
 					if e != nil {
 						return e
@@ -1438,7 +1496,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			if e, ok := werr.(*EngineError); ok && e.Code() == "57014" {
 				// Bulk accrual must not erase work already done by a canceled scan.
 				meter.Charge(costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(visited))
-				meter.Charge(costs.AggregateAccumulate * int64(nsurv) * int64(len(plan.aggSpecs)))
+				meter.Charge(accumulation())
 			} else if filterFailed && meter.canBatchCosts() && !exprOps {
 				// A filter error leaves what the row path would have accrued at the same error (cost.md
 				// §6.2). The row path scans the whole bound, then filters, then folds: so the whole scan
@@ -1455,7 +1513,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 
 	// Charge the identical cost totals: the scan block (page_read × (nodes + chain pages) — the same
 	// node visits; value_decompress × slabs; storage_row_read × rowCount) and aggregate_accumulate once
-	// per (survivor × spec), in bulk (charge order is invisible: the caller accepts the lane's result
+	// per selected aggregate input, in bulk (charge order is invisible: the caller accepts the lane's result
 	// only where the totals decide — cost.md §6.1). Filter work was settled inside the scan,
 	// either by the predicate itself or together with the callback run.
 	scanCost := costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount)
@@ -1467,7 +1525,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			db.explainActual.recordMeter("Filter", meter.Accrued-foldLive)
 		}
 	}
-	meter.Charge(costs.AggregateAccumulate * int64(nsurv) * int64(len(plan.aggSpecs)))
+	meter.Charge(accumulation())
 
 	if spilled != nil {
 		out, e := db.laneGroupFinish(spilled, plan.aggSpecs, own, meter)
@@ -2308,12 +2366,21 @@ func hasExpressionOperand(plan *selectPlan) bool {
 	return false
 }
 
+func hasAggregateFilter(specs []aggSpec) bool {
+	for i := range specs {
+		if specs[i].filter != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // laneEvaluatesExpressions reports whether a lane run for plan evaluates an expression per survivor
 // — an aggregate's expression operand or an expression grouping key. Such a run interleaves that
 // evaluation with the filter where the row path filters every row first, so it is always an attempt
 // the row path replaces on any error (cost.md §6.1).
 func laneEvaluatesExpressions(plan *selectPlan) bool {
-	return hasExpressionOperand(plan) || len(plan.groupExprs) != 0
+	return hasExpressionOperand(plan) || len(plan.groupExprs) != 0 || hasAggregateFilter(plan.aggSpecs)
 }
 
 // laneDiscardSafe reports whether every expression the aggregate lane evaluates for plan — its WHERE,

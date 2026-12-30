@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Independently compute nullable pair groups and checked arithmetic.
-# A true aggregate FILTER forces the ordinary fold. Shifting an integer
+# The row constructor forces the ordinary fold. Shifting an integer
 # component by 4096 stresses collisions in the bounded ordinal hints.
 def gen_group_batch(seed)
   rng = Random.new(seed)
@@ -9,7 +9,7 @@ def gen_group_batch(seed)
            query.aggregates query.aggregate_filter query.group_by query.order_by query.order_by_keys
            query.where_eq query.comparison_order expr.arithmetic types.i32 types.i64 types.decimal
            resource.cost_limit resource.cost_metering null.three_valued]
-  out = header(seed, req, "batched integer pair grouping and exact expressions")
+  out = header(seed, req | ROW_FOLD_REQ, "batched integer pair grouping and exact expressions")
   stmt(out, "CREATE TABLE sample (id i32 PRIMARY KEY, a i64,b i64,v i64,w i64,z i64)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   rows = Array.new(1100) do |i|
@@ -33,7 +33,7 @@ def gen_group_batch(seed)
         values = members.filter_map { |row| eval.call(*row.last(3)) }
         [*key, members.size, values.empty? ? nil : values.sum].map(&str) + [tlp_avg(values.sum, values.size)]
       end
-      ["", " FILTER (WHERE TRUE)"].each do |filter|
+      ["", ROW_FOLD_FILTER].each do |filter|
         out << "# max_cost: 1000000"
         sql = "SELECT a,b,count(*)#{filter},sum(#{operand}),avg(#{operand}) FROM sample#{where} GROUP BY a,b ORDER BY a,b"
         q(out, "IIIDD", sql, expected)

@@ -645,6 +645,12 @@ optimization or a new evaluable query shape, add a NoREC relation for it** (an o
 a rewrite the planner cannot optimize), in the same change. A passing sweep that silently tests
 only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent caps").
 
+For a row execution reference in direct aggregate scenarios, use
+`FILTER (WHERE ROW(1) IS NOT NULL)` on one aggregate. The condition is
+always true and the row constructor is outside the direct fold's
+[allowlist](cost.md#61-the-columnar-lanes-under-a-ceiling). A plain
+`FILTER (WHERE TRUE)` is eligible for direct execution.
+
 - **Integer grouping.** `leaf_expr_group` pairs a remainder and a quotient
   from the same or different columns, and sums the original nullable
   dividend. Compare direct grouping with an always-true aggregate filter
@@ -774,6 +780,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   results. Compare fixed-width byte keys and decimal keys with differing
   scales against the same integer partition. Check filtered statistics
   and grouped sums and averages against an independent power-of-two fixture.
+  Use the same division under different aggregate selections and compare
+  it with guarded SQL on the row path. Include rejected zero divisors,
+  NULL keys, an unfiltered count and groups with no selected operands.
   Repeat the grouped reductions on an order-preserving relabeling of
   the keys that puts all distinguishing bits above the low 32 bits.
   **grouped_fold** — the bounded-spill aggregate folding its resident group state map in place
@@ -783,8 +792,7 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   database, the sweep also runs this scenario's files in the disk mode, once at the default `work_mem`
   (folded in place throughout) and once at 256 bytes (the map spills mid-fold), and every form must
   return the by-construction rows in all three runs. A fixed decimal pair also checks
-  sums of products, sums and differences against the ordinary row evaluator forced by
-  `FILTER (WHERE TRUE)`.
+  sums of products, sums and differences against the row execution reference.
   **contradiction** — a plan-time-proven
   empty bare-column literal AND-chain reads nothing ([planner.md §3.1](planner.md)) and must agree with
   the unproven `col + 0` spelling (empty rows, a zero ungrouped COUNT), plus satisfiable near-miss

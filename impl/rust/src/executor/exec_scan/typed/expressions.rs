@@ -176,6 +176,17 @@ impl Program {
         {
             return None;
         }
+        Self::compile(specs, types, params, grouped, calls)
+    }
+
+    /// Mixed windows may need a single column in its own selection.
+    pub(super) fn compile(
+        specs: &[AggSpec],
+        types: &[ColType],
+        params: &[Value],
+        grouped: bool,
+        calls: Option<(&HostBatch, &Engine)>,
+    ) -> Option<Self> {
         let mut b = Binder {
             types,
             params,
@@ -223,6 +234,10 @@ impl Program {
             selected: 0,
             bound,
         })
+    }
+
+    pub(super) fn slots(&self) -> usize {
+        self.ops.len()
     }
 
     pub(in crate::executor::exec_scan) fn prepare(

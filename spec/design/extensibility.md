@@ -587,7 +587,9 @@ allocation choice, invisible to rows, cost, and errors.
   rejections can occupy input positions in that window. Only surviving
   rows supply arguments and an empty selection invokes no callback. See
   [layout-classes.md §7.4](layout-classes.md#74-host-lane-kernels).
-  Otherwise start on a surviving row. A later row can still fail `WHERE`.
+  For a filtered operand require its own selection before dispatch.
+  When unavailable, evaluate the call on demand after that filter passes.
+  Otherwise an unfiltered call can start on a surviving row. A later row can still fail `WHERE`.
   A speculative result or error only takes
   effect when evaluation reaches that call. Gather only already available
   arguments, without forcing lazy reads, and retire the window before
@@ -613,7 +615,7 @@ probe or an index-nested-loop seek, each charged as it runs — and combined one
 run of pairs is in hand), the `WHERE` the columnar lane and the streaming sort's input evaluate
 inside the tree walk (on each record as the walk decodes it into a reused scratch record,
 packed-leaf.md §11 A3 — no rows are in hand, so it would need a read-ahead window inside the walk),
-an aggregate operand under `FILTER` (evaluated only on the rows the filter passes) or on the
+an aggregate operand under `FILTER` outside a direct fold with a ready selection or on the
 bounded-spill lane (its input is pushed to the fold row by row from a spool, memory.md §6.6), a
 `MERGE` assignment call that reads the target row (a source row's target rows are found by its probe
 inside the matching loop) or sits in a `NOT MATCHED BY SOURCE` clause, `INSERT … VALUES` (whose

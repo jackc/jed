@@ -6,7 +6,7 @@
 # first, then the dedup). cond is an ordinary boolean expression over the input row: a non-boolean
 # cond is 42804, an aggregate inside it is 42803. FILTER on a scalar function is 42809; on a
 # non-aggregate window function 0A000; on a window aggregate it folds the passing frame rows (§20).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.aggregates, query.group_by, query.having, query.aggregate_distinct, query.aggregate_filter, query.window, query.window_aggregate_filter, types.i32, types.decimal, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.aggregates, query.group_by, query.having, query.aggregate_distinct, query.aggregate_filter, query.window, query.window_aggregate_filter, query.logical_connectives, query.comparison_order, query.order_by, expr.arithmetic, types.i32, types.decimal, null.three_valued, resource.cost_metering, resource.cost_limit
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32)
@@ -94,6 +94,44 @@ SELECT a FROM t GROUP BY a HAVING COUNT(*) FILTER (WHERE b > 10) >= 1 ORDER BY a
 ----
 1
 2
+
+# Only rows 2 and 3 reach the division. Each predicate pays for six
+# comparisons, even though both see exactly the same selection.
+# max_cost: 500
+# cost: 34
+query III nosort
+SELECT count(*), count(b) FILTER (WHERE b > 10),
+       sum(60/(id-4)) FILTER (WHERE b > 10) FROM t
+----
+6
+2
+-90
+
+# Row 4 fails both conditions with UNKNOWN. Group 3 survives with
+# neither sum populated. Repeated operands use independent selections.
+# max_cost: 500
+query IIII nosort
+SELECT a, sum(b) FILTER (WHERE b > 10), sum(b) FILTER (WHERE b = 10),
+       count(*) FILTER (WHERE b > 10 OR b = 10) FROM t GROUP BY a ORDER BY a
+----
+1
+20
+10
+2
+2
+30
+NULL
+1
+3
+NULL
+NULL
+0
+
+# FILTER evaluates AND as a Boolean value. The NULL left side on
+# row 4 still requires the right side to distinguish FALSE from NULL.
+# max_cost: 500
+statement error 22012
+SELECT count(*) FILTER (WHERE b > 0 AND 60/(id-4) > 0) FROM t
 
 # --- error cases ----------------------------------------------------------------------------
 

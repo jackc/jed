@@ -629,8 +629,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Intersect strict argument validity with the selected rows in
     packed windows, including interleaved calls with different NULLs.
     See [layout-classes.md §7.4](spec/design/layout-classes.md#74-host-lane-kernels).
+  - [x] Keep independent [aggregate selections](spec/design/layout-classes.md#74-host-lane-kernels)
+    on a shared direct scan, including mixed typed calls, ordinary sums and counts.
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
-    filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
+    filters evaluated inside tree walks, filtered operands without a ready selection,
+    spilled aggregate operands, remaining
     `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments
     beyond columns, constants and parameters (§4.2.1). _(size: M)_
   - [ ] _follow-on:_ fixed composite, enum and domain slots, and runtime enforcement of `cross_core`.

@@ -7,9 +7,16 @@ import "encoding/binary"
 type hostFoldWindow struct {
 	typedExpressions
 	calls    []hostFoldColumn
-	roots    []*typedExpr // nil for direct grouped operands
+	roots    []*typedExpr // nil for direct grouped operands and COUNT(*)
 	group    *hostWindowGroups
 	floatRun bool // ungrouped, with no ordering dependencies between accumulators
+}
+
+// A filtered operand needs one bitmap. Its decoded inputs and
+// variable cost scratch are common to every expression in the window.
+type aggregateSelection struct {
+	filter   *leafPredicate
+	selected [4]uint64
 }
 
 type hostFoldColumn struct {
@@ -18,7 +25,7 @@ type hostFoldColumn struct {
 }
 
 func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env *evalEnv) *hostFoldWindow {
-	if len(keys) > 1 || len(keys) == 1 && !foldIntegerType(&types[keys[0]]) {
+	if len(specs) > maxTypedSlots || len(keys) > 1 || len(keys) == 1 && !foldIntegerType(&types[keys[0]]) {
 		return nil
 	}
 	for i := range b.slots {
@@ -41,13 +48,47 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 	compact := 0
 	for i := range b.outputs {
 		out := &b.outputs[i]
+		spec := &specs[i]
+		if spec.filter != nil {
+			if b.selections == nil {
+				b.selections = make([]aggregateSelection, len(specs))
+			}
+			// FILTER is a Boolean value, so UNKNOWN on the left
+			// of AND still reaches the right operand.
+			predicate := w.nativePredicate(spec.filter, types, env)
+			if predicate == nil {
+				return nil
+			}
+			b.selections[i].filter = predicate
+			w.floatRun = false
+		}
+		if spec.plan == planCountStar {
+			b.windowOnly, out.fixed, w.floatRun = true, true, false
+			continue
+		}
 		if key != nil && out.direct != nil {
 			compact++
 			continue
 		} else if out.direct != nil {
 			w.roots[i] = w.result(out.direct)
-		} else {
+		} else if out.root != nil {
 			w.roots[i] = w.expression(out.root, types, env)
+		} else {
+			// Store ordinary SQL operands in the same bounded slots,
+			// reusing key and predicate inputs by column ordinal.
+			t, ok := spec.expressionType()
+			if spec.operand.kind == reColumn {
+				t, ok = types[spec.operand.index], true
+			}
+			if !ok || !batchReduction(spec, &t) || !(leafIntegerLayout(&t) || leafFloatType(&t) || leafBool(&t)) {
+				return nil
+			}
+			x := w.bindValue(spec.operand, types, env)
+			if x == nil {
+				return nil
+			}
+			w.roots[i], out.units, out.fixed = x, x.cost, true
+			b.windowOnly = true
 		}
 		if w.roots[i] == nil {
 			return nil
@@ -58,10 +99,24 @@ func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env
 	if compact+len(w.batch.columns) > maxTypedSlots {
 		return nil
 	}
+	if w.branchBound > 0 {
+		w.batch.perRow = new([typedBatchRows]int64)
+	}
+	b.branchBound = w.branchBound
+	if b.selections != nil {
+		// A constant predicate and bare aggregate have no operator
+		// costs. Include the transition bound even in that case.
+		b.branchBound = satAddInt64(b.branchBound, costs.AggregateAccumulate*int64(len(specs)))
+	}
 	if key != nil {
 		// Bind column pointers only after the final scratch slot is added.
 		w.group = &hostWindowGroups{key: &w.batch.columns[key.slot]}
 		w.group.bind(w, b.outputs, specs, env.exec.session.timeZone)
+		for i := range b.selections {
+			if b.selections[i].filter != nil {
+				w.group.ops[i].selected = &b.selections[i].selected
+			}
+		}
 	}
 	return w
 }
@@ -139,6 +194,61 @@ func (s *hostBatchSlot) expandNumeric(c *batchColumn) {
 	}
 }
 
+// Decode once and prepare every independent selection before any
+// callbacks receive their arguments. A failed mask leaves the visitor
+// responsible for evaluating that condition at its ordinary position.
+func (w *hostFoldWindow) prepareInputs(b *hostBatch, l *paxLeaf, first, rows, kept int) bool {
+	w.load(l, first, rows)
+	if b.filter == nil {
+		clear(w.batch.selected[:]) // a short tail may leave entire words unused
+		selectionWords(&w.batch.selected, nil, rows, false)
+	} else {
+		w.batch.selected = b.filter.batch.selected
+	}
+	if w.batch.perRow != nil {
+		clear(w.batch.perRow[:rows])
+	}
+	p := predicateBatch{regions: l.regions, first: first, rows: rows, native: &w.batch, perRow: w.batch.perRow}
+	for i := range b.selections {
+		s := &b.selections[i]
+		if s.filter != nil {
+			s.selected = s.filter.eval(&p, &w.batch.selected, kept).yes
+			if p.failed {
+				return false
+			}
+		}
+	}
+	w.batch.extra += p.charge
+	return true
+}
+
+// Group admission can stop anywhere inside the window. Count just
+// the committed prefix, including selected rows with NULL operands.
+func (w *hostFoldWindow) chargeInputs(b *hostBatch, read, kept int, run *hostFoldRun) {
+	run.fold += w.batch.extra
+	if read < w.batch.rows && w.batch.perRow != nil {
+		for _, units := range w.batch.perRow[read:w.batch.rows] {
+			run.fold -= units
+		}
+	}
+	for i := range b.selections {
+		if b.selections[i].filter == nil {
+			continue
+		}
+		active := b.selections[i].selected
+		if read < w.batch.rows {
+			var prefix [4]uint64
+			selectionWords(&prefix, nil, read, false)
+			for j := range active {
+				active[j] &= prefix[j]
+			}
+		}
+		skipped := int64(kept - selectedCount(&active))
+		run.skipped += skipped
+		run.fold -= skipped * b.outputs[i].units
+	}
+}
+
 // The checked expressions are speculative until every operand succeeds.
 // On failure the visitor owns every prefetched answer and resolves the
 // first error in row and operand order. On spill it owns only the suffix.
@@ -146,7 +256,7 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 	if n.packed == nil || !w.accepts(n.packed.dirs) {
 		return 0, 0, nil
 	}
-	selected, filterCost, ok := b.prepareWindow(n, first, end, env, m, run.bound)
+	selected, filterCost, ok := b.prepareWindow(n, first, end, env, m, run.bound, w)
 	if !ok {
 		return 0, 0, nil
 	}
@@ -155,17 +265,15 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 		run.filter = filterCost
 		return rows, 0, nil
 	}
-	w.load(n.packed.dirs, first, rows)
-	if b.filter == nil {
-		selectionWords(&w.batch.selected, nil, rows, false)
-	} else {
-		w.batch.selected = b.filter.batch.selected
-	}
 	for _, col := range w.calls {
 		col.src.windowResult().expandNumeric(&w.batch.columns[col.dst])
 	}
-	for _, root := range w.roots {
-		if root != nil && root.eval(&w.batch, &w.batch.selected) == nil {
+	for i, root := range w.roots {
+		active := &w.batch.selected
+		if b.selections != nil && b.selections[i].filter != nil {
+			active = &b.selections[i].selected
+		}
+		if root != nil && root.eval(&w.batch, active) == nil {
 			b.detachResults()
 			return 0, 0, nil
 		}
@@ -175,12 +283,16 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 	}
 	if w.group != nil {
 		read, kept, err = w.group.fold(&w.batch, rows, selected, b.filter, filterCost, run)
-		if read < rows && err == nil {
-			b.detachResults()
+		if err == nil {
+			w.chargeInputs(b, read, kept, run)
+			if read < rows {
+				b.detachResults()
+			}
 		}
 		return read, kept, err
 	}
 	if w.floatRun {
+		run.fold += w.batch.extra
 		// All fallible arithmetic is complete. Each independent
 		// accumulator can now fold a column in its own scan order.
 		var mask [32]byte
@@ -212,6 +324,13 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 		kept++
 		for j, root := range w.roots {
 			run.fold += b.outputs[j].units
+			if b.selections != nil && b.selections[j].filter != nil && b.selections[j].selected[i/64]&(1<<(63-i%64)) == 0 {
+				continue
+			}
+			if root == nil {
+				whole[j].count++
+				continue
+			}
 			c := &w.batch.columns[root.slot]
 			if c.missing(i) {
 				continue
@@ -242,5 +361,6 @@ func (w *hostFoldWindow) fold(b *hostBatch, n *pnode, first, end int, whole []*a
 			}
 		}
 	}
+	w.chargeInputs(b, rows, kept, run)
 	return rows, kept, nil
 }

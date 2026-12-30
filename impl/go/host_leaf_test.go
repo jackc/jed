@@ -80,7 +80,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 			return &LaneError{Row: 17, Err: newError(DataException, "prefix")}
 		}
 		for range 2 {
-			slot.prefetch(1, rows, leaf, n, env, &costMeter{}, &costMeter{}, 100, true, nil)
+			slot.prefetch(1, rows, leaf, n, env, &costMeter{}, &costMeter{}, 100, true, hostInputMask{})
 			if slot.err == nil || len(slot.results) != 17 || leaf != nil && slot.cols != nil {
 				t.Fatalf("unexpected prefetch: results=%d err=%v boxed=%t", len(slot.results), slot.err, slot.cols != nil)
 			}
@@ -566,11 +566,11 @@ func TestHostFoldComposedInteger(t *testing.T) {
 func TestHostPackedPositions(t *testing.T) {
 	t.Parallel()
 	const first = 9
-	filter := &typedScan{first: first}
+	filter := hostInputMask{first: first, words: new([4]uint64)}
 	p := &paxLeaf{regions: []paxRegion{{width: 4, elided: true}, {width: 8, bitmap: make([]byte, 34)}}}
 	for i := range typedBatchRows {
 		if i%5 != 2 {
-			filter.batch.selected[i/64] |= 1 << (63 - i%64)
+			filter.words[i/64] |= 1 << (63 - i%64)
 		}
 		if i%7 == 4 {
 			p.regions[1].bitmap[(first+i)/8] |= 0x80 >> ((first + i) % 8)

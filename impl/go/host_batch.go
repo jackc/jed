@@ -44,7 +44,8 @@ type hostBatchSlot struct {
 	// A typed result leaves the prefix in lanes.out. Other
 	// consumers use results. An error belongs to batch row answered.
 	typed    *hostFuncEntry
-	operand  int // aggregate index for an operand's calls
+	operand  int  // aggregate index for an operand's calls
+	filtered bool // only prefetch this operand with a prepared selection
 	answered int
 	results  []Value
 	err      error
@@ -91,9 +92,11 @@ type hostBatch struct {
 	scratch costMeter
 	shared  []*hostPackedColumn
 	// Optional WHERE selection shared by all slots of a direct fold.
-	filter     *typedScan
-	outputs    []hostFoldOutput
-	windowOnly bool // the ordinary evaluator handles a floating tree on a miss
+	filter      *typedScan
+	outputs     []hostFoldOutput
+	windowOnly  bool                 // a missed window needs ordered evaluation
+	selections  []aggregateSelection // FILTER masks indexed by operand
+	branchBound int64                // variable predicate and expression costs per row
 }
 
 // triviallyEvaluable reports whether e is free and cannot raise, so a prefetch may evaluate it
@@ -176,13 +179,19 @@ func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []co
 			slots = collectHostCalls(op, ext, slots)
 			for j := start; j < len(slots); j++ {
 				slots[j].operand = i
+				slots[j].filtered = specs[i].filter != nil
 			}
 		}
 	}
-	if len(slots) == 0 {
+	filtered := types != nil && hasAggregateFilter(specs)
+	if len(slots) == 0 && !filtered {
 		return nil
 	}
 	b := &hostBatch{slots: slots, scratch: costMeter{scalarLimit: defaultScalarBytes}}
+	if filtered {
+		b.outputs = make([]hostFoldOutput, len(specs))
+		b.windowOnly = true
+	}
 	// Bind each operand to its own contiguous calls once the slot array
 	// is stable. A buffered site has no packed inputs to bind.
 	for first < len(slots) {
@@ -220,6 +229,18 @@ func (b *hostBatch) setInput(i int, rows []storedRow, leaf *pnode, end int, env 
 	b.prefetchInput(i, rows, leaf, end, env, meter, false)
 }
 
+// The mask can span several prefix refills. Its positions are
+// relative to first, even when the next call starts mid-window.
+type hostInputMask struct {
+	first int
+	words *[4]uint64
+}
+
+func (m hostInputMask) selectedAt(i int) bool {
+	j := i - m.first
+	return m.words[j/64]&(uint64(1)<<(63-j%64)) != 0
+}
+
 // A whole window can borrow an earlier result until it either completes
 // or gives the remaining rows to the ordinary visitor.
 func (b *hostBatch) prefetchInput(i int, rows []storedRow, leaf *pnode, end int, env *evalEnv, meter *costMeter, borrow bool) {
@@ -229,17 +250,26 @@ func (b *hostBatch) prefetchInput(i int, rows []storedRow, leaf *pnode, end int,
 	for _, c := range b.shared {
 		c.rows = 0
 	}
-	var filter *typedScan
+	var filter hostInputMask
 	if b.filter != nil && b.filter.bound {
-		filter = b.filter
-		end = min(end, filter.first+filter.left)
+		filter = hostInputMask{b.filter.first, &b.filter.batch.selected}
+		end = min(end, b.filter.first+b.filter.left)
 	}
 	for k := range b.slots {
 		slot := &b.slots[k]
 		slot.origin = nil
 		if slot.needsInput(i) {
+			active := filter
+			if slot.filtered {
+				// A record visitor uses already prefetched answers or
+				// evaluates this call on demand after its own FILTER.
+				if !borrow {
+					continue
+				}
+				active = hostInputMask{i, &b.selections[slot.operand].selected}
+			}
 			headroom, metered := meter.headroom()
-			slot.prefetch(i, rows, leaf, end, env, &b.scratch, meter, headroom, metered, filter)
+			slot.prefetch(i, rows, leaf, end, env, &b.scratch, meter, headroom, metered, active)
 			if !borrow && slot.origin != nil && slot.origin != slot {
 				slot.copyPackedResult(slot.origin)
 			}
@@ -352,7 +382,7 @@ func prefetchLeafArg(n *pnode, i, c int) (Value, bool) {
 // prefetch fills this slot's chunk starting at site row start. The kernel runs under a speculative
 // context whose cancellation check reads meter; a call that uses the context otherwise disables the
 // slot (hostBatchSlot.disabled).
-func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, end int, env *evalEnv, scratch, meter *costMeter, headroom int64, metered bool, filter *typedScan) {
+func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, end int, env *evalEnv, scratch, meter *costMeter, headroom int64, metered bool, filter hostInputMask) {
 	call := slot.node
 	hf := call.hostEntry(env.exec.session.env.hosts)
 	strict := call.hostStrict(hf)
@@ -444,7 +474,7 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 
 // gatherValues is the general route for boxed kernels, rows already in
 // hand and any leaf input that could not go directly into typed lanes.
-func (slot *hostBatchSlot) gatherValues(rows []storedRow, leaf *pnode, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter, filter *typedScan) int {
+func (slot *hostBatchSlot) gatherValues(rows []storedRow, leaf *pnode, hf *hostFuncEntry, strict bool, env *evalEnv, scratch *costMeter, filter hostInputMask) int {
 	call, start, n := slot.node, slot.base, len(slot.member)
 	if slot.cols == nil {
 		slot.cols = make([][]Value, len(call.sargs))
@@ -467,7 +497,7 @@ rows:
 			row = rows[start+k]
 		}
 		slot.member[k] = -1
-		if filter != nil && !filter.selectedAt(start+k) {
+		if filter.words != nil && !filter.selectedAt(start+k) {
 			continue
 		}
 		for j, a := range call.sargs {

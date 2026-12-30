@@ -28,7 +28,14 @@ import {
   synchronousEvalEnv,
 } from "./eval.ts";
 import { kregOf } from "./engine_kernel.ts";
-import { INTEGER_BATCH, integerColumn, integerPredicate, integerTest } from "./integer_pipeline.ts";
+import {
+  INTEGER_BATCH,
+  integerColumn,
+  integerComparison,
+  integerConstant,
+  integerTest,
+  NULL_INTEGER,
+} from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
 import { flipCompare } from "./operator_facts.ts";
 import {
@@ -205,6 +212,19 @@ export function bindFoldSelection(
   types: ColType[],
   params: Value[],
 ): FoldSelection | null {
+  if (expr.kind === "constBool" || expr.kind === "constNull") {
+    const bit = Number(expr.kind === "constBool" && expr.value);
+    return {
+      first: 0,
+      keep: new Uint8Array(INTEGER_BATCH),
+      cost: 0n,
+      select(_p, first, end) {
+        this.first = first;
+        this.keep.fill(bit, 0, end - first);
+        return true;
+      },
+    };
+  }
   if (expr.kind === "column") {
     const c = expr.index;
     const t = types[c];
@@ -230,31 +250,119 @@ export function bindFoldSelection(
     if (arg?.kind !== "int") return null;
     expr = { ...expr, rhs: { kind: "constInt", value: arg.int } };
   }
-  const cmp = integerPredicate(expr);
-  if (!cmp || !integerColumn(types[cmp.lhs.index])) return null;
-  const c = cmp.lhs.index;
+  const cmp = integerComparison(expr);
+  if (!cmp) return null;
+  let lhs = cmp.lhs;
+  let cost = cmp.cost;
+  let test = cmp.test;
+  // Remainder by a positive constant cannot trap or enlarge its input.
+  // Wide values still decline to ordered expression evaluation below.
+  if (lhs.kind === "arith" && lhs.op === "mod" && isInteger(lhs.result) && !kregOf(lhs)) {
+    const d = integerConstant(lhs.rhs);
+    if (d === null || d <= 0) return null;
+    lhs = lhs.lhs;
+    cost += operatorCost("mod");
+    test = (x) => x !== NULL_INTEGER && cmp.test(x % d);
+  }
+  if (lhs.kind !== "column" || !integerColumn(types[lhs.index])) return null;
+  const c = lhs.index;
   return {
     first: 0,
     keep: new Uint8Array(INTEGER_BATCH),
     column: c,
-    cost: cmp.cost,
+    cost,
     select(p, first, end, meter) {
       this.first = first;
       const keys = this.keys;
       if (keys) {
         if (!decodeWindow(p, c, first, end, keys, meter)) return false;
-        for (let j = 0; j < end - first; j++) this.keep[j] = Number(cmp.test(keys[j]!));
+        for (let j = 0; j < end - first; j++) this.keep[j] = Number(test(keys[j]!));
         return true;
       }
       const read = p.bindNumSlot(c);
       for (let i = first; i < end; i++) {
         const x = read ? read(i) : p.numSlot(i, c);
         if (Number.isNaN(x)) return false;
-        this.keep[i - first] = Number(cmp.test(x));
+        this.keep[i - first] = Number(test(x));
       }
       return true;
     },
   };
+}
+
+// FILTER is a Boolean value expression. Its AND must evaluate the right
+// side after a NULL left side, unlike a WHERE qualifier. Precompute only
+// fixed, non-throwing tests. An unbound condition uses the value evaluator.
+export class AggregateFilters {
+  readonly masks: (FoldSelection | null | undefined)[];
+  private readonly columns: number[][];
+  readonly cost: bigint;
+  // Start of a complete set of masks. An individual bound mask can
+  // also supply its own callback when a sibling needs the evaluator.
+  first = -1;
+  rejected = 0;
+
+  constructor(specs: AggSpec[], types: ColType[], params: Value[]) {
+    this.masks = specs.map((s) =>
+      s.filter ? bindFoldSelection(s.filter, types, params) : undefined,
+    );
+    this.cost = this.masks.reduce((n, mask) => n + (mask?.cost ?? 0n), 0n);
+    this.columns = specs.map((s) => {
+      const cols: number[] = [];
+      if (s.filter) {
+        const reads = new Array<boolean>(types.length).fill(false);
+        collectTouched(s.filter, 0, reads);
+        for (let i = 0; i < reads.length; i++) if (reads[i]) cols.push(i);
+      }
+      return cols;
+    });
+  }
+
+  select(
+    p: PackedLeaf | undefined,
+    first: number,
+    end: number,
+    where: FoldSelection | null,
+    meter: Meter,
+  ) {
+    this.first = first;
+    for (const mask of this.masks) {
+      if (mask === undefined) continue;
+      if (!p || !mask?.select(p, first, end, meter)) {
+        if (mask) mask.first = -1;
+        this.first = -1;
+        continue;
+      }
+      if (where) {
+        for (let i = first; i < end; i++) {
+          if (!where.keep[i - where.first]) mask.keep[i - first] = 0;
+        }
+      }
+    }
+  }
+
+  // The ordinary reader also handles a partial fill or the unconsumed
+  // suffix after a spill. Charge in order, once the group exists.
+  *accepts(
+    s: number,
+    expr: RExpr,
+    n: PNode,
+    i: number,
+    scratch: ScratchRow,
+    env: EvalEnv,
+    m: Meter,
+  ): Steps<boolean> {
+    const mask = this.masks[s];
+    if (mask && mask.first >= 0) {
+      m.chargeGuard(mask.cost);
+      if (mask.keep[i - mask.first]) return true;
+    } else {
+      scratch.fill(n, i, this.columns[s]!);
+      if (isTrue(yield* evalExprSteps(expr, scratch.vals, env, m))) return true;
+    }
+    this.rejected++;
+    return false;
+  }
 }
 
 export function compileLaneFilter(

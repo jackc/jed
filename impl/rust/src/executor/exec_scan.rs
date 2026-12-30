@@ -4025,7 +4025,7 @@ impl Engine {
     }
 
     /// Whether `plan` is a shape [`exec_vectorized_agg`](Engine::exec_vectorized_agg) specializes: a
-    /// single-base-table `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` with no `DISTINCT` / `FILTER` / window (a
+    /// single-base-table `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` with no `DISTINCT` / window (a
     /// `HAVING` and an `ORDER BY` are allowed), over a full or primary-key-bounded scan, that is EITHER
     /// whole-table or grouped by eligible columns and expressions
     /// (memory.md §5.4). The eligibility check charges nothing.
@@ -4102,7 +4102,13 @@ impl Engine {
         if plan.agg_specs.is_empty() {
             return false;
         }
+        // Only direct leaf scans have independent aggregate selections.
+        // In-memory fallback keeps the ordinary row evaluator.
         plan.agg_specs.iter().all(direct_fold_spec)
+            && (plan.agg_specs.iter().all(|s| s.filter.is_none())
+                || self
+                    .store_scoped(rel.db.as_deref(), &rel.table_name)
+                    .is_file_backed())
     }
 
     /// Run a [`vectorized_agg_eligible`](Engine::vectorized_agg_eligible) plan. The aggregate
@@ -4383,7 +4389,11 @@ impl Engine {
         };
 
         let grouped = !gset.key_cols.is_empty();
-        if do_scan && let Some(groups) = pipeline::direct(plan, store, &b, env, meter)? {
+        let filtered = plan.agg_specs.iter().any(|s| s.filter.is_some());
+        if do_scan
+            && !filtered
+            && let Some(groups) = pipeline::direct(plan, store, &b, env, meter)?
+        {
             return Ok(Some(groups));
         }
         if !store.is_file_backed() {
@@ -4424,7 +4434,8 @@ impl Engine {
             .filter
             .get()
             .map(|f| LaneFilter::compile(f, col_types, mask, env));
-        let mut program = if host.is_none()
+        let mut program = if !filtered
+            && host.is_none()
             && !spillable
             && plan.group_exprs.is_empty()
             && gset.key_cols.len() <= 1
@@ -4433,14 +4444,15 @@ impl Engine {
         } else {
             None
         };
-        let mut fold_filter = if host.is_some() || program.is_some() {
+        let mut fold_filter = if filtered || host.is_some() || program.is_some() {
             span.as_ref()
                 .and_then(|f| span_filter::FoldFilter::bind(f, col_types, env.params))
         } else {
             None
         };
-        let mut window = host
+        let charges = host
             .as_ref()
+            .filter(|_| !filtered)
             .and_then(|batch| {
                 host_batch::FoldWindow::bind(
                     batch,
@@ -4455,8 +4467,9 @@ impl Engine {
                 program
                     .as_ref()
                     .map(|p| host_batch::FoldWindow::fixed(p.bound))
-            })
-            .unwrap_or_default();
+            });
+        let integer_bound = charges.is_some();
+        let mut window = charges.unwrap_or_default();
         let filter_units = fold_filter
             .as_ref()
             .map_or(0, span_filter::FoldFilter::cost);
@@ -4526,6 +4539,19 @@ impl Engine {
                 _ => Vec::new(),
             })
             .collect();
+        let filter_cols: Vec<_> = if filtered {
+            plan.agg_specs
+                .iter()
+                .map(|s| {
+                    s.filter
+                        .as_ref()
+                        .map(|f| span_filter::filter_reads(f, col_types, mask))
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let expr_ops = lane_evaluates_expressions(plan);
         // A direct operand can precede another consumer of the same
         // variable column. Resolve into this record's scratch on demand,
@@ -4562,7 +4588,8 @@ impl Engine {
         }
         // Character counts and array cardinality use the generation
         // counter to share a result within each row.
-        let scratch_record = !plan.group_exprs.is_empty()
+        let scratch_record = filtered
+            || !plan.group_exprs.is_empty()
             || !characters.is_empty()
             || operands
                 .iter()
@@ -4582,6 +4609,11 @@ impl Engine {
         let mut packed_rows = 0usize;
         let mut typed_rows = 0usize;
         let mut nsurv = 0usize;
+        // FILTER failures remove a single transition, never a group or scan row.
+        let mut skipped = 0i64;
+        let transitions = |rows: usize, skips: i64| {
+            COSTS.aggregate_accumulate * (rows as i64 * plan.agg_specs.len() as i64 - skips)
+        };
         // What the folds themselves have charged (decimal work, long comparisons), and whether the
         // scan stopped on a filter error — for the exact accounting of a failed statement below.
         let mut fold_live = 0i64;
@@ -4595,31 +4627,27 @@ impl Engine {
 
         let (row_count, pages) = if do_scan {
             let mut visited = 0usize;
-            let lengths_only = if !grouped && spillable {
+            let lengths_only = if !filtered && !grouped && spillable {
                 span.as_ref().and_then(|filter| {
                     span_filter::LengthCount::bind(filter, mask, &plan.agg_specs)
                 })
             } else {
                 None
             };
-            let mut batch = if !grouped && lengths_only.is_none() {
+            let mut batch = if !filtered && !grouped && lengths_only.is_none() {
                 whole::WholeFold::bind(plan, col_types, env.params)
             } else {
                 None
             };
-            let direct = !spillable && window.can_reduce(&whole);
-            let mut floats = if !spillable && !direct {
+            let direct = !filtered && !spillable && window.can_reduce(&whole);
+            let mut floats = if !filtered && !spillable && !direct {
                 host.as_ref().and_then(|batch| {
                     typed::FloatWindow::bind(plan, col_types, &gset.key_cols, batch, self)
                 })
             } else {
                 None
             };
-            let mut integers = if !spillable
-                && !direct
-                && floats.is_none()
-                && (program.is_some() || arithmetic.is_some())
-            {
+            let mut integers = if integer_bound && !spillable && !direct && floats.is_none() {
                 typed::IntegerWindow::bind(
                     plan,
                     &gset.key_cols,
@@ -4646,6 +4674,21 @@ impl Engine {
             } else {
                 None
             };
+            // The single-kind kernels need one survivor list shared by
+            // the entire fold. Mixed or independently filtered numeric
+            // operands instead bind a selection and reader per consumer.
+            let mut mixed = if !spillable
+                && (filtered
+                    || (host.is_some()
+                        && !direct
+                        && floats.is_none()
+                        && plan.agg_specs.len() > 1
+                        && integers.is_none()))
+            {
+                typed::MixedWindow::bind(plan, col_types, host.as_ref(), env)
+            } else {
+                None
+            };
             let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if window.pending.is_some()
@@ -4658,7 +4701,7 @@ impl Engine {
                     let pending = COSTS.storage_row_read * visited as i64
                         + COSTS.page_read * units.pages as i64
                         + COSTS.value_decompress * units.decompress as i64
-                        + COSTS.aggregate_accumulate * nsurv as i64 * plan.agg_specs.len() as i64;
+                        + transitions(nsurv, skipped);
                     if meter.pending_trips(pending) {
                         meter.charge(pending);
                         meter.guard()?;
@@ -4709,22 +4752,38 @@ impl Engine {
                 }
                 let keep = selection_base.map(|first| &selected[i - first..stop - first]);
                 if visited >= retry_at
-                    && (direct || integers.is_some() || floats.is_some())
+                    && (direct || integers.is_some() || floats.is_some() || mixed.is_some())
                     && node.packed.is_some()
                     && table.as_ref().is_none_or(|t| t.spilled.is_none())
                     && (span.is_none() || keep.is_some())
-                    && floats.as_ref().map_or(&window, |f| &f.charges).admits(
-                        stop - i,
-                        filter_units,
-                        meter,
-                    )
+                    && mixed
+                        .as_ref()
+                        .map(|m| &m.charges)
+                        .or_else(|| floats.as_ref().map(|f| &f.charges))
+                        .unwrap_or(&window)
+                        .admits(stop - i, filter_units, meter)
                 {
                     let n = stop - i;
                     let kept = keep.map_or(n, |bits| bits.iter().filter(|&&b| b).count());
                     let work = if kept == 0 {
                         Some(0)
                     } else {
-                        let ready = if let Some(batch) = &host {
+                        let ready = if let Some(fold) = &mut mixed {
+                            let covered = host.as_ref().is_none_or(|batch| {
+                                batch.set_leaf_row(visited, node, i..stop, keep, env, meter, false);
+                                batch.covers_window(visited, n)
+                            });
+                            covered
+                                && fold.prepare(
+                                    node,
+                                    i..stop,
+                                    visited,
+                                    keep,
+                                    host.as_ref(),
+                                    env,
+                                    meter,
+                                )
+                        } else if let Some(batch) = &host {
                             batch.set_leaf_row(
                                 visited,
                                 node,
@@ -4753,7 +4812,17 @@ impl Engine {
                             window.reduce(&mut whole, kept, meter)?
                         } else {
                             let mut p = typed::Progress::default();
-                            let result = if let Some(fold) = &mut floats {
+                            let result = if let Some(fold) = &mut mixed {
+                                fold.fold(
+                                    node,
+                                    i..stop,
+                                    keep,
+                                    table.as_mut(),
+                                    &mut whole,
+                                    meter,
+                                    &mut p,
+                                )
+                            } else if let Some(fold) = &mut floats {
                                 fold.fold(
                                     node,
                                     i..stop,
@@ -4803,6 +4872,7 @@ impl Engine {
                             typed_rows += p.read;
                             visited += p.read;
                             nsurv += p.kept;
+                            skipped += p.skipped;
                             result?;
                             meter.poll()?;
                             return Ok(p.read);
@@ -4869,6 +4939,9 @@ impl Engine {
                     }
                 }
                 let mut direct = |si: usize, acc: &mut Acc, meter: &mut Meter| -> Result<bool> {
+                    if filtered && plan.agg_specs[si].filter.is_some() {
+                        return Ok(false);
+                    }
                     let Some(batch) = &host else {
                         return Ok(false);
                     };
@@ -4885,12 +4958,23 @@ impl Engine {
                     }
                     Ok(handled)
                 };
-                // Aggregate `si`'s operand for this record.
-                let mut operand = |read: OperandRead,
+                // A dynamic FILTER is a Boolean value. NULL AND rhs can
+                // still evaluate rhs here, unlike a WHERE conjunction.
+                let mut operand = |si: usize,
+                                   read: OperandRead,
                                    scratch: &mut ScratchRow,
                                    meter: &mut Meter|
-                 -> Result<Value> {
-                    Ok(match read {
+                 -> Result<Option<Value>> {
+                    if filtered && let Some(filter) = &plan.agg_specs[si].filter {
+                        for &(c, body) in &filter_cols[si] {
+                            scratch.fill(node, i, c, body)?;
+                        }
+                        if !filter.eval(&scratch.vals, env, meter)?.is_true() {
+                            skipped += 1;
+                            return Ok(None);
+                        }
+                    }
+                    let value = match read {
                         OperandRead::Cardinality(slot) => {
                             lengths[slot].read(node, i, scratch, meter)?
                         }
@@ -4902,12 +4986,26 @@ impl Engine {
                         }
                         OperandRead::Expr(si) => {
                             let expr = plan.agg_specs[si].operand.as_ref().expect("an operand");
-                            if !host.as_ref().is_some_and(|batch| batch.answered(expr)) {
+                            // Only a filtered expression has its own callback answers.
+                            // All other reads can reuse the scan's environment.
+                            let selected;
+                            let eval = if filtered && plan.agg_specs[si].filter.is_some() {
+                                selected = EvalEnv {
+                                    host_batch: mixed
+                                        .as_ref()
+                                        .and_then(|f| f.batch(si, visited - 1)),
+                                    ..fold_env
+                                };
+                                &selected
+                            } else {
+                                &fold_env
+                            };
+                            if !eval.host_batch.is_some_and(|batch| batch.answered(expr)) {
                                 for &c in &operand_cols[si] {
                                     scratch.fill(node, i, c, plan.body_mask()[c])?;
                                 }
                             }
-                            expr.eval(&scratch.vals, &fold_env, meter)?
+                            expr.eval(&scratch.vals, eval, meter)?
                         }
                         OperandRead::None => Value::Null, // COUNT(*) folds no value
                         OperandRead::Nullness(c) => {
@@ -4923,11 +5021,13 @@ impl Engine {
                             scratch.vals[c].clone()
                         }
                         OperandRead::Variable(c) => node.col_at_resolved(i, c)?,
-                    })
+                    };
+                    Ok(Some(value))
                 };
                 if !grouped {
                     for (si, read) in operands.iter().enumerate() {
-                        if let OperandRead::Reuse(c) = *read
+                        if (!filtered || plan.agg_specs[si].filter.is_none())
+                            && let OperandRead::Reuse(c) = *read
                             && let Acc::MinMax {
                                 cur,
                                 is_min,
@@ -4950,8 +5050,9 @@ impl Engine {
                         if direct(si, &mut whole[si], meter)? {
                             continue;
                         }
-                        let v = operand(*read, &mut scratch, meter)?;
-                        whole[si].fold(v, meter)?;
+                        if let Some(v) = operand(si, *read, &mut scratch, meter)? {
+                            whole[si].fold(v, meter)?;
+                        }
                     }
                     fold_live += meter.accrued + window.pending.unwrap_or_default() - fold_start;
                     return Ok(1);
@@ -4996,7 +5097,7 @@ impl Engine {
                     }
                 }
                 groups.fold(&mut keys, hit, meter, direct, |si, m| {
-                    operand(operands[si], &mut scratch, m)
+                    operand(si, operands[si], &mut scratch, m)
                 })?;
                 fold_live += meter.accrued + window.pending.unwrap_or_default() - fold_start;
                 Ok(1)
@@ -5012,9 +5113,7 @@ impl Engine {
                             + COSTS.value_decompress * units.decompress as i64
                             + COSTS.storage_row_read * visited as i64,
                     );
-                    meter.charge(
-                        COSTS.aggregate_accumulate * nsurv as i64 * plan.agg_specs.len() as i64,
-                    );
+                    meter.charge(transitions(nsurv, skipped));
                 } else if filter_failed && meter.can_batch_costs() && !expr_ops {
                     // A filter error leaves what the row path would have accrued at the same error
                     // (cost.md §6.2). The row path scans the whole bound, then filters, then folds:
@@ -5089,8 +5188,8 @@ impl Engine {
         }
         // Charge the identical cost totals (unmetered lane — charge order is invisible): the scan block
         // (page_read × (nodes + chain pages); value_decompress × slabs; storage_row_read × row_count)
-        // and aggregate_accumulate once per (survivor × spec). The filter's operator_eval was charged
-        // per scanned row inside the walk.
+        // and aggregate_accumulate once per selected transition. WHERE
+        // and aggregate predicates were charged inside the walk.
         let scan = COSTS.page_read * (pages + units.pages) as i64
             + fetch_cost
             + COSTS.value_decompress * units.decompress as i64
@@ -5104,7 +5203,7 @@ impl Engine {
                     .rows(row_count, nsurv);
             }
         }
-        meter.charge(COSTS.aggregate_accumulate * nsurv as i64 * plan.agg_specs.len() as i64);
+        meter.charge(transitions(nsurv, skipped));
 
         if let Some(table) = table {
             return table.finish(meter).map(Some);
@@ -5210,7 +5309,8 @@ impl<'a> GroupTable<'a> {
         hit: Option<usize>,
         meter: &mut Meter,
         mut direct: impl FnMut(usize, &mut Acc, &mut Meter) -> Result<bool>,
-        mut operand: impl FnMut(usize, &mut Meter) -> Result<Value>,
+        // None skips this transition. A selected SQL NULL is Some(Value::Null).
+        mut operand: impl FnMut(usize, &mut Meter) -> Result<Option<Value>>,
     ) -> Result<()> {
         let plan = self.plan;
         let zone = &self.db.session.time_zone;
@@ -5221,7 +5321,9 @@ impl<'a> GroupTable<'a> {
             let refs: Vec<_> = keys.iter().collect();
             let mut state = spill.state(&refs, &plan.agg_specs, zone)?;
             for si in 0..plan.agg_specs.len() {
-                let v = operand(si, meter)?;
+                let Some(v) = operand(si, meter)? else {
+                    continue;
+                };
                 super::blocking_spill::LaneGroupSpill::fold(
                     &mut state,
                     si,
@@ -5243,8 +5345,9 @@ impl<'a> GroupTable<'a> {
             let before = (self.bounded
                 && super::blocking_spill::acc_is_variable(&plan.agg_specs[si]))
             .then(|| super::blocking_spill::acc_variable_bytes(&accs[si]));
-            if !direct(si, &mut accs[si], meter)? {
-                let v = operand(si, meter)?;
+            if !direct(si, &mut accs[si], meter)?
+                && let Some(v) = operand(si, meter)?
+            {
                 accs[si].fold(v, meter)?;
             }
             if let Some(before) = before {

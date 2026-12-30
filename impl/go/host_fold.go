@@ -5,10 +5,11 @@ import "math"
 // Fixed-cost folds can share a single meter update across the common
 // prefetched prefix. The scan still owns its row and page charges.
 type hostFoldRun struct {
-	bound  int64 // maximum units per input row, zero disables this run
-	end    int   // exclusive, zero while inactive
-	filter int64
-	fold   int64
+	bound   int64 // maximum units per input row, zero disables this run
+	end     int   // exclusive, zero while inactive
+	filter  int64
+	fold    int64
+	skipped int64 // cumulative FILTER rejections across all windows
 }
 
 // Every key must be a stored word with no payload charge. Every
@@ -23,9 +24,9 @@ func (b *hostBatch) foldBound(specs []aggSpec, types []colType, keys []int, filt
 			return 0
 		}
 	}
-	var bound int64
+	bound := b.branchBound
 	if b.filter != nil {
-		bound = satAddInt64(b.filter.maxCost, b.filter.branchBound)
+		bound = satAddInt64(bound, satAddInt64(b.filter.maxCost, b.filter.branchBound))
 	}
 	for i := range b.outputs {
 		out := &b.outputs[i]
@@ -85,7 +86,7 @@ func (r *hostFoldRun) settle(m *costMeter, foldLive *int64) {
 // Admit every operand before changing any accumulator. A miss leaves
 // the selection and all prefetched prefixes for the record visitor,
 // which resolves errors in row and expression order.
-func (b *hostBatch) prepareWindow(n *pnode, first, end int, env *evalEnv, m *costMeter, bound int64) (kept int, filterCost int64, ok bool) {
+func (b *hostBatch) prepareWindow(n *pnode, first, end int, env *evalEnv, m *costMeter, bound int64, w *hostFoldWindow) (kept int, filterCost int64, ok bool) {
 	rows := end - first
 	if m.pendingTrips(int64(rows) * bound) {
 		return 0, 0, false
@@ -104,10 +105,17 @@ func (b *hostBatch) prepareWindow(n *pnode, first, end int, env *evalEnv, m *cos
 			return 0, filterCost, true
 		}
 	}
+	if w != nil && !w.prepareInputs(b, n.packed.dirs, first, rows, kept) {
+		return 0, 0, false
+	}
 	b.prefetchInput(first, nil, n, end, env, m, true)
 	for i := range b.slots {
 		s := &b.slots[i]
-		if s.disabled || s.err != nil || s.valid != rows || s.answered != kept && !s.strictNulls(n.packed) {
+		count := kept
+		if s.filtered {
+			count = selectedCount(&b.selections[s.operand].selected)
+		}
+		if s.disabled || s.err != nil || s.valid != rows || s.answered != count && !s.strictNulls(n.packed) {
 			b.detachResults()
 			return 0, 0, false
 		}
@@ -120,7 +128,7 @@ func (b *hostBatch) reduceWindow(n *pnode, first, end int, accs []*acc, env *eva
 	if !narrowSumsFit(int64(end-first), accs) {
 		return 0, false, nil
 	}
-	kept, filterCost, ok := b.prepareWindow(n, first, end, env, m, bound)
+	kept, filterCost, ok := b.prepareWindow(n, first, end, env, m, bound, nil)
 	if !ok || kept == 0 {
 		m.Charge(filterCost)
 		return 0, ok, nil

@@ -853,7 +853,7 @@ impl Engine {
         }
 
         // Vectorized single-table aggregate (batch, the PAX/vectorization program's executor track): a
-        // SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window, either whole-table or grouped by a
+        // SUM/COUNT/MIN/MAX/AVG with no DISTINCT / window, either whole-table or grouped by a
         // single integer column or expression (with any HAVING / ORDER BY), folds columnar /
         // int64-bucketed instead of the row-at-a-time group machinery below. Results and accrued cost
         // are byte-identical either way (the conformance corpus proves both). Ineligible ⇒ this is

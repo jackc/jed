@@ -31,14 +31,15 @@ type hostGroupKey struct {
 // Exactly one vector per output is live. Even calls with the same
 // argument lanes have independent results and transition histories.
 type hostGroupOp struct {
-	input  *batchColumn
-	direct *hostBatchSlot
-	plan   aggPlan
-	prefix int64 // fixed work through this operand on a failed row
-	values denseVector[Value]
-	counts denseVector[int64]
-	totals denseVector[decimalTotal]
-	floats denseVector[floatSumAcc]
+	input    *batchColumn
+	selected *[4]uint64 // this consumer's FILTER mask, or nil for the scan selection
+	direct   *hostBatchSlot
+	plan     aggPlan
+	prefix   int64 // fixed work through this operand on a failed row
+	values   denseVector[Value]
+	counts   denseVector[int64]
+	totals   denseVector[decimalTotal]
+	floats   denseVector[floatSumAcc]
 }
 
 func (g *hostWindowGroups) bind(w *hostFoldWindow, outputs []hostFoldOutput, specs []aggSpec, zone zoneRef) {
@@ -82,7 +83,7 @@ func (g *hostWindowGroups) add(id int) {
 	for i := range g.ops {
 		op := &g.ops[i]
 		switch op.plan {
-		case planCount:
+		case planCount, planCountStar:
 			op.counts = op.counts.grow(id + 1)
 		case planSumDecimal, planAvg:
 			op.totals = op.totals.grow(id + 1)
@@ -105,7 +106,7 @@ func (g *hostWindowGroups) restore(id int) []*acc {
 			op.totals.at(id).restore(a)
 		case planSumFloat32, planAvgFloat32, planSumFloat64, planAvgFloat64:
 			a.floatSum = op.floats.at(id)
-		case planCount:
+		case planCount, planCountStar:
 			a.count = *op.counts.at(id)
 		case planSumInt:
 			v := op.values.at(id)
@@ -124,7 +125,7 @@ func (g *hostWindowGroups) save(id int) {
 		switch op.plan {
 		case planSumDecimal, planAvg:
 			op.totals.at(id).importAcc(a)
-		case planCount:
+		case planCount, planCountStar:
 			*op.counts.at(id) = a.count
 		case planSumInt:
 			if a.seen {
@@ -171,6 +172,9 @@ func (g *hostWindowGroups) fold(b *typedBatch, rows, selected int, filter *typed
 		}
 		g.ids[i] = id
 		for _, op := range g.ordered {
+			if op.selected != nil && op.selected[i/64]&(1<<(63-i%64)) == 0 {
+				continue
+			}
 			var x int64
 			if s := op.direct; s != nil {
 				pos := s.member[i]
@@ -265,7 +269,7 @@ type hostLaneTransitions struct {
 func (l *hostLaneTransitions) bind(op *hostGroupOp) bool {
 	dest := &l.avg
 	switch op.plan {
-	case planCount:
+	case planCount, planCountStar:
 		dest = &l.count
 	case planMin:
 		dest = &l.low
@@ -345,12 +349,18 @@ func (l *hostLaneTransitions) apply(s *hostBatchSlot, ids []int) {
 
 func (op *hostGroupOp) scatter(ids *[typedBatchRows]int, selected *[4]uint64, rows int) {
 	c := op.input
+	if op.selected != nil {
+		selected = op.selected
+	}
 	for j := 0; j < rows; j += 64 {
-		present := selected[j/64] &^ binary.BigEndian.Uint64(c.nulls[j/8:])
+		present := selected[j/64]
+		if c != nil {
+			present &^= binary.BigEndian.Uint64(c.nulls[j/8:])
+		}
 		// A spill can trim the last word of an otherwise full selection.
 		active := bits.Reverse64(present) & (^uint64(0) >> (64 - min(64, rows-j)))
 		switch op.plan {
-		case planCount:
+		case planCount, planCountStar:
 			for ; active != 0; active &= active - 1 {
 				*op.counts.at(ids[j+bits.TrailingZeros64(active)])++
 			}

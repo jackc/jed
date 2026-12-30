@@ -570,7 +570,7 @@ export function vectorizedProjectEligible(plan: SelectPlan): boolean {
 }
 
 // vectorizedSpecEligible reports whether one aggregate is a kernel the vectorized aggregate path
-// folds: a plain (non-DISTINCT, non-FILTER, non-ordered-set, non-hypothetical) COUNT(*) / COUNT(col) /
+// folds: a plain (non-DISTINCT, non-ordered-set, non-hypothetical) COUNT(*) / COUNT(col) /
 // SUM / AVG over an integer, decimal, or float / MIN(col) / MAX(col) whose operand (where it has one)
 // is a bare column reference (memory.md §5.4). The decimal folds — SUM(i64|decimal) → "sumDecimal",
 // AVG over an integer or decimal → "avg" — charge a decimalWork that depends on the running sum
@@ -581,7 +581,7 @@ export function vectorizedProjectEligible(plan: SelectPlan): boolean {
 // fold byte-identical to the scalar path (the scalar grouped path folds through it).
 export function vectorizedSpecEligible(spec: AggSpec): boolean {
   if (spec.distinct === true) return false;
-  if (spec.filter !== undefined && spec.filter !== null) return false;
+  if (spec.filter && !discardSafe(spec.filter)) return false;
   if (spec.order !== undefined && spec.order !== null) return false;
   switch (spec.plan) {
     case "countStar":
@@ -601,9 +601,13 @@ export function vectorizedSpecEligible(spec: AggSpec): boolean {
   }
 }
 
-// Inline producers lack the direct fold's callback prefetch site.
+// Inline producers lack the direct fold's independent selections and callback prefetch site.
 export function inlineSpecEligible(spec: AggSpec): boolean {
-  return vectorizedSpecEligible(spec) && (!spec.operand || !exprCallsHostFunction(spec.operand));
+  return (
+    !spec.filter &&
+    vectorizedSpecEligible(spec) &&
+    (!spec.operand || !exprCallsHostFunction(spec.operand))
+  );
 }
 
 // operandCol is the bare-column ordinal an eligible aggregate reads (its operand `{kind:"column"}`), or

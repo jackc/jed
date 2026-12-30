@@ -180,6 +180,33 @@ mixed_setups = {
   [float_setup.first, "INSERT INTO s SELECT g,g%64,(g-2048)::f32,#{y},#{z} FROM generate_series(1,4096) g"]
 end
 mixed_setups.each_key { |name| lanes[name] = lanes.fetch("float_group_mixed") }
+# Change one part of a grouped sum at a time. Each group survives the
+# id predicate, and the lane fixture has no NULLs in x or y.
+lanes["ratio_single"] = ratios.map { |r| "k,sum(#{r})::i64 FROM s GROUP BY k" }
+lanes["ratio_true"] = ratios.map { |r| "k,(sum(#{r}) FILTER (WHERE TRUE))::i64 FROM s GROUP BY k" }
+lanes["ratio_where"] = ratios.map { |r| "k,sum(#{r})::i64 FROM s WHERE id%3<>0 GROUP BY k" }
+lanes["ratio_filter"] = ratios.map { |r| "k,(sum(#{r}) FILTER (WHERE id%3<>0))::i64 FROM s GROUP BY k" }
+lanes["ratio_counted"] = ratios.map { |r| "k,sum(#{r})::i64,count(#{r}) FROM s GROUP BY k" }
+lanes["ratio_star"] = ratios.map { |r| "k,sum(#{r})::i64,count(*) FROM s GROUP BY k" }
+lanes["ratio_sibling"] = ratios.map { |r| "k,sum(#{r})::i64,sum(v)::i64 FROM s GROUP BY k" }
+# Give the same call different inputs. Include NULL arguments, groups
+# with no accepted calls, and disjoint selections with equal row counts.
+lanes["float_filter_split"] = ratios.map do |r|
+  "k,(sum(#{r}) FILTER (WHERE k<32))::i64,(sum(#{r}) FILTER (WHERE k>=32))::i64 FROM s GROUP BY k"
+end
+lanes["float_filter_overlap"] = ratios.map do |r|
+  "count(*),count(#{r}) FILTER (WHERE k<40),(sum(#{r}) FILTER (WHERE k>=24))::i64 FROM s WHERE k<56"
+end
+lanes["scale_filter"] = products.map do |x|
+  "k,count(*),(sum(#{x}) FILTER (WHERE k<32))::i64,count(#{x}) FILTER (WHERE w>2) FROM s GROUP BY k"
+end
+lanes["scale_empty"] = products.map do |x|
+  "count(*),count(#{x}) FILTER (WHERE k<0),(sum(#{x}) FILTER (WHERE k>=64))::i64 FROM s"
+end
+# Every group is nonempty, including group zero with no positive v.
+lanes["count_filter"] = ["sum(CASE WHEN v>0 THEN 1 ELSE 0 END)", "count(*) FILTER (WHERE v>0)"].map do |x|
+  "k,sum(v)::i64,#{x} FROM s GROUP BY k"
+end
 layout_queries = layouts.transform_values { |keys| keys.map { |key| "sum(k) FROM s GROUP BY #{key}" } }
 groups = families.merge(callbacks).merge(layout_queries).merge(lanes)
 cases = groups.flat_map do |family, variants|
@@ -189,7 +216,7 @@ cases = groups.flat_map do |family, variants|
     strided_setup
   elsif family.start_with?("float_")
     mixed_setups.fetch(family, float_setup)
-  elsif lanes.key?(family)
+  elsif lanes.key?(family) && family != "count_filter"
     lane_setup
   else
     setup
@@ -230,6 +257,7 @@ BenchRun.lock do
     [driver.lang, BenchPaths.verify(file, "plan_paths", profiles)]
   end
   report = [%w[case core us estimate cost paths sql]]
+  checksums = {}
   groups.each do |family, variants|
     control = "kernel_#{family}_0"
     expected = profiles.fetch(control).map { |node| node[1..3] } # estimated rows, estimate, actual
@@ -261,7 +289,7 @@ BenchRun.lock do
         if paired_operand
           # SQL can also reduce the expression directly on packed data.
           allowed = ["#{kind}/typed"]
-          allowed << "#{kind}/packed" if i.zero?
+          allowed << "#{kind}/packed" if i.zero? || family == "count_filter"
           folds = events.select { |event| event.first.start_with?("#{kind}/") }
           unless folds.all? { |event| allowed.include?(event.first) && event[3] == 0 } &&
                  folds.sum { |event| event[2] } == 4096
@@ -279,6 +307,10 @@ BenchRun.lock do
         report << [name, r["lang"], format("%.2f", r["ns_per_op"] / 1000.0), profile.first[2], cost, labels.join(" "), sql]
       end
     end
+    checksums[family] = checksum
+  end
+  [%w[ratio_single ratio_true], %w[ratio_where ratio_filter], %w[ratio_counted ratio_star]].each do |a, b|
+    abort "#{a} and #{b} answer mismatch" unless checksums.fetch(a) == checksums.fetch(b)
   end
   lines = report.map { |row| row.join("\t") }
   BenchRun.write("#{dir}/report.tsv", lines.join("\n") + "\n")

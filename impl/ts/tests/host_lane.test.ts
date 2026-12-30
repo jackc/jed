@@ -910,6 +910,20 @@ test("floating folds consume ordered compact lanes without boxing extrema or com
       }
       assert.equal(take.mock.calls.length, 0, sql);
     }
+    // A checked SQL sibling and an unfiltered COUNT(*) share the
+    // filtered callback's lookup even when their input sets differ.
+    const mixed = (operand: string) =>
+      `SELECT k,sum(x::f64/y),count(*),sum(${operand}) FILTER (WHERE id%3<>0) FROM t WHERE k<3 GROUP BY k ORDER BY k`;
+    evaluations = 0;
+    const withLane = s.query(mixed("host_ratio(x,y)"), []);
+    const got = [...withLane];
+    withLane.close();
+    assert.deepEqual(got, rowsOf(s, mixed("x::f64/y")));
+    const selected = (g: number) => g % 5 < 3 && g % 3 !== 0 && g % 7 !== 0;
+    // The last three explicit inputs have keys 1, 2 and 3.
+    const picked = Array.from({ length: 513 }, (_, i) => i + 1).filter(selected);
+    assert.equal(evaluations, picked.length + 2);
+    assert.equal(withLane.stats.paths.find((p) => p.path === "group/typed")?.rows, 516n);
     // COUNT checks the entire eager tree even when a strict call has
     // no result to submit on the left.
     s.execute("CREATE TABLE trap(id i64 PRIMARY KEY, x f32, y f64)");
@@ -1025,7 +1039,30 @@ test("ordered reductions keep compact positions across groups and spill handover
       return { values, cost: rows.cost };
     };
     const floating = observeFloats(20n);
+    // The same immutable call receives two disjoint sets of five
+    // arguments. Group zero must survive even though both skip it.
+    const observeFiltered = (typedRows: bigint) => {
+      calls.length = 0;
+      const rows = s.query(
+        "SELECT k,count(*),sum(float_id(x)) FILTER (WHERE k=1)," +
+          "sum(float_id(x)) FILTER (WHERE k=2),count(float_id(x)) FILTER (WHERE FALSE) " +
+          "FROM f WHERE keep GROUP BY k ORDER BY k",
+        [],
+      );
+      const values = [...rows].map((r) => r.map(show));
+      rows.close();
+      assert.deepEqual(calls, [5, 5]);
+      assert.deepEqual(values, [
+        ["0", "5", "NULL", "NULL", "0"],
+        ["1", "5", "50", "NULL", "0"],
+        ["2", "5", "NULL", "49", "0"],
+      ]);
+      assert.equal(rows.stats.paths.find((p) => p.path === "group/typed")?.rows, typedRows);
+      return rows.cost;
+    };
+    const filtered = observeFiltered(20n);
     s.setWorkMem(1);
+    assert.equal(observeFiltered(1n), filtered);
     assert.deepEqual(observeFloats(1n), floating);
     assert.deepEqual(observe(), resident);
     assert.ok(take.mock.calls.length > 0);

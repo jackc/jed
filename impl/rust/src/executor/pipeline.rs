@@ -422,8 +422,8 @@ impl Pipeline {
                     |i, m| {
                         m.charge(COSTS.aggregate_accumulate);
                         match &plan.agg_specs[i].operand {
-                            None => Ok(Value::Null),
-                            Some(expr) => expr.eval(&self.input, env, m),
+                            None => Ok(Some(Value::Null)),
+                            Some(expr) => expr.eval(&self.input, env, m).map(Some),
                         }
                     },
                 )?;
@@ -672,7 +672,7 @@ impl IntegerPredicate {
     }
 }
 
-struct IntegerProjection {
+pub(super) struct IntegerProjection {
     left: IntegerInput,
     arithmetic: Option<(ArithOp, IntegerInput, ScalarType)>,
 }
@@ -696,7 +696,7 @@ impl IntegerProjection {
         }
     }
 
-    fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+    pub(super) fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
         let (left, arithmetic) = match Self::operation(expr) {
             Some((lhs, op, rhs, result)) => {
                 (lhs, Some((op, IntegerInput::bind(rhs, types)?, result)))
@@ -709,13 +709,17 @@ impl IntegerProjection {
         })
     }
 
-    fn cost(&self) -> i64 {
+    pub(super) fn cost(&self) -> i64 {
         self.arithmetic
             .map_or(0, |(op, ..)| operator_cost(op.op_name()))
     }
 
     // SQL NULL is a value. An error asks the ordered evaluator to report the trap.
-    fn read(&self, node: &crate::pmap::Node, i: usize) -> std::result::Result<Option<i64>, ()> {
+    pub(super) fn read(
+        &self,
+        node: &crate::pmap::Node,
+        i: usize,
+    ) -> std::result::Result<Option<i64>, ()> {
         self.eval(|input| input.read(node, i))
     }
 

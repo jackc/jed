@@ -1,6 +1,6 @@
 # Jed's layouts extension supplies observable batch, lane and context
 # behavior. These registrations have no PostgreSQL counterpart.
-# requires: host.types, host.engine_kernels, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
+# requires: host.types, host.engine_kernels, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.aggregate_filter, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
 # load-extension: layouts
 
 statement ok
@@ -92,6 +92,20 @@ query I nosort
 SELECT count(lane_scale(v,k)) FROM debits WHERE k<3
 ----
 384
+
+# An aggregate selection reaches the same strict NULL and the same
+# two checkpoints. A rejected row pays only for the scan and filter.
+# max_cost: 20000
+# cost: 1798
+query I nosort
+SELECT count(lane_scale(v,k)) FILTER (WHERE k<3) FROM debits
+----
+384
+
+# Even an empty selection must check both scan and predicate work.
+# max_cost: 300
+statement error 54P01
+SELECT count(lane_scale(v,k)) FILTER (WHERE k<0) FROM debits
 
 # A second argument pair has no strict NULL. The four lanes keep
 # their own lengths and consume the same selection.
@@ -596,6 +610,47 @@ SELECT count(*),count(lane_scale(v,k)),sum(lane_scale(v,k)),sum(lane_ratio(x,d))
 -512
 640
 
+# Excluded inputs would overflow the integer call or divide by zero.
+# Every group survives, even when all of its selections are empty.
+# max_cost: 80000
+# max_query_memory_bytes: 1048576
+query BIITR nosort
+SELECT keep,count(*),count(lane_scale(v,k)) FILTER (WHERE k<3),
+       sum(lane_scale(v,k)) FILTER (WHERE keep),
+       sum(lane_ratio(x,d)) FILTER (WHERE d>0)
+FROM picked GROUP BY keep ORDER BY keep
+----
+false
+512
+0
+NULL
+NULL
+true
+384
+256
+-1152921504606847104
+1344
+NULL
+128
+0
+NULL
+NULL
+
+# Two selections of equal size have disjoint positions. A third
+# overlaps both. A non-strict callback still receives selected NULLs.
+# max_cost: 80000
+query RRRI nosort
+SELECT sum(lane_ratio(x,d)) FILTER (WHERE k=0),
+       sum(lane_ratio(x,d)) FILTER (WHERE k=1),
+       sum(lane_ratio(x,d)) FILTER (WHERE k<2),
+       count(ord_or_zero(o)) FILTER (WHERE k<3)
+FROM picked WHERE keep
+----
+384
+192
+576
+384
+
 # A non-strict call keeps its NULLs even when interleaved with strict
 # operands. Two of each three selected rows supply a NULL to ord_or_zero.
 # max_cost: 80000
@@ -776,6 +831,18 @@ SELECT k,count(lane_scale(w,1)/(2-k)),sum(lane_scale(w,k)+1) FROM branches GROUP
 # max_cost: 500
 statement error 22003 lane_scale out of range
 SELECT count(lane_scale(w,k)+lane_scale(w,1)/(2-k)) FROM branches
+
+# Only the second aggregate reaches its failing operand on row 2.
+# Changing the first filter exposes the earlier overflow.
+# max_cost: 500
+statement error 22012 division by zero
+SELECT count(lane_scale(w,k)) FILTER (WHERE k<2),
+       sum(lane_scale(w,1)/(2-k)) FILTER (WHERE k=2) FROM branches
+
+# max_cost: 500
+statement error 22003 lane_scale out of range
+SELECT count(lane_scale(w,k)) FILTER (WHERE k<=2),
+       sum(lane_scale(w,1)/(2-k)) FILTER (WHERE k=2) FROM branches
 
 # The intermediate type controls overflow even if the final result
 # would fit. The host arithmetic kernel reports its declared type.

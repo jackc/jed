@@ -438,10 +438,15 @@ impl<'a> Input<'a> {
 impl HostBatch {
     pub(crate) fn for_fold(plan: &SelectPlan, env: &EvalEnv) -> Option<Self> {
         let registry = env.exec.host_registry();
+        // A filtered operand owns a separate selection and batch. Its
+        // slots cannot borrow arguments or answers from another mask.
         let mut batch = Self::for_expr_iter(
-            plan.group_exprs
-                .iter()
-                .chain(plan.agg_specs.iter().filter_map(|s| s.operand.as_ref())),
+            plan.group_exprs.iter().chain(
+                plan.agg_specs
+                    .iter()
+                    .filter(|s| s.filter.is_none())
+                    .filter_map(|s| s.operand.as_ref()),
+            ),
             registry,
         )?;
         if batch.slots.len() > 1 {
@@ -1719,6 +1724,47 @@ fn packed_float_results_are_shared_only_after_success() {
     assert_eq!(SUBMITTED.get(), 160 + 120);
     assert!((1..(2 * (160 + 120))).contains(&COMPACT_ROWS.get()));
     assert!(DETACHED.get() > 0);
+    db.set_work_mem(budget).unwrap();
+    // Equal-sized masks for the same call cover different source
+    // positions. No rejected argument may be submitted, even if a group
+    // spills halfway through an already prefetched leaf.
+    let sql = "SELECT k,count(*),sum(wide(a)) FILTER (WHERE k=0),
+                      sum(wide(a)) FILTER (WHERE k=1),count(wide(a)) FILTER (WHERE k>=3)
+               FROM t WHERE k<3 GROUP BY k ORDER BY k";
+    let mut previous = None;
+    for memory in [budget, crate::Limit::At(64)] {
+        db.set_work_mem(memory).unwrap();
+        SUBMITTED.set(0);
+        PACKED_ROWS.set(0);
+        let mut q = db.query(sql, &[]).unwrap();
+        let rows = q.by_ref().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(SUBMITTED.get(), 160);
+        if memory == budget {
+            assert_eq!(PACKED_ROWS.get(), 160);
+        } else {
+            assert!(PACKED_ROWS.get() > 0);
+        }
+        for k in 0..3 {
+            let sum = (1..=600).filter(|&i| i % 5 == k && i % 3 != 0).sum::<i64>();
+            let total = Value::Float64(sum as f64);
+            assert_eq!(
+                rows[k as usize],
+                vec![
+                    Value::Int(k),
+                    Value::Int(120),
+                    if k == 0 { total.clone() } else { Value::Null },
+                    if k == 1 { total } else { Value::Null },
+                    Value::Int(0)
+                ]
+            );
+        }
+        let result = (rows, q.stats().actual_cost);
+        if let Some(resident) = &previous {
+            assert_eq!(resident, &result);
+        } else {
+            previous = Some(result);
+        }
+    }
     db.set_work_mem(budget).unwrap();
     // A size-scaled price or prepare hook excludes sharing. A context
     // charge abandons both speculative calls and runs both scalarly.

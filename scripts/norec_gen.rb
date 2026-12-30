@@ -388,7 +388,7 @@
 #   lane_key_having — the columnar aggregate lane over an integer grouping expression and a HAVING
 #              (memory.md §5.4): `GROUP BY a / d`, `a % m`, `a - v * 2` with a WHERE, a bare key with
 #              HAVING, and HAVING over the key with LIMIT/OFFSET, against the same query with a no-op
-#              `FILTER (WHERE TRUE)` that keeps the row path; and a key overflow beside a later filter
+#              row-constructor FILTER that keeps the row path; and a key overflow beside a later filter
 #              error, where both must report the filter's. Rows known by construction.
 #   grouped_fold — the bounded-spill aggregate folding its resident group state map in place
 #              (memory.md §6.6.2): multi-key GROUP BY queries (which the columnar lane never takes)
@@ -4595,9 +4595,15 @@ def gen_varwidth_span(seed)
   out.join("\n") + "\n"
 end
 
+# Ordinary FILTERs can run in a direct aggregate. A composite row
+# constructor stays outside the discard-safe allowlist (cost.md §6.1),
+# so this true predicate still forces the reference through row execution.
+ROW_FOLD_FILTER = " FILTER (WHERE ROW(1) IS NOT NULL)"
+ROW_FOLD_REQ = %w[query.aggregate_filter query.is_null types.composite].freeze
+
 # --- scenario: the columnar aggregate lane's expression keys and HAVING (vs the row path) -----
 # An integer grouping expression (`GROUP BY a / d`) and a HAVING take the columnar aggregate lane
-# (memory.md §5.4); a no-op `FILTER (WHERE TRUE)` on one aggregate keeps the row path. Both must give
+# (memory.md §5.4); a no-op row-constructor FILTER on one aggregate keeps the row path. Both must give
 # the by-construction groups: NULL keys one group, PostgreSQL's truncating `/` and dividend-signed
 # `%`, HAVING over the key and the aggregates, ORDER BY / LIMIT / OFFSET over the kept groups, and a
 # key that overflows beside a later filter error (the row path filters every row first, cost.md §6.1).
@@ -4631,7 +4637,7 @@ def gen_grouped_fold(seed)
   sum = ->(vs) { (c = vs.compact).empty? ? nil : c.sum }
   # ASC, NULLS LAST on each key in turn (PostgreSQL's default), the keys' text ordering plain ASCII.
   sort_key = ->(k) { k.map { |x| x.nil? ? [1, 0] : [0, x] } }
-  out = header(seed, GROUPED_FOLD_REQ, "grouped fold in place vs correlated-subquery reference forms")
+  out = header(seed, GROUPED_FOLD_REQ | ROW_FOLD_REQ, "grouped fold in place vs correlated-subquery reference forms")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b text, v i32, d decimal)")
   rows.each_slice(25) do |chunk|
     values = chunk.map do |id, a, b, v, d|
@@ -4702,7 +4708,7 @@ def gen_grouped_fold(seed)
     [cents.call(d), buckets[d].size.to_s, buckets[d].map(&:first).sum.to_s]
   end
   q(out, "DII", "SELECT w,count(*),sum(id) FROM amounts GROUP BY w ORDER BY w", grouped)
-  q(out, "DII", "SELECT x,count(*) FILTER (WHERE TRUE),sum(id) FROM amounts GROUP BY x ORDER BY x", grouped)
+  q(out, "DII", "SELECT x,count(*)#{ROW_FOLD_FILTER},sum(id) FROM amounts GROUP BY x ORDER BY x", grouped)
   keys = buckets.keys.sort_by { |d| sort_key.call([d]) }.map { |d| cents.call(d) }
   q(out, "D", "WITH c AS MATERIALIZED (SELECT w FROM amounts) SELECT DISTINCT w FROM c ORDER BY w", keys)
   q(out, "D", "SELECT DISTINCT x+0 FROM amounts ORDER BY x+0", keys)
@@ -4716,7 +4722,7 @@ def gen_grouped_fold(seed)
   # The same signed cents enter the fold through 8- and 16-byte slots,
   # owned columns and the generic aggregate FILTER path.
   q(out, "D", "SELECT sum(w) FROM amounts", total)
-  q(out, "D", "SELECT sum(w) FILTER (WHERE TRUE) FROM amounts", total)
+  q(out, "D", "SELECT sum(w)#{ROW_FOLD_FILTER} FROM amounts", total)
   q(out, "DD", "WITH c AS MATERIALIZED (SELECT x,w FROM amounts) SELECT sum(x),sum(w) FROM c", total * 2)
   q(out, "D", "SELECT sum(part) FROM (SELECT sum(x) AS part FROM amounts GROUP BY y) g", total)
   pairs = rows.filter_map { |_, _, _, v, d| [d, v] if d && v }
@@ -4735,7 +4741,7 @@ def gen_grouped_fold(seed)
                 cents.call(pairs.sum { |x, y| x - y * 100 })]
              end
   q(out, "DDD", "SELECT sum(x * y), sum(x + y), sum(x - y) FROM amounts", expected)
-  q(out, "DDD", "SELECT sum(x * y) FILTER (WHERE TRUE), sum(x + y), sum(x - y) FROM amounts", expected)
+  q(out, "DDD", "SELECT sum(x * y)#{ROW_FOLD_FILTER}, sum(x + y), sum(x - y) FROM amounts", expected)
   # Keep products in cents. Reversing the operands and using FILTER
   # avoids the shared arithmetic and selection kernels in the reference.
   products = rows.filter_map { |id, _, _, _, d| d * id if d && d * id > 0 }
@@ -4773,7 +4779,7 @@ def gen_lane_key_having(seed)
     nulls = keys.include?(nil) ? [nil] : []
     desc ? nulls + vals : vals + nulls
   end
-  out = header(seed, LANE_KEY_HAVING_REQ, "columnar aggregate lane expression keys and HAVING (lane vs row path)")
+  out = header(seed, LANE_KEY_HAVING_REQ | ROW_FOLD_REQ, "columnar aggregate lane expression keys and HAVING (lane vs row path)")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, v i32)")
   rows.each_slice(20) do |chunk|
     stmt(out, "INSERT INTO t VALUES #{chunk.map { |id, a, v| "(#{id}, #{str.call(a)}, #{str.call(v)})" }.join(', ')}")
@@ -4781,8 +4787,8 @@ def gen_lane_key_having(seed)
   pair = lambda do |label, types, sql, exp|
     out << "# #{label}"
     q(out, types, sql, exp)
-    out << "# the row path (a FILTER keeps the lane off) — MUST match"
-    q(out, types, sql.sub("count(*)", "count(*) FILTER (WHERE TRUE)"), exp)
+    out << "# the row path (a row constructor keeps the lane off) — MUST match"
+    q(out, types, sql.sub("count(*)", "count(*)#{ROW_FOLD_FILTER}"), exp)
   end
 
   d = rng.rand(2..9)
@@ -4853,7 +4859,7 @@ def gen_lane_key_having(seed)
   big = rows.find { |r| r[1] && r[1].abs >= 2 }
   if big
     k = rng.rand(big[0]..n)
-    ["count(*)", "count(*) FILTER (WHERE TRUE)"].each do |agg|
+    ["count(*)", "count(*)#{ROW_FOLD_FILTER}"].each do |agg|
       out << "statement error 22012"
       out << "SELECT a * 2000000000, #{agg} FROM t WHERE 10 / (id - #{k}) > -100 GROUP BY a * 2000000000"
       out << ""
@@ -8258,7 +8264,7 @@ def gen_leaf_cross(seed)
            query.aggregates types.i32 expr.arithmetic expr.case query.where_eq query.comparison_order
            query.logical_connectives query.is_null expr.parens null.three_valued]
   req.concat(%w[resource.cost_metering resource.cost_limit query.aggregate_filter])
-  out = header(seed, req, "cross-column count, sum and extrema")
+  out = header(seed, req | ROW_FOLD_REQ, "cross-column count, sum and extrema")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
   # Vary widths independently. Include matching rows with no aggregate
   # value, and place exceptions in different rows of the narrow regions.
@@ -8316,7 +8322,7 @@ def gen_leaf_cross(seed)
     values = matches.map(&:last).compact
     sums = [keys, values].flat_map { |xs| [xs.empty? ? nil : xs.sum, *xs.minmax] }
     expected = [keys.size, *sums].map { |x| x.nil? ? "NULL" : x.to_s }
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       out << "# max_cost: 1000000"
       q(out, "IIIIIII", "SELECT count(*)#{filter},sum(k),min(k),max(k),sum(v),min(v),max(v) FROM t WHERE k > #{cut}", expected)
     end
@@ -8381,7 +8387,7 @@ def packed_group_queries(seed, shape)
   req.concat(%w[query.aggregate_filter resource.cost_limit resource.cost_metering])
   req.concat(%w[types.i64 types.decimal]) if shape == :small
   req.concat(%w[query.limit query.offset query.order_by_keys query.order_by_expr query.having]) if shape == :hash
-  out = header(seed, req, "packed grouping by column and expression")
+  out = header(seed, req | ROW_FOLD_REQ, "packed grouping by column and expression")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, w i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   # A small domain first, then new keys after several batch boundaries.
@@ -8438,7 +8444,7 @@ def packed_group_queries(seed, shape)
     # A true aggregate filter takes the ordinary route. Count the key
     # itself to distinguish the NULL group from NULL value operands.
     counts = exp.each_slice(8).flat_map { |key, n, _, sum, lo, hi, *_| [key, n, key == "NULL" ? "0" : n, sum, lo, hi] }
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       out << "# max_cost: 1000000"
       q(out, "IIIIII", "SELECT k,count(*)#{filter},count(k),sum(v),min(v),max(v) FROM t#{where} GROUP BY k ORDER BY k", counts)
     end
@@ -8448,7 +8454,7 @@ def packed_group_queries(seed, shape)
       totals = exp.each_slice(8).flat_map do |key, n, *|
         [key, n, key == "NULL" ? key : (key.to_i * n.to_i).to_s]
       end
-      ["", " FILTER (WHERE TRUE)"].each do |filter|
+      ["", ROW_FOLD_FILTER].each do |filter|
         out << "# max_cost: 1000000"
         q(out, "III", "SELECT k/1,count(*)#{filter},sum(k) FROM t GROUP BY k/1 ORDER BY k/1", totals)
       end
@@ -8470,13 +8476,13 @@ def packed_group_queries(seed, shape)
     survivors = exp.each_slice(8).select { |r| r[3].to_i.positive? && r[2].to_i > 1 }
     survivors.sort_by! { |r| [-(r[3].to_i + r[1].to_i), r[0] == "NULL" ? (1 << 31) : r[0].to_i] }
     window = survivors.drop(skip).take(9).flat_map { |r| r.values_at(0, 1, 3) }
-    [["k", ""], ["k + 0", ""], ["k + 0", " FILTER (WHERE true)"]].each do |key, filter|
+    [["k", ""], ["k + 0", ""], ["k + 0", ROW_FOLD_FILTER]].each do |key, filter|
       q(out, "III", "SELECT #{key},count(*)#{filter},sum(v) FROM t#{where} GROUP BY #{key} HAVING sum(v)>0 AND count(v)>1 ORDER BY sum(v)+count(*) DESC,#{key} LIMIT 9 OFFSET #{skip}", window)
     end
 
     # A generous statement ceiling admits the packed attempt. Compare
     # the same ordered window with a FILTER that forces ordinary grouping.
-    ["", " FILTER (WHERE true)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       out << "# max_cost: 10000000"
       q(out, "III", "SELECT k,count(*)#{filter},sum(v) FROM t#{where} GROUP BY k HAVING sum(v)>0 AND count(v)>1 ORDER BY sum(v)+count(*) DESC,k LIMIT 9 OFFSET #{skip}", window)
     end
@@ -8505,7 +8511,7 @@ def wide_group_queries(out, rng, str)
     vs = groups[key].map(&:last).compact
     [key, groups[key].size, vs.size, *vs.minmax, vs.empty? ? nil : vs.sum].map(&str) + [tlp_avg(vs.sum, vs.size)]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 1000000"
     q(out, "IIIIIDD", "SELECT k,count(*)#{filter},count(v),min(v),max(v),sum(v),avg(v) FROM wide_groups GROUP BY k ORDER BY k", expected)
   end
@@ -8515,7 +8521,7 @@ def wide_group_queries(out, rng, str)
   totals = divided.sort_by { |k, _| k || top + 1 }.flat_map do |k, members|
     [k, members.size, k && members.sum { |r| r[1] }].map(&str)
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 1000000"
     q(out, "IID", "SELECT k/3,count(*)#{filter},sum(k) FROM wide_groups GROUP BY k/3 ORDER BY k/3", totals)
   end
@@ -9149,7 +9155,7 @@ end
 # Compare a direct fold with the same expression passed through differently
 # owned buffers. Each reference of the shared result sees a different subset.
 def gen_leaf_relation(seed)
-  extra = %w[dml.insert_select query.derived_table query.union query.table_alias query.cte query.subquery_scalar query.subquery_in
+  extra = %w[types.composite dml.insert_select query.derived_table query.union query.table_alias query.cte query.subquery_scalar query.subquery_in
              query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
              query.aggregates query.aggregate_filter func.abs expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
@@ -9216,7 +9222,7 @@ def gen_leaf_relation(seed)
   expected = [positive.length, positive.sum, *positive.minmax].map(&str)
   body = "SELECT (k%47)*v AS z FROM t"
   fold = "SELECT count(*),sum(z),min(z),max(z)"
-  q(out, "IIII", "SELECT count(*) FILTER (WHERE TRUE),sum((k%47)*v),min((k%47)*v),max((k%47)*v) FROM t WHERE CASE WHEN (k%47)*v>0 THEN TRUE ELSE FALSE END", expected)
+  q(out, "IIII", "SELECT count(*)#{ROW_FOLD_FILTER},sum((k%47)*v),min((k%47)*v),max((k%47)*v) FROM t WHERE CASE WHEN (k%47)*v>0 THEN TRUE ELSE FALSE END", expected)
   q(out, "IIII", "#{fold} FROM (#{body}) d WHERE z>0", expected)
   %w[MATERIALIZED NOT_MATERIALIZED].each do |mode|
     with = "WITH d AS #{mode.tr('_', ' ')} (#{body})"
@@ -9376,7 +9382,7 @@ def gen_leaf_relation(seed)
   out.join("\n") + "\n"
 end
 
-# The FILTER form stays on the ordinary aggregate path. Compare it with
+# The row constructor keeps the reference on the ordinary path. Compare
 # a direct fold and an independent arithmetic expression. Vary callback
 # NULLs independently across arguments, including exact wide integers,
 # constants and partial windows after selection.
@@ -9385,6 +9391,7 @@ def gen_host_fold(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
            query.select query.group_by query.group_by_expr query.where_eq query.order_by
            query.order_by_expr query.aggregates query.aggregate_filter query.comparison_order expr.arithmetic
+           expr.case query.logical_connectives query.is_null types.composite
            host.types host.lane_kernels host.class_lanes types.i32 types.i64 types.boolean types.decimal
            types.f32 types.f64 cast.string_literal cast.explicit
            null.three_valued resource.cost_limit resource.query_memory]
@@ -9414,7 +9421,7 @@ def gen_host_fold(seed)
      scaled.empty? ? "NULL" : scaled.sum.to_s, integers.empty? ? "NULL" : integers.sum.to_s]
   end
   ["sum(lane_scale(v,k)),sum(lane_scale(v,3)),sum(k)",
-   "sum(lane_scale(v,k)) FILTER (WHERE TRUE),sum(lane_scale(v,3)) FILTER (WHERE TRUE),sum(k) FILTER (WHERE TRUE)",
+   "sum(lane_scale(v,k))#{ROW_FOLD_FILTER},sum(lane_scale(v,3))#{ROW_FOLD_FILTER},sum(k)#{ROW_FOLD_FILTER}",
    "sum(v*k),sum(v*3),sum(k)"].each do |expr|
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "TITTI", "SELECT lane_flag_not(f),count(*),#{expr} FROM t WHERE keep " \
@@ -9431,7 +9438,7 @@ def gen_host_fold(seed)
     [key, values.size.to_s, values.empty? ? "NULL" : values.sum.to_s]
   end
   composed = "(lane_scale(v,k)-lane_scale(v,2))*#{factor}+id"
-  [[composed, ""], [composed, " FILTER (WHERE TRUE)"], ["v*(k-2)*#{factor}+id", ""]].each do |expr, filter|
+  [[composed, ""], [composed, ROW_FOLD_FILTER], ["v*(k-2)*#{factor}+id", ""]].each do |expr, filter|
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "TIT", "SELECT f,count(#{expr})#{filter},sum(#{expr})#{filter} FROM t " \
       "WHERE keep GROUP BY f ORDER BY f", expected)
@@ -9483,7 +9490,7 @@ def gen_host_fold(seed)
     total = values.sum { |v| v + k } unless values.empty?
     [k, values.size, total, *values.minmax].map { |v| v.nil? ? "NULL" : v.to_s }
   end
-  [["lane_scale(v,k)", ""], ["lane_scale(v,k)", " FILTER (WHERE TRUE)"], ["v*k", ""]].each do |x, filter|
+  [["lane_scale(v,k)", ""], ["lane_scale(v,k)", ROW_FOLD_FILTER], ["v*k", ""]].each do |x, filter|
     aggs = ["count(#{x})", "sum((#{x})+k)", "min(#{x})", "max(#{x})"].map { |op| op + filter }
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "IITII", "SELECT k,#{aggs.join(',')} FROM t WHERE keep GROUP BY k ORDER BY k", answers)
@@ -9504,7 +9511,7 @@ def gen_host_fold(seed)
   ["v*k", "k*v", "lane_scale(v,k)"].each_with_index do |product, i|
     expr = "((#{product})%((#{divisor})::i64)) - ((id*(#{factor})::i64)%((#{divisor})::i64))"
     aggs = %w[count sum min max].map do |fn|
-      "#{fn}(#{expr})" + (i == 1 ? " FILTER (WHERE TRUE)" : "")
+      "#{fn}(#{expr})" + (i == 1 ? ROW_FOLD_FILTER : "")
     end
     out << "# max_cost: 100000" << "# max_query_memory_bytes: 1048576"
     q(out, "ITII", "SELECT #{aggs.join(',')} FROM t WHERE id<#{stop}", answers)
@@ -9520,7 +9527,7 @@ def gen_host_fold(seed)
       [x.nil? ? "NULL" : x.to_s, count.to_s, terms.empty? ? "NULL" : terms.sum.to_s]
     end
     [["lane_scale(v,2)", "lane_scale(v,k)", ""],
-     ["lane_scale(v,2)", "lane_scale(v,k)", " FILTER (WHERE TRUE)"],
+     ["lane_scale(v,2)", "lane_scale(v,k)", ROW_FOLD_FILTER],
      ["v*2", "v*k", ""]].each do |first, second, filter|
       out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
       q(out, "IIT", "SELECT #{key},count(#{first})#{filter},sum(#{second}+id)#{filter} " \
@@ -9597,6 +9604,33 @@ def gen_host_fold(seed)
     end
     stmt(out, "INSERT INTO ratios VALUES #{tuples.join(',')}")
   end
+  # Rows outside keep have zero divisors. Filter before dispatch, but
+  # retain every group for the unfiltered count. The overlapping call
+  # additionally rejects the NULL bucket and a varying subset of keys.
+  prefix = samples.take(stop)
+  [nil, "k"].each do |key|
+    groups = prefix.group_by { |r| r[1] if key }
+    expected = groups.keys.sort_by { |k| [k.nil? ? 1 : 0, k] }.flat_map do |k|
+      members = groups.fetch(k)
+      kept = members.filter_map { |_, _, x, y, keep| x.fdiv(y) if keep && x && y }
+      subset = members.filter_map { |_, g, x, y, keep| x.fdiv(y) if keep && g && g < cutoff && x && y }
+      values = [members.size, kept.empty? ? nil : kept.sum, subset.size, subset.empty? ? nil : subset.sum]
+      values.unshift(k) if key
+      values.map { |v| v.nil? ? "NULL" : v.to_s }
+    end
+    selected = "keep AND k<#{cutoff}"
+    filtered = ["lane_ratio(x,y)", "x::f64/y"].map do |r|
+      "count(*),sum(#{r}) FILTER (WHERE keep),count(#{r}) FILTER (WHERE #{selected}),sum(#{r}) FILTER (WHERE #{selected})"
+    end
+    guarded = "CASE WHEN #{selected} THEN x::f64/y END"
+    reference = "count(*)#{ROW_FOLD_FILTER},sum(CASE WHEN keep THEN x::f64/y END),count(#{guarded}),sum(#{guarded})"
+    [*filtered, reference].each do |expr|
+      out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+      sql = "SELECT #{'k,' if key}#{expr} FROM ratios WHERE id<#{stop}"
+      sql += " GROUP BY k ORDER BY k" if key
+      q(out, key ? "IIRIR" : "IRIR", sql, expected)
+    end
+  end
   kept = samples.select(&:last)
   [nil, "k", "spaced"].each do |key|
     grouped = !key.nil?
@@ -9623,14 +9657,14 @@ def gen_host_fold(seed)
     end
     expected = compact.map { |v| v.nil? ? "NULL" : v.to_s }
     [["x::f64/y", "x::f64/z", ""], ["lane_ratio(x,y)", "lane_ratio(x,z)", ""],
-     ["lane_ratio(x,y)", "lane_ratio(x,z)", " FILTER (WHERE TRUE)"]].each do |a, b, filter|
+     ["lane_ratio(x,y)", "lane_ratio(x,z)", ROW_FOLD_FILTER]].each do |a, b, filter|
       aggs = %w[count sum].product([a, b]).map { |op, ratio| "#{op}(#{ratio})#{filter}" }
       sql = "SELECT #{key + ',' if grouped}#{aggs.join(',')} FROM ratios WHERE keep"
       sql += " GROUP BY #{key} ORDER BY #{key}" if grouped
       out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
       q(out, grouped ? "IIIRR" : "IIRR", sql, expected)
     end
-    [["x::f64/y", ""], ["lane_ratio(x,y)", ""], ["x/y", " FILTER (WHERE TRUE)"]].each do |ratio, filter|
+    [["x::f64/y", ""], ["lane_ratio(x,y)", ""], ["x/y", ROW_FOLD_FILTER]].each do |ratio, filter|
       aggs = %w[count sum avg min max].map { |op| "#{op}(#{ratio})#{filter}" }
       # Run direct transitions alone as well as beside an expression
       # which may require a different, row-ordered transition loop.
@@ -9658,7 +9692,7 @@ def gen_registered_kernel(seed)
            host.types host.engine_kernels host.aggregates host.engine_aggregates
            expr.arithmetic types.i32 types.i64 types.decimal null.three_valued
            resource.cost_limit resource.query_memory]
-  out = header(seed, req, "registered engine kernels in grouped reductions")
+  out = header(seed, req | ROW_FOLD_REQ, "registered engine kernels in grouped reductions")
   out.insert(-2, "# load-extension: layouts")
   stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, g i32, v i64, o ord64)")
   domain = [nil, -9_007_199_254_740_993, 9_007_199_254_740_993, 0] +
@@ -9676,12 +9710,12 @@ def gen_registered_kernel(seed)
     [g.to_s, members.size.to_s, values.empty? ? "NULL" : (3 * values.sum).to_s]
   end
   ["sum((v+v)+v)", "sum(i64_plus(i64_plus(v,v),v))", "ksum(ord_plus(ord_plus(o,o),o))",
-   "ksum(ord_plus(ord_from_sum(v,v),o)) FILTER (WHERE TRUE)"].each do |expr|
+   "ksum(ord_plus(ord_from_sum(v,v),o))#{ROW_FOLD_FILTER}"].each do |expr|
     out << "# max_cost: 100000" << "# max_query_memory_bytes: 1048576"
     q(out, "IIT", "SELECT g,count(*),#{expr} FROM t GROUP BY g ORDER BY g", groups)
   end
   counts = rows.map(&:last).tally.sort_by { |v, _| [v.nil? ? 1 : 0, v || 0] }
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 100000" << "# max_query_memory_bytes: 1048576"
     q(out, "TI", "SELECT ord_plus(o,o),count(*)#{filter} FROM t GROUP BY ord_plus(o,o) ORDER BY ord_plus(o,o)",
       counts.flat_map { |v, n| [v ? "##{2 * v}" : "NULL", n.to_s] })
@@ -9692,7 +9726,7 @@ end
 # CASE keeps the control on ordinary evaluation. The dividend can be
 # negative, so use signed remainder and integer division towards zero.
 def gen_leaf_typed(seed)
-  extra = %w[query.order_by query.order_by_pk_scan query.limit query.offset query.limit_short_circuit
+  extra = %w[types.composite query.order_by query.order_by_pk_scan query.limit query.offset query.limit_short_circuit
              query.aggregates query.aggregate_filter expr.case]
   out, rows, str = seed_leaf_projections(seed, "typed arithmetic through selection and projection", extra)
   kept = rows.filter_map do |id, k, _, v|
@@ -9710,7 +9744,7 @@ def gen_leaf_typed(seed)
     end
   end
   expected = [kept.size, kept.sum { |r| r[1] }, kept.map(&:last).min].map(&str)
-  [[where, ""], [control, " FILTER (WHERE TRUE)"]].each do |condition, filter|
+  [[where, ""], [control, ROW_FOLD_FILTER]].each do |condition, filter|
     q(out, "III", "SELECT count(*)#{filter}, sum(#{product}), min(k/v) FROM t WHERE #{condition}", expected)
   end
   out.join("\n") + "\n"
@@ -9719,7 +9753,7 @@ end
 # FILTER on the first count forces ordinary aggregation. Compare the two
 # paths against the generated data, including independent NULL patterns.
 def gen_leaf_whole(seed)
-  extra = %w[query.aggregates query.aggregate_filter resource.cost_metering resource.cost_limit]
+  extra = %w[types.composite query.aggregates query.aggregate_filter resource.cost_metering resource.cost_limit]
   out, rows, str = seed_leaf_projections(seed, "whole-table leaf reductions", extra)
   k = rows.map { |row| row[1] }.compact
   v = rows.map(&:last).compact
@@ -9734,7 +9768,7 @@ def gen_leaf_whole(seed)
     ["count(k),sum(k),min(k),max(k)", " WHERE k >= -35",
      [selected.size, selected.size, selected.sum, selected.min, selected.max]],
   ].each do |exprs, where, expected|
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       out << "# max_cost: 1000000"
       q(out, "I" * expected.size, "SELECT count(*)#{filter},#{exprs} FROM t#{where}", expected.map(&str))
     end
@@ -9747,7 +9781,7 @@ def gen_leaf_whole(seed)
   words.each_with_index.each_slice(128) do |batch|
     stmt(out, "INSERT INTO dense VALUES " + batch.map { |v, i| "(#{i},#{v})" }.join(","))
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 1000000"
     q(out, "II", "SELECT count(*)#{filter},sum(v) FROM dense", [words.size, words.sum].map(&str))
     out << "# max_cost: 1000000"
@@ -9805,7 +9839,7 @@ def gen_leaf_float_operand(seed)
            query.logical_connectives query.comparison_order expr.arithmetic
            query.cte query.derived_table query.table_alias resource.cost_limit resource.query_memory
            types.i32 types.f32 types.f64 cast.operator null.three_valued]
-  out = header(seed, req, "float operand batches versus ordinary aggregation")
+  out = header(seed, req | ROW_FOLD_REQ, "float operand batches versus ordinary aggregation")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, a f32, b f32, x f64, y f64)")
   rows = Array.new(1097) do |i|
     a = rng.rand(9).zero? ? nil : rng.rand(-30..30)
@@ -9832,7 +9866,7 @@ def gen_leaf_float_operand(seed)
     # Explicit widening on either side has the same value as implicit
     # promotion. Keep the original single-width inputs live too.
     [["", "a+y", "x-b"], ["", "a::f64+y", "x-b::f64"],
-     [" FILTER (WHERE TRUE)", "a::f64+y", "x-b::f64"]].each do |filter, plus, minus|
+     [ROW_FOLD_FILTER, "a::f64+y", "x-b::f64"]].each do |filter, plus, minus|
       sql = "SELECT #{grouped ? 'k, ' : ''}count(*)#{filter}, count(a*b), sum(a*b), " \
             "sum(x/y), min(#{plus}), max(#{minus}) FROM t WHERE y<>0 AND (a<0 OR x>0)"
       sql += " GROUP BY k ORDER BY k" if grouped
@@ -9848,7 +9882,7 @@ def gen_leaf_float_operand(seed)
       vs.unshift(k) if grouped
       vs.map { |v| v.nil? ? "NULL" : v.to_s }
     end
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       sql = "SELECT #{grouped ? 'k, ' : ''}sum(k*k)#{filter}, max(k*k), count(a*b), min(a*b), " \
             "count(x*y), max(x*y), min(y) FROM t WHERE y<>0 AND (a<0 OR x>0)"
       sql += " GROUP BY k ORDER BY k" if grouped
@@ -9871,7 +9905,7 @@ def gen_leaf_float_operand(seed)
      wide.size, wide_sum, wide_sum&.fdiv(wide.size), *wide.minmax]
       .map { |v| v.nil? ? "NULL" : v.to_s }
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 100000"
     out << "# max_query_memory_bytes: 4000000"
     sql = "SELECT k,avg(a)#{filter}::f64,count(a),sum(a),min(a),max(a)," \
@@ -9882,7 +9916,7 @@ def gen_leaf_float_operand(seed)
   total = products.empty? ? nil : products.sum
   avg = [total.fdiv(products.size)].pack("e").unpack1("e") if total
   whole = [products.size, total, avg, *products.minmax].map { |v| v.nil? ? "NULL" : v.to_s }
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 100000"
     out << "# max_query_memory_bytes: 4000000"
     sql = "SELECT count(a*b)#{filter},sum(a*b),avg(a*b)::f64,min(a*b),max(a*b) FROM t"
@@ -9910,7 +9944,7 @@ def gen_leaf_float_operand(seed)
     wide = hits.filter_map { |r| r[4] }
     [k.to_s, hits.size.to_s, wide.empty? ? "NULL" : wide.sum.to_s]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 100000"
     out << "# max_query_memory_bytes: 4000000"
     q(out, "IIR", "#{body} SELECT k,count(*)#{filter},sum(x) FROM c WHERE a>0 GROUP BY k ORDER BY k", selected)
@@ -9937,7 +9971,7 @@ def gen_leaf_operand(seed)
            query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.logical_connectives query.comparison_order expr.arithmetic
            types.i32 null.three_valued]
-  out = header(seed, req, "shared arithmetic operands versus ordinary evaluation")
+  out = header(seed, req | ROW_FOLD_REQ, "shared arithmetic operands versus ordinary evaluation")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, p i32, q i32)")
   rows = Array.new(1053) do |i|
     p = rng.rand(11).zero? ? nil : rng.rand(-500..500)
@@ -9959,7 +9993,7 @@ def gen_leaf_operand(seed)
       vs.unshift(k) if mod
       vs.map { |v| v.nil? ? "NULL" : v.to_s }
     end
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       sql = "SELECT #{mod ? "k % #{mod}, " : ""}count(*)#{filter}, count(p*q), sum(p*q), " \
             "min(p*q), max(p*q), max(p+q), min(p-q) FROM t WHERE p>0 OR q<0"
       sql += " GROUP BY k % #{mod} ORDER BY k % #{mod}" if mod
@@ -9977,7 +10011,7 @@ def gen_leaf_expr_group(seed)
            query.cte query.aggregates query.aggregate_filter query.having query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.order_by_keys query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic expr.decimal_arithmetic
            expr.case expr.like expr.text_concat func.casing func.abs types.i16 types.i32 types.i64 types.text types.f64 types.decimal cast.operator resource.cost_metering resource.cost_limit resource.query_memory null.three_valued]
-  out = header(seed, req, "computed groups versus a no-op aggregate filter")
+  out = header(seed, req | ROW_FOLD_REQ, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   rows = Array.new(1300) do |i|
@@ -10017,7 +10051,7 @@ def gen_leaf_expr_group(seed)
     values = group.filter_map { |r| r[2] }
     [*key, group.size, values.empty? ? nil : values.sum].map(&str)
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 1000000"
     out << "# max_query_memory_bytes: 1048576"
     sql = "SELECT #{keys}, count(*)#{filter}, sum(n) FROM t WHERE v >= -25 GROUP BY #{keys} ORDER BY #{keys}"
@@ -10033,7 +10067,7 @@ def gen_leaf_expr_group(seed)
     vs = rs.map(&:last)
     [*key, rs.size, rs.count { |r| r[2] }, vs.sum, *vs.minmax].map(&str)
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     keys = "lower(s), n % #{divisor}, x * 0.5::f64"
     sql = "SELECT #{keys}, count(*)#{filter}, count(n), sum(v), min(v), max(v) " \
           "FROM t WHERE v > 0 OR n < 0 GROUP BY #{keys} ORDER BY #{keys}"
@@ -10045,7 +10079,7 @@ def gen_leaf_expr_group(seed)
   expected = slices.sort_by { |(n, part), _| [n || Float::INFINITY, part.nil? ? 1 : 0, part] }.flat_map do |key, rs|
     [*key, rs.size, rs.sum(&:last)].map(&str)
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 1000000"
     out << "# max_query_memory_bytes: 1048576"
     sql = "SELECT n, substr(s,2,1), count(*)#{filter}, sum(v) FROM t " \
@@ -10064,7 +10098,7 @@ def gen_leaf_expr_group(seed)
   expected = buckets.sort_by { |(key, v), _| [key || Float::INFINITY, v] }.flat_map do |(key, v), rs|
     [str.call(key), v.to_s, rs.size.to_s, (v * rs.size).to_s]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT #{keys}, count(*)#{filter}, sum(v) FROM t WHERE v > 0 OR n < 0 " \
           "GROUP BY #{keys} ORDER BY #{keys}"
     q(out, "IIII", sql, expected)
@@ -10081,7 +10115,7 @@ def gen_leaf_expr_group(seed)
       ns = members.filter_map { |r| r[2] }
       [k, members.size, ns.size, ns.empty? ? nil : ns.sum, members.sum(&:last)].map(&str)
     end
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       out << "# max_cost: 1000000"
       out << "# max_query_memory_bytes: 1048576"
       sql = "SELECT #{key},count(*)#{filter},count(n),sum(n),sum(v) FROM t " \
@@ -10116,7 +10150,7 @@ def gen_leaf_expr_group(seed)
   expected = pairs.sort_by { |(a, b), _| [a || Float::INFINITY, b] }.flat_map do |(a, b), members|
     [a, b, members.size, members.sum(&:last)].map(&str)
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 1000000"
     q(out, "IIII", "SELECT #{keys},count(*)#{filter},sum(v) FROM t GROUP BY #{keys} ORDER BY #{keys}", expected)
   end
@@ -10131,7 +10165,7 @@ def gen_leaf_expr_group(seed)
   end
   expected = ranked.sort_by { |n, _, total| [total.to_s, n || Float::INFINITY] }
                    .drop(13).take(17).flatten.map(&str)
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT n, count(*)#{filter}, sum(v) FROM t GROUP BY n " \
           "ORDER BY sum(v)::text, n LIMIT 17 OFFSET 13"
     q(out, "III", sql, expected)
@@ -10142,7 +10176,7 @@ def gen_leaf_expr_group(seed)
   expected = labels.sort_by { |label, _| [label.nil? ? 1 : 0, label] }.flat_map do |label, rs|
     [str.call(label), rs.size.to_s, rs.sum(&:last).to_s]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     key = "upper('k'||(n%73)::text)"
     sql = "SELECT #{key}, count(*)#{filter}, sum(v) FROM t WHERE v>0 OR n<0 " \
           "GROUP BY #{key} ORDER BY #{key}"
@@ -10154,7 +10188,7 @@ def gen_leaf_expr_group(seed)
   expected = labels.sort_by { |label, _| [label.nil? ? 1 : 0, label] }.drop(251).take(13).flat_map do |label, rs|
     [str.call(label), rs.size.to_s, rs.sum(&:last).to_s]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     key = "lower(s)||(id%521)::text"
     sql = "SELECT #{key}, count(*)#{filter}, sum(v) FROM t GROUP BY #{key} " \
           "ORDER BY #{key} LIMIT 13 OFFSET 251"
@@ -10167,7 +10201,7 @@ def gen_leaf_expr_group(seed)
     [key, rs.size, rs.sum(&:last)].map(&str)
   end
   { "(id%521)*4096" => "III", "((id%521)*4096)::f64" => "RII" }.each do |key, types|
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       sql = "SELECT #{key}, count(*)#{filter}, sum(v) FROM t " \
             "GROUP BY #{key} ORDER BY #{key} LIMIT 13 OFFSET 251"
       q(out, types, sql, expected)
@@ -10189,7 +10223,7 @@ def gen_leaf_expr_group(seed)
     xs = rs.filter_map { |r| r[3] }
     [key, xs.size, xs.empty? ? nil : xs.sum, xs.empty? ? nil : xs.sum.fdiv(xs.size), *xs.minmax].map(&str)
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT id%521, count(x)#{filter}, sum(x), avg(x), min(x), max(x) " \
           "FROM t WHERE id<1042 GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "IIRRRR", sql, expected)
@@ -10203,7 +10237,7 @@ def gen_leaf_expr_group(seed)
       bounds = ns.minmax.reverse.map { |v| v.nil? ? "NULL" : "#{v}.00" }
       grouped ? [(key / 4096).to_s, *bounds] : bounds
     end
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       sql = "SELECT #{grouped ? 'id%521, ' : ''}max(n*1.00)#{filter}, min(n*1.00)#{filter} FROM t"
       sql += " GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249" if grouped
       q(out, grouped ? "IDD" : "DD", sql, expected)
@@ -10216,7 +10250,7 @@ def gen_leaf_expr_group(seed)
     lo = rs.filter_map { |r| r[2] }.min
     [(key / 4096).to_s, lo.nil? ? "NULL" : "#{lo}.00", "#{rs.map(&:last).max}.0"]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT id%521, min(n*1.00)#{filter}, max(v*1.0)#{filter} FROM t " \
           "GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "IDD", sql, expected)
@@ -10229,7 +10263,7 @@ def gen_leaf_expr_group(seed)
     ns = rs.filter_map { |r| r[2] }
     [key.to_s, tags.size.to_s, str.call(tags.max), ns.empty? ? "NULL" : "#{ns.min}.00"]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT (id/2)%521, count(s)#{filter}, max(s)#{filter}, min(n*1.00)#{filter} FROM t " \
           "GROUP BY (id/2)%521 ORDER BY (id/2)%521 LIMIT 17"
     q(out, "IITD", sql, expected)
@@ -10240,7 +10274,7 @@ def gen_leaf_expr_group(seed)
     labels = rs.filter_map { |r| r[1] && "#{r[1]}0123456789" }
     [(key / 4096).to_s, *labels.minmax.map(&str)]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT id%521, min(s||'0123456789')#{filter}, max(s||'0123456789')#{filter} FROM t " \
           "GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "ITT", sql, expected)
@@ -10252,7 +10286,7 @@ def gen_leaf_expr_group(seed)
     [key / 4096, tags.min] unless tags.empty?
   end
   expected = labels.sort_by { |key, label| ["#{label}!", key] }.drop(251).take(13).flatten.map(&:to_s)
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_query_memory_bytes: 1000000"
     sql = "SELECT id%521, min(s)#{filter} FROM t GROUP BY id%521 HAVING count(s)>0 " \
           "ORDER BY min(s)||'!', id%521 LIMIT 13 OFFSET 251"
@@ -10265,7 +10299,7 @@ def gen_leaf_expr_group(seed)
     ns = rs.filter_map { |r| r[2] }
     [(key / 4096).to_s, tlp_avg(ns.sum, ns.size)]
   end
-  ["avg(n)", "avg(n::i16)", "avg(n::i64)", "avg(n::numeric(12,2))", "avg(n) FILTER (WHERE TRUE)"].each do |avg|
+  ["avg(n)", "avg(n::i16)", "avg(n::i64)", "avg(n::numeric(12,2))", "avg(n)#{ROW_FOLD_FILTER}"].each do |avg|
     sql = "SELECT id%521, #{avg} FROM t GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "ID", sql, expected)
   end
@@ -10277,14 +10311,14 @@ def gen_leaf_expr_group(seed)
   end
   expected = ranked.sort_by { |key, mean, _, _| [mean || Float::INFINITY, key] }
                    .drop(249).take(17).flat_map { |key, _, mean, total| [key.to_s, mean, total] }
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT id%521, avg(n)#{filter} AS a, sum(n::i64) FROM t GROUP BY id%521 " \
           "ORDER BY a, id%521 LIMIT 17 OFFSET 249"
     q(out, "IDD", sql, expected)
   end
   # Share a widened total, including the hidden AVG used for ordering.
   # An always-true FILTER forces independent folds of the same values.
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT id%521, avg(n::i64)#{filter} AS a, sum(n::i64)#{filter} FROM t GROUP BY id%521 " \
           "ORDER BY a, id%521 LIMIT 17 OFFSET 249"
     q(out, "IDD", sql, expected)
@@ -10300,7 +10334,7 @@ def gen_leaf_expr_group(seed)
   # With a finite account each digit-group change also affects admission.
   # The no-op filter forces ordinary per-row reservations.
   [false, true].each do |bounded|
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       out << "# max_query_memory_bytes: 1000000" if bounded
       out << "# max_cost: 10000000"
       sql = "SELECT id%521, avg(#{operand})#{filter} AS a, sum(#{operand}), sum(#{operand}), count(#{operand}) " \
@@ -10310,20 +10344,20 @@ def gen_leaf_expr_group(seed)
   end
   ns = rows.filter_map { |r| r[2] }
   expected = [ns.sum.to_s, tlp_avg(ns.sum, ns.size)]
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     q(out, "DD", "SELECT sum(n::i64)#{filter}, avg(n::i64)#{filter} FROM t", expected)
   end
   # COUNT and AVG see the same non-NULL values. Keep COUNT(*) as
   # an independent control and force row folds with an identity filter.
   expected = [tlp_avg(ns.sum, ns.size), ns.size.to_s, rows.size.to_s]
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     q(out, "DII", "SELECT avg(n)#{filter}, count(n)#{filter}, count(*) FROM t", expected)
   end
   expected = buckets.sort.drop(249).take(17).flat_map do |key, rs|
     xs = rs.filter_map { |r| r[2] }
     [(key / 4096).to_s, xs.size.to_s, tlp_avg(xs.sum, xs.size), rs.size.to_s]
   end
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     sql = "SELECT id%521, count(n)#{filter}, avg(n)#{filter}, count(*) " \
           "FROM t GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "IIDI", sql, expected)
@@ -10333,7 +10367,7 @@ def gen_leaf_expr_group(seed)
   expected = ranked.select { |_, mean, _, _| mean && mean > 0 }
                    .sort_by { |key, mean, _, _| [-mean, key] }
                    .drop(7).take(17).flat_map { |key, _, mean, _| [key.to_s, mean, mean] }
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     avg = "avg(n)#{filter}"
     sql = "SELECT id%521, #{avg} AS a, #{avg} FROM t GROUP BY id%521 " \
           "HAVING #{avg}>0 ORDER BY a DESC,id%521 LIMIT 17 OFFSET 7"
@@ -10359,7 +10393,7 @@ def gen_leaf_multi_group(seed)
            query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by query.order_by_expr
            query.logical_connectives query.comparison_order expr.like expr.text_concat types.i32
            types.text types.f64 null.three_valued resource.cost_metering resource.cost_limit]
-  out = header(seed, req, "mixed key tuples versus computed group keys")
+  out = header(seed, req | ROW_FOLD_REQ, "mixed key tuples versus computed group keys")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, x f64, n i32, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   rows = Array.new(1400) do |i|
@@ -10391,7 +10425,7 @@ def gen_leaf_multi_group(seed)
     expected = groups.sort_by { |key, _| key.map { |a| [a.nil? ? 1 : 0, a] } }.flat_map do |key, rs|
       [*key, rs.size, rs.sum(&:last)].map(&str)
     end
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       sql = "SELECT #{keys}, count(*)#{filter}, sum(v) FROM t WHERE v >= 0 OR k LIKE '東%' " \
             "GROUP BY #{keys} ORDER BY #{keys}"
       q(out, signature + "II", sql, expected)
@@ -10413,7 +10447,7 @@ def gen_leaf_multi_group(seed)
   end
   buckets = mixed.tally.sort_by { |key, _| key.map { |v| [v.nil? ? 1 : 0, v] } }
   expected = buckets.flat_map { |key, count| [*key, count].map(&str) }
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 1000000"
     q(out, "IITI", "SELECT a,b,s,count(*)#{filter} FROM u GROUP BY a,s,b ORDER BY a,b,s", expected)
   end
@@ -10603,7 +10637,7 @@ def gen_leaf_byte_group(seed)
            query.aggregates query.aggregate_filter query.group_by query.order_by query.order_by_keys
            query.where_eq query.comparison_order types.i32 types.bytea types.uuid
            resource.cost_limit resource.query_memory]
-  out = header(seed, req, "grouping stored byte bodies and mixed tuples")
+  out = header(seed, req | ROW_FOLD_REQ, "grouping stored byte bodies and mixed tuples")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, b bytea, u uuid, v i32)")
   keys = [nil, "", "00", "00ff", "ff", "ff00", "800080"]
   uuids = [nil] + Array.new(8) { |i| format("80000000-0000-0000-0000-%012x", i) }
@@ -10625,7 +10659,7 @@ def gen_leaf_byte_group(seed)
     expected = ordered.flat_map do |tuple, members|
       [*tuple, members.size, tuple.first ? members.size : 0, members.sum(&:last)].map { |x| x.nil? ? "NULL" : x.to_s }
     end
-    ["", " FILTER (WHERE TRUE)"].each do |filter|
+    ["", ROW_FOLD_FILTER].each do |filter|
       out << "# max_cost: 1000000" << "# max_query_memory_bytes: 1048576"
       sql = "SELECT #{keys_sql}, count(*)#{filter}, count(#{columns.first}), sum(v) " \
             "FROM t WHERE v >= 0 GROUP BY #{keys_sql} ORDER BY #{keys_sql}"
@@ -10643,7 +10677,7 @@ def gen_leaf_text_group(seed)
            query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
            query.logical_connectives query.comparison_order expr.like expr.text_concat types.i32 types.text
            query.aggregate_filter resource.cost_metering resource.cost_limit]
-  out = header(seed, req, "stored and computed text grouping keys")
+  out = header(seed, req | ROW_FOLD_REQ, "stored and computed text grouping keys")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32, n i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   rows = Array.new(1600) do |i|
@@ -10675,7 +10709,7 @@ def gen_leaf_text_group(seed)
   end
   # Repeated bounds in a metered fold versus independent row folds.
   bounds = expected.each_slice(4).flat_map { |n, count, lo, hi| [n, count, lo, hi, lo] }
-  ["", " FILTER (WHERE TRUE)"].each do |filter|
+  ["", ROW_FOLD_FILTER].each do |filter|
     out << "# max_cost: 10000000"
     sql = "SELECT n,count(k),min(k)#{filter},max(k),min(k) FROM t " \
           "WHERE n >= 0 OR k LIKE '東%' GROUP BY n ORDER BY n"

@@ -419,8 +419,17 @@ contract, because it decides what a statement reserves:
   their existing eligibility and exclude callbacks in aggregate operands.
   A registration naming an engine kernel uses the kernel's operation and
   physical representation for these checks. Keep the declared SQL type
-  for grouping, output and errors. Exclude aggregate `DISTINCT`, `FILTER`
-  and in-aggregate `ORDER BY`, as well as windows and query-level `DISTINCT`. A
+  for grouping, output and errors. In direct folds over a page-backed
+  base table admit aggregate `FILTER` conditions on the same safe-to-discard
+  allowlist. A committed memory database can use packed pages too.
+  Unpacked working stores and inline producers retain their ordinary
+  filtered execution. Establish each group from the
+  post-`WHERE` rows before applying any aggregate selection, even if all
+  transitions are skipped. Selections and row-to-group positions occupy
+  bounded [window scratch](layout-classes.md#74-host-lane-kernels).
+  Retain the existing group reservations and spill handover.
+  Exclude aggregate `DISTINCT` and in-aggregate `ORDER BY`, as well
+  as windows and query-level `DISTINCT`. A
   `HAVING` and an `ORDER BY` over the result are part of the shape in every form.
 - *Multiple columns.* Use the same lane for a tuple of qualifying
   keys in grouping order. Compare each position by its own equality,
@@ -500,7 +509,7 @@ contract, because it decides what a statement reserves:
 - Remaining shapes take the eager or bounded-spill lane. Native plan capture
   and `EXPLAIN ANALYZE` preserve the same lane eligibility and reservations.
 - Under a cost ceiling or lifetime budget — and, for a run that folds an expression
-  operand or groups by an expression key, always — the lane is an attempt that the
+  operand, tests an aggregate filter or groups by an expression key, always — the lane is an attempt that the
   row path may replace ([cost.md](cost.md) §6.1): an accepted attempt keeps the lane's
   reservations. Cost exhaustion stops execution and releases scratch state directly.
   Only a semantic fallback returns reservations before the row path makes its own. An

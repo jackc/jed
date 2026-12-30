@@ -261,11 +261,19 @@ func TestHostFoldFloatWindow(t *testing.T) {
 		func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }))
 	lane.engine.session.capturePlan = true
 	lane.engine.session.capturePaths = true
+	// The ordinary evaluator provides an independent cost and value check.
+	row.engine.laneTools().ceilingOff = true
+	const filtered = "SELECT k,count(*),sum(copy_real(x)) FILTER (WHERE id%3<>0), " +
+		"avg(copy_real(x)/y) FILTER (WHERE id%3=0),sum(id) FILTER (WHERE FALSE) " +
+		"FROM t WHERE k<6 GROUP BY k ORDER BY k"
 	for _, tc := range []struct {
 		sql, path string
 		workMem   int
 		typed     int64
 	}{
+		{filtered, "group/typed", defaultWorkMem, 513},
+		{filtered, "group/typed", 1, 1},
+		{"SELECT count(*),sum(copy_real(x)) FILTER (WHERE k<3),count(copy_real(x)) FILTER (WHERE k>=3),sum(copy_real(x)) FILTER (WHERE FALSE) FROM t WHERE k<6", "aggregate/typed", defaultWorkMem, 513},
 		{"SELECT sum(copy_real(x)::f64*y+x::f64),min(-copy_real(x)) FROM t WHERE k<6", "aggregate/typed", defaultWorkMem, 513},
 		{"SELECT k,sum(copy_real(x)),avg(copy_real(x)/y) FROM t WHERE k<6 GROUP BY k ORDER BY k", "group/typed", defaultWorkMem, 513},
 		{"SELECT k,sum(copy_real(x)),avg(copy_real(x)/y) FROM t WHERE k<6 GROUP BY k ORDER BY k", "group/typed", 1, 1},
@@ -281,7 +289,8 @@ func TestHostFoldFloatWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := drainOutcome(rows)
-		// One kernel sees 440 selected positions minus 87 strict NULLs.
+		// Disjoint FILTERs partition 440 selected positions minus
+		// 87 strict NULLs. No rejected call may reach the kernel.
 		if err != nil || got.Cost != want.Cost || !reflect.DeepEqual(got.Rows, want.Rows) || submitted != 353 {
 			t.Fatalf("%s: got %+v, want %+v, error %v, submitted %d", tc.sql, got, want, err, submitted)
 		}

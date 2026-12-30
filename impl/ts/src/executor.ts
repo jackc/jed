@@ -872,6 +872,7 @@ import {
   unboundedBound,
 } from "./pmap.ts";
 import {
+  AggregateFilters,
   bindFoldSelection,
   bindLengthCount,
   bindStringLength,
@@ -36428,7 +36429,7 @@ export class Engine {
   }
 
   // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a single-base-
-  // table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER BY are
+  // table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / window (a HAVING and an ORDER BY are
   // allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY) OR
   // grouped by eligible columns and expressions (memory.md §5.4).
   private vectorizedAggEligible(plan: SelectPlan): boolean {
@@ -36452,8 +36453,10 @@ export class Engine {
     const gset = plan.groupSets[0]!;
     if (gset.keyCols.length !== plan.groupKeys.length || gset.slotSrc.length !== gset.keyCols.length)
       return false;
-    if (gset.keyCols.length > 0) {
+    const filtered = plan.aggSpecs.some((s) => s.filter);
+    if (gset.keyCols.length > 0 || filtered) {
       const store = this.lkpStoreScoped(rel.db, rel.tableName);
+      if (filtered && !store.isFileBacked()) return false;
       for (let i = 0; i < gset.keyCols.length; i++) {
         const col = gset.keyCols[i]!;
         if (plan.groupKeys[i] !== col || gset.slotSrc[i] !== i) return false;
@@ -36488,7 +36491,7 @@ export class Engine {
     env: EvalEnv,
     meter: Meter,
     params: Value[],
-  ): Emitter {
+  ): Emitter | null {
     return runSync(this.execVectorizedAggSteps(plan, env, meter, params));
   }
 
@@ -36497,10 +36500,13 @@ export class Engine {
     env: EvalEnv,
     meter: Meter,
     params: Value[],
-  ): Steps<Emitter> {
+  ): Steps<Emitter | null> {
     const gset = plan.groupSets[0]!;
 
     const lane = yield* this.aggColumnarSteps(plan, gset, env, params, meter);
+    // The resident-only kernels below have no per-aggregate selections.
+    // A declined filtered scan retains ordinary row execution.
+    if (!lane && plan.aggSpecs.some((s) => s.filter)) return null;
     if (!lane) meter.paths?.record(gset.keyCols.length ? "fallback/group" : "fallback/aggregate");
     if (lane?.kind === "columns")
       return yield* this.emitGroupColumnsSteps(plan, lane.groups, lane.work, env, meter);
@@ -36674,7 +36680,9 @@ export class Engine {
     const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
 
     const grouped = gset.keyCols.length !== 0;
-    if (doScan && (grouped || hasTypedReduction(plan, store)) &&
+    const filters = plan.aggSpecs.some((s) => s.filter)
+      ? new AggregateFilters(plan.aggSpecs, store.columnTypes(), params) : undefined;
+    if (!filters && doScan && (grouped || hasTypedReduction(plan, store)) &&
         (!plan.filter || !callsHostKernel(plan.filter))) {
       const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
       const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter);
@@ -36729,6 +36737,8 @@ export class Engine {
     const units = { pages: 0, decompress: 0 };
     let filterCost = 0n;
     let nsurv = 0;
+    const accumulate = () => COSTS.aggregateAccumulate *
+      (BigInt(nsurv) * BigInt(plan.aggSpecs.length) - BigInt(filters?.rejected ?? 0));
     let rowCount = 0;
     let pages = 0;
     // The group table (memory.md §6.2): the whole-table group's entry up front, a grouped entry as each
@@ -36765,7 +36775,7 @@ export class Engine {
         });
         const exprOps = laneEvaluatesExpressions(plan);
         const colTypes = store.columnTypes();
-        const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env, colTypes) : null;
+        const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env, colTypes, filters) : null;
         // An integer key owes only the possible insertion charge. More
         // general keys may perform variable-size work or call host code.
         const fixedKey = !grouped ||
@@ -36776,10 +36786,10 @@ export class Engine {
         const key = grouped ? keyCol : undefined;
         const filter = selectable?.cost ?? 0n;
         const sql = ordinary && (!span || selectable)
-          ? bindOrderedFold(plan.aggSpecs, colTypes, params, key, filter) : undefined;
+          ? bindOrderedFold(plan.aggSpecs, colTypes, params, key, filter, filters?.cost) : undefined;
         const selection = callbacks || sql ? selectable : null;
         const charges = sql?.charges ?? (callbacks && fixedKey && (!span || selection)
-          ? callbacks.bindCharges(plan.aggSpecs, filter, grouped) : undefined);
+          ? callbacks.bindCharges(plan.aggSpecs, filter, grouped, filters?.cost) : undefined);
         const reduction = sql ?? (!spillable && charges
           ? callbacks?.bindReduction(plan.aggSpecs, colTypes, params, key) : undefined);
         const foldEnv = callbacks ? { ...env, hostBatch: callbacks } : env;
@@ -36827,7 +36837,7 @@ export class Engine {
         const stringLengths = spillable && exprOps
           ? plan.aggSpecs.map((s) => bindStringLength(s.operand, colTypes, mask)) : [];
         const lengthCount = !grouped && span ? bindLengthCount(span, mask, plan.aggSpecs) : null;
-        const batch = !grouped && !lengthCount ? bindWholeFold(plan, colTypes, params, cardinalities) : null;
+        const batch = !grouped && !filters && !lengthCount ? bindWholeFold(plan, colTypes, params, cardinalities) : null;
         const accountGrowth = (a: Acc, before: number) => {
           const delta = accVariableBytes(a) - before;
           resident += delta;
@@ -36894,10 +36904,10 @@ export class Engine {
           recentKeys![slot] = x;
           return found;
         };
-        const compact = ordered?.group && callbacks &&
-          bindCompactGroups(ordered.reads, plan.aggSpecs, meter, ordered.charges);
+        const compact = ordered?.group && callbacks && !filters
+          ? bindCompactGroups(ordered.reads, plan.aggSpecs, meter, ordered.charges) : undefined;
         const apply = ordered && !compact ? bindOrderedTransitions(
-          ordered.reads, plan.aggSpecs, meter, ordered.charges, bounded ? accountGrowth : undefined,
+          ordered.reads, plan.aggSpecs, meter, ordered.charges, filters, bounded ? accountGrowth : undefined,
         ) : undefined;
         // Arithmetic can fail and groups can spill. Consume these lanes
         // together in input order and keep the unread suffix on hand.
@@ -36939,6 +36949,7 @@ export class Engine {
           const at = callbacks ? (row: number, col: number) => colAtNow(n, row, col) : null;
           let selected: typeof selection = null;
           let selectionEnd = first;
+          let maskEnd = first;
           callbacks?.reset();
           for (let i = first; i <= last; i++) {
             if ((visited & 255) === 0) {
@@ -36951,7 +36962,7 @@ export class Engine {
                   COSTS.storageRowRead * BigInt(visited) +
                   COSTS.pageRead * BigInt(units.pages) +
                   COSTS.valueDecompress * BigInt(units.decompress) +
-                  COSTS.aggregateAccumulate * BigInt(nsurv) * BigInt(plan.aggSpecs.length);
+                  accumulate();
                 if (meter.pendingTrips(pending)) {
                   meter.charge(pending);
                   meter.guard();
@@ -37004,7 +37015,14 @@ export class Engine {
               selectionEnd = Math.min(last + 1, i + INTEGER_BATCH);
               selected = selection.select(n.packed, i, selectionEnd, meter) ? selection : null;
             }
-            if (reduction && n.packed && i >= nextBatch && charges?.active && !charges.pending && (!span || selected)) {
+            // Mask indexes are relative to this scan checkpoint. Gather
+            // only passing operands, without changing the grouping input.
+            if (filters && i >= maskEnd) {
+              maskEnd = Math.min(last + 1, i + INTEGER_BATCH - (visited & 255), selected ? selectionEnd : last + 1);
+              filters.select(!span || selected ? n.packed : undefined, i, maskEnd, selected, meter);
+            }
+            if (reduction && n.packed && i >= nextBatch && charges?.active && !charges.pending &&
+                (!span || selected) && (!filters || filters.first === i)) {
               const end = Math.min(last + 1, i + 256 - (visited & 255), selected ? selectionEnd : last + 1);
               nextBatch = end;
               const size = end - i;
@@ -37078,7 +37096,8 @@ export class Engine {
               scratch.nextRecord();
             }
             nsurv++;
-            callbacks?.setRow(i, at!, selection && n.packed ? selectionEnd : last + 1, env, meter, n.packed, selected ?? undefined);
+            callbacks?.setRow(i, at!, filters ? maskEnd : selection && n.packed ? selectionEnd : last + 1,
+              env, meter, n.packed, selected ?? undefined);
             const foldStart = settle ? meter.accrued : 0n;
             if (!grouped) {
               for (let s = 0; s < plan.aggSpecs.length; s++) {
@@ -37086,6 +37105,8 @@ export class Engine {
                   charges?.flush(meter);
                   yield COOPERATE;
                 }
+                const condition = filters && plan.aggSpecs[s]!.filter;
+                if (condition && !(yield* filters!.accepts(s, condition, n, i, scratch, env, meter))) continue;
                 const k = opKind[s]!;
                 const oc = opCol[s]!;
                 const ds = decScale[s]!;
@@ -37227,6 +37248,8 @@ export class Engine {
               }
               for (let s = 0; s < plan.aggSpecs.length; s++) {
                 if (shouldCooperate()) yield COOPERATE;
+                const condition = filters && plan.aggSpecs[s]!.filter;
+                if (condition && !(yield* filters!.accepts(s, condition, n, i, scratch, env, meter))) continue;
                 const k = opKind[s]!;
                 const oc = opCol[s]!;
                 let v: Value;
@@ -37283,6 +37306,8 @@ export class Engine {
                 charges?.flush(meter);
                 yield COOPERATE;
               }
+              const condition = filters && plan.aggSpecs[s]!.filter;
+              if (condition && !(yield* filters!.accepts(s, condition, n, i, scratch, env, meter))) continue;
               const k = opKind[s]!;
               const oc = opCol[s]!;
               const ds = decScale[s]!;
@@ -37367,9 +37392,7 @@ export class Engine {
                 COSTS.valueDecompress * BigInt(units.decompress) +
                 COSTS.storageRowRead * BigInt(visited),
             );
-            meter.charge(
-              COSTS.aggregateAccumulate * BigInt(nsurv) * BigInt(plan.aggSpecs.length),
-            );
+            meter.charge(accumulate());
           } else if (inFilter && settle) {
             // A filter error leaves what the row path would have accrued at the same error
             // (cost.md §6.2). The row path scans the whole bound, then filters, then folds: so the
@@ -37392,7 +37415,7 @@ export class Engine {
 
       // Charge the identical cost totals (unmetered lane — charge order is invisible): the scan block
       // (pageRead × (nodes + chain pages); valueDecompress × slabs; storageRowRead × rowCount) and
-      // aggregateAccumulate once per (survivor × spec). The filter's operator_eval was charged per scanned
+      // aggregateAccumulate once per accepted (survivor × spec). The filter's operator_eval was charged per scanned
       // row inside the walk.
       const scan = COSTS.pageRead * BigInt(pages + units.pages) +
               fetchCost +
@@ -37404,7 +37427,7 @@ export class Engine {
         if (plan.filter !== null && selectActualRootNode(plan) !== "Filter")
           this.recordExplainActualParent("Filter", scan + filterCost, nsurv);
       }
-      meter.charge(COSTS.aggregateAccumulate * BigInt(nsurv) * BigInt(plan.aggSpecs.length));
+      meter.charge(accumulate());
 
       if (grouped)
         return yield* this.finishLaneGroupsSteps(plan, groups, spilled, bounded, charge, resources);
@@ -39628,7 +39651,7 @@ export class Engine {
     fast: boolean,
   ): Steps<Emitter | null> {
     // Vectorized single-table aggregate (the PAX/vectorization program's executor track): a
-    // SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window, either whole-table or grouped by a
+    // SUM/COUNT/MIN/MAX/AVG with no DISTINCT / window, either whole-table or grouped by a
     // single integer column or expression (with any HAVING), folds columnar / int64-bucketed instead
     // of the row-at-a-time group machinery below (memory.md §5.4). The lane is taken where the
     // statement is not bounded-spill eligible, for a whole-table fold over a file-backed table (one
@@ -59006,13 +59029,15 @@ export function copyFloatState(to: Acc, from: Acc): void {
 // Expressions and checked sums retain left-to-right, reached charges.
 function bindOrderedTransitions(
   inputs: OrderedInput[], specs: AggSpec[], meter: Meter, debit: FoldCharges,
+  filters: AggregateFilters | undefined,
   grow?: (a: Acc, before: number) => void,
 ) {
   type Step = (accs: Acc[], j: number) => void;
-  const fixed = inputs.every((input, s) => typeof input !== "function" && specs[s]!.plan !== "sumInt");
+  const fixed = !filters && inputs.every((input, s) => typeof input !== "function" && specs[s]!.plan !== "sumInt");
   let price = 0;
   const steps = inputs.map((input, s): Step => {
     const spec = specs[s]!;
+    if (spec.plan === "countStar") return (accs) => { accs[s]!.count += 1n; };
     if (fixed && typeof input !== "function") {
       const { member, lane } = input;
       price += input.price;
@@ -59044,6 +59069,18 @@ function bindOrderedTransitions(
     };
     return (accs, j) => foldNumber(accs[s]!, read(j), meter, spec, debit);
   });
+  // Each predicate and its transition settle only after WHERE and
+  // group admission. An empty selection still admitted every group.
+  if (filters) for (const [s, mask] of filters.masks.entries()) {
+    if (!mask) continue;
+    const step = steps[s]!;
+    const units = Number(mask.cost);
+    steps[s] = (accs, j) => {
+      debit.pending += units;
+      if (mask.keep[j]) step(accs, j);
+      else filters.rejected++;
+    };
+  }
   if (steps.length === 1) {
     const step = steps[0]!;
     if (!price) return step;
@@ -65850,7 +65887,7 @@ export function hasExpressionOperand(plan: SelectPlan): boolean {
 // evaluation with the filter where the row path filters every row first, so it is always an attempt
 // the row path replaces on any error (cost.md §6.1).
 export function laneEvaluatesExpressions(plan: SelectPlan): boolean {
-  return hasExpressionOperand(plan) || plan.groupExprs.length !== 0;
+  return hasExpressionOperand(plan) || plan.groupExprs.length !== 0 || plan.aggSpecs.some((s) => s.filter);
 }
 
 // countOnlyLeaf visits a leaf without reading it: a fold over it counts the rows in a bound (the

@@ -461,6 +461,27 @@ filter's usual charges and attribution as the scan reaches each row.
 Do not speculate through lazy I/O, host calls or possible errors in the
 predicate. If selection is unavailable, keep the ordinary filter schedule.
 
+**Independent aggregate inputs.** In a direct fold, form a bounded
+window of scan positions. Resolve each surviving row's group once,
+including when no aggregate accepts it. A whole-table fold uses its
+single accumulator set even on empty input. Within that window each
+aggregate uses its own selection, the intersection of the scan selection
+and the positions where its [FILTER](aggregates.md#11-filter-where-cond--restricting-an-aggregates-input-rows)
+is TRUE. Use Boolean value semantics, including three-valued AND.
+An unfiltered sibling keeps the scan selection. COUNT(*) needs only
+the selected positions. Ordinary columns, arithmetic and callback results
+can feed different accumulators in the same pass.
+
+Apply a callback's strict argument checks after the aggregate selection.
+Only precompute selections over ready inputs with safe evaluation and
+known charges. Otherwise evaluate that condition in order before its
+operand. A rejected position must never reach that operand, including
+its callbacks. Preserve input positions through compaction. Share
+answers or transitions only for matching selections and compatible
+consumers. Keep the order of errors and the memory handover, including
+the current row when switching to spill. Account for the complete scan
+range in path capture, even for an empty selection.
+
 **Consuming results.** A compatible accumulator can read the typed
 result lane in place for the answered prefix. Use the existing type
 and aggregate rules, including exact integer width, floating-point input

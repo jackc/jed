@@ -2,7 +2,9 @@
 //! entries live in the ordinary table, including at a mid-window spill.
 mod expressions;
 mod floats;
+mod mixed;
 pub(super) use floats::FloatWindow;
+pub(super) use mixed::MixedWindow;
 
 use super::*;
 use crate::pmap::Node;
@@ -120,6 +122,7 @@ pub(super) struct Progress {
     pub read: usize,
     pub kept: usize,
     pub work: i64,
+    pub skipped: i64,
 }
 
 impl<'a> IntegerWindow<'a> {

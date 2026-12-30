@@ -9791,14 +9791,16 @@ pub(crate) fn vectorized_project_eligible(plan: &SelectPlan) -> bool {
 
 /// Inline producers lack the direct scan's host-call batching site (memory.md §5.4).
 pub(crate) fn vectorized_spec_eligible(spec: &AggSpec) -> bool {
-    direct_fold_spec(spec) && !spec.operand.as_ref().is_some_and(rexpr_calls_host_callback)
+    spec.filter.is_none()
+        && direct_fold_spec(spec)
+        && !spec.operand.as_ref().is_some_and(rexpr_calls_host_callback)
 }
 
 /// The direct fold can prefetch eligible host calls in bounded windows.
 /// Accumulators see survivors in scan order, including decimal running-sum charges.
 pub(crate) fn direct_fold_spec(spec: &AggSpec) -> bool {
     if spec.distinct
-        || spec.filter.is_some()
+        || !spec.filter.as_ref().is_none_or(discard_safe)
         || spec.osa.is_some()
         || spec.hypo.is_some()
         || spec.order.is_some()
@@ -9944,7 +9946,9 @@ pub(crate) fn has_expression_operand(plan: &SelectPlan) -> bool {
 /// the row path filters every row first, so it is always an attempt the row path replaces on any
 /// error (cost.md §6.1).
 pub(crate) fn lane_evaluates_expressions(plan: &SelectPlan) -> bool {
-    has_expression_operand(plan) || !plan.group_exprs.is_empty()
+    has_expression_operand(plan)
+        || !plan.group_exprs.is_empty()
+        || plan.agg_specs.iter().any(|s| s.filter.is_some())
 }
 
 thread_local! {

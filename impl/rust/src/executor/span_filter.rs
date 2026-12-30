@@ -85,7 +85,7 @@ impl ScratchRow {
 
 /// A filter has its own read set. A projection or aggregate may need a
 /// body only on survivors, even when the filter consumes its length.
-fn filter_reads(expr: &RExpr, types: &[ColType], mask: &[bool]) -> Vec<(usize, bool)> {
+pub(super) fn filter_reads(expr: &RExpr, types: &[ColType], mask: &[bool]) -> Vec<(usize, bool)> {
     let mut reads = vec![false; mask.len()];
     collect_touched(expr, 0, &mut reads);
     let mut bodies = vec![false; mask.len()];
@@ -162,6 +162,8 @@ impl<'a> LaneFilter<'a> {
 /// without charging a later row early. Both the scan and every prefetch
 /// use the same positions, even when the headroom shortens one batch.
 pub(super) enum FoldFilter {
+    Constant(bool),
+    Projected(pipeline::IntegerProjection, pipeline::IntegerPredicate),
     Integer(Box<pipeline::selection::Selection>, i64),
     Boolean(usize),
     Null(usize, bool),
@@ -187,6 +189,27 @@ impl FoldFilter {
         {
             return Some(Self::Boolean(*c));
         }
+        match expr {
+            RExpr::ConstBool(value) => return Some(Self::Constant(*value)),
+            RExpr::ConstNull => return Some(Self::Constant(false)),
+            _ => (),
+        }
+        // IntegerProjection checks the divisor at bind time. Only these
+        // projections are total over all stored inputs.
+        if let Some((left, test)) = pipeline::IntegerPredicate::comparison(expr)
+            && matches!(
+                left,
+                RExpr::Arith {
+                    op: ArithOp::Div | ArithOp::Mod,
+                    ..
+                }
+            )
+        {
+            return Some(Self::Projected(
+                pipeline::IntegerProjection::bind(left, types)?,
+                test,
+            ));
+        }
         let (_, test) = pipeline::IntegerPredicate::bound_column(expr, params)?;
         let selection = pipeline::selection::Selection::bind(expr, types, params)?;
         Some(Self::Integer(Box::new(selection), test.cost()))
@@ -200,6 +223,12 @@ impl FoldFilter {
         log: Option<&paths::PathLog>,
     ) -> Option<()> {
         match self {
+            Self::Constant(value) => selected.fill(*value),
+            Self::Projected(expr, test) => {
+                for (keep, i) in selected.iter_mut().zip(rows) {
+                    *keep = test.passes(expr.read(node, i).ok()?);
+                }
+            }
             Self::Integer(test, _) => {
                 let (n, _) = test.evaluate(node, rows, log)?;
                 selected.fill(false);
@@ -223,6 +252,8 @@ impl FoldFilter {
 
     pub(super) fn cost(&self) -> i64 {
         match self {
+            Self::Constant(_) => 0,
+            Self::Projected(expr, test) => expr.cost() + test.cost(),
             Self::Integer(_, unit) => *unit,
             Self::Null(..) => COSTS.operator_eval,
             Self::Boolean(_) => 0,
@@ -231,6 +262,8 @@ impl FoldFilter {
 
     pub(super) fn charge(&self, m: &mut Meter) -> Result<()> {
         match self {
+            Self::Constant(_) => m.guard(),
+            Self::Projected(_, _) => m.charge_guard(self.cost()),
             Self::Integer(_, unit) => m.charge_guard(*unit),
             Self::Null(..) => {
                 m.guard()?;

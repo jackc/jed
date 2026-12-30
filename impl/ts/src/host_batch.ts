@@ -37,7 +37,7 @@ import { integerColumn, numberOp, NULL_INTEGER } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
 import { floatProjection, type FloatBind, type FloatRead } from "./pipeline_float.ts";
 import type { PackedLeaf } from "./pmap.ts";
-import type { FoldSelection } from "./span_filter.ts";
+import type { AggregateFilters, FoldSelection } from "./span_filter.ts";
 import type { Row } from "./storage.ts";
 import { inRange, isInteger, isFloat, minOf, maxOf } from "./types.ts";
 import { overflow } from "./store.ts";
@@ -113,6 +113,8 @@ type Slot = {
   // The call node itself (in the site's expression tree) — compared by identity. A node outside this
   // site's expression list (a subquery's) never matches.
   node: HostFuncNode;
+  // Slots with a FILTER may only prefetch inside their own ready mask.
+  selection?: FoldSelection;
   // Used only after the entire window is known to fit a safe integer.
   foldPrice: number;
   // The site row index of outcomes[0].
@@ -164,12 +166,21 @@ type Slot = {
 function linkPackedInputs(slots: Slot[]): void {
   const tails = new Map<string, Slot>();
   const types = new Map<HostSig, number>();
+  const selections = new Map<FoldSelection, number>();
   let results: Map<HostFuncEntry, Map<string, Slot>> | undefined;
   let columns: Map<string, Slot> | undefined;
   sites: for (const slot of slots) {
     const { args, fn, argTypes, strict } = slot.node;
     if (!fn.laneForms || argTypes !== fn.argTypes) continue;
     let key = strict ? "!" : "?";
+    // A different aggregate mask may have the same number of accepted
+    // positions while selecting entirely different records.
+    let scope = "";
+    if (slot.selection) {
+      if (!selections.has(slot.selection)) selections.set(slot.selection, selections.size);
+      scope = "f" + selections.get(slot.selection) + "/";
+      key += scope;
+    }
     for (let j = 0; j < args.length; j++) {
       const type = argTypes[j]!;
       if (!types.has(type)) types.set(type, types.size);
@@ -250,7 +261,7 @@ function linkPackedInputs(slots: Slot[]): void {
         const form = fn.laneForms.args[j]!;
         if (arg.kind !== "column" || !PackedInput.supports(form.cls)) continue;
         columns ??= new Map();
-        const source = arg.index + ":" + types.get(argTypes[j]!);
+        const source = scope + arg.index + ":" + types.get(argTypes[j]!);
         const other = columns.get(source);
         if (!other) columns.set(source, slot);
         else if (other !== slot && (!other.common || other.common.key === source)) {
@@ -335,6 +346,7 @@ export function bindOrderedFold(
   params: Value[],
   key: number | undefined,
   filter: bigint,
+  conditions = 0n,
   callbacks?: { slots: Slot[]; charges: FoldCharges; floats?: FloatPrograms },
 ) {
   let leaf: PackedLeaf;
@@ -481,7 +493,11 @@ export function bindOrderedFold(
   };
   const reads: OrderedInput[] = [];
   for (const spec of specs) {
-    if (!spec.operand || (!callbacks && !integerAccumulator(spec))) return;
+    if (spec.plan === "countStar") {
+      reads.push(() => 1);
+      continue;
+    }
+    if (!spec.operand) return;
     if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
     if (callbacks && spec.operand.kind === "hostFunc") {
       const slot = callbacks.slots[next++];
@@ -491,16 +507,30 @@ export function bindOrderedFold(
       continue;
     }
     const projection = callbacks?.floats?.get(spec.operand);
-    if (projection) {
-      next += projection.slots;
+    // A sibling can be ordinary floating-point SQL, including a bare
+    // column. Preserve cast and arithmetic charges at each reached node.
+    const sql =
+      !projection && floatAccumulator(spec)
+        ? floatProjection(spec.operand, { types }, undefined, 6, {
+            bind: () => undefined,
+            charge: (units) => {
+              charges.pending += units;
+            },
+          })
+        : null;
+    const packed = projection?.packed ?? sql?.packed;
+    if (packed) {
+      next += projection?.slots ?? 0;
+      bound += sql?.cost ?? 0n;
       let read: FloatRead | undefined;
       binders.push((p) => {
-        read = projection.packed(p);
+        read = packed(p);
         return !!read;
       });
       reads.push((offset) => read!(first + offset));
       continue;
     }
+    if (!integerAccumulator(spec)) return;
     remaining = 64;
     const read = bind(spec.operand);
     if (!read) return;
@@ -508,7 +538,7 @@ export function bindOrderedFold(
   }
   // The callback admission proof already includes all fixed call prices.
   // Without callbacks only operators, filter and accumulator work remain.
-  const limit = (bound + filter) * BigInt(FOLD_BATCH_ROWS);
+  const limit = (bound + filter + conditions) * BigInt(FOLD_BATCH_ROWS);
   if (limit > BigInt(Number.MAX_SAFE_INTEGER)) return;
   const charges = callbacks?.charges ?? new FoldCharges(limit, filter);
   const group = key === undefined ? undefined : column(key);
@@ -672,46 +702,59 @@ export class HostBatch {
     specs: AggSpec[],
     env: EvalEnv,
     types: ColType[],
+    filters?: AggregateFilters,
   ): HostBatch | null {
     const registry = env.exec.session.environment.hostFunctions();
     if (registry === null) return null;
     const slots: Slot[] = [];
-    let batch: HostBatch | undefined;
     for (const e of keys) collect(e, registry, slots);
     if (keys.length === 1 && slots[0] && slots[0].node === keys[0] && numericOperand(slots[0].node))
       slots[0].lanes.numeric = { answered: 0 };
-    for (const s of specs) {
-      if (!s.operand) continue;
-      const next = slots.length;
+    // Discover the call sites before binding any operand. A plain
+    // arithmetic sibling can appear on either side of a callback.
+    const starts = specs.map((s, i) => {
+      const start = slots.length;
+      const selection = filters?.masks[i];
+      if (!s.operand || (s.filter && !selection)) return start;
       collect(s.operand, registry, slots);
-      const slot = slots[next];
+      if (selection) for (let j = start; j < slots.length; j++) slots[j]!.selection = selection;
+      return start;
+    });
+    if (!slots.length) return null;
+    const batch = new HostBatch(slots, registry);
+    for (const [i, s] of specs.entries()) {
+      if (!s.operand) continue;
+      const start = starts[i]!;
+      const end = starts[i + 1] ?? slots.length;
+      const slot = start < end ? slots[start] : undefined;
       if (slot && slot.node === s.operand && numericOperand(slot.node, s))
         slot.lanes.numeric = { answered: 0 };
       else if (
-        slot &&
         floatAccumulator(s) &&
         ((s.operand.kind === "arith" && isFloat(s.operand.result)) ||
           (s.operand.kind === "cast" && isFloat(s.operand.target)))
       ) {
-        batch ??= new HostBatch(slots, registry);
-        batch.bindFloat(s.operand, slots.slice(next), types);
+        batch.bindFloat(s.operand, slots.slice(start, end), types);
       } else if (
-        slot &&
         integerAccumulator(s) &&
         (s.operand.kind === "arith" || s.operand.kind === "neg")
       ) {
-        batch ??= new HostBatch(slots, registry);
-        batch.bindArithmetic(s.operand, slots.slice(next), types, env.params);
+        batch.bindArithmetic(s.operand, slots.slice(start, end), types, env.params);
       }
     }
     if (slots.length > 1) linkPackedInputs(slots);
-    return slots.length === 0 ? null : (batch ?? new HostBatch(slots, registry));
+    return batch;
   }
 
   // Only complete, fixed-price operands can share the budget proof.
   // An i64 input summed over an i64 row count spans at most ten
   // base-10000 groups. Use the actual work at each transition.
-  bindCharges(specs: AggSpec[], filter: bigint, grouped: boolean): FoldCharges | undefined {
+  bindCharges(
+    specs: AggSpec[],
+    filter: bigint,
+    grouped: boolean,
+    conditions = 0n,
+  ): FoldCharges | undefined {
     if (this.slots.some(({ node }) => node.fn.perByte !== 0n || node.info?.prep)) return;
     let bound = this.arithmeticCost + (grouped ? COSTS.stateEntry : 0n);
     for (const spec of specs) {
@@ -719,10 +762,10 @@ export class HostBatch {
       if (!e) continue;
       if (e.kind === "hostFunc" && this.slots.some((s) => s.node === e && s.lanes.numeric))
         bound += e.fn.cost;
-      else if (!this.composed?.has(e) && !this.floatPrograms?.has(e)) return;
+      else if (e.kind !== "column" && !this.composed?.has(e) && !this.floatPrograms?.has(e)) return;
       if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
     }
-    const window = (bound + filter) * BigInt(FOLD_BATCH_ROWS);
+    const window = (bound + filter + conditions) * BigInt(FOLD_BATCH_ROWS);
     if (window > BigInt(Number.MAX_SAFE_INTEGER)) return;
     this.charges = new FoldCharges(window, filter);
     return this.charges;
@@ -732,7 +775,7 @@ export class HostBatch {
   // gather proves that a missing position is a rejection or a strict NULL.
   // On any decline, keep all prefetched outcomes live for the row reader.
   bindReduction(specs: AggSpec[], types: ColType[], params: Value[], key?: number) {
-    if (!this.charges || specs.some((spec) => !spec.operand)) return;
+    if (!this.charges) return;
     let repeated = false;
     for (const slot of this.slots) {
       if (!slot.lanes.numeric) return;
@@ -786,7 +829,7 @@ export class HostBatch {
           meter,
           meter.headroom(),
           leaf,
-          selected ?? undefined,
+          slot.selection ?? selected ?? undefined,
         );
         if (!complete) return false;
         if (slot.snapshot) {
@@ -797,8 +840,13 @@ export class HostBatch {
       }
       return true;
     };
-    if (key !== undefined || this.composed || this.floatPrograms) {
-      const window = bindOrderedFold(specs, types, params, key, 0n, {
+    if (
+      key !== undefined ||
+      this.composed ||
+      this.floatPrograms ||
+      specs.some((s) => s.filter || s.operand?.kind !== "hostFunc")
+    ) {
+      const window = bindOrderedFold(specs, types, params, key, 0n, 0n, {
         slots: this.slots,
         charges: this.charges,
         floats: this.floatPrograms,
@@ -844,11 +892,21 @@ export class HostBatch {
     this.row = i;
     this.pass++;
     for (const slot of this.slots) {
-      if (slot.disabled) continue;
+      if (slot.disabled || (slot.selection && slot.selection.first < 0)) continue;
       if (i < slot.base || i >= slot.base + slot.valid) {
         const active = this.charges?.active;
         if (active) this.charges!.flush(meter);
-        this.prefetch(slot, i, rows, end, env, meter, meter.headroom(), leaf, selected);
+        this.prefetch(
+          slot,
+          i,
+          rows,
+          end,
+          env,
+          meter,
+          meter.headroom(),
+          leaf,
+          slot.selection ?? selected,
+        );
         if (active) this.charges!.begin(meter);
       }
     }
