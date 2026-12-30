@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'tmpdir'
 require_relative '../lib/jed_native'
 
 # SQL result/cost cases are shared corpus entries. These checks cover the host
@@ -40,7 +41,22 @@ module NativeSpillTests
     end
     rows.close
     raise 'scratch state charge leaked' unless account.used.zero?
+    spilled_nan_groups
     puts 'ruby-native spill: bounded runs, stable merge, repeatable spools, disk state and memory release passed'
+  end
+
+  # A NaN read back from scratch is a new object, which a Ruby hash takes for another key.
+  def spilled_nan_groups
+    Dir.mktmpdir do |directory|
+      JedNative.create(File.join(directory, 'nan.jed'), locking: :exclusive, work_mem: 600) do |database|
+        database.execute('create table n (id int primary key, f float8)')
+        database.execute("insert into n select i, case when i % 3 = 0 then 'NaN'::float8 else (i % 40)::float8 end from generate_series(1, 400) g(i)")
+        rows = database.execute('select f, count(*), count(distinct f) from n group by f order by f').rows
+        expected = (1..400).reject { |i| (i % 3).zero? }.group_by { |i| (i % 40).to_f }.sort.map { |key, ids| [key, ids.length, 1] }
+        raise 'spilled groups changed' unless rows[0...-1] == expected
+        raise 'spilled NaN keys split their group' unless rows.last[0].nan? && rows.last.drop(1) == [133, 1]
+      end
+    end
   end
 end
 
