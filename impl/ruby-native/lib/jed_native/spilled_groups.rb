@@ -314,7 +314,7 @@ module JedNative
     def add((value))
       seen!
       return if strict? && value.nil?
-      @engine.charge_checked
+      @engine.charge_checked(1 + @engine.zone_render_count(value))
       @breaks ||= value.is_a?(ArrayValue) || value.is_a?(CompositeValue)
       @groups.retain(@index, [json_image(value, @call.args.first)])
     end
@@ -336,7 +336,7 @@ module JedNative
     def add((key, value))
       seen!
       skipped = strict? && value.nil?
-      @engine.charge_checked unless skipped
+      @engine.charge_checked(1 + @engine.zone_render_count(key) + @engine.zone_render_count(value)) unless skipped
       raise Error.new(binary? ? '22023' : '22004', 'JSON object key must not be null') if key.nil?
       raise Error.new('22023', 'JSON object key must be scalar') if key.is_a?(Array) || key.is_a?(JsonValue)
       key = @engine.json_key_text(key, @call.args[0].type)

@@ -86,10 +86,12 @@ module JedNative
       self.class.new(@coefficient * 10**(s - @scale) + other.coefficient * 10**(s - other.scale), s, check: false)
     end
     def in_range = self.class.new(@coefficient, @scale)
+    # The product at its full scale and any size.
+    def multiply_exact(other) = self.class.new(@coefficient * other.coefficient, @scale + other.scale, check: false)
     def -(other) = self + -self.class.parse(other)
     def *(other)
       other = self.class.parse(other)
-      value = self.class.new(@coefficient * other.coefficient, @scale + other.scale, check: false)
+      value = multiply_exact(other)
       value.round([value.scale, MAX_SCALE].min)
     end
     def division_scale(other)
@@ -109,7 +111,7 @@ module JedNative
       other = self.class.parse(other)
       divide(other, division_scale(other))
     end
-    def divide(other, scale)
+    def divide(other, scale, check: true)
       other = self.class.parse(other)
       raise Error.new('22012', 'division by zero') if other.zero?
       shift = scale + other.scale - @scale
@@ -118,7 +120,7 @@ module JedNative
       q, r = numerator.divmod(denominator)
       q += 1 if r * 2 >= denominator
       q = -q if negative? != other.negative?
-      self.class.new(q, scale)
+      self.class.new(q, scale, check: check)
     end
     # The whole quotient, truncated toward zero.
     def quotient(other)
@@ -579,7 +581,10 @@ module JedNative
     end
     private :spanning
 
+    # An integer element is assigned to a narrower element type here, after the NULL
+    # check, so an operand beside a NULL is never refused (range-functions.md §3).
     def contains?(value)
+      Types.check_integer(value, @element_type) if value.is_a?(Integer) && Types::INTEGER_BITS.key?(@element_type)
       return true if value.is_a?(RangeValue) && value.empty
       return false if @empty
       return value.empty || (contains_bound?(value.lower, value.lower_inc, true) && contains_bound?(value.upper, value.upper_inc, false)) if value.is_a?(RangeValue)

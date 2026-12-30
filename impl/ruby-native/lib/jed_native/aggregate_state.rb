@@ -169,7 +169,7 @@ module JedNative
         value = values[0]
         seen = true
         next if strict && value.nil?
-        charge_checked
+        charge_checked(1 + zone_render_count(value))
         converted = json_image_value(value, argument.type, argument, binary: binary)
         data << converted.value
         next if binary
@@ -192,7 +192,7 @@ module JedNative
       add = lambda do |(key, value)|
         seen = true
         skipped = strict && value.nil?
-        charge_checked unless skipped
+        charge_checked(1 + zone_render_count(key) + zone_render_count(value)) unless skipped
         raise Error.new(binary ? '22023' : '22004', 'JSON object key must not be null') if key.nil?
         raise Error.new('22023', 'JSON object key must be scalar') if key.is_a?(Array) || key.is_a?(JsonValue)
         key = json_key_text(key, expression.args[0].type)
@@ -208,6 +208,7 @@ module JedNative
 
     def sample_moment?(name) = %w[var_samp variance stddev_samp stddev].include?(name)
 
+    # The sums keep every digit. Only the result has a range.
     def decimal_moment_state(name)
       count = 0
       sum = square_sum = Decimal.new(0)
@@ -215,21 +216,24 @@ module JedNative
         next if values[0].nil?
         value = Decimal.parse(values[0])
         decimal_aggregate_work(value, value, :*)
-        square = value * value
+        square = value.multiply_exact(value)
         decimal_aggregate_work(sum, value, :+)
-        sum += value
+        sum = sum.accumulate(value)
         decimal_aggregate_work(square_sum, square, :+)
-        square_sum += square
+        square_sum = square_sum.accumulate(square)
         count += 1
       end
       result = lambda do
         sample = sample_moment?(name)
         next if count.zero? || sample && count < 2
         size = Decimal.new(count)
-        numerator = size * square_sum - sum * sum
+        squared = sum.multiply_exact(sum)
+        numerator = size.multiply_exact(square_sum).accumulate(Decimal.new(-squared.coefficient, squared.scale, check: false))
         next Decimal.new(0) unless numerator.positive?
-        variance = numerator / (size * Decimal.new(sample ? count - 1 : count))
-        name.start_with?('stddev') ? aggregate_decimal_sqrt(variance, variance.scale) : variance
+        divisor = Decimal.new(count * (sample ? count - 1 : count))
+        root = name.start_with?('stddev')
+        variance = numerator.divide(divisor, numerator.division_scale(divisor), check: !root)
+        root ? aggregate_decimal_sqrt(variance, variance.scale) : variance
       end
       AggregateState.new(add, result, nil, -> { [count, sum, square_sum] }, ->(packed) { count, sum, square_sum = packed })
     end

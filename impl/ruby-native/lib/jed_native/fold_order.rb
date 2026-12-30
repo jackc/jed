@@ -35,7 +35,9 @@ module JedNative
 
     # Whether an aggregate can fail on a value it takes.
     def refuses_values?(aggregate)
-      return true if aggregate.extra[:host_aggregate]
+      return true if aggregate.extra[:host_aggregate] || AggregateExecution::PAIRS.include?(aggregate.value)
+      # The float transition overflows on the value that takes it past the range.
+      return %w[f32 f64].include?(aggregate.args.first.type) if AggregateExecution::MOMENTS.include?(aggregate.value)
       aggregate.value == 'array_agg' ? aggregate.args.first.type.end_with?('[]') : aggregate.value.include?('_object_agg')
     end
 

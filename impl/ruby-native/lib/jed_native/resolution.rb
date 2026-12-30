@@ -55,6 +55,9 @@ module JedNative
         # An array cast with the same element type is the identity (array.md
         # §7), including a constructor whose elements already have that type.
         return arg if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
+        # So is the cast of a constant that already has the type, but for a number or a boolean.
+        return arg if arg.kind == :literal && arg.type == expression.type && !expression.extra&.dig(:type_mod) &&
+                      NULL_CAST_TYPES.include?(arg.type) && !arg.extra&.dig(:untyped)
         if arg.kind == :literal && arg.value.nil? && %w[unknown null].include?(arg.type) &&
            (expression.type.end_with?('[]') || NULL_CAST_TYPES.include?(expression.type) || Types::RANGES.key?(expression.type) || @types.key?(expression.type) || enum_type(expression.type))
           return Expression.new(kind: :literal, type: expression.type, value: nil)
@@ -96,7 +99,7 @@ module JedNative
             expression.type = 'bytea'
           elsif expression.type == 'text'
             expression.args = expression.args.map do |arg|
-              if %w[text unknown].include?(arg.type)
+              if %w[text unknown null].include?(arg.type)
                 arg
               else
                 Expression.new(kind: :cast, type: 'text', args: [arg])

@@ -195,6 +195,17 @@ module JedNative
       @regex_dispatch_active = false if owns_regex
     end
 
+    MATCH_OPERATORS = ['~', '~*', '!~', '!~*', 'similar to', 'not similar to'].freeze
+
+    def regex_node?(node)
+      return node.any? { |item| regex_node?(item) } if node.is_a?(Array)
+      return false unless node.is_a?(Hash)
+      return true if node[:kind] == :binary && MATCH_OPERATORS.include?(node[:op])
+      return true if node[:kind] == :call && (RegexFunctions::NAMES.include?(node[:name]) || node[:name] == 'substring')
+
+      node.each_value.any? { |value| regex_node?(value) }
+    end
+
     def compile(node, columns)
       similar = node[:kind] == :binary && ['similar to', 'not similar to'].include?(node[:op])
       if node[:kind] == :binary && (similar || %w[~ ~* !~ !~*].include?(node[:op]))

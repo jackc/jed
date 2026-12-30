@@ -12,7 +12,8 @@ module JedNative
       name = node[:name]
       if %w[json_object jsonb_object].include?(name)
         raise Error.new('42883', 'JSON object requires one or two text arrays') unless args.length.between?(1, 2)
-        args = args.map { |arg| json_adapt_argument(arg.type == 'bpchar[]' ? Expression.new(kind: :cast, type: 'text[]', args: [arg]) : arg, 'text[]') }
+        args = args.map { |arg| arg.type == 'bpchar[]' ? Expression.new(kind: :cast, type: 'text[]', args: [arg]) : arg }
+        args = json_adapt_arguments(args, ['text[]'] * args.length)
       elsif !name.include?('_build_')
         maximum = %w[array_to_json row_to_json].include?(name) ? 2 : 1
         raise Error.new('42883', 'invalid JSON function arity') unless args.length.between?(1, maximum)
@@ -104,7 +105,7 @@ module JedNative
         args = args[0...-1] + array.map { Expression.new(kind: :literal, type: type) }
         values.concat(array)
       end
-      charge_checked(values.length) if name.include?('_build_')
+      charge_checked(values.length + zone_render_count(values)) if name.include?('_build_')
       if %w[json_object jsonb_object].include?(name)
         return nil if values.any?(&:nil?)
         if values.length == 2
@@ -136,6 +137,7 @@ module JedNative
         text = '{' + pairs.join(', ') + '}'
       else
         return nil if values[0].nil? || values.length > 1 && values[1].nil?
+        charge_zone_renders(values[0])
         text = json_image_text(values[0], args[0].type, args[0], pretty: values[1] == true)
       end
       result = JsonValue.parse(text, binary: binary)

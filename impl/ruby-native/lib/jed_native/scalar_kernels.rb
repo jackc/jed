@@ -63,7 +63,8 @@ module JedNative
       when 'array_to_string'
         return nil if a.nil? || b.nil?
         context&.charge_checked(LogicalMemory.payload(a))
-        items = a.filter_map { |value| value.nil? ? c : scalar_output_text(value, a.element_type, context) }
+        context&.charge_zone_renders(a)
+        items = a.filter_map { |value| value.nil? ? c : scalar_text(value, a.element_type, context) }
         reserve(context, items.sum(&:bytesize) + [items.length - 1, 0].max * b.bytesize)
         items.join(b)
       when 'concat'
@@ -94,13 +95,14 @@ module JedNative
     end
 
     def scalar_output_text(value, type, context)
+      context&.charge_zone_renders(value)
+      scalar_text(value, type, context)
+    end
+
+    def scalar_text(value, type, context)
       return 't' if value == true
       return 'f' if value == false
-      return context.render_value(value, type, meter: true) if context&.respond_to?(:render_value)
-      if value.is_a?(TimestampValue) && value.zoned && value.micros.is_a?(Integer)
-        context&.charge_checked
-      end
-      Types.format(value, type)
+      context ? context.render_value(value, type) : Types.format(value, type)
     end
 
     def json_pretty_bytes(value, level = 0)

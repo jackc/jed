@@ -95,6 +95,15 @@ module JedNative
       with_zone_metered { cast_value(value, type, source_type: source) }
     end
 
+    # timezone has no row for an untyped value that is not a constant.
+    def compile(node, columns)
+      expression = super
+      if expression.kind == :call && expression.value == 'timezone' && %w[unknown null].include?(expression.args[1].type) && expression.args[1].kind != :literal
+        raise Error.new('42883', 'function timezone(text, unknown) does not exist')
+      end
+      expression
+    end
+
     def session_input_type?(type) = !!host_type(type.delete_suffix('[]'))&.session_input
 
     # What the block returns, and whether a literal in it was read in the session's zone.
@@ -156,12 +165,32 @@ module JedNative
       wall + suffix + era
     end
 
+    # How many finite timestamptz values a session-zone render of the value converts.
+    def zone_render_count(value)
+      case value
+      when TimestampValue then value.zoned && !value.micros.is_a?(Float) ? 1 : 0
+      when RangeValue then zone_render_count(value.lower) + zone_render_count(value.upper)
+      when Array then value.sum { |item| zone_render_count(item) }
+      else 0
+      end
+    end
+
+    # Those conversions are charged and guarded before any is rendered (timezones.md §9.5).
+    def charge_zone_renders(value)
+      count = zone_render_count(value)
+      charge_checked(count) if count.positive?
+    end
+
+    def render_metered(value, type = nil)
+      charge_zone_renders(value)
+      render_value(value, type)
+    end
+
     # Canonical values retain UTC. The host-facing renderer uses this session's
     # zone recursively, including timestamps inside records, arrays and ranges.
-    def render_value(value, type = nil, meter: false)
+    def render_value(value, type = nil)
       return 'NULL' if value.nil?
       if value.is_a?(TimestampValue) && value.zoned
-        charge_checked if meter && !value.micros.is_a?(Float)
         return render_timestamp(value)
       elsif value.is_a?(ArrayValue)
         prefix = value.lower_bounds.any? { |bound| bound != 1 } ? value.dimensions.each_with_index.map { |size, i| "[#{value.lower_bounds[i]}:#{value.lower_bounds[i] + size - 1}]" }.join + '=' : ''
@@ -173,7 +202,7 @@ module JedNative
             else
               element = value[offset]
               offset += 1
-              text = element == true ? 't' : element == false ? 'f' : render_value(element, value.element_type, meter: meter)
+              text = element == true ? 't' : element == false ? 'f' : render_value(element, value.element_type)
               element.nil? ? 'NULL' : Types.container_quote(text, /[{},"\\\s]|\ANULL\z/i)
             end
           end
@@ -182,10 +211,10 @@ module JedNative
         return prefix + render.call(0)
       elsif value.is_a?(CompositeValue)
         types = @types[value.type_name]&.map { |field| field[:type] } || value.field_types
-        return '(' + value.each_with_index.map { |element, index| element.nil? ? '' : Types.record_quote(element == true ? 't' : element == false ? 'f' : render_value(element, types&.[](index), meter: meter)) }.join(',') + ')'
+        return '(' + value.each_with_index.map { |element, index| element.nil? ? '' : Types.record_quote(element == true ? 't' : element == false ? 'f' : render_value(element, types&.[](index))) }.join(',') + ')'
       elsif value.is_a?(RangeValue)
         return 'empty' if value.empty
-        bounds = [value.lower, value.upper].map { |bound| bound.nil? ? '' : Types.container_quote(render_value(bound, value.element_type, meter: meter), /[,()\[\]"\\\s]/) }
+        bounds = [value.lower, value.upper].map { |bound| bound.nil? ? '' : Types.container_quote(render_value(bound, value.element_type), /[,()\[\]"\\\s]/) }
         return (value.lower_inc ? '[' : '(') + bounds.join(',') + (value.upper_inc ? ']' : ')')
       end
       Types.format(value, type)
@@ -194,7 +223,7 @@ module JedNative
     def cast_value(value, type, source_type: nil)
       return nil if value.nil?
       if type == 'text' && (value.is_a?(TimestampValue) && value.zoned || value.is_a?(ArrayValue) || value.is_a?(CompositeValue) || value.is_a?(RangeValue))
-        return render_value(value, source_type, meter: true)
+        return render_metered(value, source_type)
       elsif type.end_with?('[]')
         element_type = type[0...-2]
         return Types.parse_array(value, element_type) { |item| cast_value(item, element_type) } if value.is_a?(String)
@@ -236,10 +265,9 @@ module JedNative
 
     def json_image_text(value, type, expression = nil, pretty: false)
       if value.is_a?(TimestampValue) && value.zoned
-        charge_checked unless value.micros.is_a?(Float)
         return JsonValue.escape(render_timestamp(value, json: true))
       elsif value.is_a?(RangeValue)
-        return JsonValue.escape(render_value(value, type, meter: true))
+        return JsonValue.escape(render_value(value, type))
       end
       super
     end

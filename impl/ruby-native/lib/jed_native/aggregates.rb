@@ -21,15 +21,7 @@ module JedNative
     NUMERIC = %w[i16 i32 i64 decimal f32 f64 unknown null].freeze
 
     def evaluate(expression, row, group = nil)
-      state = group && @aggregate_group_states && @aggregate_group_states[group.object_id]
-      if expression.kind == :grouping
-        raise Error.new('42803', 'GROUPING requires a grouped query') unless state
-        return expression.args.reduce(0) do |mask, argument|
-          signature = aggregate_expression_key(argument)
-          raise Error.new('42803', 'GROUPING argument must be a grouping expression') unless state[:keys].key?(signature)
-          (mask << 1) | (state[:active].include?(signature) ? 0 : 1)
-        end
-      end
+      raise Error.new('42803', 'GROUPING requires a grouped query') if expression.kind == :grouping
       super
     end
 
@@ -263,11 +255,6 @@ module JedNative
       result
     end
 
-    def aggregate_expression_key(expression)
-      [expression.kind, expression.type, expression.value,
-       (expression.args || []).map { |arg| arg.is_a?(Expression) ? aggregate_expression_key(arg) : arg }]
-    end
-
     # Whether output columns of one name are one expression written again (grammar.md §10). A cast that
     # resolves to its operand is still another expression.
     def same_outputs?(nodes)
@@ -359,7 +346,7 @@ module JedNative
         end
         types = expression.args.map { |arg| Types.base(arg.type) }
         types.each_index do |i|
-          next unless types[1 - i] == 'bytea' && expression.args[i].extra.is_a?(Hash) && expression.args[i].extra[:untyped]
+          next unless types[1 - i] == 'bytea' && expression.args[i].value.is_a?(String) && expression.args[i].extra.is_a?(Hash) && expression.args[i].extra[:untyped]
           expression.args[i].type = 'bytea'
           expression.args[i].value = cast_value(expression.args[i].value, 'bytea')
           types[i] = 'bytea'
@@ -564,8 +551,8 @@ module JedNative
       lambda do |row|
         next if filter && evaluate(filter, row) != true
         charge_checked if charged
-        values = argument_kernel ? argument_kernel.call(self, row, @params) : counted ? [stored_null?(counted, row) ? nil : true] : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }
         charge_checked if extra_charge
+        values = argument_kernel ? argument_kernel.call(self, row, @params) : counted ? [stored_null?(counted, row) ? nil : true] : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }
         if ordered
           keys = orderings.map { |compiled, _| evaluate(compiled, row) }
           charge_sort_keys(keys, labels)

@@ -1,0 +1,110 @@
+# frozen_string_literal: true
+
+require_relative '../lib/jed_native'
+
+# What a refused or failed statement has already spent. The corpus pins the cost of statements that
+# succeed. The other cores give the same numbers.
+module NativeAccrualTests
+  UNIT = 1000
+
+  module_function
+
+  def spent(session, sql)
+    before = session.lifetime_cost
+    session.execute(sql)
+    [nil, session.lifetime_cost - before]
+  rescue JedNative::Error => error
+    [error.sqlstate, session.lifetime_cost - before]
+  end
+
+  def check(session, expected)
+    expected.each do |sql, outcome|
+      actual = spent(session, sql)
+      raise "#{sql} gave #{actual.inspect}, not #{outcome.inspect}" unless actual == outcome
+    end
+  end
+
+  # Several arguments are one row value, charged before its parts (cost.md §3).
+  def failing_folds
+    JedNative.memory do |db|
+      session = db.session
+      session.execute('CREATE TABLE t (id i32 PRIMARY KEY, tx text)')
+      session.execute("INSERT INTO t SELECT g, 'a' || g FROM generate_series(1, 8) AS g")
+      check(session, {
+              "SELECT string_agg((1 / (id - 3))::text, ',') FROM t" => ['22012', 24],
+              'SELECT max((1 / (id - 3))::text) FROM t' => ['22012', 21],
+              'SELECT corr(id, 1 / (id - 3)) FROM t' => ['22012', 27],
+              'SELECT json_object_agg((1 / (id - 3))::text, 1) FROM t' => ['22012', 26]
+            })
+    end
+  end
+
+  # A row folds into every aggregate before the next, so an overflow owes only the rows it reached.
+  def overflowing_moments
+    JedNative.memory do |db|
+      session = db.session
+      session.execute('CREATE TABLE f (id i32 PRIMARY KEY, k i32, x f64)')
+      session.execute('INSERT INTO f VALUES (1, 1, 1), (2, 1, 1e200), (3, 2, 2), (4, 2, 3e300), (5, 1, 1e308), (6, 1, -1e308)')
+      check(session, {
+              'SELECT stddev(x) FROM f' => ['22003', 9],
+              'SELECT stddev(x), count(*) FROM f' => ['22003', 10],
+              'SELECT k, stddev(x), count(*) FROM f GROUP BY k' => ['22003', 22],
+              'SELECT k, corr(x, x), count(*) FROM f GROUP BY k' => ['22003', 24]
+            })
+    end
+  end
+
+  # The square of a long value keeps every digit, and so does the sum of squares.
+  def long_moments
+    JedNative.memory do |db|
+      session = db.session
+      session.execute('CREATE TABLE d (id i32 PRIMARY KEY, n decimal)')
+      session.execute('INSERT INTO d VALUES (1, 1.5), (2, 2.5), (3, 3.25), (4, 0)')
+      check(session, {
+              'SELECT stddev(round(n, 8191)) FROM d' => [nil, 12_607_491],
+              'SELECT stddev(round(n, 10000)) FROM d' => [nil, 18_795_014]
+            })
+    end
+  end
+
+  # How many units of scalar output a statement reserves: the evaluations of an index key that count.
+  def reserved_units(setup, sql)
+    (0..40).find do |units|
+      JedNative.memory do |db|
+        session = db.session
+        session.execute('CREATE TABLE t (id i32 PRIMARY KEY, n i32, v text)')
+        session.execute("INSERT INTO t SELECT g, g, 'a' FROM generate_series(1, 5) AS g")
+        session.execute(setup) if setup
+        session.max_scalar_bytes = units * UNIT + UNIT / 2
+        session.execute(sql)
+        true
+      rescue JedNative::Error => error
+        raise unless error.sqlstate == '54P04'
+        false
+      end
+    end
+  end
+
+  def index_keys
+    key = "length(repeat('x', #{UNIT} + 0 * n))"
+    plain, unique = "CREATE INDEX ix ON t ((#{key}))", "CREATE UNIQUE INDEX ix ON t (id, (#{key}))"
+    { [nil, plain] => 5, [nil, unique] => 10, [plain, 'REINDEX TABLE t'] => 5,
+      [plain, "INSERT INTO t VALUES (10, 10, 'b')"] => 1, [unique, "INSERT INTO t VALUES (10, 10, 'b')"] => 2,
+      [plain, "INSERT INTO t VALUES (10, 10, 'b'), (11, 11, 'b')"] => 2,
+      [plain, "INSERT INTO t VALUES (10, 10, 'b') ON CONFLICT (id) DO UPDATE SET v = 'c'"] => 1,
+      [plain, 'ALTER TABLE t ALTER COLUMN n TYPE i64'] => 5, [unique, 'ALTER TABLE t ALTER COLUMN n TYPE i64'] => 10 }.each do |(setup, sql), units|
+      actual = reserved_units(setup, sql)
+      raise "#{setup}: #{sql} reserved #{actual} units, not #{units}" unless actual == units
+    end
+  end
+
+  def run
+    failing_folds
+    overflowing_moments
+    long_moments
+    index_keys
+    puts 'ruby-native accrual: failed folds, overflowing and long moments, and index key reservations passed'
+  end
+end
+
+NativeAccrualTests.run
