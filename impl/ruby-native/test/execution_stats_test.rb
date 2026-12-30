@@ -11,6 +11,8 @@ module RubyExecutionStatsTest
     'SELECT id FROM orders',
     'SELECT id FROM orders WHERE amount > 0',
     'SELECT id FROM orders WHERE id = 3',
+    'SELECT id FROM orders WHERE id = 77',
+    'SELECT amount+1 FROM orders o WHERE EXISTS (SELECT 1 FROM orders i WHERE i.amount=o.id*100)',
     'SELECT count(*), sum(amount) FROM orders WHERE amount > 0',
     'SELECT amount FROM orders WHERE amount > 0 LIMIT 2',
     'SELECT v FROM (SELECT amount+1 AS v FROM orders WHERE amount>0 LIMIT 4) d WHERE v>0 LIMIT 2',
@@ -22,6 +24,8 @@ module RubyExecutionStatsTest
     'SELECT id FROM orders UNION ALL SELECT id FROM orders',
     'SELECT * FROM generate_series(1,4) g WHERE g>2',
     'SELECT 1',
+    'SELECT 1 WHERE uuidv4() IS NULL',
+    'SELECT 1 WHERE 1=2',
     'VALUES (1),(2)'
   ].freeze
   COUNTS = %i[actual_rows input_rows rows_removed loops hash_build_rows hash_probe_rows].freeze
@@ -63,6 +67,24 @@ module RubyExecutionStatsTest
     counts = plain.execute("EXPLAIN (ANALYZE, VERBOSE) #{sql}").rows.drop(1).map { |row| row.last(COUNTS.length) }
     nodes = stats.plan.map { |node| node.to_h.values_at(*COUNTS) }
     assert(nodes == counts, "#{sql}: #{nodes} for #{counts}")
+  end
+
+  # A kept plan shows the estimates of the values bound now, which can differ
+  # where its choices do not.
+  def parameters(database)
+    session = database.session(capture_plan: true)
+    ['SELECT id FROM orders WHERE amount > $1::integer', 'SELECT id FROM orders WHERE id = $1::integer', 'SELECT $1::integer'].each do |sql|
+      statement = session.prepare(sql)
+      [100, 400, nil, 100, 9_000].each do |value|
+        rows = session.query_prepared(statement, value)
+        rows.to_a
+        nodes = rows.stats.plan.map { |node| [node.depth + 1, node.node, node.detail, node.estimated_rows, node.estimated_cost, node.actual_cost] }
+        plain = database.session
+        lines = plain.execute("EXPLAIN ANALYZE #{sql}", value).rows.drop(1)
+        plain.close
+        assert(nodes == lines, "#{sql} for #{value.inspect}: #{nodes} for #{lines}")
+      end
+    end
   end
 
   # A contradiction measures a zero at every step below its filter, and the
@@ -107,6 +129,8 @@ module RubyExecutionStatsTest
     database.execute('INSERT INTO orders SELECT g, g*100 FROM generate_series(1,5) g')
     session, plain = database.session(capture_plan: true), database.session
     QUERIES.each { |sql| measured(session, plain, sql) }
+    database.execute('ANALYZE orders')
+    parameters(database)
     unread_steps(session)
     unfinished(session)
     puts 'execution stats: ok'

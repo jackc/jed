@@ -221,9 +221,13 @@ with their estimates) and `plan_choices`, a request that
 ([plan-replay.md](../../spec/design/plan-replay.md)). A malformed, unsupported or
 unavailable request is refused as the specification says. The statement runs the
 requested plan, and at the end of the rows each `plan` node has the actual cost
-and counts that `EXPLAIN ANALYZE` reports. A captured read does not use the
-specialized point and scalar cursors. The `capture_paths` option of
-[api.md](../../spec/design/api.md) is not implemented.
+and counts that `EXPLAIN ANALYZE` reports. A captured read of one table does not
+use the loop that fuses its scan, filter and projection. A session opened with
+`capture_paths: true` adds `paths`, the physical paths the read took
+([api.md](../../spec/design/api.md)): a `path` label, `calls`, `rows`,
+`materialized_rows` and `decoded_bytes`. This core works on one row at a time, so its
+filters, projections and aggregates report only `row` labels, and `decoded_bytes`
+is always unknown (−1).
 
 An immutable `Environment` can register Ruby scalar or batch functions with
 `register_function(name:, args:, returns:, ...)`. Pass it as `environment:` when

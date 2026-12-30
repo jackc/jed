@@ -12,15 +12,19 @@ module JedNative
     Line = Struct.new(:depth, :node, :detail, :estimate, :site, :measured)
 
     def explain(statement, verbose: false)
+      plan = plan_statement(statement)
+      [plan, rendered_lines(plan, verbose)]
+    end
+
+    # The lines of a plan with their estimates.
+    def rendered_lines(plan, verbose)
       @lines = []
       @verbose = verbose
-      plan = plan_statement(statement)
       render(plan, 0)
       estimates = estimate_query_or_mutation(plan).nodes
       raise Error.new('XX000', "EXPLAIN renders #{@lines.length} nodes for #{estimates.length} estimates") unless estimates.length == @lines.length
 
       @lines.each_with_index { |line, index| line.estimate = estimates[index] }
-      [plan, @lines]
     end
 
     # How the statement's rows reach the host: `streaming` pulls the scan as the

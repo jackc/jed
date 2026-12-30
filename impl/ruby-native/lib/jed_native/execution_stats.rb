@@ -5,7 +5,7 @@ module JedNative
   # execution statistics"). A count that is not known is -1.
   PlanNode = Struct.new(:depth, :node, :detail, :estimated_rows, :estimated_cost, :actual_cost,
                         :actual_rows, :input_rows, :rows_removed, :loops, :hash_build_rows, :hash_probe_rows)
-  ExecutionStats = Struct.new(:actual_rows, :actual_cost, :complete, :plan, :plan_choices)
+  ExecutionStats = Struct.new(:actual_rows, :actual_cost, :complete, :plan, :plan_choices, :paths)
 
   # The plan a cursor captured, which is the one it runs, and the request that
   # reproduces it.
@@ -33,12 +33,13 @@ module JedNative
   end
 
   module PlanCapture
-    attr_accessor :capture_plan
+    attr_accessor :capture_plan, :capture_paths
+    attr_accessor :paths
     attr_writer :captured_read
 
-    def initialize(capture_plan: false, **options)
+    def initialize(capture_plan: false, capture_paths: false, **options)
       super(**options)
-      @capture_plan = capture_plan
+      @capture_plan, @capture_paths = capture_plan, capture_paths
     end
 
     # Plans a read before its cursor opens: a request that cannot be met fails
@@ -53,11 +54,11 @@ module JedNative
       saved = [@params, @native_binding_types, @native_binding_active]
       @params = binding.admit(params)
       @native_binding_types, @native_binding_active = binding.types, true
-      planner = QueryPlanner.new(self, @params)
-      plan, lines = planner.explain(ast)
+      custom = custom_plan(ast)
       return unless @capture_plan
 
-      CapturedPlan.new(plan, lines, planner.plan_choices(plan) || [], PlanProfile.new { @session_cost.total })
+      rendering = plan_rendering(custom)
+      CapturedPlan.new(custom.plan, rendering.lines, rendering.choices, PlanProfile.new { @session_cost.total })
     ensure
       @params, @native_binding_types, @native_binding_active = saved if saved
     end
@@ -65,16 +66,18 @@ module JedNative
   Engine.prepend(PlanCapture)
 
   class Rows
-    # Attaches a captured plan, for this cursor to run and to report.
-    def captured_plan=(captured)
-      @captured_plan = captured
-      @engine.captured_read = captured
+    # Attaches what this cursor reports about its run: the captured plan it is
+    # to follow, and the paths it takes.
+    def observe(captured, paths)
+      @captured_plan, @paths = captured, paths
+      return unless @engine
+      @engine.captured_read, @engine.paths = captured, paths
     end
 
     # What this execution did so far. The snapshot is the caller's own.
     def stats
       ExecutionStats.new(@delivered || 0, cost, !!@complete, @captured_plan ? @captured_plan.nodes : [],
-                         @captured_plan ? @captured_plan.choices.map(&:dup) : [])
+                         @captured_plan ? @captured_plan.choices.map(&:dup) : [], @paths && @complete ? @paths.entries : [])
     end
 
     private

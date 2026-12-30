@@ -33,7 +33,9 @@ module JedNative
         return true
       end
       if output.code.pipeline
-        output.code.pipeline.call(self, PlanKernels::UnpaidRows.new(self, plan), @params, output.rows, plan.offset || 0, plan.limit)
+        source = PlanKernels::UnpaidRows.new(self, plan)
+        output.code.pipeline.call(self, source, @params, output.rows, plan.offset || 0, plan.limit)
+        @paths&.filter(source.read) if plan.residual_filter
         return true
       end
       test = output.code.filter unless covered
@@ -77,6 +79,10 @@ module JedNative
         profile&.at(:scan)
       end
       stream_counts(plan, read, kept, unique) if profile
+      if @paths
+        @paths.filter(read) if filter
+        @paths.project(kept) if seen
+      end
       true
     ensure
       seen&.close
@@ -116,6 +122,7 @@ module JedNative
         profile&.at(:scan)
       end
       stream_counts(plan, read, kept, 0) if profile
+      @paths&.filter(read) if filter
       true
     end
 
@@ -133,7 +140,9 @@ module JedNative
       order = plan.physical.index_order
       access = plan.physical.accesses.first
       if covered
-        covered_gin_rows(plan.relations.first.stored, access.bound, reverse: plan.physical.reverse?).each { |row| charge; block.call(row) }
+        observed_scan('scan/covering') do |count|
+          covered_gin_rows(plan.relations.first.stored, access.bound, reverse: plan.physical.reverse?).each { |row| charge; count.call; block.call(row) }
+        end
       elsif order && !(access&.index? && access.name == order.name)
         each_ordered_index_row(plan, order, filtered: filtered, &block)
       else
@@ -177,8 +186,9 @@ module JedNative
     def project_columns(plan, output)
       if output.code.pipeline
         rows = []
-        PlanKernels::UnpaidRows.new(self, plan).each { |row| rows << row }
+        PlanKernels::UnpaidRows.new(self, plan, path: 'scan/row').each { |row| rows << row }
         charge_each(rows.length)
+        @paths&.filter(rows.length) if plan.residual_filter
         output.code.pipeline.call(self, rows, @params, output.rows)
         charge_checked(output.rows.length) unless output.rows.empty?
         return true
@@ -211,6 +221,7 @@ module JedNative
       end
       raise failure if failure
       stream_counts(plan, read, rows.length, 0) if profile
+      @paths&.filter(read) if test
       rows
     end
 
@@ -274,7 +285,7 @@ module JedNative
       unless plan.limit.zero?
         catch(rows) do
           ranges.each do |range|
-            each_primary_row(stored, range, plan.physical.reverse?) do |row|
+            each_primary_row(stored, range, plan.physical.reverse?, path: 'scan/stream') do |row|
               filter ? charge_checked : charge
               read += 1
               if filter
@@ -290,6 +301,7 @@ module JedNative
         end
       end
       stream_counts(plan, read, rows.length, 0) if profile
+      @paths&.filter(read) if filter
       profile&.at(:window)
       append_windows(plan, rows)
       profile&.at_root
@@ -322,7 +334,7 @@ module JedNative
       sorter = labels || heap_fits?(plan) ? StreamedSort.new(self, facts, labels ? nil : keep, output.code.ordering) : scratch(SpooledSort, plan, output.code.ordering)
       primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|
         charge_primary_range(stored, range, counted ? [] : columns)
-        each_primary_row(stored, range, false) do |row|
+        each_primary_row(stored, range, false, path: 'scan/stream') do |row|
           filter ? charge_checked : charge
           debit(primary_scan_units(stored, [row], columns).sum) if counted
           read += 1
@@ -342,6 +354,10 @@ module JedNative
         end
       end
       stream_counts(plan, read, kept, 0) if profile
+      if @paths
+        @paths.filter(read) if filter
+        @paths.sort(keep, kept)
+      end
       profile&.at_root
       rows = labels ? sorter.labeled_rows(keep) : sorter.rows
       host_batch_rows(row_window(plan, rows), plan.projections, pulled: true).each { |row| output.project(row) }

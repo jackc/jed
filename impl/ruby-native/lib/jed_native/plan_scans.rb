@@ -38,9 +38,10 @@ module JedNative
         ranges = primary_ranges(stored, access, left)
         ranges = ranges.reverse if reverse
         ranges.each { |range| charge_primary_range(stored, range, columns) } if eager
+        path = eager ? 'scan/row' : 'scan/stream'
         ranges.each do |range|
           charge_primary_range(stored, range, columns) unless eager
-          each_primary_row(stored, range, reverse) { |row| read.call; block.call(row) }
+          each_primary_row(stored, range, reverse, path: path) { |row| read.call; block.call(row) }
         end
       when :secondary, :secondary_interval
         if access.endpoint
@@ -73,8 +74,21 @@ module JedNative
       units + primary_scan_units(stored, rows, columns).sum
     end
 
-    # The stored rows of a storage-key range, unpaid.
-    def each_primary_row(stored, range, reverse, &block)
+    # The stored rows of a storage-key range, unpaid. `path` names a read of the
+    # whole table.
+    def each_primary_row(stored, range, reverse, path: 'scan/row', &block)
+      return walk_primary_rows(stored, range, reverse, &block) unless @paths
+      path = range.point? ? 'scan/point' : 'scan/range' if range.low || range.high
+      observed_scan(path, stored) { |count| walk_primary_rows(stored, range, reverse) { |row| count.call; block.call(row) } }
+    end
+
+    UNCOUNTED = -> {}
+
+    # Runs one read, whose block gets a meter to call for each row. The rows
+    # are those of `stored`, or new ones without it.
+    def observed_scan(path, stored = nil, &block) = @paths ? @paths.scan(path, stored, &block) : yield(UNCOUNTED)
+
+    def walk_primary_rows(stored, range, reverse, &block)
       if range.low.nil? && range.high.nil?
         reverse ? stored[:rows].reverse_each(&block) : stored[:rows].each(&block)
       elsif range.point?
@@ -101,16 +115,22 @@ module JedNative
       ranges.each do |range|
         debit(secondary_page_count(stored, access.name, range.lower, range.upper))
         if cover
-          each_index_key(stored, access.name, range, reverse) do |key|
-            charge(CostSchedule::INDEX_COVER + 1)
-            guard if filtered
-            yield covered_row(key, cover, touched.length)
+          observed_scan('scan/covering') do |count|
+            each_index_key(stored, access.name, range, reverse) do |key|
+              charge(CostSchedule::INDEX_COVER + 1)
+              guard if filtered
+              count.call
+              yield covered_row(key, cover, touched.length)
+            end
           end
         else
-          secondary_walk_entries(stored, access.name, range.lower, range.upper, reverse: reverse).each do |_, row|
-            charge(point_fetch_units(stored, row, columns) + 1)
-            guard if filtered
-            yield row
+          observed_scan('scan/index', stored) do |count|
+            secondary_walk_entries(stored, access.name, range.lower, range.upper, reverse: reverse).each do |_, row|
+              charge(point_fetch_units(stored, row, columns) + 1)
+              guard if filtered
+              count.call
+              yield row
+            end
           end
         end
       end
@@ -123,7 +143,7 @@ module JedNative
         secondary_walk_entries(stored, access.name, range.lower, range.upper, reverse: reverse).map(&:last)
       end.flatten(1)
       debit(found.sum { |row| point_fetch_units(stored, row, columns) })
-      found.each { |row| read.call; yield row }
+      observed_scan('scan/index', stored) { |count| found.each { |row| read.call; count.call; yield row } }
     end
 
     # The whole of an ordered index in its order, or against it by tie group.
@@ -139,6 +159,7 @@ module JedNative
       debit(metadata[:height] * CostSchedule::PAGE_READ)
       key = each_index_key(stored, access.name, range, access.endpoint == :reverse, ties: false).first or return
       debit(CostSchedule::INDEX_COVER)
+      @paths&.add('scan/covering', 1, 1)
       yield covered_row(key, covering_parts(stored, access.name, touched, primary: false), touched.length)
     end
 
@@ -217,10 +238,11 @@ module JedNative
       if eager
         rows = rows.to_a
         debit(rows.sum { |row| point_fetch_units(stored, row, columns) })
-        rows.each(&block)
-      else
+      end
+      observed_scan('scan/index', stored) do |count|
         rows.each do |row|
-          charge(point_fetch_units(stored, row, columns))
+          charge(point_fetch_units(stored, row, columns)) unless eager
+          count.call
           block.call(row)
         end
       end

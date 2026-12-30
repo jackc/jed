@@ -47,7 +47,7 @@ module JedNative
       columns = touched_ordinals(plan, 0)
       profile = @plan_run.profile
       profile&.at(:scan)
-      read = kept = 0
+      read = kept = fetched = 0
       rows = input_buffer(plan)
       skip, limit = plan.offset || 0, plan.limit
       qualifies = lambda do |row|
@@ -64,13 +64,15 @@ module JedNative
         fetch = lambda do |key|
           row = stored_point(stored, key) || raise(Error.new('XX001', 'index entry references absent row'))
           charge(point_fetch_units(stored, row, columns) + CostSchedule::STORAGE_ROW_READ)
+          fetched += 1
           row
         end
         gist_nearest_winners(nearest, probe, limit + skip, block_facts(plan).mask, fetch, qualifies, &emit)
       end
+      @paths&.add('scan/index', fetched, PathCapture.built(stored))
       if rows.length < limit
         charge_primary_range(stored, ScanBounds::KeyBound.new, columns)
-        each_primary_row(stored, ScanBounds::KeyBound.new, false) do |row|
+        each_primary_row(stored, ScanBounds::KeyBound.new, false, path: 'scan/stream') do |row|
           charge
           next unless qualifies.call(row)
           next unless probe.nil? || evaluate(nearest[:exact], row).nil?
@@ -79,6 +81,10 @@ module JedNative
         end
       end
       stream_counts(plan, read, kept, 0) if profile
+      if @paths
+        @paths.filter(read) if filter
+        @paths.sort(limit, kept)
+      end
       profile&.at_root
       host_batch_rows(rows.rows, plan.projections).each { |row| output.project(row) }
       true

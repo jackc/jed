@@ -349,9 +349,10 @@ module JedNative
       @database.shared_capture(self, pin: true, read: true) if transient_pin
       params = params.map { |value| HostValues.copy(value) }
       captured = @engine.cursor_plan(ast, params) if @engine.capture_plan || ast[:plan_request]
-      rows = ScalarRows.build(self, statement, params) || PointRows.build(self, statement, params) unless captured || ast[:plan_request]
+      rows = ScalarRows.build(self, statement, params) || PointRows.build(self, statement, params) unless ast[:plan_request]
       rows ||= Rows.new(self, statement, params)
-      rows.captured_plan = captured if captured
+      paths = PathCapture.new if @engine.capture_paths
+      rows.observe(captured, paths) if captured || paths
       rows
     rescue Error
       @engine.instance_variable_set(:@failed, true) if @engine.transaction_open? && $!.sqlstate != '25001'

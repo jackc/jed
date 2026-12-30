@@ -163,7 +163,7 @@ module JedNative
         profile.scan(0, visited, visited)
         profile.output(:filter, folded) if predicate
       end
-      [groups, runs]
+      [groups, runs, visited, folded]
     ensure
       @query_memory_aggregate_owner = enclosing
     end

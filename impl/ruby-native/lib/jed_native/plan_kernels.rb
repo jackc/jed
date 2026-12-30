@@ -54,15 +54,30 @@ module JedNative
     end
 
     # The rows of a scan in the plan's direction, each still to be paid for.
-    UnpaidRows = Struct.new(:engine, :plan) do
-      def each(&)
-        stored = plan.relations.first.stored
-        reverse = plan.physical.reverse?
-        ranges = engine.primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
+    # `read` counts them when the paths of the run are observed.
+    class UnpaidRows
+      attr_reader :read
+
+      def initialize(engine, plan, path: 'scan/stream')
+        @engine, @plan, @path = engine, plan, path
+        @read = 0
+      end
+
+      def each(&block)
+        return walk(&block) unless @engine.paths
+        walk { |row| @read += 1; block.call(row) }
+      end
+
+      private
+
+      def walk(&)
+        stored = @plan.relations.first.stored
+        reverse = @plan.physical.reverse?
+        ranges = @engine.primary_ranges(stored, @plan.physical.accesses.first || PlanAccess::FULL)
         ranges = ranges.reverse if reverse
         ranges.each do |range|
-          engine.charge_primary_range(stored, range, engine.touched_ordinals(plan, 0))
-          engine.each_primary_row(stored, range, reverse, &)
+          @engine.charge_primary_range(stored, range, @engine.touched_ordinals(@plan, 0))
+          @engine.each_primary_row(stored, range, reverse, path: @path, &)
         end
       end
     end

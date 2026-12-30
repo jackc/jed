@@ -18,7 +18,10 @@ module JedNative
     # A statement's plans, good while everything they were resolved against is
     # unchanged. Each serves the parameters its planner would read alike.
     CachedPlans = Struct.new(:types, :context, :tables, :views, :names, :outer, :plans)
-    CustomPlan = Struct.new(:planner, :plan)
+    # `renderings` are its EXPLAIN lines, each with the planner that estimated
+    # them: an estimate can read more of a parameter than the choice did.
+    CustomPlan = Struct.new(:planner, :plan, :renderings)
+    Rendering = Struct.new(:planner, :lines, :choices)
     PLAN_CACHE_ENTRIES = 64
     CUSTOM_PLANS = 8
 
@@ -129,7 +132,10 @@ module JedNative
       @plan_run = enclosing
     end
 
-    def execution_plan(statement)
+    def execution_plan(statement) = custom_plan(statement).plan
+
+    # The plan kept for a statement under the bound parameters.
+    def custom_plan(statement)
       @native_execution_plans ||= {}.compare_by_identity
       types = @native_binding_types
       cached = @native_execution_plans[statement]
@@ -141,14 +147,23 @@ module JedNative
         cached = @native_execution_plans[statement] = CachedPlans.new(types, context, @tables.dup, @views.dup, @ctes.dup, @outer.map(&:first), [])
       end
       known = cached.plans.find { |custom| custom.planner.same_reads?(@params) }
-      return known.plan if known
+      return known if known
       # Deriving the output's collations finds the ones that conflict, and where.
       query_metadata(statement) if labeled_collations?
       planner = QueryPlanner.new(self, @params)
       plan = planner.plan(statement)
       cached.plans.shift if cached.plans.length >= CUSTOM_PLANS
-      cached.plans << CustomPlan.new(planner, plan)
-      plan
+      CustomPlan.new(planner, plan, []).tap { |custom| cached.plans << custom }
+    end
+
+    # What EXPLAIN shows of a kept plan, for the bound parameters.
+    def plan_rendering(custom)
+      known = custom.renderings.find { |rendering| rendering.planner.same_reads?(@params) }
+      return known if known
+      planner = custom.planner.fork(@params)
+      lines = planner.describe(custom.plan)
+      custom.renderings.shift if custom.renderings.length >= CUSTOM_PLANS
+      Rendering.new(planner, lines, planner.plan_choices(custom.plan) || []).tap { |rendering| custom.renderings << rendering }
     end
 
     def same_objects?(left, right)
@@ -381,6 +396,7 @@ module JedNative
       run_block_sources(plan)
       output = SelectOutput.new(self, plan, root && !collects_output?(plan), block_code(plan))
       with_scratch(plan) { with_existence_probes(plan) { execute_lane(plan, output) || execute_stages(plan, output) } }
+      @paths&.project(output.rows.length) unless plan.distinct
       output.relation
     end
 
@@ -512,6 +528,7 @@ module JedNative
 
     # Narrows a stage's rows to those a predicate accepts.
     def keep_rows(rows, filter)
+      @paths&.filter(rows.length)
       kernel = native_compiled_relation_filter(filter, memory: !@query_memory.nil?) if rows.is_a?(RowBuffer)
       return rows.arrange(kernel.call(self, rows.rows, @params, rows.owner, nil, rows.mask)) if kernel
       test = row_test(filter, rows: rows.length)
@@ -543,6 +560,7 @@ module JedNative
     # LIMIT only the first rows are kept (cost.md §3).
     def sort_rows(plan, rows, code)
       @plan_run.profile&.at(:sort)
+      @paths&.sort(plan.physical.top_k, rows.length)
       return sort_spooled(plan, rows, code) if rows.is_a?(SpooledRows)
       facts = block_facts(plan)
       keep = plan.physical.top_k
@@ -623,6 +641,7 @@ module JedNative
     end
 
     def distinct_plan_rows(plan, rows, output)
+      @paths&.project(rows.length)
       return distinct_spooled(plan, rows) if rows.is_a?(SpooledRows)
       seen = {}
       owner = query_memory_owner if @query_memory
@@ -645,6 +664,7 @@ module JedNative
 
     def sort_projected(plan, rows, positions)
       @plan_run.profile&.at(:sort)
+      @paths&.sort(nil, rows.length)
       return sort_projected_spool(plan, rows, positions) if rows.is_a?(SpooledRows)
       charge_order_work(rows.length, OrderUnits::FULL_SORT)
       entries = rows.map do |row|

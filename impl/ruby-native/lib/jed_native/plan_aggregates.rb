@@ -53,6 +53,7 @@ module JedNative
     # The entries an index fold visited. One charge covers `paid` reads and the
     # accumulators they feed.
     def index_counts(plan, entries, paid)
+      @paths&.aggregate(plan, entries)
       profile = @plan_run.profile or return
       stream_counts(plan, entries, entries, 0)
       profile.move(paid * plan.aggregates.length, [:scan], [:aggregate])
@@ -66,6 +67,7 @@ module JedNative
           count += 1
           runs.each { |run| run.take.call([]) }
         end
+        @paths&.add('scan/covering', count, 0)
         index_counts(plan, count, (count + INDEX_ENTRY_BLOCK - 1) / INDEX_ENTRY_BLOCK)
         charge_index_walk(stored, access, range)
       end
@@ -92,6 +94,7 @@ module JedNative
           runs.each { |run| run.take.call(row) }
           profile&.at(:scan)
         end
+        @paths&.add(cover ? 'scan/covering' : 'scan/index', count, cover ? count : PathCapture.built(stored))
         index_counts(plan, count, count)
         charge_index_walk(stored, access, range)
       end
@@ -133,10 +136,11 @@ module JedNative
       row = Array.new(plan.input_width)
       visited = produced = 0
       fold_whole(plan) do |runs|
-        each_primary_row(stored, range, false) do |source|
+        each_primary_row(stored, range, false, path: 'scan/stream') do |source|
           charge
           large = primary_scan_units(stored, [source], columns).sum
           charge_checked(large) unless large.zero?
+          visited += 1
           items = source[column] || []
           produced += items.length
           profile&.at(:aggregate)
@@ -148,10 +152,10 @@ module JedNative
             end
           end
           next unless profile
-          visited += 1
           profile.at(:scan)
           profile.scan(1, items.length, items.length)
         end
+        @paths&.add('join/aggregate', visited)
         next unless profile
         profile.scan(0, visited, visited)
         profile.move(produced * CostSchedule::GENERATED_ROW, [:aggregate], [:scan, 1])

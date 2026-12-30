@@ -127,6 +127,10 @@ module JedNative
         raise failure
       end
       stream_counts(plan, read, kept, 0) if profile
+      if @paths
+        @paths.filter(read) if filter
+        @paths.aggregate(plan, kept)
+      end
       profile&.at(:aggregate)
       finish_spilled_groups(plan, plan.group_keys, groups, whole ? RowBuffer.new(self) : stage_rows)
     end

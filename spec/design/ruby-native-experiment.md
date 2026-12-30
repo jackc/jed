@@ -192,8 +192,9 @@ The planner behind EXPLAIN is now one component, `QueryPlanner`, that follows
 [planner.md](planner.md) and [estimator.md](estimator.md). It resolves a statement
 once and returns its selected plan as immutable data: accesses, join steps, order,
 aggregation, subqueries and mutation targets, each with its estimate. EXPLAIN
-renders that plan. A host session can capture it and prepare a SELECT with a
-[plan request](plan-replay.md). Every read, write and EXPLAIN ANALYZE runs the
+renders that plan. A host session can capture it, along with the
+[physical paths](api.md#native-execution-paths) a read took, and prepare a SELECT
+with a [plan request](plan-replay.md). Every read, write and EXPLAIN ANALYZE runs the
 selected plan. A session keeps the plans of its last 64 statements, at most eight
 for each, under the custom-plan rule of [estimator.md §6.1](estimator.md); a plan is
 dropped when the tables it read change. The first run of a plan evaluates its

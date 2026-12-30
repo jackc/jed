@@ -115,6 +115,7 @@ module JedNative
       matched = @spilling ? scratch(PlanSpill::SpilledPositions) : Set.new if emit_right
       # The table holds a spooled build side's rows by itself.
       input.close if table && @spilling && !emit_right
+      trace_join(plan, index, table, left_rows.length)
       left_rows.each do |left|
         each_match(plan, step, index, shape, left, input, table) do |joined, position|
           output << joined
@@ -130,6 +131,11 @@ module JedNative
         input&.close
       end
       output
+    end
+
+    # How a step found the rows of relation `index` for each of its left rows.
+    def trace_join(plan, index, table, probes)
+      @paths&.add(table ? 'join/hash' : plan.physical.probes[index] ? 'join/index' : 'join/nested', probes)
     end
 
     # An indexed step tests a few rows for each left row, and any other may test
@@ -310,6 +316,8 @@ module JedNative
       table = join_table(shape, plan.relations[last], inputs[last]) unless none && order.length == 2
       profile&.at(probe ? :scan : :join, probe ? driver : step)
       probes, joined, passed = none ? [0, 0, 0] : stream_matches(plan, step, last, shape, left_rows, inputs[last], table, output, probe && driver)
+      trace_join(plan, last, table, probes)
+      @paths&.filter(joined) if output.code.filter
       if profile
         profile.scan(driver, probes, probes) if probe
         profile.output(:join, joined, step)
@@ -363,7 +371,7 @@ module JedNative
       range = ScanBounds::KeyBound.new
       charge_primary_range(relation.stored, range, touched_ordinals(plan, index))
       Enumerator.new do |rows|
-        each_primary_row(relation.stored, range, false) do |row|
+        each_primary_row(relation.stored, range, false, path: 'scan/stream') do |row|
           charge
           rows << place_row(Array.new(plan.input_width), relation.offset, row)
         end
@@ -397,6 +405,7 @@ module JedNative
         rows << row if test.nil? || test.call(self, row, @params) == true
       end
       @plan_run.profile&.scan(index, read, rows.length)
+      @paths&.filter(read) if test
       gathered ? stage_rows(plan.touched[index]).take(rows) : rows
     end
 

@@ -16,6 +16,7 @@ module JedNative
   module PlanGroups
     def grouped_rows(plan, input, columnar: false)
       @plan_run.profile&.at(:aggregate)
+      @paths&.aggregate(plan, input.length)
       return spooled_groups(plan, input) if input.is_a?(SpooledRows)
       append_group_keys(plan, input)
       output = RowBuffer.new(self)
@@ -150,6 +151,7 @@ module JedNative
         (@scratch.keys - opened).each { |owner| discard(owner) }
         meter_rewind(attempt)
         profile&.restore(recorded)
+        @paths&.fallback(plan)
         nil
       end
     end
@@ -187,9 +189,13 @@ module JedNative
       end
       ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
       units = ranges.sum { |range| primary_range_units(stored, range, touched_ordinals(plan, 0)) }
-      rows = Enumerator.new { |output| ranges.each { |range| each_primary_row(stored, range, false) { |row| output << row } } }
+      rows = Enumerator.new { |output| ranges.each { |range| each_primary_row(stored, range, false, path: 'scan/stream') { |row| output << row } } }
       owners = {} if @query_memory
-      groups, runs = fold_lane(rows, filter, keys, plan.aggregates, scan_units: units, whole: whole, owners: owners)
+      groups, runs, read, folded = fold_lane(rows, filter, keys, plan.aggregates, scan_units: units, whole: whole, owners: owners)
+      if @paths
+        @paths.filter(read) if filter
+        @paths.aggregate(plan, folded)
+      end
       folded_groups(plan, groups, runs, owners)
     end
 

@@ -343,7 +343,7 @@ module JedNative
 
   def self.file_database(path, create, options)
     require_relative 'jed_native/persistence'
-    engine_options = options.select { |key, _| %i[environment max_cost max_scalar_bytes max_sql_length lifetime_max_cost allow_ddl allow_temp_ddl allow_host_kernels default_privileges max_query_memory_bytes work_mem max_temp_storage_bytes scratch_encryption capture_plan].include?(key) }
+    engine_options = options.select { |key, _| %i[environment max_cost max_scalar_bytes max_sql_length lifetime_max_cost allow_ddl allow_temp_ddl allow_host_kernels default_privileges max_query_memory_bytes work_mem max_temp_storage_bytes scratch_encryption capture_plan capture_paths].include?(key) }
     storage_options = options.reject { |key, _| engine_options.key?(key) }
     db = Database.new(**engine_options)
     db.engine.attach_storage(path: path, create: create, **storage_options)
@@ -363,6 +363,7 @@ require_relative 'jed_native/sessions'
 # Cursor depth must enclose spill preflight too: shape planning can evaluate
 # independent subqueries, whose rows belong to the enclosing query.
 require_relative 'jed_native/plan_profile'
+require_relative 'jed_native/execution_paths'
 require_relative 'jed_native/plan_execution'
 require_relative 'jed_native/cursors'
 require_relative 'jed_native/page_service_database'

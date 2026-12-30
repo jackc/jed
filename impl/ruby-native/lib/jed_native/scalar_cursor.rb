@@ -72,6 +72,16 @@ module JedNative
     end
 
     def scalar_cursor_values(cursor_plan)
+      captured, @captured_read = @captured_read, nil
+      profile = captured&.profile
+      profile&.enter(captured.plan)
+      values = scalar_cursor_row(cursor_plan, profile)
+      @paths&.project(values ? 1 : 0)
+      profile&.leave(values ? 1 : 0)
+      values
+    end
+
+    def scalar_cursor_row(cursor_plan, profile)
       # Engine#run checks this before compilation, even for a predicate that
       # suppresses all output without charging any work.
       cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
@@ -89,7 +99,14 @@ module JedNative
       end
       kernels = native_compiled_kernels(plan, plan.predicate, plan.projections) unless cursor_plan.general_projection
       return nil if where_contradiction?(plan.predicate)
-      return nil if plan.predicate && (kernels&.predicate ? kernels.predicate.call(self, EMPTY_ARRAY, @params) : evaluate(plan.predicate, EMPTY_ARRAY)) != true
+      if plan.predicate
+        profile&.at(:filter)
+        kept = (kernels&.predicate ? kernels.predicate.call(self, EMPTY_ARRAY, @params) : evaluate(plan.predicate, EMPTY_ARRAY)) == true
+        profile&.output(:filter, kept ? 1 : 0)
+        profile&.at_root
+        @paths&.filter(1)
+        return nil unless kept
+      end
       charge_checked # row_produced
       return kernels.projection.call(self, EMPTY_ARRAY, @params) if kernels&.projection
       Array.new(plan.projections.length) { |index| evaluate(plan.projections[index], EMPTY_ARRAY) }

@@ -13,6 +13,7 @@ module JedNative
       yield
     ensure
       probes&.each do |node, probe|
+        @paths&.add(probe.path, probe.probes)
         probe.close
         previous[node.object_id] ? @plan_run.existence[node] = previous[node.object_id] : @plan_run.existence.delete(node)
       end
@@ -35,11 +36,17 @@ module JedNative
     end
 
     class HashProbe
+      attr_reader :probes
+
       def initialize(engine, join)
         @engine, @join, @codec = engine, join, engine.statistics_codec
+        @probes = 0
       end
 
+      def path = 'join/hash'
+
       def found?(row)
+        @probes += 1
         build unless @keys
         key = key_of(row, @join.outer, CostSchedule::HASH_PROBE)
         !key.nil? && @keys.get(key).first
@@ -85,15 +92,21 @@ module JedNative
     end
 
     class IndexProbe
+      attr_reader :probes
+
       def initialize(engine, join)
         @engine, @join = engine, join
+        @probes = 0
         @body = join.body
         @stored = @body.relations.first.stored
         @columns = engine.touched_ordinals(@body, 0)
         @predicate = @body.join_on(0) if join.target
       end
 
+      def path = 'join/index'
+
       def found?(row)
+        @probes += 1
         range = @engine.correlated(@join.node.extra[:scope], row) { @engine.index_ranges(@stored, @join.index).first } or return false
         name = @join.index.name
         @engine.debit(@stored[:native_secondary_metadata][name][:height] * CostSchedule::PAGE_READ)

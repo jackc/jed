@@ -153,6 +153,9 @@ module JedNative
       return nil if @closed
       return finish if @started
       @started = true
+      profile = @captured_plan&.profile
+      profile&.enter(@captured_plan.plan)
+      profile&.at(:scan)
       # Cached pages must not conceal a poisoned/closed file or a page-service
       # role change. This is the same admission guard as Engine#run.
       @service_roles&.each do |storage, generation|
@@ -160,10 +163,10 @@ module JedNative
         raise Error.new('08006', 'transaction belongs to an earlier page-service role') unless storage.service_generation == generation
       end
       point = @plan.point
-      return finish if @key.nil? || !@key.between?(point.minimum, point.maximum)
+      return observed(0) || finish if @key.nil? || !@key.between?(point.minimum, point.maximum)
       debit(point.pages) unless point.pages.zero?
       row = point.index[@key]
-      return finish unless row
+      return observed(0) || finish unless row
       stored = @plan.table
       if stored[:native_primary_metadata]
         selected = @plan.scan_columns[stored[:name]]
@@ -176,9 +179,12 @@ module JedNative
         charge_checked(payload_cost) unless payload_cost.zero?
       end
       charge_checked(1) # storage_row_read
+      profile&.at(:filter)
       charge_checked(1) # the original integer equality residual
-      return finish unless row[stored[:native_primary_ordinal]] == @key
+      return observed(1) || finish unless row[stored[:native_primary_ordinal]] == @key
+      profile&.at_root
       charge_checked(1) # row_produced, before projection/decode
+      observed(1, 1)
       values = Array.new(@plan.ordinals.length) do |index|
         column = @plan.ordinals[index]
         HostValues.copy(CollationRules.wrap(row[column], @plan.labels[index]))
@@ -187,6 +193,23 @@ module JedNative
     rescue Exception
       finish
       raise
+    end
+
+    # Reports the read for `stats` to show: the rows it found and those it returns.
+    def observed(read, kept = 0)
+      if @paths
+        @paths.add('scan/point', read, PathCapture.built(@plan.table))
+        @paths.filter(read)
+        @paths.project(kept)
+      end
+      return unless @captured_plan
+      profile = @captured_plan.profile
+      unless @captured_plan.plan.contradiction?
+        profile.scan(0, read, read)
+        profile.output(:filter, kept)
+      end
+      profile.leave(kept)
+      nil
     end
   end
 end

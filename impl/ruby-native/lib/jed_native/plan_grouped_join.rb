@@ -138,7 +138,7 @@ module JedNative
       read = pending = 0
       profile&.at(:scan, driver)
       charge_primary_range(relation.stored, range, touched_ordinals(plan, driver))
-      each_primary_row(relation.stored, range, false) do |source|
+      each_primary_row(relation.stored, range, false, path: 'scan/stream') do |source|
         charge
         read += 1
         if sums
@@ -163,6 +163,7 @@ module JedNative
       end
       flush.call
       guard
+      @paths&.add('join/aggregate', read)
       query_memory_release(held) if held
       if profile
         profile.scan(driver, read, read)

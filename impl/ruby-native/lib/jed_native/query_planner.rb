@@ -59,12 +59,31 @@ module JedNative
       @engine.with_planner(self) { super }
     end
 
+    # A planner that has read and memoized what this one has, and goes on from
+    # there without changing it. Its parameters must satisfy `same_reads?`.
+    def fork(params)
+      dup.tap { |copy| copy.own_memos(params) }
+    end
+
+    # The lines of a plan this planner, or the one it was forked from, made.
+    def describe(plan) = @engine.with_planner(self) { rendered_lines(plan, false) }
+
     def join_group_columns(query) = plan(query).group_columns
 
     # The plan of a subquery in an expression over `columns`.
     def plan_subquery(query, columns)
       @subqueries[[query.object_id, @planning_shape, @expansion_off]] ||=
         @engine.planning_scope(outer: @engine.planning_outer + [[columns, []]]) { plan_query(query) }
+    end
+
+    protected
+
+    def own_memos(params)
+      @params = params
+      instance_variables.each do |name|
+        memo = instance_variable_get(name)
+        instance_variable_set(name, memo.dup) if memo.is_a?(Hash)
+      end
     end
   end
 

@@ -48,6 +48,7 @@ module JedNative
         end
       end
       profile_pipeline(pipeline) if profile
+      trace_pipeline(pipeline) if @paths
       true
     end
 
@@ -131,6 +132,14 @@ module JedNative
       end
     end
 
+    # The filters of a finished pipeline and the projections between its blocks.
+    def trace_pipeline(pipeline)
+      pipeline.stages.each_with_index do |stage, position|
+        @paths.filter(stage.read) if stage.plan.residual_filter
+        @paths.project(stage.produced) if position < pipeline.stages.length - 1
+      end
+    end
+
     # Yields the consumer's rows that pass its WHERE.
     def each_pipeline_row(pipeline)
       stages = pipeline.stages
@@ -139,7 +148,7 @@ module JedNative
       stored = base.relations.first.stored
       profile = @plan_run.profile
       pipeline.ranges.each do |range|
-        each_primary_row(stored, range, base.physical.reverse?) do |row|
+        each_primary_row(stored, range, base.physical.reverse?, path: 'scan/stream') do |row|
           charge
           row = pipeline_row(stages, row)
           yield row if row
@@ -201,6 +210,10 @@ module JedNative
         with_fold_owner(owners && owners[key]) { takes.each { |run| run.take.call(row) } }
       end
       profile_pipeline(pipeline) if @plan_run.profile
+      if @paths
+        trace_pipeline(pipeline)
+        @paths.aggregate(plan, pipeline.stages.last.passed)
+      end
       folded_groups(plan, groups, runs, owners)
     end
 
