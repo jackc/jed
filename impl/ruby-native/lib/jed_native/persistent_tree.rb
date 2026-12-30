@@ -152,8 +152,7 @@ module JedNative
         else
           [own_keys + sibling[:keys], own_recs + sibling[:recs]]
         end
-        left_size = ->(m) { recs_payload_size(records[0, m]) }
-        right_size = ->(m) { recs_payload_size(records[m..]) }
+        left_size, right_size = part_sizes(records)
         middle = pick_split_m(1..(keys.length - 1), recs_payload_size(records), capacity, false, left_size, right_size)
         next unless middle
         at = [index, sibling_index].min

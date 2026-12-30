@@ -395,6 +395,13 @@ module JedNative
     # The payload size of a leaf holding these record plans.
     def recs_payload_size(records) = records.empty? ? 3 : LeafMeasure.new(self, records).size(self, records)
 
+    # The size of the first `m` of these records, and of the others, for the search of a split point. It
+    # asks for some of them more than once.
+    def part_sizes(records)
+      left, right = {}, {}
+      [->(m) { left[m] ||= recs_payload_size(records[0, m]) }, ->(m) { right[m] ||= recs_payload_size(records[m..]) }]
+    end
+
     def leaf_size(node)
       records = node[:recs]
       records.empty? ? 3 : leaf_measure(node, records).size(self, records)

@@ -185,6 +185,11 @@ run = 'ruby bench/ruby-native/file_compare.rb'
 description = "Explicit opt-in: experimental Ruby CRC and durable snapshot microbenchmarks"
 run = "ruby bench/ruby-native/storage_bench.rb"
 
+[tasks."ruby-native:write-bench"]
+description = "Explicit opt-in: one-row, indexed and bulk writes of the Ruby core, in memory and on a file"
+usage = 'arg "[args]..." var=#true help="ROWS, a regex of case names, and seconds per case"'
+run = 'ruby --yjit bench/ruby-native/write_bench.rb'
+
 [tasks."ruby-native:compare:source-check"]
 description = "Explicit opt-in: identify the selected current or explicitly restored Ruby benchmark source"
 run = "ruby bench/ruby-native/source.rb"

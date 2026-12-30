@@ -204,6 +204,20 @@ follow-up reports about them are history. Two host cursors resolve a statement o
 their own: a point read by integer key, where no other access can win, and a SELECT
 without FROM.
 
+A write costs the paths it edits, not the size of its table. A statement stages its
+edits in immutable B+trees through one `TreeWriter` for each tree. The writer owns the
+leaves it has replaced, so a later record of the statement enters such a leaf in place.
+A leaf read from its page is edited as one array of slots for each column
+(`ColumnarRecords`), and is encoded from those arrays; `LeafMeasure` keeps the exact
+size of a leaf up to date through its edits. The commit gives the page cache the decoded form
+of each page it wrote, so the next write does not parse it. A resident table holds its
+rows in runs of bounded length (`EntryList`), and a write replaces the runs it touches;
+its commit assigns pages and catalog entries but encodes no page. The definition a
+commit exports for a table, and what the codec derives from it, last until DDL changes the table. A
+prepared UPDATE or DELETE keeps its resolved expressions for as long, when they read nothing
+but the row and the parameters, and chooses its access path on each run. A VALUES list
+compiles one literal of each kind.
+
 In-memory domains list the pages each commit orphans and reuse them from the next
 commit ([incremental-reclaim.md §10](incremental-reclaim.md)). Files report a
 [durable floor](validated-cow.md): a session of `commit_durability: :local` commits as

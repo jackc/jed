@@ -2717,8 +2717,7 @@ module JedNative
         right_edge = !edited.nil? && edited == n - 1
         if node_leaf?(node)
           # Each side is measured with its own prefix, bases, widths and dictionaries (v52).
-          leftp = ->(m) { recs_payload_size(node[:recs][0, m]) }
-          rightp = ->(m) { recs_payload_size(node[:recs][m..]) }
+          leftp, rightp = part_sizes(node[:recs])
           range = 1..(n - 1)
           m = pick_split_m(range, payload, cap, right_edge, leftp, rightp)
           two_way = !m.nil?

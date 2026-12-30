@@ -282,7 +282,8 @@ module JedNative
     INTEGER_LITERALS = %w[i32 i64].freeze
 
     # Whether the column keeps an expression's value as it is, with nothing to convert or to check: an
-    # integer or a text of the column's own type, or an integer literal that fits it.
+    # integer or a text of the column's own type, a decimal of its precision and scale, or an integer
+    # literal that fits it.
     def stored_as_it_is?(value, expression, column)
       type = column[:type]
       return false unless column[:domain].nil?
@@ -290,6 +291,10 @@ module JedNative
         width = Types::INTEGER_BITS[type]
         return false unless width && value.bit_length < width
         expression.type == type || expression.kind == :literal && INTEGER_LITERALS.include?(expression.type)
+      elsif value.instance_of?(Decimal)
+        mod = column[:type_mod]
+        type == 'decimal' && expression.type == 'decimal' && mod.is_a?(Hash) && value.scale == (mod[:scale] || 0) &&
+          value.coefficient.abs < 10**mod[:precision]
       else
         value.instance_of?(String) && type == 'text' && expression.type == 'text' && !column[:type_mod] && !column[:typmod]
       end

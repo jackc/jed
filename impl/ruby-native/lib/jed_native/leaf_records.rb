@@ -18,11 +18,14 @@ module JedNative
 
     def initialize(key, row, table, forms, comps, size, pointer_tag = 0)
       @key, @row, @table, @forms, @comps, @size, @pointer_tag = key, row, table, forms, comps, size, pointer_tag
-      @carried = @slots = nil
+      @carried = @slots = @inline = nil
     end
 
     # Whether every value is plain inline.
-    def inline? = forms.equal?(LeafRecord.inline_forms(forms.length)) || forms.all?(:inline)
+    def inline?
+      return @inline unless @inline.nil?
+      @inline = @forms.equal?(LeafRecord.inline_forms(@forms.length)) || @forms.all?(:inline)
+    end
 
     # Each column's value as its leaf region needs it (LeafEncoder#leaf_slots).
     def slots(codec, shape) = @slots ||= codec.leaf_slots(self, shape)
