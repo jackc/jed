@@ -341,6 +341,12 @@ module JedNative
       @flush_deadline = nil
     end
 
+    # The file holds another image, in which the pages this handle held back mean something else.
+    def reset_durability_image
+      reset_durability_floor
+      @held_orphans = []
+    end
+
     def flush_clock_reading
       return nil unless @synchronous == :off && @flush_interval_ms.positive? && @clock
 

@@ -156,7 +156,7 @@ module JedNative
             promote_with_held_key
             @snapshot = decode_file
             @meta, @free_pages = @snapshot.values_at(:meta, :free_pages)
-            reset_durability_floor(@meta)
+            reset_durability_image
             @free_generation = @meta[:txid]
             @live_at_compaction = @meta[:page_count] - @free_pages.length
             @needs_stabilization = @needs_directory_sync = true

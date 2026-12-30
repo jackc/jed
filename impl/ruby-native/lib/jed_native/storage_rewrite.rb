@@ -326,7 +326,7 @@ module JedNative
         @free_pages, @free_generation = [], @meta[:txid]
         @live_at_compaction = @meta[:live]
         @needs_stabilization = @needs_directory_sync = false
-        reset_durability_floor(@meta) if respond_to?(:reset_durability_floor, true)
+        reset_durability_image
         @service_owner&.replace_image(@meta, @image.byteslice((@meta[:slot] || 0) * @page_size, @page_size))
         @meta
       rescue SystemCallError, IOError => error
