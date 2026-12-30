@@ -242,13 +242,37 @@ module NativeChangeNotificationTests
     end
   end
 
+  # Main's image after a compaction, or from an image, is its committed state.
+  def an_attachments_commit_is_not_mains
+    image = JedNative.memory do |db|
+      db.execute('CREATE TABLE t (id i64 PRIMARY KEY, a i64[])')
+      db.execute('CREATE TABLE u (d decimal, s text)')
+      db.execute('CREATE INDEX ON t USING gin (a)')
+      db.execute('CREATE SEQUENCE s')
+      db.execute('CREATE VIEW v AS SELECT id FROM t')
+      db.execute('INSERT INTO t VALUES (1, ARRAY[1])')
+      db.execute('INSERT INTO u VALUES (1, NULL)')
+      db.execute('ANALYZE t')
+      db.serialize
+    end
+    [false, true].each do |compacted|
+      JedNative.from_image(image) do |db|
+        db.compact if compacted
+        db.attach('a')
+        log = record(db)
+        db.execute('CREATE TABLE a.t (id i64)')
+        assert_equal(['a 1 t schema'], take(log), "the events, compacted #{compacted}")
+      end
+    end
+  end
+
   def run
     %i[commits_report_their_tables an_alter_lists_a_table_it_rewrites sequence_ddl_changes_the_schema_and_its_counter_does_not
        a_block_reports_once_and_a_rollback_not_at_all main_and_an_attachment_commit_together
        a_hook_may_commit_and_its_events_follow replacing_and_removing_the_hook compaction_is_not_reported
        truncate_reports_the_tables_that_held_rows ddl_that_changes_nothing_still_commits
-       an_attachment_reports_from_its_own_first_version].each { |name| send(name) }
-    puts 'ruby-native change notifications: 11 tests passed'
+       an_attachment_reports_from_its_own_first_version an_attachments_commit_is_not_mains].each { |name| send(name) }
+    puts 'ruby-native change notifications: 12 tests passed'
   end
 end
 

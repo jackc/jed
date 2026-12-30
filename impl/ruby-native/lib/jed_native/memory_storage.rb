@@ -9,7 +9,7 @@ module JedNative
   class MemoryStorage
     attr_reader :page_size, :page_count, :state, :root, :version
 
-    def initialize(codec, page_size: 8192, image: nil, state: nil, version: nil)
+    def initialize(codec, page_size: 8192, image: nil, state: nil, version: 0, live: nil, free_pages: [])
       @codec, @page_size = codec, page_size
       image ||= codec.build_image([], [], [], page_size)
       @pages = PendingPages.new(page_size)
@@ -17,16 +17,16 @@ module JedNative
       # The catalog root, for the integrity check: the image's meta names it until a commit moves it.
       @root = (codec.select_meta(image, page_size)[:root_page] rescue FileFormat::ROOT_PAGE)
       @page_count.times { |page| @pages[page] = image.byteslice(page * page_size, page_size) }
-      @free = state ? state.fetch(:free_pages, []) : []
+      @free = free_pages
       @last_written = []
       @live_at_compaction = @page_count - @free.length
       reader = codec.reader
       @catalog = reader.load_catalog_tree(LeafPool.new(reader, image, page_size, @page_count), @root)
       @catalog = { tree: @catalog[:tree], entries: @catalog[:entries].to_h }
       @page_ids, @overflow_ids, @chains = {}.compare_by_identity, {}.compare_by_identity, {}.compare_by_identity
-      @version = version || state&.dig(:meta, :txid) || 0
+      @version = version
       @state = state || { tables: [], types: [], sequences: [], views: [], collations: [], definitions: [] }
-      @live = state&.dig(:meta, :live)
+      @live = live
       @free_version = 0
     end
 

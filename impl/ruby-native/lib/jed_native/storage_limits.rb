@@ -32,8 +32,11 @@ module JedNative
       nil
     end
 
-    def seed_memory_image(bytes, state)
-      @memory_domains['main'] = MemoryStorage.new(statistics_codec, page_size: storage_page_size, image: bytes, state: state)
+    # The committed state is the imported one in the form that a commit is compared with.
+    def seed_memory_image(bytes, decoded)
+      meta = decoded[:meta]
+      @memory_domains['main'] = MemoryStorage.new(statistics_codec, page_size: storage_page_size, image: bytes, state: export_storage,
+                                                  version: meta[:txid], live: meta[:live], free_pages: decoded[:free_pages])
     end
 
     def dispatch(statement)

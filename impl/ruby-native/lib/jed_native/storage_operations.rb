@@ -74,7 +74,7 @@ module JedNative
         @engine.tables.merge!(others)
       end
       compacted = attachment ? @engine.export_attachment_storage(name) : @engine.export_storage
-      domains[name] = MemoryStorage.new(codec, page_size: page_size, image: image, state: compacted.merge(free_pages: []), version: version)
+      domains[name] = MemoryStorage.new(codec, page_size: page_size, image: image, state: compacted, version: version)
       (@domain_versions ||= {})[name] = version if attachment
       @engine.refresh_primary_indexes
     end
