@@ -125,10 +125,10 @@ module JedNative
       plan.windows.empty? && !plan.distinct && !plan.distinct_on && folds_one_scan?(plan)
     end
 
-    def folds_one_scan?(plan)
+    def folds_one_scan?(plan, aggregates = plan.aggregates)
       return false unless plan.aggregate && plan.relations.length == 1 && plan.relations.first.base?
       return false if plan.aggregates.empty? || plan.group_sets.length != 1 || !plan.groupings.empty?
-      return false unless plan.group_sets.first == plan.group_keys && plan.aggregates.all? { |call| lane_aggregate?(call) }
+      return false unless plan.group_sets.first == plan.group_keys && aggregates.all? { |call| lane_aggregate?(call) }
       return false unless %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
       types = plan.relations.first.columns.map { |column| column[:type] } + plan.group_expressions.map(&:type)
       plan.group_keys.all? { |slot| lane_key_type?(types[slot]) } && plan.group_expressions.all? { |key| discard_safe?(key) }

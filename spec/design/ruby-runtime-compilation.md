@@ -306,7 +306,9 @@ present. Text with a collation of its own and types without such a form stay wit
 over one base table takes slots and keys from a scan program. With a LIMIT it holds a few times the rows it
 keeps and then drops the rest, and the program skips rows whose first key comes after the last row kept so
 far. DISTINCT is a grouped fold without aggregates, and DISTINCT ON keeps the first row of each run of
-equal keys in the sorted order. A sort pays for its keys and reserves its rows as the row operators do. One
+equal keys in the sorted order. A block with one DISTINCT aggregate groups by the aggregate's argument as
+well: the groups are the values each group has seen, and counts, sums of integers and extremes beside it
+are put together from their parts. A sort pays for its keys and reserves its rows as the row operators do. One
 that would spill, or that query memory or a ceiling would stop, goes to them.
 
 **Windows by pass** (`typed_windows.rb`). Each definition sorts the rows once, by partition, order and
@@ -314,7 +316,8 @@ arrival packed as above, and marks where partitions and groups of peers start. A
 over that order. A frame that moves with the row is a pair of places in the order: sums and counts are
 differences of running totals, and the pass charges for the rows that the engine's frames fold again. An
 operator computes what it owes and holds before it changes anything. If that would reach a limit, or a
-value has no typed form, the window entries do the work and report the error.
+value has no typed form, the window entries do the work and report the error. An operand or FILTER that is
+an expression is evaluated once for each row, where the window has no frame clause.
 
 **Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
 down to one base table, compiles with the blocks below it into one program: the filter and the projections
@@ -352,8 +355,8 @@ within work_mem, and move to scratch from there. Under a ceiling a join runs her
 or grouping keys can raise an error and all its inputs are base tables: only then does the order in which
 joined rows are made stay hidden. After two runs in a row that came to nothing a join stays with the row lanes.
 
-**Subqueries by lookup** (`column_lookups.rb`). A program over one table can test two kinds of subquery by
-looking a value up in a `Hash`, and adds up what the row lanes would charge:
+**Subqueries by lookup** (`column_lookups.rb`). A program over one table can test subqueries by
+looking a value up, and adds up what the row lanes would charge:
 
 - `IN` and `NOT IN` over the one column of an uncorrelated subquery. The `Hash` holds the first position of each
   value, since each member up to the first match is charged. It belongs to the rows of the subquery and is
@@ -361,8 +364,11 @@ looking a value up in a `Hash`, and adds up what the row lanes would charge:
 - An EXISTS or NOT EXISTS that the plan answers from a hash of the inner keys. That hash is built from columns
   by the hash step of a join.
 
-Both are made when the first row reaches the test. A subquery that fails there leaves the block to the row
-lanes, and under a ceiling an `IN` is tested by lookup only if its subquery has run before the block.
+- An uncorrelated scalar subquery hands over its one value. A number is compared with a decimal one by an
+  Integer made from it once, since its scale is known only when the subquery has run.
+
+All are made when the first row reaches the test. A subquery that fails there leaves the block to the row
+lanes, and under a ceiling an `IN` or a scalar subquery is read this way only if it has run before the block.
 
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
 so the executor's Fiber resumes once per run. A row that is priced by delivery is paid for when the host

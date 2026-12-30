@@ -112,7 +112,9 @@ module NativeTypedOperatorsTests
       frame = pick(frame, frame, '', '', '', ' ROWS UNBOUNDED PRECEDING', ' ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING',
                    " ROWS BETWEEN #{@random.rand(3)} PRECEDING AND CURRENT ROW", ' ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING',
                    ' ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING', ' ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW')
-      call = case @random.rand(9)
+      call = case @random.rand(11)
+             when 9 then "#{pick('sum', 'min', 'max', 'count', 'avg')}(#{pick('a * 2', 'a + id', 'a % 3', 'n * 2', '100 / a')})"
+             when 10 then "#{pick('sum(a)', 'count(*)', 'count(c)', 'min(b)', 'avg(n)', 'sum(a + 1)')} FILTER (WHERE #{pick('a > 5', 'flag', 'id % 3 = 1 AND b > 0', '10 / a > 1')})"
              when 0 then "#{pick('row_number', 'rank', 'dense_rank', 'percent_rank', 'cume_dist')}()"
              when 1 then "ntile(#{pick(1, 3, 7, 1000)})"
              when 2 then "#{pick('lag', 'lead')}(#{pick(*COLUMNS)}#{pick('', ', 2', ', 0', ', -1')})"
@@ -126,7 +128,7 @@ module NativeTypedOperatorsTests
     end
 
     def query
-      case @random.rand(17)
+      case @random.rand(19)
       when 0, 1, 2
         "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM #{table}#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
       when 3, 4, 5 then "SELECT id, #{Array.new(pick(1, 1, 2)) { window }.join(', ')} FROM #{table}#{where}#{pick('', ' ORDER BY id')}"
@@ -139,6 +141,12 @@ module NativeTypedOperatorsTests
       when 8 then "SELECT x.k, x.s FROM (SELECT a AS k, id + a AS s FROM #{table}#{where}) x WHERE x.s > #{@random.rand(200)}#{pick('', ' ORDER BY x.k, x.s')}"
       when 9
         "WITH x AS (SELECT a % 5 AS k, b AS v, n, c FROM #{table}#{where}) SELECT k, count(*), min(v), sum(n), max(c) FROM x#{pick('', ' WHERE k > 0')} GROUP BY k"
+      when 17, 18
+        value = "#{pick('count', 'count', 'sum', 'max')}(DISTINCT #{pick('a', 'b', 'a % 5')})"
+        value = "count(DISTINCT #{pick('c', 'name', 'flag', 'upper(c)')})" if @random.rand(3).zero?
+        calls = [value, *some(['count(*)', 'sum(a)', 'min(b)', 'max(id)', 'count(c)', 'sum(b)', 'avg(a)'], 2)].shuffle(random: @random)
+        key = pick(nil, 'a', 'c', 'flag, day', 'a % 3')
+        "SELECT #{[key, *calls].compact.join(', ')} FROM #{table}#{where}#{" GROUP BY #{key}" if key}"
       when 15, 16
         key = pick('a', 'c', 'a % 5', 'day')
         having = pick('', ' HAVING count(*) > 1')
@@ -210,7 +218,26 @@ module NativeTypedOperatorsTests
     end
   end
 
+  # Shapes that once charged or ran otherwise than the row operators.
+  NAMED = [
+    "SELECT id FROM t WHERE f = (SELECT avg(f) FROM t WHERE id < 90)",
+    "SELECT upper('z' || k::text) AS label, count(*) FROM (SELECT a + 1 AS k FROM t) x GROUP BY 1 ORDER BY 1 LIMIT 4",
+    "SELECT a, count(DISTINCT c), sum(id), count(*) FROM t GROUP BY a",
+    "SELECT id, sum(a * 2) OVER (ORDER BY id), count(*) FILTER (WHERE a > 5) OVER (ORDER BY id) FROM t"
+  ].freeze
+
+  def named_queries_answer_as_the_row_operators_do
+    stores(260, true) do |database, _|
+      NAMED.each do |sql|
+        cost = same_answers(database, sql, :query, {})[1]
+        [cost, cost / 2].each { |ceiling| same_answers(database, sql, :query, max_cost: ceiling) }
+        same_answers(database, sql, :query, work_mem: 256)
+      end
+    end
+  end
+
   def run
+    named_queries_answer_as_the_row_operators_do
     random_queries_answer_as_the_row_operators_do(Integer(ENV.fetch('SEED', '1')), Integer(ENV.fetch('QUERIES', '60')))
     puts 'ruby-native typed operators: random queries, ceilings, query memory and spilling passed'
   end

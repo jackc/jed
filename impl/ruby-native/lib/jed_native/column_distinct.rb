@@ -31,6 +31,102 @@ module JedNative
       def unordered? = @positions&.include?(nil)
     end
 
+    # What the scan of a block with one DISTINCT aggregate compiles to: a grouped pass with that
+    # aggregate's argument as one more key, which folds the aggregates beside it.
+    class ValueSetPlan < PlanColumns::ColumnPlan
+      def initialize(engine, plan, call)
+        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
+        inner = plan.dup
+        inner.aggregates = plan.aggregates.reject { |aggregate| aggregate.equal?(call) }
+        inner.group_expressions = [*plan.group_expressions, call.args.first]
+        inner.group_keys = [*plan.group_keys, plan.input_width + plan.group_expressions.length]
+        describe_folds(engine, inner)
+      end
+
+      def bulk? = false
+    end
+
+    # The aggregates beside a DISTINCT one whose results for parts of a group make up that of the whole,
+    # at the price of the whole.
+    def composable?(call)
+      return true if call.value == 'count'
+      return false unless Types::INTEGER_BITS.key?(call.args.first.type)
+      %w[min max].include?(call.value) || call.value == 'sum' && call.type == 'i64'
+    end
+
+    # The groups of a block over one table with one DISTINCT aggregate, or nil. A pass groups by the value too, and its groups are then the values each group has seen.
+    def value_set_groups(plan)
+      return if @query_memory || plan.contradiction? || !typed_operators? || @plan_run.profile || @paths || @host_batch_source_charges
+      columnar = plan.instance_variable_get(:@native_value_set_plan)
+      return if columnar == false
+      call, *others = plan.aggregates.select { |aggregate| aggregate.extra[:distinct] }
+      return unless call && others.empty?
+      columnar ||= plan.instance_variable_set(:@native_value_set_plan, value_set_plan(plan, call))
+      return unless columnar
+      if !columnar.ready?(self)
+        plan.instance_variable_set(:@native_value_set_plan, false) if columnar.unsupported?
+        return
+      end
+      return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
+      return if fold_attempt?(plan) && !discardable_fold?(plan)
+      attempt = meter_mark
+      run, sets = column_run(plan, columnar, width: plan.aggregates.length)
+      return unless run
+      outcome = run.call(fits: group_allowance(columnar, sets))
+      return discard_column_run(attempt) if outcome != :done || cost_limited? && run.owed >= cost_headroom
+      debit(run.owed)
+      *keys, values = group_key_columns(columnar, sets)
+      parts = columnar.folds.map { |fold| fold_results(fold, run.state) }
+      rows = combined_value_sets(plan, call, keys, values, parts)
+      charge_state_entry(values.length - values.count(nil) + (keys.empty? ? 0 : rows.length))
+      return discard_column_run(attempt) if cost_limited? && cost_headroom <= 0
+      output = stage_rows
+      rows.each { |row| output << row }
+      output
+    end
+
+    def value_set_plan(plan, call)
+      return false unless folds_one_scan?(plan, plan.aggregates - [call]) && plan.aggregates.all? { |aggregate| composable?(aggregate) }
+      extra = call.extra
+      return false if extra[:host_aggregate] || extra[:filter_expr] || extra[:within_group] || !(extra[:aggregate_order] || []).empty?
+      return false unless call.args.length == 1 && (call.args.first.kind == :column || discard_safe?(call.args.first)) && %w[i16 i32 i64 boolean text].include?(call.args.first.type)
+      ValueSetPlan.new(self, plan, call)
+    end
+
+    # Puts the parts of each group together, in the order the groups were opened.
+    def combined_value_sets(plan, call, keys, values, parts)
+      if keys.empty? then numbers, opened = Array.new(values.length, 0), [[]]
+      else
+        found = {}
+        tuples = keys.length == 1 ? keys.first : keys.transpose
+        numbers = tuples.map { |tuple| found[tuple] ||= found.length }
+        opened = keys.length == 1 ? found.keys.map { |key| [key] } : found.keys
+      end
+      parts = parts.each
+      results = plan.aggregates.map do |aggregate|
+        distinct = aggregate.equal?(call)
+        combine_parts(aggregate.value, numbers, distinct ? values : parts.next, opened.length, distinct)
+      end
+      opened.each_with_index.map { |key, number| [*key, *results.map { |result| result[number] }] }
+    end
+
+    def combine_parts(name, numbers, parts, count, distinct)
+      results = Array.new(count, name == 'count' ? 0 : nil)
+      numbers.each_with_index do |number, index|
+        part = parts[index]
+        next if part.nil?
+        held = results[number]
+        results[number] =
+          if name == 'count' then held + (distinct ? 1 : part)
+          elsif held.nil? then part
+          elsif name == 'sum' then held + part
+          elsif name == 'min' then part < held ? part : held
+          else part > held ? part : held
+          end
+      end
+      results
+    end
+
     def distinct_scan?(plan)
       return false unless plan.distinct && !plan.distinct_on && plan.relations.length == 1 && plan.relations.first.base?
       return false if plan.aggregate || !plan.windows.empty? || plan.physical.top_k

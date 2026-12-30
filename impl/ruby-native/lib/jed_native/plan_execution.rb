@@ -545,7 +545,7 @@ module JedNative
       pipeline = open_pipeline(plan)
       return pipeline_groups(plan, pipeline) if pipeline
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
-        staged_groups(plan) || joined_groups(plan) || grouped_join(plan) || buffered_groups(plan) ||
+        staged_groups(plan) || value_set_groups(plan) || joined_groups(plan) || grouped_join(plan) || buffered_groups(plan) ||
         grouped_rows(plan, filtered_rows(plan))
     end
 

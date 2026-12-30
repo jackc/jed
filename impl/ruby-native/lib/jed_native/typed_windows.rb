@@ -99,6 +99,8 @@ module JedNative
       answer.values
     end
 
+    WINDOW_FOLDS = %w[count count_star sum avg min max].freeze
+
     # An error leaves the call to the entries, which raise it after the rows before it are paid for.
     def typed_window_answer(rows, order, resolved)
       ordered_window_answer(rows, order, resolved)
@@ -108,7 +110,8 @@ module JedNative
 
     def ordered_window_answer(rows, order, resolved)
       call, name, args = resolved.call, resolved.call.value, resolved.call.args
-      return if call.extra[:host_window] || call.extra[:host_aggregate] || call.extra[:filter_expr] || call.extra[:within_group]
+      return if call.extra[:host_window] || call.extra[:host_aggregate] || call.extra[:within_group]
+      return if call.extra[:filter_expr] && !WINDOW_FOLDS.include?(name)
       count = rows.length
       case name
       when 'row_number' then WindowAnswer.new(WindowPasses.row_numbers(order), count, 0)
@@ -131,7 +134,7 @@ module JedNative
         elsif (frames = window_frames(order, resolved.frame))
           WindowAnswer.new(MovingFrames.edges(order, frames, values, name == 'first_value'), count, held)
         end
-      when 'count', 'count_star', 'sum', 'avg', 'min', 'max' then typed_window_aggregate(rows, order, resolved)
+      when *WINDOW_FOLDS then typed_window_aggregate(rows, order, resolved)
       end
     end
 
@@ -159,6 +162,18 @@ module JedNative
       rows.map { |row| row[slot] }
     end
 
+    # The values of an expression for each row and what they cost, or nil where they allocate, or take a
+    # subquery or the host's code.
+    def computed_operand(rows, expression)
+      return if !discard_safe?(expression) || ColumnProgram.nodes(expression).any? { |node| ColumnProgram::UNCALLED_KINDS.include?(node.kind) }
+      allocated, spent = @scalar_bytes, 0
+      values = rows.map { |row| evaluate_apart(expression, row).tap { spent += @apart } }
+      return [values, spent] if @scalar_bytes == allocated
+      nil
+    ensure
+      @scalar_bytes = allocated if allocated
+    end
+
     # The most that the operands of one partition hold (memory.md §6.8).
     def window_held(order, values, type)
       return 0 unless @query_memory
@@ -167,15 +182,24 @@ module JedNative
 
     def typed_window_aggregate(rows, order, resolved)
       call, argument = resolved.call, resolved.call.args.first
-      return unless call.args.length == 1 && %i[star column].include?(argument.kind)
+      return unless call.args.length == 1
       extent = running_extent(resolved.frame)
       frames = window_frames(order, resolved.frame) unless extent
       return unless extent || frames
-      values = window_operand(rows, argument) unless argument.kind == :star
+      filter, computed = call.extra[:filter_expr], !%i[star column].include?(argument.kind)
+      # A frame that is written out may evaluate them again for each row it is asked for.
+      return if (filter || computed) && (resolved.spec[:frame] || @query_memory)
+      # Only a row that passes the filter has its operand computed.
+      return if filter && computed
+      values = window_operand(rows, argument) unless argument.kind == :star || computed
+      taken, spent = computed_operand(rows, filter) || return if filter
+      values, spent = computed_operand(rows, argument) || return if computed
+      # A frame pays for a row that the filter refuses, too.
+      values = taken.each_with_index.map { |take, number| (values ? values[number] : true) if take } if filter
       # Only a frame that is written out keeps its operands, and those of the rows no frame has are never read.
       held = values && resolved.spec[:frame] ? window_held(order, values, argument.type) : 0
       return if frames && held.positive? && !MovingFrames.whole?(order, frames)
-      units = 2 * rows.length
+      units = 2 * rows.length + (spent || 0)
       case call.value
       when 'count', 'count_star'
         return WindowAnswer.new(WindowPasses.counts(order, values, extent), units, held) if extent
