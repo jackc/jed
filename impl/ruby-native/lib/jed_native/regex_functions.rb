@@ -23,6 +23,7 @@ module JedNative
       RegexProgram.new(pattern, insensitive: flags.include?('i'))
     end
 
+    # Yields before the first match when +program+ was compiled ahead.
     def call(name, args, context: nil, program: nil)
       return nil if args.any?(&:nil?)
       source, pattern = args
@@ -41,7 +42,9 @@ module JedNative
       end
       options = name == 'substring_regex' ? '' : flags(name, args)
       validate_flags(name, options)
-      unless program
+      if program
+        yield if block_given?
+      else
         program = compile(name, pattern, options)
         context&.charge_checked(program.code.length)
       end
@@ -257,9 +260,9 @@ module JedNative
       if pattern&.kind == :literal && pattern.value && (!options || options.kind == :literal && options.value)
         begin
           program = (@regex_programs ||= {}.compare_by_identity)[node] ||= RegexFunctions.compile(name, pattern.value, options&.value || '')
-        rescue Error => error
-          # A strict call may never run. Recompile a bad pattern at first use.
-          raise unless error.sqlstate == '2201B'
+        rescue Error
+          # A strict call may never run. A bad pattern or option raises at first use.
+          program = nil
         end
       end
       expression.kind = :regex_function
@@ -276,19 +279,22 @@ module JedNative
       return nil if args.any?(&:nil?)
       program = expression.extra[:program]
       charge_key = expression.extra[:charge_key] || expression
-      if program && !(@regex_charged ||= {}.compare_by_identity).key?(charge_key)
+      charge_program = lambda do
+        next if (@regex_charged ||= {}.compare_by_identity).key?(charge_key)
         charge_checked(program.code.length)
         @regex_charged[charge_key] = true
       end
       if expression.kind == :regex_operator
-        unless program
+        if program
+          charge_program.call
+        else
           program = expression.extra[:similar] ? Similar.compile(args[1]) : RegexProgram.new(args[1], insensitive: expression.extra[:flags] == 'i')
           charge_checked(program.code.length)
         end
         matched = program.match?(args[0], context: self)
         expression.value.start_with?('!') ? !matched : matched
       else
-        RegexFunctions.call(expression.value, args, context: self, program: program)
+        RegexFunctions.call(expression.value, args, context: self, program: program, &charge_program)
       end
     end
 

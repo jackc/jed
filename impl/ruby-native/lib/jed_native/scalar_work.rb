@@ -34,24 +34,29 @@ module JedNative
       super
     end
 
+    # The size-scaled decimal_work of one operator over two decimals (cost.md §3).
+    def self.decimal_units(operator, left, right)
+      first = left.zero? ? 0 : left.coefficient.abs.to_s.length
+      second = right.zero? ? 0 : right.coefficient.abs.to_s.length
+      scale = [left.scale, right.scale].max
+      aligned_first, aligned_second = first + scale - left.scale, second + scale - right.scale
+      groups = ->(digits) { [1, (digits + 3).div(4)].max }
+      case operator
+      when '*' then groups.call(first) * groups.call(second)
+      when '/'
+        shift = left.division_scale(right) + right.scale - left.scale
+        groups.call(first + [shift, 0].max) * groups.call(second + [-shift, 0].max)
+      when '%' then groups.call(aligned_first) * groups.call(aligned_second)
+      else [groups.call(aligned_first), groups.call(aligned_second)].max
+      end
+    end
+
     def scalar_work(operator, left, right)
       return if left.nil? || right.nil? || left.is_a?(EnumValue) || left.is_a?(UUID)
       if (left.is_a?(Decimal) || right.is_a?(Decimal)) && [left, right].all? { |value| value.is_a?(Decimal) || value.is_a?(Integer) }
         left, right = Decimal.parse(left), Decimal.parse(right)
         return if %w[/ %].include?(operator) && right.zero?
-        first = left.zero? ? 0 : left.coefficient.abs.to_s.length
-        second = right.zero? ? 0 : right.coefficient.abs.to_s.length
-        scale = [left.scale, right.scale].max
-        aligned_first, aligned_second = first + scale - left.scale, second + scale - right.scale
-        groups = ->(digits) { [1, (digits + 3).div(4)].max }
-        units = case operator
-        when '*' then groups.call(first) * groups.call(second)
-        when '/'
-          shift = left.division_scale(right) + right.scale - left.scale
-          groups.call(first + [shift, 0].max) * groups.call(second + [-shift, 0].max)
-        when '%' then groups.call(aligned_first) * groups.call(aligned_second)
-        else [groups.call(aligned_first), groups.call(aligned_second)].max
-        end
+        units = ScalarWork.decimal_units(operator, left, right)
         charge_checked(units - 1) if units > 1
       elsif operator.start_with?('is ')
         # IS [NOT] DISTINCT FROM charges no varlen_compare (cost.md).
@@ -61,9 +66,6 @@ module JedNative
       elsif Resolution::COMPARISONS.include?(operator) && left.is_a?(String) && right.is_a?(String)
         length = [left.is_a?(Bytea) ? left.bytesize : left.length, right.is_a?(Bytea) ? right.bytesize : right.length].min
         charge_checked(length - 1) if length > 1
-      elsif left.is_a?(Bpchar) && right.is_a?(Bpchar)
-        # A bpchar pair compares its stripped values (bpchar.md §11).
-        scalar_work(operator, Bpchar.as_text(left), Bpchar.as_text(right))
       end
     end
   end

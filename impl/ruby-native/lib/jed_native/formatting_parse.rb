@@ -276,6 +276,7 @@ module JedNative
         return day
       end
       micros = day.days * TimestampValue::DAY + time
+      raise Error.new('22008', 'timestamp is out of range') unless micros.between?(-(2**63) + 1, 2**63 - 2)
       if zone
         micros -= zone * 1_000_000
       else

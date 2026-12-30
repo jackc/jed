@@ -160,6 +160,7 @@ module JedNative
                 end
       label = source[:alias] || source[:name]
       columns = columns.reject { |column| column[:qualified_only] } if source[:kind] == :join_group && label
+      raise Error.new('42P10', 'too many relation column aliases') if source[:columns] && source[:columns].length > columns.length
       columns = columns.each_with_index.map { |column, index| column.merge(table: label || column[:table], name: source[:columns]&.[](index) || column[:name]) }
       WholeRowColumns.decorate(source, columns, self, ctes)
     end

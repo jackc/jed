@@ -182,13 +182,14 @@ module JedNative
       pairs = []
       add = lambda do |(key, value)|
         seen = true
+        skipped = strict && value.nil?
+        charge_checked unless skipped
         raise Error.new(binary ? '22023' : '22004', 'JSON object key must not be null') if key.nil?
         raise Error.new('22023', 'JSON object key must be scalar') if key.is_a?(Array) || key.is_a?(JsonValue)
         key = json_key_text(key, expression.args[0].type)
         raise Error.new('22030', 'duplicate JSON object key') if unique && keys[key]
         keys[key] = true
-        next if strict && value.nil?
-        charge_checked
+        next if skipped
         converted = json_image_value(value, expression.args[1].type, expression.args[1], binary: binary)
         data[key] = converted.value
         pairs << JsonValue.escape(key) + ' : ' + converted.to_s unless binary

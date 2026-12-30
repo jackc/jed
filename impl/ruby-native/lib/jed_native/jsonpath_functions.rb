@@ -30,8 +30,9 @@ module JedNative
         end
         items[0]
       when 'jsonb_path_query_array'
+        result = JsonValue.new(items)
         context&.charge_checked(JsonValue.payload(items)) unless constant
-        JsonValue.new(items)
+        result
       when 'jsonb_path_query_first'
         items.empty? ? nil : JsonValue.new(items[0])
       when 'jsonb_path_query'

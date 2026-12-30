@@ -122,7 +122,10 @@ module JedNative
           raise Error.new('42P10', 'for SELECT DISTINCT, ORDER BY expressions must appear in select list')
         end
       end
-      return unless grouped
+      unless grouped
+        raise Error.new('42803', 'GROUPING requires a grouped query') if grouping_call?([projections, statement[:order_by]])
+        return
+      end
       nodes = resolve_group_nodes(statement, columns)
       keys = expand_grouping_sets(nodes).flatten(1).uniq
       keys.each { |key| raise Error.new('42803', 'GROUP BY cannot contain aggregate functions') if local_aggregate?(key) }
@@ -340,6 +343,12 @@ module JedNative
       return false if %i[subquery exists array_query].include?(value[:kind])
       return true if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]
       value.values.any? { |child| local_aggregate?(child) }
+    end
+
+    def grouping_call?(value)
+      return value.any? { |child| grouping_call?(child) } if value.is_a?(Array)
+      return false unless value.is_a?(Hash) && !%i[subquery exists array_query].include?(value[:kind])
+      value[:kind] == :call && value[:name] == 'grouping' || value.each_value.any? { |child| grouping_call?(child) }
     end
 
     def projection_aggregates(value, result = [])

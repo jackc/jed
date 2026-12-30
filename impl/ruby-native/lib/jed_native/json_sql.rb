@@ -161,24 +161,27 @@ module JedNative
       return nil if document.nil? || path.nil?
       document = json_document(document)
       path = JsonPathValue.parse(path)
+      # The path compiles before the PASSING values are read.
+      JsonPathEvaluator.new(path, document, context: self).charge_compile
       vars = evaluate_json_passing(spec[:passing], row, group)
-      json_path_result(spec, document, path, vars, row, group, constant: respond_to?(:constant_expression?) && constant_expression?(expression))
+      json_path_result(spec, document, path, vars, row, group, compiled: true, constant: respond_to?(:constant_expression?) && constant_expression?(expression))
     end
 
-    def json_path_result(spec, document, path, vars, row, group = nil, source_text: nil, constant: false)
+    def json_path_result(spec, document, path, vars, row, group = nil, source_text: nil, constant: false, compiled: false)
       empty = false
       begin
         evaluator = JsonPathEvaluator.new(path, document, vars: vars, context: self, passing: true,
                                           variable_bases: vars.length, source_text: source_text)
-        items = evaluator.run(exists: spec[:kind] == :json_exists)[:items]
+        items = evaluator.run(exists: spec[:kind] == :json_exists, compiled: compiled)[:items]
         charge_checked(items.length) unless source_text
         if spec[:kind] == :json_exists
           value = !items.empty?
           return json_column_value(spec, spec[:type] == 'boolean' ? value : cast_value(value, spec[:type]))
         end
         if spec[:kind] == :json_query && (spec[:wrapper] == :unconditional || spec[:wrapper] == :conditional && items.length != 1)
+          result = json_result_value(items, spec[:type])
           charge_checked(JsonValue.payload(items)) unless constant
-          return json_column_value(spec, json_result_value(items, spec[:type]))
+          return json_column_value(spec, result)
         end
         empty = items.empty?
         unless empty

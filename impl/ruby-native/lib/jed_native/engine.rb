@@ -86,7 +86,7 @@ module JedNative
     # one an earlier clause raised, and none of the work before it is owed.
     def resolution_error(statement, error)
       return nil unless error.is_a?(Error) && @cost.positive? && PLANNED_KINDS.include?(statement[:kind])
-      return nil if error.sqlstate.start_with?('23', '54', '57')
+      return nil if error.sqlstate.start_with?('23', '54P', '57')
       QueryPlanner.new(self, @params).plan(statement)
       nil
     rescue Error => found
@@ -1281,7 +1281,6 @@ module JedNative
       fold_constants(expression)
     end
 
-    UNMODIFIABLE_TYPES = %w[i16 i32 i64 f32 f64 boolean bytea uuid date json jsonb jsonpath].freeze
     BOOLEAN_TESTS = ['is true', 'is not true', 'is false', 'is not false', 'is unknown', 'is not unknown'].freeze
 
     # A bare string is text here: it never becomes boolean (types.md §5).
@@ -1322,7 +1321,7 @@ module JedNative
         type = Types.normalize(node[:type])
         # ARRAY[]::T[] is the empty array: the cast supplies the element type (array.md §1).
         node = node.merge(expr: { kind: :literal, type: 'text', value: '{}', untyped: true }) if type.end_with?('[]') && empty_array_constructor?(node[:expr])
-        validate_type(type, node[:type_mod]) if node[:type_mod] && (UNMODIFIABLE_TYPES.include?(type.delete_suffix('[]')) || Types::RANGES.key?(type))
+        validate_type(type, node[:type_mod]) unless type.delete_suffix('[]') == 'record'
         operand = compile(node[:expr], columns)
         return operand if operand.type == type && !node[:type_mod] && bare_identity_cast?(operand)
         # json '…' is a constant, where '…'::json converts at run time (types.md §5).

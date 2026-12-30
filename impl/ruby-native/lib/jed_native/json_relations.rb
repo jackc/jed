@@ -47,7 +47,10 @@ module JedNative
       document = JsonValue.parse(document, binary: name.start_with?('jsonb_')) unless document.nil? || document.is_a?(JsonValue)
       rows = []
       if document.nil?
-        rows << (values[0].is_a?(Array) ? values[0].to_a : Array.new(columns.length)) if name.end_with?('_record')
+        if name.end_with?('_record')
+          charge
+          rows << (values[0].is_a?(Array) ? values[0].to_a : Array.new(columns.length))
+        end
       elsif name.include?('_record')
         list = if name.end_with?('recordset')
           json_require_container(document, :array)
@@ -55,6 +58,9 @@ module JedNative
         else [document]
         end
         list.each do |object|
+          # An array is refused at its opening bracket, before its escapes are read.
+          object.decoded_value unless object.value.is_a?(Array)
+          charge
           json_require_container(object, :object)
           data = object.decoded_value
           unless object.binary
@@ -82,13 +88,17 @@ module JedNative
         document.decoded_value if name.end_with?('_text')
         if document.binary
           rows = document.value.map do |item|
+            charge
             value = JsonValue.new(item)
             result = name.end_with?('_text') ? value.text : value
             charge_checked(result.bytesize) if name.end_with?('_text') && (item.is_a?(Hash) || item.is_a?(Array)) && !arguments.all? { |arg| constant_expression?(arg) }
             [result]
           end
         else
-          rows = document.tree[:children].map { |child| [document.subtree(child, text: name.end_with?('_text'))] }
+          rows = document.tree[:children].map do |child|
+            charge
+            [document.subtree(child, text: name.end_with?('_text'))]
+          end
         end
       else
         json_require_container(document, :object)
@@ -99,13 +109,13 @@ module JedNative
           document.tree[:children].map { |key, child, start, finish| [JsonParser.new(document.to_s.byteslice(start...finish)).parse, document.subtree(child)] }
         end
         rows = entries.map do |key, value|
+          charge
           if name.end_with?('_text') && value.binary && (value.value.is_a?(Hash) || value.value.is_a?(Array)) && !arguments.all? { |arg| constant_expression?(arg) }
             charge_checked(value.text.bytesize)
           end
           name.end_with?('object_keys') ? [key] : [key, name.end_with?('_text') ? value.binary ? value.text : value.subtree(value.tree, text: true) : value]
         end
       end
-      charge_each(rows.length)
       Relation.new(columns: columns, rows: rows)
     end
 

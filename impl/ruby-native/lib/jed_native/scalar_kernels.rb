@@ -20,6 +20,7 @@ module JedNative
         a.pretty
       when 'repeat'
         return '' if b <= 0 || a.empty?
+        raise Error.new('54000', 'requested length too large') if b > MAX_RESULT_BYTES / a.bytesize
         context&.charge_checked(a.bytesize)
         reserve(context, a.bytesize * b)
         a * b

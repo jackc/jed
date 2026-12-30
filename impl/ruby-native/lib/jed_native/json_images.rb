@@ -107,7 +107,6 @@ module JedNative
       charge_checked(values.length) if name.include?('_build_')
       if %w[json_object jsonb_object].include?(name)
         return nil if values.any?(&:nil?)
-        charge_checked(values.first.length / (values.length == 1 ? 2 : 1))
         if values.length == 2
           raise Error.new('2202E', 'arrays must be one-dimensional') if values.any? { |v| v.dimensions.length > 1 }
           raise Error.new('2202E', 'mismatched array dimensions') unless values[0].length == values[1].length
@@ -118,6 +117,7 @@ module JedNative
           raise Error.new('2202E', 'array must have an even number of elements') unless values[0].length.even?
           pairs = values[0].each_slice(2).to_a
         end
+        charge_checked(pairs.length)
         text = '{' + pairs.map do |key, value|
           raise Error.new('22004', 'null JSON object key') if key.nil?
           JsonValue.escape(key) + ' : ' + (value.nil? ? 'null' : JsonValue.escape(value))

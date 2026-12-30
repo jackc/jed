@@ -107,8 +107,11 @@ module JedNative
     def literal_container?(expression)
       return true if %i[literal param].include?(expression.kind)
       return false unless %i[array row].include?(expression.kind)
-      # A ROW is free only over fields written as literals; an ARRAY's folded elements are constants.
-      return false if expression.kind == :row && expression.args.any? { |arg| arg.extra.is_a?(Hash) && arg.extra[:folded_from] }
+      # Free only over elements written as literals. A typed literal outside the
+      # fold domain kept its constructor from folding, so it was never a bare one.
+      return false if expression.args.any? do |arg|
+        arg.extra.is_a?(Hash) && arg.extra[:folded_from] || arg.kind == :literal && !fold_constant?(arg)
+      end
 
       expression.args.all? { |arg| literal_container?(arg) }
     end

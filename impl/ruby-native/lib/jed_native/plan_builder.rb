@@ -34,7 +34,14 @@ module JedNative
 
     def resolve(node, scope) = @engine.send(:plan_compile, node, scope)
     def compile(node, scope) = fold(resolve(node, scope))
-    def compile_filter(node, scope) = order_conjuncts(compile(node, scope))
+
+    def compile_filter(node, scope)
+      expression = compile(node, scope)
+      raise Error.new('42804', 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
+      order_conjuncts(expression)
+    end
+
+    def ensure_comparable(expressions) = expressions.each { |expression| @engine.send(:ensure_comparable_type, expression.type) }
     def fold(expression) = @engine.send(:fold_constants, expression)
 
     # Evaluates cheap conjuncts first and correlated subqueries last, ties as
@@ -487,6 +494,7 @@ module JedNative
         end
       end
       explicit = nodes.first(written)
+      ensure_comparable(frame[:keys])
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| compile(node, scope) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }.length
     end
 
@@ -504,6 +512,7 @@ module JedNative
       (statement[:windows] || {}).each { |name, spec| frame[:definitions][name] = @engine.send(:resolve_window_spec, spec, frame[:definitions]) }
       frame[:rewritten] = {}.compare_by_identity
       compiled = frame[:aliases].map { |item| compile(item[:expr], scope) }
+      ensure_comparable(compiled) if statement[:distinct] && !statement[:distinct_on]
       plan.projections = compiled.map { |expression| lift(expression, plan, frame) }
       plan.columns = frame[:aliases].each_with_index.map { |item, index| { name: item[:name], type: compiled[index].type } }
       plan.having = statement[:having] && order_conjuncts(lift(compile(statement[:having], scope), plan, frame))
@@ -665,6 +674,7 @@ module JedNative
       plan.distinct = !!frame[:statement][:distinct] && plan.distinct_on.nil?
       items.each do |(node, collation), item|
         expression = compile(node, frame[:scope])
+        ensure_comparable([expression])
         lifted = lift(expression, plan, frame)
         name = collation || order_collation(expression, node, frame[:scope])
         slot = if expression.kind == :column

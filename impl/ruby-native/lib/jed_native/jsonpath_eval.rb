@@ -15,10 +15,10 @@ module JedNative
       @source_text = source_text
     end
 
-    def run(exists: false, silent: false)
+    # +compiled+: the path's compile was charged already.
+    def run(exists: false, silent: false, compiled: false)
       @existence = exists
-      charge_checked((@source_text || @path.to_s).bytesize)
-      charge_regex(@path.root)
+      charge_compile unless compiled
       items = []
       catch(:jsonpath_first_item) do
         evaluate(@path.root, @root, nil, false) do |item|
@@ -30,6 +30,11 @@ module JedNative
     rescue Error => error
       raise unless silent && error.sqlstate.start_with?('22')
       { items: items || [], error: error }
+    end
+
+    def charge_compile
+      charge_checked((@source_text || @path.to_s).bytesize)
+      charge_regex(@path.root)
     end
 
     private
@@ -74,11 +79,11 @@ module JedNative
       when :arithmetic
         left = unwrap(collect(node[:left], current, last, suppressed))
         right = unwrap(collect(node[:right], current, last, suppressed))
+        charge_checked
         json_error('22038', 'left arithmetic operand is not a single number') unless left.length == 1 && numeric?(left[0])
         json_error('22038', 'right arithmetic operand is not a single number') unless right.length == 1 && numeric?(right[0])
         a, b = Decimal.parse(left[0]), Decimal.parse(right[0])
-        charge_checked
-        charge_checked(decimal_extra(node[:op], a, b)) unless b.zero? && %w[/ %].include?(node[:op])
+        charge_checked(ScalarWork.decimal_units(node[:op], a, b) - 1) unless b.zero? && %w[/ %].include?(node[:op])
         result = Types.binary(node[:op], a, b, type: 'decimal')
         charge_checked
         output.call(result)
@@ -291,7 +296,7 @@ module JedNative
         return op == '!=' if a.nil? != b.nil?
         comparison = 0
       elsif numeric?(a) && numeric?(b)
-        charge_checked(decimal_extra('=', Decimal.parse(a), Decimal.parse(b)))
+        charge_checked(ScalarWork.decimal_units('=', Decimal.parse(a), Decimal.parse(b)) - 1)
         comparison = a <=> b
       elsif a.is_a?(String) && b.is_a?(String)
         charge_checked([[a.length, b.length].min - 1, 0].max)
@@ -309,17 +314,6 @@ module JedNative
       when '>' then comparison > 0
       when '>=' then comparison >= 0
       end
-    end
-
-    def decimal_extra(op, a, b)
-      left = [1, (a.coefficient.abs.to_s.length + 3) / 4].max
-      right = [1, (b.coefficient.abs.to_s.length + 3) / 4].max
-      work = case op
-      when '*' then left * right
-      when '/', '%' then left * right
-      else [left, right].max
-      end
-      [work - 1, 0].max
     end
 
     def method_items(step, value, origin)

@@ -212,7 +212,7 @@ module JedNative
 
     def float_argument(arg, target)
       return arg unless FunctionCatalog::CAST_MODES[[arg.type, target]] == 'implicit'
-      if arg.kind == :literal && arg.extra.is_a?(Hash) && arg.extra[:untyped]
+      if arg.kind == :literal && arg.value.is_a?(String) && arg.extra.is_a?(Hash) && arg.extra[:untyped]
         return Expression.new(kind: :literal, type: target, value: cast_value(arg.value, target, source_type: arg.type))
       end
       Expression.new(kind: :cast, type: target, args: [arg])

@@ -148,7 +148,6 @@ module JedNative
         return TimestampValue.new(TimeZoneData.finite(date.days * TimestampValue::DAY + (hour * 3600 + minute * 60) * 1_000_000 + micros))
       elsif name == 'age' && context
         return nil if args.any?(&:nil?)
-        raise Error.new('22008', 'cannot subtract infinite timestamps') if args.any? { |value| value.micros.is_a?(Float) }
         values = args
         if args.length == 1
           context.charge_checked
@@ -159,6 +158,7 @@ module JedNative
           end
           values = [TimestampValue.new(today, zoned: args.first.zoned), args.first]
         end
+        raise Error.new('22008', 'cannot subtract infinite timestamps') if values.any? { |value| value.micros.is_a?(Float) }
         negative = values[0] < values[1]
         values = values.reverse if negative
         values = values.map do |value|
