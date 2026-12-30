@@ -84,6 +84,9 @@ module JedNative
 
     # A bare string literal is read as its column's type while the query resolves.
     def values_literal(statement, index, literal, type)
+      if type == 'date' && (offset = @engine.send(:date_clock_offset, literal.value))
+        return Expression.new(kind: :date_clock, type: type, value: offset)
+      end
       Expression.new(kind: :literal, type: type, value: @engine.cast_value(literal.value, type))
     rescue Error => error
       raise @engine.place_column_error(error, statement[:rows].map { |row| row[index] })
