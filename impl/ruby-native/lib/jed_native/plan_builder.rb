@@ -266,7 +266,9 @@ module JedNative
         nodes = call[:kind] == :json_table ? [call[:context], *(call[:passing] || []).map { |binding| binding[:expr] }] : call[:args] || []
         compiled = nodes.map { |node| resolve(node, []) }
         candidates = @engine.send(:set_candidates, call) if call[:name]
-        [compiled, candidates && @engine.send(:bind_host_signature, call, compiled, candidates)&.first]
+        signature = candidates && @engine.send(:bind_host_signature, call, compiled, candidates)&.first
+        check_value_function(call) if call[:name] && !signature
+        [compiled, signature]
       end
       lateral &&= arguments.any? { |argument| expression_reads_outer?(argument, 0, false) }
       name = call[:kind] == :json_table ? 'json_table' : call[:name]
@@ -274,6 +276,16 @@ module JedNative
       row = base[:columns].length > 1 || name == 'json_table' || name.match?(/\Ajsonb?_(?:to|populate)_record/) || record_arguments?(name, arguments)
       Relation.new(**base, kind: :function, name: row ? source[:alias] || name : name, label: source[:alias] || name, lateral: lateral,
                            function: FunctionSource.new(name: name, arguments: arguments, call: call, signature: signature))
+    end
+
+    # A function of one value in FROM is an ordinary call of its arguments.
+    def check_value_function(call)
+      name = call[:name]
+      return if FunctionCatalog::SET_RETURNING.include?(name) || JsonRelations::JSON_RELATIONS.include?(name)
+      raise Error.new('42809', 'window function in FROM') if WindowExecution::WINDOW_ARITIES.key?(name)
+      raise Error.new('42803', 'aggregate in FROM') if Functions.aggregate_call?(call)
+
+      resolve(call, [])
     end
 
     def record_arguments?(name, arguments)
