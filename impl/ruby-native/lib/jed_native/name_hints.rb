@@ -42,13 +42,7 @@ module JedNative
     end
 
     def barred?(node, levels)
-      levels.reverse_each do |level|
-        level.entries.each do |entry|
-          next unless node[:table] ? entry.label == node[:table] : entry.columns.include?(node[:name])
-          return entry.barred
-        end
-      end
-      false
+      walk(levels).find { |entry| node[:table] ? entry.label == node[:table] : entry.columns.include?(node[:name]) }&.barred
     end
 
     # Every relation the search visits, in PostgreSQL's order.

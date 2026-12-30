@@ -706,6 +706,7 @@ module JedNative
       if %w[coalesce greatest least nullif].include?(name)
         return unify(args, scope, wanted)
       end
+      return expression(ScalarEdges.modulo(node), scope, wanted) if name == 'mod' && args.length == 2 && !node[:arg_names]
       window_parameters(name, args, scope) if node[:over] && Functions::WINDOWS.include?(name)
       types = args.map { |arg| expression(arg, scope) }
       args.each_with_index { |arg, index| types[index] = UNKNOWN if typed_later?(arg) }

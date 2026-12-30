@@ -388,7 +388,8 @@ module JedNative
         insert_defaults = plan[:defaults].merge(view[:defaults] || {})
         names = statement[:columns] || view_schema(view).map { |column| column[:name] }
         raise Error.new('42701', 'duplicate target column') unless names.uniq.length == names.length
-        rewritten[:columns] = names.map { |name| writable_view_column(plan, name) }
+        places = SourcePosition.part(names, :names) || []
+        rewritten[:columns] = names.zip(places).map { |name, position| writable_view_column(plan, name, position) }
         if statement[:default_values]
           rewritten[:columns] = nil
           if !insert_defaults.empty?
@@ -528,15 +529,15 @@ module JedNative
         predicate: conjunction(child[:predicate], predicate), checks: checks, visibility: visibility, defaults: defaults }
     end
 
-    def writable_view_column(plan, name)
-      raise Error.new('42703', "unknown view column #{name}") unless plan[:columns].key?(name)
+    def writable_view_column(plan, name, position = nil)
+      raise Error.new('42703', "unknown view column #{name}", position: position) unless plan[:columns].key?(name)
       plan[:writable][name] || raise(Error.new('0A000', "view column #{name} is not updatable"))
     end
 
     def rewrite_view_assignments(assignments, view, plan, qualifiers, label)
       assignments.map do |assignment|
         name = assignment[:column]
-        target = writable_view_column(plan, name)
+        target = writable_view_column(plan, name, SourcePosition.of(assignment))
         node = assignment[:expr]
         if node[:kind] == :default
           node = view[:defaults]&.[](name) || { kind: :literal, type: 'unknown', value: nil }
@@ -556,7 +557,7 @@ module JedNative
           qualifier = value[:table]
           return value if qualifier ? !qualifiers.include?(qualifier) : local_names.include?(value[:name])
           replacement = versions.fetch(qualifier, mapping)[value[:name]]
-          raise Error.new('42703', "unknown view column #{value[:name]}") unless replacement
+          raise Error.new('42703', "unknown view column #{value[:name]}", position: SourcePosition.of(value), reference: true) unless replacement
           if replacement[:kind] == :unreadable_version
             raise Error.new('0A000', "cannot read virtual generated column \"#{value[:name]}\" of a relation an outer join may NULL-extend")
           end

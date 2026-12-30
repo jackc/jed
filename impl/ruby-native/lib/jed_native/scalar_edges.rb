@@ -2,9 +2,17 @@
 
 module JedNative
   module ScalarEdges
+    # `mod(a, b)` is the `%` operator.
+    def self.modulo(call)
+      left, right = call[:args]
+      SourcePosition.keep(call, { kind: :binary, op: '%', left: left, right: right })
+    end
+
     def compile(node, columns)
       if node[:kind] == :call && node[:name] != node[:name].downcase && FunctionCatalog::SIGNATURES.key?(node[:name].downcase)
         raise Error.new('42883', "function #{node[:name]} does not exist")
+      elsif node[:kind] == :call && node[:name] == 'mod' && node[:args].length == 2 && !node[:arg_names]
+        return compile(ScalarEdges.modulo(node), columns)
       elsif node[:kind] == :literal && Types::INTEGER_BITS.key?(node[:type])
         Types.check_integer(node[:value], node[:type]) unless node[:value].nil?
       elsif node[:kind] == :call && node[:name] == 'nullif'

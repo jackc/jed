@@ -150,7 +150,9 @@ module JedNative
       assignments.each do |assignment|
         name = assignment[:column]
         if t[:columns].any? { |column| column[:name] == name && column[:generated] }
-          raise Error.new('428C9', "column \"#{name}\" can only be updated to DEFAULT") unless assignment[:expr][:kind] == :default
+          unless assignment[:expr][:kind] == :default
+            raise Error.new('428C9', "column \"#{name}\" can only be updated to DEFAULT", detail: "Column \"#{name}\" is a generated column.")
+          end
           next
         end
         kept << assignment
@@ -178,6 +180,15 @@ module JedNative
       result
     end
 
+    def generation_column_position(node, name)
+      case node
+      when Array then node.lazy.filter_map { |child| generation_column_position(child, name) }.first
+      when Hash
+        return SourcePosition.of(node) if node[:kind] == :column && node[:name] == name
+        generation_column_position(node.values, name)
+      end
+    end
+
     # Admission (generated-columns.md §2): the structural pre-walk, column
     # references, resolution, immutability, then the assignment type.
     def validate_generation(table, column, available: nil)
@@ -194,7 +205,8 @@ module JedNative
       generation_virtual_security(expression) if column[:virtual]
       generation_unsupported(expression)
       unless generation_assignable?(expression, column[:type])
-        raise Error.new('42804', "column \"#{column[:name]}\" is of type #{column[:type]} but default expression is of type #{expression.type}")
+        raise Error.new('42804', "column \"#{column[:name]}\" is of type #{column[:type]} but default expression is of type #{expression.type}",
+                        hint: ErrorDetails::ASSIGNMENT_HINT)
       end
       expression
     end
@@ -224,7 +236,7 @@ module JedNative
     def generation_column_refs(node, table, available)
       generation_column_names(node).each do |name|
         column = table[:columns].find { |candidate| candidate[:name] == name }
-        raise Error.new('42703', "column \"#{name}\" does not exist") unless column
+        raise Error.new('42703', "column \"#{name}\" does not exist", position: generation_column_position(node, name)) unless column
         if column[:generated]
           raise Error.new('42P17', "cannot use generated column \"#{name}\" in column generation expression",
                           detail: 'A generated column cannot reference another generated column.')

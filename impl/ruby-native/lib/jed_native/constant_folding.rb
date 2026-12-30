@@ -355,9 +355,9 @@ module JedNative
           kept << argument
           break if fold_constant?(argument)
         end
-        return expression if kept.length == expression.args.length
         return fold_with_type(expression, Expression.new(kind: :literal, type: expression.type, value: nil, extra: { folded: true })) if kept.empty?
         return fold_with_type(expression, kept.first) if kept.length == 1
+        return expression if kept.length == expression.args.length
         expression.args = kept
         expression
       else
@@ -393,6 +393,8 @@ module JedNative
       end
       integers = %w[i16 i32 i64]
       return survivor.dup.tap { |copy| copy.type = type } if integers.include?(type) && integers.include?(survivor.type.to_s)
+      # A subquery whose column has no type is NULL in any type.
+      return survivor.dup.tap { |copy| copy.type = type } if survivor.type.to_s == 'unknown'
       expression
     rescue StandardError
       expression

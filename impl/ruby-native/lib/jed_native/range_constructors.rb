@@ -2,6 +2,19 @@
 
 module JedNative
   module RangeConstructors
+    # Whether an argument's type fits its slot (range-functions.md RF1): an integer bound fits any
+    # integer range and numrange, and a string literal is read only as a date or a timestamp.
+    def self.fits?(arg, type, slot)
+      return %w[text date timestamp timestamptz].include?(slot) if Types.untyped_string?(arg)
+      return true if type.nil? || %w[null unknown].include?(type) || type == slot
+      Types::INTEGER_BITS.key?(type) && (slot == 'decimal' || Types::INTEGER_BITS.key?(slot))
+    end
+
+    def self.check(name, args, types, element)
+      return if args.length.between?(2, 3) && args.each_index.all? { |index| fits?(args[index], types[index], index < 2 ? element : 'text') }
+      raise Error.new('42883', "no #{name} function for those argument types")
+    end
+
     def compile(node, columns)
       if node[:kind] == :range_bound
         # An integer bound of a numrange is a decimal without a conversion node.
@@ -9,8 +22,9 @@ module JedNative
         return Types::INTEGER_BITS.key?(bound.type) ? Expression.new(kind: :numeric_context, type: 'decimal', args: [bound]) : bound
       end
       if node[:kind] == :call && (element = Types::RANGES[Types.normalize(node[:name])])
-        args = node[:args]
-        raise Error.new('42883', 'range constructor requires two or three arguments') unless args.length.between?(2, 3)
+        args = node[:args].map { |arg| arg[:kind] == :literal ? arg : { kind: :resolved_expression, expression: compile(arg, columns) } }
+        types = args.map { |arg| arg[:kind] == :literal ? (arg[:type] unless arg[:value].nil?) : arg[:expression].type }
+        RangeConstructors.check(node[:name], args, types, element)
         args = args.each_with_index.map do |arg, index|
           target = index < 2 ? element : 'text'
           if arg[:kind] == :literal && (arg[:untyped] || arg[:value].nil?)
@@ -33,16 +47,8 @@ module JedNative
     def function(node, scope, wanted)
       if (element = Types::RANGES[Types.normalize(node[:name])])
         args = node[:args] || []
-        raise Error.new('42883', 'range constructor requires two or three arguments') unless args.length.between?(2, 3)
-        args.each_with_index do |arg, index|
-          target = index < 2 ? element : 'text'
-          actual = expression(arg, scope, target)
-          literal = arg[:kind] == :literal && (arg[:untyped] || arg[:value].nil?)
-          unless literal || !known?(actual) || actual == target || index < 2 && Functions.family(actual) == Functions.family(target) ||
-                 target == 'decimal' && Types::INTEGER_BITS.key?(actual)
-            raise Error.new('42883', 'range constructor has incompatible arguments')
-          end
-        end
+        types = args.each_with_index.map { |arg, index| known?(type = expression(arg, scope, index < 2 ? element : 'text')) ? type : nil }
+        RangeConstructors.check(node[:name], args, types, element)
         return Types.normalize(node[:name])
       end
       super

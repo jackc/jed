@@ -9,6 +9,7 @@ module JedNative
     def merge_statement
       expect('merge')
       expect('into')
+      target = @index
       table, database = qualified_name
       table_alias = nil
       if accept('as')
@@ -69,8 +70,8 @@ module JedNative
         clauses << clause
       end
       syntax('MERGE requires at least one WHEN clause') if clauses.empty?
-      result = { kind: :merge, table: table, database: database, alias: table_alias,
-                 source: { from: from, joins: joins }, on: condition, clauses: clauses }
+      result = placed({ kind: :merge, table: table, database: database, alias: table_alias,
+                        source: { from: from, joins: joins }, on: condition, clauses: clauses }, target)
       parse_returning(result)
       result
     end
@@ -367,7 +368,7 @@ module JedNative
         ordinal = targets[position]
         column = columns[ordinal]
         next if node[:kind] == :default
-        raise Error.new('428C9', "cannot insert a non-DEFAULT value into column \"#{column[:name]}\"") if column[:generated]
+        raise generated_write_error(column) if column[:generated]
         next if column[:identity] && clause[:overriding] == 'user'
         if column[:identity] == :always && clause[:overriding] != 'system'
           raise identity_write_error(column, 'Use OVERRIDING SYSTEM VALUE to override.')

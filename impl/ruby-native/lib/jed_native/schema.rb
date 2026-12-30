@@ -272,7 +272,8 @@ module JedNative
                   charge_checked if action[:domain]
                   value = evaluate(convert, row)
                   charge_checked if checked
-                  row[index] = assign_stored(t, value, column, convert)
+                  # Only a null is a violation of the table (error-fields.md §4).
+                  row[index] = value.nil? ? assign_stored(t, value, column, convert) : assign(value, column, convert)
                 end
               end
             end

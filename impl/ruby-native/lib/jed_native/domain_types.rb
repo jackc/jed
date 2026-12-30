@@ -444,7 +444,8 @@ module JedNative
       end
       expression = compile(node, [])
       unless %w[unknown null].include?(expression.type) || context_assignable?(expression, domain[:type])
-        raise Error.new('42804', "column is of type #{domain[:type]} but default expression is of type #{expression.type}")
+        raise Error.new('42804', "column is of type #{domain[:type]} but default expression is of type #{expression.type}",
+                        hint: ErrorDetails::ASSIGNMENT_HINT)
       end
       return unless expression.kind == :literal
 
@@ -488,7 +489,9 @@ module JedNative
         return Result.new if domain[:not_null]
         refuse_domain_container_uses(name)
         scan_domain_values(name) do |value, column, table|
-          raise Error.new('23502', "column \"#{column}\" of table \"#{table}\" contains null values") if value.nil?
+          next unless value.nil?
+          raise Error.new('23502', "column \"#{column}\" of table \"#{table_fields(table)[:table_name]}\" contains null values",
+                          column_name: column, **table_fields(table))
         end
         domain[:not_null] = statement[:constraint] || "#{name}_not_null"
       when :add_check
@@ -642,7 +645,7 @@ module JedNative
         ordinals.each do |index|
           table[:rows].each do |row|
             charge
-            yield row[index], table[:columns][index][:name], table[:name]
+            yield row[index], table[:columns][index][:name], table
           end
         end
       end
@@ -653,7 +656,8 @@ module JedNative
       scan_domain_values(name) do |value, column, table|
         expression ||= without_outer_scope { compile(node, domain_value_scope(domain)) }
         if evaluate_domain_check(expression, value) == false
-          raise Error.new('23514', "column \"#{column}\" of table \"#{table}\" contains values that violate the new constraint")
+          raise Error.new('23514', "column \"#{column}\" of table \"#{table_fields(table)[:table_name]}\" contains values that violate the new constraint",
+                          column_name: column, **table_fields(table))
         end
       end
     end

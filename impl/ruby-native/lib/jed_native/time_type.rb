@@ -266,8 +266,7 @@ module JedNative
 
     def return_type(name, arg_types)
       case name.to_s.downcase
-      when 'make_time', 'localtime' then return 'time'
-      when 'localtimestamp' then return 'timestamp'
+      when 'make_time', 'localtime', 'localtimestamp' then return resolve_signature(name.to_s.downcase, arg_types)[1]
       end
       super
     end

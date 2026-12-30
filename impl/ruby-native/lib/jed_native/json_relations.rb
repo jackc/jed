@@ -36,8 +36,9 @@ module JedNative
       node = source[:expr] || source
       name = node[:name]
       unless JSON_RELATIONS.include?(name)
+        result = super
         raise Error.new('42601', 'column definition list is only allowed for record functions') if source[:definitions] && name != 'unnest'
-        return super
+        return result
       end
       arguments = node[:args].map { |arg| compile(arg, []) }
       raise Error.new('42883', 'invalid JSON argument') if host_scalar_type?(arguments.last&.type)

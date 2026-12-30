@@ -148,7 +148,7 @@ module JedNative
         left[a].merge(table: nil, type: common_type(left[a][:type], right[b][:type]))
       rescue Error => error
         raise unless error.sqlstate == '42804'
-        raise Error.new('42883', 'no equality operator for USING columns')
+        raise Error.new('42883', 'no equality operator for USING columns', hint: ErrorPositions::OPERATOR_HINT)
       end
       left_keys, right_keys = pairs.transpose
       visible = left.each_index.reject { |index| left_keys.include?(index) }.map { |index| left[index] } +

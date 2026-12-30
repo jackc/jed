@@ -152,7 +152,14 @@ module JedNative
   Environment.include(HostEnvironment)
 
   module HostFunctionBindings
+    # A function that does not exist is an error before the types of its parameters or result are needed.
     def function(node, scope, wanted)
+      name = node[:name]
+      unless @engine.host_function_name?(name) || @engine.builtin_function_name?(name) || Functions.aggregate_call?(node) || node[:over] ||
+             FunctionCatalog::HAND_RESOLVED.include?(name) || FunctionCatalog::SET_RETURNING.include?(name)
+        (node[:args] || []).each { |arg| expression(arg, scope) }
+        raise Error.new('42883', "function #{name} does not exist")
+      end
       return super unless @engine.host_function_name?(node[:name]) && !Functions.aggregate_call?(node)
       node = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
       types = (node[:args] || []).map { |arg| expression(arg, scope) || 'unknown' }
@@ -208,7 +215,7 @@ module JedNative
            mode percentile_cont percentile_disc timezone date_trunc mod div gcd lcm width_bucket json_object_agg jsonb_object_agg].include?(name)
     end
     def builtin_function_signature?(name, types)
-      return true if %w[mod div gcd lcm].include?(name) && types.all? { |type| Types::INTEGER_BITS.key?(type) || type == 'decimal' }
+      return true if %w[mod div gcd lcm].include?(name) && types.length == 2 && types.all? { |type| Types::INTEGER_BITS.key?(type) || type == 'decimal' }
       !!Functions.resolve_signature(name, types)
     rescue Error => error
       raise unless error.sqlstate == '42883'

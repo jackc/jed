@@ -4,7 +4,7 @@ module JedNative
   module FunctionResolution
     STRING_INPUTS = %w[text bytea uuid date timestamp timestamptz interval json jsonb jsonpath].freeze
     # The JSON functions without a dedicated resolver.
-    JSON_FUNCTIONS = %w[json_typeof jsonb_typeof json_array_length jsonb_array_length json_strip_nulls jsonb_strip_nulls jsonb_pretty].freeze
+    JSON_FUNCTIONS = %w[json_typeof jsonb_typeof json_array_length jsonb_array_length json_strip_nulls jsonb_strip_nulls jsonb_pretty json_serialize].freeze
     module_function
 
     def needed?(node)

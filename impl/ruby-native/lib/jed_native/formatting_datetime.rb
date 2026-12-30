@@ -187,10 +187,13 @@ module JedNative
   module DateFormattingExpressions
     def compile(node, columns)
       if node[:kind] == :call && node[:name] == 'to_char' && node[:args].length == 2
-        value = compile(node[:args][0], columns)
+        value, template = node[:args].map { |arg| compile(arg, columns) }
+        raise Error.new('42883', "function to_char(#{value.type}, #{template.type}) does not exist") unless %w[text bpchar null unknown].include?(template.type)
         raise Error.new('42725', 'to_char is ambiguous') if value.kind == :literal && value.type == 'text'
         if %w[timestamp timestamptz interval].include?(value.type)
-          return Expression.new(kind: :datetime_format, type: 'text', args: [value, compile(node[:args][1], columns)])
+          return Expression.new(kind: :datetime_format, type: 'text', args: [value, template])
+        elsif %w[i16 i32 i64 decimal f32 f64].include?(value.type)
+          return Expression.new(kind: :number_format, type: 'text', args: [value, template])
         end
       end
       super

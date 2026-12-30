@@ -20,7 +20,9 @@ functions.each do |name, entries|
   lines << "      #{name.inspect} => #{values.inspect},"
 end
 sets = catalog.fetch('set_returning').map { |row| row.fetch('name') } | catalog.fetch('hand_resolved_set_returning')
-lines.concat(["    }.freeze", "", "    SET_RETURNING = #{sets.sort.inspect}.freeze", "", "    ARGUMENTS = {"])
+lines.concat(["    }.freeze", "", "    SET_RETURNING = #{sets.sort.inspect}.freeze", "",
+              "    # Functions with no signature row: each is resolved by its own code.",
+              "    HAND_RESOLVED = #{catalog.fetch('hand_resolved_functions').inspect}.freeze", "", "    ARGUMENTS = {"])
 functions.each do |name, entries|
   named = entries.select { |entry| entry['arg_names'] }
   next if named.empty?

@@ -486,7 +486,9 @@ module JedNative
         end
         expression.extra = expression.extra.merge(aggregate_order: node[:order_by].map do |order|
           compiled = compile(order[:expr], columns)
-          raise Error.new('42883', 'type has no ordering operator') if %w[json jsonpath].include?(compiled.type)
+          if %w[json jsonpath].include?(compiled.type)
+            raise Error.new('42883', 'type has no ordering operator', hint: KeyLocation::ORDERING_HINT, position: expression_location(order[:expr], columns))
+          end
           [compiled, order]
         end)
       end

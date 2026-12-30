@@ -31,6 +31,11 @@ module JedNative
       @closed = false
     end
 
+    def refuse_in_aborted_transaction(statement)
+      return unless @failed && !%i[rollback rollback_to commit].include?(statement[:kind])
+      raise Error.new('25P02', 'transaction is aborted')
+    end
+
     def run(statement, params = [])
       raise Error.new('55000', 'database is closed') if @closed
       cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
@@ -39,9 +44,7 @@ module JedNative
       @statement_clock, @uuid_counter = nil, 0
       @running_statement = statement
       @foreign_key_checks = {}
-      if @failed && !%i[rollback rollback_to commit].include?(statement[:kind])
-        raise Error.new('25P02', 'transaction is aborted')
-      end
+      refuse_in_aborted_transaction(statement)
       raise Error.new('25001', 'already in transaction') if statement[:kind] == :begin && @transaction
       before = snapshot
       previous_dirty = @dirty
@@ -399,8 +402,8 @@ module JedNative
       when 'text'
         raise Error.new('22023', 'invalid text length') unless precision && precision.between?(1, 10_485_760)
       when 'bpchar'
-        raise Error.new('22023', 'length for type char must be at least 1') if precision < 1
-        raise Error.new('22023', 'length for type char cannot exceed 10485760') if precision > 10_485_760
+        raise Error.new('22023', 'length for type char must be at least 1', placed: true) if precision < 1
+        raise Error.new('22023', 'length for type char cannot exceed 10485760', placed: true) if precision > 10_485_760
       when 'timestamp', 'timestamptz', 'time', 'interval'
         raise Error.new('22023', 'invalid temporal precision') if precision && !precision.between?(0, 6)
       else raise Error.new('0A000', "a type modifier is not supported for type #{type}") # layout-classes.md §13.1
@@ -656,13 +659,13 @@ module JedNative
       resolved = keys.map do |node|
         if node[:kind] == :literal && node[:value].is_a?(Integer)
           unless node[:value].between?(1, columns.length)
-            raise Error.new('42P10', "DISTINCT ON position #{node[:value]} is not in select list")
+            raise Error.new('42P10', "DISTINCT ON position #{node[:value]} is not in select list", position: SourcePosition.of(node))
           end
           [:output, node[:value] - 1, {}]
         elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
           matches = columns.each_index.select { |ordinal| columns[ordinal][:name] == node[:name] }
           if matches.map { |ordinal| output_identity(projections[ordinal][:expr], input_columns) }.uniq.length > 1
-            raise Error.new('42702', "DISTINCT ON \"#{node[:name]}\" is ambiguous")
+            raise Error.new('42702', "DISTINCT ON \"#{node[:name]}\" is ambiguous", position: SourcePosition.of(node))
           end
           [:output, index, {}]
         else
@@ -671,11 +674,13 @@ module JedNative
       end
       resolved.each { |kind, expression, _| ensure_comparable_type(kind == :output ? columns[expression][:type] : expression.type) }
       pending = resolved.map { |kind, expression, _| identity.call(kind, expression) }.uniq
+      places = keys.map { |node| expression_location(node, input_columns) }
       unmatched = false
       order_exprs.each do |kind, expression, _|
-        found = pending.include?(identity.call(kind, expression))
+        found = pending.index(identity.call(kind, expression))
         if found && unmatched
-          raise Error.new('42P10', 'SELECT DISTINCT ON expressions must match initial ORDER BY expressions')
+          at = resolved.index { |entry| identity.call(entry[0], entry[1]) == pending[found] }
+          raise Error.new('42P10', 'SELECT DISTINCT ON expressions must match initial ORDER BY expressions', position: places[at])
         end
         unmatched ||= !found
       end
@@ -684,7 +689,10 @@ module JedNative
       width += 1 while width < sorted.length && pending.include?(sorted[width])
       missing = pending - sorted.take(width)
       unless missing.empty?
-        raise Error.new('42P10', 'SELECT DISTINCT ON expressions must match initial ORDER BY expressions') if unmatched
+        if unmatched
+          at = resolved.index { |entry| missing.include?(identity.call(entry[0], entry[1])) }
+          raise Error.new('42P10', 'SELECT DISTINCT ON expressions must match initial ORDER BY expressions', position: places[at])
+        end
         resolved.each do |entry|
           key = identity.call(entry[0], entry[1])
           next unless missing.include?(key)
@@ -1394,7 +1402,9 @@ module JedNative
         when 'sum' then %w[i16 i32].include?(args[0]&.type) ? 'i64' : (args[0]&.type == 'i64' ? 'decimal' : args[0]&.type)
         when 'avg' then %w[f32 f64].include?(args[0]&.type) ? args[0].type : 'decimal'
         when 'min', 'max' then args[0]&.type
-        when 'nextval', 'currval', 'setval', 'lastval' then 'i64'
+        when 'nextval', 'currval', 'setval', 'lastval'
+          Functions.resolve_signature(name, args.map(&:type))
+          'i64'
         when 'coalesce', 'greatest', 'least', 'nullif'
           # Categories are checked before any conversion: an array beside a
           # non-array is 42804 even when two arrays could not convert.
@@ -1422,6 +1432,8 @@ module JedNative
         end
         fallback = node[:else] ? compile(node[:else], columns) : Expression.new(kind: :literal, type: 'unknown', value: nil)
         type = site_common_type(branches.map { |_, e| e } + [fallback])
+        # Results that are all untyped are text, as PostgreSQL's select_common_type decides.
+        type = 'text' if type == 'unknown'
         Expression.new(kind: kind, type: type, args: [operand, branches, fallback])
       when :in
         args = [compile(node[:expr] || node[:left], columns)]

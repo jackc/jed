@@ -14,7 +14,7 @@ module JedNative
         if %w[num_nulls num_nonnulls].include?(node[:name]) && node[:args].empty?
           raise Error.new('42883', 'function needs at least one argument')
         end
-        if node[:name] == 'array_to_string'
+        if node[:name] == 'array_to_string' && node[:args].length.between?(2, 3)
           argument = compile(node[:args].first, columns)
           raise Error.new(%w[text null unknown].include?(argument.type) ? '42804' : '42883', 'array_to_string requires an array') unless argument.type.end_with?('[]')
           node = node.merge(args: [{ kind: :resolved_expression, expression: argument }] + node[:args].drop(1))
@@ -218,7 +218,7 @@ module JedNative
 
   module ArrayBindingRules
     def function(node, scope, wanted)
-      if node[:name] == 'array_to_string'
+      if node[:name] == 'array_to_string' && node[:args].length.between?(2, 3)
         type = expression(node[:args].first, scope)
         raise Error.new(%w[text null unknown].include?(type) ? '42804' : '42883', 'array_to_string requires an array') unless type.end_with?('[]')
       end

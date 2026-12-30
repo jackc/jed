@@ -758,10 +758,10 @@ end
     # numeric(p,s): 1 <= p <= 1000, -1000 <= s <= 1000 (decimal.md §2, PostgreSQL 15+).
     def check_decimal_typmod(precision, scale)
       unless precision.is_a?(Integer) && precision.between?(1, 1000)
-        raise Error.new('22023', "NUMERIC precision #{precision} must be between 1 and 1000")
+        raise Error.new('22023', "NUMERIC precision #{precision} must be between 1 and 1000", placed: true)
       end
       scale ||= 0
-      raise Error.new('22023', "NUMERIC scale #{scale} must be between -1000 and 1000") unless scale.between?(-1000, 1000)
+      raise Error.new('22023', "NUMERIC scale #{scale} must be between -1000 and 1000", placed: true) unless scale.between?(-1000, 1000)
     end
     # Store a value into numeric(p,s): round to s (half away from zero; a negative s rounds left of
     # the point and displays at scale 0), then |value x 10^s| < 10^p (decimal.md §2).

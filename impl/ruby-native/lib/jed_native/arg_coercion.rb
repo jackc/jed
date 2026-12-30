@@ -36,6 +36,7 @@ module JedNative
       slots = signatures.find { |families| families.length == types.length }
       return {} if slots.nil? || signatures.include?(['text'])
       return {} if slots.each_with_index.any? { |slot, index| literals[index] && slot != 'text' && !slot.start_with?('any') }
+      return {} if slots.each_with_index.any? { |slot, index| !literals[index] && !slot.start_with?('any') && !admits?(slot, types[index]) }
       open = slots.each_index.select { |index| literals[index] && %w[anyarray anycompatiblearray anyrange].include?(slots[index]) }
       return {} if open.empty?
 
@@ -47,6 +48,10 @@ module JedNative
       bound ||= 'text' if slots.any? { |slot| slot.start_with?('anycompatible') }
       raise Error.new('42804', 'could not determine polymorphic type because input has type unknown') unless bound
       open.to_h { |index| [index, slots[index] == 'anyrange' ? bound : "#{bound}[]"] }
+    end
+
+    def admits?(slot, type)
+      %w[null unknown].include?(type) || slot_matches?(slot, type) || !cheapest([:typed, Types.base(type)]) { |to| Functions.family(to) == slot }.nil?
     end
 
     # A bpchar argument matches a text slot only through its conversion.
@@ -224,7 +229,9 @@ module JedNative
           arguments[index].type = type
         end
         types = arguments.map(&:type)
-        unless ArgCoercion.builtin_exact?(node[:name], types)
+        # A subquery whose column has no type is an unknown argument that fits every row.
+        open = node[:args].zip(types).any? { |argument, type| argument[:kind] == :subquery && %w[null unknown].include?(type) }
+        if open || !ArgCoercion.builtin_exact?(node[:name], types)
           candidate = ArgCoercion.select(node[:name], ArgCoercion.expression_sources(arguments), types)
           arguments = adopt_coercions(arguments, candidate) if candidate
         end

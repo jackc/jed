@@ -30,6 +30,9 @@ module JedNative
       return value if value.is_a?(self)
       raise Error.new('42804', 'jsonpath input must be text') unless value.is_a?(String)
       JsonPathParser.new(value).parse
+    rescue Error => error
+      error.subject ||= value
+      raise
     end
   end
 

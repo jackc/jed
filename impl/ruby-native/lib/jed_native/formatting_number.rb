@@ -377,16 +377,6 @@ module JedNative
   end
 
   module NumberFormattingExpressions
-    def compile(node, columns)
-      if node[:kind] == :call && node[:name] == 'to_char' && node[:args].length == 2
-        value = compile(node[:args][0], columns)
-        if %w[i16 i32 i64 decimal f32 f64].include?(value.type)
-          template = compile(node[:args][1], columns)
-          return Expression.new(kind: :number_format, type: 'text', args: [value, template])
-        end
-      end
-      super
-    end
     def evaluate(expression, row, group = nil)
       return super unless expression.kind == :number_format
       charge_checked

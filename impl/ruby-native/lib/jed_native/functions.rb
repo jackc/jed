@@ -9,10 +9,10 @@ require 'openssl'
 
 module JedNative
   module Functions
-    AGGREGATES = %w[count count_star sum avg min max bool_and bool_or every bit_and bit_or bit_xor array_agg string_agg json_agg jsonb_agg json_agg_strict jsonb_agg_strict variance var_samp var_pop stddev stddev_samp stddev_pop corr covar_pop covar_samp regr_avgx regr_avgy regr_count regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy].freeze
+    AGGREGATES = %w[count sum avg min max bool_and bool_or every bit_and bit_or bit_xor array_agg string_agg json_agg jsonb_agg json_agg_strict jsonb_agg_strict variance var_samp var_pop stddev stddev_samp stddev_pop corr covar_pop covar_samp regr_avgx regr_avgy regr_count regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy].freeze
     WINDOWS = %w[row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value last_value nth_value].freeze
     NULL_TOLERANT = %w[coalesce nullif greatest least concat concat_ws num_nulls num_nonnulls array_append array_prepend array_cat array_remove array_replace array_position array_positions array_to_string string_to_array json_build_array jsonb_build_array json_build_object jsonb_build_object json_scalar to_json to_jsonb array_to_json row_to_json i32range i64range int4range int8range numrange tsrange tstzrange daterange format quote_nullable].freeze
-    INTEGER_RESULTS = %w[length char_length character_length octet_length bit_length ascii strpos position cardinality array_ndims array_length array_lower array_upper array_position num_nulls num_nonnulls scale min_scale get_bit get_byte uuid_extract_version count count_star regr_count row_number rank dense_rank ntile].freeze
+    INTEGER_RESULTS = %w[length char_length character_length octet_length bit_length ascii strpos position cardinality array_ndims array_length array_lower array_upper array_position num_nulls num_nonnulls scale min_scale get_bit get_byte uuid_extract_version count regr_count row_number rank dense_rank ntile].freeze
     TEXT_RESULTS = %w[lower upper initcap substr substring left right replace translate reverse repeat lpad rpad trim btrim ltrim rtrim split_part concat concat_ws array_to_string format to_char quote_ident quote_literal quote_nullable encode to_hex md5 json_typeof jsonb_typeof jsonb_pretty chr overlay].freeze
     FLOAT_RESULTS = %w[pi degrees radians acos asin atan atan2 acosh asinh atanh cos sin tan cot cosh sinh tanh cbrt corr covar_pop covar_samp regr_avgx regr_avgy regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy date_part percent_rank cume_dist].freeze
     BOOLEAN_RESULTS = %w[starts_with like ilike like_escape isempty lower_inc upper_inc lower_inf upper_inf bool_and bool_or every jsonb_path_exists jsonb_path_match].freeze
@@ -32,6 +32,8 @@ module JedNative
         integers = arg_types.select { |type| Types::INTEGER_BITS.key?(type) }
         return integers.max_by { |type| Types::INTEGER_BITS.fetch(type) } || 'i64'
       end
+      # Two arguments reach neither here: mod is the % operator and width_bucket the array form.
+      raise Error.new('42883', "function does not exist: #{name}") if name == 'mod' || name == 'width_bucket' && arg_types.length != 4
       return 'i32' if name == 'width_bucket'
       if name == 'extract'
         unless %w[date time timestamp timestamptz interval unknown null].include?(arg_types[1])
@@ -466,7 +468,7 @@ module JedNative
       return array(values, source) if source.nil? || source.empty?
       lower, length = source.lower_bound, source.length
       if front ? lower - 1 < -2**31 : lower + length > 2**31 - 1
-        raise Error.new('22003', 'value out of range for type i32')
+        raise Error.new('22003', 'value out of range for type i32', data_type_name: 'i32')
       end
       if front && lower + length > 2**31 - 1
         raise Error.new('54000', "array size exceeds the maximum allowed (#{ArrayValue::MAX_ELEMENTS})")

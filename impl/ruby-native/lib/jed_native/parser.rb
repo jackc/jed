@@ -215,9 +215,10 @@ module JedNative
       advance if at?('table') && identifier_token?(1)
       targets = separated do
         advance if at?('only') && identifier_token?(1)
+        start = @index
         name, database = qualified_name
         accept('*')
-        { name: name, database: database }
+        placed({ name: name, database: database }, start)
       end
       restart = accept('restart')
       expect('identity') if restart || accept('continue')
@@ -941,7 +942,7 @@ module JedNative
           if values.length > 1 && left_tokens * values.length > MAX_IN_LIST_EXPANSION
             raise Error.new('54001', 'statement too complex: IN list expansion exceeds 1048576')
           end
-          node = { kind: :in, expr: left, values: values, negated: negated }
+          node = in_list_node(left, values, negated, at)
         end
         expect(')')
         node
@@ -1003,7 +1004,7 @@ module JedNative
         fields = at?('.')
         at = @index
         if accept('::')
-          type, modifier = type_name
+          type, modifier = cast_type
           value = placed({ kind: :cast, expr: value, type: type, type_mod: modifier }, at, type: at + 1)
         elsif accept('collate')
           value = placed({ kind: :collate, expr: value, name: identifier }, at)
@@ -1124,7 +1125,7 @@ module JedNative
             expr = expression
             expect('as')
             type_start = @index
-            type, modifier = type_name
+            type, modifier = cast_type
             expect(')')
             return placed({ kind: :cast, expr: expr, type: type, type_mod: modifier }, start, type: type_start, keyword: true)
           end
@@ -1409,6 +1410,16 @@ module JedNative
       start = @index
       type, modifier = type_name
       { type: type, type_mod: modifier, type_text: DefinitionText.render(@tokens[start...@index]) }
+    end
+
+    # `record` names no type that a cast can produce (json-table.md §1).
+    def cast_type
+      start = @index
+      type, modifier = type_name
+      if type.delete_suffix('[]') == 'record'
+        raise Error.new('42704', "type \"#{type}\" does not exist", position: @places && @places[start])
+      end
+      [type, modifier]
     end
 
     def type_name
@@ -1807,6 +1818,17 @@ module JedNative
       negated ? { kind: :unary, op: 'not', expr: body } : body
     end
 
+    # The same for the subject of IN: `x = a OR x = b`.
+    def in_list_node(left, values, negated, at)
+      return { kind: :in, expr: left, values: values, negated: negated } unless values.length > 1 && repeated_subject?(left)
+      equalities = values.each_with_index.map do |value, index|
+        subject = index.zero? ? left : Marshal.load(Marshal.dump(left))
+        placed({ kind: :binary, op: '=', left: subject, right: value }, at)
+      end
+      body = equalities.reduce { |chain, equality| placed({ kind: :binary, op: 'or', left: chain, right: equality }, at) }
+      negated ? { kind: :unary, op: 'not', expr: body } : body
+    end
+
     def repeated_subject?(node)
       case node
       when Array then node.any? { |child| repeated_subject?(child) }
@@ -1989,7 +2011,7 @@ module JedNative
       options = {}
       separated do
         name = identifier
-        raise Error.new('22023', 'option specified more than once') if options.key?(name)
+        semantic('22023', 'option specified more than once') if options.key?(name)
         value = true
         if accept('=')
           value = current.kind == :integer || at?('-') ? signed_integer : advance.value
@@ -2346,7 +2368,10 @@ module JedNative
     def json_format
       return nil unless accept('format')
       expect('json')
-      accept('encoding') ? identifier : true
+      return true unless accept('encoding')
+      encoding = identifier
+      reject('22023', 'unrecognized JSON encoding') unless %w[utf8 utf16 utf32].include?(encoding.downcase)
+      encoding
     end
 
     def json_passing

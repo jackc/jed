@@ -105,7 +105,10 @@ module JedNative
 
     def create_table(statement)
       unless relation_exists?(statement[:name])
-        (statement[:columns] || []).each { |column| validate_column_default(column) }
+        (statement[:columns] || []).each do |column|
+          validate_column_type(column.merge(type: Types.normalize(column[:type]))) if column[:default] && !Sequences::SERIAL_TYPES.key?(column[:type])
+          validate_column_default(column)
+        end
       end
       super
     end
@@ -152,6 +155,7 @@ module JedNative
         constraint[:elements].each do |element|
           node = element[:expr]
           raise Error.new('0A000', 'exclusion expressions are not supported') unless node[:kind] == :column
+          raise Error.new('42703', "column \"#{node[:name]}\" does not exist", placed: true) unless table[:columns].any? { |column| column[:name] == node[:name] }
           type = compile(node, table_columns(table)).type
           if method == 'btree'
             raise Error.new('42809', 'btree exclusions require equality') unless element[:op] == '='

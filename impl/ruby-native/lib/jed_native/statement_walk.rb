@@ -48,7 +48,7 @@ module JedNative
       end
     end
 
-    def with_ctes(node, levels)
+    def with_ctes(node, levels, frames = [])
       outer = @binder.ctes
       @binder.ctes = outer.dup
       @engine.cte_planning_order(node).each do |cte|
@@ -56,7 +56,7 @@ module JedNative
           columns = named_columns(cte, seed_columns(cte))
           @binder.ctes[cte[:name]] = columns
         end
-        visit(cte[:query], levels)
+        visit(cte[:query], levels, frames)
         columns = named_columns(cte, source_columns({ kind: :subquery, query: cte[:query] }))
         @binder.ctes[cte[:name]] = columns
       end
@@ -75,7 +75,7 @@ module JedNative
     end
 
     def query(node, levels, frames)
-      with_ctes(node, levels) do
+      with_ctes(node, levels, frames) do
         case node[:kind]
         when :select
           items = from_items(node, levels, frames)
@@ -84,7 +84,8 @@ module JedNative
           node.each { |name, child| visit(child, inside) unless %i[from joins with].include?(name) }
           enter_query(node, scope)
         when :values
-          node.each { |name, child| visit(child, levels + [level([], frames)]) unless name == :with }
+          output = Item.new(entry('*VALUES*', source_columns({ kind: :subquery, query: node }), nil))
+          node.each { |name, child| visit(child, levels + [level(name == :order_by ? [output] : [], frames)]) unless name == :with }
         else
           visit(node[:left], levels, frames)
           visit(node[:right], levels, frames)
@@ -174,7 +175,7 @@ module JedNative
       hidden_entries(items) do |index|
         lateral = index < start || reachable
         [lateral, !lateral && (!items[index].entry || items.length - start >= 2)]
-      end
+      end.each { |entry| entry.barred = true unless entry.lateral }
     end
 
     def hidden_entries(items)

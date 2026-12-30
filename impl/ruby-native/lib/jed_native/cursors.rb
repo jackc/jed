@@ -203,8 +203,9 @@ module JedNative
           end
         rescue CursorClosed
           # Closing a read cursor discards unread output without failing its block.
-        rescue Exception
+        rescue Exception => error
           session.engine.instance_variable_set(:@failed, true) if @block_bound && session.engine.transaction_open?
+          @engine.complete_error(error, ast) if error.is_a?(Error)
           raise
         ensure
           if prebound_types

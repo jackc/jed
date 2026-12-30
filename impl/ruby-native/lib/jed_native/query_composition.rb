@@ -256,13 +256,15 @@ module JedNative
         node = order[:expr]
         if node[:kind] == :literal && Types::INTEGER_BITS.key?(node[:type])
           index = node[:value] - 1
-          raise Error.new('42P10', 'ORDER BY position is not in select list') unless index.between?(0, columns.length - 1)
+          raise Error.new('42P10', 'ORDER BY position is not in select list', position: SourcePosition.of(node)) unless index.between?(0, columns.length - 1)
           Expression.new(kind: :column, type: columns[index][:type], value: index)
         else
           if set_operation
             output = node
             output = output[:expr] while output[:kind] == :collate
-            raise Error.new('42P01', 'table qualifier is not visible after a set operation') if output[:kind] == :column && output[:table]
+            if output[:kind] == :column && output[:table]
+              raise Error.new('42P01', 'table qualifier is not visible after a set operation', position: SourcePosition.of(output))
+            end
             raise Error.new('0A000', 'set-operation ORDER BY accepts output columns or positions') unless output[:kind] == :column
           end
           old_values_tail = @native_values_order_subquery

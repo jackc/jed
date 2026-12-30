@@ -93,7 +93,6 @@ module JedNative
     def json_format_validate(type, format)
       return unless format.is_a?(String)
       encoding = format.upcase
-      raise Error.new('22023', 'unrecognized JSON encoding') unless %w[UTF8 UTF16 UTF32].include?(encoding)
       raise Error.new('42804', 'JSON ENCODING requires bytea input') unless type == 'bytea'
       raise Error.new('22023', 'invalid source encoding name') unless encoding == 'UTF8'
     end

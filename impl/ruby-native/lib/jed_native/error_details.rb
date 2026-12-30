@@ -46,14 +46,15 @@ module JedNative
     def unique_violation(table, key, values, existing: false)
       fields = table_fields(table)
       name = key[:kind] == :primary_key ? "#{identifier_prefix(fields[:table_name], 58)}_pkey" : local_domain_name(key[:name].to_s)
-      detail = readable_detail(table) { "Key #{key_phrase(key_labels(key), values)} #{existing ? 'is duplicated' : 'already exists'}." }
+      detail = readable_detail(table) { "Key #{key_phrase(table, key_names(key), key_labels(key), values)} #{existing ? 'is duplicated' : 'already exists'}." }
       Error.new('23505', "duplicate key value violates unique constraint: #{name}", constraint_name: name, detail: detail, **fields)
     end
 
     def exclusion_violation(table, constraint, values, other, existing: false)
       labels = key_labels(constraint)
       detail = readable_detail(table) do
-        "Key #{key_phrase(labels, values)} conflicts with #{'existing ' unless existing}key #{key_phrase(labels, other)}."
+        shown, held = [values, other].map { |tuple| key_phrase(table, key_names(constraint), labels, tuple) }
+        "Key #{shown} conflicts with #{'existing ' unless existing}key #{held}."
       end
       Error.new('23P01', "conflicting key value violates exclusion constraint: #{constraint[:name]}",
                 constraint_name: constraint[:name], detail: detail, **table_fields(table))
@@ -90,13 +91,13 @@ module JedNative
     # Without the privilege to read the table the sentence names no values (§9.4).
     def reference_detail(table, columns, values, tail)
       return "Key #{tail}" unless privilege?(table[:name], :select)
-      readable_detail(table) { "Key #{key_phrase(columns.map { |name| DefinitionText.quote(name) }, values)} #{tail}" }
+      readable_detail(table) { "Key #{key_phrase(table, columns, columns.map { |name| DefinitionText.quote(name) }, values)} #{tail}" }
     end
 
     def failing_row_detail(table, row)
       return unless row
       readable_detail(table) do
-        values = table[:columns].each_with_index.map { |column, index| column[:virtual] ? 'virtual' : detail_value(row[index]) }
+        values = table[:columns].each_with_index.map { |column, index| column[:virtual] ? 'virtual' : detail_value(row[index], column[:type]) }
         "Failing row contains (#{values.join(', ')})."
       end
     end
@@ -113,11 +114,20 @@ module JedNative
       key[:elements].map { |element| element[:expr][:kind] == :column ? DefinitionText.quote(element[:expr][:name]) : catalog_expression(element[:expr]) }
     end
 
-    def key_phrase(labels, values) = "(#{labels.join(', ')})=(#{values.map { |value| detail_value(value) }.join(', ')})"
+    # The columns of a key, nil for an expression.
+    def key_names(key)
+      return key[:columns] unless key[:elements]
+      key[:elements].map { |element| element[:expr][:name] if element[:expr][:kind] == :column }
+    end
 
-    def detail_value(value)
+    def key_phrase(table, names, labels, values)
+      types = names.map { |name| table[:columns].find { |column| column[:name] == name }&.fetch(:type) }
+      "(#{labels.join(', ')})=(#{values.zip(types).map { |value, type| detail_value(value, type) }.join(', ')})"
+    end
+
+    def detail_value(value, type = nil)
       return 'null' if value.nil?
-      text = render_value(value).to_s
+      text = render_value(value, type).to_s
       text.bytesize > DETAIL_VALUE_BYTES ? "#{identifier_prefix(text, DETAIL_VALUE_BYTES)}..." : text
     end
   end

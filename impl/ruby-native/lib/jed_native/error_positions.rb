@@ -51,6 +51,9 @@ module JedNative
       case node
       when Array then node.each { |child| (found = relation_position(child, name)) && (return found) }
       when Hash
+        # A WITH list is written before its statement.
+        (found = relation_position(node[:with], name)) && (return found)
+        return truncate_position(node, name) if node[:kind] == :truncate
         written = node[:kind] == :table ? node[:name] : (node[:table] if %i[insert update delete merge].include?(node[:kind]))
         return SourcePosition.of(node) if written && SourcePosition.of(node) && [written, node[:database]].include?(local_domain_name(name))
         node.each_value { |child| (found = relation_position(child, name)) && (return found) if child.is_a?(Hash) || child.is_a?(Array) }
@@ -58,10 +61,15 @@ module JedNative
       nil
     end
 
+    def truncate_position(node, name)
+      target = node[:targets].find { |item| [item[:name], item[:database]].include?(local_domain_name(name)) }
+      target && SourcePosition.of(target)
+    end
+
     def place_error(error, node, columns)
       return if error.placed || !node.is_a?(Hash) || !(position = SourcePosition.of(node)) || SUBQUERY_KINDS.include?(node[:kind])
       error.placed = true
-      return if error.position || error.sqlstate.start_with?('54')
+      return if error.position || error.sqlstate == '54001'
       error.hint ||= resolution_hint(error, node, columns)
       error.position = resolution_position(error, node, columns, position)
     end
@@ -82,9 +90,9 @@ module JedNative
     # The error of a value written to a column: its type, or the text of its literal.
     def place_value_error(error, node, columns = [])
       return error if error.position || error.placed && error.sqlstate != '42804'
-      if error.sqlstate == '42804'
+      if error.sqlstate == '42804' || error.sqlstate == '42846' && node[:kind] != :row
         error.position = expression_location(node, columns)
-        error.hint ||= ErrorDetails::ASSIGNMENT_HINT
+        error.hint ||= ErrorDetails::ASSIGNMENT_HINT if error.sqlstate == '42804'
       elsif text_literal_error?(error, node)
         error.position = SourcePosition.of(node)
       end
@@ -156,7 +164,7 @@ module JedNative
     end
 
     def text_literal_error?(error, node)
-      error.sqlstate.start_with?('22') && error.sqlstate != '22001' && node[:kind] == :literal && node[:value].is_a?(String)
+      error.sqlstate.start_with?('22') && error.sqlstate != '22001' && node[:kind] == :literal && node[:value].is_a?(String) && node[:type] != 'decimal'
     end
 
     def resolution_position(error, node, columns, position)
@@ -171,15 +179,19 @@ module JedNative
       when '42846' then kind == :cast ? position : mismatched_location(node, columns)
       when '42804' then type_error_location(node, columns, position)
       when '42P21' then nil
+      when '42601', '0A000', '54000'
+        # Only the text of a literal has these errors here, and it is their subject.
+        unread_literal(error, node) if error.subject.is_a?(String)
       else unread_literal(error, node)
       end
     end
 
     # The bare string among the node's operands that could not be read as the type it took.
     def unread_literal(error, node)
-      return unless error.sqlstate.start_with?('22')
-      literals = operand_nodes(node).select { |operand| Types.untyped_string?(operand) }
-      literal = literals.find { |operand| operand[:value] == error.subject } || (literals.first if node[:kind] == :cast)
+      literals = operand_nodes(node).flat_map { |operand| operand[:kind] == :row ? operand_nodes(operand) : [operand] }
+      literals.select! { |operand| Types.untyped_string?(operand) }
+      literal = literals.find { |operand| operand[:value] == error.subject } ||
+                (literals.first if node[:kind] == :cast && error.sqlstate.start_with?('22'))
       literal && SourcePosition.of(literal)
     end
 
@@ -189,6 +201,7 @@ module JedNative
 
     def type_error_location(node, columns, position)
       case node[:kind]
+      when :quantified then position
       when :binary
         return position unless %w[and or].include?(node[:op])
         nonboolean_location([node[:left], node[:right]], columns)
@@ -286,7 +299,7 @@ module JedNative
         when :binary, :in, :between, :quantified
           untyped_operands?(node, columns) ? AMBIGUOUS_OPERATOR_HINT : OPERATOR_HINT
         end
-      when '42725' then node[:kind] == :call ? AMBIGUOUS_FUNCTION_HINT : AMBIGUOUS_OPERATOR_HINT
+      when '42725' then %i[call function srf].include?(node[:kind]) ? AMBIGUOUS_FUNCTION_HINT : AMBIGUOUS_OPERATOR_HINT
       when '42804' then FUNCTION_HINT if node[:kind] == :call && node[:over] && !node[:filter]
       end
     end
@@ -306,6 +319,16 @@ module JedNative
       super
     rescue Error => error
       @engine.place_error(error, node, scope)
+      raise
+    end
+
+    private
+
+    # The call of a FROM item is placed as any call is.
+    def relation(node, outer)
+      super
+    rescue Error => error
+      @engine.place_error(error, node[:expr], []) if node[:kind] == :function && node[:expr]
       raise
     end
   end

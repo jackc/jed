@@ -105,7 +105,7 @@ module JedNative
             layout[li].merge(table: nil, type: common_type(layout[li][:type], right[ri][:type]))
           rescue Error => error
             raise unless error.sqlstate == '42804'
-            raise Error.new('42883', 'no equality operator for USING columns')
+            raise Error.new('42883', 'no equality operator for USING columns', hint: ErrorPositions::OPERATOR_HINT)
           end
           li, ri = pairs.transpose
           visible = layout.each_index.reject { |i| li.include?(i) }.map { |i| layout[i] } + right.each_index.reject { |i| ri.include?(i) }.map { |i| right[i] }
