@@ -159,8 +159,14 @@ module JedNative
       scopes.length == @outer.length && scopes.each_with_index.all? { |scope, level| scope.equal?(@outer[level].first) }
     end
 
-    # Runs one plan, under the profile only the first time.
+    # Only the statement's own query yields rows to a cursor, from the stack it began on.
     def execute_plan(plan, root: false)
+      return execute_profiled(plan, root) if root
+      HostRegistry.nested_level(self, :@execution_depth) { execute_profiled(plan, false) }
+    end
+
+    # Runs one plan, under the profile only the first time.
+    def execute_profiled(plan, root)
       profile = @plan_run.profile or return execute_in_scope(plan, root)
       return unprofiled { execute_in_scope(plan, root) } unless profile.enter(plan)
       relation = execute_in_scope(plan, root)
@@ -635,7 +641,9 @@ module JedNative
     end
 
     # Which plans run here. The others still run from their syntax.
-    def executable_plan?(plan)
+    def executable_plan?(plan) = HostRegistry.nested_level(self, :@executable_depth) { executable_node?(plan) }
+
+    def executable_node?(plan)
       case plan
       when QueryPlan::ValuesPlan then plan.rows.flatten.all? { |expression| executable_expressions?(expression) }
       when QueryPlan::SetPlan then executable_plan?(plan.left) && executable_plan?(plan.right)

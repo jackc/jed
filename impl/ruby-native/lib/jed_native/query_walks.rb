@@ -6,16 +6,16 @@ module JedNative
   module QueryWalks
     def local_aggregate?(value)
       return super if @native_query_walks_disabled
-      if value.is_a?(Array)
-        value.each do |child|
-          return true if (child.is_a?(Hash) || child.is_a?(Array)) && local_aggregate?(child)
-        end
-      elsif value.is_a?(Hash)
-        kind = value[:kind]
-        return false if kind == :subquery || kind == :exists || kind == :array_query
-        return true if kind == :call && Functions.aggregate_call?(value) && !value[:over]
-        value.each_value do |child|
-          return true if (child.is_a?(Hash) || child.is_a?(Array)) && local_aggregate?(child)
+      # An expression nests as deep as the parser allows, so the walk keeps its own stack.
+      pending = [value]
+      while (node = pending.pop)
+        if node.is_a?(Array)
+          node.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+        elsif node.is_a?(Hash)
+          kind = node[:kind]
+          next if kind == :subquery || kind == :exists || kind == :array_query
+          return true if kind == :call && Functions.aggregate_call?(node) && !node[:over]
+          node.each_value { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
         end
       end
       false
@@ -23,11 +23,14 @@ module JedNative
 
     def contains_aggregate?(node)
       return super if @native_query_walks_disabled
-      return node.any? { |child| contains_aggregate?(child) } if node.is_a?(Array)
-      return false unless node.is_a?(Hash)
-      return true if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
-      node.each_value do |child|
-        return true if (child.is_a?(Hash) || child.is_a?(Array)) && contains_aggregate?(child)
+      pending = [node]
+      while (current = pending.pop)
+        if current.is_a?(Array)
+          current.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+        elsif current.is_a?(Hash)
+          return true if current[:kind] == :call && Functions.aggregate_call?(current) && !current[:over]
+          current.each_value { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+        end
       end
       false
     end
@@ -36,17 +39,17 @@ module JedNative
 
     def window_nodes(value, result = [])
       return super if @native_query_walks_disabled
-      if value.is_a?(Array)
-        value.each do |child|
-          window_nodes(child, result) if child.is_a?(Hash) || child.is_a?(Array)
-        end
-      elsif value.is_a?(Hash)
-        kind = value[:kind]
-        return result if kind == :subquery || kind == :exists || kind == :array_query
-        result << value if kind == :call && value[:over]
-        value.each do |key, child|
-          next if key == :query || key == :with
-          window_nodes(child, result) if child.is_a?(Hash) || child.is_a?(Array)
+      # In the order they are written.
+      pending = [value]
+      while (node = pending.pop)
+        if node.is_a?(Array)
+          node.reverse_each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+        elsif node.is_a?(Hash)
+          kind = node[:kind]
+          next if kind == :subquery || kind == :exists || kind == :array_query
+          result << node if kind == :call && node[:over]
+          start = pending.length
+          node.each { |key, child| pending.insert(start, child) if key != :query && key != :with && (child.is_a?(Hash) || child.is_a?(Array)) }
         end
       end
       result

@@ -74,11 +74,11 @@ module JedNative
     def planning_outer = @outer
 
     # `nested` names the bindings of a WITH that is not the statement's own.
-    def planning_scope(ctes: @ctes, outer: @outer, nested: [])
+    def planning_scope(ctes: @ctes, outer: @outer, nested: [], &block)
       saved_ctes, saved_outer, saved_nested = @ctes, @outer, @native_nested_with
       @ctes, @outer = ctes, outer
       @native_nested_with = Array(saved_nested) | nested unless nested.empty?
-      yield
+      HostRegistry.nested_level(self, :@planning_depth, &block)
     ensure
       @ctes, @outer, @native_nested_with = saved_ctes, saved_outer, saved_nested
     end

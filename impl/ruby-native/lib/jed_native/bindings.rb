@@ -587,6 +587,7 @@ module JedNative
         'record'
       when :subquery, :exists, :array_query
         columns = statement(node[:query], scope)
+        (@subquery_outputs ||= {}.compare_by_identity)[node[:query]] = columns
         return 'boolean' if node[:kind] == :exists
         type = columns.first&.dig(:type) || UNKNOWN
         node[:kind] == :array_query && !type.end_with?('[]') ? type + '[]' : type

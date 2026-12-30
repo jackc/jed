@@ -36,10 +36,18 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       return super unless expression.instance_variable_defined?(:@native_filter_conjunction)
-      charge_checked
-      left = evaluate(expression.args[0], row, group)
-      return left unless left == true
-      evaluate(expression.args[1], row, group)
+      # Conditions moved into a nested query make a chain as long as the nesting is deep.
+      pending = [expression]
+      while (condition = pending.pop)
+        if condition.instance_variable_defined?(:@native_filter_conjunction)
+          charge_checked
+          pending << condition.args[1] << condition.args[0]
+        else
+          value = evaluate(condition, row, group)
+          return value unless value == true
+        end
+      end
+      true
     end
 
     # Stable-sorts the chain: a conjunct without a correlated subquery before

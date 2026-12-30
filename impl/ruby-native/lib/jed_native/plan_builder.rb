@@ -394,7 +394,7 @@ module JedNative
       elsif statement[:recursive] && @engine.send(:cte_reference_count, table.query, table.name).positive?
         plan_recursive_table(table, item, visible)
       else
-        metadata = @engine.send(:query_metadata, table.query, outer_columns)
+        metadata = body_metadata(table.query)
         candidate = table.references == 1 && table.hint != true && !metadata[:correlated]
         table.plan = candidate ? without_expansion { plan_query(table.query) } : plan_query(table.query)
         demanded = top_level && !@planning_shape && !statement[:recursive] && count == 1 && table.hint == true &&
@@ -405,6 +405,17 @@ module JedNative
       table.binding ||= CTEs::CTEBinding.new(columns: table.columns, rows: [], query: table.query, ctes: visible, outer: @engine.planning_outer)
       @common_tables[table.binding] = table
       ctes[table.name] = table.binding
+    end
+
+    # A body planned where it is defined and again where it is read resolves its columns once.
+    def body_metadata(query)
+      ctes, outer = @engine.planning_ctes.transform_values(&:columns), outer_columns
+      known = (@body_metadata ||= {}.compare_by_identity)[query]
+      return known[2] if known && known[0] == ctes && known[1] == outer
+
+      metadata = @engine.send(:query_metadata, query, outer)
+      @body_metadata[query] = [ctes, outer, metadata]
+      metadata
     end
 
     def without_expansion
@@ -547,11 +558,16 @@ module JedNative
     end
 
     def within_group?(node)
-      case node
-      when Hash then node[:within_group] ? true : node.any? { |key, value| key != :query && within_group?(value) }
-      when Array then node.any? { |value| within_group?(value) }
-      else false
+      pending = [node]
+      while (current = pending.pop)
+        if current.is_a?(Array)
+          current.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+        elsif current.is_a?(Hash)
+          return true if current[:within_group]
+          current.each { |key, child| pending << child if key != :query && (child.is_a?(Hash) || child.is_a?(Array)) }
+        end
       end
+      false
     end
 
     # A column a grouped primary key implies is grouped as its slot. A virtual
@@ -855,14 +871,18 @@ module JedNative
     end
 
     def touch_plan(plan, depth, touched, width)
-      plan_expressions(plan).each { |expression, levels| touch_outer(expression, depth + levels, touched, width) }
-      child_plans(plan).each { |child, levels| touch_plan(child, depth + levels, touched, width) }
+      HostRegistry.nested_level(self, :@touch_depth) do
+        plan_expressions(plan).each { |expression, levels| touch_outer(expression, depth + levels, touched, width) }
+        child_plans(plan).each { |child, levels| touch_plan(child, depth + levels, touched, width) }
+      end
     end
 
     # The plan reads the row directly around it, or (unless `exact`) any further out.
     def reads_outer?(plan, depth = 0, exact: false)
-      plan_expressions(plan).any? { |expression, levels| expression_reads_outer?(expression, depth + levels, exact) } ||
-        child_plans(plan).any? { |child, levels| reads_outer?(child, depth + levels, exact: exact) }
+      HostRegistry.nested_level(self, :@outer_depth) do
+        plan_expressions(plan).any? { |expression, levels| expression_reads_outer?(expression, depth + levels, exact) } ||
+          child_plans(plan).any? { |child, levels| reads_outer?(child, depth + levels, exact: exact) }
+      end
     end
 
     # A subquery's plan reads one of the `levels` rows around it, itself or

@@ -212,9 +212,16 @@ module JedNative
     end
 
     def grouping_call?(value)
-      return value.any? { |child| grouping_call?(child) } if value.is_a?(Array)
-      return false unless value.is_a?(Hash) && !%i[subquery exists array_query].include?(value[:kind])
-      value[:kind] == :call && value[:name] == 'grouping' || value.each_value.any? { |child| grouping_call?(child) }
+      pending = [value]
+      while (node = pending.pop)
+        if node.is_a?(Array)
+          node.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+        elsif node.is_a?(Hash) && !%i[subquery exists array_query].include?(node[:kind])
+          return true if node[:kind] == :call && node[:name] == 'grouping'
+          node.each_value { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+        end
+      end
+      false
     end
 
     def compile(node, columns)

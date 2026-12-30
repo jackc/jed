@@ -474,16 +474,26 @@ module JedNative
 
     def statement_writes?(node) = Session.statement_writes?(node)
 
-    def self.statement_writes?(node)
-      return false unless node.is_a?(Hash)
-      kind = node[:kind]
-      return false if kind == :explain && !node[:analyze]
-      return true if %i[insert update delete merge truncate create_table drop_table alter_table create_view alter_view drop_view create_matview refresh_matview drop_matview alter_matview create_type drop_type alter_type create_enum create_domain alter_domain drop_domain create_function alter_function drop_function create_cast drop_cast create_operator drop_operator create_aggregate drop_aggregate create_index drop_index reindex analyze create_sequence drop_sequence alter_sequence].include?(kind)
-      return true if kind == :call && %w[nextval setval].include?(node[:name])
-      node.any? do |_, value|
-        value.is_a?(Hash) ? statement_writes?(value) : value.is_a?(Array) && value.any? { |child| child.is_a?(Hash) && statement_writes?(child) }
+    WRITING_KINDS = %i[insert update delete merge truncate create_table drop_table alter_table create_view alter_view drop_view create_matview refresh_matview drop_matview alter_matview create_type drop_type alter_type create_enum create_domain alter_domain drop_domain create_function alter_function drop_function create_cast drop_cast create_operator drop_operator create_aggregate drop_aggregate create_index drop_index reindex analyze create_sequence drop_sequence alter_sequence].freeze
+
+    # A nested query is as deep as the parser allows, and a cursor's Fiber has a small stack.
+    def self.statement_writes?(statement)
+      pending = [statement]
+      while (node = pending.pop)
+        next unless node.is_a?(Hash)
+        kind = node[:kind]
+        next if kind == :explain && !node[:analyze]
+        return true if WRITING_KINDS.include?(kind) || kind == :call && %w[nextval setval].include?(node[:name])
+        node.each_value do |value|
+          case value
+          when Hash then pending << value
+          when Array then value.each { |child| pending << child if child.is_a?(Hash) }
+          end
+        end
       end
+      false
     end
+
     def execute_script(sql)
       owns = !@engine.transaction_open?
       self.begin if owns

@@ -401,6 +401,19 @@ module JedNative
       Fiber.new { with_current(registry, owner, &block) }.resume
     end
 
+    # Runs one level of a recursion that is as deep as a statement's queries nest, which may be the
+    # whole nesting limit. Every eighth level gets a VM stack of its own. +counter+ names the
+    # instance variable of +holder+ that counts the levels.
+    LEVELS_PER_STACK = 8
+
+    def self.nested_level(holder, counter, &block)
+      depth = holder.instance_variable_get(counter) || 0
+      holder.instance_variable_set(counter, depth + 1)
+      ((depth + 1) % LEVELS_PER_STACK).zero? ? on_new_stack(&block) : yield
+    ensure
+      holder.instance_variable_set(counter, depth)
+    end
+
     def self.with_current(registry, engine = self.engine)
       previous_engine = self.engine
       Thread.current[:jed_native_host_engine] = engine

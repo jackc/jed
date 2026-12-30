@@ -4,7 +4,9 @@ module JedNative
   # Estimates of whole queries (estimator.md §8). The same walk prices the
   # candidates of plan selection and labels EXPLAIN, so the two cannot differ.
   module PlanPipelineEstimates
-    def estimate_query(plan)
+    def estimate_query(plan) = HostRegistry.nested_level(self, :@estimate_depth) { estimate_node(plan) }
+
+    def estimate_node(plan)
       case plan
       when QueryPlan::SelectPlan then estimate_select(plan)
       when QueryPlan::SetPlan then estimate_set(plan)

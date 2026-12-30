@@ -7,6 +7,10 @@ module JedNative
   module RecordBindings
     def record_fields(node, scope)
       return nil unless node.is_a?(Hash)
+      HostRegistry.nested_level(self, :@record_depth) { node_record_fields(node, scope) }
+    end
+
+    def node_record_fields(node, scope)
       case node[:kind]
       when :row
         (node[:args] || node[:values] || []).each_with_index.map do |arg, i|
@@ -18,7 +22,9 @@ module JedNative
       when :array then common_record_fields((node[:args] || node[:elements] || node[:values] || []).map { |arg| record_fields(arg, scope) })
       when :subscript, :collate then record_fields(node[:expr], scope)
       when :cast then @engine.instance_variable_get(:@types)[Types.normalize(node[:type]).delete_suffix('[]')]
-      when :subquery, :array_query then statement(node[:query], scope).first&.dig(:record_fields)
+      when :subquery, :array_query
+        # Its type was read first; resolving it again would double the work at every level of nesting.
+        (@subquery_outputs&.[](node[:query]) || statement(node[:query], scope)).first&.dig(:record_fields)
       when :field then record_fields(node[:expr], scope)&.find { |field| field[:name] == node[:name] }&.dig(:record_fields)
       when :call
         if %w[array_agg array_append array_prepend array_cat coalesce greatest least nullif unnest].include?(node[:name])
