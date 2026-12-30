@@ -252,12 +252,13 @@ module JedNative
           end
           entry
         end
+        return Result.new if targets.empty?
         views = targets.flat_map { |d| function_view_dependencies(d) }.uniq
         raise Error.new('2BP01', 'view depends on aggregate') if !views.empty? && !stmt[:cascade]
         cascade_definition_views(views) unless views.empty?
         @stored_definitions = defs - targets
       end
-      @dirty = true
+      catalog_changed
       Result.new
     end
   end

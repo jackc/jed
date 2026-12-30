@@ -82,7 +82,7 @@ module JedNative
       debit(full_scan_pages(stored))
       charge_each(stored[:rows].length)
       @tables[stored[:name]] = stored.merge(indexes: stored[:indexes] + [statement])
-      @dirty = true
+      catalog_changed(stored)
       Result.new
     end
 
@@ -91,7 +91,12 @@ module JedNative
     def refresh_primary_pages
       @tables.each do |name, stored|
         page_size = storage_page_size(stored)
-        next if stored[:native_page_signature] == resident_signatures(stored, page_size)[:native_page_signature]
+        signature = resident_signatures(stored, page_size)[:native_page_signature]
+        next if stored[:native_page_signature] == signature
+        if same_stored_rows?(stored, signature)
+          @tables[name] = stored.merge(native_page_signature: signature)
+          next
+        end
         stored = stored.merge(rows: distinct_row_objects(stored[:rows]))
         codec, capacity = statistics_codec, storage_capacity(stored)
         shape = stored.slice(:name, :columns, :constraints)
@@ -133,6 +138,16 @@ module JedNative
       end
     rescue RuntimeError, KeyError => error
       raise Error.new('54000', error.message)
+    end
+
+    # Whether only the definition of a table changed: its rows, their keys and its pages are the same.
+    def same_stored_rows?(stored, signature)
+      previous = stored[:native_page_signature] or return false
+      return false unless previous.first == signature.first && previous.drop(3) == signature.drop(3)
+      ordinals, metadata = primary_ordinals(stored), stored[:native_primary_metadata]
+      columns = stored[:columns].values_at(*ordinals)
+      metadata[:columns] == ordinals && metadata[:types] == columns.map { |column| column[:type] } &&
+        metadata[:collations] == columns.map { |column| column[:collation] == 'C' ? nil : column[:collation] }
     end
 
     # A row's identity names it, so a row object stored twice (a query may return one twice) is copied.
@@ -213,7 +228,8 @@ module JedNative
                      stored[:constraints].object_id]
         next if stored[:native_secondary_signature] == signature && stored[:native_secondary_inputs] == inputs
         codec = statistics_codec
-        metadata, indexes = build_secondary_indexes(stored, codec)
+        kept = stored[:native_secondary_metadata] if stored[:native_secondary_signature]&.first == signature.first && stored[:native_secondary_inputs] == inputs
+        metadata, indexes = build_secondary_indexes(stored, codec, kept: kept || {})
         @tables[name] = stored.merge(native_secondary_signature: signature, native_secondary_inputs: inputs, native_secondary_metadata: metadata.freeze,
                                     native_secondary_indexes: indexes.freeze, native_secondary_codec: codec)
       end
@@ -254,7 +270,8 @@ module JedNative
                      stored[:constraints].object_id]
         next if stored[:native_auxiliary_signature] == signature && stored[:native_auxiliary_inputs] == inputs
         codec = statistics_codec
-        indexes = build_auxiliary_indexes(stored, codec, definitions)
+        kept = stored[:native_auxiliary_indexes] if stored[:native_auxiliary_signature]&.first == signature.first && stored[:native_auxiliary_inputs] == inputs
+        indexes = build_auxiliary_indexes(stored, codec, definitions, kept: kept || {})
         @tables[name] = stored.merge(native_auxiliary_signature: signature, native_auxiliary_inputs: inputs, native_auxiliary_indexes: indexes.freeze,
                                     native_auxiliary_codec: codec)
       end
@@ -406,16 +423,21 @@ module JedNative
       end
     end
 
-    def build_auxiliary_indexes(table, codec, definitions, fresh: false)
+    def build_auxiliary_indexes(table, codec, definitions, fresh: false, kept: {})
       cost, lifetime = @cost, @session_cost.total
       @scalar_bytes ||= 0
       maximum, lifetime_maximum = @max_cost, @lifetime_max_cost
       @max_cost, @lifetime_max_cost = 0, 0
       result = {}
       return result if definitions.empty?
-      rows = resident_entries(table)
+      rows = nil
       definitions.each do |definition|
         details = secondary_metadata(table, definition)
+        if same_index_entries?(kept[definition[:name]], details)
+          result[definition[:name]] = kept[definition[:name]].merge(details).freeze
+          next
+        end
+        rows ||= resident_entries(table)
         if details[:kind] == 'gin' && details[:columns].any?(&:nil?)
           raise Error.new('0A000', 'GIN/GiST expression keys are not supported')
         end
@@ -535,6 +557,14 @@ module JedNative
         end }
     end
 
+    # Whether an index over unchanged rows still holds the entries its definition asks for. A rename
+    # changes the names in a definition, not the columns they stand for.
+    def same_index_entries?(previous, details)
+      return false unless previous && !previous[:definition][:unique] == !details[:definition][:unique]
+      %i[kind types columns collations orders].all? { |part| previous[part] == details[part] } &&
+        previous[:predicate].nil? == details[:predicate].nil?
+    end
+
     # The tree of an ordered index after a statement's edits, or nil when none were staged.
     def staged_index_tree(table, name)
       staged = @staged_tables&.[](table[:name]) or return nil
@@ -550,7 +580,7 @@ module JedNative
       tree_profile(tree).merge(physical_tree: tree)
     end
 
-    def build_secondary_indexes(table, codec, definitions = nil, fresh: false)
+    def build_secondary_indexes(table, codec, definitions = nil, fresh: false, kept: {})
       cost, lifetime = @cost, @session_cost.total
       @scalar_bytes ||= 0
       maximum, lifetime_maximum = @max_cost, @lifetime_max_cost
@@ -558,9 +588,15 @@ module JedNative
       metadata, indexes = {}, {}
       definitions ||= catalog_indexes(table).select { |index| !index[:method] || index[:method] == 'btree' }
       return [metadata, indexes] if definitions.empty?
-      rows = resident_entries(table)
+      rows = nil
       definitions.each do |index|
         details = secondary_metadata(table, index)
+        if same_index_entries?(kept[index[:name]], details)
+          metadata[index[:name]] = kept[index[:name]].merge(details).freeze
+          indexes[index[:name]] = table[:native_secondary_indexes].fetch(index[:name])
+          next
+        end
+        rows ||= resident_entries(table)
         metadata[index[:name]] = details
         shape = table.merge(native_secondary_metadata: metadata, native_secondary_codec: codec)
         seen = {}

@@ -204,9 +204,10 @@ module JedNative
           raise Error.new('42883', 'operator does not exist') unless d || stmt[:if_exists]
           d
         end
+        return Result.new if targets.empty?
         drop_bound_operators(targets, stmt[:cascade])
       end
-      @dirty = true
+      catalog_changed
       Result.new
     end
   end

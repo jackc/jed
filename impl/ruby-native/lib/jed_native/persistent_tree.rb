@@ -78,7 +78,7 @@ module JedNative
             records.fetch(key) do
               # A skewed or unavailable index is retained verbatim and is not
               # seekable. Its stored keys need not match the loaded collation.
-              if pairs.empty? || pairs.first[1][:table][:columns].empty?
+              if pairs.empty? || index_columns?(pairs.first[1][:table][:columns])
                 index_record(key, gin)
               else
                 raise KeyError, 'stored primary key has no corresponding row'

@@ -279,15 +279,18 @@ module JedNative
 
   # The codec's side of leaf sizing: a table's shape, a record's facts, and a node's measure.
   module LeafSizing
-    INDEX_TABLE = { columns: [].freeze }.freeze
-    # A GIN tree's records and pages carry their own column list, by identity: its separators are cut
-    # from its run keys (gin.md §4.5). Array.new: Ruby shares one object between `[].freeze` literals.
+    # The records and pages of an index tree carry its column list, by identity: a table may have no
+    # columns either, and a GIN tree's separators are cut from its run keys (gin.md §4.5). Array.new:
+    # Ruby shares one object between `[].freeze` literals.
+    INDEX_TABLE = { columns: Array.new.freeze }.freeze
     GIN_TABLE = { columns: Array.new.freeze }.freeze
     INDEX_SHAPE = LeafShape.new([].freeze, false, [], [])
     LEAF_SHAPES = 64
     INTEGER_SLOTS = { 'i16' => 1 << 15, 'i32' => 1 << 31, 'i64' => 1 << 63 }.freeze
 
     def index_leaf_columns(kind) = (kind == 'gin' ? GIN_TABLE : INDEX_TABLE)[:columns]
+
+    def index_columns?(columns) = columns.equal?(INDEX_TABLE[:columns]) || columns.equal?(GIN_TABLE[:columns])
 
     EMPTY_LIST = [].freeze
     def index_record(key, gin = false)
@@ -300,7 +303,7 @@ module JedNative
     # A table's shape, cached by the identity of what defines it.
     def leaf_shape(table)
       columns = table[:columns]
-      return INDEX_SHAPE if columns.empty?
+      return INDEX_SHAPE if index_columns?(columns)
 
       registry = HostRegistry.current
       @leaf_shapes ||= {}.compare_by_identity
@@ -311,7 +314,7 @@ module JedNative
       end
       @leaf_shapes.clear if @leaf_shapes.size >= LEAF_SHAPES
       cols = leaf_table_cols(table)
-      kinds, widths = cols.map { |col| leaf_column_kind(col) }.transpose
+      kinds, widths = cols.empty? ? [[], []] : cols.map { |col| leaf_column_kind(col) }.transpose
       shape = LeafShape.new(cols, tree_fixed_key?(table), kinds, widths)
       @leaf_shapes[columns] = [registry, table[:constraints], table[:pk_order], table[:pk], shape]
       shape

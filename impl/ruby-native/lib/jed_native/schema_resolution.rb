@@ -83,7 +83,8 @@ module JedNative
         end
         kind = constraint[:kind]
         label = { primary_key: 'pkey', unique: 'key', check: 'check', foreign_key: 'fkey', exclude: 'excl' }.fetch(kind)
-        columns = constraint[:columns] || schema_column_names(constraint[:elements] || constraint[:expr])
+        # A repeated column names an exclusion's index twice, and a check's one column once.
+        columns = constraint[:columns] || constraint[:elements]&.flat_map { |element| schema_column_names(element[:expr]) } || schema_column_names(constraint[:expr])
         columns = [] if kind == :primary_key || kind == :check && columns.length != 1
         part = object_name_part(columns)
         suffix = 0

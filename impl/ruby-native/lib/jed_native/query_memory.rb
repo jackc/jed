@@ -143,16 +143,21 @@ module JedNative
       name = statement[:action] == :rename ? statement[:new_name] : statement[:name]
       stored = @tables[name]
       return result unless original && stored
-      if name != original[:name]
+      constraint = statement.values_at(:column, :new_name) if statement[:action] == :rename_constraint
+      if name != original[:name] || constraint
         @query_memory_versions = @query_memory_versions.to_h do |key, bytes|
-          [key.first == original[:name] ? [name, *key.drop(1)] : key, bytes]
+          next [key, bytes] unless key[0] == original[:name]
+          key = [name, *key.drop(1)]
+          key[2] = constraint[1] if constraint && key[1] == :index && key[2] == constraint[0]
+          [key, bytes]
         end
       end
-      rewrite = (statement[:actions] || []).any? do |action|
-        %i[add_column drop_column set_type drop_primary_key].include?(action[:kind]) || action[:kind] == :add_constraint && action.dig(:constraint, :kind) == :primary_key
-      end
+      return result if statement[:action]
+      rebuilt = rebuilt_index_names(stored)
+      kept = catalog_indexes(stored).map { |index| index[:name] } - rebuilt
+      rewrite = alter_rewrite(original, statement[:actions] || [])
+      query_memory_release_records { |key| key[0] == name && (key[1] == :index ? !kept.include?(key[2]) : rewrite) }
       if rewrite
-        query_memory_release_records { |key| key[0] == original[:name] || key[0] == name }
         written = written_rows(stored.merge(rows: [], rowids: [], next_rowid: 0), stored[:rows].map { |row| [nil, row] })
         codec = statistics_codec
         written.each_with_index do |write, index|
@@ -161,10 +166,8 @@ module JedNative
           key = stored[:constraints].any? { |constraint| constraint[:kind] == :primary_key } ? write.new_key : codec.encode_int(8, stored[:rowids][index])
           stage_record([name, :primary, key], write.stored_bytes)
         end
-        stage_built_indexes(name, catalog_indexes(stored).map { |index| index[:name] }) unless stored[:temporary]
-      else
-        stage_added_indexes(original, stored)
       end
+      stage_built_indexes(name, rebuilt) unless rebuilt.empty? || stored[:temporary]
       query_memory_check_pending
       result
     end

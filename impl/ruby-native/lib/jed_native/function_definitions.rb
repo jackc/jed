@@ -596,6 +596,7 @@ module JedNative
         @stored_definitions = (defs - [existing]) + [FileFormat.new.function_entry(stmt)]
       when :drop_function
         targets = stmt[:targets].filter_map { |t| function_definition(t, skip: stmt[:if_exists]) }
+        return Result.new if targets.empty?
         if stmt[:cascade]
           operators = operator_definitions.select do |op|
             targets.any? { |fn| fn[:name] == op[:function] && fn[:args] == op[:args].reject(&:empty?) }
@@ -628,7 +629,7 @@ module JedNative
         raise Error.new('42723', 'function already exists') if function_definition(replacement, skip: true)
         @stored_definitions = (defs - [old]) + [FileFormat.new.function_entry(replacement)]
       end
-      @dirty = true
+      catalog_changed
       Result.new
     end
 

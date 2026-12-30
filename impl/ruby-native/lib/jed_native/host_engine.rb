@@ -279,7 +279,7 @@ module JedNative
     end
 
     def leaf_columns(columns, pk) = super(columns.map { |column| host_codec_column(column) }, pk)
-    def tree_fixed_key?(table) = super(host_codec_table(table))
+    def tree_fixed_key?(table) = super(index_columns?(table[:columns]) ? table : host_codec_table(table))
     def table_entries(table) = super(host_codec_table(table))
     def index_entry_key(table, ix, storage_key, row) = super(host_codec_table(table), ix, storage_key, row)
     def fixed_width(col) = super(col.is_a?(Hash) ? host_codec_column(col) : host_codec_type(col))

@@ -27,6 +27,7 @@ module JedNative
       @params, @ctes, @outer = [], {}, []
       @transaction, @failed, @dirty = nil, false, false
       @savepoints = []
+      @changed_domains = []
       @closed = false
     end
 
@@ -179,7 +180,7 @@ module JedNative
         name = stmt[:name]
         raise Error.new('42710', "type #{name} exists") if @types.key?(name)
         @types = @types.merge(name => stmt[:fields] || stmt[:columns])
-        @dirty = true
+        catalog_changed
         Result.new
       when :drop_type
         raise Error.new('42704', 'type does not exist') unless @types.key?(stmt[:name]) || stmt[:if_exists]
@@ -202,7 +203,17 @@ module JedNative
       @tables, @views, @types = state.take(3).map(&:dup)
       @sequences = state[3].transform_values(&:dup)
     end
-    def persist = (@dirty = false)
+    def persist
+      @dirty = false
+      @changed_domains = []
+    end
+
+    # A catalog, sequence or statistics mutation of `relation`, or of an object of main when nil. It
+    # commits even when it leaves every value as it was (transactions.md §2.1).
+    def catalog_changed(relation = nil)
+      @dirty = true
+      @changed_domains |= [relation && relation[:database]] unless relation && relation[:temporary]
+    end
     def close = (@closed = true)
 
     def table(name)
@@ -266,7 +277,7 @@ module JedNative
             constraints: constraints, indexes: [], temporary: stmt[:temporary] }
       validate_definition(t)
       @tables[name] = t
-      @dirty = true
+      catalog_changed(t.merge(database: stmt[:database] || stmt[:native_database]))
       Result.new
     end
 
@@ -281,9 +292,9 @@ module JedNative
           raise Error.new('2BP01', 'foreign key depends on table') unless stmt[:cascade]
           @tables[child_name] = child.merge(constraints: child[:constraints] - dependencies)
         end
-        @tables.delete(name)
+        dropped = @tables.delete(name)
+        catalog_changed(dropped) if dropped
       end
-      @dirty = true
       Result.new
     end
 
@@ -331,7 +342,7 @@ module JedNative
       # have been satisfied under a different session when the row was written.
       validate_rows(updated.merge(constraints: []), updated[:rows])
       @tables[t[:name]] = updated
-      @dirty = true
+      catalog_changed(t)
       Result.new
     end
 

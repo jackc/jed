@@ -17,7 +17,7 @@ module JedNative
       dropping.each do |table_name, name|
         stored = @tables[table_name]
         @tables[table_name] = stored.merge(indexes: stored[:indexes].reject { |index| index[:name] == name })
-        @dirty = true
+        catalog_changed(stored)
       end
       Result.new
     end

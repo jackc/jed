@@ -90,8 +90,11 @@ module JedNative
       name = statement[:action] == :rename ? statement[:new_name] : statement[:name]
       stored = @tables[name]
       if stored && stored[:storage_statistics]
-        actions = statement[:actions] || []
-        facts = actions.any? { |action| %i[drop_column set_type].include?(action[:kind]) } ? [] : stored[:storage_statistics]
+        cleared = (statement[:actions] || []).any? do |action|
+          %i[drop_column set_type].include?(action[:kind]) ||
+            action[:kind] == :set_expression && stored[:columns].any? { |column| column[:name] == action[:column] && !column[:virtual] }
+        end
+        facts = cleared ? [] : stored[:storage_statistics]
         @tables[name] = stored.merge(storage_statistics: facts, storage_rows: stored[:rows])
       end
       result
@@ -178,7 +181,7 @@ module JedNative
       # ANALYZE collects nothing for a virtual column (generated-columns.md §8).
       columns.each { |column| facts[column] = collect_statistics(stored, column, rows, codec) unless stored[:columns][column][:virtual] }
       @tables[name] = stored.merge(storage_statistics: facts.values.sort_by { |fact| fact[:column] }, storage_rows: stored[:rows])
-      @dirty = true
+      catalog_changed(stored) unless columns.all? { |column| stored[:columns][column][:virtual] }
       Result.new
     end
 

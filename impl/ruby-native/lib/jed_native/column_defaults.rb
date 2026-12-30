@@ -41,7 +41,7 @@ module JedNative
       return unless node
       length = character_length?(column)
       type, modifier = length ? [column[:type], nil] : [action[:type], action[:type_mod]]
-      text = length ? unbounded_type_text(column[:type], action[:type_text]) : action[:type_text] || SQLRender.type_name(type, modifier)
+      text = length ? unbounded_type_text(column[:type], (action[:type_text] unless column[:domain])) : action[:type_text] || SQLRender.type_name(type, modifier)
       if literal_default?(node) && !expression_default?(old)
         expression = compile(node, [])
         value = assign(evaluate(expression, []), old.merge(nullable: true), expression)

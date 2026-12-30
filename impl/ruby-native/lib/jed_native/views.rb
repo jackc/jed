@@ -52,8 +52,8 @@ module JedNative
       frozen_query, definition, dependencies = freeze_view_definition(definition)
       temporary = statement[:temporary] || old&.dig(:temporary) || dependencies.keys.any? { |dependency| (@tables[dependency] || @views[dependency])&.dig(:temporary) }
       schema = view_query_columns(frozen_query)
-      options = statement[:options] || {}
-      validate_view_options(options)
+      options = validated_view_options(statement[:options] || {})
+      statement = statement.merge(options: options)
       raise Error.new('22023', 'CHECK OPTION was specified twice') if options.key?('check_option') && statement[:check_option]
       check_option = statement[:check_option] || options['check_option']&.to_s&.downcase&.to_sym
       candidate = statement.merge(query: frozen_query)
@@ -86,7 +86,7 @@ module JedNative
       bind_view_dependents(name) if old
       @views[name] = view
       revalidate_view_bindings(name) if old
-      @dirty = true
+      catalog_changed(view)
       Result.new
     end
 
@@ -149,8 +149,10 @@ module JedNative
         raise Error.new('42P01', 'view does not exist') unless plain_view?(name) || statement[:if_exists]
       end
       drop_dependent_views(names, statement[:cascade], except: names)
-      names.each { |name| @views.delete(name) }
-      @dirty = true
+      names.each do |name|
+        dropped = @views.delete(name)
+        catalog_changed(dropped) if dropped
+      end
       Result.new
     end
 
@@ -292,11 +294,11 @@ module JedNative
               view[:defaults].delete(column[:name])
             end
           elsif action[:kind] == :set_options
-            validate_view_options(action[:options])
-            view[:options] = (view[:options] || {}).merge(action[:options])
-            if action[:options].key?('check_option')
+            options = validated_view_options(action[:options])
+            view[:options] = (view[:options] || {}).merge(options)
+            if options.key?('check_option')
               raise Error.new('0A000', 'CHECK OPTION requires an updatable view') unless updatable_view_shape?(view)
-              view[:check_option] = action[:options]['check_option'].to_s.downcase.to_sym
+              view[:check_option] = options['check_option'].to_s.downcase.to_sym
             end
           else
             view[:options] = (view[:options] || {}).reject { |key, _| action[:options].include?(key) }
@@ -305,7 +307,7 @@ module JedNative
         end
         @views[name] = view
       end
-      @dirty = true
+      catalog_changed(view)
       Result.new
     end
 
@@ -807,15 +809,18 @@ module JedNative
       end
     end
 
-    def validate_view_options(options)
-      options.each do |key, value|
+    # The options with each boolean one read as PostgreSQL reads a boolean: any unique prefix.
+    def validated_view_options(options)
+      options.to_h do |key, value|
         if key.to_s == 'check_option'
           raise Error.new('22023', 'invalid CHECK OPTION') unless %w[local cascaded].include?(value.to_s.downcase)
+          [key, value]
         else
           raise Error.new('22023', 'unknown view option') unless %w[security_barrier security_invoker].include?(key.to_s)
           text = value.to_s.downcase
           choices = %w[true false yes no on off 1 0].select { |choice| choice.start_with?(text) }
           raise Error.new('22023', 'view option requires boolean') if text.empty? || choices.length != 1
+          [key, %w[true yes on 1].include?(choices.first)]
         end
       end
     end

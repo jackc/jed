@@ -1905,7 +1905,7 @@ module JedNative
 
     # The leaf columns of a fixture table ([] for an index tree, whose record plans carry no columns).
     def leaf_table_cols(table)
-      return [] if table[:columns].empty?
+      return table[:columns] if index_columns?(table[:columns])
 
       leaf_columns(table[:columns], pk_order(table))
     end
@@ -1914,7 +1914,7 @@ module JedNative
     # (the 8-byte rowid) or only fixed-width scalar key members. An index tree never has it.
     def tree_fixed_key?(table)
       return table[:columns].first[:tree_fixed_key] if table[:columns].first&.key?(:tree_fixed_key)
-      return false if table[:columns].empty?
+      return false if index_columns?(table[:columns])
 
       pk_order(table).all? { |i| FIXED_KEY_TYPES.include?(table[:columns][i][:type]) || bytes_n_width(table[:columns][i][:type]) }
     end

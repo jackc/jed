@@ -60,7 +60,7 @@ module JedNative
                temporary: false, dependencies: dependencies, defaults: {}, materialized: true, populated: !statement[:with_no_data] }
       view[:sequence_dependencies], view[:type_dependencies] = view_catalog_dependencies(frozen_query, schema)
       @views[name] = view
-      @dirty = true
+      catalog_changed
       return Result.new if statement[:with_no_data]
       Result.new(rows_affected: matview_fill(name))
     end
@@ -82,7 +82,7 @@ module JedNative
       end
       matview_empty(name)
       @views[name] = view.merge(populated: !statement[:with_no_data])
-      @dirty = true
+      catalog_changed
       return Result.new if statement[:with_no_data]
       matview_fill(name)
       Result.new
@@ -96,13 +96,14 @@ module JedNative
         raise Error.new('42P01', "materialized view \"#{name}\" does not exist") unless statement[:if_exists]
       end
       names = names.select { |name| matview?(name) }
+      return Result.new if names.empty?
       drop_dependent_views(names, statement[:cascade], except: names)
       names.each do |name|
         @views.delete(name)
         @tables.delete(name)
       end
       sweep_matview_tables
-      @dirty = true
+      catalog_changed
       Result.new
     end
 
@@ -140,7 +141,7 @@ module JedNative
       end
       @tables[new_name] = @tables.fetch(new_name).merge(matview: true)
       @views[new_name] = view.merge(name: new_name, schema: schema, columns: schema.map { |column| column[:name] })
-      @dirty = true
+      catalog_changed
       result
     end
 

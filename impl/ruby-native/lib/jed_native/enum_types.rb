@@ -195,7 +195,7 @@ module JedNative
       @types = @types.reject { |name, _| existing.include?(name) }
       @enums = @enums.reject { |name, _| existing.include?(name) }
       @domains = (@domains || {}).reject { |name, _| existing.include?(name) }
-      @dirty = true
+      catalog_changed
       Result.new
     end
 
@@ -262,7 +262,7 @@ module JedNative
       raise Error.new('42710', "type \"#{name}\" already exists") if user_type_name?(name)
 
       @enums = @enums.merge(name => EnumType.create(name, statement[:labels]))
-      @dirty = true
+      catalog_changed
       Result.new
     end
 
@@ -282,7 +282,7 @@ module JedNative
         raise Error.new('42710', "enum label \"#{label}\" already exists")
       end
       @enums = @enums.merge(name => enum.add(label, before: statement[:before], after: statement[:after]))
-      @dirty = true
+      catalog_changed
       Result.new
     end
 

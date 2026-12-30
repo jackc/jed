@@ -369,7 +369,7 @@ module JedNative
         domain[:default] = inherited[:default]
       end
       @domains = @domains.merge(name => domain)
-      @dirty = true
+      catalog_changed
       Result.new
     end
 
@@ -445,17 +445,18 @@ module JedNative
         validate_domain_default(domain, statement[:expr])
         domain[:default] = statement[:expr]
       when :drop_default
+        return Result.new unless domain[:default]
         domain[:default] = nil
       when :drop_not_null
+        return Result.new unless domain[:not_null]
         domain[:not_null] = nil
       when :set_not_null
-        unless domain[:not_null]
-          refuse_domain_container_uses(name)
-          scan_domain_values(name) do |value, column, table|
-            raise Error.new('23502', "column \"#{column}\" of table \"#{table}\" contains null values") if value.nil?
-          end
-          domain[:not_null] = statement[:constraint] || "#{name}_not_null"
+        return Result.new if domain[:not_null]
+        refuse_domain_container_uses(name)
+        scan_domain_values(name) do |value, column, table|
+          raise Error.new('23502', "column \"#{column}\" of table \"#{table}\" contains null values") if value.nil?
         end
+        domain[:not_null] = statement[:constraint] || "#{name}_not_null"
       when :add_check
         check_name = statement[:constraint]
         taken = domain[:checks].map { |check| check[:name] } + [domain[:not_null]].compact
@@ -476,18 +477,19 @@ module JedNative
 
           raise Error.new('42704', "constraint \"#{statement[:constraint]}\" of domain \"#{name}\" does not exist")
         end
-        if check[:not_valid]
-          refuse_domain_container_uses(name)
-          scan_domain_check(domain, name, check[:expr])
-          check[:not_valid] = false
-        end
+        return Result.new unless check[:not_valid]
+        refuse_domain_container_uses(name)
+        scan_domain_check(domain, name, check[:expr])
+        check[:not_valid] = false
       when :drop_constraint
         target = statement[:constraint]
         if domain[:not_null] == target
           domain[:not_null] = nil
         elsif domain[:checks].any? { |check| check[:name] == target }
           domain[:checks] = domain[:checks].reject { |check| check[:name] == target }
-        elsif !statement[:if_exists]
+        elsif statement[:if_exists]
+          return Result.new
+        else
           raise Error.new('42704', "constraint \"#{target}\" of domain \"#{name}\" does not exist")
         end
       when :rename_constraint
@@ -507,7 +509,7 @@ module JedNative
         raise Error.new('0A000', "ALTER DOMAIN #{statement[:action]} is not supported")
       end
       @domains = @domains.merge(name => domain)
-      @dirty = true
+      catalog_changed
       Result.new
     end
 
@@ -544,7 +546,7 @@ module JedNative
 
         @tables[key] = table.merge(columns: table[:columns].map { |column| column[:domain] ? column.merge(domain: rename.(column[:domain])) : column })
       end
-      @dirty = true
+      catalog_changed
       Result.new
     end
 

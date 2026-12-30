@@ -68,7 +68,7 @@ module JedNative
       @sequences.each do |key, sequence|
         next unless sequence[:owned_by]&.first == name
         @sequences[key] = sequence.merge(value: sequence[:start], called: false)
-        @dirty = true
+        sequence_changed(key)
       end
     end
   end

@@ -54,11 +54,18 @@ module JedNative
       end
     end
 
-    def rebind_index_types(original, table)
+    # An expression over a retyped column resolves its functions again. Every other keeps the
+    # overloads it was stored with, though its values are checked or its tree is built again.
+    def rebind_retyped_expressions(original, table, retyped)
+      table[:constraints].each do |constraint|
+        next unless constraint[:kind] == :check
+        constraint.delete(:host_deps) if retyped.any? { |name| schema_uses_column?(constraint[:expr], name) }
+      end
       old_scope = table_columns(original)
       scope = table_columns(table)
       keys = table[:indexes] + table[:constraints].select { |c| c[:kind] == :exclude }
       keys.each do |index|
+        next if retyped.none? { |name| Array(index[:columns]).include?(name) || schema_uses_column?([index[:elements], index[:where]], name) }
         if index[:method] == 'gist'
           deps = Array(index[:opclass_deps]).dup
           elements = index[:elements].map do |element|

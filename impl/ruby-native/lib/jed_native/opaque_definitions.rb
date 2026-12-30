@@ -68,13 +68,13 @@ module JedNative
       end
     end
 
-    def build_secondary_indexes(table, codec, definitions = nil, fresh: false)
+    def build_secondary_indexes(table, codec, definitions = nil, fresh: false, kept: {})
       definitions ||= catalog_indexes(table).select { |index| !index[:method] || index[:method] == 'btree' }
-      super(table, codec, definitions.reject { |index| index[:unparsed] }, fresh: fresh)
+      super(table, codec, definitions.reject { |index| index[:unparsed] }, fresh: fresh, kept: kept)
     end
 
-    def build_auxiliary_indexes(table, codec, definitions, fresh: false)
-      super(table, codec, definitions.reject { |index| index[:unparsed] }, fresh: fresh)
+    def build_auxiliary_indexes(table, codec, definitions, fresh: false, kept: {})
+      super(table, codec, definitions.reject { |index| index[:unparsed] }, fresh: fresh, kept: kept)
     end
 
     def create_view(statement)
@@ -110,7 +110,7 @@ module JedNative
         changed[:columns][index] = statement[:new_name]
       end
       @views[changed[:name]] = changed
-      @dirty = true
+      catalog_changed(changed)
       Result.new
     end
 

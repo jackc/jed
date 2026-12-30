@@ -12,7 +12,9 @@ module JedNative
     def alter_table(stmt)
       return Result.new if stmt[:if_exists] && !@tables.key?(stmt[:name])
       original = table(stmt[:name])
-      t = original.merge(columns: original[:columns].map(&:dup), constraints: Marshal.load(Marshal.dump(original[:constraints])), indexes: copy_index_definitions(original[:indexes] || []), rows: original[:rows].map(&:dup))
+      rewrite = alter_rewrite(original, stmt[:actions] || [])
+      t = original.merge(columns: original[:columns].map(&:dup), constraints: Marshal.load(Marshal.dump(original[:constraints])), indexes: copy_index_definitions(original[:indexes] || []))
+      t[:rows] = original[:rows].map(&:dup) if rewrite
       name_schema_constraints(t)
       prior_constraints = t[:constraints].dup
       sources = {}.compare_by_identity
@@ -23,7 +25,8 @@ module JedNative
         scanned = true
       end
       retype = false
-      rekey = false
+      retyped = []
+      rekey = rewrite == :keys
       case stmt[:action]
       when :rename
         new_name = t[:database] ? domain_key(t[:database], stmt[:new_name]) : stmt[:new_name]
@@ -36,7 +39,7 @@ module JedNative
           constraints = other[:constraints].map do |constraint|
             constraint[:kind] == :foreign_key && constraint[:table] == t[:name] ? constraint.merge(table: new_name) : constraint
           end
-          other.merge(constraints: constraints)
+          constraints == other[:constraints] ? other : other.merge(constraints: constraints)
         end
         t[:constraints].each { |constraint| constraint[:table] = new_name if constraint[:kind] == :foreign_key && constraint[:table] == t[:name] }
         names = original[:columns].map { |column| column[:name] }
@@ -73,6 +76,9 @@ module JedNative
         constraint[:name] = stmt[:new_name]
         if %i[unique exclude].include?(constraint[:kind])
           t[:indexes].each { |index| index[:name] = stmt[:new_name] if index[:name] == stmt[:column] }
+          %i[native_secondary_metadata native_secondary_indexes native_auxiliary_indexes].each do |trees|
+            t[trees] = t[trees].transform_keys { |name| name == stmt[:column] ? stmt[:new_name] : name }.freeze if t[trees]
+          end
         end
       else
         (stmt[:actions] || []).each do |action|
@@ -144,9 +150,12 @@ module JedNative
               [name, sequence]
             end.to_h
           when :add_constraint
-            action[:constraint][:kind] == :primary_key ? scan.call : validated = true
+            if action[:constraint][:kind] != :primary_key
+              validated = true
+            elsif rekey
+              scan.call
+            end
             constraint = action[:constraint].dup
-            rekey = true if constraint[:kind] == :primary_key
             raise Error.new('42710', 'duplicate constraint') if constraint[:name] && t[:constraints].any? { |c| c[:name] == constraint[:name] }
             own_removed = original[:constraints].any? { |item| item[:name] == constraint[:name] } && t[:constraints].none? { |item| item[:name] == constraint[:name] }
             raise Error.new('42P07', 'relation already exists') if %i[unique exclude].include?(constraint[:kind]) && constraint[:name] && relation_exists?(constraint[:name]) && !own_removed
@@ -175,7 +184,7 @@ module JedNative
             found = t[:constraints].find { |c| action[:kind] == :drop_primary_key ? c[:kind] == :primary_key : c[:kind] != :primary_key && c[:name] == action[:name] }
             raise Error.new('42704', 'constraint does not exist') unless found || action[:if_exists]
             drop_incoming_foreign_keys(t, found[:columns], action[:cascade]) if found && %i[primary_key unique].include?(found[:kind])
-            scan.call if found && found[:kind] == :primary_key
+            scan.call if rekey && found && found[:kind] == :primary_key
             t[:constraints].delete(found)
             t[:indexes].reject! { |index| index[:name] == found[:name] } if found && %i[unique exclude].include?(found[:kind])
           when :add_identity, :drop_identity, :set_generated, :set_identity_options, :alter_identity
@@ -232,6 +241,7 @@ module JedNative
             when :set_type
               scan.call
               retype = true
+              retyped |= [column[:name]]
               source_columns = table_columns(t)
               old_type = column[:type]
               declared = column.dup
@@ -275,7 +285,7 @@ module JedNative
       charge_alter_scan(original, narrowed) unless narrowed.empty?
       scan.call if validated
       number_unkeyed_rows(original, t) if primary_ordinals(t).empty? && !primary_ordinals(original).empty?
-      rebind_index_types(original, t) if retype
+      rebind_retyped_expressions(original, t, retyped) if retype
       validate_definition(t)
       constraints = if stmt[:action]
                       []
@@ -285,6 +295,7 @@ module JedNative
                       t[:constraints].reject { |constraint| prior_constraints.any? { |prior| prior.equal?(constraint) } }
                     end
       validate_alter_constraints(t, constraints)
+      discard_rebuilt_trees(original, t, retype || rekey ? nil : constraints) if rewrite || !constraints.empty?
       if retype || rekey
         t[:indexes].each do |index|
           # Imported UNIQUE constraints retain their backing index for paging.
@@ -303,11 +314,60 @@ module JedNative
         end
       end
       @tables[t[:name]] = t
-      @dirty = true
+      catalog_changed(t)
       Result.new
     end
 
     private
+
+    # What an ALTER TABLE does to the stored rows (alter.md §2): nil when it changes the catalog only and
+    # the table keeps its trees, :rows when it stores each row again, :keys when it also gives them
+    # other storage keys.
+    def alter_rewrite(table, actions)
+      columns = table[:columns].to_h { |column| [column[:name], column[:virtual]] }
+      primary = key = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }&.dig(:columns)
+      rows = rekeyed = false
+      actions.each do |action|
+        name = action[:column].is_a?(Hash) ? action[:column][:name] : action[:column]
+        case action[:kind]
+        when :add_column
+          next if columns.key?(name) && action[:if_not_exists]
+          rows = true
+          columns[name] = action[:column][:virtual]
+          key = [name] if action[:column][:primary_key]
+        when :drop_column
+          rows ||= columns.key?(name)
+          columns.delete(name)
+        when :set_type
+          rows = true
+          rekeyed ||= primary&.include?(name)
+        when :set_expression then rows ||= !columns[name]
+        when :drop_primary_key then key = nil
+        when :add_constraint then key = action[:constraint][:columns] if action[:constraint][:kind] == :primary_key
+        end
+      end
+      rekeyed || key != primary ? :keys : (:rows if rows)
+    end
+
+    # An index over rewritten values or other row keys, or of a constraint this statement adds, is built
+    # as a new tree. Every other index keeps its own. `constraints` are the added ones, nil for all.
+    def discard_rebuilt_trees(original, table, constraints)
+      table.delete(:native_primary_tree) unless table[:rows].equal?(original[:rows])
+      names = constraints&.filter_map { |constraint| constraint[:name] if %i[unique exclude].include?(constraint[:kind]) }
+      %i[native_secondary_metadata native_auxiliary_indexes].each do |trees|
+        next unless table[trees]
+        table[trees] = names ? table[trees].except(*names).freeze : {}.freeze
+      end
+      table[:indexes] = table[:indexes].map do |index|
+        names && !names.include?(index[:name]) ? index : index.except(:storage_tree_profile, :storage_gist_profile, :storage_index)
+      end
+    end
+
+    # The indexes of an altered table whose trees are yet to be built.
+    def rebuilt_index_names(table)
+      kept = [table[:native_secondary_metadata], table[:native_auxiliary_indexes]].compact.flat_map(&:keys)
+      catalog_indexes(table).map { |index| index[:name] } - kept
+    end
 
     # Rows that lose their primary key take row ids from 0 in the order of that key.
     def number_unkeyed_rows(original, table)

@@ -169,21 +169,13 @@ module JedNative
     end
 
     def dispatch(statement)
-      original = nil
       if statement[:kind] == :reindex
         reindex_targets(statement).each { |table, _| materialize_paged_table(table) }
       end
-      if %i[alter_table reindex].include?(statement[:kind])
-        table = @tables[statement[:table] || statement[:name]]
-        original = table if table && table[:rows].is_a?(PagedRows) && %i[insert update delete].include?(statement[:kind])
-        materialize_paged_table(table) if table
+      if statement[:kind] == :alter_table && (table = @tables[statement[:name]]) && alter_rewrite(table, statement[:actions] || [])
+        materialize_paged_table(table)
       end
-      result = super
-      if original && result.rows_affected == 0
-        current = @tables[original[:name]]
-        @tables[original[:name]] = original if current && current[:rows].equal?(current[:storage_tree_rows])
-      end
-      result
+      super
     end
 
     def materialize_paged_table(table)
@@ -196,10 +188,17 @@ module JedNative
       refresh_primary_indexes
     end
 
+    # An added constraint has no index entry until its tree is built.
+    def with_backing_indexes(table)
+      indexes = catalog_indexes(table)
+      indexes.length == table[:indexes].length ? table : table.merge(indexes: indexes)
+    end
+
     # CREATE INDEX owns new index keys, not copies of every table row and its
     # primary record plan. The resulting tree also serves queries and later
     # writes in the same transaction before it receives physical page numbers.
     def build_missing_paged_indexes(table)
+      table = with_backing_indexes(table)
       missing = table[:indexes].any? do |index|
         !index[:unparsed] && !(index[:method] == 'gist' ? index[:storage_gist_profile] : index[:storage_tree_profile])
       end

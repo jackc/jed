@@ -120,7 +120,7 @@ module JedNative
         end
         @stored_definitions = (@stored_definitions || []) + [FileFormat.new.cast_entry(stmt)]
       end
-      @dirty = true
+      catalog_changed
       Result.new
     end
   end

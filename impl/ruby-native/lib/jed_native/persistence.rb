@@ -37,6 +37,17 @@ module JedNative
       super
     end
 
+    def snapshot = super + [{ native_changes_snapshot: true, domains: @changed_domains }]
+
+    def restore(state)
+      if state.last.is_a?(Hash) && state.last[:native_changes_snapshot]
+        @changed_domains = state.last[:domains]
+        super(state[0...-1])
+      else
+        super
+      end
+    end
+
     def attach_storage(storage = nil, **options)
       options[:collation_key] ||= ->(name, value) { resolve_collation(name).sort_key(value) }
       options[:clock] ||= (@environment ||= Environment.new).clock
@@ -60,13 +71,13 @@ module JedNative
       if @storage
         state = export_storage
         signature = storage_signature(state)
-        publications << [nil, @storage, state, signature] unless signature == @persisted_snapshot
+        publications << [nil, @storage, state, signature] unless signature == @persisted_snapshot && !@changed_domains.include?(nil)
       end
       (@attachments || {}).each do |domain, attachment|
         next unless attachment[:storage]
         state = export_attachment_storage(domain)
         signature = storage_signature(state)
-        next if signature == attachment[:storage_signature]
+        next if signature == attachment[:storage_signature] && !@changed_domains.include?(domain)
         raise Error.new('25006', 'attachment is read-only') if attachment[:read_only]
         publications << [domain, attachment[:storage], state, signature]
       end
@@ -87,6 +98,7 @@ module JedNative
       # Each published domain has already refreshed its adopted page roots in
       # adopt_storage_pages. The memory-domain caller refreshes before staging.
       @dirty = false
+      @changed_domains = []
     end
 
     # A commit's table set (change-notifications.md §2.1) from the storage signatures of the state it

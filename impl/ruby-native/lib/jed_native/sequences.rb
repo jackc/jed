@@ -34,8 +34,15 @@ module JedNative
         raise Error.new('42P07', 'relation already exists')
       end
       @sequences[stmt[:name]] = sequence_definition(stmt[:options] || {})
-      @dirty = true
+      sequence_changed(stmt[:name])
       Result.new
+    end
+
+    # An owned sequence belongs to its table's database.
+    def sequence_changed(name)
+      sequence = @sequences.fetch(name)
+      owner = @tables[sequence[:owned_by].first] if sequence[:owned_by]
+      catalog_changed(sequence[:temporary] || sequence[:database] ? sequence : owner)
     end
 
     def sequence_definition(options, old = nil)
@@ -88,7 +95,7 @@ module JedNative
         raise Error.new('0A000', 'changing sequence type is not supported') if options[:type]
         @sequences[stmt[:name]] = sequence_definition(options, old)
       end
-      @dirty = true
+      sequence_changed(stmt[:new_name] || stmt[:name])
       Result.new
     end
 
@@ -124,9 +131,9 @@ module JedNative
           raise Error.new('0A000', "DROP SEQUENCE ... CASCADE of a sequence a column default uses is not supported: #{dependent}") if stmt[:cascade]
           raise Error.new('2BP01', "cannot drop sequence #{name} because other objects depend on it: #{dependent} depends on sequence #{name}")
         end
+        sequence_changed(name)
         @sequences.delete(name)
       end
-      @dirty = true
       Result.new
     end
 
@@ -148,7 +155,7 @@ module JedNative
         @sequences[name] = sequence.merge(value: value, called: true)
         @sequence_session[name] = value
         @sequence_last = name
-        @dirty = true
+        sequence_changed(name)
         value
       when 'currval'
         raise Error.new('55000', 'sequence has not been used in this session') unless @sequence_session.key?(name)
@@ -158,7 +165,7 @@ module JedNative
         raise Error.new('22003', 'sequence value is outside bounds') unless value.between?(sequence[:min_value], sequence[:max_value])
         @sequences[name] = sequence.merge(value: value, called: called)
         @sequence_session[name] = value if called
-        @dirty = true
+        sequence_changed(name)
         value
       end
     end

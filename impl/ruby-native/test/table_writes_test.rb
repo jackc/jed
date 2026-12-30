@@ -80,6 +80,69 @@ module RubyTableWritesTest
     end
   end
 
+  # An ALTER TABLE that stores no row again reads no row and keeps every tree (alter.md §2).
+  def self.catalog_only_alters(directory)
+    alters = ['ALTER TABLE t RENAME COLUMN v TO w', 'ALTER TABLE t ALTER COLUMN w SET DEFAULT 3', 'ALTER TABLE t RENAME CONSTRAINT t_v_key TO unique_w',
+              'ALTER TABLE t DROP CONSTRAINT IF EXISTS missing', 'ALTER TABLE t ADD COLUMN IF NOT EXISTS w i32', 'ALTER TABLE t RENAME TO u']
+    fill = lambda do |database|
+      database.execute('CREATE TABLE t (id i32 PRIMARY KEY, v i32 UNIQUE, tags i32[], r i32range, CHECK (v > 0))')
+      database.execute('INSERT INTO t SELECT g::i32, g::i32, ARRAY[(g%7)::i32], i32range(g::i32, g::i32+2) FROM generate_series(1,2000) g')
+      database.execute('CREATE INDEX t_tags ON t USING gin(tags)')
+      database.execute('CREATE INDEX t_r ON t USING gist(r)')
+    end
+    path = File.join(directory, 'alters')
+    database = JedNative.create(path, page_size: 512, locking: :exclusive)
+    fill.call(database)
+    database.close
+    database = JedNative.open(path, cache_bytes: 512, locking: :exclusive)
+    session = database.session
+    pages = Thread.current[:jed_table_write_pages] = Set.new
+    alters.each { |sql| session.execute(sql) }
+    Thread.current[:jed_table_write_pages] = nil
+    raise "catalog-only ALTERs read #{pages.length} pages" if pages.length > 40
+    raise 'the renamed table lost its indexes' unless rows(session, "SELECT id FROM u WHERE w = 9") == [[9]] && rows(session, "SELECT count(*) FROM u WHERE tags @> '{3}'") == [[286]]
+    report = database.integrity_check(max_findings: 0)
+    raise report.findings.inspect unless report.ok?
+    session.close
+    JedNative.memory do |memory|
+      fill.call(memory)
+      session = memory.session
+      session.engine.singleton_class.prepend(CountKeys)
+      session.engine.computed_keys = 0
+      alters.each { |sql| session.execute(sql) }
+      raise "catalog-only ALTERs computed #{session.engine.computed_keys} keys" unless session.engine.computed_keys.zero?
+      session.execute('UPDATE u SET w = 5000 WHERE w = 9')
+      raise 'the renamed index missed an edit' unless rows(session, 'SELECT id FROM u WHERE w = 5000') == [[9]]
+      session.close
+    end
+  ensure
+    Thread.current[:jed_table_write_pages] = nil
+    database&.close
+  end
+
+  # A mutation commits even when it leaves every value as it was; a statement that writes nothing
+  # does not (transactions.md §2.1).
+  def self.unchanged_values(directory)
+    database = JedNative.create(File.join(directory, 'unchanged'), locking: :exclusive)
+    database.execute('CREATE TABLE t (id i32 PRIMARY KEY, v i32)')
+    database.execute('INSERT INTO t VALUES (1, 1)')
+    database.execute('CREATE SEQUENCE s')
+    session = database.session
+    session.execute("SELECT setval('s', 5)")
+    { "SELECT setval('s', 5)" => 1, 'ANALYZE t' => 1, 'ALTER TABLE t ADD COLUMN IF NOT EXISTS v i32' => 1, 'ALTER TABLE t ALTER v DROP NOT NULL' => 1,
+      'BEGIN; CREATE TABLE x (id i32); DROP TABLE x; COMMIT' => 1, 'BEGIN; CREATE TABLE x (id i32); ROLLBACK' => 0,
+      'BEGIN; SAVEPOINT a; CREATE TABLE x (id i32); ROLLBACK TO a; COMMIT' => 0, 'DELETE FROM t WHERE id = 9' => 0, 'DROP TABLE IF EXISTS x' => 0,
+      'DROP VIEW IF EXISTS x' => 0, 'CREATE TABLE IF NOT EXISTS t (id i32)' => 0, 'CREATE TEMP TABLE x (id i32)' => 0, 'DROP TABLE x' => 0 }.each do |sql, commits|
+      before = database.data_version('main')
+      sql.split('; ').each { |part| session.execute(part) }
+      made = database.data_version('main') - before
+      raise "#{sql} made #{made} commits, expected #{commits}" unless made == commits
+    end
+    session.close
+  ensure
+    database&.close
+  end
+
   # An index that loses its last entry has no tree, which differs from an index a statement left alone.
   def self.emptied_indexes(directory)
     path = File.join(directory, 'emptied')
@@ -120,8 +183,11 @@ module RubyTableWritesTest
     Dir.mktmpdir('jed-ruby-table-writes') do |directory|
       one_row_pages(directory)
       emptied_indexes(directory)
+      catalog_only_alters(directory)
+      unchanged_values(directory)
     end
-    puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, and emptied indexes stay empty after reopen'
+    puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, emptied indexes stay empty after reopen, ' \
+         'catalog-only ALTERs keep every tree, and mutations commit whatever values they leave'
   end
 end
 
