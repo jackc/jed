@@ -59,7 +59,7 @@ module JedNative
       resolve_view_body(written)
       raise Error.new('42P16', 'view column has pseudo-type record') if schema.any? { |column| %w[record record[]].include?(column[:type]) }
       schema.each { |column| column[:type] = 'text' if column[:type] == 'unknown' }
-      view = statement.merge(query: frozen_query, definition: definition, columns: schema.map { |column| column[:name] }, schema: schema, temporary: temporary,
+      view = statement.except(:database).merge(query: frozen_query, definition: definition, columns: schema.map { |column| column[:name] }, schema: schema, temporary: temporary,
                              dependencies: dependencies, defaults: {}, check_option: check_option)
       view[:sequence_dependencies], view[:type_dependencies] = view_catalog_dependencies(frozen_query, schema)
       if (old = @views[name]) && statement[:replace]

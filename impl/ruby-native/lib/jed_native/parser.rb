@@ -1624,10 +1624,10 @@ module JedNative
         create_index(unique)
       elsif accept('sequence')
         skip = if_not_exists
-        name, database = qualified_name
+        name = identifier
         options = sequence_options
         semantic('42601', 'SEQUENCE NAME is only allowed in an identity definition') if options.key?(:name)
-        { kind: :create_sequence, name: name, database: database, if_not_exists: skip, options: options }
+        { kind: :create_sequence, name: name, if_not_exists: skip, options: options }
       elsif accept('type')
         name = identifier
         expect('as')
@@ -1999,8 +1999,8 @@ module JedNative
 
     def create_index(unique)
       skip = if_not_exists
-      name = at?('on') && (!at?('on', 1) || at?('(', 2) || at?('.', 2)) ? nil : identifier
-      syntax('IF NOT EXISTS requires an index name') if skip && !name
+      # ON is not reserved: only `ON word (` or `ON word USING` is the unnamed form (grammar.md §30).
+      name = at?('on') && identifier_token?(1) && (at?('(', 2) || at?('using', 2)) && !skip ? nil : identifier
       expect('on')
       table, database = qualified_name
       method = accept('using') ? identifier : 'btree'
@@ -2100,7 +2100,7 @@ module JedNative
       end
       skip = if_exists
       targets = separated do
-        name, database = qualified_name
+        name, database = %w[index view matview].include?(object) ? qualified_name : identifier
         { name: name, database: database, object: object.to_sym }
       end
       cascade = accept('cascade')
@@ -2121,7 +2121,7 @@ module JedNative
         object = 'matview'
       end
       skip = if_exists
-      name, database = qualified_name
+      name, database = object == 'sequence' ? identifier : qualified_name
       result = { kind: "alter_#{object}".to_sym, name: name, table: name, database: database, if_exists: skip }
       if accept('rename')
         if accept('to')
