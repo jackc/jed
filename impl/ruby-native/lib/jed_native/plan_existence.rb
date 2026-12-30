@@ -95,6 +95,7 @@ module JedNative
       end
       return nil if join.inner.empty?
 
+      @engine.send(:mark_filter_conjunction, join.local)
       indexed = index_existence(join, inner)
       return indexed unless body.relations.length == 1 && calls >= HASH_CALLS
 
