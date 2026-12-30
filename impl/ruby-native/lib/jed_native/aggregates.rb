@@ -749,6 +749,8 @@ module JedNative
     private
 
     def refuse_call_clauses(node, columns)
+      # f(*) is looked up first, as a call without arguments.
+      return if node[:args]&.first&.dig(:kind) == :star && !node[:within_group]
       name = node[:name]
       clause = if node[:distinct] then 'DISTINCT'
                elsif node[:order_by] && !node[:order_by].empty? then 'ORDER BY'
