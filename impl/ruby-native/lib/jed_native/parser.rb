@@ -669,6 +669,7 @@ module JedNative
                      syntax('table function names cannot be qualified') if database
                      { kind: :function, expr: placed(function_call(name, false), start) }
                    else
+                     syntax('LATERAL requires a subquery or a function call') if lateral
                      placed({ kind: :table, name: name, database: database }, start)
                    end
       end
@@ -1339,6 +1340,8 @@ module JedNative
         return { kind: :call, name: name, args: [string, substring] }
       end
       return keyword_call(name) if !quoted && %w[coalesce greatest least nullif].include?(name)
+      record = !quoted && name == 'row'
+      syntax('expected expression') if record && at?('distinct')
       distinct = accept('distinct')
       syntax('DISTINCT requires an argument') if distinct && (at?(')') || at?('*'))
       args = []
@@ -1358,7 +1361,7 @@ module JedNative
           syntax('positional argument follows named argument') if !arg_name && names.any?
           semantic('42601', 'duplicate named argument') if arg_name && names.include?(arg_name)
           syntax('star must be the only function argument') if at?('*') && (!args.empty? || arg_name || variadic)
-          syntax('expected expression') if at?('*') && !quoted && name == 'row'
+          syntax('expected expression') if at?('*') && record
           arg = accept('*') ? { kind: :star } : expression
           syntax('star must be the only function argument') if arg[:kind] == :star && !at?(')')
           args << arg
@@ -1394,14 +1397,14 @@ module JedNative
           break unless accept(',')
           reject('42601', 'VARIADIC argument must be last') if variadic
         end
-        if accept('order')
+        if !record && accept('order')
           syntax('ORDER BY cannot follow aggregate *') if args.any? { |arg| arg[:kind] == :star }
           expect('by')
           order = separated { order_term }
         end
       end
       expect(')')
-      if !quoted && name == 'row'
+      if record
         return { kind: :row, args: args }
       end
       result = { kind: :call, name: name, args: args, distinct: distinct }
@@ -1595,7 +1598,6 @@ module JedNative
 
     def signed_integer
       negative = accept('-')
-      accept('+') unless negative
       syntax('expected integer') unless current.kind == :integer
       value = advance.value
       negative ? -value : value
@@ -2044,9 +2046,9 @@ module JedNative
     end
 
     # RESTART belongs to the ALTER forms only (sequences.md §15).
-    def sequence_options(restart: false)
+    def sequence_options(restart: false, limit: nil)
       options = {}
-      loop do
+      until options.length == limit
         break if at?('restart') && !restart
         key = { 'as' => :type, 'sequence' => :name }[current.value]
         key ||= token(1).value.to_sym if at?('no') && token(1).value
@@ -2065,8 +2067,7 @@ module JedNative
           accept('with')
           options[:start] = signed_integer
         elsif accept('restart')
-          accept('with')
-          options[:restart] = current.kind == :integer || at?('-') ? signed_integer : true
+          options[:restart] = accept('with') || current.kind == :integer || at?('-') || at?('+') ? signed_integer : true
         elsif accept('cache')
           options[:cache] = signed_integer
         elsif accept('cycle')
@@ -2250,7 +2251,7 @@ module JedNative
           { kind: :set_generated, mode: mode }
         else
           syntax('invalid identity sequence option') if %w[as restart sequence owned].any? { |word| at?(word) }
-          options = sequence_options
+          options = sequence_options(limit: 1)
           syntax('invalid identity sequence option') if options.empty? || (options.keys & %i[type name]).any?
           { kind: :set_identity_options, options: options }
         end
@@ -2273,8 +2274,8 @@ module JedNative
         expect('generated')
         { kind: :add_identity, identity: identity_definition }
       elsif accept('restart')
-        accept('with')
-        { kind: :set_identity_options, options: { restart: current.kind == :integer || at?('-') ? signed_integer : true } }
+        value = accept('with') || current.kind == :integer || at?('-') || at?('+') ? signed_integer : true
+        { kind: :set_identity_options, options: { restart: value } }
       else
         syntax('expected column alteration')
       end
