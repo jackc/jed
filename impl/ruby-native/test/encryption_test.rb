@@ -178,7 +178,7 @@ module RubyEncryptionTest
   def self.golden_rekey
     Dir.mktmpdir('ruby-native-rekey') do |dir|
       path = File.join(dir, 'rekey.jed')
-      environment = JedNative::Environment.new.insecure_seeded_key_entropy(GOLDEN_SEED)
+      environment = JedNative::Environment.new.send(:insecure_seeded_key_entropy, GOLDEN_SEED)
       db = JedNative.create(path, page_size: GOLDEN_PAGE, fsync: false, environment: environment,
                                   scratch_encryption: :on, locking: :exclusive)
       db.execute('CREATE TABLE t (a i32 PRIMARY KEY, v i64, r i32range)')
@@ -200,7 +200,7 @@ module RubyEncryptionTest
     end
     Dir.mktmpdir('ruby-native-rekey') do |dir|
       path = File.join(dir, 'rekey.jed')
-      environment = JedNative::Environment.new.insecure_seeded_key_entropy(GOLDEN_SEED)
+      environment = JedNative::Environment.new.send(:insecure_seeded_key_entropy, GOLDEN_SEED)
       db = JedNative.create(path, page_size: GOLDEN_PAGE, fsync: false, environment: environment,
                                   scratch_encryption: :on, locking: :exclusive)
       db.execute('CREATE TABLE t (a i32 PRIMARY KEY, v i64, r i32range)')

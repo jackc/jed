@@ -53,24 +53,18 @@ module JedNative
   end
 
   class Environment
-    attr_reader :clock, :random, :timezones, :collations, :unicode_properties, :functions, :key_seed, :host, :scope
-    def initialize(clock: WallClock.new, random: OSRandom.new, timezones: {}, collations: {}, unicode_properties: nil, functions: [], key_seed: nil, host: HostRegistry::EMPTY, scope: '')
+    attr_reader :clock, :random, :timezones, :collations, :unicode_properties, :functions, :host, :scope
+    def initialize(clock: WallClock.new, random: OSRandom.new, timezones: {}, collations: {}, unicode_properties: nil, functions: [], host: HostRegistry::EMPTY, scope: '')
       @clock, @random, @timezones = clock, random, timezones.dup.freeze
       @collations, @unicode_properties = collations.dup.freeze, unicode_properties
       @functions = functions.dup.freeze
       @host, @scope = host, scope.dup.freeze
-      raise Error.new('22023', 'key_seed must be an integer') unless key_seed.nil? || key_seed.is_a?(Integer)
-      @key_seed = key_seed
       freeze
     end
-    def with(clock: @clock, random: @random, timezones: @timezones, collations: @collations, unicode_properties: @unicode_properties, functions: @functions, key_seed: @key_seed, host: @host, scope: @scope)
-      self.class.new(clock: clock, random: random, timezones: timezones, collations: collations, unicode_properties: unicode_properties, functions: functions, key_seed: key_seed, host: host, scope: scope)
+    def with(clock: @clock, random: @random, timezones: @timezones, collations: @collations, unicode_properties: @unicode_properties, functions: @functions, host: @host, scope: @scope)
+      environment = self.class.new(clock: clock, random: random, timezones: timezones, collations: collations, unicode_properties: unicode_properties, functions: functions, host: host, scope: scope)
+      @key_seed ? environment.send(:insecure_seeded_key_entropy, @key_seed) : environment
     end
-
-    # Encrypted databases draw key material and nonces from an INSECURE splitmix64 stream seeded with
-    # seed instead of the OS CSPRNG (spec/fileformat/encrypted.md §8) — for tests and fixtures only.
-    # Separate from the SQL random source, so seeding uuidv4 never seeds a key.
-    def insecure_seeded_key_entropy(seed) = with(key_seed: seed)
 
     # A fresh key-entropy stream for one encrypted database: each database opened or created through
     # the environment starts its own stream.
@@ -84,6 +78,17 @@ module JedNative
       require_relative 'unicode_data'
       loaded = UnicodeData.new(bytes)
       with(collations: loaded.collations.merge(@collations), unicode_properties: @unicode_properties || loaded.properties)
+    end
+
+    private
+
+    # Encrypted databases draw key material and nonces from an INSECURE splitmix64 stream seeded with
+    # seed instead of the OS CSPRNG. Repository tooling for the golden files, reached with `send`: no
+    # embedding API replaces the key stream (spec/fileformat/encrypted.md §8, api.md §2.13).
+    def insecure_seeded_key_entropy(seed)
+      environment = dup
+      environment.instance_variable_set(:@key_seed, seed)
+      environment.freeze
     end
   end
 
