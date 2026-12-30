@@ -379,14 +379,22 @@ module JedNative
         @rows.sort!(&@compare)
         @rows.each { |row| yield row[0] }
       else
-        flush
-        merge(@runs.reverse.compact) { |row| yield row[0] }
+        @rows.sort!(&@compare)
+        merge([*@runs.reverse.compact, ResidentRun.new(@rows)]) { |row| yield row[0] }
+      end
+    end
+
+    # The run still in memory, whose rows hold their reservation already.
+    ResidentRun = Struct.new(:rows) do
+      def read(position)
+        row = rows[position]
+        row && [row, position + 1]
       end
     end
 
     def merge(runs)
       heads = runs.map { |run| run.read(0) }
-      charges = heads.map { |head| head ? reserve_head(head[0]) : 0 }
+      charges = heads.each_with_index.map { |head, index| head ? reserve_head(runs[index], head[0]) : 0 }
       loop do
         index = nil
         heads.each_index do |candidate|
@@ -396,7 +404,7 @@ module JedNative
         break unless index
         row, position = heads[index]
         following = runs[index].read(position)
-        charged = following ? reserve_head(following[0]) : 0
+        charged = following ? reserve_head(runs[index], following[0]) : 0
         @account&.release(charges[index])
         heads[index], charges[index] = following, charged
         yield row
@@ -405,7 +413,8 @@ module JedNative
       charges&.each { |bytes| @account&.release(bytes) }
     end
 
-    def reserve_head(row)
+    def reserve_head(run, row)
+      return 0 if run.is_a?(ResidentRun)
       bytes = @measure.call(row[0])
       !@account || @account.reserve(bytes) ? bytes : 0
     end

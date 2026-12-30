@@ -123,26 +123,60 @@ module JedNative
       @query_memory_aggregate_owner = enclosing
     end
 
+    # The groups of a fold that never holds its input rows, all in memory.
+    class LaneGroups
+      attr_reader :runs, :owners
+
+      def initialize(engine, aggregates, whole:, charged:)
+        @engine, @aggregates, @whole, @charged = engine, aggregates, whole, charged
+        @owners = {} if engine.accounts_memory?
+        @runs = {}
+        open([]) if whole
+      end
+
+      def fold(key, row)
+        key = @engine.grouping_key(key)
+        runs = @runs[key] || open(key)
+        return runs.each { |run| run.take.call(row) } unless @owners
+        @engine.with_fold_owner(@owners[key]) { runs.each { |run| run.take.call(row) } }
+      end
+
+      private
+
+      def open(key)
+        @engine.open_fold_entry(key, @owners) if @owners
+        @engine.charge_state_entry unless @whole
+        @runs[key] = @engine.with_fold_owner(@owners && @owners[key]) do
+          @aggregates.map { |aggregate| @engine.aggregate_run(aggregate, [], charged: @charged) }
+        end
+      end
+    end
+
+    # Where a fold of a scan or of an inline relation keeps its groups. Those of
+    # a file database may move to scratch (memory.md §6.6.1).
+    def lane_groups(plan, charged:)
+      whole = plan.group_keys.empty?
+      return scratch(HandoverGroups, plan.aggregates, charged: charged) if @spilling && !whole
+      LaneGroups.new(self, plan.aggregates, whole: whole, charged: charged)
+    end
+
+    def finish_lane_groups(plan, groups)
+      return finish_spilled_groups(plan, plan.group_keys, groups, stage_rows) if groups.is_a?(HandoverGroups)
+      folded_groups(plan, groups.runs, groups.owners)
+    end
+
     # The columnar aggregate lane under a cost ceiling (cost.md §6.1): scan,
     # filter and fold one row at a time, testing the work still owed before every
-    # 256th row. A reached ceiling ends the statement there.
-    def fold_lane(rows, predicate, keys, aggregates, scan_units:, whole:, owners:)
-      enclosing = @query_memory_aggregate_owner
-      groups, runs = {}, {}
-      open = lambda do |key|
-        open_fold_entry(key, owners) if owners
-        charge_state_entry unless whole
-        groups[key] = []
-        runs[key] = with_fold_owner(owners && owners[key]) { aggregates.map { |aggregate| aggregate_run(aggregate, groups[key], charged: false) } }
-      end
+    # 256th row. A reached ceiling ends the statement there. Answers how many
+    # rows it read and folded.
+    def fold_lane(rows, predicate, keys, groups, width:, scan_units:)
       profile = @plan_run&.profile
       profile&.at(:aggregate)
-      open.call([]) if whole
       visited = folded = 0
       rows.each do |row|
         if (visited % CHECKPOINT_ROWS).zero?
           guard
-          owed = scan_units + visited + folded * aggregates.length
+          owed = scan_units + visited + folded * width
           charge_checked(owed) if owed >= cost_headroom
         end
         visited += 1
@@ -155,23 +189,17 @@ module JedNative
         folded += 1
         key = keys.call(row, nil)
         charge_hash_keys(key)
-        key = grouping_key(key)
-        takes = runs[key] || open.call(key)
-        groups[key] << row
-        @query_memory_aggregate_owner = owners[key] if owners
-        takes.each { |run| run.take.call(row) }
+        groups.fold(key, row)
       end
       profile&.at(:scan)
       debit(scan_units + visited)
       profile&.at(:aggregate)
-      debit(folded * aggregates.length)
+      debit(folded * width)
       if profile
         profile.scan(0, visited, visited)
         profile.output(:filter, folded) if predicate
       end
-      [groups, runs, visited, folded]
-    ensure
-      @query_memory_aggregate_owner = enclosing
+      [visited, folded]
     end
 
     def open_fold_entry(key, owners)

@@ -17,7 +17,7 @@ module JedNative
       runs = with_fold_owner(owners && owners[[]]) { plan.aggregates.map { |call| aggregate_run(call, [], charged: false) } }
       with_fold_owner(owners && owners[[]]) { yield runs }
       @plan_run.profile&.at(:aggregate)
-      folded_groups(plan, { [] => [] }, { [] => runs }, owners)
+      folded_groups(plan, { [] => runs }, owners)
     end
 
     # Exact index bounds --------------------------------------------------

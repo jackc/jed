@@ -148,21 +148,18 @@ module JedNative
       end
     end
 
-    def key_sorter(plan)
-      orders = block_facts(plan).orders
-      measure = ->((row, keys)) { LogicalMemory.row_bytes(row + keys) }
-      scratch(ExternalSorter, measure: measure) { |left, right| compare_order_keys(left[1], right[1], orders) }
-    end
-
-    # Every sort expression is evaluated before a collation can refuse a key.
+    # Every sort expression is evaluated before a collation can refuse a key. A
+    # row carries its sort keys from here on, as scratch holds them.
     def sort_spooled(plan, rows, code)
       charge_order_work(rows.length, row_number_sort?(plan) ? 0 : order_units(plan.physical.top_k))
-      rows.extend_rows { |row| code.keys.call(self, row, @params) } unless plan.order_expressions.empty?
-      facts, sorter = block_facts(plan), key_sorter(plan)
+      # The rows are copied with their sort expressions even when there are none.
+      rows.extend_rows { |row| plan.order_expressions.empty? ? [] : code.keys.call(self, row, @params) }
+      facts, count = block_facts(plan), plan.order.length
+      sorter = scratch(ExternalSorter) { |left, right| compare_order_keys(left.last(count), right.last(count), facts.orders) }
       rows.each do |row|
         keys = sort_keys(plan, facts, row)
         charge_sort_keys(keys, facts.labels)
-        sorter.push([row, sort_key_images(keys)])
+        sorter.push(row + sort_key_images(keys))
       end
       sorted_spool(rows, sorter)
     end
@@ -170,7 +167,7 @@ module JedNative
     def sorted_spool(input, sorter)
       discard(input)
       output = stage_rows
-      sorter.each { |row, _| output << row }
+      sorter.each { |row| output << row }
       discard(sorter)
       output
     end
@@ -183,11 +180,7 @@ module JedNative
         charge_sort_keys(row.values_at(*positions), facts.labels)
         sorter.push(row)
       end
-      discard(rows)
-      output = stage_rows
-      sorter.each { |row| output << row }
-      discard(sorter)
-      output
+      sorted_spool(rows, sorter)
     end
 
     # DISTINCT ------------------------------------------------------------

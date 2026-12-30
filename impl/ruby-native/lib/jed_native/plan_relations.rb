@@ -67,7 +67,7 @@ module JedNative
     def placed_rows(plan, index, input)
       relation = plan.relations[index]
       # A FROM-order loop starts from the relation's own buffer.
-      return input if relation.offset.zero? && plan.physical.relation_order.nil?
+      return input if relation.offset.zero? && plan.physical.relation_order.nil? && !@spilling
       width = joined_width(plan, relation)
       if plan.relations.length == 2 && !@spilling
         placed = input.map { |row| place_row(Array.new(width), relation.offset, row) }
@@ -79,10 +79,11 @@ module JedNative
       rows
     end
 
-    # Joined in FROM order a row grows by each relation; a chosen order places
-    # every relation in the whole input row (memory.md §5.1).
+    # Joined in FROM order a row grows by each relation; a chosen order, or a
+    # stage that may spill, places every relation in the whole input row
+    # (memory.md §5.1, §6.6).
     def joined_width(plan, relation)
-      plan.physical.relation_order ? plan.input_width : relation.offset + relation.width
+      plan.physical.relation_order || @spilling ? plan.input_width : relation.offset + relation.width
     end
 
     def place_row(joined, offset, row)

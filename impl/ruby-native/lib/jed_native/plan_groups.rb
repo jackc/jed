@@ -190,13 +190,13 @@ module JedNative
       ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
       units = ranges.sum { |range| primary_range_units(stored, range, touched_ordinals(plan, 0)) }
       rows = Enumerator.new { |output| ranges.each { |range| each_primary_row(stored, range, false, path: 'scan/stream') { |row| output << row } } }
-      owners = {} if @query_memory
-      groups, runs, read, folded = fold_lane(rows, filter, keys, plan.aggregates, scan_units: units, whole: whole, owners: owners)
+      groups = lane_groups(plan, charged: false)
+      read, folded = with_fold_owner(nil) { fold_lane(rows, filter, keys, groups, width: plan.aggregates.length, scan_units: units) }
       if @paths
         @paths.filter(read) if filter
         @paths.aggregate(plan, folded)
       end
-      folded_groups(plan, groups, runs, owners)
+      finish_lane_groups(plan, groups)
     end
 
     # Windows -------------------------------------------------------------

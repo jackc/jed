@@ -247,8 +247,8 @@ module JedNative
                   when :rollup then node[:sets].length.downto(0).map { |count| node[:sets].first(count).flatten }
                   when :cube
                     raise Error.new('54001', 'too many grouping sets') if node[:sets].length > 12
-                    ((1 << node[:sets].length) - 1).downto(0).map do |mask|
-                      node[:sets].each_with_index.flat_map { |set, index| (mask & (1 << (node[:sets].length - index - 1))).zero? ? [] : set }
+                    (1 << node[:sets].length).times.map do |mask|
+                      node[:sets].each_with_index.flat_map { |set, index| mask[index].zero? ? [] : set }
                     end
                   else [[node]]
                   end

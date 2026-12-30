@@ -5,10 +5,11 @@ module JedNative
   # to scratch when they outgrow memory (memory.md §6.6). A group's state is its
   # ordinal, then what each aggregate holds.
   class SpilledGroups
-    attr_reader :keys, :inputs
+    attr_reader :keys, :inputs, :charged
 
-    def initialize(engine, calls)
-      @engine = engine
+    # Unless `charged`, the caller pays for the rows each aggregate folds.
+    def initialize(engine, calls, charged: true)
+      @engine, @charged = engine, charged
       @states, @keys = SpillStateMap.new(engine), RowSpool.new(engine)
       @seen, @unique = SpillStateMap.new(engine), SpillStateMap.new(engine)
       @inputs = SpillHashRows.new(engine)
@@ -73,35 +74,42 @@ module JedNative
   end
 
   # The groups of a columnar fold: a table in memory that hands over to scratch
-  # once a row is refused its reservation (memory.md §6.6.1).
+  # once a row is refused its reservation (memory.md §6.6.1). In memory a group
+  # keeps its aggregates' running states, measured as scratch would hold them.
   class HandoverGroups < SpilledGroups
-    def initialize(engine, calls)
+    Resident = Struct.new(:states, :bytes)
+
+    def initialize(engine, calls, charged: true)
       super
+      @calls = calls
       @table, @held = {}, SpillOwner.new(engine)
+      @takes = calls.each_index.map do |index|
+        engine.aggregate_intake(calls[index], ->(values) { @group.states[index].add.call(values) }, charged: charged)
+      end
+      @resizing = calls.each_index.reject { |index| fixed_size?(calls[index]) }
     end
 
-    def update(key)
+    def fold(key, row)
       return super unless @table
       key = @engine.grouping_key(key)
-      state = @table[key]
       accepted = true
-      unless (found = !state.nil?)
-        state = @table[key] = opening(@table.length)
-        accepted = @held.reserve(MemorySchedule::ENTRY + measure(key) + measure(state))
+      unless (@group = @table[key])
+        accepted = @held.reserve(MemorySchedule::ENTRY + measure(key) + open(key))
+        @engine.charge_state_entry
       end
-      @state = state
-      before = measure(state)
-      yield state, !found
-      accepted = false unless @held.reserve(measure(state) - before)
+      @takes.each { |take| take.call(row) }
+      accepted = false unless @resizing.empty? || resize
       hand_over unless accepted
     end
 
     def finish(output)
       return super unless @table
-      rows = @table.map { |key, state| yield key, state }
+      rows = @table.map { |key, group| yield key, group }
       @held.release
       rows.each { |row| output << row }
     end
+
+    def results(group) = group.is_a?(Resident) ? group.states.map { |state| state.result.call } : super
 
     def close
       super
@@ -110,13 +118,34 @@ module JedNative
 
     private
 
+    # Whether the running value of `call` holds as much whatever it folds.
+    def fixed_size?(call)
+      return true if call.value == 'count'
+      type = %w[min max].include?(call.value) ? call.args.first.type : call.type
+      type != 'interval' && !FileFormat::STORAGE_WIDTH[type].nil?
+    end
+
+    # Opens the group of `key`, and answers what its state holds.
+    def open(key)
+      @group = @table[key] = Resident.new(@calls.map { |call| @engine.aggregate_state(call) })
+      packed = @group.states.map { |state| CompositeValue.new(state.pack.call) }
+      @group.bytes = resizing_bytes
+      LogicalMemory.value_bytes(0) + measure(packed)
+    end
+
+    def resize
+      before, @group.bytes = @group.bytes, resizing_bytes
+      @held.reserve(@group.bytes - before)
+    end
+
+    def resizing_bytes = @resizing.sum { |index| measure(@group.states[index].pack.call) }
     def measure(values) = values.sum { |value| LogicalMemory.value_bytes(value) }
 
     def hand_over
       @held.release
       table, @table = @table, nil
-      table.each do |key, state|
-        @states.put(key, state)
+      table.each_with_index do |(key, group), ordinal|
+        @states.put(key, [ordinal, *group.states.map { |state| CompositeValue.new(state.pack.call) }])
         @keys.push(key)
       end
     end
@@ -140,6 +169,19 @@ module JedNative
     end
   end
 
+  # One group's sorted inputs, folded again by the aggregate without its ORDER
+  # BY. The running value is a local one; only what the fold keeps is held.
+  class SortedFold < SpilledGroups
+    def initialize(engine, call)
+      super(engine, [])
+      @aggregates = [SpilledAggregate.for(call, sorted: true).new(engine, call, 0, self)]
+      @state = opening(0)
+    end
+
+    def fold(values) = @aggregates.first.add(values)
+    def result = results(@state).first
+  end
+
   # An aggregate whose running value is a short list of values.
   class SpilledAggregate
     # The values a DISTINCT aggregate took from the group being folded.
@@ -152,10 +194,13 @@ module JedNative
       'json_agg' => :SpilledJsonArray, 'json_object_agg' => :SpilledJsonObject
     }.freeze
 
-    def self.for(call)
+    # `sorted` names the fold of inputs the aggregate's ORDER BY has arranged.
+    def self.for(call, sorted: false)
       extra = call.extra
-      return SpilledOrderedSet if extra[:within_group]
-      return SpilledOrderedInputs unless (extra[:aggregate_order] || []).empty?
+      unless sorted
+        return SpilledOrderedSet if extra[:within_group]
+        return SpilledOrderedInputs unless (extra[:aggregate_order] || []).empty?
+      end
       return SpilledAggregate if extra[:host_aggregate]
       name = call.value.sub(/\Ajsonb/, 'json').sub(/(_agg)_.*\z/, '\1')
       RETAINING.key?(name) ? JedNative.const_get(RETAINING.fetch(name)) : SpilledAggregate
@@ -166,7 +211,7 @@ module JedNative
     end
 
     def take
-      @take ||= @engine.aggregate_intake(@call, method(:add), seen: DistinctInputs.new(@groups, @index))
+      @take ||= @engine.aggregate_intake(@call, method(:add), charged: @groups.charged, seen: DistinctInputs.new(@groups, @index))
     end
 
     # What a new group holds, read before the first input is folded.
@@ -199,6 +244,13 @@ module JedNative
     def seen! = @groups.store(@index, [true])
     def binary? = @call.value.start_with?('jsonb')
     def strict? = @call.value.end_with?('_strict')
+
+    # What a JSON aggregate keeps of an input. A json one keeps no image of NULL.
+    def json_image(value, argument)
+      return if value.nil? && !binary?
+      image = @engine.json_image_value(value, argument.type, argument, binary: binary?)
+      JsonValue.new(image.value, binary: binary?, source: binary? ? nil : image.to_s)
+    end
   end
 
   class SpilledArray < SpilledRetained
@@ -254,19 +306,18 @@ module JedNative
       seen!
       return if strict? && value.nil?
       @engine.charge_checked
-      image = @engine.json_image_value(value, @call.args.first.type, @call.args.first, binary: binary?)
-      composite = value.is_a?(ArrayValue) || value.is_a?(CompositeValue)
-      @groups.retain(@index, [JsonValue.new(image.value, binary: true, source: binary? ? nil : image.to_s), composite])
+      @breaks ||= value.is_a?(ArrayValue) || value.is_a?(CompositeValue)
+      @groups.retain(@index, [json_image(value, @call.args.first)])
     end
 
     private
 
     def build(state)
       data, text = [], +''
-      retained(state) do |image, composite|
+      retained(state) do |(image)|
         # PostgreSQL starts a new line before an array or composite element.
-        text << (data.empty? ? '' : composite ? ", \n " : ', ') << image.to_s unless binary?
-        data << image.value
+        text << (data.empty? ? '' : @breaks && image ? ", \n " : ', ') << (image || 'null').to_s unless binary?
+        data << image&.value
       end
       JsonValue.new(data, binary: binary?, source: binary? ? nil : "[#{text}]")
     end
@@ -282,46 +333,61 @@ module JedNative
       key = @engine.json_key_text(key, @call.args[0].type)
       raise Error.new('22030', 'duplicate JSON object key') if @call.value.include?('_unique') && !@groups.unique?(@index, key)
       return if skipped
-      image = @engine.json_image_value(value, @call.args[1].type, @call.args[1], binary: binary?)
-      @groups.retain(@index, [key, JsonValue.new(image.value, binary: true, source: binary? ? nil : image.to_s)])
+      @groups.retain(@index, [key, json_image(value, @call.args[1])])
     end
 
     private
 
     def build(state)
+      return build_binary(state) if binary?
       data, pairs = {}, []
       retained(state) do |key, image|
-        data[key] = image.value
-        pairs << "#{JsonValue.escape(key)} : #{image}" unless binary?
+        data[key] = image&.value
+        pairs << "#{JsonValue.escape(key)} : #{image || 'null'}"
       end
-      JsonValue.new(data, binary: binary?, source: binary? ? nil : "{ #{pairs.join(', ')} }")
+      JsonValue.new(data, binary: false, source: "{ #{pairs.join(', ')} }")
+    end
+
+    # The members in the canonical order of their keys, the last of equal ones.
+    def build_binary(state)
+      sorter = ExternalSorter.new(@engine) { |left, right| (left.first(2) <=> right.first(2)) }
+      retained(state) { |key, image| sorter.push([key.bytesize, key, image]) }
+      data = {}
+      sorter.each { |_, key, image| data[key] = image.value }
+      JsonValue.new(data, binary: true)
+    ensure
+      sorter&.close
     end
   end
 
-  # An aggregate with its own ORDER BY folds once its inputs are sorted.
+  # An aggregate with its own ORDER BY folds once its inputs are sorted. An
+  # input is its sort keys, then its argument.
   class SpilledOrderedInputs < SpilledAggregate
     def start = []
-
-    def add((values, keys))
-      @groups.retain(@index, [@engine.sort_key_images(keys), values])
-    end
+    def add((values, keys)) = retain_sorted(keys, values)
 
     def finish(state)
-      sorted(state, orders) do |rows|
-        fold = @engine.aggregate_state(@call)
-        rows.each { |_, values| fold.add.call(values) }
-        fold.result.call
+      sorted(state) do |rows|
+        fold = SortedFold.new(@engine, @call)
+        rows.each { |row| fold.fold(@many ? row.last : [row.last]) }
+        fold.result
+      ensure
+        fold&.close
       end
     end
 
     private
 
-    def orders = @call.extra[:aggregate_order].map(&:last)
+    # Several arguments are one row value.
+    def retain_sorted(keys, values)
+      @many = values.length != 1
+      @groups.retain(@index, [*@engine.sort_key_images(keys), @many ? values : values.first])
+    end
 
-    def sorted(state, orders)
-      sorter = ExternalSorter.new(@engine, measure: ->((keys, values)) { LogicalMemory.row_bytes(keys + values) }) do |left, right|
-        @engine.compare_order_keys(left[0], right[0], orders)
-      end
+    def orders = @orders ||= @call.extra[:aggregate_order].map(&:last)
+
+    def sorted(state)
+      sorter = ExternalSorter.new(@engine) { |left, right| @engine.compare_order_keys(left, right, orders) }
       retained(state) { |row| sorter.push(row) }
       yield sorter
     ensure
@@ -329,30 +395,33 @@ module JedNative
     end
   end
 
-  # An ordered-set aggregate reads its sorted keys against the arguments its
+  # An ordered-set aggregate reads its sorted values against the arguments its
   # group evaluates once.
   class SpilledOrderedSet < SpilledOrderedInputs
     def take
       @take ||= host? ? super : @engine.within_group_intake(@call, method(:add_keys))
     end
 
-    def add((_, keys)) = add_keys(keys)
+    def add((_, keys)) = retain_sorted(keys, keys)
 
     def add_keys(keys)
-      return if !host? && !hypothetical? && keys.first.nil?
+      return @groups.retain(@index, @engine.sort_key_images(keys)) if hypothetical?
+      return if keys.first.nil?
       keys = [keys.first.to_f] if @call.value == 'percentile_cont' && !keys.first.is_a?(IntervalValue)
-      images = @engine.sort_key_images(keys)
-      @groups.retain(@index, [images, hypothetical? ? [] : keys])
+      @groups.retain(@index, keys)
     end
 
     def finish(state)
+      return super if host?
       return rank(state) if hypothetical?
-      sorted(state, orders) do |rows|
-        if host? then @engine.fold_transition_rows(@call, [], @call.extra[:host_aggregate], rows.lazy.map(&:last))
-        elsif @call.value == 'mode' then mode(rows)
-        else percentiles(rows)
-        end
+      sorter = ExternalSorter.new(@engine) { |left, right| @engine.order_compare(left.last, right.last, orders.first) }
+      retained(state) do |values|
+        image = @engine.sort_key_images(values)
+        sorter.push(image.first.equal?(values.first) ? values : values + image)
       end
+      @call.value == 'mode' ? mode(sorter) : percentiles(sorter)
+    ensure
+      sorter&.close
     end
 
     private
@@ -368,7 +437,7 @@ module JedNative
       direct = @engine.sort_key_images(wrapped)
       count = before = equal = 0
       distinct = SpillStateMap.new(@engine) if @call.value == 'dense_rank'
-      retained(state) do |keys, _|
+      retained(state) do |keys|
         count += 1
         comparison = @engine.compare_order_keys(keys, direct, orders)
         if comparison.zero? then equal += 1
@@ -387,17 +456,17 @@ module JedNative
     def mode(rows)
       winner = image = nil
       count = best = 0
-      rows.each do |(key), (value)|
-        count = image && Types.compare(image, key).zero? ? count + 1 : 1
-        image = key
-        winner, best = value, count if count > best
+      rows.each do |row|
+        count = image && Types.compare(image, row.last).zero? ? count + 1 : 1
+        image = row.last
+        winner, best = row.first, count if count > best
       end
       winner
     end
 
     def percentiles(rows)
       sorted = RowSpool.new(@engine)
-      rows.each { |_, values| sorted.push(values) }
+      rows.each { |row| sorted.push(row) }
       fraction = @engine.direct_arguments(@call, @call.args, []).first
       return if sorted.empty? || fraction.nil?
       return percentile(sorted, fraction) unless fraction.is_a?(Array)

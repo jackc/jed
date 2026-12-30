@@ -331,7 +331,7 @@ module JedNative
       counted = !labels && filter.nil? && !keep.nil? && keep.positive?
       columns = touched_ordinals(plan, 0)
       units = order_units(keep) * CostSchedule::ORDER_WORK
-      sorter = labels || heap_fits?(plan) ? StreamedSort.new(self, facts, labels ? nil : keep, output.code.ordering) : scratch(SpooledSort, plan, output.code.ordering)
+      sorter = labels || heap_fits?(plan) ? StreamedSort.new(self, facts, labels ? nil : keep, output.code.ordering) : spilling_sort(plan, output.code.ordering)
       primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|
         charge_primary_range(stored, range, counted ? [] : columns)
         each_primary_row(stored, range, false, path: 'scan/stream') do |row|
@@ -390,6 +390,45 @@ module JedNative
       keep <= work_mem / (HEAP_ROW + HEAP_VALUE * relation.width + decimals)
     end
 
+    # A sort that may move to scratch. One with a LIMIT starts in a heap of rows
+    # no wider than an equal share of the memory there is (spill.md §4.1).
+    def spilling_sort(plan, ordering)
+      keep = plan.physical.top_k
+      if keep
+        widest = work_mem / keep
+        widest = [widest, (@query_memory.limit - @query_memory.used) / (keep + 1)].min if @query_memory && widest.positive?
+      end
+      return scratch(SpooledSort, plan, ordering) if widest.nil? || widest < HEAP_ROW + HEAP_VALUE * plan.relations.first.width
+      scratch(HandoverSort, plan, ordering, widest)
+    end
+
+    # A heap that a sorter takes over from at the first wide row it would keep.
+    class HandoverSort
+      def initialize(engine, plan, ordering, widest)
+        @engine, @plan, @ordering, @widest = engine, plan, ordering, widest
+        @mask = plan.touched.first
+        @sort = StreamedSort.new(engine, engine.block_facts(plan), plan.physical.top_k, ordering)
+      end
+
+      def push(row, keys)
+        hand_over if @sort.is_a?(StreamedSort) && @engine.query_memory_row_bytes(row, nil, @mask) > @widest && @sort.keeps?(row, keys)
+        @sort.push(row, keys)
+      end
+
+      def rows = @sort.rows
+      def close = @sort.close
+
+      private
+
+      # Every row the heap let go had enough rows before it.
+      def hand_over
+        entries = @sort.entries
+        @sort.close
+        @sort = SpooledSort.new(@engine, @plan, @ordering)
+        entries.each { |row, keys, _| @sort.push(row, keys) }
+      end
+    end
+
     # A sort whose rows may move to scratch.
     class SpooledSort
       def initialize(engine, plan, ordering)
@@ -438,7 +477,11 @@ module JedNative
         end
       end
 
-      def rows = @entries.sort(&@compare).map(&:first)
+      # Whether the next row would enter the heap, where a tie loses.
+      def keeps?(row, keys) = @entries.length < @keep || @compare.call([row, keys, @arrival], @entries.first).negative?
+
+      def entries = @entries.sort(&@compare)
+      def rows = entries.map(&:first)
 
       # Collated keys are decorated while they sort; a LIMIT selects first.
       def labeled_rows(keep)

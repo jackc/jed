@@ -188,41 +188,31 @@ module JedNative
     def pipeline_groups(plan, pipeline)
       whole = plan.group_keys.empty?
       width = plan.input_width
-      owners = {} if @query_memory
-      groups, runs = {}, {}
-      open = lambda do |key|
-        open_fold_entry(key, owners) if owners
-        charge_state_entry unless whole
-        groups[key] = []
-        runs[key] = with_fold_owner(owners && owners[key]) { plan.aggregates.map { |call| aggregate_run(call, groups[key]) } }
-      end
-      open.call([]) if whole
-      each_pipeline_row(pipeline) do |row|
-        @plan_run.profile&.at(:aggregate)
-        guard
-        key = []
-        unless whole
+      groups = lane_groups(plan, charged: true)
+      with_fold_owner(nil) do
+        each_pipeline_row(pipeline) do |row|
+          @plan_run.profile&.at(:aggregate)
+          guard
+          next groups.fold([], row) if whole
           key = plan.group_keys.map { |slot| slot < width ? row[slot] : evaluate(plan.group_expressions[slot - width], row) }
           charge_hash_keys(key)
-          key = grouping_key(key)
+          groups.fold(key, row)
         end
-        takes = runs[key] || open.call(key)
-        with_fold_owner(owners && owners[key]) { takes.each { |run| run.take.call(row) } }
       end
       profile_pipeline(pipeline) if @plan_run.profile
       if @paths
         trace_pipeline(pipeline)
         @paths.aggregate(plan, pipeline.stages.last.passed)
       end
-      folded_groups(plan, groups, runs, owners)
+      finish_lane_groups(plan, groups)
     end
 
     # The grouped rows of a finished fold, whose groups stay reserved until the
     # last is reduced.
-    def folded_groups(plan, groups, runs, owners)
+    def folded_groups(plan, runs, owners)
       output = RowBuffer.new(self)
       folded = []
-      finish_plan_groups(plan, plan.group_keys, groups, runs, owners, output, held: folded)
+      finish_plan_groups(plan, plan.group_keys, runs.transform_values { [] }, runs, owners, output, held: folded)
       release_folded(folded, output)
       output
     end
