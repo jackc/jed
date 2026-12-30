@@ -15,7 +15,7 @@ module JedNative
           ctes[cte[:name]] = seed + additions.map { |column| column.merge(star_hidden: true) }
           recursive = view_query_columns(body[:right], ctes, outer)
           seed.zip(recursive).each_with_index do |(left, right), index|
-            if right && (left[:type] != recursive_column_type(body[:left], body[:right], index, left[:type], right[:type]) || left[:type_mod] != right[:type_mod])
+            if right && (left[:type] != recursive_column_type(body[:left], body[:right], index, left[:type], right[:type]) || left[:type_mod] && left[:type_mod] != right[:type_mod])
               raise recursive_type_error(body, index)
             end
           rescue Error => error
@@ -224,6 +224,8 @@ module JedNative
         if %w[coalesce greatest least].include?(expression[:name])
           common_query_modifier(args.map { |value| query_expression_modifier(value, scope, ctes, analyzer) })
         elsif expression[:name] == 'nullif'
+          # Beside a float the first argument becomes one, which has no modifier.
+          return nil unless [expression, args.first].map { |value| analyzer.send(:expression, value, scope) }.uniq.length == 1
           query_expression_modifier(args.first, scope, ctes, analyzer)
         end
       end

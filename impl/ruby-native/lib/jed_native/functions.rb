@@ -88,7 +88,8 @@ module JedNative
       return first.end_with?('[]') ? first : first + '[]' if name == 'array_agg'
       return first.sub(/\[\]\z/, '') if name == 'unnest'
       return 'decimal' if %w[factorial].include?(name)
-      return first.start_with?('f') ? first : 'decimal' if %w[avg variance var_pop var_samp stddev stddev_pop stddev_samp].include?(name)
+      return first.start_with?('f') ? first : 'decimal' if name == 'avg'
+      return first.start_with?('f') ? 'f64' : 'decimal' if %w[variance var_pop var_samp stddev stddev_pop stddev_samp].include?(name)
       return first == 'i64' ? 'decimal' : first.start_with?('i') ? 'i64' : first if name == 'sum'
       return 'jsonb' if name.start_with?('jsonb_') && !name.end_with?('_text')
       return 'json' if name.start_with?('json_') || %w[to_json array_to_json row_to_json].include?(name)

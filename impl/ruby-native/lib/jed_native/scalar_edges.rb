@@ -127,6 +127,7 @@ module JedNative
         common(*types, comparison: true)
         type = known?(types[0]) ? types[0] : types[1]
         type = 'decimal' if Types::INTEGER_BITS.key?(type) && types[1] == 'decimal'
+        type = 'f64' if (Types::INTEGER_BITS.key?(type) || type == 'decimal') && %w[f32 f64].include?(types[1])
         return known?(type) ? type : 'text'
       end
       result = super

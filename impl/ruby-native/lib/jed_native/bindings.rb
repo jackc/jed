@@ -578,6 +578,9 @@ module JedNative
       when :json_constructor
         expression(node[:expr], scope, 'text')
         'json'
+      when :is_json
+        expression(node[:expr], scope, 'text')
+        'boolean'
       when :case
         operand = expression(node[:operand], scope) if node[:operand]
         values = node[:branches].map do |condition, value|
@@ -609,7 +612,7 @@ module JedNative
         # outer cast may convert that array, and multidimensional constructors
         # keep the same SQL element type rather than adding a type dimension.
         element = !@count.zero? && wanted&.end_with?('[]') ? wanted[0...-2] : nil
-        unify(args, scope, element).sub(/\[\]\z/, '') + '[]'
+        text_elements(unify(args, scope, element).sub(/\[\]\z/, '') + '[]')
       when :row
         (node[:args] || node[:elements] || node[:values] || []).each { |arg| expression(arg, scope) }
         'record'
@@ -618,7 +621,7 @@ module JedNative
         (@subquery_outputs ||= {}.compare_by_identity)[node[:query]] = columns
         return 'boolean' if node[:kind] == :exists
         type = columns.first&.dig(:type) || UNKNOWN
-        node[:kind] == :array_query && !type.end_with?('[]') ? type + '[]' : type
+        node[:kind] == :array_query && !type.end_with?('[]') ? text_elements(type + '[]') : type
       when :rollup, :cube, :grouping_sets
         node[:sets].flatten(1).each { |item| expression(item, scope) }
         UNKNOWN
@@ -660,6 +663,10 @@ module JedNative
         lt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && rt == 'time'
         lt = 'jsonb' if %w[? ?| ?& #-].include?(op)
       end
+      if %w[+ -].include?(op)
+        lt = UNKNOWN if Types.untyped_string?(left) && %w[date interval].include?(rt)
+        rt = UNKNOWN if Types.untyped_string?(right) && %w[date interval].include?(lt)
+      end
       if Types.untyped_string?(right)
         rt = lt if lt.end_with?('[]') || Types::RANGES.key?(lt)
         rt = op == '+' ? 'interval' : lt if %w[+ -].include?(op) && %w[timestamp timestamptz].include?(lt)
@@ -677,6 +684,10 @@ module JedNative
         return 'boolean'
       end
       if op == '||'
+        # Two arrays, or an array and an element, meet at the common element type.
+        if [lt, rt].any? { |type| type.end_with?('[]') } && lt != rt && [[left, lt], [right, rt]].all? { |arg, type| known?(type) && type != 'null' && !Types.untyped_string?(arg) && arg[:kind] != :param }
+          return @engine.binary_type(op, lt, rt)
+        end
         anchor = [lt, rt].find { |type| type.end_with?('[]') }
         anchor ||= %w[jsonb bytea].find do |wanted_type|
           [lt, rt].include?(wanted_type) && [[left, lt], [right, rt]].all? { |arg, type| [wanted_type, UNKNOWN].include?(type) || arg[:kind] == :literal && arg[:untyped] }
@@ -813,6 +824,7 @@ module JedNative
         return unify(args, scope, wanted, untyped: 'text')
       end
       return ScalarEdges.modulo(node) { |operation| expression(operation, scope, wanted) } if name == 'mod' && args.length == 2 && !node[:arg_names]
+      return json_path_function(node, name, args, scope) if node[:arg_names]&.any? && JsonPathFunctions.function?(name)
       window_parameters(name, args, scope) if node[:over] && Functions::WINDOWS.include?(name)
       types = args.map { |arg| expression(arg, scope) }
       args.each_with_index { |arg, index| types[index] = UNKNOWN if typed_later?(arg) }
@@ -877,8 +889,22 @@ module JedNative
       expression(node[:filter], scope, 'boolean') if node[:filter]
       window_expressions(node[:over], scope) if node[:over].is_a?(Hash)
       (node[:order_by] || []).each { |order| expression(order[:expr], scope) }
-      Functions.return_type(name, types)
+      types[0] = 'bytea' if name == 'string_agg' && types[1] == 'bytea' && (!known?(types[0]) || Types.untyped_string?(args[0]))
+      text_elements(Functions.return_type(name, types))
     end
+
+    # The JSON path functions take named arguments, in any order.
+    def json_path_function(node, name, args, scope)
+      slots = DEDICATED_ARGUMENTS.fetch(name)
+      args.each_with_index do |arg, index|
+        given = node[:arg_names][index]
+        expression(arg, scope, slots[given ? %w[target path vars silent].index(given) || 0 : index])
+      end
+      JsonPathFunctions.result_type(name)
+    end
+
+    # Elements that nothing types are text, once no parameter can still type them.
+    def text_elements(type) = type == 'unknown[]' && (@final || @count.zero?) ? 'text[]' : type
 
     # A bare $N is an i32 as a bucket count, a position or an offset, and takes
     # the value's type as the default of lag and lead (window.md §4).
