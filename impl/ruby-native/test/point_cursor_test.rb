@@ -269,7 +269,35 @@ module NativePointCursorTests
     end
   end
 
+  # A literal key resolves its columns without the metadata that a parameter needs: both reads must
+  # describe and cost the same, and a statement that does not resolve reports the same error.
+  def literal_keys(database)
+    session = database.session
+    session.execute('CREATE DOMAIN short AS varchar(8)')
+    session.execute('CREATE TABLE literal_keys (id i64 PRIMARY KEY, name varchar(12), amount numeric(8,2), day date, tag short, list i32[])')
+    session.execute("INSERT INTO literal_keys VALUES (1, 'one', 1.50, '2024-01-01', 'x', '{1,2}'), (2, NULL, NULL, NULL, NULL, NULL)")
+    ['*', 'k.*', 'id', 'name AS label, amount, day', 'tag, list, id AS id, id', 'k.name, k.id AS "Odd Name"'].each do |columns|
+      [1, 2, 3].each do |key|
+        reads = [session.query("SELECT #{columns} FROM literal_keys k WHERE id = #{key}"),
+                 session.query("SELECT #{columns} FROM literal_keys k WHERE id = $1", key)]
+        reads.map! { |cursor| [cursor.column_names, cursor.column_types, cursor.to_a.map(&:to_a), cursor.cost] }
+        assert(reads.first == reads.last, "#{columns} for #{key}: #{reads.inspect}")
+      end
+    end
+    { 'missing' => '42703', 'other.*' => '42P01', 'id, other.id' => '42P01' }.each do |columns, code|
+      ['1', '$1'].each { |key| error(code) { session.query("SELECT #{columns} FROM literal_keys k WHERE id = #{key}", *([1] if key == '$1')).to_a } }
+    end
+    error('42703') { session.query('SELECT id FROM literal_keys WHERE missing = 1').to_a }
+    # The definition may change between two reads of one text.
+    text = 'SELECT * FROM literal_keys WHERE id = 1'
+    assert(session.query(text).column_names.length == 6, 'the star lost a column')
+    session.execute('ALTER TABLE literal_keys ADD COLUMN extra text')
+    assert(session.query(text).column_names.last == 'extra', 'a literal read kept the columns of an older definition')
+    session.close
+  end
+
   def run
+    JedNative.memory { |database| literal_keys(database) }
     JedNative.memory { |database| check(database) }
     Dir.mktmpdir('jed-ruby-point-cursor') do |directory|
       JedNative.create(File.join(directory, 'db'), page_size: 512, locking: :exclusive) do |database|

@@ -29,7 +29,7 @@ module JedNative
       plan = PointCursorPlan.new(table: stored, schema_types: @types, environment: @environment,
                                  timezone: timezone, collation: default_collation)
       if point_cursor_syntax?(statement)
-        ast, binding, metadata = cursor_metadata(statement)
+        ast, binding, metadata = point_cursor_binding(statement)
         # Only the integer predicate can bind parameters in this shape. The
         # nil placeholders allow resolution without reading or coercing a host
         # value; actual bindings are validated below before cursor admission.
@@ -38,16 +38,22 @@ module JedNative
           @params, @native_binding_types = Array.new(binding.count), binding.types
           source = ast[:from].first
           scope = table_columns(stored, source[:alias] || source[:name])
-          expressions = expand_stars(ast[:columns], scope).map { |item| compile(item[:expr], scope) }
+          items = expand_stars(ast[:columns], scope)
+          expressions = items.map { |item| compile(item[:expr], scope) }
           point = point_read(stored, compile_filter(ast[:where], scope))
+        rescue Error
+          # The metadata names the error that a statement reports first.
+          cursor_metadata(statement) unless metadata
+          raise
         ensure
           @params, @native_binding_types = previous_params, previous_types
         end
         if point && binding.types.all? { |type| Types::INTEGER_BITS.key?(type) } &&
            expressions.all? { |expression| expression.kind == :column }
           plan.binding, plan.point, plan.scan_columns = binding, point, scan_column_inventory(ast)
-          plan.names = metadata.map { |column| column[:name].dup.freeze }.freeze
-          plan.types = metadata.map { |column| column[:type].dup.freeze }.freeze
+          names = metadata ? metadata.map { |column| column[:name] } : items.map { |item| item[:alias] || item[:expr][:name] }
+          plan.names = names.map { |name| name.dup.freeze }.freeze
+          plan.types = (metadata ? metadata.map { |column| column[:type] } : expressions.map(&:type)).map { |type| type.dup.freeze }.freeze
           plan.ordinals = expressions.map(&:value).freeze
           plan.labels = expressions.map { |expression| expression.instance_variable_get(:@native_collation) }.freeze
         end
@@ -58,6 +64,16 @@ module JedNative
     end
 
     private
+
+    # The statement, its parameters and its output columns. Without parameters the columns are left to
+    # the compiled expressions, which here are the columns themselves.
+    def point_cursor_binding(statement)
+      ast = bind_relation_fields(route_domains(statement))
+      binding = ParameterBindings.new(self, ast)
+      return cursor_metadata(statement) unless binding.count.zero?
+      binding.resolve
+      [ast, binding, nil]
+    end
 
     def point_cursor_syntax?(statement)
       return false unless statement[:from].length == 1 && single_table_syntax?(statement)
