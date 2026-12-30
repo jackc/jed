@@ -363,8 +363,7 @@ module JedNative
       tables.each do |table|
         table.mode = if table.recursive || table.modifying then :materialize
                      elsif table.expanded then :inline
-                     elsif !table.hint.nil? then table.hint ? :materialize : :inline
-                     else table.references >= 2 ? :materialize : :inline
+                     else table.buffered? ? :materialize : :inline
                      end
         table.at_reference = false if table.mode == :materialize
       end
@@ -867,7 +866,7 @@ module JedNative
       return true if reads_outer?(body)
 
       common_tables_read(body).any? do |table|
-        table.hint != true && table.binding && reads_outer?(table.plan, [table.binding.outer.length - levels, 0].max)
+        !table.buffered? && table.binding && reads_outer?(table.plan, [table.binding.outer.length - levels, 0].max)
       end
     end
 

@@ -122,7 +122,11 @@ module JedNative
     # reference (`expanded`); `recursive` is the plan of its recursive term and
     # `recursion` what the term's rows go through (CTEs#resolve_recursive_cte).
     CommonTable = Struct.new(:name, :query, :columns, :binding, :plan, :mode, :recursive, :recursion, :modifying, :at_reference,
-                             :expanded, :hint, :references, :rows, keyword_init: true)
+                             :expanded, :hint, :references, :rows, keyword_init: true) do
+      # Whether its references read one buffer: as its hint says, else when it
+      # has several.
+      def buffered? = hint.nil? ? references >= 2 : hint
+    end
 
     WithPlan = Struct.new(:statement, :tables, :body, keyword_init: true) do
       def output_types = body.output_types
