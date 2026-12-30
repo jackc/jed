@@ -55,14 +55,33 @@ module JedNative
       case name
       when 'generate_series'
         types = arguments.each_with_index.map { |argument, index| argument.type unless SeriesForms.deferred?(call[:args][index]) }
-        numeric_series_type(arguments.map(&:type)) unless SeriesForms.temporal_slots(types)
+        slots = SeriesForms.temporal_slots(types)
+        return read_set_literals(call, arguments, slots) if slots
+        numeric_series_type(arguments.map(&:type))
       when 'regexp_matches', 'regexp_split_to_table' then return regex_source_call(call).args
       when 'jsonb_path_query', 'jsonb_path_query_tz' then jsonpath_source_call(call)
-      when *JsonRelations::JSON_RELATIONS then check_json_relation(name, arguments)
+      when *JsonRelations::JSON_RELATIONS
+        check_json_relation(name, arguments)
+        document = name.start_with?('jsonb_') ? 'jsonb' : 'json'
+        return read_set_literals(call, arguments, [*(arguments.first.type if arguments.length == 2), document])
       when 'unnest' then nil
       else compile(call, []) if FunctionCatalog::SET_RETURNING.include?(name)
       end
       arguments
+    rescue Error => error
+      error.position ||= SourcePosition.of(call) if error.sqlstate == '42883'
+      raise
+    end
+
+    # A bare string argument is read as its slot's type, so a malformed one fails over no rows too.
+    def read_set_literals(call, arguments, types)
+      arguments.each_with_index.map do |argument, index|
+        next argument unless argument.kind == :literal && Types.untyped_string?(argument.extra)
+        value = cast_value(argument.value, types[index])
+        Expression.new(kind: :literal, type: types[index], value: value)
+      rescue Error => error
+        raise place_value_error(error, call[:args][index])
+      end
     end
 
     def source_relation(source)

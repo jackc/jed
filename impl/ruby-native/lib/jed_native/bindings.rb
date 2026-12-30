@@ -706,9 +706,17 @@ module JedNative
         rt = expression(right, scope, wanted || 'i64')
       end
       return 'boolean' if COMPARISONS.include?(op)
+      if %w[-> ->> #> #>>].include?(op) && known?(lt) && lt != 'null' && !%w[json jsonb].include?(lt) && !Types.untyped_string?(left)
+        raise Error.new('42883', "operator does not exist: #{lt} #{op} #{rt}")
+      end
       return 'text' if %w[->> #>>].include?(op)
       return lt if %w[-> #> #-].include?(op)
-      @engine.respond_to?(:binary_type) ? @engine.binary_type(op, lt, rt) : common(lt, rt)
+      begin
+        @engine.binary_type(op, lt, rt)
+      rescue Error => error
+        raise unless error.sqlstate == '42804'
+        raise Error.new('42883', "operator does not exist: #{lt} #{op} #{rt}")
+      end
     end
 
     # Values that are all NULL are text, as PostgreSQL's select_common_type decides.
