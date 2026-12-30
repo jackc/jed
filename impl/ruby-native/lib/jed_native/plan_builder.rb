@@ -533,7 +533,7 @@ module JedNative
       query_columns(statement) if statement[:group_by] && @engine.send(:labeled_collations?)
       # A call no aggregate matches is reported before the columns it reads.
       frame[:aliases].each { |item| compile(item[:expr], scope) if within_group?(item[:expr]) }
-      @engine.send(:validate_aggregate_scope, statement, scope, plan.aggregate)
+      hold_to_groups(plan, statement, scope)
       plan.group_keys, plan.group_expressions, plan.group_sets = [], [], []
       plan.aggregates, plan.groupings = [], []
       frame[:keys] = []
@@ -564,6 +564,21 @@ module JedNative
       own = @engine.send(:expand_grouping_sets, explicit).flatten(1).map { |node| compile(node, scope) }
       ensure_comparable(own)
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| compile(node, scope) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }.length
+    end
+
+    # Expressions resolve in the order they are written, the keys first, so an
+    # error in one is reported before a grouping rule that a later one breaks.
+    def hold_to_groups(plan, statement, scope)
+      passed = []
+      @engine.send(:validate_aggregate_scope, statement, scope, plan.aggregate) { |node, key| passed << [node, key] }
+    rescue Error => error
+      if error.sqlstate == '42803'
+        passed.each do |node, key|
+          expression = compile(node, scope)
+          ensure_comparable([expression]) if key
+        end
+      end
+      raise
     end
 
     def within_group?(node)

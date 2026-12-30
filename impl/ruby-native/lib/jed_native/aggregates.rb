@@ -93,9 +93,26 @@ module JedNative
       item[:name] == key[:name] && distinct_key_match?(item[:expr], key[:expr], columns)
     end
 
+    # Raises for an aggregate call where none may stand. A call around it that no
+    # function matches is reported first.
+    def refuse_aggregate(value, columns, message)
+      return unless local_aggregate?(value)
+      pending = [value]
+      while (node = pending.shift)
+        next pending.unshift(*node) if node.is_a?(Array)
+        next if !node.is_a?(Hash) || %i[subquery exists array_query].include?(node[:kind])
+        break if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
+        compile(node, columns) if node[:kind] == :call && !known_function_name?(node[:name])
+        pending.unshift(*node.values)
+      end
+      raise Error.new('42803', message)
+    end
+
+    # Holds a query to the grouping rules, and yields each key, each output and
+    # HAVING once it has passed them.
     def validate_aggregate_scope(statement, columns, grouped)
       [statement[:where], *(statement[:joins] || []).map { |join| join[:on] }].each do |value|
-        raise Error.new('42803', 'aggregates are not allowed in this clause') if local_aggregate?(value)
+        refuse_aggregate(value, columns, 'aggregates are not allowed in this clause')
       end
       projections = expand_stars(statement[:columns] || [], columns)
       aliases = projections.to_h { |item| [item[:alias] || expression_name(item[:expr]), item[:expr]] }
@@ -115,7 +132,10 @@ module JedNative
       end
       nodes = resolve_group_nodes(statement, columns)
       keys = expand_grouping_sets(nodes).flatten(1).uniq
-      keys.each { |key| raise Error.new('42803', 'GROUP BY cannot contain aggregate functions') if local_aggregate?(key) }
+      keys.each do |key|
+        refuse_aggregate(key, columns, 'GROUP BY cannot contain aggregate functions')
+        yield key, true unless key[:implied]
+      end
       allowed = keys.filter_map do |key|
         compile(key, columns).value if key[:kind] == :column
       end
@@ -156,11 +176,14 @@ module JedNative
             slots = expression.kind == :row ? expression.args.map(&:value) : [expression.value]
             raise Error.new('42803', "column #{value[:name]} must appear in GROUP BY") unless slots.all? { |slot| allowed.include?(slot) }
           end
+          compile(value, columns) if value[:kind] == :call && !known_function_name?(value[:name])
           value.each { |key, child| validator.call(child) unless %i[query with].include?(key) }
         end
       end
-      validator.call(projections)
-      validator.call(statement[:having])
+      [*projections.map { |item| item[:expr] }, statement[:having]].compact.each do |node|
+        validator.call(node)
+        yield node, false
+      end
       validator.call(statement[:windows])
       (statement[:order_by] || []).each do |order|
         key = order[:expr]
