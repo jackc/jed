@@ -17,8 +17,9 @@ module JedNative
     BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, :deferrable, keyword_init: true)
 
     # A statement's plans, good while everything they were resolved against is
-    # unchanged. Each serves the parameters its planner would read alike.
-    CachedPlans = Struct.new(:types, :context, :tables, :views, :names, :outer, :plans)
+    # unchanged. Each serves the parameters its planner would read alike. `programs`
+    # is where they find the column programs of the last one (plan_columns.rb).
+    CachedPlans = Struct.new(:types, :context, :tables, :views, :names, :outer, :plans, :programs)
     # `renderings` are its EXPLAIN lines, each with the planner that estimated
     # them: an estimate can read more of a parameter than the choice did.
     CustomPlan = Struct.new(:planner, :plan, :renderings)
@@ -157,7 +158,7 @@ module JedNative
              same_objects?(cached.tables, @tables) && same_objects?(cached.views, @views) && same_objects?(cached.names, @ctes) &&
              same_scopes?(cached.outer)
         @native_execution_plans.shift if @native_execution_plans.length >= PLAN_CACHE_ENTRIES
-        cached = @native_execution_plans[statement] = CachedPlans.new(types, context, @tables.dup, @views.dup, @ctes.dup, @outer.map(&:first), [])
+        cached = @native_execution_plans[statement] = CachedPlans.new(types, context, @tables.dup, @views.dup, @ctes.dup, @outer.map(&:first), [], [])
       end
       known = cached.plans.find { |custom| custom.planner.same_reads?(@params) }
       return known if known
@@ -165,6 +166,7 @@ module JedNative
       query_metadata(statement) if labeled_collations?
       planner = QueryPlanner.new(self, @params)
       plan = planner.plan(statement)
+      plan.programs = cached.programs if plan.is_a?(QueryPlan::SelectPlan)
       cached.plans.shift if cached.plans.length >= CUSTOM_PLANS
       CustomPlan.new(planner, plan, []).tap { |custom| cached.plans << custom }
     end
@@ -768,6 +770,21 @@ module JedNative
       return @spool << values if @spool
       @engine.query_memory_add_row(@owner, values, @columns) if @owner
       @rows << values
+    end
+
+    # Hands over projected rows whose price is settled with the block, and empties `rows` for the next.
+    def pass_on(rows)
+      return if rows.empty?
+      @rows.is_a?(CursorOutput) ? @rows.append(rows) : @rows.concat(rows)
+      rows.clear
+    end
+
+    # Pays for each of the rows, already projected, as it leaves.
+    def pass_all(rows)
+      return rows.each { |values| pass(values) } if @spool || @owner
+      return @rows.append(rows, priced: true) if @rows.is_a?(CursorOutput)
+      @engine.charge_checked(rows.length) unless rows.empty?
+      @rows.concat(rows)
     end
 
     def reserve(values)

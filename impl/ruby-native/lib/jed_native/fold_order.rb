@@ -157,6 +157,18 @@ module JedNative
 
       def length = @runs.length
 
+      # Takes over a group from its aggregates' packed values.
+      def adopt(key, packed)
+        @engine.open_fold_entry(key, @owners) if @owners
+        @runs[key] = @engine.with_fold_owner(@owners && @owners[key]) do
+          @aggregates.each_with_index.map do |aggregate, index|
+            state = @engine.aggregate_state(aggregate)
+            state.load.call(packed[index])
+            AggregateRun.new(@engine.aggregate_intake(aggregate, state.add, charged: @charged), state.result)
+          end
+        end
+      end
+
       def fold(key, row)
         key = @engine.grouping_key(key)
         runs = @runs[key] || open(key)
@@ -192,10 +204,12 @@ module JedNative
     # its folds owe by the row is settled at the end, and tested before every 256th
     # row: a reached ceiling ends the statement there, and a refused reservation
     # leaves only what was charged live. Answers how many rows it read and folded.
-    def fold_lane(rows, test, keys, groups, width:, scan_units:)
+    # `resumed` is a fold whose first rows the column lane took.
+    def fold_lane(rows, test, keys, groups, width:, scan_units:, resumed: nil)
       profile = @plan_run&.profile
       profile&.at(:aggregate)
       visited = folded = live = 0
+      visited, folded, live = resumed.visited, resumed.folded, resumed.folding if resumed
       failure = nil
       rows.each do |row|
         if (visited % CHECKPOINT_ROWS).zero?

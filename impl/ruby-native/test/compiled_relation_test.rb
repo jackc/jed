@@ -414,6 +414,7 @@ module NativeCompiledRelationTests
     JedNative.memory do |database|
       setup(database)
       current = session(database)
+      current.engine.instance_variable_set(:@native_columns_disabled, true)
       first = nil
       80.times do |index|
         statement = current.prepare("SELECT count(*) FROM relation_t GROUP BY v + #{index}")

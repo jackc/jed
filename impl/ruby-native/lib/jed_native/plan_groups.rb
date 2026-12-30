@@ -177,6 +177,7 @@ module JedNative
     end
 
     def folded_columns(plan)
+      rows = column_groups(plan) and return rows
       whole = plan.group_keys.empty?
       filter = plan.residual_filter
       return streamed_groups(plan, filter) if cost_limited?
@@ -208,12 +209,12 @@ module JedNative
       ->(row, _) { plan.group_keys.map { |slot| slot < width ? row[slot] : evaluate(plan.group_expressions[slot - width], row) } }
     end
 
-    # Each row is folded before the next is read.
-    def streamed_groups(plan, filter)
-      rows, units = lane_rows(plan)
-      groups = lane_groups(plan, charged: false)
+    # Each row is folded before the next is read. `resumed` is a fold the column lane began.
+    def streamed_groups(plan, filter, resumed = nil)
+      rows, units = resumed ? [resumed.rows, resumed.units] : lane_rows(plan)
+      groups = resumed ? resumed.groups : lane_groups(plan, charged: false)
       read, folded = with_fold_owner(nil) do
-        fold_lane(rows, filter && row_test(filter), lane_keys(plan), groups, width: plan.aggregates.length, scan_units: units)
+        fold_lane(rows, filter && row_test(filter), lane_keys(plan), groups, width: plan.aggregates.length, scan_units: units, resumed: resumed)
       end
       charge_state_entry(groups.length) unless plan.group_keys.empty?
       if @paths

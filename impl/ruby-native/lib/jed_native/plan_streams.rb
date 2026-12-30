@@ -184,6 +184,8 @@ module JedNative
     end
 
     def project_columns(plan, output)
+      projected = column_projection(plan, output)
+      return projected unless projected == :declined
       return project_checked_columns(plan, output) if cost_limited?
       if output.code.pipeline
         rows = []
@@ -236,9 +238,11 @@ module JedNative
     end
 
     # The rows of a scan, as many at a time as run between two checkpoints. Answers how many it read.
-    def each_unsettled_slice(plan, &block)
+    # `begun` is a pass of the column lane, whose rows so far are not settled.
+    def each_unsettled_slice(plan, begun = nil, &block)
       stored, columns = plan.relations.first.stored, touched_ordinals(plan, 0)
       units = read = owed = 0
+      units, read, owed = begun.units, begun.visited, begun.visited if begun
       slice = []
       take = lambda do
         guard
@@ -248,11 +252,17 @@ module JedNative
         owed += slice.length + primary_scan_units(stored, slice, columns).sum
         slice = []
       end
-      primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|
-        units += primary_range_units(stored, range, columns)
-        each_primary_row(stored, range, false) do |row|
-          slice << row
-          take.call if slice.length == FoldOrder::CHECKPOINT_ROWS
+      add = lambda do |row|
+        slice << row
+        take.call if slice.length == FoldOrder::CHECKPOINT_ROWS
+      end
+      if begun
+        trace_scan(plan, begun)
+        begun.source.rows(begun.visited).each(&add)
+      else
+        primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|
+          units += primary_range_units(stored, range, columns)
+          each_primary_row(stored, range, false, &add)
         end
       end
       take.call unless slice.empty?

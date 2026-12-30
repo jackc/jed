@@ -14,6 +14,23 @@ module JedNative
       @engine.cursor_yield(row, @columns)
       self
     end
+    # Takes rows that are already projected. Each is paid for as it is delivered when `priced`, and stops
+    # before the row a ceiling refuses.
+    def append(rows, priced: false)
+      index = 0
+      while index < rows.length
+        taken = [rows.length - index, BATCH].min
+        if priced
+          taken = [taken, @engine.cost_headroom - 1].min
+          next @engine.charge_checked if taken < 1
+        end
+        @count += taken
+        @engine.cursor_yield_all(rows[index, taken], @columns, priced)
+        index += taken
+      end
+    end
+    BATCH = 256
+
     def length = @count
     alias size length
     def empty? = @count.zero?
@@ -116,6 +133,10 @@ module JedNative
     def cursor_yield(row, columns)
       @native_cursor_emitted = true
       @native_cursor.accept_row(row, columns)
+    end
+    def cursor_yield_all(rows, columns, priced)
+      @native_cursor_emitted = true
+      @native_cursor.accept_rows(rows, columns, priced)
     end
     def cursor_buffered_result(relation)
       rows = relation.rows
@@ -249,14 +270,46 @@ module JedNative
         @collection_owner ||= @engine.query_memory_owner
         @engine.query_memory_add_row(@collection_owner, row, columns)
       end
-      unless @row_names
-        @row_names = columns.map { |column| column[:name].dup.freeze }.freeze
-        @columns = @row_names.map(&:dup)
-        @column_types = columns.map { |column| Types.result_name(column[:type]) }
-      end
-      delivered = Row.new(row.map { |value| HostValues.copy(value) }, @row_names)
+      describe(columns) unless @row_names
+      delivered = detach(row)
       @captured_plan ? @captured_plan.profile.suspend { Fiber.yield(delivered) } : Fiber.yield(delivered)
     end
+
+    # Rows that are ready together wait here while the host takes them one by one, so the executor is not
+    # resumed for each. `priced` rows are paid for as they are taken.
+    ReadyRows = Struct.new(:rows, :priced, :position)
+
+    def accept_rows(rows, columns, priced)
+      if @captured_plan || @collecting && @engine.instance_variable_get(:@query_memory)
+        return rows.each do |row|
+          @engine.debit(1) if priced
+          accept_row(row, columns)
+        end
+      end
+      describe(columns) unless @row_names
+      Fiber.yield(ReadyRows.new(rows, priced, 0))
+    end
+
+    def describe(columns)
+      @row_names = columns.map { |column| column[:name].dup.freeze }.freeze
+      @columns = @row_names.map(&:dup)
+      @column_types = columns.map { |column| Types.result_name(column[:type]) }
+    end
+
+    # The host's own copy of a row.
+    def detach(row)
+      Row.new(row.map { |value| value.is_a?(Integer) ? value : HostValues.copy(value) }, @row_names)
+    end
+
+    def take_ready
+      ready = @ready
+      row = ready.rows[ready.position]
+      ready.position += 1
+      @ready = nil if ready.position == ready.rows.length
+      @engine.debit(1) if ready.priced
+      detach(row)
+    end
+    private :describe, :detach, :take_ready
     def next
       row = deliver
       raise StopIteration unless row
@@ -266,8 +319,12 @@ module JedNative
     # method needs an exception (and its backtrace) to report exhaustion.
     def pull
       return nil if @closed
+      return take_ready if @ready
       @started = true
-      @fiber.resume
+      row = @fiber.resume
+      return row unless row.is_a?(ReadyRows)
+      @ready = row
+      take_ready
     rescue Exception
       finish unless @fiber&.alive?
       raise
@@ -314,7 +371,7 @@ module JedNative
       if @closed
         # Collected rows and their metadata belong to the caller. Keeping that
         # result must not retain a closed cursor's old catalog/pager generation.
-        @engine = @fiber = @session = @database = nil
+        @engine = @fiber = @session = @database = @ready = nil
       end
     end
   end

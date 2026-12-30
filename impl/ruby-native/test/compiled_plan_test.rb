@@ -360,6 +360,7 @@ module NativeCompiledPlanTests
       end
     end
     current = session(database)
+    current.engine.instance_variable_set(:@native_columns_disabled, true)
     sql = 'SELECT sum(v + $1) FROM compiled_t'
     statement = current.prepare(sql)
     3.times { current.query_prepared(statement, 1).rows }

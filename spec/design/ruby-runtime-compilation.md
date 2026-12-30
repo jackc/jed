@@ -223,6 +223,59 @@ before grouping, aggregate reduction, or HAVING. These loops do not move
 profiling checkpoints or compile grouped projections/HAVING, where grouping-set
 substitutions can replace a whole expression with NULL.
 
+## Column programs
+
+A filter with a projection, a whole-table fold or a grouped fold over one base table runs in a sixth
+tier over typed columns, ahead of the row tiers above. It serves both stores, with and without a cost
+ceiling, a query-memory limit or work_mem.
+
+**Typed columns** (`column_batch.rb`). A batch is one leaf of a paged table or one run of a
+resident one. `column(ordinal)` answers a `BatchColumn`, or nil where the type has no typed form:
+
+| form | types | values |
+|---|---|---|
+| `:integer` | i16, i32, i64, date, time, timestamp, timestamptz | the storage integer |
+| `:decimal` | numeric(p, s) with p at most 38 | the coefficient at scale s |
+| `:boolean`, `:float`, `:text` | boolean, f64 and f32, text | the value |
+
+`dense` says that no value is NULL and none is left in storage. A large text value stays a
+`StoredReference` until something reads it. A dictionary region also answers its `codes` and `entries`,
+and `widest` bounds the bytes of a text value. A leaf decodes a column in bulk and checks it once. The
+page cache holds the result with the leaf, under a byte limit of its own equal to the size of the pages it
+may hold; past that the columns decoded first go, before any leaf. A run of a resident table
+keeps up to 16 columns, and the versions of the table share them until a write touches the run. `ColumnSource` answers the batches of a scan's key ranges in key order.
+
+**Programs** (`column_program.rb`). A generated method takes the columns and at most 256 slots, and runs
+filter and output or folds in one `while` loop over integer locals. Neither Ruby JIT replaces a running
+loop, so one call per run is also what lets a method warm up. Each plan has two programs: one for dense
+columns without a NULL test, one for the rest. A node costs the same whatever its value, so each branch
+counts the rows that reach it and the counts are multiplied at the end of the run. Only work that depends
+on the size of a value is added up row by row. A program supports integer and decimal arithmetic, integer
+and decimal casts, comparisons of one type, IN lists, BETWEEN, three-valued logic, CASE, COALESCE, LIKE
+with a simple pattern, and text length. One unsupported part declines the block.
+
+A fold of bare columns without a filter or groups needs no program. Each batch keeps the count, sum,
+least and greatest value of a column, and the fold adds those up. The size work of a decimal sum is
+computed for a whole batch where no prefix of it changes its number of digit groups, and otherwise by value.
+
+**Charges.** The scan owes its rows and pages when it ends, and a fold also what each kept row owes. Under a
+ceiling that debt is tested before every 256th row, as in the row lanes (cost.md §6.1). A program returns
+nil at a row whose value would raise a SQL error. The lane then takes back what the block has charged and
+the row lanes run it, so they alone decide which error is reported and what had accrued. Where a projection
+already delivered rows, or a run of it would pass a ceiling, the row lane takes only the rows that are
+left. A grouped fold tests before each run whether its groups would still fit the query-memory limit and
+work_mem if every row opened one. If not, its groups and the rows left go to the row lane, which tests each
+group as it opens and hands groups over to scratch.
+
+**Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
+so the executor's Fiber resumes once per run. A row that is priced by delivery is paid for when the host
+takes it.
+
+The tier follows the second-use policy below, and its generated classes share the process-wide cache.
+A statement planned again for other parameters keeps its programs while its expression trees stay the same.
+A plan keeps at most two column programs of 32 KiB source each beside its other kernels. The internal
+columns-disable switch leaves every other tier active.
+
 ## Lifetime and bounds
 
 Resolved plan caches retain at most 64 entries each and already validate table
@@ -233,7 +286,7 @@ record a negative admission to avoid repeated emitter work. Internal diagnostic
 switches can force first-use admission or disable compilation for differential
 testing; neither changes public SQL or embedding APIs.
 
-Materializing any of the five kernel families uses a process-wide 64-entry LRU
+Materializing any of the six kernel families uses a process-wide 64-entry LRU
 of generated classes, keyed by concrete kernel superclass and exact source.
 Each materialization still constructs a fresh frozen kernel referencing its
 Program's immutable pool and node metadata. The cache retains only immutable

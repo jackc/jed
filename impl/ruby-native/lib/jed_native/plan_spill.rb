@@ -85,19 +85,35 @@ module JedNative
       output
     end
 
-    # Groups straight from the scan of one table.
-    def scanned_groups(plan)
+    # The rows a resumed fold has left, each after its row read is paid.
+    def each_resumed_row(resumed, filtered)
+      resumed.rows.each do |row|
+        filtered ? charge_checked : charge
+        yield row
+      end
+    end
+
+    # Groups straight from the scan of one table. `resumed` is a fold the column lane began, whose rows
+    # and groups so far are still to be paid for.
+    def scanned_groups(plan, resumed = nil)
       profile = @plan_run.profile
       filter = plan.residual_filter
       whole = plan.group_keys.empty?
-      groups = scratch(whole ? WholeGroup : HandoverGroups, plan.aggregates)
+      groups = resumed ? resumed.groups : scratch(whole ? WholeGroup : HandoverGroups, plan.aggregates)
       groups.open_whole if whole
       width = plan.input_width
       read = kept = folded = 0
+      if resumed
+        read, kept = resumed.visited, resumed.folded
+        settled = kept * plan.aggregates.length + groups.length * CostSchedule::STATE_ENTRY
+        folded = resumed.folding + settled
+        debit(resumed.units + read + settled)
+      end
       failure = nil
       profile&.at(:scan)
       with_fold_owner(nil) do
-        each_base_row(plan, 0, filtered: !filter.nil?, eager: true) do |row|
+        source = resumed ? ->(&block) { each_resumed_row(resumed, !filter.nil?, &block) } : ->(&block) { each_base_row(plan, 0, filtered: !filter.nil?, eager: true, &block) }
+        source.call do |row|
           next if failure
           read += 1
           if filter

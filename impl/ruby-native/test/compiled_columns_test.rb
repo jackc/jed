@@ -1,0 +1,287 @@
+# frozen_string_literal: true
+
+require 'tmpdir'
+require_relative '../lib/jed_native'
+
+# The shared corpus pins rows, errors and cost. These tests pin what it cannot see: that typed columns
+# hold what the rows hold, that the column lane answers exactly as the row lanes do wherever a limit
+# falls, what a cursor has paid between pulls, and the bounds of the decoded columns.
+module NativeCompiledColumnsTests
+  module_function
+
+  Off = { :@native_compilation_disabled => true }.freeze
+  On = { :@native_compilation_immediate => true }.freeze
+  # The row lanes in their compiled form.
+  Rows = { :@native_compilation_immediate => true, :@native_columns_disabled => true }.freeze
+
+  # Counts how the column lane left each block it was asked about.
+  module Observed
+    TALLY = Hash.new(0)
+    PLANS = []
+    def column_plan(plan)
+      super.tap do |columnar|
+        TALLY[columnar ? columnar.bulk? ? :bulk : :compiled : :declined] += 1
+        PLANS << columnar if columnar && !columnar.bulk?
+      end
+    end
+    def discard_column_run(attempt) = (TALLY[:discarded] += 1; super)
+    def resumed_groups(*) = (TALLY[:resumed] += 1; super)
+  end
+  JedNative::Engine.prepend(Observed)
+
+  def assert(value, message) = (raise(message) unless value)
+
+  def lanes(*names)
+    before = Observed::TALLY.dup
+    yield
+    names.each { |name| assert(Observed::TALLY[name] > before[name], "no block was #{name}") }
+  end
+
+  TABLE = <<~SQL
+    CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i64, s i16, c text, d numeric(12,2), e numeric(20,6), day date,
+      at timestamp, zoned timestamptz, flag boolean, f f64, r f32, name varchar(12), long text, blob bytea, free numeric)
+  SQL
+
+  def value(random, nulls, text) = nulls && random.rand(5).zero? ? 'NULL' : text
+
+  def row(random, id, nulls)
+    large = random.rand(30).zero? ? "repeat('long#{id % 3}', #{[100, 700, 3000][random.rand(3)]})" : "'#{%w[a bb Ab été xxxxxxxxxxxxxxxxx].sample(random: random)}#{id % 7}'"
+    values = [random.rand(1000) - 300, [random.rand(100), -random.rand(10**13), 9 * 10**17].sample(random: random), random.rand(50), "'#{%w[aa bb cc].sample(random: random)}'",
+              ["#{random.rand(2000) - 500}.25", '0', '12345678.90'].sample(random: random), "#{random.rand(10**9)}.123456", "'2024-0#{1 + random.rand(9)}-11'",
+              "'2024-01-01 0#{random.rand(9)}:00:00'", "'2024-01-01 0#{random.rand(9)}:00:00+00'", random.rand(2).zero?.to_s,
+              ['0', '1.5', "'-0'", "'nan'", "'inf'", random.rand.to_s].sample(random: random), '2.25', "'name#{random.rand(4)}'", large, "'\\x0102'", '1.234']
+    "(#{id}, #{values.map { |text| value(random, nulls, text) }.join(', ')})"
+  end
+
+  def fill(database, count, nulls)
+    random = Random.new(count)
+    session = database.session
+    session.execute(TABLE)
+    (1..count).each_slice(100) { |ids| session.execute("INSERT INTO t VALUES #{ids.map { |id| row(random, id * 2, nulls) }.join(', ')}") }
+    session.close
+  end
+
+  def stores(count, nulls)
+    JedNative.memory do |database|
+      fill(database, count, nulls)
+      yield database, :memory
+    end
+    Dir.mktmpdir('jed-compiled-columns-') do |directory|
+      path = File.join(directory, 'columns.jed')
+      JedNative.create(path) { |database| fill(database, count, nulls) }
+      JedNative.open(path) { |database| yield database, :file }
+    end
+  end
+
+  def spell(value) = value.is_a?(Float) ? [value].pack('G') : value.is_a?(Array) ? value.map { |part| spell(part) } : value
+
+  def typed_columns_hold_the_rows
+    [[700, true], [700, false], [3, true]].each do |count, nulls|
+      stores(count, nulls) do |database, store|
+        session = database.session
+        session.query('SELECT count(*) FROM t').rows
+        engine = session.engine
+        stored = engine.instance_variable_get(:@tables).fetch('t')
+        full = JedNative::ScanBounds::KeyBound.new
+        source = JedNative::ColumnSource.open(stored, [full])
+        names = stored[:columns].map { |column| column[:name] }
+        seen = Hash.new(0)
+        source.each do |batch, first, last|
+          names.each_with_index do |name, ordinal|
+            typed = batch.column(ordinal)
+            next assert(%w[blob free].include?(name), "#{store} #{name} has no typed column") unless typed
+            assert(!%w[blob free].include?(name), "#{store} #{name} has a typed column")
+            seen[:codes] += 1 if typed.codes
+            slots = (first...last).to_a
+            expected = slots.map { |slot| batch.row(slot)[ordinal] }
+            assert(spell(batch.values(ordinal, slots)) == spell(expected), "#{store} #{name} differs from its rows")
+            # A value the column leaves in storage also takes the variant that tests for one.
+            loaded = typed.values.none? { |held| held.nil? || held.is_a?(JedNative::StoredReference) }
+            assert(typed.dense == loaded && !(loaded && expected.include?(nil)), "#{store} #{name} has the wrong NULL flag")
+            seen[:references] += 1 if typed.values.any?(JedNative::StoredReference)
+            assert(typed.codes.map { |code| code && typed.entries[code] } == typed.values, "#{store} #{name} has wrong codes") if typed.codes
+            widest = expected.grep(String).map(&:bytesize).max || 0
+            assert(typed.widest >= widest, "#{store} #{name} understates its widest value") if typed.form == :text
+          end
+        end
+        assert(source.lengths.sum == count && source.rows(count - 2).map { |row| row[0] } == [(count - 1) * 2, count * 2], "#{store} source lost rows")
+        assert(count < 100 || store == :memory || seen[:codes].positive? && seen[:references].positive?, 'no dictionary or no stored value was read')
+        session.close
+      end
+    end
+  end
+
+  QUERIES = [
+    'SELECT id, a, c, d FROM t WHERE a < 100 AND b > 1000',
+    "SELECT long, day FROM t WHERE c = 'aa' OR long LIKE 'bb%'",
+    'SELECT id FROM t WHERE id > 40 AND id <= 900 AND (a BETWEEN 5 AND 300 OR s IN (1, 2, NULL))',
+    'SELECT id FROM t WHERE id > 700 AND 1000 / (a - a % 7) > 3',
+    'SELECT count(*), count(a), sum(a), min(b), max(b), sum(d), avg(e), min(day) FROM t',
+    "SELECT count(*), sum(a * 2 + 1), sum(d * 2), max(long), avg(a) FROM t WHERE at > '2024-01-01 02:00:00' AND flag",
+    'SELECT sum(b * b) FROM t WHERE a > 5',
+    'SELECT sum(f), min(f), max(f), avg(f) FROM t WHERE s > 10',
+    'SELECT c, count(*), max(a), sum(b), avg(d) FROM t WHERE a > 0 OR flag GROUP BY c',
+    'SELECT a, count(*), sum(e) FROM t GROUP BY a',
+    'SELECT c, flag, d, min(name), sum(f) FROM t WHERE f < 1e100 GROUP BY c, flag, d',
+    'SELECT long, count(*), min(long) FROM t WHERE NOT (a = 3) GROUP BY long',
+    'SELECT a % 7, CASE WHEN flag THEN s ELSE a END, count(*) FROM t WHERE coalesce(d, 0) >= -100 GROUP BY 1, 2'
+  ].freeze
+
+  def outcome(database, sql, api, options)
+    session = database.session
+    options.each { |name, value| name.start_with?('@') ? session.engine.instance_variable_set(name, value) : session.public_send("#{name}=", value) }
+    rows = []
+    result = begin
+      if api == :query
+        cursor = session.query(sql)
+        cursor.each { |row| rows << row.to_a }
+      else
+        cursor = session.execute(sql)
+        rows = cursor.rows.map(&:to_a)
+      end
+      [:ok, cursor.cost]
+    rescue JedNative::Error => error
+      [error.sqlstate]
+    end
+    [*result, session.lifetime_cost, spell(rows)]
+  ensure
+    session&.close
+  end
+
+  def same_answers(database, sql, api, options)
+    expected = outcome(database, sql, api, Off.merge(options))
+    actual = outcome(database, sql, api, On.merge(options))
+    # Which rows a cursor hands out before a ceiling stops it depends on the lane.
+    expected = outcome(database, sql, api, Rows.merge(options)) if api == :query && expected != actual && expected[0] != :ok
+    assert(actual == expected, "#{sql} with #{options} through #{api}: #{actual.inspect[0, 300]} is not #{expected.inspect[0, 300]}")
+    actual
+  end
+
+  def limits_fall_where_they_did
+    random = Random.new(7)
+    lanes(:bulk, :compiled, :discarded, :resumed) do
+      [[300, true], [260, false], [0, false]].each do |count, nulls|
+        stores(count, nulls) do |database, _|
+          QUERIES.each do |sql|
+            %i[query execute].each do |api|
+              cost = same_answers(database, sql, api, {})[-2]
+              ceilings = [cost, cost + 1, 1 + random.rand(cost + 1), 1 + random.rand(cost + 1)]
+              ceilings.each { |ceiling| same_answers(database, sql, api, max_cost: ceiling) }
+              next if api == :execute && count < 300
+              [3000, 30_000, 10_000_000].each { |bytes| same_answers(database, sql, api, max_query_memory_bytes: bytes) }
+              same_answers(database, sql, api, max_query_memory_bytes: 10_000, max_cost: ceilings.last)
+              [256, 5000].each do |bytes|
+                same_answers(database, sql, api, work_mem: bytes)
+                same_answers(database, sql, api, work_mem: bytes, max_query_memory_bytes: 60_000)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # A typed column belongs to one version of the rows.
+  def writes_are_seen
+    stores(300, true) do |database, store|
+      session = database.session
+      reader = database.session
+      [session, reader].each { |one| one.engine.instance_variable_set(:@native_compilation_immediate, true) }
+      total = -> (one) { one.query('SELECT count(*), sum(a), max(c) FROM t WHERE id > 0').rows.map(&:to_a) + one.query('SELECT sum(a), min(a) FROM t').rows.map(&:to_a) }
+      check = lambda do |one|
+        rows = one.query('SELECT a, c FROM t ORDER BY id').rows.map(&:to_a)
+        values = rows.filter_map(&:first)
+        assert(total.call(one) == [[rows.length, values.sum, rows.filter_map(&:last).max], [values.sum, values.min]], "#{store} folded another version")
+      end
+      check.call(session)
+      before = total.call(reader)
+      session.execute('BEGIN')
+      session.execute('UPDATE t SET a = 5000 WHERE id = 20')
+      check.call(session)
+      session.execute("INSERT INTO t (id, a, c) VALUES (1, -9000, 'zz')")
+      check.call(session)
+      assert(total.call(reader) == before, "#{store} showed pending rows")
+      session.execute('ROLLBACK')
+      check.call(session)
+      assert(total.call(session) == before, "#{store} kept rolled back rows")
+      session.execute('DELETE FROM t WHERE id > 100')
+      check.call(reader)
+      session.execute('ALTER TABLE t DROP COLUMN b')
+      check.call(reader)
+      [session, reader].each(&:close)
+    end
+  end
+
+  # Rows that wait for the host are paid for as it takes them, where the row lanes pay by the row.
+  def cursors_pay_by_the_row
+    stores(600, false) do |database, store|
+      [{}, { max_query_memory_bytes: 10_000_000 }].each do |limit|
+        paid = [limit.empty? ? Rows : Off, On].map do |options|
+          session = database.session
+          options.merge(limit).each { |name, value| name.start_with?('@') ? session.engine.instance_variable_set(name, value) : session.public_send("#{name}=", value) }
+          before = session.lifetime_cost
+          cursor = session.query('SELECT id, a FROM t WHERE a < 5000')
+          seen = Array.new(300) { [cursor.next.to_a, cursor.cost, session.lifetime_cost - before] }
+          cursor.close
+          [seen, session.lifetime_cost - before].tap { session.close }
+        end
+        next assert(paid[0] == paid[1], "#{store} cursor with #{limit} paid at another time") unless limit.empty?
+        # Without a limit the filter of one run of rows is paid for before its first row leaves.
+        ahead = paid[1][0].zip(paid[0][0]).map { |(row, cost), (expected, spent)| row == expected ? cost - spent : 1000 }
+        assert(ahead.all?(0..256), "#{store} cursor paid too far ahead")
+      end
+      session = database.session
+      session.engine.instance_variable_set(:@native_compilation_immediate, true)
+      cursor = session.query('SELECT id, c FROM t')
+      first = cursor.next
+      session.execute('DELETE FROM t WHERE id > 10')
+      assert([first, *cursor].length == 600, "#{store} cursor lost its snapshot")
+      session.close
+    end
+  end
+
+  def decoded_columns_stay_within_their_limit
+    leaves = Array.new(4) { {} }
+    cache = JedNative::DecodedLeafCache.new(3, column_bytes: 100)
+    keys = [1, 2, 3, 4].map { |page| JedNative::DecodedLeafCache.key(page, leaves) }
+    keys.first(3).each_with_index do |key, index|
+      cache.fetch(key) { leaves[index] }
+      leaves[index][:decoded] = { 0 => :column }
+      cache.hold(key, leaves[index], 40)
+    end
+    assert(cache.held_bytes == 80 && !leaves[0].key?(:decoded) && leaves[1].key?(:decoded), 'the first columns did not go first')
+    cache.fetch(keys[3]) { leaves[3] }
+    assert(cache.size == 3 && cache.held_bytes == 80, 'a leaf without columns released bytes')
+    cache.invalidate([2])
+    assert(cache.held_bytes == 40, 'an invalidated leaf kept its bytes')
+    cache.hold(keys[1], leaves[1], 40)
+    assert(cache.held_bytes == 40, 'columns of a leaf that left the cache are held')
+    cache.invalidate
+    assert(cache.held_bytes.zero?, 'an emptied cache holds bytes')
+  end
+
+  def generated_source_holds_no_sql
+    JedNative.memory do |database|
+      fill(database, 20, false)
+      session = database.session
+      Observed::PLANS.clear
+      session.engine.instance_variable_set(:@native_compilation_immediate, true)
+      session.query("SELECT sum(a), max(c) FROM t WHERE c <> 'secret''} text' AND a < 987654 AND name LIKE 'secret%'").rows
+      source = Observed::PLANS.flat_map { |columnar| [true, false].map { |dense| columnar.layout(dense).program.source } }
+      assert(source.length == 2 && source.none? { |text| text.match?(/secret|987654|name|'t'/) }, 'generated source holds SQL text')
+      session.close
+    end
+  end
+
+  def run
+    decoded_columns_stay_within_their_limit
+    typed_columns_hold_the_rows
+    generated_source_holds_no_sql
+    writes_are_seen
+    cursors_pay_by_the_row
+    limits_fall_where_they_did
+    puts 'ruby-native compiled columns: decoding, versions, limits, spilling, cursors and cache bounds passed'
+  end
+end
+
+NativeCompiledColumnsTests.run

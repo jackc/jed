@@ -357,6 +357,7 @@ module NativeCompiledAggregateTests
     JedNative.memory do |database|
       setup(database)
       current = session(database)
+      current.engine.instance_variable_set(:@native_columns_disabled, true)
       first_kernel = nil
       80.times do |index|
         sql = "SELECT sum(v + #{index}) FROM aggregate_t"

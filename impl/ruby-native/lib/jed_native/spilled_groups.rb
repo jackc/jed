@@ -95,6 +95,17 @@ module JedNative
 
     def length = (@table || @keys).length
 
+    # Takes over a group from its aggregates' packed values.
+    def adopt(key, packed)
+      unless @table
+        @states.put(key, [@keys.length, *packed.map { |values| CompositeValue.new(values) }])
+        return @keys.push(key)
+      end
+      states = @calls.map { |call| @engine.aggregate_state(call) }
+      states.each_with_index { |state, index| state.load.call(packed[index]) }
+      hand_over unless @held.reserve(MemorySchedule::ENTRY + measure(key) + open(key, states))
+    end
+
     def fold(key, row)
       return super unless @table
       key = @engine.grouping_key(key)
@@ -134,8 +145,7 @@ module JedNative
     end
 
     # Opens the group of `key`, and answers what its state holds.
-    def open(key)
-      states = @calls.map { |call| @engine.aggregate_state(call) }
+    def open(key, states = @calls.map { |call| @engine.aggregate_state(call) })
       bytes = states.map { |state| measure(state.pack.call) }
       @group = @table[key] = Resident.new(states, bytes)
       LogicalMemory.value_bytes(0) + bytes.sum { |payload| MemorySchedule::VALUE + payload }

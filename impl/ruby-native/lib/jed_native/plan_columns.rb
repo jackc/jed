@@ -1,0 +1,632 @@
+# frozen_string_literal: true
+
+module JedNative
+  # The column lane: a filter with a projection, a whole-table fold or a grouped fold over one base
+  # table, run by compiled programs over typed columns (column_program.rb). It takes the place of the
+  # columnar lanes in plan_streams.rb and plan_groups.rb and settles to the same charges. Where a value
+  # would raise a SQL error it hands the block, or the rest of its input, to those lanes.
+  module PlanColumns
+    # What a plan compiles to, kept with the plan.
+    class ColumnPlan
+      attr_reader :folds, :keys, :openings
+
+      def initialize(engine, plan)
+        @types = engine.instance_variable_get(:@types)
+        @definitions = plan.relations.first.stored[:columns]
+        @filter = plan.residual_filter
+        @uses = 0
+        @layouts, @kernels = {}, {}
+        @parts = ColumnPlan.parts(plan)
+        if plan.aggregate
+          describe_folds(engine, plan)
+        else
+          @outputs, @openings = plan.projections, []
+        end
+      end
+
+      def grouped? = !@keys.nil?
+
+      # Whether `plan` has the block this was made for.
+      def runs?(plan)
+        plan.relations.first.stored[:columns].equal?(@definitions) && ColumnPlan.same?(@parts, ColumnPlan.parts(plan))
+      end
+
+      # What a block computes, whichever way it reads its table.
+      def self.parts(plan)
+        [plan.residual_filter, plan.aggregate, plan.projections, plan.aggregates, plan.group_keys, plan.group_expressions]
+      end
+
+      def self.same?(left, right)
+        return true if left.equal?(right)
+        return false unless left.instance_of?(right.class)
+        case left
+        when Array then left.length == right.length && left.each_index.all? { |index| same?(left[index], right[index]) }
+        when Hash then left.length == right.length && left.all? { |name, value| right.key?(name) && same?(value, right[name]) }
+        when Expression
+          same?(left.kind, right.kind) && same?(left.type, right.type) && same?(left.value, right.value) &&
+            MARKS.all? { |mark| left.instance_variable_get(mark).equal?(right.instance_variable_get(mark)) } &&
+            same?(left.extra, right.extra) && same?(left.args, right.args)
+        when Integer, Float, String, Symbol, Decimal, DateValue then left.eql?(right)
+        else false
+        end
+      end
+      MARKS = %i[@native_filter_conjunction @native_in_list @native_collation @native_deep_evaluation @native_iterative_arithmetic].freeze
+
+      # The program for columns with NULLs or, if `dense`, without them; nil when the block has a part
+      # that no program runs.
+      def layout(dense)
+        @layouts.fetch(dense) do
+          @layouts[dense] = ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds)
+        end
+      end
+
+      # Compiles a program for the second run of the plan, or for the first with `immediate`.
+      def ready?(immediate)
+        @uses += 1 if @uses < 2
+        (@uses > 1 || immediate) && !layout(false).nil?
+      end
+
+      def kernel(dense)
+        @kernels[dense] ||= layout(dense).program.materialize
+      end
+
+      # A fold without a filter or groups, each of whose inputs is a column that folds as a whole.
+      def bulk?
+        return @bulk unless @bulk.nil?
+        @bulk = !@folds.nil? && @keys.nil? && @filter.nil? && @folds.all? { |fold| describe_bulk(fold) }
+      end
+
+      # What a run starts from: a value for each slot of a whole-table fold, an array for a grouped one.
+      def state = [0, 0, 0, *(grouped? ? @openings.map { [] } : @openings)]
+
+      # The most a new group of up to `widest` bytes of text reserves.
+      def key_bytes(widest)
+        MemorySchedule::ENTRY + @keys.sum do |key|
+          next MemorySchedule::VALUE + widest if key.type == 'text'
+          next MemorySchedule::VALUE unless key.type == 'decimal'
+          MemorySchedule::VALUE + MemorySchedule::DECIMAL_GROUP * (ColumnProgram::MAX_DIGITS / ColumnProgram::GROUP_DIGITS)
+        end
+      end
+
+      def text_keys = @text_keys ||= @keys.select { |key| key.type == 'text' }.map { |key| layout(false).ordinals.index(key.value) }
+
+      def key_scales = layout(false).key_scales
+
+      # The program was asked for, and some part of the block has none.
+      def unsupported? = @layouts.key?(false) && @layouts[false].nil?
+
+      # Whether a value of the block compares or leaves as text.
+      def text?
+        ordinals = bulk? ? @folds.filter_map { |fold| fold.argument.value if fold.argument.kind == :column } : layout(false).ordinals
+        ordinals.any? { |ordinal| @definitions[ordinal][:type] == 'text' }
+      end
+
+      # The most the running values of a group hold as scratch would keep them (memory.md §6.6.1).
+      def state_bytes(widest)
+        values = MemorySchedule::VALUE
+        @folds.sum do |fold|
+          number = fold.form == :decimal ? MemorySchedule::DECIMAL_GROUP * ((fold.digits + ColumnProgram::SUM_DIGITS) / ColumnProgram::GROUP_DIGITS + 1) : 0
+          values + case fold.op
+                   when :count_star, :count then values
+                   when :sum, :average then (fold.form == :float ? 5 : 2) * values + number
+                   else values + (fold.form == :text ? widest : number)
+                   end
+        end
+      end
+
+      def text_folds
+        @text_folds ||= @folds.select { |fold| fold.form == :text }.map { |fold| layout(false).ordinals.index(fold.argument.value) }
+      end
+
+      private
+
+      OPERATIONS = { 'sum' => :sum, 'avg' => :average, 'min' => :minimum, 'max' => :maximum }.freeze
+
+      def describe_folds(engine, plan)
+        slot = ColumnProgram::SLOTS
+        @openings = []
+        @folds = plan.aggregates.map do |call|
+          argument = call.args.first
+          op = OPERATIONS.fetch(call.value) { argument.kind == :star ? :count_star : :count }
+          counted = op == :average || op == :sum && call.type == 'f64'
+          slots = counted ? [slot, slot + 1] : [slot]
+          slot += slots.length
+          @openings.concat(%i[count count_star].include?(op) ? [0] : counted ? [nil, 0] : [nil])
+          ColumnProgram::Fold.new(op: op, slots: slots, type: call.type, call: call, argument: argument)
+        end
+        return if plan.group_keys.empty?
+        @keys = plan.group_keys.map do |key|
+          next plan.group_expressions[key - plan.input_width] if key >= plan.input_width
+          Expression.new(kind: :column, type: engine.input_slot_type(plan, key), value: key)
+        end
+      end
+
+      def describe_bulk(fold)
+        return true if fold.op == :count_star
+        argument = fold.argument
+        return false unless argument.kind == :column && (definition = @definitions[argument.value])
+        form = ColumnForms.of(definition)
+        return !form.nil? if fold.op == :count
+        return false unless %i[integer decimal].include?(form)
+        fold.form = fold.type == 'decimal' ? :decimal : form
+        fold.scale = form == :decimal ? ColumnForms.fixed_scale(definition) : 0
+        true
+      end
+    end
+
+    # The groups of a fold: the number of each key, in the order the rows open them.
+    class ColumnGroups
+      # `single` numbers the values of a lone key. Several keys number their own values in `ids` and
+      # each pair of numbers in `pairs`.
+      attr_reader :single, :ids, :pairs, :keys
+
+      def initialize(width, state, openings)
+        @state, @openings = state, openings
+        @single = {}
+        @ids, @pairs = Array.new(width) { {} }, Array.new(width) { {} }
+        @keys = []
+        @measured = @bytes = 0
+      end
+
+      def length = @keys.length
+
+      def open(key)
+        group = @keys.length
+        @keys << key
+        @single[key[0]] = group if key.length == 1
+        slot = ColumnProgram::SLOTS
+        @openings.each do |opening|
+          @state[slot] << opening
+          slot += 1
+        end
+        group
+      end
+
+      # What the entries of the groups reserve (memory.md §6.2).
+      def bytes(types)
+        while @measured < @keys.length
+          @bytes += MemorySchedule::ENTRY
+          @keys[@measured].each_with_index { |value, index| @bytes += MemorySchedule::VALUE + ColumnGroups.payload(types[index], value) }
+          @measured += 1
+        end
+        @bytes
+      end
+
+      def self.payload(type, value)
+        case type
+        when 'text' then value ? value.bytesize : 0
+        when 'decimal' then value.nil? || value.zero? ? 0 : MemorySchedule::DECIMAL_GROUP * ColumnProgram.groups(value.abs)
+        else 0
+        end
+      end
+    end
+
+    # One pass of a plan's programs over a source. `visited` rows were consumed; the state holds what
+    # they left.
+    class ColumnRun
+      attr_reader :visited, :state, :folding, :source, :units
+
+      # `units` are the pages and large values of the scan. `width` is what each kept row owes.
+      def initialize(engine, columnar, source, inputs, state:, units:, width: 0, groups: nil)
+        @engine, @columnar, @source, @inputs = engine, columnar, source, inputs
+        @state, @units, @width, @groups = state, units, width, groups
+        @limited = engine.cost_limited?
+        @absent = inputs.include?(nil)
+        @visited = @folding = 0
+      end
+
+      def folded = @state[ColumnProgram::KEPT]
+
+      # What the scan and the folds owe by the row, settled at the end. A projection owes its pages only
+      # then: they do not count at its checkpoints.
+      def owed = (@columnar.folds ? @units : 0) + @visited + folded * @width
+
+      # Runs over the source, and pays for the filter and the values of each run of rows. `output` takes
+      # the projected rows, and the block hands them on. `fits` says whether so many more rows of a batch
+      # may be folded. Answers :done, :trap where a value raises, :full when `fits` refused, or :ceiling
+      # when a limit is reached: before a run, or for a projection within the next one.
+      def call(output: nil, fits: nil)
+        @source.each do |batch, first, last|
+          next if first == last
+          if @columnar.bulk?
+            return :ceiling if @limited && owed >= @engine.cost_headroom
+            next if bulk(batch, first, last)
+            return :trap
+          end
+          columns = @columnar.layout(false).ordinals.map { |ordinal| batch.column(ordinal) }
+          return :trap if columns.include?(nil)
+          dense = !@absent && columns.all?(&:dense)
+          kernel = @columnar.kernel(dense)
+          values = @columnar.layout(dense).ordinals.map { |ordinal| batch.column(ordinal).values }
+          while first < last
+            return :ceiling if exhausted?
+            count = FoldOrder::CHECKPOINT_ROWS
+            count -= @visited % count if @limited
+            count = last - first if count > last - first
+            return :full if fits && !fits.call(columns, count)
+            kept = folded
+            return :trap unless kernel.call(values, first, first + count, @inputs, @state, @groups, output)
+            unless pay(output)
+              @state[ColumnProgram::KEPT] = kept
+              return :ceiling
+            end
+            first += count
+            @visited += count
+            yield if output
+          end
+        end
+        :done
+      end
+
+      private
+
+      # Every 256 rows of the scan, whether what is owed reaches a ceiling.
+      def exhausted? = @limited && (@visited % FoldOrder::CHECKPOINT_ROWS).zero? && owed >= @engine.cost_headroom
+
+      # Pays for the filter and the folds of the last run. A projection that reaches a ceiling pays
+      # nothing, so that its rows can go out one by one.
+      def pay(output)
+        filtering, folding = @state[ColumnProgram::FILTERING], @state[ColumnProgram::FOLDING]
+        @state[ColumnProgram::FILTERING] = @state[ColumnProgram::FOLDING] = 0
+        return false if output && @limited && filtering >= @engine.cost_headroom
+        @folding += folding
+        filtering += folding
+        return true if filtering.zero?
+        @limited ? @engine.charge_checked(filtering) : @engine.debit(filtering)
+        true
+      end
+
+      # Folds a part of a batch without a filter, column by column. False when a column has no typed form.
+      def bulk(batch, first, last)
+        return false if @columnar.folds.any? { |fold| fold.op != :count_star && batch.column(fold.argument.value).nil? }
+        @state[ColumnProgram::KEPT] += last - first
+        @visited += last - first
+        whole = first.zero? && last == batch.length
+        @columnar.folds.each do |fold|
+          slot, count = fold.slots
+          next @state[slot] += last - first if fold.op == :count_star
+          column = batch.column(fold.argument.value)
+          if fold.op == :count
+            values = column.values
+            values = values[first...last] unless whole
+            next @state[slot] += column.dense ? last - first : values.length - values.count(nil)
+          end
+          values = nil
+          summary = whole ? column.summary : BatchColumn.summarize(values = part(column, first, last))
+          present, total, least, greatest = summary
+          next if present.zero?
+          case fold.op
+          when :sum, :average
+            if fold.form == :decimal
+              running = @state[slot]
+              @engine.charge_checked(DecimalFold.work(running, values || (column.present unless DecimalFold.steady?(running, summary)), summary, fold.scale))
+            end
+            @state[slot] = (@state[slot] || 0) + total
+            @state[count] += present if count
+          when :minimum then @state[slot] = least if @state[slot].nil? || least < @state[slot]
+          when :maximum then @state[slot] = greatest if @state[slot].nil? || greatest > @state[slot]
+          end
+        end
+        true
+      end
+
+      def part(column, first, last)
+        values = column.values[first...last]
+        column.dense ? values : values.compact
+      end
+    end
+
+    # What adding values to a decimal sum costs one by one (cost.md §3 "Aggregate folds").
+    module DecimalFold
+      module_function
+
+      # Whether every prefix of the sum has as many digit groups as the first, and no value has more.
+      def steady?(running, summary)
+        return false if running.nil?
+        present, _, least, greatest = summary
+        low, high = running + present * [least, 0].min, running + present * [greatest, 0].max
+        return low > -10_000 && high < 10_000 && least > -10_000 && greatest < 10_000 if low <= 0 && high >= 0
+        low, high = -high, -low if high.negative?
+        groups = ColumnProgram.groups(low)
+        groups == ColumnProgram.groups(high) && ColumnProgram.groups([least.abs, greatest.abs].max) <= groups
+      end
+
+      def work(running, values, summary, scale)
+        return summary[0] * (ColumnProgram.groups(running.abs) - 1) if steady?(running, summary)
+        index = work = 0
+        if running.nil?
+          # The sum starts as a zero of scale zero, whose digits at the input's scale count.
+          running = values[0]
+          work = [ColumnProgram.groups(running.abs), (scale + 3) / 4].max - 1
+          index = 1
+        end
+        count = values.length
+        while index < count
+          value = values[index]
+          index += 1
+          size, other = running < 0 ? -running : running, value < 0 ? -value : value
+          size = other if other > size
+          work += size < 100_000_000 ? 1 : ColumnProgram.groups(size) - 1 if size >= 10_000
+          running += value
+        end
+        work
+      end
+    end
+
+    # The part of a fold the row lanes take over: its rows, and what the rows before them left.
+    ResumedFold = Struct.new(:rows, :visited, :folded, :folding, :units, :groups)
+
+    # The compiled form of a block, or nil when its statement or its columns need another lane.
+    def column_plan(plan)
+      return if @native_compilation_disabled || @native_columns_disabled || @plan_run.profile || @host_batch_source_charges
+      columnar = plan.instance_variable_get(:@native_column_plan)
+      return if columnar == false
+      unless columnar
+        # A statement planned anew for other parameters mostly has the same block again.
+        known = plan.programs&.first
+        columnar = known&.runs?(plan) ? known : ColumnPlan.new(self, plan)
+        plan.programs&.replace([columnar])
+        plan.instance_variable_set(:@native_column_plan, columnar)
+      end
+      # Collated text takes its collation with it, which a typed column does not hold.
+      return (columnar unless (labeled_collations? || @native_text_compilation_disabled) && columnar.text?) if columnar.bulk? || columnar.ready?(@native_compilation_immediate)
+      plan.instance_variable_set(:@native_column_plan, false) if columnar.unsupported?
+      nil
+    end
+
+    # Opens the pass of a block, or nil. `width` is what each kept row owes.
+    def column_run(plan, columnar, width: 0)
+      stored = plan.relations.first.stored
+      ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
+      source = ColumnSource.open(stored, ranges) or return
+      inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
+      columns = touched_ordinals(plan, 0)
+      # A projection under a ceiling tests the large values of the rows it has reached.
+      return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
+      units = ranges.sum { |range| primary_range_units(stored, range, columns) }
+      state = columnar.state
+      groups = ColumnGroups.new(columnar.keys.length, state, columnar.openings) if columnar.grouped?
+      [ColumnRun.new(self, columnar, source, inputs, state: state, units: units, width: width, groups: groups), groups]
+    end
+
+    # The values that stay the same for every row, or nil when one needs a collation or fails.
+    def column_inputs(columnar)
+      columnar.layout(false).inputs.map do |expression|
+        value = evaluate(expression, [])
+        return if CollationRules.label(value)&.table
+        ColumnForms.raw(expression.type, value)
+      end
+    rescue Error
+      nil
+    end
+
+    # Folds --------------------------------------------------------------------
+
+    # The finished groups of a columnar fold, or nil.
+    def column_groups(plan)
+      columnar = column_plan(plan) or return
+      attempt = meter_mark
+      run, groups = column_run(plan, columnar, width: plan.aggregates.length)
+      return unless run
+      if !groups && @query_memory
+        owner = query_memory_owner
+        query_memory_add(owner, MemorySchedule::ENTRY)
+      end
+      outcome = run.call(fits: groups && group_allowance(columnar, groups))
+      # A sum that is not finite holds an infinite input or has overflowed, which the row lanes tell apart.
+      return discard_column_run(attempt) if outcome != :ceiling && unbounded_sum?(columnar, run)
+      case outcome
+      when :trap then return discard_column_run(attempt)
+      when :ceiling then charge_checked(run.owed)
+      when :full then return resumed_groups(plan, columnar, run, groups)
+      end
+      debit(run.owed)
+      charge_state_entry(groups.length) if groups
+      trace_columns(plan, run)
+      return finish_column_groups(plan, columnar, run, groups) if groups
+      row = columnar.folds.map { |fold| fold_result(fold, run.state) }
+      query_memory_release(owner) if owner
+      RowBuffer.new(self).push(row)
+    end
+
+    def unbounded_sum?(columnar, run)
+      columnar.folds.any? do |fold|
+        next unless fold.form == :float && %i[sum average].include?(fold.op)
+        [*run.state[fold.slots.first]].any? { |total| total && !total.finite? }
+      end
+    end
+
+    def discard_column_run(attempt)
+      meter_rewind(attempt)
+      nil
+    end
+
+    def finish_column_groups(plan, columnar, run, groups)
+      types = columnar.keys.map(&:type)
+      held = if @spilling then SpillOwner.new(self).tap { |owner| owner.reserve(resident_group_bytes(columnar, run, groups)) }
+             elsif @query_memory then query_memory_owner.tap { |owner| query_memory_add(owner, groups.bytes(types)) }
+             end
+      keys = group_key_rows(columnar, groups)
+      columns = columnar.folds.map { |fold| Array.new(groups.length) { |group| fold_result(fold, run.state, group) } }
+      rows = keys.each_with_index { |row, group| columns.each { |column| row << column[group] } }
+      if @spilling then held.release
+      elsif held then query_memory_release(held)
+      else return RowBuffer.adopt(self, rows, nil)
+      end
+      output = stage_rows
+      rows.each { |row| output << row }
+      output
+    end
+
+    # The keys of the groups as the engine's values.
+    def group_key_rows(columnar, groups)
+      types = columnar.keys.map(&:type)
+      return groups.keys if types.all? { |type| %w[i16 i32 i64 boolean text].include?(type) }
+      scales = columnar.key_scales
+      groups.keys.map { |key| key.each_with_index.map { |value, index| ColumnForms.engine_value(types[index], value, scales[index]) } }
+    end
+
+    # What the groups would hold in memory if they could move to scratch (memory.md §6.6.1).
+    def resident_group_bytes(columnar, run, groups)
+      ordinal = LogicalMemory.value_bytes(0)
+      return 0 unless @query_memory
+      groups.bytes(columnar.keys.map(&:type)) + Array.new(groups.length) do |group|
+        ordinal + columnar.folds.sum { |fold| MemorySchedule::VALUE + packed_fold(fold, run.state, group).sum { |value| LogicalMemory.value_bytes(value) } }
+      end.sum
+    end
+
+    def fold_result(fold, state, group = nil)
+      value, count = fold.slots.map { |slot| group ? state[slot][group] : state[slot] }
+      return value if value.nil?
+      case fold.op
+      when :count_star, :count then value
+      when :minimum, :maximum then ColumnForms.engine_value(fold.argument.type, value, fold.scale)
+      else
+        case fold.form
+        when :integer then value
+        when :float then float_sum_result([value, count, false, false, false], fold.call)
+        else sum_result(fold.call, Decimal.new(value, fold.scale, check: false), count)
+        end
+      end
+    end
+
+    # The running value of a fold as its aggregate state packs it (aggregate_state.rb).
+    def packed_fold(fold, state, group)
+      value, count = fold.slots.map { |slot| state[slot][group] }
+      case fold.op
+      when :count_star, :count then [value]
+      when :minimum, :maximum then [value && ColumnForms.engine_value(fold.argument.type, value, fold.scale)]
+      else
+        return [value || 0.0, count, false, false, false] if fold.form == :float
+        total = fold.form == :decimal && value ? Decimal.new(value, fold.scale, check: false) : value
+        [total, fold.op == :average ? count : !value.nil?]
+      end
+    end
+
+    # Says whether a run of rows can open that many groups within the limits, or nil where there are
+    # none. Past them the row lanes test each group as it opens.
+    def group_allowance(columnar, groups)
+      return unless @query_memory || @spilling
+      types = columnar.keys.map(&:type)
+      room = @query_memory ? @query_memory.limit - @query_memory.used : nil
+      room = [room, work_mem].compact.min if @spilling
+      widest = 0
+      lambda do |columns, count|
+        entry = columnar.key_bytes(columnar.text_keys.map { |slot| columns[slot].widest }.max || 0)
+        held = groups.bytes(types)
+        if @spilling
+          widest = [widest, *columnar.text_folds.map { |slot| columns[slot].widest }].max
+          state = LogicalMemory.value_bytes(0) + columnar.state_bytes(widest)
+          held += groups.length * state
+          entry += state
+        end
+        held + count * entry <= room
+      end
+    end
+
+    # Hands the groups so far and the rows left to the row lane that would have run.
+    def resumed_groups(plan, columnar, run, groups)
+      scanned = @spilling && !cost_limited?
+      rows = scanned ? scratch(HandoverGroups, plan.aggregates) : lane_groups(plan, charged: false)
+      group_key_rows(columnar, groups).each_with_index do |key, group|
+        rows.adopt(key, columnar.folds.map { |fold| packed_fold(fold, run.state, group) })
+      end
+      resumed = ResumedFold.new(run.source.rows(run.visited), run.visited, run.folded, run.folding, run.units, rows)
+      trace_scan(plan, run)
+      scanned ? scanned_groups(plan, resumed) : streamed_groups(plan, plan.residual_filter, resumed)
+    end
+
+    # Projections ----------------------------------------------------------------
+
+    # Runs a projection of bare columns as project_columns does, whose answer it gives; :declined when
+    # that lane has to run instead.
+    def column_projection(plan, output)
+      columnar = column_plan(plan) or return :declined
+      return project_held_columns(plan, columnar, output) unless output.code.pipeline
+      run, = column_run(plan, columnar)
+      return :declined unless run
+      return project_limited_columns(plan, output, run) if cost_limited?
+      # The whole scan is paid for before a row leaves it.
+      debit(run.units)
+      read = run.source.lengths.sum
+      charge_each(read)
+      trace_scan(plan, run)
+      @paths&.filter(read) if plan.residual_filter
+      rows = []
+      done = run.call(output: rows) { output.pass_on(rows) }
+      if done == :trap
+        run.source.rows(run.visited).each_slice(FoldOrder::CHECKPOINT_ROWS) { |slice| output.code.pipeline.call(self, slice, @params, output.rows) }
+      end
+      charge_checked(output.rows.length) unless output.rows.empty?
+      true
+    end
+
+    # The same under a ceiling, where what is owed is tested as the scan goes.
+    def project_limited_columns(plan, output, run)
+      done = lane_attempt(plan) do
+        rows = []
+        outcome = run.call(output: rows) { output.pass_on(rows) }
+        if outcome == :done
+          debit(run.units + run.visited)
+          trace_scan(plan, run)
+          @paths&.filter(run.visited) if plan.residual_filter
+        else
+          each_unsettled_slice(plan, run) { |slice| output.code.pipeline.call(self, slice, @params, output.rows) }
+        end
+        true
+      end
+      output.rows.clear unless done
+      charge_checked(output.rows.length) unless output.rows.empty?
+      !!done
+    end
+
+    # Rows that must all pass the filter before the first is projected are held until then.
+    def project_held_columns(plan, columnar, output)
+      attempt = meter_mark
+      run, = column_run(plan, columnar)
+      return :declined unless run
+      rows = []
+      outcome = run.call(output: rows) {}
+      if outcome == :ceiling
+        debit([cost_headroom, 0].max)
+        guard
+      end
+      return discard_column_run(attempt) || :declined unless outcome == :done
+      debit(run.units + run.visited)
+      if @query_memory
+        gathered = query_memory_owner
+        positions = plan.projections.map { |expression| uncollated(expression).value }
+        positions = positions.each_index.uniq { |index| positions[index] }
+        begin
+          query_memory_add(gathered, rows.sum { |row| query_memory_key_bytes(positions.length == row.length ? row : row.values_at(*positions)) })
+        rescue Error => error
+          raise unless cost_limited? && !FoldLane::ENDING_STATES.include?(error.sqlstate)
+          return discard_column_run(attempt) || :declined
+        end
+      end
+      trace_scan(plan, run)
+      @paths&.filter(run.visited) if plan.residual_filter
+      output.pass_all(rows)
+      query_memory_release(gathered) if gathered
+      true
+    end
+
+    # Reports a finished pass as the lane it stands for does (execution_paths.rb).
+    def trace_columns(plan, run)
+      return unless @paths
+      trace_scan(plan, run)
+      @paths.filter(run.visited) if plan.residual_filter
+      @paths.aggregate(plan, run.folded)
+    end
+
+    def trace_scan(plan, run)
+      return unless @paths
+      built = PathCapture.built(plan.relations.first.stored)
+      stream = plan.aggregate && (cost_limited? || @query_memory && !@spilling && !plan.group_keys.empty?)
+      run.source.each_range do |range, length|
+        @paths.add(range.low || range.high ? 'scan/range' : stream ? 'scan/stream' : 'scan/row', length, built)
+      end
+    end
+  end
+  Engine.include(PlanColumns)
+end
