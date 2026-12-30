@@ -38,7 +38,8 @@ module JedNative
 
   class JsonPathParser
     PRIORITY = { '||' => 1, '&&' => 2, '==' => 3, '!=' => 3, '<>' => 3, '<' => 3, '<=' => 3, '>' => 3, '>=' => 3, '+' => 4, '-' => 4, '*' => 5, '/' => 5, '%' => 5 }.freeze
-    METHODS = %w[type size double ceiling floor abs keyvalue bigint boolean integer number string decimal datetime date time time_tz timestamp timestamp_tz].freeze
+    METHODS = %w[type size double ceiling floor abs keyvalue bigint boolean integer number string decimal].freeze
+    DATETIME_METHODS = %w[datetime date time time_tz timestamp timestamp_tz].freeze
     PREDICATES = %i[comparison connective not exists unknown regex starts].freeze
     def initialize(source)
       @tokens, @index, @depth, @filter_depth, @subscript_depth = JsonPathLexer.new(source).tokens, 0, 0, 0, 0
@@ -209,6 +210,7 @@ module JedNative
             if accept('(')
               error if quoted_name
               name = name.downcase
+              raise Error.new('0A000', "jsonpath item method .#{name}() is not supported yet") if DATETIME_METHODS.include?(name)
               error unless METHODS.include?(name)
               args = []
               unless at?(')')
@@ -229,8 +231,6 @@ module JedNative
               expect(')')
               allowed = case name
               when 'decimal' then args.length <= 2 && args.all? { |arg| arg.is_a?(Integer) }
-              when 'datetime' then args.length <= 1 && args.all? { |arg| arg.is_a?(String) }
-              when 'time', 'time_tz', 'timestamp', 'timestamp_tz' then args.length <= 1 && args.all? { |arg| arg.is_a?(Integer) && arg >= 0 }
               else args.empty?
               end
               error unless allowed

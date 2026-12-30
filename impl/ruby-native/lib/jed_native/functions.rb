@@ -17,7 +17,7 @@ module JedNative
     FLOAT_RESULTS = %w[pi degrees radians acos asin atan atan2 acosh asinh atanh cos sin tan cot cosh sinh tanh cbrt corr covar_pop covar_samp regr_avgx regr_avgy regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy date_part percent_rank cume_dist].freeze
     BOOLEAN_RESULTS = %w[starts_with like ilike like_escape isempty lower_inc upper_inc lower_inf upper_inf bool_and bool_or every jsonb_path_exists jsonb_path_match].freeze
     ESCAPE_BYTES = Array.new(256) do |byte|
-      (byte == 92 ? '\\\\' : byte < 32 || byte > 126 ? Kernel.format('\\%03o', byte) : byte.chr).freeze
+      (byte == 92 ? '\\\\' : byte.zero? || byte > 127 ? Kernel.format('\\%03o', byte) : byte.chr).freeze
     end.freeze
     module_function
     def aggregate?(name) = AGGREGATES.include?(name.to_s.downcase)
@@ -136,11 +136,11 @@ module JedNative
         raise Error.new('42883', 'sign does not accept integer arguments') if a.is_a?(Integer)
         a.is_a?(Decimal) ? Decimal.new(a <=> 0) : a.nan? ? 0.0 : (a <=> 0).to_f
       when 'round' then a.is_a?(Decimal) || a.is_a?(Integer) ? Decimal.parse(a).round(b || 0) : round_float(a, b || 0)
-      when 'trunc' then a.is_a?(Decimal) ? a.trunc(b || 0) : a.truncate(b || 0).to_f
-      when 'ceil', 'ceiling' then a.is_a?(Decimal) ? a.ceil : a.ceil.to_f
-      when 'floor' then a.is_a?(Decimal) ? a.floor : a.floor.to_f
+      when 'trunc' then a.is_a?(Decimal) ? a.trunc(b || 0) : whole_float(a, &:truncate)
+      when 'ceil', 'ceiling' then a.is_a?(Decimal) ? a.ceil : whole_float(a, &:ceil)
+      when 'floor' then a.is_a?(Decimal) ? a.floor : whole_float(a, &:floor)
       when 'mod' then Types.binary('%', a, b)
-      when 'div' then (Decimal.parse(a) / Decimal.parse(b)).trunc
+      when 'div' then Decimal.parse(a).quotient(Decimal.parse(b))
       when 'scale' then Decimal.parse(a).scale
       when 'min_scale' then Decimal.parse(a).trim_scale.scale
       when 'trim_scale' then Decimal.parse(a).trim_scale
@@ -155,7 +155,7 @@ module JedNative
         end
       when 'width_bucket'
         count = d
-        raise Error.new('2201G', 'invalid argument for width_bucket') unless count.is_a?(Integer) && count.positive? && Types.compare(b, c) != 0 && ![a, b, c].any? { |v| v.is_a?(Float) && v.nan? }
+        raise Error.new('2201G', 'invalid argument for width_bucket') unless count.is_a?(Integer) && count.positive? && Types.compare(b, c) != 0 && !(a.is_a?(Float) && (a.nan? || !b.finite? || !c.finite?))
         descending = Types.compare(b, c).positive?
         return 0 if descending ? Types.compare(a, b).positive? : Types.compare(a, b).negative?
         return count + 1 if descending ? Types.compare(a, c) <= 0 : Types.compare(a, c) >= 0
@@ -171,9 +171,16 @@ module JedNative
         end
       when 'factorial'
         raise Error.new('22003', 'factorial of a negative number is undefined') if a.negative?
-        raise Error.new('54000', 'factorial argument too large') if a > 32_000
-        product = 1
-        2.upto(a) { |i| context&.charge_checked(((product.to_s.length + 3) / 4) * ((i.to_s.length + 3) / 4) - 1); product *= i }
+        product, digits, limit = 1, 1, 10
+        2.upto(a) do |factor|
+          context&.charge_checked(((digits + 3) / 4) * ((factor.to_s.length + 3) / 4) - 1)
+          product *= factor
+          while product >= limit
+            digits += 1
+            limit *= 10
+          end
+          Types.out_of_range('decimal') if digits > Decimal::MAX_DIGITS
+        end
         Decimal.new(product)
       when 'pi' then Math::PI
       when 'degrees', 'radians'
@@ -341,11 +348,6 @@ module JedNative
       when 'make_date'
         raise Error.new('22008', 'date year cannot be zero') if a.zero?
         DateValue.from_parts(a.negative? ? a + 1 : a, b, c)
-      when 'make_timestamp', 'make_timestamptz'
-        date = DateValue.from_parts(a, b, c)
-        hours, minutes, seconds = args[3], args[4], Decimal.parse(args[5])
-        raise Error.new('22008', 'time field value out of range') unless (0..23).cover?(hours) && (0..59).cover?(minutes) && seconds >= 0 && seconds < 60
-        TimestampValue.new(date.days * TimestampValue::DAY + (hours * 3600 + minutes * 60) * 1_000_000 + (seconds * 1_000_000).round.coefficient, zoned: name == 'make_timestamptz')
       when 'make_interval'
         values = args + [0] * (7 - args.length)
         IntervalValue.new(values[0] * 12 + values[1], values[2] * 7 + values[3], (values[4] * 3600 + values[5] * 60) * 1_000_000 + (Decimal.parse(values[6]) * 1_000_000).round.coefficient)
@@ -417,7 +419,7 @@ module JedNative
         rendered = a.pretty
         reserve(context, a.to_s.bytesize + rendered.bytesize)
         rendered
-      when 'json_strip_nulls', 'jsonb_strip_nulls' then JsonValue.new(strip_nulls(a.decoded_value, b || false), binary: name.start_with?('jsonb'))
+      when 'json_strip_nulls', 'jsonb_strip_nulls' then a.without_nulls
       when 'json_serialize' then a.to_s
       when /\Ajsonb?_path_/, 'json_exists', 'json_value', 'json_query'
         raise Error.new('0A000', 'SQL/JSON path is not implemented in the Ruby experiment')
@@ -543,14 +545,14 @@ module JedNative
         return 1.0 if y.zero? || x == 1.0
         return Float::NAN if x.nan? || y.nan?
         raise Error.new('2201F', 'zero raised to a negative power is undefined') if x.zero? && y.negative?
-        raise Error.new('2201F', 'negative number raised to a non-integer power') if x.negative? && x.finite? && y.finite? && y != y.truncate
+        raise Error.new('2201F', 'negative number raised to a non-integer power') if x.negative? && y.finite? && y != y.truncate
       elsif name == 'sqrt'
         raise Error.new('2201F', 'cannot take square root of a negative number') if x < 0
       elsif %w[ln log log10].include?(name)
         raise Error.new('2201E', 'cannot take logarithm of zero or a negative number') if x <= 0 || y && y <= 0
       end
       result = case name
-      when 'sqrt' then Math.sqrt(x)
+      when 'sqrt' then x.zero? ? x : Math.sqrt(x)
       when 'exp' then Math.exp(x)
       when 'ln' then Math.log(x)
       when 'log10' then Math.log10(x)
@@ -568,13 +570,28 @@ module JedNative
       result
           end
 
-          def round_float(value, scale)
-            return value unless value.finite?
-            return value if scale > 400
-            return value.negative? || (1.0 / value).negative? ? -0.0 : 0.0 if scale < -400
-            result = value.round(scale, half: :up).to_f
-            result.zero? && (value.negative? || (1.0 / value).negative?) ? -0.0 : result
-          end
+    # A float rounded to a whole number keeps its sign when the result is zero; NaN and the infinities
+    # are unchanged.
+    def whole_float(value)
+      return value if !value.finite? || value.zero?
+      result = (yield value).to_f
+      result.zero? && value.negative? ? -0.0 : result
+    end
+
+    # Scales by a power of ten and rounds half away from zero (float.md §8).
+    def round_float(value, places)
+      return value if !value.finite? || places >= 324
+      result = if places < -323 then 0.0
+               # 10^309 and above exceed a float, so those places round the exact decimal.
+               elsif places > 308 then Decimal.from_float(value).round(places).to_f
+               else
+                 unit = 10.0**places
+                 scaled = value * unit
+                 scaled.finite? ? scaled.round(half: :up) / unit : value
+               end
+      negative = value.negative? || (1.0 / value).negative?
+      result.zero? && negative ? -0.0 : result
+    end
 
     def quote_literal(text)
       text.include?('\\') ? "E'" + text.gsub('\\') { '\\\\' }.gsub("'", "''") + "'" : "'" + text.gsub("'", "''") + "'"
@@ -650,33 +667,32 @@ when 'hex'
         raise Error.new('22023', 'invalid base64 end sequence',
                         hint: 'Input data is missing padding, is truncated, or is otherwise corrupted.') unless position.zero?
         Bytea.new(output)
-      when 'escape' then Types.cast(text, 'bytea')
+      when 'escape' then Types.escaped_bytes(text)
       else raise Error.new('22023', 'unrecognized encoding')
       end
     end
+    # PostgreSQL's range_union_internal, range_minus_internal and range_intersect_internal; 'merge'
+    # is the union that spans a gap.
     def range_set(op, a, b)
-      return b if a.empty && op != '*'
-      return a if b.empty && op != '*'
-      return RangeValue.new(nil, nil, element_type: a.element_type, empty: true) if a.empty || b.empty
-      left, right = a <= b ? [a, b] : [b, a]
-      if op == '-'
+      if a.empty || b.empty
+        return a if op == '-' || op == '*' && a.empty
+        return b if op == '*' || a.empty
+        return a
+      end
+      lowers, uppers = a.compare_lower(b), a.compare_upper(b)
+      case op
+      when '*'
+        return a.with_bounds(nil, nil) unless a.overlaps?(b)
+        a.with_bounds(lowers >= 0 ? a : b, uppers <= 0 ? a : b)
+      when '-'
         return a unless a.overlaps?(b)
-        return RangeValue.new(nil, nil, element_type: a.element_type, empty: true) if b.contains?(a)
-        raise Error.new('22000', 'result of range difference would not be contiguous') if a.contains?(b) && a.lower != b.lower && a.upper != b.upper
-        if left.equal?(a)
-          return RangeValue.new(a.lower, b.lower, (a.lower_inc ? '[' : '(') + (b.lower_inc ? ')' : ']'), element_type: a.element_type)
-        end
-        return RangeValue.new(b.upper, a.upper, (b.upper_inc ? '(' : '[') + (a.upper_inc ? ']' : ')'), element_type: a.element_type)
+        return a.with_bounds(nil, nil) if lowers >= 0 && uppers <= 0
+        raise Error.new('22000', 'result of range difference would not be contiguous') if lowers.negative? && uppers.positive?
+        lowers.negative? ? a.before(b) : a.after(b)
+      else
+        raise Error.new('22000', 'result of range union would not be contiguous') if op == '+' && !a.overlaps?(b) && !a.adjacent?(b)
+        a.with_bounds(lowers <= 0 ? a : b, uppers >= 0 ? a : b)
       end
-      if op == '*'
-        return RangeValue.new(nil, nil, element_type: a.element_type, empty: true) unless a.overlaps?(b)
-        lower, lower_inc = right.lower, right.lower_inc
-        upper_source = if a.upper.nil? then b elsif b.upper.nil? then a elsif Types.compare(a.upper, b.upper) < 0 then a else b end
-        return RangeValue.new(lower, upper_source.upper, (lower_inc ? '[' : '(') + (upper_source.upper_inc ? ']' : ')'), element_type: a.element_type)
-      end
-      raise Error.new('22000', 'result of range union would not be contiguous') if op == '+' && !a.overlaps?(b) && !a.adjacent?(b)
-      upper_source = if a.upper.nil? then a elsif b.upper.nil? then b elsif Types.compare(a.upper, b.upper) > 0 then a else b end
-      RangeValue.new(left.lower, upper_source.upper, (left.lower_inc ? '[' : '(') + (upper_source.upper_inc ? ']' : ')'), element_type: a.element_type)
     end
     def series(args, context)
       first, last, step = args
@@ -723,64 +739,6 @@ when 'hex'
       end
       IntervalValue.new(months, days, micros)
     end
-    def extract(unit, value, float: false)
-      unit = unit.downcase
-      if value.is_a?(IntervalValue)
-        result = case unit
-                 when 'year', 'years' then value.months / 12
-                 when 'month', 'months' then value.months.remainder(12)
-                 when 'day', 'days' then value.days
-                 when 'hour', 'hours' then value.micros / 3_600_000_000
-                 when 'minute', 'minutes' then (value.micros / 60_000_000).remainder(60)
-                 when 'second', 'seconds' then Decimal.new(value.micros.remainder(60_000_000), 6)
-                 when 'epoch' then Decimal.new(value.span, 6)
-                 else raise Error.new('22023', "unsupported interval unit #{unit}")
-                 end
-      else
-        micros = value.is_a?(DateValue) ? value.days * TimestampValue::DAY : value.micros
-        days, time = micros.divmod(TimestampValue::DAY)
-        year, month, day = DateValue.new(days).parts
-        result = case unit
-                 when 'year', 'years' then year
-                 when 'month', 'months' then month
-                 when 'day', 'days' then day
-                 when 'hour', 'hours' then time / 3_600_000_000
-                 when 'minute', 'minutes' then (time / 60_000_000) % 60
-                 when 'second', 'seconds' then Decimal.new(time % 60_000_000, 6)
-                 when 'millisecond', 'milliseconds' then Decimal.new(time % 60_000_000, 3)
-                 when 'microsecond', 'microseconds' then time % 60_000_000
-                 when 'epoch' then Decimal.new(micros, 6)
-                 when 'dow' then (days + 4) % 7
-                 when 'isodow' then (days + 3) % 7 + 1
-                 when 'doy' then days - DateValue.from_parts(year, 1, 1).days + 1
-                 when 'quarter' then (month - 1) / 3 + 1
-                 when 'decade' then year / 10
-                 when 'century' then (year + 99) / 100
-                 when 'millennium' then (year + 999) / 1000
-                 when 'timezone', 'timezone_hour', 'timezone_minute' then 0
-                 else raise Error.new('22023', "unsupported timestamp unit #{unit}")
-                 end
-      end
-      float ? result.to_f : Decimal.parse(result)
-    end
-    def date_trunc(unit, value)
-      micros = value.is_a?(DateValue) ? value.days * TimestampValue::DAY : value.micros
-      day, time = micros.divmod(TimestampValue::DAY)
-      year, month, date = DateValue.new(day).parts
-      case unit.downcase
-      when 'year' then month = date = 1; time = 0
-      when 'quarter' then month = (month - 1) / 3 * 3 + 1; date = 1; time = 0
-      when 'month' then date = 1; time = 0
-      when 'day' then time = 0
-      when 'hour' then time = time.div(3_600_000_000) * 3_600_000_000
-      when 'minute' then time = time.div(60_000_000) * 60_000_000
-      when 'second' then time = time.div(1_000_000) * 1_000_000
-      when 'milliseconds' then time = time.div(1000) * 1000
-      when 'microseconds' then nil
-      else raise Error.new('22023', 'unsupported date_trunc unit')
-      end
-      TimestampValue.new(DateValue.from_parts(year, month, date).days * TimestampValue::DAY + time, zoned: value.is_a?(TimestampValue) && value.zoned)
-    end
     def age(a, b, ordered: false)
       a = TimestampValue.parse(a)
       b = TimestampValue.parse(b)
@@ -795,13 +753,6 @@ when 'hex'
         days += next_month.days - DateValue.from_parts(by, bm, 1).days
       end
       IntervalValue.new(months, days, micros)
-    end
-    def strip_nulls(value, arrays)
-      case value
-      when Hash then value.reject { |_k, v| v.nil? }.transform_values { |v| strip_nulls(v, arrays) }
-      when Array then (arrays ? value.compact : value).map { |v| strip_nulls(v, arrays) }
-      else value
-      end
     end
   end
 end

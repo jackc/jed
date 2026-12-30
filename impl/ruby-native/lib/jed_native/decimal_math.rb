@@ -4,6 +4,7 @@ module JedNative
   # PostgreSQL's decimal range reductions and display-scale rules, using exact
   # Ruby integer coefficients throughout the numerical computation.
   module DecimalMath
+    MAX_RESULT_SCALE = 2000
     module_function
     def weight(value) = value.zero? ? 0 : (value.coefficient.abs.to_s.length - 1 - value.scale).div(4)
     def precision(value) = value.zero? ? 0 : value.coefficient.abs.to_s.length
@@ -114,10 +115,10 @@ module JedNative
     end
     def power(base, exponent, context)
       step(context, 0, false, base, exponent)
+      raise Error.new('2201F', 'zero raised to a negative power is undefined') if base.zero? && exponent.negative?
       integer = exponent.trunc
       if integer == exponent && integer.coefficient.between?(-2_147_483_648, 2_147_483_647)
         n = integer.coefficient
-        raise Error.new('2201F', 'zero raised to a negative power is undefined') if base.zero? && n.negative?
         estimate = 0
         unless base.zero?
           estimate = (ln_value(base.abs, 30, context).divide(ln_value(Decimal.new(10), 30, context), 30) * n).to_f
@@ -154,9 +155,11 @@ module JedNative
       local = [8 - ln_w, 0].max
       logarithm = ln_value(base, local, context)
       exponent_value = mul(logarithm, exponent, local)
+      if exponent_value.to_f.abs > MAX_RESULT_SCALE * 3.01
+        return Decimal.new(0, 1000) if exponent_value.negative?
+        Types.out_of_range('decimal')
+      end
       estimate = exponent_value.to_f * 0.434294481903252
-      Types.out_of_range('decimal') if estimate > Decimal::MAX_DIGITS
-      return Decimal.new(0, 1000) if estimate < -1000
       scale = scale_for(estimate.truncate, base, exponent)
       local = [[scale + estimate.truncate, 0].max - ln_w + 8, 0].max
       exponent_value = mul(ln_value(base, local, context), exponent, local)

@@ -1514,6 +1514,8 @@ module JedNative
     # The modifier list after '(' (grammar.md §6). A built-in type keeps the
     # precision and scale it understands; any other type keeps every argument
     # in :args, an identifier as a String.
+    UNSIGNED_MODIFIERS = %w[time timestamp timestamptz interval text varchar bpchar].push('character varying').freeze
+
     def modifier_list(name)
       args = [modifier_argument(name)]
       while accept(',')
@@ -1525,10 +1527,8 @@ module JedNative
       expect(')')
       return { args: args } unless builtin_type_word?(name)
       semantic('42601', "type #{name} takes at most two type modifiers") if args.length > 2
-      if %w[time timestamp timestamptz interval].include?(name)
-        semantic('42601', "type #{name} takes one precision") if args.length > 1
-        semantic('42601', "precision of type #{name} must not be negative") if args[0].negative?
-      end
+      semantic('42601', "type #{name} takes one precision") if args.length > 1 && %w[time timestamp timestamptz interval].include?(name)
+      semantic('42601', "a modifier of type #{name} must not be negative") if args[0].negative? && UNSIGNED_MODIFIERS.include?(name)
       { precision: args[0], scale: args[1] }
     end
 

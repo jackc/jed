@@ -130,23 +130,27 @@ module JedNative
           year = year.div(10) * 10 if unit == 'decade'
           if %w[century millennium].include?(unit)
             size = unit == 'century' ? 100 : 1000
-            year = year > 0 ? (year - 1).div(size) * size + 1 : -((1 - year).div(size) * size) + 1
+            year = year > 0 ? (year - 1).div(size) * size + 1 : -((size - year).div(size) * size) + 1
           end
         end
       end
       TimestampValue.new(TimeZoneData.finite(DateValue.from_parts(year, month, day).days * TimestampValue::DAY + time), zoned: value.zoned)
     end
 
+    def make_timestamp(args)
+      return nil if args.any?(&:nil?)
+      year, month, day, hour, minute, seconds = args
+      raise Error.new('22008', 'date/time field out of range') unless year != 0 && hour.between?(0, 24) && minute.between?(0, 59) && seconds.finite? && seconds.between?(0, 60) && (hour != 24 || minute.zero? && seconds.zero?)
+      year += 1 if year < 0
+      date = DateValue.from_parts(year, month, day)
+      micros = (seconds * 1_000_000).round(half: :even)
+      TimestampValue.new(TimeZoneData.finite(date.days * TimestampValue::DAY + (hour * 3600 + minute * 60) * 1_000_000 + micros))
+    end
+
     def call(name, args, context: nil, arg_types: nil)
       if name == 'make_timestamp'
         resolve_signature(name, arg_types || args.map { |arg| Types.infer(arg) })
-        return nil if args.any?(&:nil?)
-        year, month, day, hour, minute, seconds = args
-        raise Error.new('22008', 'date/time field out of range') unless year != 0 && hour.between?(0, 24) && minute.between?(0, 59) && seconds.finite? && seconds.between?(0, 60) && (hour != 24 || minute.zero? && seconds.zero?)
-        year += 1 if year < 0
-        date = DateValue.from_parts(year, month, day)
-        micros = (seconds * 1_000_000).round(half: :even)
-        return TimestampValue.new(TimeZoneData.finite(date.days * TimestampValue::DAY + (hour * 3600 + minute * 60) * 1_000_000 + micros))
+        return make_timestamp(args)
       elsif name == 'age' && context
         return nil if args.any?(&:nil?)
         values = args
@@ -176,10 +180,15 @@ module JedNative
   Functions.singleton_class.prepend(DateTimeFunctions)
 
   module DateTimeArguments
+    # A bare number, or NULL, in the float slot of the seconds.
+    def self.second_literal?(node)
+      node[:kind] == :literal && (node[:value].nil? || node[:untyped] && !node[:value].is_a?(String))
+    end
+
     def compile(node, columns)
       if node[:kind] == :call && %w[make_timestamp make_timestamptz].include?(node[:name])
         args = node[:args].each_with_index.map do |arg, index|
-          if index == 5 && arg[:kind] == :literal && (arg[:untyped] || arg[:value].nil?)
+          if index == 5 && DateTimeArguments.second_literal?(arg)
             { kind: :literal, value: arg[:value]&.to_f, type: 'f64' }
           else arg
           end
@@ -195,7 +204,7 @@ module JedNative
     def function(node, scope, wanted)
       if %w[make_timestamp make_timestamptz].include?(node[:name])
         args = node[:args].each_with_index.map do |arg, index|
-          index == 5 && arg[:kind] == :literal && (arg[:untyped] || arg[:value].nil?) ? { kind: :literal, value: arg[:value]&.to_f, type: 'f64' } : arg
+          index == 5 && DateTimeArguments.second_literal?(arg) ? { kind: :literal, value: arg[:value]&.to_f, type: 'f64' } : arg
         end
         return super(node.merge(args: args), scope, wanted)
       end

@@ -84,6 +84,30 @@ module JedNative
       parser.parse
       parser.last_tree
     end
+    # Every object member that is not null. The text of a json value keeps its member order and its
+    # repeated keys.
+    def without_nulls
+      return self.class.new(self.class.strip_nulls(@value)) if @binary
+      parser = JsonParser.new(to_s, spans: true)
+      parser.parse
+      self.class.parse(self.class.strip_null_text(parser.last_tree))
+    end
+    def self.strip_nulls(value)
+      case value
+      when Hash then value.compact.transform_values { |member| strip_nulls(member) }
+      when Array then value.map { |item| strip_nulls(item) }
+      else value
+      end
+    end
+    def self.strip_null_text(node)
+      case node[:kind]
+      when :object
+        members = node[:children].reject { |_key, child| child[:kind] == :scalar && child[:value].nil? }
+        "{#{members.map { |key, child| "#{escape(key)}:#{strip_null_text(child)}" }.join(',')}}"
+      when :array then "[#{node[:children].map { |child| strip_null_text(child) }.join(',')}]"
+      else render(node[:value], spaces: false)
+      end
+    end
     def decoded_value = @binary ? @value : JsonParser.new(to_s).parse
     def self.payload(value)
       case value

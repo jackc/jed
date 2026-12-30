@@ -31,7 +31,7 @@ module JedNative
         return TimestampValue.new(micros, zoned: !value.zoned)
       elsif name == 'make_timestamptz'
         return nil if args.any?(&:nil?)
-        wall = super('make_timestamp', args[0, 6], context: context, arg_types: arg_types&.first(6))
+        wall = make_timestamp(args[0, 6])
         context.charge_checked
         name = args[6]
         if name && (match = /\A([+-])(\d{1,4})(?::(\d{1,2})(?::(\d{1,2}))?)?\z/.match(name))
@@ -50,8 +50,8 @@ module JedNative
       elsif name == 'date_trunc' && args[1].is_a?(TimestampValue) && args[1].zoned
         return nil if args.any?(&:nil?)
         unit, value, zone_name = args
+        return date_trunc(unit, value) if value.micros.is_a?(Float)
         datetime_unit(unit, truncate: true)
-        return value if value.micros.is_a?(Float)
         zone = context.resolve_timezone(zone_name)
         context.charge_checked
         wall = TimestampValue.new(zone.instant_to_local(value.micros))

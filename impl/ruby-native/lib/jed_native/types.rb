@@ -24,9 +24,18 @@ module JedNative
       freeze
     end
 
+    # The exact decimal of a finite float (float.md §6). Its denominator is a power of two, so an odd
+    # numerator times that power of five has no trailing zero to trim.
+    def self.from_float(value)
+      ratio = value.to_r
+      scale = ratio.denominator.bit_length - 1
+      new(ratio.numerator * 5**scale, scale)
+    end
+
     def self.parse(value)
       return value if value.is_a?(self)
       return new(value) if value.is_a?(Integer)
+      return from_float(value) if value.is_a?(Float)
       text = value.to_s.strip
       return new(Types.parse_integer_text(text)) if /\A[+-]?0[xXoObB]/.match?(text)
       text = text.gsub(/(?<=\d)_(?=\d)/, '')
@@ -110,6 +119,12 @@ module JedNative
       q += 1 if r * 2 >= denominator
       q = -q if negative? != other.negative?
       self.class.new(q, scale)
+    end
+    # The whole quotient, truncated toward zero.
+    def quotient(other)
+      raise Error.new('22012', 'division by zero') if other.zero?
+      whole = (@coefficient.abs * 10**other.scale) / (other.coefficient.abs * 10**@scale)
+      self.class.new(negative? == other.negative? ? whole : -whole)
     end
     def %(other)
       other = self.class.parse(other)
@@ -506,13 +521,41 @@ module JedNative
     def <=>(other)
       return nil unless other.is_a?(RangeValue)
       return @empty ? (other.empty ? 0 : -1) : 1 if @empty || other.empty
-      cmp = if @lower.nil? then other.lower.nil? ? 0 : -1 elsif other.lower.nil? then 1 else Types.compare(@lower, other.lower) end
-      return cmp unless cmp.zero?
-      return @lower_inc ? -1 : 1 if @lower_inc != other.lower_inc
-      cmp = if @upper.nil? then other.upper.nil? ? 0 : 1 elsif other.upper.nil? then -1 else Types.compare(@upper, other.upper) end
-      return cmp unless cmp.zero?
-      @upper_inc == other.upper_inc ? 0 : (@upper_inc ? 1 : -1)
+      lowers = compare_lower(other)
+      lowers.zero? ? compare_upper(other) : lowers
     end
+
+    # Order of the two lower bounds: an unbounded one is first, and an inclusive one is before an
+    # exclusive one of the same value.
+    def compare_lower(other)
+      return @lower.nil? ? (other.lower.nil? ? 0 : -1) : 1 if @lower.nil? || other.lower.nil?
+      order = Types.compare(@lower, other.lower)
+      return order unless order.zero? && @lower_inc != other.lower_inc
+      @lower_inc ? -1 : 1
+    end
+
+    def compare_upper(other)
+      return @upper.nil? ? (other.upper.nil? ? 0 : 1) : -1 if @upper.nil? || other.upper.nil?
+      order = Types.compare(@upper, other.upper)
+      return order unless order.zero? && @upper_inc != other.upper_inc
+      @upper_inc ? 1 : -1
+    end
+
+    # The range from one range's lower bound to another's upper bound; empty without them.
+    def with_bounds(low, high)
+      return self.class.new(nil, nil, element_type: @element_type, empty: true) unless low
+      spanning(low.lower, low.lower_inc, high.upper, high.upper_inc)
+    end
+
+    # What this range holds before, or after, another that overlaps it.
+    def before(other) = spanning(@lower, @lower_inc, other.lower, !other.lower_inc)
+    def after(other) = spanning(other.upper, !other.upper_inc, @upper, @upper_inc)
+
+    def spanning(lower, lower_inc, upper, upper_inc)
+      self.class.new(lower, upper, "#{lower_inc ? '[' : '('}#{upper_inc ? ']' : ')'}", element_type: @element_type)
+    end
+    private :spanning
+
     def contains?(value)
       return true if value.is_a?(RangeValue) && value.empty
       return false if @empty
@@ -603,6 +646,15 @@ module JedNative
       else value.respond_to?(:sql_type) ? value.sql_type : 'unknown'
       end
     end
+    # The escape form of bytea: a backslash starts another backslash or three octal digits.
+    def escaped_bytes(text)
+      bytes = text.b.gsub(/\\(?:\\|[0-3][0-7]{2})?/n) do |escape|
+        raise Error.new('22P02', 'invalid input syntax for type bytea') if escape.length == 1
+        escape.length == 2 ? '\\' : escape[1..].to_i(8).chr
+      end
+      Bytea.new(bytes)
+    end
+
     def cast(value, type, source_type: nil)
       return nil if value.nil?
       type = normalize(type)
@@ -705,26 +757,7 @@ end
           raise Error.new('22P02', 'invalid hexadecimal bytea') unless hex.length.even? && /\A[0-9a-f]*\z/i.match?(hex)
           Bytea.new([hex].pack('H*'))
         else
-          bytes = +''.b
-          offset = 0
-          while offset < text.bytesize
-            byte = text.getbyte(offset)
-            offset += 1
-            if byte == 92
-              if text.getbyte(offset) == 92
-                bytes << 92
-                offset += 1
-              elsif (octal = text.byteslice(offset, 3)) && /\A[0-3][0-7]{2}\z/.match?(octal)
-                bytes << octal.to_i(8)
-                offset += 3
-              else
-                raise Error.new('22P02', 'invalid bytea escape')
-              end
-            else
-              bytes << byte
-            end
-          end
-          Bytea.new(bytes)
+          escaped_bytes(text)
         end
       when 'uuid'
         return value if value.is_a?(UUID)
@@ -931,8 +964,12 @@ end
         raise Error.new('22012', 'division by zero') if b.zero? && !(a.is_a?(Float) && a.nan?)
         result = a.is_a?(Integer) && b.is_a?(Integer) ? (a.abs / b.abs) * (a.negative? != b.negative? ? -1 : 1) : a / b
       when '%', 'mod'
-        raise Error.new('22012', 'division by zero') if b.zero?
-        result = a.is_a?(Integer) ? a.remainder(b) : a % b
+        raise Error.new('22012', 'division by zero') if b.zero? && !(a.is_a?(Float) && a.nan?)
+        result = if a.is_a?(Integer) then a.remainder(b)
+                 # The result has the dividend's sign, a zero included.
+                 elsif a.is_a?(Float) then a.negative? || a.zero? && (1.0 / a).negative? ? -(a.abs % b.abs) : a % b.abs
+                 else a % b
+                 end
       when '^' then result = a**b
       else raise Error.new('0A000', "unsupported binary operator #{op}")
       end

@@ -67,7 +67,9 @@ module JedNative
     def compile(node, columns)
       if node[:kind] == :json_constructor || node[:kind] == :is_json
         arg = compile(node[:expr], columns)
-        raise Error.new('42804', 'JSON expression requires JSON or text') unless %w[text json jsonb null unknown].include?(arg.type)
+        admitted = %w[text bpchar null unknown]
+        admitted += %w[json jsonb] if node[:kind] == :is_json
+        raise Error.new('42804', "cannot use type #{arg.type} as JSON input") unless admitted.include?(arg.type)
         return Expression.new(kind: node[:kind], type: node[:kind] == :is_json ? 'boolean' : 'json', args: [arg], extra: node)
       end
       super
@@ -78,7 +80,7 @@ module JedNative
         charge_checked
         value = evaluate(expression.args[0], row, group)
         return nil if value.nil?
-        value = JsonValue.parse(value)
+        value = JsonValue.parse(cast_value(value, 'text'))
         raise Error.new('22030', 'duplicate JSON object key') if expression.extra[:unique] && !value.unique_keys?
         return value
       elsif expression.kind == :is_json
@@ -86,7 +88,7 @@ module JedNative
         value = evaluate(expression.args[0], row, group)
         return nil if value.nil?
         begin
-          json = value.is_a?(JsonValue) ? value : JsonValue.parse(value)
+          json = value.is_a?(JsonValue) ? value : JsonValue.parse(cast_value(value, 'text'))
           kind = expression.extra[:json_kind]
           answer = !kind || kind == 'value' || kind == json.type_name || kind == 'scalar' && !%w[array object].include?(json.type_name)
           answer &&= json.unique_keys? if expression.extra[:unique]

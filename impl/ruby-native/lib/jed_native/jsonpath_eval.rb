@@ -304,9 +304,6 @@ module JedNative
 
     def method_items(step, value, origin)
       name, args = step.values_at(:name, :args)
-      if %w[datetime date time time_tz timestamp timestamp_tz].include?(name)
-        json_error('0A000', 'JSON path datetime methods are not supported')
-      end
       if name == 'keyvalue'
         json_error('2203C', 'keyvalue requires an object') unless value.is_a?(Hash)
         initialize_layout unless @layout_initialized

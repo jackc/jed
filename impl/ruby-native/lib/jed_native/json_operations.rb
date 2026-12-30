@@ -149,7 +149,7 @@ module JedNative
 
     def json_adapt_argument(argument, type)
       return argument unless type
-      if argument.kind == :literal && %w[text null unknown].include?(argument.type)
+      if argument.kind == :literal && (%w[null unknown].include?(argument.type) || argument.type == 'text' && (type == 'text' || argument.extra&.dig(:untyped)))
         return Expression.new(kind: :literal, type: type, value: cast_value(argument.value, type))
       end
       raise Error.new('42883', 'invalid JSON argument type') unless argument.type == type || argument.type == 'unknown'

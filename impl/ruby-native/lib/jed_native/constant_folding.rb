@@ -183,11 +183,13 @@ module JedNative
         type = expression.type.to_s
         source = expression.args&.first&.type.to_s
         !type.end_with?(']') && !Types::RANGES.key?(type) && !@types.key?(type) && !source.end_with?(']') &&
-          !(type != source && FOLD_DATETIMES.include?(type) && FOLD_DATETIMES.include?(source))
+          !(type != source && FOLD_DATETIMES.include?(type) && FOLD_DATETIMES.include?(source)) &&
+          !(source == 'interval' && type == 'time' || source == 'time' && type == 'interval' || type == 'time' && %w[text bpchar].include?(source))
       when :unary then FOLD_UNARY.include?(expression.value)
       when :binary
         expression.value == '||' && %w[text bytea].include?(expression.type) ||
-          FOLD_ARITHMETIC.include?(expression.value) || FOLD_COMPARISONS.include?(expression.value) ||
+          FOLD_ARITHMETIC.include?(expression.value) && expression.args.none? { |a| Types::RANGES.key?(a.type) } ||
+          FOLD_COMPARISONS.include?(expression.value) ||
           FOLD_LIKE.include?(expression.value) || expression.value == 'and' || expression.value == 'or'
       when :case, :array, :width_bucket_array, :variadic_count, :datetime_format, :number_format then true
       when :call then FOLD_CALLS.include?(expression.value) || fold_safe_function?(expression)
