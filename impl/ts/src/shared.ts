@@ -123,7 +123,7 @@ import {
   storageBytes,
   writeKeyBlockSteps,
 } from "./persist.ts";
-import { incrActive, incrDue, incrForeign, reuseGeneration } from "./incr_reclaim.ts";
+import { incrActive, incrDue, incrForeign, incrVerify, reuseGeneration } from "./incr_reclaim.ts";
 import type { Durability } from "./idle_flush.ts";
 import type { Statement } from "./ast.ts";
 
@@ -914,7 +914,6 @@ class SharedCore {
     this.yieldTimer = null;
     if (role.engine !== null) {
       const engine = role.engine;
-      engine.reclaimWithinSession = true;
       // An owner's idle flusher takes the writer gate, so it never flushes beside a client's
       // begin_write flush or commit (validated-cow.md §4.1).
       const service = role.service;
@@ -1688,7 +1687,7 @@ class SharedCore {
     }
     // The reader-liveness watermark (transactions.md §8) gates two things at the main-domain commit:
     //   - canReclaim (oldest_live == the new version, i.e. no reader live at an older version) lets the
-    //     periodic COMPACT recompute the free-list (freeing this commit's fresh orphans);
+    //     leak-triggered rebuild recompute the free-list, and merges every generation of listed orphans;
     //   - canReuse (oldest_live ≥ the free-list's generation) lets this commit REUSE the free-list — a
     //     page dead at generation G is only safe to overwrite once no reader pins a version older than G.
     // Both consult the SAME registry; single-handle / all-readers-current keeps oldest_live == committed,
@@ -1699,6 +1698,7 @@ class SharedCore {
       prev: this.committed,
       canCompact: this.canCompactCommitted(),
       stagesRows,
+      oldest,
     };
     yield* persistSteps(
       this.storage,
@@ -1741,7 +1741,9 @@ class SharedCore {
       const att = this.attachments.get(name);
       if (prev === undefined || att === undefined) continue;
       let reuse = true;
-      let compactable = canCompact;
+      // An in-memory attachment merges its listed pages only when the handle has no live reader at
+      // all (transactions.md §8): a reader's version does not order an attachment's commits.
+      let compactable = !this.hasLiveReaders();
       if (att.svc !== null) {
         // A service attachment's commit runs through its inner handle: its reader registry (which
         // counts other processes' pins when it owns the file) gates reuse and compaction.
@@ -1765,11 +1767,14 @@ class SharedCore {
     const oldest = this.oldestLiveVersion(this.committed.txid + 1n);
     const reuse =
       this.client !== null ? this.client.reuseGrant : oldest >= this.storage.freeGenTxid;
+    // The watermark by version, so an in-memory main plans with the generations its commit will have
+    // merged (incremental-reclaim.md §10).
     yield* precheckBudgetSteps(this.storage, main, reuse, {
       name: this.domainName(),
       prev: this.committed,
       canCompact,
       stagesRows: mainStagesRows,
+      oldest,
     });
   }
 
@@ -1786,7 +1791,7 @@ class SharedCore {
   }
 
   // hasLiveReaders reports whether any cross-session reader currently pins a committed snapshot (the
-  // live registry, transactions.md §8) — the within-session compaction watermark for a host attachment
+  // live registry, transactions.md §8) — the reclamation watermark for a host attachment
   // (attached-databases.md §5): the committing writer holds the writer flag but is not itself in `live`,
   // so an empty registry means no other session can observe a page the commit is about to reclaim.
   hasLiveReaders(): boolean {
@@ -1794,12 +1799,13 @@ class SharedCore {
   }
 
   // adoptAttachments adopts the in-memory attachment commits commitTx staged, after main persisted and
-  // the roots published (attached-databases.md §5): advance each attachment's page accounting and run
-  // its post-commit compaction relative to its now-published root in attached. Compaction is safe only
-  // when no cross-session reader pins an older root (the live registry; the committing writer holds the
-  // gate but is not in live) — read here, after publish. The commit is already published, so a
-  // compaction walk that cannot read a page only skips this reclamation: the free list stays the
-  // plan's, and the read error surfaces on the next read of that page.
+  // the roots published (attached-databases.md §5): advance each attachment's page accounting and list
+  // the pages its commit orphaned, now that its root in attached is published. The leak rebuild of a
+  // store loaded from an image runs only when no cross-session reader pins an older root (the live
+  // registry; the committing writer holds the gate but is not in live) — read here, after publish. The
+  // commit is already published, so a rebuild walk that cannot read a page only skips that rebuild: the
+  // free list stays the commit's, and the read error surfaces on the next read of that page. The
+  // invariant check (incrVerify) is test tooling and is not swallowed.
   adoptAttachments(staged: StagedCommit[], attached: Map<string, Snapshot>): void {
     if (staged.length === 0) return;
     const canReclaim = !this.hasLiveReaders();
@@ -1809,8 +1815,9 @@ class SharedCore {
       if (att === undefined || snap === undefined) continue;
       try {
         adoptStaged(att.storage, snap, commit, canReclaim);
-      } catch {
-        // See above: an unreadable page skips reclamation; the commit stands.
+      } catch (error) {
+        // See above: an unreadable page skips the rebuild; the commit stands.
+        if (incrVerify.enabled) throw error;
       }
     }
   }
@@ -2081,11 +2088,16 @@ function* rekeyStorageSteps(
       // The scratch domain spills past the handle's page-cache budget, like a temp domain.
       const budget = Math.max(capacity, 1 << 20);
       const built = snap.emptied(capOf(st.pageSize, target !== null), build.paging!);
+      // The build stages one snapshot again and again; a clone of its last staged state stands for the
+      // committed snapshot whose pages the next stage orphans.
+      let lastStaged: Snapshot | null = null;
       snap.rebuildRows(built, resident ? Infinity : Math.floor(budget / 4), (s) => {
         if (resident) return;
-        const staged = stageTemp(build, s, budget, sink);
+        const staged = stageTemp(build, s, lastStaged, true, budget, sink);
         adoptStaged(build, s, staged, true);
         s.clearStaged();
+        s.freezeMutationGenerations();
+        lastStaged = s.clone();
       });
       if (path !== null) {
         return fileCompactor!(st.fileHost, path, built, st.pageSize, txid, old, capacity, rekey);
@@ -2120,6 +2132,7 @@ function* adoptRewrittenSteps(st: Engine, paging: SharedPaging): Steps<Snapshot>
   st.freeGenTxid = loaded.freeGenTxid;
   st.incr = loaded.incr;
   st.live = loaded.live;
+  st.initial = []; // the loaded snapshot adopted its image's catalog tree
   st.storageBudget.lastCatRoot = 0;
   st.dirSynced = true; // compaction's own directory barrier made the new entry durable
   return loaded.committed;
@@ -2343,10 +2356,6 @@ export class Database {
       handoff?: ServiceHandoffHost;
     } = {},
   ): Database {
-    // v25: the main domain (file or in-memory) reclaims within-session — the open path reads the
-    // persisted free-list and no longer reconstructs it, so mid-session orphans must be returned at each
-    // commit or they would leak permanently (format.md *Reclamation*).
-    engine.reclaimWithinSession = true;
     const core = new SharedCore(engine.committed, engine, coordinator);
     core.readOnly = engine.readOnly;
     if (pageService.handoff !== undefined) {
@@ -2544,8 +2553,6 @@ export class Database {
         coordinator?.close();
         throw engineError("duplicate_object", `database "${name}" already exists`);
       }
-      // v25: a file attachment persists + reclaims like the main file domain.
-      engine.reclaimWithinSession = true;
       engine.storageBudget.limit = source.maxStorageBytes ?? 0n;
       storage = engine; // its stores fault through engine.paging (bound at load); storePaging stays unset
       root = engine.committed;

@@ -1725,6 +1725,20 @@ func (r *simRunner) checkLive() error {
 	return simCheckLive(r.db)
 }
 
+// checkTemp checks a session's temp domain after its commit (simulation-testing.md §8.3): a
+// never-reopened store lists every page it orphans, so each body page below its high-water is
+// reachable from the committed temp root or on its free list, and none is both. Read faults are
+// suspended, like every oracle read.
+func (r *simRunner) checkTemp(s *Session) error {
+	e := s.engine
+	if e.tempStorage == nil || !e.tempStorage.incrMemory() {
+		return nil
+	}
+	r.fs.oracle = true
+	defer func() { r.fs.oracle = false }()
+	return e.tempStorage.incrCheckMemory(e.session.tempCommitted)
+}
+
 // committedView is the version and digest of database d a fresh read session sees.
 func (r *simRunner) committedView(d *simDB) (uint64, string, bool) {
 	rs := r.db.readSession()
@@ -1841,6 +1855,10 @@ func (r *simRunner) stepCommit(i int, st simStep) {
 		}
 	}
 	r.emit(`{"i":%d,"op":"commit","sid":%q,"version":%d%s%s}`, i, st.sid, versions["main"], r.versionsJSON(versions), role)
+	if err := r.checkTemp(ss.s); err != nil {
+		r.fail(i, "after commit: temp domain: %v", err)
+		return
+	}
 	quiet := r.quiet()
 	for k, d := range dbs {
 		if _, pinned := ss.pins[d.name]; !pinned {

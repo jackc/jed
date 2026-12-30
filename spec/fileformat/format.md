@@ -3421,18 +3421,24 @@ periodic rebuild. The list's bytes are unchanged; what a commit puts on it is th
   legitimately hold back — not up to twice its live size, as the v25 periodic rule
   (`compact_growth × L`) allowed.
 
-- **In-memory stores keep the periodic rebuild.** A pure in-memory database or attachment and a
-  session temp domain (no meta, never reopened) rebuild after a commit once the pages off their free
-  list — `page_count − |free-list|`, the live pages plus the dead ones no list holds — exceed both
-  `compact_min_pages` and `compact_growth × L`, where `L` is the live count the last rebuild found.
-  Measured off the list rather than by `page_count` (which shrinks only by truncation), the rebuild
-  is amortized O(height)/commit.
+- **In-memory stores follow the same rule with an in-memory list.** A pure in-memory database or
+  attachment and a session temp domain (no meta, never reopened) write no `page_type 7` page and no
+  manifest page, so a commit's orphan set is its B-tree, overflow and GiST orphans alone. The commit
+  lists them on the store's in-memory free list and does not reuse any of them: they are pages of the
+  still-committed root until the new root is adopted. Nothing is held, nothing leaks, and no rebuild
+  runs, so after every commit each body page below the high-water is live or listed
+  ([incremental-reclaim.md §10](../design/incremental-reclaim.md#10-in-memory-stores)). Through
+  format v95's first binaries these stores rebuilt their list periodically instead, once the pages
+  off it passed `compact_growth × L` (the live count at the last rebuild), and held up to twice
+  their live pages. A store loaded from an image that carried leaks keeps the backstop above.
 
 **The watermark (transactions.md §8).** A page reachable at a live reader's pinned version must not be
 recycled, so **reuse** of the free-list is gated on the reader-liveness watermark. Each storage tracks
 `free_gen_txid` — the version the base free-list is "as of" (the last rebuild's `txid`, or the
 committed version at open); every page in it is dead at that version. Each later commit's listed
-orphans form a **generation** tagged with that commit's `txid`, kept in memory only. Before planning,
+orphans form a **generation** tagged with that commit's `txid`, kept in memory only (file and
+in-memory stores alike; a temp domain or an in-memory attachment, whose versions are not the
+handle's, merges all of its generations or none, transactions.md §8). Before planning,
 every generation whose `txid ≤ oldest_live_txid` merges into the base (`free_gen_txid` rises to the
 largest merged `txid`), and a commit reuses only the base, and only when
 `oldest_live_txid ≥ free_gen_txid`; otherwise it allocates from the high-water and the list waits

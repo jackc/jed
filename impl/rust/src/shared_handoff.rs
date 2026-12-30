@@ -972,7 +972,7 @@ impl Shared {
         let budget = BudgetCtx {
             name: self.domain_name(),
             prev: &prev,
-            can_compact: false,
+            no_readers: false,
             stages_rows,
             oldest: None,
         };

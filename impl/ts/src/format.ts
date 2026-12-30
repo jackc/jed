@@ -7279,14 +7279,27 @@ export function* liveAfterIdsSteps(
   prev: Snapshot,
   paging: SharedPaging,
 ): Steps<{ live: LiveCount; ids: number[] }> {
-  const ids: number[] = [];
-  yield* orphanedTreePageIdsSteps(prev, write.kept, write.sharedChains, paging, paging.cap(), ids);
-  yield* orphanedGistPagesSteps(prev, write.kept, ids);
+  const ids = yield* orphanedPageIdsSteps(prev, write, paging);
   const live = count.live + write.pages.length + write.retained - ids.length;
   if (live < 0 || live > 0xffff_ffff) {
     throw engineError("data_corrupted", "live page count out of range");
   }
   return { live: { live }, ids };
+}
+
+// orphanedPageIdsSteps lists the pages of prev that write orphans (incremental-reclaim.md §3.1 items 1
+// and 3): its B-tree nodes outside the subtrees write shares with it, the overflow chains of the
+// orphaned leaves except those a rewritten record kept, and its GiST pages outside retained subtrees.
+// Unsorted.
+export function* orphanedPageIdsSteps(
+  prev: Snapshot,
+  write: IncrementalWrite,
+  paging: SharedPaging,
+): Steps<number[]> {
+  const ids: number[] = [];
+  yield* orphanedTreePageIdsSteps(prev, write.kept, write.sharedChains, paging, paging.cap(), ids);
+  yield* orphanedGistPagesSteps(prev, write.kept, ids);
+  return ids;
 }
 
 // orphanedTreePageIdsSteps is orphanedTreePages listing the pages into out instead of counting them.
@@ -8098,17 +8111,28 @@ export function* unlockPagerSteps(
 // newTempStorage builds a fresh per-domain storage Engine for a TEMP snapshot (temp-tables.md §6,
 // bplus-reshape.md): a private in-RAM MemoryBlockStore read/written through the SAME pager + packed-leaf
 // path as an in-memory database, with a PINNED (unbounded) pool — a temp domain is resident by
-// definition (§5) — and within-session compaction ON, so its copy-on-write orphans are reclaimed rather
-// than leaked (a temp store is never reopened, so reconstruct-on-open never runs). It seeds the store
+// definition (§5) — whose commits list their copy-on-write orphans on the in-RAM free list
+// (incremental-reclaim.md §10), so they are reclaimed rather than leaked. It seeds the store
 // with the empty from-scratch image exactly as an in-memory database does (loadEngine), so its pageCount
 // starts past the meta slots. Zero file writes: this byte store is entirely separate from the main
-// database file. Only its storage fields (paging/pageCount/freePages/reclaimWithinSession) are used — its
-// committed snapshot is unused, like the shared core's storage Engine (shared.ts). environment is the
-// owning handle's (a temp domain uses its handle's environment — environment.md §3).
+// database file. Only its storage fields (paging/pageCount/freePages and the reclamation state) are
+// used — its committed snapshot is unused, like the shared core's storage Engine (shared.ts).
+// environment is the owning handle's (a temp domain uses its handle's environment — environment.md §3).
 export function newTempStorage(pageSize: number, environment: Environment): Engine {
   const st = loadEngine(toImage(new Snapshot(environment, 0n), pageSize, 0n), environment);
-  st.reclaimWithinSession = true;
+  recordInitialPages(st);
   return st;
+}
+
+// recordInitialPages records the body pages of the empty image fresh scratch domain st was seeded with
+// (incremental-reclaim.md §10). The domain's first snapshot is built empty, not loaded from this image,
+// so its first commit orphans the image's body pages (the empty catalog tree) rather than finding them
+// by a walk.
+function recordInitialPages(st: Engine): void {
+  const initial: number[] = [];
+  for (let page = capFirstBody(st.paging!.cap()); page < st.pageCount; page++) initial.push(page);
+  st.initial = initial;
+  st.live = { live: initial.length };
 }
 
 // newScratchStorage builds a rebuild's scratch domain (DEK rotation and conversion, spec/fileformat/
@@ -8122,14 +8146,14 @@ export function newScratchStorage(
   const image = toImage(new Snapshot(environment, 0n), pageSize, 0n, codec);
   const pager = Pager.fromStore(MemoryBlockStore.owning(image));
   const st = loadEnginePaged(new SharedPaging(pager, Number.MAX_SAFE_INTEGER, codec), environment);
-  st.reclaimWithinSession = true;
+  recordInitialPages(st);
   return st;
 }
 
 // newAttachedStorage builds a fresh, empty in-RAM storage Engine for a host-attached DATABASE-scoped
 // in-memory database (spec/design/attached-databases.md §6) — the same recipe as newTempStorage (a
-// MemoryBlockStore seeded with the empty from-scratch image, a pinned/unbounded pool, within-session
-// compaction on), differing only in that its root is DATABASE-scoped (published into the core's
+// MemoryBlockStore seeded with the empty from-scratch image, a pinned/unbounded pool, each commit's
+// orphans listed), differing only in that its root is DATABASE-scoped (published into the core's
 // attached roots and pinned by the cross-session watermark) rather than session-private. In Slice 1b
 // every attachment is in-memory; a file-backed attachment (Slice 2) would open a FileBlockStore here.
 export function newAttachedStorage(pageSize: number, environment: Environment): Engine {
@@ -8719,7 +8743,8 @@ export function* planFreeListSteps(
   }
 }
 
-// reclaimWalks counts the reachability rebuilds of file commits (test observability).
+// reclaimWalks counts the reachability rebuilds of the free list, file and in-memory (test
+// observability).
 export const reclaimWalks = { count: 0 };
 
 // FreeListPlan is a commit's free-list plan (planFreeListSteps).

@@ -2,7 +2,10 @@ package jed
 
 // Incremental free-list reclamation (spec/design/incremental-reclaim.md; format.md *Reclamation*).
 // Each file commit lists the pages it orphans in its own persisted free list, so dead pages do not wait
-// for a reachability rebuild.
+// for a reachability rebuild. A never-reopened store (an in-memory database or attachment, a session
+// temp domain) follows the same rule with an in-memory list (design doc §10): it has no fallback meta,
+// no batch and no persisted chain, so nothing is held and no rebuild runs unless the store was loaded
+// from an image that carried leaks.
 //
 // The rules (design doc §3):
 //   - commit T lists its orphans in its own free list, but never reuses them itself: they are
@@ -16,6 +19,7 @@ package jed
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sync/atomic"
 )
@@ -36,7 +40,7 @@ var incrVerify = os.Getenv("JED_INCR_VERIFY") == "on"
 // it caused (§8.3), are gone.
 func incrOn() bool { return !leafSym && !leafSymCol }
 
-// reclaimWalks counts reachability rebuilds of file commits (test observability).
+// reclaimWalks counts reachability rebuilds of the free list, file and in-memory (test observability).
 var reclaimWalks atomic.Uint64
 
 // incrState is a file storage's incremental-reclamation state. Nothing in it is persisted: it is
@@ -86,6 +90,150 @@ func (st *storage) incrActive() bool {
 		st.incr = &incrState{}
 	}
 	return true
+}
+
+// incrMemory is whether this never-reopened store (an in-memory database or attachment, a session temp
+// domain, in RAM or spilled) lists each commit's orphans (incremental-reclaim.md §10). Under the Go-only
+// symbol-table prototype it falls back to the periodic rebuild (maybeCompact), like a file.
+func (st *storage) incrMemory() bool {
+	if !incrOn() || st.path != "" || st.serviceClient {
+		return false
+	}
+	if st.incr == nil {
+		st.incr = &incrState{known: true}
+	}
+	return true
+}
+
+// memReclaim is what an in-memory commit's plan records for its adoption: the live count it
+// publishes, the orphans it lists (never reused by this commit: they are pages of the still-committed
+// root), and whether the leak trigger was due before the commit.
+type memReclaim struct {
+	live   liveCount
+	listed []uint32
+	due    bool
+}
+
+// incrMergeBudget merges the generations the commit's reader watermark allows: by version where the
+// domain knows its oldest reader (main), and all of them or none for an attachment, whose commits a
+// reader's version does not order: all when the handle has no live reader (attachmentQuiet).
+func (st *storage) incrMergeBudget(budget *budgetCtx) {
+	switch {
+	case budget == nil || !st.incrMemory():
+	case budget.oldestKnown:
+		st.incrMerge(budget.oldest)
+	case budget.canCompact:
+		st.incrMerge(math.MaxUint64)
+	}
+}
+
+// incrPlanMemory computes what in-memory commit write orphans, before any page is written: the tree
+// and overflow pages of prev (the committed snapshot; nil when the domain has none) outside the
+// subtrees write shares with it, the body pages of a fresh domain's empty image (st.initial), and, for
+// a store loaded from an image, that image's free-list chain and manifest pages.
+func (st *storage) incrPlanMemory(write incrementalWrite, prev *snapshot) (*memReclaim, error) {
+	in := st.incr
+	m := &memReclaim{due: st.incrDue()}
+	in.tree = nil
+	live := int64(st.live.live) + int64(len(write.pages))
+	if prev != nil {
+		ids, err := orphanedTreePageIDs(prev, write.kept, write.sharedChains, st.paging, st.paging.cap())
+		if err != nil {
+			return nil, err
+		}
+		in.tree = ids
+	}
+	in.tree = append(in.tree, st.initial...)
+	live -= int64(len(in.tree))
+	if live < 0 || live > math.MaxUint32 {
+		in.tree = nil
+		return nil, newError(DataCorrupted, "live page count out of range")
+	}
+	m.live = liveCount{live: uint32(live)}
+	m.listed = st.incrOrphanPages(write, true)
+	in.tree = nil
+	// A healthy store orphans each page once, and none that its free list holds. A store loaded from
+	// a corrupt image can do either (a page with two referrers, a free list that names a live page):
+	// fail closed here, before anything is written, rather than at adoption.
+	for i := 1; i < len(m.listed); i++ {
+		if m.listed[i] == m.listed[i-1] {
+			return nil, newError(DataCorrupted, "a page is referenced twice")
+		}
+	}
+	for i, j := 0, 0; i < len(m.listed) && j < len(st.freePages); {
+		switch {
+		case m.listed[i] < st.freePages[j]:
+			i++
+		case m.listed[i] > st.freePages[j]:
+			j++
+		default:
+			return nil, newError(DataCorrupted, "a referenced page is on the free list")
+		}
+	}
+	return m, nil
+}
+
+// incrAdoptMemory adopts an in-memory commit's reclamation once its root is committed: the orphans
+// join the free list as the generation of snap's version, reusable from the next commit under the
+// reader watermark. A store loaded from an image may hold dead pages no list names; the file's leak
+// trigger rebuilds the list for them (canReclaim: no reader pins an older version).
+func (st *storage) incrAdoptMemory(snap *snapshot, staged stagedCommit, canReclaim bool) error {
+	in, m := st.incr, staged.mem
+	st.freePages, st.freeChain = mergeSortedU32(staged.freeRemaining, m.listed), nil
+	if len(m.listed) > 0 {
+		in.gens = append(in.gens, freeGen{txid: snap.txid, pages: m.listed})
+	}
+	in.manifest, in.manifestCount, in.known, in.held = nil, 0, true, nil
+	st.initial = nil
+	st.live = m.live
+	if m.due && canReclaim {
+		reached, err := st.rebuildFreeList(snap, staged.written)
+		if err != nil {
+			return err
+		}
+		in.gens, in.tolerated = nil, 0
+		st.live = liveCount{live: uint32(reached)}
+	}
+	if incrVerify {
+		if err := st.incrCheckMemory(snap); err != nil {
+			panic(err.Error())
+		}
+	}
+	return nil
+}
+
+// incrCheckMemory checks the invariant of an in-memory store after a commit adopted snap
+// (incremental-reclaim.md §10.4): every body page below the high-water is reachable from the committed
+// root or on the free list, none is both, and the live count is the reachable count. A store loaded
+// from an image keeps the leaks it began with (tolerated) until a rebuild. Run after every commit
+// under JED_INCR_VERIFY, and by the simulator on a session's temp domain (simulation-testing.md §8.3).
+func (st *storage) incrCheckMemory(snap *snapshot) error {
+	reached, err := snap.reachablePages(st.paging, nil)
+	if err != nil {
+		return nil // an injected read fault: the check cannot run
+	}
+	// Before its first commit a fresh scratch domain still counts its empty image's pages as live.
+	for _, p := range st.initial {
+		reached[p] = true
+	}
+	free := make(map[uint32]bool, len(st.freePages))
+	for _, p := range st.freePages {
+		if reached[p] {
+			return fmt.Errorf("incremental reclaim: listed page %d is live at txid %d", p, snap.txid)
+		}
+		free[p] = true
+	}
+	var leaked []uint32
+	for p := st.paging.cap().firstBody(); p < st.pageCount; p++ {
+		if !reached[p] && !free[p] {
+			leaked = append(leaked, p)
+		}
+	}
+	if len(leaked) != st.incr.tolerated || uint32(len(reached)) != st.live.live {
+		return fmt.Errorf("incremental reclaim: in-memory txid %d has %d dead pages unlisted (%d expected) %v; %d reachable, live count %d",
+			snap.txid, len(leaked), st.incr.tolerated, leaked[:min(len(leaked), 20)], len(reached), st.live.live)
+	}
+	return nil
 }
 
 // incrMerge folds every generation no reader can still observe into the base generation.
@@ -149,35 +297,7 @@ func (st *storage) incrDue() bool {
 // written inside the pending batch, which are held (pending is the batch's pending set). A commit
 // planned with nothing pending also lists the held pages.
 func (st *storage) incrOrphans(write incrementalWrite, pending []manifestEntry) (listable, held []uint32) {
-	in := st.incr
-	all := append([]uint32(nil), in.tree...)
-	keySet := make(map[uint32]bool, len(write.retainedIDs))
-	// Deferral (remap.go): a retained interior is still live at the page the previous snapshot's node holds, which the
-	// orphan walk reports because it has to descend through that node.
-	for _, p := range write.retainedIDs {
-		keySet[p] = true
-	}
-	if in.known {
-		all = append(all, in.manifest...)
-	}
-	if st.freeChain != nil {
-		for _, r := range st.freeChain.refs {
-			all = append(all, r.page)
-		}
-	}
-	if len(pending) == 0 {
-		all = append(all, in.held...)
-	}
-	if len(keySet) > 0 {
-		kept := all[:0]
-		for _, p := range all {
-			if !keySet[p] {
-				kept = append(kept, p)
-			}
-		}
-		all = kept
-	}
-	sortUint32s(all)
+	all := st.incrOrphanPages(write, len(pending) == 0)
 	for i := 1; i < len(all); i++ {
 		if all[i] == all[i-1] {
 			panic(fmt.Sprintf("incremental reclaim: page %d orphaned twice", all[i]))
@@ -198,6 +318,42 @@ func (st *storage) incrOrphans(write incrementalWrite, pending []manifestEntry) 
 		}
 	}
 	return listable, held
+}
+
+// incrOrphanPages is every page the commit being planned orphans, ascending: the tree pages
+// (in.tree), the previous manifest and free-list chain pages, and, withHeld, the held pages. A page
+// appears twice only in a store loaded from a corrupt image.
+func (st *storage) incrOrphanPages(write incrementalWrite, withHeld bool) []uint32 {
+	in := st.incr
+	all := append([]uint32(nil), in.tree...)
+	keySet := make(map[uint32]bool, len(write.retainedIDs))
+	// Deferral (remap.go): a retained interior is still live at the page the previous snapshot's node holds, which the
+	// orphan walk reports because it has to descend through that node.
+	for _, p := range write.retainedIDs {
+		keySet[p] = true
+	}
+	if in.known {
+		all = append(all, in.manifest...)
+	}
+	if st.freeChain != nil {
+		for _, r := range st.freeChain.refs {
+			all = append(all, r.page)
+		}
+	}
+	if withHeld {
+		all = append(all, in.held...)
+	}
+	if len(keySet) > 0 {
+		kept := all[:0]
+		for _, p := range all {
+			if !keySet[p] {
+				kept = append(kept, p)
+			}
+		}
+		all = kept
+	}
+	sortUint32s(all)
+	return all
 }
 
 // incrAfter records a published incremental commit.

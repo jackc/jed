@@ -190,12 +190,12 @@ cleaned up. The Rust `storage_bytes(name)`, Go `StorageBytes(name)`, and TypeScr
 `await db.storageBytes(name)` gauges report the committed bytes the limit checks, excluding pending
 writes. TypeScript accepts and returns `bigint` bytes. The measure depends on where the database lives.
 
-**In-memory databases** count their pages: the page high-water times the page size. A commit that
-would raise it past the limit first reclaims any dead pages. jed keeps freed pages for reuse and
-reclaims them in batches, so a database under a limit of B bytes reliably holds about B/2 bytes of
-live pages and may hold up to B. A commit that fits in freed pages always succeeds, even when a
-lowered limit is already below the current size. A read session that predates the last commit can
-keep dead pages from being reclaimed; closing it frees them for the next commit.
+**In-memory databases** count their pages: the page high-water times the page size. Each commit
+frees the pages it replaces, and the next commit reuses them. A commit writes its new pages before
+the old ones are free, so a database under a limit of B bytes holds B bytes of live pages less the
+pages its largest commit writes. A commit that fits in freed pages always succeeds, even when a
+lowered limit is already below the current size. A read session keeps the pages freed after it
+opened from being reused; closing it releases them to the next commit.
 
 **File-backed databases** count their **live pages**: the pages reachable from the current schema
 and data, times the page size. Pages freed by deletes and updates do not count, and neither does

@@ -374,7 +374,9 @@ pub(crate) struct Storage {
     /// The free-list (P6.2 + v25, transactions.md §8): pages dead at the list's generation, reused
     /// lowest-first by the incremental commit allocator. Reuse is gated on the reader-liveness watermark
     /// by `free_gen_txid` — a page is reused only once no reader pins a version older than the generation.
-    /// The main file/in-memory domain rebuilds this within-session (v25 continuous reclamation); temp too.
+    /// Every commit of a file's owner and of an in-memory or temp domain lists the pages it orphans
+    /// here (incremental-reclaim.md §3.2, §10.2); those of the generations not yet merged
+    /// (`incr.gens`) are on the list but not reusable.
     free_pages: Vec<u32>,
     /// The shared pager + bounded leaf buffer pool — one per file, shared by every store/snapshot.
     paging: Arc<crate::paging::SharedPaging>,
@@ -387,17 +389,13 @@ pub(crate) struct Storage {
     /// so read-only database directories never receive spill files. `None` for hosts with no spill
     /// backing.
     spill: Option<Arc<dyn crate::spillhost::SpillHost>>,
-    /// Turns on within-session free-list compaction ([`Storage::maybe_compact`]): the never-reopened
-    /// in-RAM temp domains set it (temp-tables.md §6, bplus-reshape.md), so their copy-on-write orphans
-    /// are reclaimed rather than leaked. The main file/in-memory domain ALSO sets it (v25 — continuous
-    /// within-session reclamation); its within-session reuse is watermark-gated by `free_gen_txid` (§8).
-    reclaim_within_session: bool,
     /// Whether this temp domain has spilled from its in-RAM store to a scratch file in the host spill
     /// directory (temp-tables.md §6). Once spilled it stays spilled; its pool is then bounded by
     /// `temp_buffers` instead of pinned. Always `false` for a main or attached domain.
     spilled: bool,
-    /// The reachable page count recorded at the last compaction — the cheap trigger basis: compaction
-    /// re-runs only once the pages off the free list pass ~2× it (periodic ~2× bound, no per-commit walk).
+    /// The reachable page count recorded at a file's last free-list rebuild — the trigger basis of a
+    /// commit that does not reclaim incrementally (a page client's, [`crate::format::plan_free_list`]);
+    /// `0` marks a reclaimable set that is unknown. Unused for an in-memory or temp domain.
     live_at_compaction: u32,
     /// The version the current `free_pages` list is "as of" — the last compaction's txid, or the
     /// committed version at open. It gates within-session reuse under the reader-liveness watermark
@@ -410,8 +408,8 @@ pub(crate) struct Storage {
     /// The persisted free list's own chain pages, in chain order (a file-backed domain): the next
     /// commit orphans them (incremental-reclaim.md §3.1).
     free_chain: Vec<u32>,
-    /// The incremental-reclamation state of a file-backed domain ([`crate::incr_reclaim`]); `None`
-    /// until first used, and for an in-memory or temp domain.
+    /// The incremental-reclamation state ([`crate::incr_reclaim`]): of a file-backed domain, or of an
+    /// in-memory or temp domain (incremental-reclaim.md §10). `None` until first used.
     incr: Option<crate::incr_reclaim::IncrState>,
     /// The committed-storage budget (memory.md §8): the in-memory form (Q4a) or the file form (§8.7).
     budget: StorageBudget,
@@ -420,9 +418,13 @@ pub(crate) struct Storage {
     /// after a compaction, when the meta of its image records them. The integrity check compares it
     /// with its pinned version, so it never reads another commit's accounting.
     adopted_txid: Option<u64>,
-    /// The live-page accounting of a file-backed domain's committed state (memory.md §8.7); unused
-    /// for an in-memory domain.
+    /// The live-page accounting of the domain's committed state (memory.md §8.7): persisted in a
+    /// file's meta, and kept for an in-memory domain's reclamation (incremental-reclaim.md §10).
     live: crate::format::LiveCount,
+    /// The body pages of the empty image a fresh scratch domain (temp, in-memory attachment, rebuild
+    /// scratch) was seeded with. Its first snapshot does not adopt that image's catalog tree, so the
+    /// first commit lists these pages as orphans; empty afterwards.
+    initial: Vec<u32>,
     /// The file host a file-backed domain's compaction goes through ([`crate::filehost`]); `None`
     /// is the OS. Only the deterministic simulator sets another.
     files: Option<Arc<dyn crate::filehost::FileHost>>,
@@ -476,40 +478,42 @@ pub(crate) fn cap_flush(paging: &crate::paging::SharedPaging) -> Result<()> {
     result
 }
 
-/// The budget context of one in-memory domain's commit (memory.md §8.3): its name (for the `54P06`
-/// message), its committed snapshot (what a forced compaction rebuilds the free list from), and whether
-/// the reader watermark allows compacting that snapshot — no live reader pins an older version.
+/// The budget context of one domain's commit (memory.md §8.3, §8.7): its name (for the `54P06`
+/// message), its committed snapshot (the one whose pages the commit orphans), and the reader
+/// watermark its free-list generations merge under.
 pub(crate) struct BudgetCtx<'a> {
     pub(crate) name: &'a str,
     pub(crate) prev: &'a Snapshot,
-    pub(crate) can_compact: bool,
+    /// The handle has no live reader at all: an in-memory attachment's commit may then reuse every
+    /// page an earlier commit listed (incremental-reclaim.md §10). Reader versions are main's, and
+    /// an attachment-only commit does not advance main's version, so a reader at the current main
+    /// version may still hold an older attachment root: only an empty registry proves none does.
+    /// Read only where `oldest` is unknown; `false` for a file commit, which does not use it.
+    pub(crate) no_readers: bool,
     /// Whether the commit stages any record version; one that stages none and does not grow the
     /// catalog is admitted over the limit (the repair exemption, memory.md §8.3).
     pub(crate) stages_rows: bool,
-    /// The reader watermark the commit was gated by, when known (the main domain's commit): it lets
-    /// older free-list generations be reused under a pinned reader (incremental-reclaim.md §3.3).
+    /// The reader watermark the commit was gated by, when known (the main domain's commit and its
+    /// precheck): it lets older free-list generations be reused under a pinned reader
+    /// (incremental-reclaim.md §3.3).
     pub(crate) oldest: Option<u64>,
 }
 
-/// The `max_storage_bytes` state of one domain (memory.md §8.1–§8.3, §8.7): the limit, plus what
-/// the last successful commit wrote, so a commit that would exceed the limit can first compact the
-/// committed snapshot (its catalog root and written pages — the latter cover a GiST R-tree, which
-/// [`crate::format::reachable_pages`] cannot see).
+/// The `max_storage_bytes` state of one domain (memory.md §8.1–§8.3, §8.7): the limit, plus the
+/// catalog root the last in-memory commit wrote, which the integrity check reads
+/// ([`Storage::integrity_generation`]).
 #[derive(Default)]
 struct StorageBudget {
     /// Positive: the limit in bytes over `page_count × page_size`. Zero or negative: unlimited.
     limit: i64,
-    /// The catalog root the last commit wrote; page `0` before the first commit (nothing to reclaim yet).
+    /// The catalog root the last commit wrote; page `0` before the first commit.
     last_cat_root: crate::format::PageRef,
-    /// The pages the last commit wrote.
-    last_written: Vec<u32>,
 }
 
 impl StorageBudget {
-    /// Remember a successful in-memory commit's catalog root and written pages.
+    /// Remember a successful in-memory commit's catalog root.
     fn record(&mut self, staged: &StagedCommit) {
         self.last_cat_root = staged.root;
-        self.last_written = staged.written.clone();
     }
 }
 
@@ -517,16 +521,38 @@ impl StorageBudget {
 /// yet adopted (attached-databases.md §5). The pages occupy only free-list slots and pages past the
 /// high-water, none reachable from the published root, so dropping a staged commit leaves the storage
 /// exactly as the published root needs it; the next commit re-plans the same pages. Adopting it
-/// ([`Storage::adopt_staged`]) advances the high-water, free list, and budget record, then runs the
-/// post-commit compaction relative to the new root — which is sound only once that root is published.
+/// ([`Storage::adopt_staged`]) advances the high-water, the budget record and the live count, and
+/// puts the pages the commit orphaned on the free list — which is sound only once that root is
+/// published.
 pub(crate) struct StagedCommit {
     /// The attachment the commit belongs to (empty for a temp domain, which adopts in place).
     name: String,
     root: crate::format::PageRef,
     page_count: u32,
     free_remaining: Vec<u32>,
-    /// The pages the commit wrote (unioned into the compaction's live set; the budget record).
+    /// The pages the commit wrote (unioned into the live set of a leak-triggered rebuild).
     written: Vec<u32>,
+    /// The commit's reclamation plan ([`crate::incr_reclaim`]).
+    mem: crate::incr_reclaim::MemReclaim,
+}
+
+impl StagedCommit {
+    /// Summarize a written incremental plan and its reclamation plan, taking the plan's remaining
+    /// free pages.
+    fn new(
+        name: String,
+        write: &mut crate::format::IncrementalWrite,
+        mem: crate::incr_reclaim::MemReclaim,
+    ) -> StagedCommit {
+        StagedCommit {
+            name,
+            root: write.root,
+            page_count: write.page_count,
+            free_remaining: std::mem::take(&mut write.free_remaining),
+            written: write.pages.iter().map(|(index, _)| *index).collect(),
+            mem,
+        }
+    }
 }
 
 /// How many session-local temp domains have spilled to a scratch file in this process
@@ -537,11 +563,11 @@ pub static TEMP_SPILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 impl Storage {
     /// A fresh per-domain storage identity for a TEMP snapshot (temp-tables.md §6, bplus-reshape.md): a
     /// private in-RAM `MemoryBlockStore` read/written through the SAME pager + packed-leaf path as an
-    /// in-memory database, with a PINNED (unbounded) pool — a temp domain is resident by definition (§5)
-    /// — and within-session compaction ON, so its copy-on-write orphans are reclaimed rather than leaked
-    /// (a temp store is never reopened, so reconstruct-on-open never runs). Seeded with the empty
-    /// from-scratch image exactly as an in-memory database, so `page_count` starts past the meta slots.
-    /// Zero file writes: this byte store is entirely separate from the main database file.
+    /// in-memory database, with a PINNED (unbounded) pool — a temp domain is resident by definition (§5).
+    /// Each commit lists its copy-on-write orphans on the in-RAM free list (incremental-reclaim.md
+    /// §10), so they are reclaimed rather than leaked (a temp store is never reopened). Seeded with
+    /// the empty from-scratch image exactly as an in-memory database, so `page_count` starts past the
+    /// meta slots. Zero file writes: this byte store is entirely separate from the main database file.
     pub(crate) fn new_temp(page_size: u32) -> Storage {
         Storage::new_scratch(page_size, None).expect("a fresh temp image always opens")
     }
@@ -560,16 +586,19 @@ impl Storage {
         if codec.is_some() {
             pager.set_encrypted();
         }
+        // Pinned/unbounded pool, mirroring an in-memory database (resident by definition).
+        let paging = crate::paging::SharedPaging::with_codec(pager, usize::MAX, codec);
+        // The domain's first snapshot is built empty, not loaded from this image, so its first commit
+        // orphans the image's body pages (the empty catalog tree) rather than finding them by a walk.
+        let initial: Vec<u32> = (paging.cap().first_body()..page_count).collect();
         Ok(Storage {
             page_size,
             page_count,
             free_pages: Vec::new(),
-            // Pinned/unbounded pool, mirroring an in-memory database (resident by definition).
-            paging: crate::paging::SharedPaging::with_codec(pager, usize::MAX, codec),
+            paging,
             read_only: false,
             path: None,
             spill: None,
-            reclaim_within_session: true,
             spilled: false,
             live_at_compaction: 0,
             free_gen_txid: 0,
@@ -577,7 +606,10 @@ impl Storage {
             incr: None,
             budget: StorageBudget::default(),
             adopted_txid: None,
-            live: crate::format::LiveCount::default(),
+            live: crate::format::LiveCount {
+                live: initial.len() as u32,
+            },
+            initial,
             files: None,
             dir_synced: false,
             record_commits: false,
@@ -695,15 +727,26 @@ impl Storage {
     /// never) and the host has a spill directory, the in-RAM store migrates to a scratch file there and
     /// the pool is bounded by `temp_buffers`. Residency only — the page layout, and so results, cost,
     /// and the `54P03` point, are unchanged.
+    ///
+    /// `prev` is the domain's committed snapshot, whose pages this commit orphans (`None` before the
+    /// first commit of a scratch build). `can_merge` is the session's cursor watermark: with no
+    /// streaming cursor open over the domain, every listed orphan is reusable
+    /// (incremental-reclaim.md §10).
     pub(crate) fn stage_temp(
         &mut self,
         snap: &mut Snapshot,
+        prev: Option<&Snapshot>,
+        can_merge: bool,
         temp_buffers: usize,
         spill: Option<&Arc<dyn crate::spillhost::SpillHost>>,
     ) -> Result<StagedCommit> {
         // A temp/in-memory store keeps its free-list in RAM (no meta), so it persists no free-list
-        // pages; within-session reclamation is the post-commit RAM rebuild (`maybe_compact`).
-        let staged = self.stage_in_memory(snap, None, String::new())?;
+        // pages.
+        if can_merge {
+            self.incr_memory();
+            self.incr_merge(u64::MAX);
+        }
+        let staged = self.stage_planned(snap, None, prev, String::new())?;
         let bytes = staged.page_count as u64 * self.page_size as u64;
         if !self.spilled
             && temp_buffers > 0
@@ -743,7 +786,31 @@ impl Storage {
         budget: Option<&BudgetCtx<'_>>,
         name: String,
     ) -> Result<StagedCommit> {
-        let write = self.plan_in_memory(snap, true, budget)?;
+        self.incr_merge_budget(budget);
+        self.stage_planned(snap, budget, budget.map(|ctx| ctx.prev), name)
+    }
+
+    /// [`stage_in_memory`](Self::stage_in_memory) after the generations the reader watermark allows
+    /// are merged. `prev` is the domain's committed snapshot (`None` when it has none): the commit
+    /// lists the pages it orphans in it.
+    fn stage_planned(
+        &mut self,
+        snap: &mut Snapshot,
+        budget: Option<&BudgetCtx<'_>>,
+        prev: Option<&Snapshot>,
+        name: String,
+    ) -> Result<StagedCommit> {
+        // The base of the free list is always reusable here: a page reaches it only when no reader
+        // pinned a version at which it was live, and a later reader pins a later version
+        // (transactions.md §8).
+        let mut write = self.plan_in_memory(snap, true, budget)?;
+        let mem = match self.incr_plan_memory(&write, prev) {
+            Ok(mem) => mem,
+            Err(e) => {
+                snap.unassign_pages(&write.pages);
+                return Err(e);
+            }
+        };
         {
             let mut pager = self.paging.pager();
             pager.reserve(write.page_count)?;
@@ -753,24 +820,21 @@ impl Storage {
             // No meta write, no sync: never reopened, no durability barrier.
         }
         // Invalidate rewritten pages AFTER the pager guard drops — pool-then-pager order (paging.rs): a
-        // no-op unless compaction handed a freed page id back for a new node.
+        // no-op unless the plan drew a free page id for a new node.
         for (index, _) in &write.pages {
             self.paging.invalidate(*index);
         }
+        let staged = StagedCommit::new(name, &mut write, mem);
         snap.publish_gist_roots(write.gist_roots);
         snap.cat_grew = false; // the commit is planned and written; the fact was its plan's
         snap.demote_clean_leaves();
-        Ok(StagedCommit {
-            name,
-            root: write.root,
-            page_count: write.page_count,
-            written: write.pages.iter().map(|(index, _)| *index).collect(),
-            free_remaining: write.free_remaining,
-        })
+        Ok(staged)
     }
 
-    /// The second half of [`stage_temp`](Self::stage_temp) / [`stage_in_memory`](Self::stage_in_memory): adopt a staged commit's page accounting
-    /// and run the post-commit compaction relative to `snap`, its now-committed root.
+    /// The second half of [`stage_temp`](Self::stage_temp) / [`stage_in_memory`](Self::stage_in_memory):
+    /// adopt a staged commit's page accounting relative to `snap`, its now-committed root. The pages
+    /// the commit orphaned join the free list (incremental-reclaim.md §10.2). `can_reclaim` is
+    /// whether no reader pins an older version, which the leak-triggered rebuild needs.
     pub(crate) fn adopt_staged(
         &mut self,
         snap: &Snapshot,
@@ -780,26 +844,32 @@ impl Storage {
         self.page_count = staged.page_count;
         self.adopted_txid = Some(snap.txid);
         self.budget.record(&staged);
-        self.free_pages = staged.free_remaining;
-        self.maybe_compact(snap, &staged.written, can_reclaim)
+        self.incr_adopt_memory(snap, staged, can_reclaim)
     }
 
     /// Plan an in-memory commit's page allocation under the domain's `max_storage_bytes` limit
     /// (memory.md §8.3), before any page is written. Without a budget context (a temp domain, which
-    /// `max_temp_storage_bytes` bounds) or under an unlimited limit this is the plain incremental plan. A plan
-    /// that raises the high-water past the limit first compacts the committed snapshot when the
-    /// watermark allows, then re-plans; if it still does not fit the commit fails `54P06`.
+    /// `max_temp_storage_bytes` bounds) or under an unlimited limit this is the plain incremental plan.
+    /// The plan reuses only the base of the free list: a page of an unmerged generation may still
+    /// be read by a pinned reader. A plan that raises the high-water past the limit fails `54P06`
+    /// unless the repair exemption admits it; every dead page is already listed, so there is nothing
+    /// to compact (incremental-reclaim.md §10.6).
     fn plan_in_memory(
         &mut self,
         snap: &mut Snapshot,
         reuse: bool,
         budget: Option<&BudgetCtx<'_>>,
     ) -> Result<crate::format::IncrementalWrite> {
-        let write = snap.incremental_image(
+        let allowed = self
+            .incr_memory()
+            .newer()
+            .map(|newer| crate::incr_reclaim::exclude_newer(None, &newer, &self.free_pages));
+        let write = snap.incremental_image_allowed(
             self.page_size,
             self.page_count,
             &self.free_pages,
             reuse,
+            allowed.as_ref(),
             Some(&self.paging),
         )?;
         let Some(ctx) = budget else {
@@ -807,22 +877,6 @@ impl Storage {
         };
         if self.fits(&write) {
             return Ok(write);
-        }
-        if ctx.can_compact && self.force_compact(ctx.prev)? {
-            // Planning assigned set-once page ids to the dirty nodes; clear them so the re-plan draws
-            // from the enlarged free list.
-            snap.unassign_pages(&write.pages);
-            let write = snap.incremental_image(
-                self.page_size,
-                self.page_count,
-                &self.free_pages,
-                true,
-                Some(&self.paging),
-            )?;
-            if self.fits(&write) {
-                return Ok(write);
-            }
-            return self.admit_repair(write, ctx);
         }
         self.admit_repair(write, ctx)
     }
@@ -881,30 +935,10 @@ impl Storage {
             || u64::from(write.page_count) * u64::from(self.page_size) <= self.budget.limit as u64
     }
 
-    /// The forced compaction of memory.md §8.3: rebuild the free list from the committed snapshot
-    /// `prev` (the last commit's catalog root and written pages), ignoring the periodic trigger. Returns
-    /// whether it freed any page the free list did not already hold.
-    fn force_compact(&mut self, prev: &Snapshot) -> Result<bool> {
-        if self.budget.last_cat_root.page == 0 {
-            return Ok(false); // no commit yet: nothing has been orphaned
-        }
-        let mut reached = crate::format::reachable_pages(prev, &self.paging, None)?;
-        reached.extend(self.budget.last_written.iter().copied());
-        let free: Vec<u32> = (self.paging.cap().first_body()..self.page_count)
-            .filter(|p| !reached.contains(p))
-            .collect();
-        if free.len() <= self.free_pages.len() {
-            return Ok(false);
-        }
-        self.free_pages = free;
-        self.live_at_compaction = reached.len() as u32;
-        self.free_gen_txid = prev.txid;
-        Ok(true)
-    }
-
-    /// Check an in-memory domain's budget ahead of a multi-root commit (memory.md §8.3), so a rejection
-    /// in a domain committed later publishes no domain's pages: plan (with any forced compaction), then
-    /// release the plan's page ids. The real commit re-plans the same allocation.
+    /// Check a domain's budget ahead of a multi-root commit (memory.md §8.3, §8.7), so a rejection
+    /// in a domain committed later publishes no domain's pages: plan (an in-memory domain after the
+    /// merge its commit will make; a file with its live-page admission), then release the plan's page
+    /// ids. The real commit re-plans the same allocation.
     pub(crate) fn precheck_budget(
         &mut self,
         snap: &Snapshot,
@@ -937,6 +971,7 @@ impl Storage {
             snap.unassign_pages(&write.pages);
             return admitted.map(|_| ());
         }
+        self.incr_merge_budget(Some(budget));
         let write = self.plan_in_memory(snap, reuse, Some(budget))?;
         snap.unassign_pages(&write.pages);
         Ok(())
@@ -1324,8 +1359,9 @@ impl Storage {
             snap.cat_grew = false; // the commit is done; the fact was its plan's
             Ok(())
         } else {
+            self.incr_merge_budget(budget);
             let write = self.plan_in_memory(snap, can_reuse, budget)?;
-            self.commit_in_memory(snap, write, can_reclaim)?;
+            self.commit_in_memory(snap, write, budget.map(|ctx| ctx.prev), can_reclaim)?;
             snap.cat_grew = false; // as above
             Ok(())
         }
@@ -1502,9 +1538,10 @@ impl Storage {
         Ok(cap_reached)
     }
 
-    /// Whether this domain's commits reclaim incrementally (incremental-reclaim.md): a file's owner
-    /// (or alone process). A page client's commit is planned against its owner's free list and leaves
-    /// its orphans unlisted; an in-memory or temp domain keeps its post-commit rebuild.
+    /// Whether this file domain's commits reclaim incrementally (incremental-reclaim.md): a file's
+    /// owner (or alone process). A page client's commit is planned against its owner's free list and
+    /// leaves its orphans unlisted. (An in-memory or temp domain always reclaims incrementally, by
+    /// the in-memory form of the rule: [`incr_memory`](Self::incr_memory).)
     fn incr_on(&self) -> bool {
         self.path.is_some() && !self.service_client
     }
@@ -1553,17 +1590,192 @@ impl Storage {
         crate::incr_reclaim::leak_due(self.incr_leaked(), self.live.live)
     }
 
+    /// The reclamation state of this never-reopened store (an in-memory database or attachment, a
+    /// session temp domain in RAM or spilled, a rebuild's scratch domain), which lists each commit's
+    /// orphans (incremental-reclaim.md §10); created when there is none yet.
+    fn incr_memory(&mut self) -> &mut crate::incr_reclaim::IncrState {
+        self.incr
+            .get_or_insert_with(crate::incr_reclaim::IncrState::fresh)
+    }
+
+    /// Merge the generations an in-memory commit's reader watermark allows: by version where the
+    /// domain knows its oldest reader (main); all of them, or none, where it knows only whether the
+    /// handle has any live reader (an attachment).
+    fn incr_merge_budget(&mut self, budget: Option<&BudgetCtx<'_>>) {
+        let Some(ctx) = budget else {
+            return;
+        };
+        self.incr_memory();
+        if let Some(oldest) = ctx.oldest {
+            self.incr_merge(oldest);
+        } else if ctx.no_readers {
+            self.incr_merge(u64::MAX);
+        }
+    }
+
+    /// What the in-memory commit of `write` orphans, computed before any page is written: the tree
+    /// and overflow pages of `prev` (the committed snapshot; `None` when the domain has none) outside
+    /// the subtrees `write` shares with it, the body pages of a fresh domain's empty image
+    /// (`initial`), and, for a store loaded from an image, that image's free-list chain and manifest
+    /// pages.
+    fn incr_plan_memory(
+        &mut self,
+        write: &crate::format::IncrementalWrite,
+        prev: Option<&Snapshot>,
+    ) -> Result<crate::incr_reclaim::MemReclaim> {
+        let due = self.incr_due();
+        let mut tree = match prev {
+            Some(prev) => crate::format::orphaned_tree_page_ids(
+                prev,
+                &write.kept,
+                &write.shared_chains,
+                &self.paging,
+                self.paging.cap(),
+            )?,
+            None => Vec::new(),
+        };
+        tree.extend_from_slice(&self.initial);
+        let live = i64::from(self.live.live) + write.pages.len() as i64 - tree.len() as i64;
+        let live = u32::try_from(live).map_err(|_| {
+            EngineError::new(SqlState::DataCorrupted, "live page count out of range")
+        })?;
+        let incr = self
+            .incr
+            .get_or_insert_with(crate::incr_reclaim::IncrState::fresh);
+        incr.tree = tree;
+        let listed = incr.orphan_pages(&self.free_chain, true, write);
+        incr.tree.clear();
+        // A healthy store orphans each page once, and none that its free list holds. A store loaded
+        // from a corrupt image can do either (a page with two referrers, a free list that names a
+        // live page): fail closed here, before anything is written, rather than at adoption.
+        if crate::incr_reclaim::repeated(&listed).is_some() {
+            return Err(EngineError::new(
+                SqlState::DataCorrupted,
+                "a page is referenced twice",
+            ));
+        }
+        if crate::incr_reclaim::shared_page(&self.free_pages, &listed).is_some() {
+            return Err(EngineError::new(
+                SqlState::DataCorrupted,
+                "a referenced page is on the free list",
+            ));
+        }
+        Ok(crate::incr_reclaim::MemReclaim {
+            live: crate::format::LiveCount { live },
+            listed,
+            due,
+        })
+    }
+
+    /// Adopt an in-memory commit's reclamation once its root is committed: the orphans join the free
+    /// list as the generation of `snap`'s version, reusable from the next commit under the reader
+    /// watermark. A store loaded from an image may hold dead pages no list names; the file's leak
+    /// trigger rebuilds the list for them (`can_reclaim`: no reader pins an older version).
+    fn incr_adopt_memory(
+        &mut self,
+        snap: &Snapshot,
+        staged: StagedCommit,
+        can_reclaim: bool,
+    ) -> Result<()> {
+        let mem = staged.mem;
+        if !mem.listed.is_empty() {
+            self.incr_memory().gens.push(crate::incr_reclaim::FreeGen {
+                txid: snap.txid,
+                pages: mem.listed.clone(),
+            });
+        }
+        self.free_pages = crate::incr_reclaim::merge_sorted(staged.free_remaining, mem.listed);
+        self.free_chain.clear();
+        let incr = self.incr_memory();
+        incr.manifest.clear();
+        incr.manifest_count = 0;
+        incr.known = true;
+        incr.held.clear();
+        self.initial.clear();
+        self.live = mem.live;
+        if mem.due && can_reclaim {
+            let reached = self.rebuild_free_list(snap, &staged.written)?;
+            let incr = self.incr_memory();
+            incr.gens.clear();
+            incr.tolerated = 0;
+            self.live = crate::format::LiveCount {
+                live: reached as u32,
+            };
+        }
+        if crate::incr_reclaim::incr_verify()
+            && let Err(broken) = self.incr_check_memory(snap)
+        {
+            panic!("{broken}");
+        }
+        Ok(())
+    }
+
+    /// Replace the in-RAM free list with every body page below the high-water that `snap` does not
+    /// reach (`written`: the pages its commit wrote), and report how many it reaches. The caller has
+    /// checked that no reader pins a version older than `snap`'s. Only a store loaded from an image
+    /// that carried unlisted dead pages reaches this (incremental-reclaim.md §10.4).
+    fn rebuild_free_list(&mut self, snap: &Snapshot, written: &[u32]) -> Result<usize> {
+        let mut reached = crate::format::reachable_pages(snap, &self.paging, None)?;
+        reached.extend(written.iter().copied());
+        self.free_pages = (self.paging.cap().first_body()..self.page_count)
+            .filter(|p| !reached.contains(p))
+            .collect();
+        self.free_chain.clear();
+        self.free_gen_txid = snap.txid; // the recomputed list is proven dead at snap.txid (the §8 gate)
+        crate::format::RECLAIM_WALKS.with(|w| w.set(w.get() + 1));
+        Ok(reached.len())
+    }
+
+    /// Check the invariant of an in-memory store after a commit adopted `snap`
+    /// (incremental-reclaim.md §10.4): every body page below the high-water is reachable from the
+    /// committed root or on the free list, none is both, and the live count is the reachable count. A
+    /// store loaded from an image keeps the leaks it began with (`tolerated`) until a rebuild. Run
+    /// after every commit under [`crate::incr_reclaim::incr_verify`], and by the simulator on a
+    /// session's temp domain (simulation-testing.md §8.3). `Err` says what is broken.
+    pub(crate) fn incr_check_memory(&self, snap: &Snapshot) -> std::result::Result<(), String> {
+        let Ok(mut reached) = crate::format::reachable_pages(snap, &self.paging, None) else {
+            return Ok(()); // an injected read fault: the check cannot run
+        };
+        // Before its first commit a fresh scratch domain still counts its empty image's pages as live.
+        reached.extend(self.initial.iter().copied());
+        let free: HashSet<u32> = self.free_pages.iter().copied().collect();
+        for p in &self.free_pages {
+            if reached.contains(p) {
+                return Err(format!(
+                    "incremental reclaim: listed page {p} is live at txid {}",
+                    snap.txid
+                ));
+            }
+        }
+        let leaked: Vec<u32> = (self.paging.cap().first_body()..self.page_count)
+            .filter(|p| !reached.contains(p) && !free.contains(p))
+            .collect();
+        let tolerated = self.incr.as_ref().map_or(0, |incr| incr.tolerated);
+        if leaked.len() as i64 != tolerated || reached.len() as u32 != self.live.live {
+            return Err(format!(
+                "incremental reclaim: in-memory txid {} has {} dead pages unlisted ({tolerated} expected) {:?}; {} reachable, live count {}",
+                snap.txid,
+                leaked.len(),
+                &leaked[..leaked.len().min(20)],
+                reached.len(),
+                self.live.live
+            ));
+        }
+        Ok(())
+    }
+
     /// The IN-MEMORY branch of [`commit_durable`]: a `MemoryBlockStore` is never reopened, so it keeps
     /// its free-list in RAM and persists NO `page_type 7` pages (writing them would waste memory pages);
-    /// the meta write + `sync` are no-ops on the store. Within-session reclamation is a **post-commit**
-    /// RAM rebuild ([`Storage::maybe_compact`]) — there is no reopen to worry about, so it need not be
-    /// in-commit.
+    /// the meta write + `sync` are no-ops on the store. The commit lists the pages it orphans in
+    /// `prev`, the committed snapshot, on that in-RAM list (incremental-reclaim.md §10).
     fn commit_in_memory(
         &mut self,
         snap: &mut Snapshot,
-        write: crate::format::IncrementalWrite,
+        mut write: crate::format::IncrementalWrite,
+        prev: Option<&Snapshot>,
         can_reclaim: bool,
     ) -> Result<()> {
+        let mem = self.incr_plan_memory(&write, prev)?;
         // A memory store is never reopened, so its meta carries no live-page count (memory.md §8.7).
         let meta = crate::format::meta_page(
             crate::format::Cap::plain(self.page_size),
@@ -1587,49 +1799,9 @@ impl Storage {
         for (index, _) in &write.pages {
             self.paging.invalidate(*index);
         }
-        let staged = StagedCommit {
-            name: String::new(),
-            root: write.root,
-            page_count: write.page_count,
-            written: write.pages.iter().map(|(index, _)| *index).collect(),
-            free_remaining: write.free_remaining,
-        };
+        let staged = StagedCommit::new(String::new(), &mut write, mem);
         snap.publish_gist_roots(write.gist_roots);
         self.adopt_staged(snap, staged, can_reclaim)
-    }
-
-    /// Reclaim within-session copy-on-write orphans (temp-tables.md §6) **in RAM** by rebuilding the
-    /// free-list from the live (reachable) set — the **post-commit** form used by never-reopened stores
-    /// (session temp, in-memory attachments, in-memory main), which need no *persisted* free-list. (A
-    /// file-backed store instead reclaims **in-commit** so the reclaimed list is durable — `plan_free_list`.)
-    /// A no-op for a non-reclaim domain; deferred while an older version is pinned (`can_reclaim` false);
-    /// periodic — walks (O(pages)) only once the pages off the free list pass ~2× the live count at
-    /// the last compaction ([`reclaim_due`](crate::format::reclaim_due)), so the walk is amortized
-    /// O(height)/commit. Full reachability includes retained GiST subtrees.
-    pub(crate) fn maybe_compact(
-        &mut self,
-        snap: &Snapshot,
-        written: &[u32],
-        can_reclaim: bool,
-    ) -> Result<()> {
-        if !self.reclaim_within_session || !can_reclaim {
-            return Ok(());
-        }
-        if !crate::format::reclaim_due(
-            self.page_count,
-            self.free_pages.len(),
-            self.live_at_compaction,
-        ) {
-            return Ok(());
-        }
-        let mut reached = crate::format::reachable_pages(snap, &self.paging, None)?;
-        reached.extend(written.iter().copied());
-        self.free_pages = (self.paging.cap().first_body()..self.page_count)
-            .filter(|p| !reached.contains(p))
-            .collect();
-        self.live_at_compaction = reached.len() as u32;
-        self.free_gen_txid = snap.txid; // the recomputed list is proven dead at snap.txid (the §8 gate)
-        Ok(())
     }
 
     /// Replace this domain's storage with the from-scratch image of `snap` at `txid` (host
@@ -1680,9 +1852,9 @@ impl Storage {
         self.free_chain = engine.free_chain.clone();
         self.incr = engine.incr.clone();
         self.live = engine.live;
+        self.initial.clear(); // the loaded snapshot adopted its image's catalog tree
         self.adopted_txid = None;
         self.budget.last_cat_root = crate::format::PageRef::NONE;
-        self.budget.last_written.clear();
         self.dir_synced = true; // compaction's own directory barrier made the new entry durable
         Ok(engine.committed)
     }
@@ -1715,10 +1887,14 @@ impl Storage {
         // The scratch domain spills past the handle's page-cache budget (bytes), like a temp domain.
         let budget = capacity.max(1 << 20);
         let mut built = snap.emptied(cap, build.paging());
+        // The build stages one snapshot again and again; a clone of its last staged state stands for
+        // the committed snapshot whose pages the next stage orphans.
+        let mut staged_prev: Option<Snapshot> = None;
         snap.rebuild_rows(&mut built, (budget / 4) as i64, &mut |s| {
-            let staged = build.stage_temp(s, budget, spill)?;
+            let staged = build.stage_temp(s, staged_prev.as_ref(), true, budget, spill)?;
             build.adopt_staged(s, staged, true)?;
             s.clear_staged();
+            staged_prev = Some(s.clone());
             Ok(())
         })?;
         let os = crate::filehost::OsFileHost;
@@ -1747,9 +1923,9 @@ impl Storage {
         self.free_chain = engine.free_chain.clone();
         self.incr = engine.incr.clone();
         self.live = engine.live;
+        self.initial.clear(); // the loaded snapshot adopted its image's catalog tree
         self.adopted_txid = None;
         self.budget.last_cat_root = crate::format::PageRef::NONE;
-        self.budget.last_written.clear();
         self.dir_synced = true;
         Ok(engine.committed)
     }
@@ -2475,7 +2651,7 @@ impl Shared {
         let budget = BudgetCtx {
             name: self.domain_name(),
             prev: &committed,
-            can_compact: false,
+            no_readers: false,
             stages_rows: false,
             oldest: None,
         };
@@ -2768,7 +2944,7 @@ impl Shared {
         summary: Option<&crate::notify::PendingEvent>,
     ) -> Result<Option<StagedCommit>> {
         // The attachment's committed root and the watermark, read before the attachments lock: the
-        // budget's forced compaction rebuilds the free list from that root (memory.md §8.3).
+        // commit lists the pages it orphans in that root (incremental-reclaim.md §10).
         let service = self
             .attachments
             .lock()
@@ -2784,7 +2960,10 @@ impl Shared {
             return Ok(None);
         }
         let prev = self.committed_attachment(name);
-        let can_compact = self.can_compact_committed();
+        // An in-memory attachment reuses the pages its earlier commits listed only when the handle
+        // has no live reader: a reader pins every attached root, and its version (main's) does not
+        // say which attachment root it holds.
+        let no_readers = !self.has_live_readers();
         let mut atts = self
             .attachments
             .lock()
@@ -2800,7 +2979,7 @@ impl Shared {
                 let budget = BudgetCtx {
                     name,
                     prev: &prev,
-                    can_compact,
+                    no_readers: false,
                     stages_rows,
                     oldest: None,
                 };
@@ -2816,7 +2995,7 @@ impl Shared {
                 let budget = prev.as_deref().map(|prev| BudgetCtx {
                     name,
                     prev,
-                    can_compact,
+                    no_readers,
                     stages_rows,
                     oldest: None,
                 });
@@ -2829,13 +3008,13 @@ impl Shared {
     }
 
     /// Adopt the in-memory attachment commits [`commit_attachment`] staged, after main persisted and the
-    /// roots published (attached-databases.md §5): advance each attachment's page accounting and run its
-    /// post-commit compaction relative to its now-published root in `attached`. Compaction is safe only
-    /// when no cross-session reader pins an older root (the live registry; the committing writer holds
-    /// the gate but is not in `live`) — read here, after publish, so a reader that pinned during the
-    /// commit is counted. The commit is already published, so a compaction walk that cannot read a page
-    /// only skips this reclamation: the free list stays the plan's, and the read error surfaces on the
-    /// next read of that page.
+    /// roots published (attached-databases.md §5): advance each attachment's page accounting and put
+    /// the pages its commit orphaned on its free list, relative to its now-published root in
+    /// `attached`. A leak-triggered rebuild (a store loaded from an image) is safe only when no
+    /// cross-session reader pins an older root (the live registry; the committing writer holds the
+    /// gate but is not in `live`) — read here, after publish, so a reader that pinned during the
+    /// commit is counted. The commit is already published, so a rebuild walk that cannot read a page
+    /// only skips that rebuild, and the read error surfaces on the next read of that page.
     pub(crate) fn adopt_attachments(
         &self,
         staged: Vec<StagedCommit>,
@@ -2887,21 +3066,9 @@ impl Shared {
             .cloned()
     }
 
-    /// Whether the committed snapshots may be compacted now (memory.md §8.3): no live reader pins a
-    /// version older than the currently committed one. A reader AT that version keeps every page the
-    /// compaction keeps; one pinned earlier could still fault a page it would free.
-    fn can_compact_committed(&self) -> bool {
-        let committed = self.committed_version();
-        self.live
-            .lock()
-            .expect("live lock not poisoned")
-            .oldest()
-            .is_none_or(|oldest| oldest >= committed)
-    }
-
     /// Check every limited in-memory domain of a multi-root commit before any domain writes a page
     /// (memory.md §8.3): attachments commit before main, so a later domain's `54P06` must not follow an
-    /// earlier domain's pack and compaction. `main` is the working main snapshot persisted at publish
+    /// earlier domain's pack. `main` is the working main snapshot persisted at publish
     /// (`None` when main is unchanged and does not persist, transactions.md §2.1); `attached` the
     /// dirtied attachments' working snapshots.
     pub(crate) fn precheck_budgets(
@@ -2910,7 +3077,8 @@ impl Shared {
         main_stages_rows: bool,
         attached: &[(&str, &Snapshot)],
     ) -> Result<()> {
-        let can_compact = self.can_compact_committed();
+        // As the attachment's commit will merge (`commit_attachment`).
+        let no_readers = !self.has_live_readers();
         // By name, so which domain a `54P06` names never depends on hash-set order.
         let mut attached = attached.to_vec();
         attached.sort_by(|a, b| a.0.cmp(b.0));
@@ -2943,7 +3111,7 @@ impl Shared {
                         &BudgetCtx {
                             name,
                             prev: &prev,
-                            can_compact,
+                            no_readers,
                             stages_rows: snap.staged_bytes() != 0,
                             oldest: None,
                         },
@@ -2971,9 +3139,9 @@ impl Shared {
             &BudgetCtx {
                 name: "main",
                 prev: &prev,
-                can_compact,
+                no_readers: false,
                 stages_rows: main_stages_rows,
-                oldest: None,
+                oldest: Some(oldest),
             },
         )
     }
@@ -3224,7 +3392,6 @@ impl Shared {
                 .expect("roots lock not poisoned")
                 .committed,
         );
-        let can_compact = self.can_compact_committed();
         let mut st = self.storage.lock().expect("storage lock not poisoned");
         #[cfg(unix)]
         if let Some(role) = &owner_role
@@ -3236,7 +3403,7 @@ impl Shared {
         let budget = BudgetCtx {
             name: self.domain_name(),
             prev: &prev,
-            can_compact,
+            no_readers: false,
             stages_rows,
             oldest: Some(oldest),
         };
@@ -3477,10 +3644,6 @@ impl Database {
             read_only: engine.read_only,
             path: engine.path.clone(),
             spill: engine.spill.clone(),
-            // v25: the main domain (file or in-memory) now reclaims within-session — the open path
-            // reads the persisted free-list and no longer reconstructs it, so mid-session orphans must
-            // be returned at each commit or they would leak permanently (format.md *Reclamation*).
-            reclaim_within_session: true,
             spilled: false,
             live_at_compaction: engine.live_at_compaction,
             free_gen_txid: engine.free_gen_txid,
@@ -3489,6 +3652,7 @@ impl Database {
             budget: StorageBudget::default(),
             adopted_txid: None,
             live: engine.live,
+            initial: Vec::new(),
             files: None,
             dir_synced: false,
             record_commits: false,
@@ -4581,8 +4745,6 @@ impl Database {
                 read_only: engine.read_only,
                 path: engine.path.clone(),
                 spill: engine.spill.clone(),
-                // v25: a file attachment persists + reclaims like the main file domain (above).
-                reclaim_within_session: true,
                 spilled: false,
                 live_at_compaction: engine.live_at_compaction,
                 free_gen_txid: engine.free_gen_txid,
@@ -4594,6 +4756,7 @@ impl Database {
                 },
                 adopted_txid: None,
                 live: engine.live,
+                initial: Vec::new(),
                 files,
                 dir_synced: false,
                 record_commits: false,
@@ -6172,6 +6335,19 @@ impl Session {
 }
 
 #[cfg(feature = "sim")]
+impl Session {
+    /// Check the session's temp domain after its commit (simulation-testing.md §8.3): a
+    /// never-reopened store lists every page it orphans, so each body page below its high-water is
+    /// reachable from the committed temp root or on its free list, and none is both.
+    pub(crate) fn sim_check_temp(&self) -> std::result::Result<(), String> {
+        match &self.engine.temp_storage {
+            Some(temp) => temp.incr_check_memory(&self.engine.session.temp_committed),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(feature = "sim")]
 impl Database {
     pub(crate) fn sim_live_state(&self) -> SimLiveState {
         let committed = self
@@ -6730,11 +6906,13 @@ mod cancel_internal_tests {
 
 #[cfg(test)]
 mod temp_reclaim_internal_tests {
-    //! Within-session free-list compaction (Phase A) + session-local temp through a MemoryBlockStore
-    //! (Phase B) — spec/design/temp-tables.md §6, spec/design/bplus-reshape.md. These per-core tests
-    //! reach the private storage internals the corpus cannot express: the high-water bound (~2× live),
-    //! the watermark gate (compaction defers while an older reader is pinned), the compact temp footprint,
-    //! and the zero-file-write invariant. The SQL-visible temp behavior (rows, errors, 54P03) is the
+    //! Within-session reclamation of never-reopened stores (spec/design/incremental-reclaim.md §10) +
+    //! session-local temp through a MemoryBlockStore — spec/design/temp-tables.md §6,
+    //! spec/design/bplus-reshape.md. These per-core tests reach the private storage internals the
+    //! corpus cannot express: the invariant (every body page is live or listed free, so the high-water
+    //! stays at the live pages plus one commit's), the watermark gate (a pinned reader holds back the
+    //! generations listed after its version), the compact temp footprint, and the zero-file-write
+    //! invariant. The SQL-visible temp behavior (rows, errors, 54P03) is the
     //! corpus's job (resource/temp_budget.test); these assert the storage internals. Mirrors the Go
     //! reclaim_compaction_test.go / temp_blockstore_test.go and the TS reclaim_compaction/temp_blockstore
     //! tests.
@@ -6756,136 +6934,59 @@ mod temp_reclaim_internal_tests {
         }
     }
 
-    /// Build a small multi-level tree in an in-memory database at page 256, then update one row `rounds`
-    /// times (each an autocommit copy-on-write commit that orphans its root→leaf path + the rewritten
-    /// catalog). Returns the committed page high-water afterward. `reclaim` toggles within-session
-    /// compaction on the (single) main storage domain — a white-box reach into the private core (the
-    /// analogue of the Go test's `db.core.storage`; the main domain is reconstruct-on-open by default).
-    fn churn_in_memory(reclaim: bool, rounds: usize) -> (u32, Database) {
+    /// The page accounting of the main in-memory domain: the high-water, the first body page, the
+    /// live count, the free list's length, the number of unmerged generations, and how many pages
+    /// the newest of them lists (what the last commit orphaned).
+    struct Pages {
+        count: u32,
+        first_body: u32,
+        live: u32,
+        free: usize,
+        gens: usize,
+        last_listed: usize,
+    }
+
+    fn pages(db: &Database) -> Pages {
+        let st = db.0.storage.lock().unwrap();
+        Pages {
+            count: st.page_count,
+            first_body: st.paging.cap().first_body(),
+            live: st.live.live,
+            free: st.free_pages.len(),
+            gens: st.incr.as_ref().map_or(0, |incr| incr.gens.len()),
+            last_listed: st
+                .incr
+                .as_ref()
+                .and_then(|incr| incr.gens.last())
+                .map_or(0, |g| g.pages.len()),
+        }
+    }
+
+    /// The invariant of an in-memory store (incremental-reclaim.md §10.4): every body page below
+    /// the high-water is live or on the free list, by the counts and then against a reachability
+    /// walk of the committed root (the check `JED_INCR_VERIFY=on` runs after every commit).
+    fn assert_every_page_listed(db: &Database, when: &str) {
+        let p = pages(db);
+        assert_eq!(
+            i64::from(p.count) - i64::from(p.first_body) - i64::from(p.live) - p.free as i64,
+            0,
+            "{when}: {} pages, {} live, {} free",
+            p.count,
+            p.live,
+            p.free
+        );
+        let committed = db.0.pin();
+        let checked = db.0.storage.lock().unwrap().incr_check_memory(&committed);
+        checked.unwrap();
+    }
+
+    /// A multi-level table in an in-memory database at page 256.
+    fn churn_table() -> Database {
         let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
         .unwrap();
-        db.0.storage.lock().unwrap().reclaim_within_session = reclaim;
-        let mut sess = db.session(SessionOptions::default());
-        sess.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
-            .unwrap();
-        let base = "x".repeat(40);
-        for i in 1..=30 {
-            sess.query_outcome(
-                &format!("INSERT INTO t VALUES ({i}, 'r{i:02}-{base}')"),
-                &[],
-            )
-            .unwrap();
-        }
-        let pad = "y".repeat(40);
-        for k in 0..rounds {
-            sess.query_outcome(
-                &format!("UPDATE t SET pad = 'a{k}-{pad}' WHERE id = 15"),
-                &[],
-            )
-            .unwrap();
-        }
-        let pc = db.page_count();
-        (pc, db)
-    }
-
-    #[test]
-    fn within_session_compaction_bounds_in_memory_churn() {
-        let rounds = 300;
-
-        // Control: reclaim OFF is the pre-Phase-A behavior — a never-reopened in-memory store leaks a
-        // page per commit, so the high-water grows roughly linearly with the churn count.
-        let (leaked, _off) = churn_in_memory(false, rounds);
-        assert!(
-            leaked as usize > rounds,
-            "control (reclaim off) should leak ~1 page/commit; high-water only {leaked} after {rounds}",
-        );
-
-        // Reclaim ON: the high-water plateaus at ~2× the live page count (a few dozen pages),
-        // independent of the churn count — bounded well under the leaked control.
-        let (bounded, on_db) = churn_in_memory(true, rounds);
-        assert!(
-            bounded <= 128,
-            "reclaim on should bound the high-water at ~2×live; got {bounded} (leaked {leaked})",
-        );
-        assert!(
-            bounded * 4 <= leaked,
-            "reclaim on ({bounded}) should be far below the leaked control ({leaked})",
-        );
-
-        // The churned value and every row survive the reuse (a reclaimed page was dead, never a live one).
-        let mut sess = on_db.session(SessionOptions::default());
-        let want = format!("a{}-{}", rounds - 1, "y".repeat(40));
-        let got = rows(&mut sess, "SELECT pad FROM t WHERE id = 15");
-        assert_eq!(got.len(), 1);
-        assert_eq!(text0(&got), want);
-        assert_eq!(rows(&mut sess, "SELECT id FROM t").len(), 30);
-    }
-
-    #[test]
-    fn compaction_defers_while_older_reader_pinned() {
-        let db = Database::create_memory(MemoryOptions {
-            page_size: 256,
-            ..Default::default()
-        })
-        .unwrap();
-        db.0.storage.lock().unwrap().reclaim_within_session = true;
-        let mut sess = db.session(SessionOptions::default());
-        sess.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
-            .unwrap();
-        let base = "x".repeat(40);
-        for i in 1..=30 {
-            sess.query_outcome(
-                &format!("INSERT INTO t VALUES ({i}, 'r{i:02}-{base}')"),
-                &[],
-            )
-            .unwrap();
-        }
-        let pad = "y".repeat(40);
-
-        // Pin an older version with an open read session: compaction must NOT free pages it may still
-        // observe, so it defers and the high-water leaks while the reader is open.
-        let reader = db.read_session();
-        for k in 0..200 {
-            sess.query_outcome(
-                &format!("UPDATE t SET pad = 'p{k}-{pad}' WHERE id = 15"),
-                &[],
-            )
-            .unwrap();
-        }
-        let with_reader_open = db.page_count();
-        assert!(
-            with_reader_open > 200,
-            "with an older reader pinned, compaction should defer and leak; high-water only {with_reader_open}",
-        );
-
-        // Drop the reader (watermark advances to committed): a further churn now compacts, so the
-        // high-water stops climbing — it grows by a handful of pages (the first post-close commit
-        // extends before its own compaction reclaims), not by another ~200.
-        drop(reader);
-        for k in 200..400 {
-            sess.query_outcome(
-                &format!("UPDATE t SET pad = 'q{k}-{pad}' WHERE id = 15"),
-                &[],
-            )
-            .unwrap();
-        }
-        let after = db.page_count();
-        assert!(
-            after - with_reader_open <= 64,
-            "after the reader closed, compaction should reuse pages, not keep growing: {with_reader_open} then {after}",
-        );
-    }
-
-    /// The in-memory post-commit trigger (format.md *Reclamation*) measures the pages off the free
-    /// list, not the high-water, which never shrinks: measured by the high-water, every commit after
-    /// the first crossing walked the whole database again. Churns one row past the threshold, then
-    /// counts walks (each moves `free_gen_txid` to its commit's snapshot) over further commits.
-    /// (A file commit lists its orphans instead: incremental-reclaim.md.)
-    fn churn_counting_walks(db: &Database) -> usize {
-        const ROUNDS: usize = 200;
         let mut sess = db.session(SessionOptions::default());
         sess.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
             .unwrap();
@@ -6894,29 +6995,394 @@ mod temp_reclaim_internal_tests {
             &[],
         )
         .unwrap();
-        let update = |sess: &mut Session, k: usize| {
+        db
+    }
+
+    /// Single-row churn on an in-memory database (each update an autocommit copy-on-write commit that
+    /// orphans its root→leaf path and the rewritten catalog path) leaves the store at its live pages
+    /// plus about one commit's path, where the periodic rebuild let it climb to twice its live pages
+    /// (incremental-reclaim.md §10.5). No commit walks the database. Mirrors the Go
+    /// TestWithinSessionCompactionBoundsInMemoryChurn and
+    /// TestReclaimTriggerInMemoryCommitsDoNotWalkEveryTime.
+    #[test]
+    fn in_memory_churn_stays_at_live_pages_plus_one_commit() {
+        const ROUNDS: usize = 400;
+        let db = churn_table();
+        let mut sess = db.session(SessionOptions::default());
+        let walks = crate::format::RECLAIM_WALKS.with(|w| w.get());
+        // The widest path a commit replaced: each rewrites one root→leaf path of `t` and of the
+        // catalog tree, and orphans the same number of pages.
+        let mut widest = 0;
+        for k in 0..ROUNDS {
             sess.query_outcome(&format!("UPDATE t SET pad = 'r{k}' WHERE id = 500"), &[])
                 .unwrap();
+            assert_every_page_listed(&db, &format!("round {k}"));
+            // With no reader, every commit's orphans merge before the next plan: one generation.
+            let after = pages(&db);
+            assert!(
+                after.gens <= 1,
+                "round {k}: {} generations unmerged",
+                after.gens
+            );
+            widest = widest.max(after.last_listed);
+        }
+        let walked = crate::format::RECLAIM_WALKS.with(|w| w.get()) - walks;
+        assert_eq!(
+            walked, 0,
+            "{walked} of {ROUNDS} steady commits walked the database"
+        );
+        let p = pages(&db);
+        let slack = p.count - p.first_body - p.live;
+        assert!(
+            widest > 0 && slack as usize <= 2 * widest,
+            "the high-water holds {slack} pages over the {} live ones; a commit replaces at most {widest}",
+            p.live
+        );
+        assert!(
+            u64::from(p.count) * 4 < u64::from(p.live) * 5,
+            "{} pages for {} live ones: the store is not near its live size",
+            p.count,
+            p.live
+        );
+        assert_eq!(
+            db.storage_bytes("main").unwrap(),
+            i64::from(p.count) * 256,
+            "storage_bytes is the high-water"
+        );
+
+        // The churned value and every row survive the reuse (a reused page was dead, never a live one).
+        let got = rows(&mut sess, "SELECT pad FROM t WHERE id = 500");
+        assert_eq!(got.len(), 1);
+        assert_eq!(text0(&got), format!("r{}", ROUNDS - 1));
+        assert_eq!(rows(&mut sess, "SELECT id FROM t").len(), 1000);
+    }
+
+    /// A pinned read session holds back only the generations listed after its version
+    /// (incremental-reclaim.md §10.5): the first commit after the pin still reuses the pages listed up
+    /// to that version, later commits extend the high-water while their orphans wait in unmerged
+    /// generations, and once the reader closes the next commit merges them all and the store stops
+    /// growing. The in-memory counterpart of `incr_reclaim_reader_holds_only_newer_generations`.
+    #[test]
+    fn in_memory_reader_holds_back_only_newer_generations() {
+        const ROUNDS: usize = 200;
+        let db = churn_table();
+        let mut sess = db.session(SessionOptions::default());
+        let update = |sess: &mut Session, k: usize| {
+            sess.query_outcome(&format!("UPDATE t SET pad = 'p{k}' WHERE id = 500"), &[])
+                .unwrap();
         };
-        let generation = || db.0.storage.lock().unwrap().free_gen_txid;
-        for k in 0..ROUNDS {
+        for k in 0..50 {
             update(&mut sess, k);
         }
-        assert_ne!(generation(), 0, "the warm-up churn never reclaimed");
-        let mut walks = 0;
-        for k in 0..ROUNDS {
-            let before = generation();
-            update(&mut sess, ROUNDS + k);
-            if generation() != before {
-                walks += 1;
-            }
-        }
-        assert!(
-            walks > 0 && walks <= ROUNDS / 10,
-            "{walks} of {ROUNDS} steady commits walked the database (want between 1 and {})",
-            ROUNDS / 10,
+        let steady = pages(&db);
+
+        // Pin the committed version. Its own generation (the pages the last commit orphaned) is dead
+        // at that version, so the next commit merges and reuses it: the high-water does not move.
+        let mut reader = db.read_session();
+        let pinned = rows(&mut reader, "SELECT pad FROM t WHERE id = 500");
+        update(&mut sess, 50);
+        let first = pages(&db);
+        assert_eq!(
+            first.count, steady.count,
+            "the first commit after the pin did not reuse the pages listed before it"
         );
-        walks
+        assert_eq!(
+            first.gens, 1,
+            "the first commit after the pin lists one generation"
+        );
+
+        // Every later generation is newer than the reader, so none merges and each commit extends.
+        for k in 51..50 + ROUNDS {
+            update(&mut sess, k);
+            assert_every_page_listed(&db, &format!("round {k} under the pin"));
+        }
+        let held = pages(&db);
+        assert_eq!(
+            held.gens, ROUNDS,
+            "a pinned reader should hold back every generation listed after its version"
+        );
+        assert!(
+            (held.count - steady.count) as usize >= ROUNDS,
+            "with a reader pinned the high-water should grow by a path per commit: {} then {}",
+            steady.count,
+            held.count
+        );
+        assert_eq!(
+            rows(&mut reader, "SELECT pad FROM t WHERE id = 500"),
+            pinned,
+            "the pinned reader's snapshot changed"
+        );
+
+        // Close the reader: the next commit merges every generation and reuses its pages.
+        drop(reader);
+        for k in 0..ROUNDS {
+            update(&mut sess, 1000 + k);
+            let p = pages(&db);
+            assert!(
+                p.gens <= 1,
+                "{} generations unmerged with no reader",
+                p.gens
+            );
+            assert_every_page_listed(&db, &format!("round {k} after the reader closed"));
+        }
+        let after = pages(&db);
+        assert_eq!(
+            after.count, held.count,
+            "after the reader closed the store should reuse the held pages, not grow"
+        );
+        assert_eq!(rows(&mut sess, "SELECT id FROM t").len(), 1000);
+    }
+
+    /// A store loaded from an image of raw file bytes starts as that file opened
+    /// (incremental-reclaim.md §10.4): the image's persisted free list is the base list, and the
+    /// first commit also lists the image's free-list chain and manifest-overflow pages, which no
+    /// in-memory commit writes again. Dead pages no list holds (here taken off the list by hand, as a
+    /// page client's commit leaves them in a file) are found once by the file's leak trigger; no
+    /// later commit rebuilds.
+    #[test]
+    fn loaded_image_lists_its_chain_and_rebuilds_its_leaks() {
+        let path =
+            std::env::temp_dir().join(format!("jed_loaded_image_{}.jed", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
+        let file = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let exec = |db: &Database, sql: &str| {
+            db.session(SessionOptions::default())
+                .query_outcome(sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        };
+        exec(&file, "CREATE TABLE t (id i32 PRIMARY KEY, pad text)");
+        exec(
+            &file,
+            "INSERT INTO t SELECT g, 'pad-pad-pad-pad-pad-pad-pad-pad' || g::text FROM generate_series(1, 1000) g",
+        );
+        // A free list long enough for a chain, then a commit wide enough for manifest-overflow pages.
+        exec(&file, "DELETE FROM t WHERE id > 600");
+        exec(&file, "UPDATE t SET pad = pad || 'x'");
+        file.close().unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
+
+        let db = Database::deserialize(&raw, crate::file::DeserializeOptions::default()).unwrap();
+        let (dependencies, base) = {
+            let st = db.0.storage.lock().unwrap();
+            let incr = st.incr.as_ref().expect("a loaded image has its state");
+            assert!(
+                !st.free_chain.is_empty() && !incr.manifest.is_empty(),
+                "the image has {} free-list chain pages and {} manifest-overflow pages: the test needs both",
+                st.free_chain.len(),
+                incr.manifest.len()
+            );
+            assert_eq!(st.incr_leaked(), 0, "the file was written with no leak");
+            let mut pages = st.free_chain.clone();
+            pages.extend_from_slice(&incr.manifest);
+            (pages, st.free_pages.clone())
+        };
+        assert!(!base.is_empty(), "the image's free list is the base list");
+
+        let walks = crate::format::RECLAIM_WALKS.with(|w| w.get());
+        exec(&db, "UPDATE t SET pad = 'first' WHERE id = 300");
+        {
+            let st = db.0.storage.lock().unwrap();
+            let free: HashSet<u32> = st.free_pages.iter().copied().collect();
+            for page in &dependencies {
+                assert!(
+                    free.contains(page),
+                    "the first commit did not list the image's chain or manifest page {page}"
+                );
+            }
+            assert!(
+                st.free_chain.is_empty(),
+                "an in-memory commit wrote a chain"
+            );
+        }
+        assert_every_page_listed(&db, "the first commit of a loaded image");
+
+        // Take pages off the base list: dead, and on no list.
+        const LEAKED: usize = 40;
+        {
+            let mut st = db.0.storage.lock().unwrap();
+            let listed = st.incr.as_ref().unwrap().newer().unwrap_or_default();
+            let mut taken = 0;
+            st.free_pages.retain(|p| {
+                let take = taken < LEAKED && !listed.contains(p);
+                taken += usize::from(take);
+                !take
+            });
+            assert_eq!(taken, LEAKED, "the base list is too short for the test");
+            st.incr.as_mut().unwrap().tolerated = LEAKED as i64;
+            assert!(st.incr_due(), "{LEAKED} unlisted pages should be due");
+        }
+        exec(&db, "UPDATE t SET pad = 'second' WHERE id = 300");
+        assert_every_page_listed(&db, "the commit that found the leak");
+        assert_eq!(
+            crate::format::RECLAIM_WALKS.with(|w| w.get()) - walks,
+            1,
+            "the leak trigger should rebuild exactly once"
+        );
+        for k in 0..50 {
+            exec(&db, &format!("UPDATE t SET pad = 'k{k}' WHERE id = 300"));
+            assert_every_page_listed(&db, &format!("round {k} after the rebuild"));
+        }
+        assert_eq!(
+            crate::format::RECLAIM_WALKS.with(|w| w.get()) - walks,
+            1,
+            "no commit after the rebuild should walk the database"
+        );
+        let mut sess = db.session(SessionOptions::default());
+        assert_eq!(rows(&mut sess, "SELECT id FROM t").len(), 600);
+    }
+
+    /// A reader holds back every generation of an in-memory attachment, whatever its version: reader
+    /// versions are main's, and a commit that changes only the attachment does not advance main's, so
+    /// a reader at the current main version can hold an older attachment root. While it is open the
+    /// attachment's commits reuse no page it may read (its snapshot stays intact, and the high-water
+    /// grows); once it closes they reuse the held pages and the high-water stops.
+    #[test]
+    fn in_memory_attachment_reader_holds_back_every_generation() {
+        const ROUNDS: usize = 40;
+        let db = Database::create_memory(MemoryOptions {
+            page_size: 256,
+            ..Default::default()
+        })
+        .unwrap();
+        db.attach("aux", AttachSource::memory(), false).unwrap();
+        let mut sess = db.session(SessionOptions::default());
+        sess.query_outcome("CREATE TABLE aux.t (id i32 PRIMARY KEY, pad text)", &[])
+            .unwrap();
+        sess.query_outcome(
+            "INSERT INTO aux.t SELECT g, 'pad-pad-pad-pad-pad-pad-pad-pad' || g::text FROM generate_series(1, 60) g",
+            &[],
+        )
+        .unwrap();
+        let update = |sess: &mut Session, k: usize| {
+            sess.query_outcome(&format!("UPDATE aux.t SET pad = 'u{k}' WHERE id = 30"), &[])
+                .unwrap();
+        };
+        // The attachment's invariant, against a reachability walk of its published root.
+        let check = |when: &str| {
+            let root = db.0.committed_attachment("aux").expect("aux is attached");
+            db.0.with_storage("aux", |st| {
+                assert_eq!(
+                    i64::from(st.page_count)
+                        - i64::from(st.paging.cap().first_body())
+                        - i64::from(st.live.live)
+                        - st.free_pages.len() as i64,
+                    0,
+                    "{when}: {} pages, {} live, {} free",
+                    st.page_count,
+                    st.live.live,
+                    st.free_pages.len()
+                );
+                st.incr_check_memory(&root).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        };
+        let high_water = || db.storage_bytes("aux").unwrap();
+        for k in 0..5 {
+            update(&mut sess, k);
+            check(&format!("round {k} before the reader"));
+        }
+        let steady = high_water();
+        let main_version = db.version();
+
+        let mut reader = db.read_session();
+        const READ: &str = "SELECT id, pad FROM aux.t ORDER BY id";
+        let pinned = rows(&mut reader, READ);
+        assert_eq!(pinned.len(), 60);
+        for k in 0..ROUNDS {
+            update(&mut sess, 100 + k);
+            check(&format!("round {k} under the reader"));
+            // Every page of the reader's attachment root is still what it was.
+            assert_eq!(
+                rows(&mut reader, READ),
+                pinned,
+                "round {k}: the reader's snapshot of the attachment changed"
+            );
+        }
+        assert_eq!(
+            db.version(),
+            main_version,
+            "the attachment-only commits should not advance main's version"
+        );
+        let held = high_water();
+        assert!(
+            held >= steady + (ROUNDS as i64) * 256,
+            "with a reader open the attachment should not reuse its orphans: {steady} then {held} bytes"
+        );
+
+        drop(reader);
+        for k in 0..ROUNDS {
+            update(&mut sess, 200 + k);
+            check(&format!("round {k} after the reader closed"));
+        }
+        assert_eq!(
+            high_water(),
+            held,
+            "after the reader closed the attachment should reuse the held pages, not grow"
+        );
+        let got = rows(&mut sess, "SELECT pad FROM aux.t WHERE id = 30");
+        assert_eq!(text0(&got), format!("u{}", 200 + ROUNDS - 1));
+        assert_eq!(rows(&mut sess, "SELECT id FROM aux.t").len(), 60);
+    }
+
+    /// A store that would orphan one page twice, or orphan a page its free list already holds, is
+    /// corrupt (only a loaded image can be). The commit fails `XX001` before it writes or adopts
+    /// anything, where listing the page would panic at adoption. The corruption is staged through
+    /// `initial`, the pages a commit orphans besides those its walk finds.
+    #[test]
+    fn in_memory_commit_fails_closed_on_a_twice_orphaned_page() {
+        let db = churn_table();
+        let mut sess = db.session(SessionOptions::default());
+        let update = |sess: &mut Session, k: usize| {
+            sess.query_outcome(&format!("UPDATE t SET pad = 'c{k}' WHERE id = 500"), &[])
+        };
+        for k in 0..20 {
+            update(&mut sess, k).unwrap();
+        }
+        let before = pages(&db);
+
+        // The catalog root is rewritten, and so orphaned, by every commit.
+        let (cat_root, free_page) = {
+            let mut st = db.0.storage.lock().unwrap();
+            let cat_root = st.budget.last_cat_root.page;
+            st.initial = vec![cat_root];
+            (cat_root, *st.free_pages.last().expect("a free page"))
+        };
+        assert_ne!(cat_root, 0);
+        let err = update(&mut sess, 100).unwrap_err();
+        assert_eq!(err.code(), "XX001", "{}", err.message);
+        // (The failed commit did merge the last generation into the base, which the watermark allowed.)
+        let after = pages(&db);
+        assert_eq!(
+            (after.count, after.live, after.free),
+            (before.count, before.live, before.free),
+            "the failed commit changed the page accounting"
+        );
+
+        // A page the free list holds.
+        db.0.storage.lock().unwrap().initial = vec![free_page];
+        let err = update(&mut sess, 101).unwrap_err();
+        assert_eq!(err.code(), "XX001", "{}", err.message);
+
+        db.0.storage.lock().unwrap().initial.clear();
+        update(&mut sess, 102).unwrap();
+        assert_every_page_listed(&db, "the commit after the failed ones");
+        let got = rows(&mut sess, "SELECT pad FROM t WHERE id = 500");
+        assert_eq!(text0(&got), "c102");
     }
 
     /// A file commit lists the pages it orphans in its own free list (incremental-reclaim.md), so
@@ -6979,17 +7445,6 @@ mod temp_reclaim_internal_tests {
     }
 
     #[test]
-    fn reclaim_trigger_in_memory_commits_do_not_walk_every_time() {
-        let db = Database::create_memory(MemoryOptions {
-            page_size: 256,
-            ..Default::default()
-        })
-        .unwrap();
-        db.0.storage.lock().unwrap().reclaim_within_session = true;
-        churn_counting_walks(&db);
-    }
-
-    #[test]
     fn session_local_temp_runs_through_blockstore() {
         let db = Database::create_memory(MemoryOptions {
             page_size: 256,
@@ -7019,7 +7474,8 @@ mod temp_reclaim_internal_tests {
         assert_eq!(text0(&got), format!("r42-{base}"));
         assert_eq!(rows(&mut sess, "SELECT id FROM lt").len(), 60);
 
-        // Churn one row 400×; the high-water plateaus (compaction), it does not grow ~linearly.
+        // Churn one row 400×; the high-water plateaus (each commit reuses the pages the one before
+        // it orphaned), it does not grow ~linearly.
         let pad = "y".repeat(40);
         for k in 0..400 {
             sess.query_outcome(
@@ -7031,7 +7487,7 @@ mod temp_reclaim_internal_tests {
         let pc = sess.engine.temp_storage.as_ref().unwrap().page_count();
         assert!(
             pc <= 200,
-            "temp churn not bounded by compaction: page_count={pc} after 400 updates",
+            "temp churn not bounded by reclamation: page_count={pc} after 400 updates",
         );
 
         let after = rows(&mut sess, "SELECT pad FROM lt WHERE id = 30");
@@ -8006,8 +8462,8 @@ mod multi_root_failure_tests {
         .unwrap();
     }
 
-    /// The failing transaction rewrites every leaf of `a.t` and doubles it, so its high-water passes
-    /// twice the live count and the post-commit compaction is due.
+    /// The failing transaction rewrites every leaf of `a.t` and doubles it, so adopting it would list
+    /// every page of the committed tree as free.
     fn dirty_attachment(s: &mut Session) {
         s.execute("UPDATE a.t SET v = 1", &[]).unwrap();
         s.execute(

@@ -2,8 +2,8 @@
 // with the same positioned-read/write and zero-fill growth semantics as a file host, but with no
 // durability work to do. It is the block-device building block for both in-memory databases (B3) and,
 // since the temp-blockstore slice, per-domain session-local TEMP-table stores (newTempStorage,
-// spec/design/temp-tables.md §6) — each rides the same pager + packed-leaf read path, with
-// within-session compaction reclaiming its copy-on-write orphans (a temp store is never reopened).
+// spec/design/temp-tables.md §6) — each rides the same pager + packed-leaf read path, each commit
+// listing its copy-on-write orphans on an in-RAM free list (a temp store is never reopened).
 // Browser-clean: no node:* imports.
 //
 // The bytes are kept as blocks of the database's page size, and a stored block is never modified:

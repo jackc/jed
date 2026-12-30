@@ -136,8 +136,8 @@ export class BufferPool {
   }
 
   // invalidate drops any cached entry for page — required when a commit REWRITES a page in place, which
-  // happens when within-session compaction (a reclaim domain — temp, or an in-memory database with
-  // reclamation on) hands a freed page id back to a new node: the pool caches by page id, so the stale
+  // happens when the free list hands a freed page id back to a new node (temp, an in-memory database or
+  // attachment, a file): the pool caches by page id, so the stale
   // decode of the page's PRIOR content must be evicted or a later fault returns old rows. A no-op when the
   // page is not resident — the common case, since a copy-on-write commit without reuse only ever writes
   // fresh, never-cached high-water pages (so the main file path pays only a map lookup).

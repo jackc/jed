@@ -86,6 +86,15 @@ module SimPlant
                "canReuse := oldest >= c.storage.freeGenTxid",
                "canReuse := false && oldest >= c.storage.freeGenTxid"]]
     ),
+    # A never-reopened store (the session temp domain) lists every page it orphans.
+    Plant.new(
+      name: "temp-leaks-orphans",
+      protection: "a temp domain's commit lists the pages it orphans (incremental-reclaim.md §10)",
+      profile: "spill",
+      edits: [["impl/go/incr_reclaim.go",
+               "in.tree = append(in.tree, st.initial...)",
+               "in.tree = append(in.tree, st.initial[:0]...)"]]
+    ),
     # File attachments (S4): an attachment's commit is gated by the same reader watermark as main's.
     Plant.new(
       name: "attachment-ignores-readers",

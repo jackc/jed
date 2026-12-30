@@ -1105,8 +1105,9 @@ export interface AttachmentCore {
   hasLiveReaders(): boolean;
   mainIsDurable(): boolean;
   // The committed-storage budget hooks (memory.md §8.3): an attachment's published committed root,
-  // whether the reader watermark allows compacting the committed snapshots, and the multi-root
-  // precheck of every limited in-memory domain before any domain packs a page.
+  // whether no reader pins a version older than the committed snapshots (their listed orphans are then
+  // reusable), and the multi-root precheck of every limited in-memory domain before any domain packs a
+  // page.
   committedAttachment(name: string): Snapshot | undefined;
   canCompactCommitted(): boolean;
   precheckBudgetsSteps(

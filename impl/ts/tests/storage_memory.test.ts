@@ -1,7 +1,7 @@
 // Host-API surface of the committed-storage limit (spec/design/memory.md §8): the create, open, and
 // attach options, the runtime setter and the storageBytes gauge, the 42704 rejections, the multi-root
-// precheck, the reader watermark's hold on forced compaction (in-memory, Q4a), and the file form's
-// live-page measure (§8.7). Trip points themselves are pinned in
+// precheck, the reader watermark's hold on the pages a commit lists (in-memory, Q4a), and the file
+// form's live-page measure (§8.7). Trip points themselves are pinned in
 // spec/conformance/suites/resource/storage_memory.test and storage_file.test. Mirrors
 // impl/rust/tests/storage_memory.rs.
 
@@ -224,15 +224,16 @@ test("multi-root rejection packs no attachment", () => {
   db.close();
 });
 
-test("pinned reader blocks forced compaction", () => {
+test("pinned reader holds back the pages a later commit orphaned", () => {
   const db = createMemoryDatabase();
   const w = db.session();
   w.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)");
   w.execute(batch(0, 100));
   db.setMaxStorageBytes("main", db.storageBytes("main"));
-  // A reader pinned at the current version keeps every page a compaction would keep: the delete
-  // (admitted over the limit) orphans pages, and the next commit's forced compaction is allowed only
-  // once no reader pins a version older than the committed one.
+  // A reader pinned at the current version may read every page the delete orphans: the delete
+  // (admitted over the limit) lists them as a generation after the reader's version, and the next
+  // commit may reuse them only once no reader pins a version older than that generation
+  // (incremental-reclaim.md §10.5).
   const r = db.readSession();
   w.execute("DELETE FROM t WHERE id >= 50");
   assert.throws(() => w.execute(batch(50, 50)), is("54P06"));

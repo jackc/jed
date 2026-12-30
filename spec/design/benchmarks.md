@@ -1474,6 +1474,16 @@ on that aggregate (2,695.8 to 2,738.1 µs) and −1.5% on the correlated
 control (4,503.2 to 4,436.2 µs). All 16 additional checksums matched.
 The benchmark executable's `.text` section grew by 26,496 bytes (0.24%).
 
+**In-memory churn.** `mise run bench:memory_churn` runs the three core workers sequentially over
+[one shared workload](../../bench/corpus/memory_churn.toml): an in-memory database is loaded, then
+takes single-row autocommit commits (a plain update, an update of an indexed column and an insert, in
+rotation). Each round builds a fresh database; the sample is the churn loop divided by its commits,
+after one warmup, median of five. Each worker also prints the committed `storage_bytes` after the load
+and after the churn and the final row checksum, and the task fails unless every round and every core
+report the same three values, so it doubles as a cross-core check of the in-memory page counts
+([memory.md](memory.md) §8.2.1). `JED_MEMORY_CHURN_ROOT` points it at another checkout's cores for a
+baseline. First numbers: [incremental-reclaim.md §10.11](incremental-reclaim.md).
+
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
 2,000 distinct integer keys and an empty recovery manifest. Each iteration starts

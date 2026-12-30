@@ -2616,6 +2616,11 @@ impl<'a> Runner<'a> {
         self.emit(format!(
             "{{\"i\":{i},\"op\":\"commit\",\"sid\":{sid},\"version\":{main_version}{dbs_field}{role}}}"
         ));
+        // Read faults are suspended, like every oracle read.
+        if let Err(e) = self.oracle(|| ss.s.sim_check_temp()) {
+            self.fail(i, format!("after commit: temp domain: {e}"));
+            return;
+        }
         let quiet = self.quiet();
         for (k, name) in dbs.iter().enumerate() {
             if !ss.pins.contains_key(name) {

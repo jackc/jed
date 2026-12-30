@@ -335,13 +335,12 @@ type storage struct {
 	pageSize  uint32     // fixed into the file at creation
 	pageCount uint32     // on-disk high-water; persisted in the meta slot
 	freeChain *freeChain // the pages the persisted free-list chain occupies, or nil
-	freePages []uint32   // free-list — reused lowest-first: reconstruct-on-open (P6.2) plus, for a reclaim
-	//                      domain, within-session compaction (maybeCompact); watermark-gated safe.
+	freePages []uint32   // free-list — reused lowest-first: read at open (P6.2) plus the orphans each
+	//                      commit lists (incr_reclaim.go); watermark-gated safe.
 	paging *sharedPaging
-	// reclaimWithinSession turns on within-session free-list compaction (maybeCompact): the never-reopened
-	// in-RAM temp domains set it (temp-tables.md §6, bplus-reshape.md), so their copy-on-write orphans are
-	// reclaimed rather than leaked. The main file/in-memory domain ALSO sets it (v25 — continuous
-	// within-session reclamation): its within-session reuse is watermark-gated by freeGenTxid (§8).
+	// reclaimWithinSession turns on the periodic rebuild (maybeCompact) of a never-reopened store under
+	// the symbol-table prototype switch; every domain sets it. Without the switch each commit lists its
+	// own orphans (incr_reclaim.go) and this is unused.
 	reclaimWithinSession bool
 	// liveAtCompaction is the reachable page count recorded at the last compaction — the cheap trigger basis:
 	// compaction re-runs only once the pages off the free list pass ~2× it (periodic ~2× bound, no per-commit walk).
@@ -362,9 +361,13 @@ type storage struct {
 	// budget is the committed-storage budget (memory.md §8): the in-memory form (Q4a) or the file form
 	// (§8.7).
 	budget storageBudget
-	// live is the live-page accounting of a file-backed domain's committed state (memory.md §8.7);
-	// unused for an in-memory domain.
+	// live is the live-page accounting of the domain's committed state (memory.md §8.7): persisted in a
+	// file's meta, and kept for an in-memory domain's reclamation (incremental-reclaim.md §10).
 	live liveCount
+	// initial is the body pages of the empty image a fresh scratch domain (temp, in-memory attachment,
+	// rebuild scratch) was seeded with. Its first snapshot does not adopt that image's catalog tree, so
+	// the first commit lists these pages as orphans; nil afterwards.
+	initial []uint32
 	// stagedTxid is the version of the last in-memory commit this domain adopted (adoptStagedLocked),
 	// whose catalog root budget.lastCatRoot records: the integrity check matches its pinned snapshot to
 	// that root (spec/design/integrity-check.md §3.1). Unused for a file, whose meta carries both.
@@ -608,6 +611,8 @@ type stagedCommit struct {
 	freeRemaining []uint32
 	// written is the pages the commit wrote (unioned into the compaction's live set; the budget record).
 	written []uint32
+	// mem is the commit's reclamation plan (incr_reclaim.go); nil under the periodic-rebuild fallback.
+	mem *memReclaim
 }
 
 // newStagedCommit summarizes a written incremental plan as a stagedCommit.
@@ -839,11 +844,16 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 		snap.catGrew = false // the commit is done; the fact was its plan's
 		return nil
 	}
+	st.incrMergeBudget(budget)
 	write, err := st.planInMemory(snap, canReuse, budget)
 	if err != nil {
 		return err
 	}
-	if err := st.commitInMemory(snap, write, canReclaim); err != nil {
+	var prev *snapshot
+	if budget != nil {
+		prev = budget.prev
+	}
+	if err := st.commitInMemory(snap, write, prev, canReclaim); err != nil {
 		return err
 	}
 	snap.catGrew = false // as above
@@ -1022,9 +1032,16 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 
 // commitInMemory is the IN-MEMORY branch of commitDurable: a memoryBlockStore is never reopened, so it
 // keeps its free-list in RAM and persists NO page_type 7 pages (writing them would waste memory pages);
-// the meta write + sync are no-ops on the store. Within-session reclamation is a POST-commit RAM rebuild
-// (maybeCompact) — there is no reopen to worry about, so it need not be in-commit. Caller holds st.mu.
-func (st *storage) commitInMemory(snap *snapshot, write incrementalWrite, canReclaim bool) error {
+// the meta write + sync are no-ops on the store. The commit lists the pages it orphans in prev, the
+// committed snapshot, on that in-RAM list (incremental-reclaim.md §10). Caller holds st.mu.
+func (st *storage) commitInMemory(snap *snapshot, write incrementalWrite, prev *snapshot, canReclaim bool) error {
+	staged := newStagedCommit("", write)
+	if st.incrMemory() {
+		var err error
+		if staged.mem, err = st.incrPlanMemory(write, prev); err != nil {
+			return err
+		}
+	}
 	// A memory store is never reopened, so its meta carries no live-page count (memory.md §8.7).
 	meta := metaPage(plainCap(st.pageSize), st.pageSize, snap.txid, write.root, write.pageCount, pageRef{}, 0)
 	if err := st.paging.withPager(func(p *pager) error {
@@ -1048,23 +1065,33 @@ func (st *storage) commitInMemory(snap *snapshot, write incrementalWrite, canRec
 		return err
 	}
 	snap.publishGistRoots(write.gistRoots)
-	return st.adoptStagedLocked(snap, newStagedCommit("", write), canReclaim)
+	return st.adoptStagedLocked(snap, staged, canReclaim)
 }
 
 // planInMemory plans an in-memory commit's page allocation under the domain's max_storage_bytes limit
 // (memory.md §8.3), before any page is written. Without a budget context (a temp domain, which
-// max_temp_storage_bytes bounds) or under an unlimited limit this is the plain incremental plan. A plan that
-// raises the high-water past the limit first compacts the committed snapshot when the watermark
-// allows, then re-plans; if it still does not fit the commit fails 54P06. Caller holds st.mu.
+// max_temp_storage_bytes bounds) or under an unlimited limit this is the plain incremental plan. The
+// plan reuses only the base of the free list: a page of an unmerged generation may still be read by a
+// pinned reader. A plan that raises the high-water past the limit fails 54P06 unless the repair
+// exemption admits it; every dead page is already listed, so there is nothing to compact
+// (incremental-reclaim.md §10.6). Caller holds st.mu.
 func (st *storage) planInMemory(snap *snapshot, reuse bool, budget *budgetCtx) (incrementalWrite, error) {
-	write, err := snap.incrementalImage(st.pageSize, st.pageCount, st.freePages, reuse, st.paging)
+	incr := st.incrMemory()
+	var allowed map[uint32]bool
+	if incr {
+		if newer := st.incrNewer(); newer != nil {
+			allowed = excludeNewer(nil, newer, st.freePages)
+		}
+	}
+	write, err := snap.incrementalImageAllowed(st.pageSize, st.pageCount, st.freePages, reuse, allowed, st.paging)
 	if err != nil {
 		return incrementalWrite{}, err
 	}
 	if budget == nil || st.fits(write) {
 		return write, nil
 	}
-	if budget.canCompact {
+	// The symbol-table prototype's fallback: a forced compaction of the committed snapshot.
+	if !incr && budget.canCompact {
 		freed, err := st.forceCompact(budget.prev)
 		if err != nil {
 			return incrementalWrite{}, err
@@ -1187,6 +1214,7 @@ func (st *storage) precheckBudget(snap *snapshot, reuse bool, budget *budgetCtx)
 		snap.unassignPages(write.pages)
 		return admitted
 	}
+	st.incrMergeBudget(budget)
 	write, err := st.planInMemory(snap, reuse, budget)
 	if err != nil {
 		return err
@@ -1264,6 +1292,7 @@ func (st *storage) compact(snap *snapshot, txid uint64) (*snapshot, error) {
 	st.freeGenTxid = loaded.freeGenTxid
 	st.incr = loaded.incr
 	st.live = loaded.live
+	st.initial = nil // the loaded snapshot adopted its image's catalog tree
 	st.budget.lastCatRoot = pageRef{}
 	st.budget.lastWritten = nil
 	st.dirSynced = true // compaction's own directory barrier made the new entry durable
@@ -1302,8 +1331,11 @@ func (st *storage) rekey(snap *snapshot, txid uint64, target *pageCodec, spill s
 	// The scratch domain spills past the handle's page-cache budget (bytes), like a temp domain.
 	budget := max(capacity, 1<<20)
 	built := snap.emptied(capOf(st.pageSize, target != nil), build.paging)
+	// The build stages one snapshot again and again; a clone of its last staged state stands for the
+	// committed snapshot whose pages the next stage orphans.
+	var staged0 *snapshot
 	err = snap.rebuildRows(built, int64(budget/4), func(s *snapshot) error {
-		staged, err := build.stageTemp(s, budget, spill)
+		staged, err := build.stageTemp(s, staged0, true, budget, spill)
 		if err != nil {
 			return err
 		}
@@ -1312,6 +1344,7 @@ func (st *storage) rekey(snap *snapshot, txid uint64, target *pageCodec, spill s
 		}
 		s.clearStaged()
 		s.freezeMutationGenerations()
+		staged0 = s.clone()
 		return nil
 	})
 	if err != nil {
@@ -1333,6 +1366,7 @@ func (st *storage) rekey(snap *snapshot, txid uint64, target *pageCodec, spill s
 	st.freeGenTxid = loaded.freeGenTxid
 	st.incr = loaded.incr
 	st.live = loaded.live
+	st.initial = nil // the loaded snapshot adopted its image's catalog tree
 	st.budget.lastCatRoot = pageRef{}
 	st.budget.lastWritten = nil
 	st.dirSynced = true // the rewrite's own directory barrier made the new entry durable
@@ -1487,10 +1521,10 @@ func (c *sharedCore) deregisterPin(gen, v uint64) {
 	}
 }
 
-// maybeCompact reclaims within-session copy-on-write orphans IN RAM by rebuilding the free-list from the
-// live (reachable) set — the POST-commit form used by never-reopened stores (session temp, in-memory
-// attachments, in-memory main), which need no persisted free-list. (A file-backed store instead reclaims
-// IN-COMMIT so the reclaimed list is durable — planFreeList.) It is:
+// maybeCompact is the periodic rebuild never-reopened stores (session temp, in-memory attachments,
+// in-memory main) ran before their commits listed their own orphans (incremental-reclaim.md §10). It
+// now runs only under the Go-only symbol-table prototype switch (incrMemory false). It reclaims
+// copy-on-write orphans IN RAM by rebuilding the free-list from the live (reachable) set. It is:
 //   - a no-op for a non-reclaim domain (reclaimWithinSession false);
 //   - deferred while any older version is pinned (canReclaim false): compaction frees pages unreachable
 //     from the committed root, which an older reader may still observe, so it waits for the pins to drain;
@@ -1506,9 +1540,18 @@ func (st *storage) maybeCompact(snap *snapshot, written []uint32, canReclaim boo
 	if !reclaimDue(st.pageCount, len(st.freePages), st.liveAtCompaction) {
 		return nil
 	}
+	_, err := st.rebuildFreeList(snap, written)
+	return err
+}
+
+// rebuildFreeList replaces the in-RAM free list with every body page below the high-water that snap
+// does not reach (written: the pages its commit wrote), and reports how many it reaches. The caller
+// has checked that no reader pins a version older than snap's.
+func (st *storage) rebuildFreeList(snap *snapshot, written []uint32) (int, error) {
+	reclaimWalks.Add(1)
 	reached, err := snap.reachablePages(st.paging, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, p := range written {
 		reached[p] = true
@@ -1522,7 +1565,7 @@ func (st *storage) maybeCompact(snap *snapshot, written []uint32, canReclaim boo
 	st.freePages, st.freeChain = free, nil
 	st.liveAtCompaction = uint32(len(reached))
 	st.freeGenTxid = snap.txid // the recomputed list is proven dead at snap.txid (the reuse generation gate, §8)
-	return nil
+	return len(reached), nil
 }
 
 // tempSpills counts the session-local temp domains spilled to a scratch file in this process
@@ -1548,12 +1591,18 @@ func tempSpillsForTooling() uint64 { return tempSpills.Load() }
 // the host has a spill directory, the in-RAM store migrates to a scratch file there and the pool is
 // bounded by tempBuffers — re-applied every commit so a later tempBuffers change takes effect.
 // Residency only: the page layout, and so results, cost, and the 54P03 point, are unchanged.
-func (st *storage) stageTemp(snap *snapshot, tempBuffers int, spill spillHost) (stagedCommit, error) {
+//
+// prev is the domain's committed snapshot, whose pages this commit orphans (nil before the first
+// commit of a scratch build). canMerge is the session's cursor watermark: with no streaming cursor open
+// over the domain, every listed orphan is reusable (incremental-reclaim.md §10).
+func (st *storage) stageTemp(snap, prev *snapshot, canMerge bool, tempBuffers int, spill spillHost) (stagedCommit, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	// A temp/in-memory store keeps its free-list in RAM (no meta), so it persists no free-list pages;
-	// within-session reclamation is the post-commit RAM rebuild (maybeCompact, run by adoptTemp).
-	staged, err := st.stageInMemoryLocked(snap, nil, "")
+	// A temp/in-memory store keeps its free-list in RAM (no meta), so it persists no free-list pages.
+	if canMerge && st.incrMemory() {
+		st.incrMerge(math.MaxUint64)
+	}
+	staged, err := st.stageInMemoryLocked(snap, nil, prev, "")
 	if err != nil {
 		return stagedCommit{}, err
 	}
@@ -1579,8 +1628,8 @@ func (st *storage) stageTemp(snap *snapshot, tempBuffers int, spill spillHost) (
 	return staged, nil
 }
 
-// adoptTemp is the second half of a temp commit (stageTemp): adopt the staged page accounting and run
-// within-session compaction relative to snap, the now-committed temp root. canReclaim is the caller's
+// adoptTemp is the second half of a temp commit (stageTemp): adopt the staged page accounting and the
+// orphans the commit listed, relative to snap, the now-committed temp root. canReclaim is the caller's
 // cursor watermark (no open streaming cursor may hold an older temp tree).
 func (st *storage) adoptTemp(snap *snapshot, staged stagedCommit, canReclaim bool) error {
 	st.mu.Lock()
@@ -1596,17 +1645,29 @@ func (st *storage) adoptTemp(snap *snapshot, staged stagedCommit, canReclaim boo
 func (st *storage) stageInMemory(snap *snapshot, budget *budgetCtx, name string) (stagedCommit, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return st.stageInMemoryLocked(snap, budget, name)
+	st.incrMergeBudget(budget)
+	var prev *snapshot
+	if budget != nil {
+		prev = budget.prev
+	}
+	return st.stageInMemoryLocked(snap, budget, prev, name)
 }
 
-// stageInMemoryLocked is stageInMemory with st.mu held.
-func (st *storage) stageInMemoryLocked(snap *snapshot, budget *budgetCtx, name string) (stagedCommit, error) {
-	// A temp domain (and an in-memory attachment) is session-local / driven by one goroutine, so its only
-	// reader is the session's own streaming cursor — gated synchronously by canReclaim (openStreams). There
-	// is no cross-thread pin-registration race, so reuse is always safe here (transactions.md §8).
+// stageInMemoryLocked is stageInMemory with st.mu held. prev is the domain's committed snapshot (nil
+// when it has none): the commit lists the pages it orphans in it.
+func (st *storage) stageInMemoryLocked(snap *snapshot, budget *budgetCtx, prev *snapshot, name string) (stagedCommit, error) {
+	// The base of the free list is always reusable here: a page reaches it only when no reader pinned a
+	// version at which it was live, and a later reader pins a later version (transactions.md §8).
 	write, err := st.planInMemory(snap, true, budget)
 	if err != nil {
 		return stagedCommit{}, err
+	}
+	staged := newStagedCommit(name, write)
+	if st.incrMemory() {
+		if staged.mem, err = st.incrPlanMemory(write, prev); err != nil {
+			snap.unassignPages(write.pages)
+			return stagedCommit{}, err
+		}
 	}
 	if err := st.paging.withPager(func(p *pager) error {
 		if err := p.reserve(write.pageCount); err != nil {
@@ -1626,7 +1687,7 @@ func (st *storage) stageInMemoryLocked(snap *snapshot, budget *budgetCtx, name s
 	}
 	snap.publishGistRoots(write.gistRoots)
 	snap.demoteCleanLeaves()
-	return newStagedCommit(name, write), nil
+	return staged, nil
 }
 
 // adoptStagedLocked is the second half of stageTemp / stageInMemory: adopt a staged commit's page accounting and run
@@ -1635,6 +1696,9 @@ func (st *storage) adoptStagedLocked(snap *snapshot, staged stagedCommit, canRec
 	st.pageCount = staged.pageCount
 	st.budget.record(staged)
 	st.stagedTxid = snap.txid
+	if staged.mem != nil {
+		return st.incrAdoptMemory(snap, staged, canReclaim)
+	}
 	st.freePages, st.freeChain = staged.freeRemaining, nil
 	return st.maybeCompact(snap, staged.written, canReclaim)
 }
@@ -1670,8 +1734,14 @@ func (c *sharedCore) attachmentBudget(name string, stagesRows bool) *budgetCtx {
 	if prev == nil {
 		return nil
 	}
-	return &budgetCtx{name: name, prev: prev, canCompact: c.canCompactCommitted(), stagesRows: stagesRows}
+	return &budgetCtx{name: name, prev: prev, canCompact: c.attachmentQuiet(), stagesRows: stagesRows}
 }
+
+// attachmentQuiet is the reader gate of an in-memory attachment's reclamation (transactions.md §8): no
+// live reader at all. A reader pins the handle's version, which an attachment-only commit does not
+// advance, so a reader at the current version may hold any older root of the attachment; comparing its
+// version with the committed one (canCompactCommitted) would let a commit reuse pages it still reads.
+func (c *sharedCore) attachmentQuiet() bool { return !c.hasLiveReaders() }
 
 // withStorage resolves the storage of database name (`main` or an attachment, exact name;
 // 42704 otherwise — the session-local temp domain is not an attachment).
@@ -1727,7 +1797,7 @@ func (c *sharedCore) precheckBudgets(main *snapshot, mainTxid uint64, mainStages
 		if prev == nil || att == nil {
 			continue
 		}
-		reuse, compactable := true, canCompact
+		reuse, compactable := true, c.attachmentQuiet()
 		if att.svc != nil {
 			// A service attachment's commit runs through its inner handle: its reader registry (which
 			// counts other processes' pins when it owns the file) gates reuse and compaction.
@@ -1753,7 +1823,10 @@ func (c *sharedCore) precheckBudgets(main *snapshot, mainTxid uint64, mainStages
 	c.storage.mu.Lock()
 	canReuse := oldest >= c.storage.freeGenTxid
 	c.storage.mu.Unlock()
-	budget := &budgetCtx{name: "main", prev: c.roots.Load().committed, canCompact: canCompact, stagesRows: mainStagesRows}
+	budget := &budgetCtx{
+		name: "main", prev: c.roots.Load().committed, canCompact: canCompact, stagesRows: mainStagesRows,
+		oldest: oldest, oldestKnown: true,
+	}
 	return c.storage.precheckBudget(main, canReuse, budget)
 }
 

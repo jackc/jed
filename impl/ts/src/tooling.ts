@@ -38,6 +38,8 @@ export { queryMemoryPeak, queryMemoryUnderflows } from "./cost.ts";
 export { laneCeiling, laneGroupHandovers } from "./executor.ts";
 // Recount every file commit's live pages by reachability (spec/design/memory.md §8.7).
 export { verifyLivePages } from "./format.ts";
+// Check every in-memory commit's free list against a reachability walk (incremental-reclaim.md §10.4).
+export { incrVerify } from "./incr_reclaim.ts";
 // The insecure seeded key-entropy source (spec/fileformat/encrypted.md §8), for in-repo tools that
 // compare encrypted files byte for byte across cores. Never an embedding API.
 export { insecureSeededKeyEntropy } from "./environment.ts";

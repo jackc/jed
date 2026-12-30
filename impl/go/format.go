@@ -1583,11 +1583,20 @@ func newScratchStorage(pageSize uint32, codec *pageCodec) (*storage, error) {
 	}
 	p.codec = codec
 	mt, _ := parseMeta(image[:pageSize])
+	paging := newSharedPaging(p, math.MaxInt) // pinned/unbounded, mirroring an in-memory database
+	// The domain's first snapshot is built empty, not loaded from this image, so its first commit
+	// orphans the image's body pages (the empty catalog tree) rather than finding them by a walk.
+	var initial []uint32
+	for page := paging.cap().firstBody(); page < mt.pageCount; page++ {
+		initial = append(initial, page)
+	}
 	return &storage{
 		pageSize:             pageSize,
 		pageCount:            mt.pageCount,
-		paging:               newSharedPaging(p, math.MaxInt), // pinned/unbounded, mirroring an in-memory database
+		paging:               paging,
 		reclaimWithinSession: true,
+		live:                 liveCount{live: uint32(len(initial))},
+		initial:              initial,
 	}, nil
 }
 

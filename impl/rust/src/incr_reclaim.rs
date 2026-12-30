@@ -1,6 +1,9 @@
 //! Incremental free-list reclamation (spec/design/incremental-reclaim.md; format.md *Reclamation*).
 //! Each file commit lists the pages it orphans in its own persisted free list, so dead pages do not
-//! wait for a reachability rebuild.
+//! wait for a reachability rebuild. A never-reopened store (an in-memory database or attachment, a
+//! session temp domain, a rebuild's scratch domain) follows the same rule with an in-memory list
+//! (design doc §10): it has no fallback meta, no batch and no persisted chain, so nothing is held and
+//! no rebuild runs unless the store was loaded from an image that carried leaks.
 //!
 //! The rules (design doc §3):
 //!   - commit T lists its orphans in its own free list, but never reuses them itself: they are
@@ -15,16 +18,15 @@
 //!     ([`IncrState::leaked`]).
 //!
 //! Only a file's owner (or an alone process) reclaims incrementally; a page client's commit is
-//! planned against its owner's free list and leaves its orphans unlisted. In-memory databases and
-//! temp domains keep their post-commit rebuild (`Storage::maybe_compact`).
+//! planned against its owner's free list and leaves its orphans unlisted.
 
 use std::collections::HashSet;
 
 use crate::format::CommitPlan;
 
-/// A file storage's incremental-reclamation state. Nothing in it is persisted: it is rebuilt at open
+/// A storage's incremental-reclamation state. Nothing in it is persisted: a file's is rebuilt at open
 /// from what the load reads anyway, and its loss (a role change, a foreign commit) only leaks pages
-/// until the leak-triggered rebuild.
+/// until the leak-triggered rebuild. An in-memory store's lives as long as the store.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IncrState {
     /// Whether the manifest chain is known.
@@ -52,6 +54,24 @@ pub(crate) struct IncrState {
 pub(crate) struct IncrPlan {
     pub(crate) listed: Vec<u32>,
     pub(crate) due: bool,
+}
+
+/// What an in-memory commit's plan records for its adoption (design doc §10): the live count it
+/// publishes, the orphans it lists (never reused by this commit: they are pages of the
+/// still-committed root), and whether the leak trigger was due before the commit.
+pub(crate) struct MemReclaim {
+    pub(crate) live: crate::format::LiveCount,
+    /// Sorted.
+    pub(crate) listed: Vec<u32>,
+    pub(crate) due: bool,
+}
+
+/// Whether every in-memory commit checks its store against a reachability walk
+/// ([`crate::shared::Storage`]'s `incr_check_memory`; test tooling, expensive): `JED_INCR_VERIFY=on`,
+/// the switch the Go and TypeScript cores read.
+pub(crate) fn incr_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JED_INCR_VERIFY").is_some_and(|v| v == "on"))
 }
 
 #[derive(Clone, Debug)]
@@ -134,12 +154,34 @@ impl IncrState {
         pending: &[(u32, u64)],
         write: &crate::format::IncrementalWrite,
     ) -> (Vec<u32>, Vec<u32>) {
+        let all = self.orphan_pages(free_chain, pending.is_empty(), write);
+        if let Some(page) = repeated(&all) {
+            panic!("incremental reclaim: page {page} orphaned twice");
+        }
+        if pending.is_empty() {
+            return (all, Vec::new());
+        }
+        let in_batch: HashSet<u32> = pending.iter().map(|(index, _)| *index).collect();
+        let (held, listable): (Vec<u32>, Vec<u32>) =
+            all.into_iter().partition(|p| in_batch.contains(p));
+        (listable, held)
+    }
+
+    /// Every page the commit of `write` orphans, ascending: the tree and overflow orphans
+    /// ([`IncrState::tree`]), the committed manifest-overflow and free-list chain pages, and, with
+    /// `with_held`, the held pages. A page appears twice only when the committed state is corrupt.
+    pub(crate) fn orphan_pages(
+        &self,
+        free_chain: &[u32],
+        with_held: bool,
+        write: &crate::format::IncrementalWrite,
+    ) -> Vec<u32> {
         let mut all = self.tree.clone();
         if self.known {
             all.extend_from_slice(&self.manifest);
         }
         all.extend_from_slice(free_chain);
-        if pending.is_empty() {
+        if with_held {
             all.extend_from_slice(&self.held);
         }
         // Deferral (deferred-interior.md §9.5): a retained interior is still live at the page the
@@ -150,20 +192,7 @@ impl IncrState {
             all.retain(|p| !retained.contains(p));
         }
         all.sort_unstable();
-        for w in all.windows(2) {
-            assert!(
-                w[0] != w[1],
-                "incremental reclaim: page {} orphaned twice",
-                w[0]
-            );
-        }
-        if pending.is_empty() {
-            return (all, Vec::new());
-        }
-        let in_batch: HashSet<u32> = pending.iter().map(|(index, _)| *index).collect();
-        let (held, listable): (Vec<u32>, Vec<u32>) =
-            all.into_iter().partition(|p| in_batch.contains(p));
-        (listable, held)
+        all
     }
 
     /// Record a published incremental commit at `txid`. `page_count` is the high-water before it.
@@ -254,6 +283,24 @@ fn trim_gens(gens: &mut Vec<FreeGen>, page_count: u32) {
         g.pages.retain(|&p| p < page_count);
     }
     gens.retain(|g| !g.pages.is_empty());
+}
+
+/// The first page an ascending list holds twice.
+pub(crate) fn repeated(pages: &[u32]) -> Option<u32> {
+    pages.windows(2).find(|w| w[0] == w[1]).map(|w| w[0])
+}
+
+/// The first page two ascending lists share.
+pub(crate) fn shared_page(a: &[u32], b: &[u32]) -> Option<u32> {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => return Some(a[i]),
+        }
+    }
+    None
 }
 
 /// Merge two ascending lists that share no page.

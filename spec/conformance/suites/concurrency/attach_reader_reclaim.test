@@ -1,0 +1,163 @@
+# A pinned reader keeps its snapshot of an in-memory attachment through any number of attachment-only
+# commits (attached-databases.md §5; transactions.md §8). An attachment-only commit does not advance
+# the handle's version, so a reader at the CURRENT version may hold an older root of the attachment
+# than the committed one. Its pages must not be reused: an in-memory attachment merges the pages its
+# commits listed only when the handle has no live reader at all. Comparing the reader's version with
+# the committed one is not enough. That was the flaw of the forced compaction this rule replaced
+# (memory.md §8.3), which the limited half below would have run, and of the rule's first draft.
+# Twenty 8192-byte pages for lim; a t row holds a 1002-byte value.
+# format: concurrency
+# attach: adb
+# attach: lim
+# max_storage_bytes: 163840 lim
+# requires: txn.shared, txn.read_handle, txn.watermark, attach.in_memory, harness.attach, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.update, query.select, query.aggregates, query.set_returning, types.text, resource.storage_memory
+
+open w1 write
+on w1 statement ok
+CREATE TABLE adb.t (id i32 PRIMARY KEY, v text)
+on w1 statement ok
+INSERT INTO adb.t SELECT g, rpad(g::text, 1002, 'x') FROM generate_series(0, 29) g
+commit w1
+open w2 write
+on w2 statement ok
+UPDATE adb.t SET v = rpad('before-0', 1002, 'y') WHERE id = 15
+commit w2
+open w3 write
+on w3 statement ok
+UPDATE adb.t SET v = rpad('before-1', 1002, 'y') WHERE id = 15
+commit w3
+open w4 write
+on w4 statement ok
+UPDATE adb.t SET v = rpad('before-2', 1002, 'y') WHERE id = 15
+commit w4
+open w5 write
+on w5 statement ok
+CREATE TABLE lim.t (id i32 PRIMARY KEY, v text)
+on w5 statement ok
+INSERT INTO lim.t SELECT g, rpad(g::text, 1002, 'x') FROM generate_series(0, 29) g
+commit w5
+open w6 write
+on w6 statement ok
+UPDATE lim.t SET v = rpad('before-0', 1002, 'y') WHERE id = 15
+commit w6
+open w7 write
+on w7 statement ok
+UPDATE lim.t SET v = rpad('before-1', 1002, 'y') WHERE id = 15
+commit w7
+open w8 write
+on w8 statement ok
+UPDATE lim.t SET v = rpad('before-2', 1002, 'y') WHERE id = 15
+commit w8
+
+# r pins the handle's version, which the attachment-only commits below do not advance.
+open r read
+on r query T nosort
+SELECT substr(v, 1, 8) FROM adb.t WHERE id = 15
+----
+before-2
+on r query II nosort
+SELECT count(*), sum(length(v)) FROM adb.t
+----
+30
+30060
+
+# Each commit orphans the pages of the root before it. The first of them is r's.
+open w9 write
+on w9 statement ok
+UPDATE adb.t SET v = rpad('after-0', 1002, 'y') WHERE id = 15
+commit w9
+open w10 write
+on w10 statement ok
+UPDATE adb.t SET v = rpad('after-1', 1002, 'y') WHERE id = 15
+commit w10
+open w11 write
+on w11 statement ok
+UPDATE adb.t SET v = rpad('after-2', 1002, 'y') WHERE id = 15
+commit w11
+open w12 write
+on w12 statement ok
+UPDATE adb.t SET v = rpad('after-3', 1002, 'y') WHERE id = 15
+commit w12
+open w13 write
+on w13 statement ok
+UPDATE adb.t SET v = rpad('after-4', 1002, 'y') WHERE id = 15
+commit w13
+open w14 write
+on w14 statement ok
+UPDATE adb.t SET v = rpad('after-5', 1002, 'y') WHERE id = 15
+commit w14
+open w15 write
+on w15 statement ok
+UPDATE adb.t SET v = rpad('after-6', 1002, 'y') WHERE id = 15
+commit w15
+open w16 write
+on w16 statement ok
+UPDATE adb.t SET v = rpad('after-7', 1002, 'y') WHERE id = 15
+commit w16
+
+# r still reads the row it pinned, and every other row of its snapshot.
+on r query T nosort
+SELECT substr(v, 1, 8) FROM adb.t WHERE id = 15
+----
+before-2
+on r query II nosort
+SELECT count(*), sum(length(v)) FROM adb.t
+----
+30
+30060
+
+# The limited attachment: three more commits fit under the limit past the high-water (11 pages, then
+# 14, 17, 20), and the fourth is refused. The dead pages it would need are r's, or listed after r.
+on r query T nosort
+SELECT substr(v, 1, 8) FROM lim.t WHERE id = 15
+----
+before-2
+on r query II nosort
+SELECT count(*), sum(length(v)) FROM lim.t
+----
+30
+30060
+open w17 write
+on w17 statement ok
+UPDATE lim.t SET v = rpad('after-0', 1002, 'y') WHERE id = 15
+commit w17
+open w18 write
+on w18 statement ok
+UPDATE lim.t SET v = rpad('after-1', 1002, 'y') WHERE id = 15
+commit w18
+open w19 write
+on w19 statement ok
+UPDATE lim.t SET v = rpad('after-2', 1002, 'y') WHERE id = 15
+commit w19
+open w20 write
+on w20 statement ok
+UPDATE lim.t SET v = rpad('after-3', 1002, 'y') WHERE id = 15
+on w20 statement error 54P06
+COMMIT
+rollback w20
+on r query T nosort
+SELECT substr(v, 1, 8) FROM lim.t WHERE id = 15
+----
+before-2
+on r query II nosort
+SELECT count(*), sum(length(v)) FROM lim.t
+----
+30
+30060
+
+# Once r closes, the same commit reuses them and fits.
+close r
+open w21 write
+on w21 statement ok
+UPDATE lim.t SET v = rpad('after-3', 1002, 'y') WHERE id = 15
+commit w21
+open r2 read
+on r2 query T nosort
+SELECT substr(v, 1, 7) FROM adb.t WHERE id = 15
+----
+after-7
+on r2 query T nosort
+SELECT substr(v, 1, 7) FROM lim.t WHERE id = 15
+----
+after-3
+close r2

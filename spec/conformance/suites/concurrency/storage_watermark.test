@@ -1,8 +1,8 @@
-# A pinned reader holds back the committed-storage limit's forced compaction (memory.md §8.3/§8.4).
-# A commit that would raise an in-memory database past max_storage_bytes first compacts the committed
-# snapshot — but only when no live reader pins a version older than the committed one, since that
-# reader could still fault a page the compaction would free. Deterministic on every core: which
-# versions are pinned is fixed by the schedule. Twenty 8192-byte pages; a t row holds a 1000-byte
+# A pinned reader holds back the pages a commit may reuse under the committed-storage limit
+# (memory.md §8.2.1/§8.4). Each in-memory commit lists the pages it orphans, and a later commit reuses
+# them — but only those listed at or before the oldest version a live reader pins, since that reader
+# could still fault a page listed after it. Deterministic on every core: which versions are pinned is
+# fixed by the schedule. Twenty 8192-byte pages; a t row holds a 1000-byte
 # value.
 # format: concurrency
 # max_storage_bytes: 163840
@@ -40,7 +40,7 @@ on w2 statement ok
 DELETE FROM t WHERE id >= 50
 commit w2
 
-# The delete's orphans are reclaimable only by compacting past r's version: the insert is refused.
+# The delete listed its orphans after r's version, so they are not reusable yet: the insert is refused.
 open w3 write
 on w3 statement ok
 INSERT INTO t SELECT g, rpad(g::text, 1002, 'x') FROM generate_series(50, 59) g
@@ -53,7 +53,7 @@ SELECT count(*) FROM t
 ----
 100
 
-# Once r closes, the same insert compacts and fits.
+# Once r closes, the same insert reuses them and fits.
 close r
 open w4 write
 on w4 statement ok

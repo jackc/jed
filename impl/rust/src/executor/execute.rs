@@ -988,9 +988,14 @@ impl Engine {
         // persist, and adopts the page accounting only after it — so a failed temp write (a scratch-file
         // I/O error) commits nothing, and a failed main persist leaves the temp store matching its
         // still-committed root. Zero main-file writes (temp-tables.md §6).
+        // The stage lists the pages it orphans in the committed temp snapshot; with no streaming
+        // cursor open over an older temp tree, the pages earlier commits listed are reusable
+        // (incremental-reclaim.md §10).
         let temp_staged = match (temp_dirty, self.temp_storage.as_mut()) {
             (true, Some(ts)) => Some(ts.stage_temp(
                 &mut temp_working,
+                Some(&self.session.temp_committed),
+                self.open_streams.load(std::sync::atomic::Ordering::Relaxed) == 0,
                 self.session.temp_buffers,
                 self.spill.as_ref(),
             )?),
@@ -1020,8 +1025,8 @@ impl Engine {
             }
             self.committed = working;
         }
-        // Adopt the staged temp commit's page accounting and run within-session compaction relative to
-        // the new temp root. Compaction is safe iff no streaming cursor holds an older temp tree.
+        // Adopt the staged temp commit's page accounting: the pages it orphaned join the temp free
+        // list. A leak-triggered rebuild is safe iff no streaming cursor holds an older temp tree.
         if let (Some(staged), Some(ts)) = (temp_staged, self.temp_storage.as_mut()) {
             let can_reclaim = self.open_streams.load(std::sync::atomic::Ordering::Relaxed) == 0;
             ts.adopt_staged(&temp_working, staged, can_reclaim)?;

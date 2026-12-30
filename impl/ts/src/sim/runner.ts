@@ -43,7 +43,12 @@ import type { PageClient } from "../pageservice/client.ts";
 import { readFreeListChain } from "../pageservice/delta.ts";
 import { ServiceHandoff } from "../pageservice/handoff.ts";
 import { cacheBudget, DEFAULT_CACHE_BYTES, SharedPaging } from "../paging.ts";
-import { persistImpl, setClientCommitPlannedHook, setDurability } from "../persist.ts";
+import {
+  incrCheckMemory,
+  persistImpl,
+  setClientCommitPlannedHook,
+  setDurability,
+} from "../persist.ts";
 import { Environment, insecureSeededKeyEntropy } from "../environment.ts";
 import { registerInet } from "../hostext/inet.ts";
 import { registerLayouts } from "../hostext/layouts.ts";
@@ -1634,6 +1639,22 @@ export class SimRunner {
     }
   }
 
+  // checkTemp checks a session's temp domain after its commit (simulation-testing.md §8.3): a
+  // never-reopened store lists every page it orphans, so each body page below its high-water is
+  // reachable from the committed temp root or on its free list, and none is both. It returns what is
+  // broken, or null. Read faults are suspended, like every oracle read.
+  private checkTemp(s: Session): string | null {
+    const engine = (s as unknown as { engine: Engine }).engine;
+    const temp = engine.tempStorage;
+    if (temp === null || temp.paging === null) return null;
+    this.fs.oracle = true;
+    try {
+      return incrCheckMemory(temp, engine.session.tempCommitted);
+    } finally {
+      this.fs.oracle = false;
+    }
+  }
+
   private digestReads(s: Session, q: string): string | null {
     let b = "";
     const tables: string[] = [];
@@ -1818,6 +1839,11 @@ export class SimRunner {
       `{"i":${i},"op":"commit","sid":${goQuote(st.sid)},"version":${versions.get("main")}` +
         `${this.versionsJSON(versions)}${role}}`,
     );
+    const temp = this.checkTemp(ss.s);
+    if (temp !== null) {
+      this.fail(i, "after commit: temp domain: " + temp);
+      return;
+    }
     const quiet = this.quiet();
     for (let k = 0; k < dbs.length; k++) {
       const d = dbs[k]!;

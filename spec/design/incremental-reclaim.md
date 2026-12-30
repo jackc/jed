@@ -8,8 +8,8 @@ free list holds more entries, and every older binary reads it (it only stops lis
 changed is the content of each commit's free list, which is part of the cross-core byte contract, so
 the three cores adopted it together.
 
-The adopted rule covers file commits. **§10 proposes the same rule for in-memory stores; it is not
-built.**
+The rule first covered file commits. **In-memory stores follow it too (§10, adopted 2026-12-29)**,
+with an in-memory list and no rebuild.
 
 **Format v56** ([catalog-tree.md](catalog-tree.md)) makes the catalog
 a B+tree. The catalog chain this document subtracts and carries (§2, §3.1 item 2) is then gone: the
@@ -409,8 +409,8 @@ last row, is the absence of a compaction that moves pages down, not a leak.
    should list its own orphans for the owner to check.
 2. Whether the free list wants a structure that takes middle insertions without a rewrite (§3.7),
    folding in the kept-chain idea.
-3. Whether in-memory databases should follow the same rule, retiring `maybeCompact`'s walk there too.
-   Proposed in §10.
+3. ~~Whether in-memory databases should follow the same rule, retiring `maybeCompact`'s walk there
+   too.~~ They do (§10).
 
 ## 9. Adoption
 
@@ -429,21 +429,23 @@ asynchronously (pageservice/README.md §6.3). So two byte-identical scenarios (`
 for its maintenance decision, before its pinned reader closes; and the replacement client starts after
 the owner's commit, not before it.
 
-## 10. In-memory stores (proposed)
+## 10. In-memory stores
 
-**Status: proposed, not built.** This section answers §8 question 3. Until it is adopted the
-normative rules are unchanged: format.md *Reclamation* ("In-memory stores keep the periodic
-rebuild") and [memory.md](memory.md) §8.2.1. Adoption is the list in §10.8, in one change across the
-three cores.
+**Status: adopted in the Rust, Go and TypeScript cores** (2026-12-29). This section answers §8
+question 3 and is the design record. The normative rules are format.md *Reclamation* ("In-memory
+stores follow the same rule with an in-memory list"), [memory.md](memory.md) §8.2.1 and §8.3, and
+[transactions.md](transactions.md) §8. §10.8 lists what the adoption changed and §10.10 what was
+decided first. Sections 10.1 to 10.7 are written as the proposal was: "today" in them is the periodic
+rebuild this replaced.
 
 "In-memory store" here means every store that is never reopened: an in-memory database, an
 in-memory attachment, and a session temp domain, whether its bytes are in RAM or in a spilled scratch
-file ([temp-tables.md](temp-tables.md) §6). All three use one mechanism today (`maybe_compact`).
+file ([temp-tables.md](temp-tables.md) §6). All three used one mechanism before (`maybe_compact`).
 
 ### 10.1 The problem
 
-These stores still reclaim by the periodic rebuild §1 describes. The two costs of §1 carry over, and
-the first is worse here, because the slack is RAM rather than disk:
+These stores reclaimed by the periodic rebuild §1 describes. The two costs of §1 carried over, and
+the first was worse here, because the slack is RAM rather than disk:
 
 - **A store sits between 1× and about 2× its live size.** Measured on the Go core at `56ee8e333`
   (2026-12-29, 8 KiB pages): a 200,000-row table with one secondary index, then 80,000 single-row
@@ -519,11 +521,28 @@ test build after every in-memory commit, with the reachability walk as the oracl
 **A store loaded from an image** (`deserialize`, [api.md](api.md) §2.8) is the one exception, because
 the image may be the raw bytes of a file. It starts as a file opened from those bytes: the image's
 persisted free list is the base list. Its first commit's orphan set also holds the image's
-free-list chain pages and manifest-overflow pages (items 4 and 5 of §3.1, once), and that commit
-applies the file's leak test (§3.5) to the image's meta, rebuilding once when it passes. No later
-commit rebuilds, and the invariant holds from that commit on, less any leak the test left in place.
-An exported image (`serialize`) has an empty free list and no leak, so only raw file bytes reach
-this. What each core's load does with those pages today is to be confirmed when this is built.
+free-list chain pages and manifest-overflow pages (items 4 and 5 of §3.1, once). The image may also
+carry leaks (§3.5), which no list names. For them the store keeps the file's backstop unchanged: a
+commit rebuilds the list by the reachability walk, when no reader pins an older version, once the
+leak count measured before it passes the file's leak test. The count is zero in a store created
+empty and stays zero, so no such store ever walks; a loaded store walks at most until one rebuild
+has cleared its leaks. The invariant then holds less the leaks still in place (each core's check
+carries that number, as the simulator does for a file, §5). An exported image (`serialize`) has an
+empty free list and no leak, so only raw file bytes reach this.
+
+**A corrupt image fails closed.** Loaded bytes are untrusted (CLAUDE.md §13), and a page checksum
+does not prove a page is the one its referrer meant (storage.md §6). A commit of a store loaded from
+such an image can find a page in its orphan set twice (two referrers), or find an orphan already on
+the free list (a list that names a live page). Either would put one page on the list twice. The
+commit fails `XX001` before it writes anything, *a page is referenced twice* or *a referenced page
+is on the free list*, checked in that order after the live-count range check, and the store's
+accounting is unchanged. A store this engine wrote cannot reach either.
+
+**A scratch domain's empty image.** A session temp domain, an in-memory attachment and a rebuild's
+scratch store begin as the empty image of memory.md §8.2.1 (`page_count = 3`). Their first commit
+writes the catalog leaf anew and orphans the image's, as any commit that changes the catalog does.
+A core whose first snapshot of such a domain is built empty rather than loaded from the image must
+still list that page: it is in no previous snapshot for the orphan walk to find.
 
 **Host compaction** (api.md §2.6) is unchanged: `page_count = 2 + live pages`, an empty free list,
 no generations.
@@ -537,7 +556,19 @@ ids stay unobservable, and a temp store's layout stays per-core.
 - **What a commit orphans.** `O` is the size of the orphan set of §10.2. It is the `orphaned` term of
   the file's per-commit delta (memory.md §8.7), so `R(N) = R(N−1) + W − O`, where `R` counts the
   reachable body pages. A core that keeps no pages must count `O` exactly, as it counts `W`.
-- **Before planning**, every generation with `txid ≤ oldest_live_txid` merges into `F`.
+- **Before planning**, every generation with `txid ≤ oldest_live_txid` merges into `F`. That is the
+  main database. An in-memory attachment numbers its own commits, and a temp domain has no version of
+  its own, while readers pin the handle's versions. So they merge all or nothing: an attachment
+  when the handle has no live reader at all, a temp domain when its session has no open streaming
+  cursor (transactions.md §8). The multi-root precheck merges as the commit will.
+
+  The attachment's condition was first written as "no live reader pins a version older than the
+  handle's committed one", the gate of the forced compaction (memory.md §8.3 as it was). That is
+  wrong, and was wrong there: an attachment-only commit does not advance the handle's version, so a
+  reader at the current version can hold an older root of the attachment, and a commit that merged
+  under it overwrote pages the reader went on to read. The TypeScript port found it. Before this
+  change the same flaw was reachable through the forced compaction of an in-memory attachment at its
+  `max_storage_bytes`; `concurrency/attach_reader_reclaim.test` pins both forms.
 - **Allocation.** The commit takes `t = min(W, F)` pages from the base and the rest past the
   high-water: `page_count' = page_count + W − t` and `F' = F − t`. It then appends the generation
   `(N, O)`.
@@ -595,6 +626,31 @@ database before and after, and `storage_bytes` after churn, from a new in-memory
 
 ### 10.8 Adoption
 
+Adopted 2026-12-29 in the three cores, in one change. What each item below became:
+
+- **Spec**: as listed. The forced compaction's step left memory.md §8.3, so the repair exemption is
+  now step 2 there.
+- **Shared data**: `compact_growth` stays in `[reclamation]`, marked retired. The frozen experiment
+  cores read it and still run the periodic rebuild (CLAUDE.md §2: they do not follow new features),
+  so their in-memory page counts no longer match the three cores'. No rule of the three cores reads
+  it.
+- **Cores**: as listed. The Go core keeps the periodic rebuild only behind its symbol-table prototype
+  switch, which also turns the file rule off.
+- **Corpus**: no pinned trip point moved; `resource/storage_memory*.test` and
+  `resource/temp_budget.test` pass unchanged. (For the same statements with no pinned reader the new
+  high-water is never above the old one, §10.5, so a point could only have moved later.) The
+  comments that walked through a forced compaction were rewritten, and `concurrency/storage_generations.test` pins a reader holding back the
+  generations after its version and no others, through `54P06` (a schedule cannot read the gauge).
+- **Per-core tests**: the invariant after every commit of an in-memory database and of a temp domain,
+  no walk under churn, a pinned reader's generations, a store loaded from a file's raw bytes, and
+  the fail-closed commit of §10.4.
+- **Simulation**: a trace's only never-reopened store is a session's temp domain, which commits once,
+  with its session. The runner checks the invariant on it after that commit, and `sim:plant` plants a
+  temp commit that lists nothing (simulation-testing.md §8.3).
+- **Web** and **benchmark**: as listed; the numbers are in §10.11.
+
+The list as proposed:
+
 Observable changes are confined to pins: the `storage_bytes` gauge of an in-memory database or
 attachment, the page bytes of a temp domain, and the commits at which `54P06` and `54P03` trip.
 Results, errors other than those two trip points, plans, estimates and cost do not change. No
@@ -632,10 +688,35 @@ format change: these stores are never serialized as stored.
    (memory.md §8.2.1). Deferral saves written pages, and here it would save only their encoding.
    Separate question.
 
-### 10.10 To decide before building
+### 10.10 Decided before building
 
-1. **Temp domains follow the rule** (recommended). Leaving them on the periodic rebuild keeps
+1. **Temp domains follow the rule.** Leaving them on the periodic rebuild would have kept
    `maybe_compact` and `compact_growth` alive for one store kind.
-2. **The loaded-image rule of §10.4**, against the alternative of leaving an image's leaks until
-   host compaction.
-3. **The measure stays the high-water** (recommended for this change; §10.9 item 1).
+2. **The loaded-image rule of §10.4**, not the alternative of leaving an image's leaks until host
+   compaction.
+3. **The measure stays the high-water** (§10.9 item 1 is still open).
+
+### 10.11 Measurements at adoption
+
+`mise run bench:memory_churn` ([benchmarks.md](benchmarks.md)): a 50,000-row table with one secondary
+index in an in-memory database at 8 KiB pages, then 30,000 single-row autocommit commits (a plain
+update, an update of the indexed column and an insert, in rotation). Before is `bcf83bfba`; taken
+2026-12-29.
+
+| | before | after |
+|---|---|---|
+| `storage_bytes` after the load | 2.73 MiB | 2.71 MiB |
+| `storage_bytes` after the churn | 8.02 MiB | 4.05 MiB |
+
+The three cores report the same bytes in each cell; the benchmark fails if they do not. The 10,000
+inserts grow the live pages, so 4.05 MiB is the live size plus one commit's pages.
+
+Time is the worker's whole process CPU (load and churn), pinned to two cores, best of three
+alternating runs. The machine was under other load (load average 12 to 15), so read these as "no
+regression", not as a speedup to quote:
+
+| core | before | after |
+|---|---|---|
+| Go | 8.87 s | 8.42 s |
+| Rust | 3.51 s | 2.90 s |
+| TypeScript | 20.09 s | 17.47 s |

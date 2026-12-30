@@ -257,8 +257,8 @@ behave like ordinary temp tables until `COMMIT`. A `DROP`-table's action survive
   same whatever its target's `ON COMMIT` action.
 - **`max_temp_storage_bytes`:** the per-statement check (§7) runs before the commit, so rows written to
   a `DELETE ROWS` table count against the ceiling for the statement that writes them, and in an
-  explicit block until `COMMIT`. The commit-time truncation or drop frees their pages, which the
-  within-session compaction (§6) reclaims; repeated autocommit writes to a `DELETE ROWS` table
+  explicit block until `COMMIT`. The commit-time truncation or drop orphans their pages, which the
+  commit lists for reuse (§6); repeated autocommit writes to a `DELETE ROWS` table
   therefore do not accumulate.
 - **Prepared statements:** temp relations are never plan-cached, so a statement prepared against an
   `ON COMMIT DROP` table that has since been dropped fails `42P01` on its next execution, as after an
@@ -306,24 +306,26 @@ in-memory-attachment recipe, attached-databases.md §5): staged pages occupy onl
 pages past the high-water, so a failure anywhere in between — a scratch-file I/O error, a failed main
 persist — leaves the temp store matching its still-committed root and commits nothing.
 
-**Within-session compaction** is the prerequisite the flip needed. A `MemoryBlockStore` commits
-copy-on-write, so every commit orphans its root→leaf path + the rewritten catalog (from format v56,
-the catalog pages it changed); page reclamation
-was previously *reconstruct-on-open only*, and a temp store is **never reopened** — so without
-compaction it would leak a page per commit, breaking the storage ceiling the §13 untrusted-SQL
-guarantee rests on. A reclaim domain (`reclaim_within_session`, set only by temp domains) instead
-rebuilds its free-list from the **live reachable set** at commit (`maybe_compact`, reusing the same
-reachability walk the open-time free-list reconstruction runs — the catalog's pages (a chain through
-v55, a tree from v56) + the in-memory tree node pages + spillable-leaf overflow). It is **periodic** (walks only once the pages off the free list
-pass ~2× the live count at the last compaction, so `page_count` stays within ~2× live and the walk is
-amortized O(height)/commit — the trigger of [../fileformat/format.md](../fileformat/format.md)
-*Reclamation*) and **watermark-gated** (deferred while any older version is pinned — a
-read session or an open streaming cursor over the domain — so a page a live reader may still fault is
-never freed). This reclamation carries **no cross-core byte contract**: a temp store is never
-serialized (D1), so its physical page layout and reclamation are per-core (only the *logical*
-observables — rows, cost, and the `54P03` abort point — stay cross-core-identical), which is what makes
-the mechanism tractable versus the still-deferred general within-file reclamation. The main/file domain
-keeps reconstruct-on-open only (`reclaim_within_session` false) and can opt in later.
+**Within-session reclamation** is the prerequisite the flip needed. A `MemoryBlockStore` commits
+copy-on-write, so every commit orphans its root→leaf path and the catalog pages it changed; page
+reclamation was once *reconstruct-on-open only*, and a temp store is **never reopened** — so without
+reclamation it would leak a page per commit, breaking the storage ceiling the §13 untrusted-SQL
+guarantee rests on. **Each temp commit lists the pages it orphans on the domain's in-memory free
+list** and does not reuse any of them: until the commit is adopted they are pages of the
+still-committed temp root, which a failed main persist must find intact. The next commit reuses them
+(format.md *Reclamation*; [incremental-reclaim.md](incremental-reclaim.md) §10). The orphans are
+found by walking the previous temp snapshot outside the subtrees the new one shares with it — about
+the pages the commit wrote — so there is no walk of the whole domain and `page_count` stays at the
+live pages plus the largest commit's writes. Reuse is **watermark-gated**: while the session has an
+open streaming cursor, the pages listed since it opened stay unmerged, so a page the cursor may still
+fault is never reused (transactions.md §8). The page *ids* carry **no cross-core byte contract**: a
+temp store is never serialized (D1), so its physical page layout is per-core, and only the *logical*
+observables — rows, cost, and the `54P03` abort point, hence the page *counts* of
+[memory.md](memory.md) §8.2.1 — stay cross-core-identical.
+
+Before this rule the domain rebuilt its free list from the live reachable set once the pages off it
+passed about twice the live count at the last rebuild (`maybe_compact`, the temp-blockstore slice),
+and so held up to twice its live pages.
 
 **Spill-to-disk (slice 3) — a `BlockStore` swap plus a bounded pool.** When a temp commit leaves the
 domain's committed page bytes (`page_count × page_size`, measured on the staged commit — not one
@@ -403,8 +405,8 @@ sees only the one leaf a write touches and *undercounts* a multi-leaf temp table
 never fire; the page count charges every allocated page (interior nodes, per-page headers, post-delete
 sparsity a B+tree never compacts), which is what memory actually costs. (b) **Simplicity:** one field
 per domain, no per-store sum. It stays **in-contract**: `page_count` is a pure function of
-`(operations)` via the deterministic B+tree + the deterministic at-commit compaction (whose ~2×-live
-trigger is a spec constant, §6), evaluated at commit boundaries — so `54P03` fires at the *same* point
+`(operations)` via the deterministic B+tree + the deterministic at-commit reclamation (each commit
+lists its orphans, §6), evaluated at commit boundaries — so `54P03` fires at the *same* point
 across Rust/Go/TS, independent of allocator/GC/pointer width. Two consequences are recorded: the
 measure uses the **logical** `page_count` (not the physical buffer length, which folds in the
 geometric-preallocation slack that is explicitly *not* a byte contract), and it reflects the state **one
@@ -579,7 +581,8 @@ and memory-only per the design decision:
   briefly and was then retired (see Slice 0 below); recorded here for history.
 - **Temp-blockstore slice — session-local temp onto a MemoryBlockStore (landed).** The per-domain
   in-RAM `MemoryBlockStore` + pinned pager (§6), within-session free-list compaction
-  (`reclaim_within_session` / `maybe_compact`, watermark-gated), the residency flip on temp leaves, and
+  (`reclaim_within_session` / `maybe_compact`, watermark-gated; since replaced by per-commit orphan
+  listing, §6), the residency flip on temp leaves, and
   the **page-based** `54P03` budget (§7). All three cores; result/cost/byte-neutral (temp is never
   serialized — no `format_version` bump). Per-core white-box tests (compaction bound, reader-defers
   gate, compact footprint, zero-file-writes) for what the corpus can't reach.

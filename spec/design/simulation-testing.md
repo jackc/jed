@@ -496,6 +496,14 @@ power cut with the expected geometric allocation and zero tail. A subsequent syn
 must reach the growth barrier. The driver checks fault reach and recovered versions from
 the transcript and checks physical bytes when images are enabled.
 
+**A session's temp domain** is the one never-reopened store a trace has (its database is a file and
+so are its attachments). Such a store lists every page it orphans in memory, holds nothing back and
+leaks nothing (incremental-reclaim.md §10.4), so the check is an equality with no allowance: after
+the session's commit, every body page below the temp domain's high-water is reachable from its
+committed root or on its free list, none is both, and its live count is the reachable count. The
+domain commits once, with its session, in memory or spilled. The planted bug `temp-leaks-orphans`
+(a temp commit that lists nothing) keeps the check honest.
+
 Under `synchronous = off` (validated-cow.md §4) the same equation holds for a commit that begins
 with nothing pending. A commit that begins with a non-empty pending set never lowers the high-water,
 so its high-water must be exactly `max(P₀, w)`. Its shrink is deferred, so the length bound is checked

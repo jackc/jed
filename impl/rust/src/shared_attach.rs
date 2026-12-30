@@ -431,7 +431,6 @@ impl Shared {
         snap: &Snapshot,
         prev: &Snapshot,
     ) -> Result<()> {
-        let mut compactable = self.can_compact_committed();
         let oldest = self.oldest_live_version(prev.txid + 1);
         #[cfg(unix)]
         let client_grant = self
@@ -446,7 +445,6 @@ impl Shared {
         let mut reuse = oldest >= st.free_gen_txid;
         if let Some(grant) = client_grant {
             reuse = grant;
-            compactable = false;
         }
         st.precheck_budget(
             snap,
@@ -454,7 +452,7 @@ impl Shared {
             &BudgetCtx {
                 name,
                 prev,
-                can_compact: compactable,
+                no_readers: false,
                 stages_rows: snap.staged_bytes() != 0,
                 oldest: None,
             },

@@ -23,6 +23,7 @@ import { basename, join } from "node:path";
 import process from "node:process";
 
 import { catTreeVerify } from "../catalog_tree.ts";
+import { incrVerify } from "../incr_reclaim.ts";
 import { resultJson, runTrace } from "../sim/runner.ts";
 import { compareUtf8 } from "../sim/util.ts";
 
@@ -51,6 +52,9 @@ const resultsPath = process.env.JED_SIM_RESULTS || join(out, "ts.results.jsonl")
 const writeImages = (process.env.JED_SIM_IMAGES ?? "") !== "";
 // JED_CATALOG_TREE_VERIFY=1 re-checks every catalog tree sync (as the Go and Rust cores do).
 catTreeVerify.enabled = (process.env.JED_CATALOG_TREE_VERIFY ?? "") !== "";
+// JED_INCR_VERIFY=on checks every in-memory and temp commit's free list against a reachability walk
+// (incremental-reclaim.md §10.4).
+incrVerify.enabled = process.env.JED_INCR_VERIFY === "on";
 
 let failed = false;
 for (const path of tracePaths(input)) {

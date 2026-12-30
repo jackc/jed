@@ -592,8 +592,8 @@ pub struct Snapshot {
     /// brought to. Rides `#[derive(Clone)]`; replaced by the commit that edits the tree.
     pub(crate) cat_sync: Option<std::sync::Arc<crate::format::CatSync>>,
     /// A plan of this snapshot's commit added a catalog entry or lengthened one. Kept across plans:
-    /// a commit planned a second time (memory.md §8.3's forced compaction) finds the catalog tree
-    /// already edited, and its second sync sees no growth. Cleared when the commit succeeds.
+    /// a commit planned a second time finds the catalog tree already edited, and its second sync sees
+    /// no growth. Cleared when the commit succeeds.
     pub(crate) cat_grew: bool,
 }
 
@@ -729,14 +729,16 @@ pub struct Engine {
     /// `false` for an in-memory or normally-opened database.
     pub(crate) read_only: bool,
     /// The SESSION-LOCAL temp domain's storage identity (temp-tables.md §6): the private in-RAM
-    /// `MemoryBlockStore` + pager + pinned pool its temp tables ride, with within-session compaction on.
+    /// `MemoryBlockStore` + pager + pinned pool its temp tables ride; each commit lists its orphans on
+    /// the domain's in-RAM free list (incremental-reclaim.md §10).
     /// Created lazily on the first session-local temp DDL ([`Storage::new_temp`]); `None` until then. Its
     /// `page_count` is the domain's footprint — the page-based temp budget.
     pub(crate) temp_storage: Option<crate::shared::Storage>,
     /// The count of this handle's live streaming cursors (a `query` pull source, not a materialized
     /// result). A streaming cursor pins a snapshot it faults lazily, so while one is open a temp-domain
-    /// compaction (`adopt_staged` → `maybe_compact`) must NOT reclaim pages — it could free one the cursor
-    /// still faults. Incremented when a streaming `Rows` opens (shared.rs), decremented on its `Drop`
+    /// commit must NOT reuse the pages earlier commits orphaned (`stage_temp` merges no free-list
+    /// generation) — the cursor may still fault one. Incremented when a streaming `Rows` opens
+    /// (shared.rs), decremented on its `Drop`
     /// (via an `OpenStreamGuard` bundled into the cursor's pin) — hence the `Arc<AtomicUsize>`: the guard
     /// outlives the `&mut self` borrow that built the cursor.
     pub(crate) open_streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -748,8 +750,9 @@ pub struct Engine {
     /// after open does it once (validated-cow.md §3; the shared core's `Storage::sync_directory_once`).
     pub(crate) dir_synced: bool,
     /// The in-memory attachment commits the last `commit_tx` staged (attached-databases.md §5): their
-    /// pages are in each attachment's block store, but its page accounting and post-commit compaction
-    /// are adopted only after main persists and the roots publish. Taken by the shared core's publish;
+    /// pages are in each attachment's block store, but its page accounting and the free-list entries
+    /// of the pages it orphaned are adopted only after main persists and the roots publish. Taken by
+    /// the shared core's publish;
     /// dropped (publishing nothing) on any failure before it.
     pub(crate) staged_attachments: Vec<crate::shared::StagedCommit>,
     /// The compression memo of the transaction the last `commit_tx` committed

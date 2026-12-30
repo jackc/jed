@@ -43,7 +43,8 @@ function textAt(rows: Value[][], i: number): string {
 
 // TestSessionLocalTempRunsThroughBlockStore proves a session-local temp table is demand-paged over its
 // own in-RAM MemoryBlockStore: rows read back correctly (faulting demoted leaves through the temp pool),
-// and heavy churn stays bounded (within-session compaction reclaims copy-on-write orphans — no leak).
+// and heavy churn stays bounded (each commit lists its copy-on-write orphans and the next reuses them
+// — no leak, incremental-reclaim.md §10).
 test("session-local temp runs through its MemoryBlockStore and churn stays bounded", () => {
   const db = memDb(256);
   const sess = db.session();
@@ -62,13 +63,18 @@ test("session-local temp runs through its MemoryBlockStore and churn stays bound
   assert.equal(textAt(got, 0), `r42-${base}`);
   assert.equal(rowsOf(sess, "SELECT id FROM lt").length, 60);
 
-  // Churn one row 400×; the high-water plateaus (compaction), it does not grow ~linearly.
+  // Churn one row 400×; the high-water stays at the live pages plus one commit's path, it does not
+  // grow with the churn count.
   const pad = "y".repeat(40);
+  const before = tempStorageOf(sess)!.pageCount;
   for (let k = 0; k < 400; k++) {
     sess.execute(`UPDATE lt SET pad = 'u${k}-${pad}' WHERE id = 30`);
   }
   const pc = tempStorageOf(sess)!.pageCount;
-  assert.ok(pc <= 200, `temp churn not bounded by compaction: pageCount=${pc} after 400 updates`);
+  assert.ok(
+    pc <= before + 16,
+    `temp churn not bounded: pageCount=${pc} after 400 updates (was ${before})`,
+  );
 
   const after = rowsOf(sess, "SELECT pad FROM lt WHERE id = 30");
   assert.equal(after.length, 1);

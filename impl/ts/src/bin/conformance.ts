@@ -68,6 +68,7 @@ import {
   SUPPORTED_CAPABILITIES,
   tempSpills,
   catTreeVerify,
+  incrVerify,
   verifyLivePages,
   wallClock,
 } from "../tooling.ts";
@@ -1812,6 +1813,9 @@ async function main(): Promise<number> {
   verifyLivePages.enabled = disk;
   // JED_CATALOG_TREE_VERIFY=1 re-checks every catalog tree sync (as the Go and Rust cores do).
   catTreeVerify.enabled = (process.env.JED_CATALOG_TREE_VERIFY ?? "") !== "";
+  // JED_INCR_VERIFY=on checks the free list of every in-memory, attachment and temp commit against a
+  // reachability walk (incremental-reclaim.md §10.4), as the Go core's switch of that name does.
+  incrVerify.enabled = process.env.JED_INCR_VERIFY === "on";
 
   const suites = suitesDir();
   const files = readdirSync(suites, { recursive: true })

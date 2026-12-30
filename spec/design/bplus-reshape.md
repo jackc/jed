@@ -37,7 +37,8 @@
 > temp:** it now rides a per-domain `MemoryBlockStore` + pinned pager like an in-memory database
 > ([temp-tables.md §6](temp-tables.md)), gated — as this note predicted — on **within-session
 > reclamation** (built as periodic ~2×-live free-list compaction, `maybe_compact`, so a never-reopened
-> temp store no longer leaks a page per commit), with the `54P03` budget re-based onto committed **page**
+> temp store no longer leaks a page per commit; since replaced by per-commit orphan listing,
+> [incremental-reclaim.md](incremental-reclaim.md) §10), with the `54P03` budget re-based onto committed **page**
 > bytes. **Shared** temp still rides the `Decoded` arm (a follow-on — its cross-session compaction
 > watermark needs the storage core-owned), which the `Decoded` residency arm keeps alive anyway (it is
 > the writer's scratch form and every uncommitted read-your-writes view). The deferred temp

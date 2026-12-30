@@ -1,0 +1,54 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Measure single-row commits on an in-memory database and the storage it ends with, across the three cores"
+
+require_relative "../../scripts/lib/tasks"
+require_relative "../../scripts/lib/bundle_setup"
+require "toml-rb"
+require "json"
+include Tasks
+
+# For a baseline, use the same workload and workers in a checkout of the older cores.
+Dir.chdir(ENV.fetch("JED_MEMORY_CHURN_ROOT", ROOT))
+
+source = "bench/corpus/memory_churn.toml"
+workload = TomlRB.load_file(source)
+out = ENV.fetch("JED_MEMORY_CHURN_RESULTS") { "#{ROOT}/bench/results/memory-churn-#{stamp}" }
+FileUtils.mkdir_p([out, "bench/rust/target/release"])
+sh("go", "build", "-buildvcs=false", "-o", "bin/memory_churn", "./cmd/memory_churn", chdir: "bench/go")
+sh("cargo", "build", "--locked", "--release", "--quiet", "--manifest-path", "impl/rust/Cargo.toml", "--lib")
+sh("rustc", "--edition=2024", "-O", "bench/rust/src/bin/memory_churn.rs",
+   "--extern", "jed=impl/rust/target/release/libjed.rlib",
+   "-L", "dependency=impl/rust/target/release/deps", "-o", "bench/rust/target/release/memory_churn")
+
+workers = {
+  "go" => ["bench/go/bin/memory_churn"], "rust" => ["bench/rust/target/release/memory_churn"],
+  "ts" => %w[node bench/ts/src/memory_churn.ts]
+}
+warmup, samples, commits = workload.values_at("warmup", "samples", "commits")
+rounds = warmup + samples
+churn, setup = workload.fetch_values("churn", "setup")
+fingerprint = Digest::SHA256.file(source).hexdigest
+agreed = nil
+File.open("#{out}/memory_churn.jsonl", "w") do |file|
+  workers.each do |core, command|
+    records = IO.popen([*command, rounds.to_s, commits.to_s, workload.fetch("check"), churn.size.to_s, *churn, *setup],
+                       &:readlines)
+    abort "#{core} worker failed" unless $?.success? && records.size == rounds
+    fields = records.map(&:split)
+    # Storage and the final rows are deterministic: the same in every round and on every core.
+    facts = fields.map { |f| f.drop(1) }.uniq
+    abort "#{core} rounds disagree: #{facts.inspect}" unless facts.size == 1
+    agreed ||= facts.first
+    abort "#{core} reports #{facts.first.inspect}, another core #{agreed.inspect}" unless facts.first == agreed
+    loaded, churned = facts.first.first(2).map { |n| Integer(n) }
+    times = fields.drop(warmup).map { |f| Integer(f.first) / commits }
+    ns = times.sort.fetch(samples / 2)
+    puts format("%-4s %7.1f µs per commit; storage %.2f MiB loaded, %.2f MiB after %d commits",
+                core, ns / 1e3, loaded / 1048576.0, churned / 1048576.0, commits)
+    file.puts JSON.generate(bench: "memory_churn_commit", dataset: "memory_churn", engine: "jed", lang: core,
+                            variant: "core", fingerprint: fingerprint, checksum: facts.first.last, ns_per_op: ns,
+                            samples_ns: times, storage_bytes_loaded: loaded, storage_bytes_churned: churned)
+  end
+end
+puts "results: #{out}/memory_churn.jsonl"

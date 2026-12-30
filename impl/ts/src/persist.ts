@@ -31,10 +31,16 @@ import {
   incrAfter,
   incrDue,
   incrLeaked,
+  incrMemoryState,
   incrMerge,
   incrNewer,
+  incrOrphanPages,
   incrOrphans,
   type IncrPlan,
+  incrVerify,
+  MAX_TXID,
+  type MemReclaim,
+  mergeSorted,
 } from "./incr_reclaim.ts";
 import { cacheBudget } from "./paging.ts";
 import {
@@ -58,17 +64,18 @@ import {
   liveAfterSteps,
   type LiveCount,
   metaPage,
+  orphanedPageIdsSteps,
   planFreeListSteps,
   reachablePages,
   readFloorFreeSteps,
-  reclaimDue,
+  reclaimWalks,
   unassignPages,
   verifyLiveCountSteps,
 } from "./format.ts";
 
 // StorageBudget is the max_storage_bytes state of one storage domain (memory.md §8.1–§8.3, §8.7): the
-// limit, plus the last successful in-memory commit's catalog root, so a commit that would
-// exceed the limit can first compact the committed snapshot.
+// limit, plus the last successful in-memory commit's catalog root, which the integrity check walks
+// from (integrity.ts).
 export type StorageBudget = {
   // Positive: the limit in bytes over pageCount × pageSize for an in-memory domain (§8.2), over
   // live pages × pageSize for a durable one (§8.7). Zero or negative: unlimited.
@@ -78,16 +85,20 @@ export type StorageBudget = {
 };
 
 // BudgetCtx is the budget context of one domain's commit (memory.md §8.3, §8.7): its name (for the 54P06
-// message), its committed snapshot (what a forced compaction rebuilds the free list from, and what a
-// durable commit's live-page delta is taken against), whether the reader watermark allows compacting
-// that snapshot (no live reader pins an older version), and whether the commit stages any record
-// version (one that stages none and does not grow the catalog is admitted over the limit — the repair
-// exemption).
+// message), its committed snapshot (whose pages the commit orphans: an in-memory commit lists them, a
+// durable commit's live-page delta is taken against them), whether the domain's listed pages may all
+// be reused (canCompact: for an in-memory attachment, the handle has no live reader at all), and
+// whether the commit stages any record version (one that stages
+// none and does not grow the catalog is admitted over the limit — the repair exemption).
 export type BudgetCtx = {
   name: string;
   prev: Snapshot;
   canCompact: boolean;
   stagesRows: boolean;
+  // oldest is the reader watermark the commit is gated by, where the domain knows it by version (the
+  // main database): an in-memory commit then reuses the free-list generations listed at or before it.
+  // An attachment leaves it out and merges all or nothing by canCompact (incrMergeBudget).
+  oldest?: bigint;
 };
 
 // storageBytes is the committed-storage measure: an in-memory domain's logical high-water times the
@@ -146,60 +157,188 @@ function recordBudget(db: Engine, staged: StagedCommit): void {
 // accounting is not yet adopted (attached-databases.md §5). The pages occupy only free-list slots and
 // pages past the high-water, none reachable from the published root, so dropping a staged commit leaves
 // the storage exactly as the published root needs it; the next commit re-plans the same pages. Adopting
-// it (adoptStaged) advances the high-water, free list, and budget record, then runs the post-commit
-// compaction relative to the new root — which is sound only once that root is published.
+// it (adoptStaged) advances the high-water, free list, and budget record, and lists the pages the
+// commit orphaned — which is sound only once its root is published.
 export interface StagedCommit {
   // name is the attachment the commit belongs to ("" for a temp domain, which adopts in place).
   name: string;
   rootPage: number;
-  // rootTag is the catalog head's tag in an encrypted domain (NO_TAG in plaintext) — a rekey's sealed
-  // scratch domain (spec/fileformat/encrypted.md §12) follows it when it reclaims.
-  rootTag: Uint8Array;
   pageCount: number;
   freeRemaining: number[];
+  // mem is the commit's reclamation plan (incrPlanMemory).
+  mem: MemReclaim;
 }
 
-// stagedFromWrite summarizes a written incremental plan as a StagedCommit.
-function stagedFromWrite(name: string, write: IncrementalWrite): StagedCommit {
+// stagedFromWrite summarizes an incremental plan and its reclamation plan as a StagedCommit.
+function stagedFromWrite(name: string, write: IncrementalWrite, mem: MemReclaim): StagedCommit {
   return {
     name,
     rootPage: write.rootPage,
-    rootTag: write.rootTag,
     pageCount: write.pageCount,
     freeRemaining: write.freeRemaining,
+    mem,
   };
 }
 
 // planInMemory plans an in-memory commit's page allocation under the domain's max_storage_bytes limit
 // (memory.md §8.3), before any page is written. Without a budget context (a temp domain, which
-// max_temp_storage_bytes bounds) or under an unlimited limit this is the plain incremental plan. A plan
-// that raises the high-water past the limit first compacts the committed snapshot when the watermark
-// allows, then re-plans; if it still does not fit the commit fails 54P06 (unless the repair exemption
-// admits it).
+// max_temp_storage_bytes bounds) or under an unlimited limit this is the plain incremental plan. The
+// plan reuses only the base of the free list: a page of an unmerged generation may still be read by a
+// pinned reader. A plan that raises the high-water past the limit fails 54P06 unless the repair
+// exemption admits it; every dead page is already listed, so there is nothing to compact
+// (incremental-reclaim.md §10.6).
 function planInMemory(
   db: Engine,
   snap: Snapshot,
   reuse: boolean,
   budget: BudgetCtx | null,
 ): IncrementalWrite {
-  const write = incrementalImage(snap, db.pageSize, db.pageCount, db.freePages, db.paging, reuse);
+  incrMemoryState(db);
+  const newer = incrNewer(db);
+  const allowed = newer === null ? null : excludeNewer(null, newer, db.freePages);
+  const write = incrementalImage(
+    snap,
+    db.pageSize,
+    db.pageCount,
+    db.freePages,
+    db.paging,
+    reuse,
+    allowed,
+  );
   if (budget === null || fits(db, write)) return write;
-  if (budget.canCompact && forceCompact(db, budget.prev)) {
-    // Planning assigned set-once page ids to the dirty nodes; clear them so the re-plan draws from the
-    // enlarged free list.
-    unassignPages(snap, write.pages);
-    const replanned = incrementalImage(
-      snap,
-      db.pageSize,
-      db.pageCount,
-      db.freePages,
-      db.paging,
-      true,
-    );
-    if (fits(db, replanned)) return replanned;
-    return admitRepair(db, replanned, budget);
-  }
   return admitRepair(db, write, budget);
+}
+
+// incrMergeBudget merges the free-list generations the commit's reader watermark allows, before an
+// in-memory commit plans (incremental-reclaim.md §10): by version where the domain knows its oldest
+// reader (main), and all of them or none for an attachment, whose commits a reader's version does
+// not order: all when the handle has no live reader. A commit without a budget context merges none here (a temp domain
+// merges by its session's cursor watermark, stageTemp).
+function incrMergeBudget(db: Engine, budget: BudgetCtx | null): void {
+  if (budget === null) return;
+  incrMemoryState(db);
+  if (budget.oldest !== undefined) incrMerge(db, budget.oldest);
+  else if (budget.canCompact) incrMerge(db, MAX_TXID);
+}
+
+// incrPlanMemory computes what in-memory commit write orphans, before any page is written: the tree,
+// overflow and GiST pages of prev (the committed snapshot; null when the domain has none) outside the
+// subtrees write shares with it, the body pages of a fresh domain's empty image (db.initial), and, for
+// a store loaded from an image, that image's free-list chain and manifest pages. The walk reads only
+// the store's own blocks (a memory store, or a temp domain's scratch file), so it runs synchronously.
+function incrPlanMemory(db: Engine, write: IncrementalWrite, prev: Snapshot | null): MemReclaim {
+  const inc = incrMemoryState(db);
+  const due = incrDue(db);
+  const tree = prev === null ? [] : runSync(orphanedPageIdsSteps(prev, write, db.paging!));
+  for (const p of db.initial) tree.push(p);
+  const live = db.live.live + write.pages.length - tree.length;
+  if (live < 0 || live > 0xffff_ffff) {
+    throw engineError("data_corrupted", "live page count out of range");
+  }
+  inc.tree = tree;
+  const listed = incrOrphanPages(db, true, write);
+  inc.tree = [];
+  // A healthy store orphans each page once, and none that its free list holds. A store loaded from a
+  // corrupt image can do either (a page with two referrers, a free list that names a live page):
+  // fail closed here, before anything is written, rather than at adoption.
+  for (let i = 1; i < listed.length; i++) {
+    if (listed[i] === listed[i - 1]) {
+      throw engineError("data_corrupted", "a page is referenced twice");
+    }
+  }
+  for (let i = 0, j = 0; i < listed.length && j < db.freePages.length; ) {
+    if (listed[i] < db.freePages[j]) i++;
+    else if (listed[i] > db.freePages[j]) j++;
+    else throw engineError("data_corrupted", "a referenced page is on the free list");
+  }
+  return { live: { live }, listed, due };
+}
+
+// incrAdoptMemory adopts an in-memory commit's reclamation once its root snap is committed: the orphans
+// join the free list as the generation of snap's version, reusable from the next commit under the
+// reader watermark. A store loaded from an image may hold dead pages no list names; the file's leak
+// trigger rebuilds the list for them (canReclaim: no reader pins an older version).
+function incrAdoptMemory(
+  db: Engine,
+  snap: Snapshot,
+  staged: StagedCommit,
+  canReclaim: boolean,
+): void {
+  const inc = incrMemoryState(db);
+  const m = staged.mem;
+  db.freePages = mergeSorted(staged.freeRemaining, m.listed);
+  db.freeChain = [];
+  if (m.listed.length > 0) inc.gens.push({ txid: snap.txid, pages: m.listed });
+  inc.manifest = [];
+  inc.manifestCount = 0;
+  inc.known = true;
+  inc.held = [];
+  db.initial = [];
+  db.live = m.live;
+  if (m.due && canReclaim) {
+    const reached = rebuildFreeList(db, snap, staged.rootPage);
+    inc.gens = [];
+    inc.tolerated = 0;
+    db.live = { live: reached };
+  }
+  if (incrVerify.enabled) {
+    const broken = incrCheckMemory(db, snap);
+    if (broken !== null) throw new Error(broken);
+  }
+}
+
+// rebuildFreeList replaces the in-RAM free list with every body page below the high-water that snap,
+// the committed root, does not reach, and returns how many it reaches. The caller has checked that no
+// reader pins a version older than snap's.
+function rebuildFreeList(db: Engine, snap: Snapshot, catRoot: number): number {
+  const paging = db.paging!;
+  reclaimWalks.count++;
+  const reached = reachablePages(snap, paging, catRoot);
+  const free: number[] = [];
+  for (let p = capFirstBody(paging.cap()); p < db.pageCount; p++) {
+    if (!reached.has(p)) free.push(p);
+  }
+  db.freePages = free;
+  db.freeGenTxid = snap.txid; // the recomputed list is proven dead at snap.txid (the §8 reuse gate)
+  return reached.size;
+}
+
+// incrCheckMemory checks the invariant of in-memory store db, whose committed root is snap
+// (incremental-reclaim.md §10.4): every body page below the high-water is reachable from the committed
+// root or on the free list, none is both, and the live count is the reachable count. It returns what is
+// broken, or null. A store loaded from an image keeps the leaks it began with (tolerated) until a
+// rebuild. Run after every commit under incrVerify, and by the simulator on a session's temp domain
+// (simulation-testing.md §8.3).
+export function incrCheckMemory(db: Engine, snap: Snapshot): string | null {
+  const paging = db.paging!;
+  let reached: Set<number>;
+  try {
+    reached = reachablePages(snap, paging, db.storageBudget.lastCatRoot);
+  } catch {
+    return null; // an injected read fault: the check cannot run
+  }
+  // Before its first commit a fresh scratch domain still counts its empty image's pages as live.
+  for (const p of db.initial) reached.add(p);
+  const free = new Set<number>();
+  for (const p of db.freePages) {
+    if (reached.has(p)) {
+      return `incremental reclaim: listed page ${p} is live at txid ${snap.txid}`;
+    }
+    free.add(p);
+  }
+  const leaked: number[] = [];
+  for (let p = capFirstBody(paging.cap()); p < db.pageCount; p++) {
+    if (!reached.has(p) && !free.has(p)) leaked.push(p);
+  }
+  const tolerated = incrMemoryState(db).tolerated;
+  if (leaked.length !== tolerated || reached.size !== db.live.live) {
+    return (
+      `incremental reclaim: in-memory txid ${snap.txid} has ${leaked.length} dead pages unlisted ` +
+      `(${tolerated} expected) [${leaked.slice(0, 20).join(" ")}]; ${reached.size} reachable, ` +
+      `live count ${db.live.live}`
+    );
+  }
+  return null;
 }
 
 // fits reports whether write is admitted (memory.md §8.3): an unlimited domain, a commit that does not
@@ -227,27 +366,10 @@ function admitRepair(db: Engine, write: IncrementalWrite, budget: BudgetCtx): In
   );
 }
 
-// forceCompact is the forced compaction of memory.md §8.3: rebuild the free list from the committed
-// snapshot prev (the last commit's catalog root), ignoring the periodic trigger.
-// Returns whether it freed any page the free list did not already hold.
-function forceCompact(db: Engine, prev: Snapshot): boolean {
-  const budget = db.storageBudget;
-  if (budget.lastCatRoot === 0 || db.paging === null) return false; // no commit yet: nothing orphaned
-  const reached = reachablePages(prev, db.paging, budget.lastCatRoot);
-  const free: number[] = [];
-  for (let p = capFirstBody(db.paging.cap()); p < db.pageCount; p++)
-    if (!reached.has(p)) free.push(p);
-  if (free.length <= db.freePages.length) return false;
-  db.freePages = free;
-  db.liveAtCompaction = reached.size;
-  db.freeGenTxid = prev.txid;
-  return true;
-}
-
 // precheckBudget checks a domain's budget ahead of a multi-root commit (memory.md §8.3, §8.7), so a
-// rejection in a domain committed later publishes no domain's pages: plan (an in-memory domain with any
-// forced compaction), admit, then release the plan's page ids. The real commit re-plans the same
-// allocation. An unlimited domain checks nothing.
+// rejection in a domain committed later publishes no domain's pages: plan (an in-memory domain after
+// the generation merge its commit will make), admit, then release the plan's page ids. The real commit
+// re-plans the same allocation. An unlimited domain checks nothing.
 export function precheckBudget(
   db: Engine,
   snap: Snapshot,
@@ -286,6 +408,7 @@ export function* precheckBudgetSteps(
     }
     return;
   }
+  incrMergeBudget(db, budget);
   const write = planInMemory(db, snap, reuse, budget);
   unassignPages(snap, write.pages);
 }
@@ -293,7 +416,8 @@ export function* precheckBudgetSteps(
 // Durable stores write body, free-list, descriptor, and alternate meta, then synchronize once.
 // Recovery checks every descriptor dependency before selecting that meta. The committed free list
 // excludes all descriptor dependencies, preserving the previous candidate during the next commit.
-// Memory stores retain their RAM free list and post-commit compaction without descriptor overhead.
+// Memory stores keep their free list in RAM, without descriptor overhead, and list each commit's
+// orphans on it (incremental-reclaim.md §10).
 // canReclaim is the caller's reader-watermark decision (default: no open streaming cursor).
 // budget is the domain's committed-storage context (memory.md §8.3, §8.7): an in-memory store is
 // planned under it, a durable one admitted under its file form. A durable commit without one (a bare
@@ -421,20 +545,23 @@ function* persistBodySteps(
     mustWrite: relaxedFile(db) || (durable && db.paging!.trustsMeta()),
     migrate: durable ? migrateHint(db.freePages, db.pageCount) : 0,
   };
-  const write =
-    db.paging !== null && db.persistHook === null
-      ? planInMemory(db, snap, canReuse, budget)
-      : yield* incrementalImageSteps(
-          snap,
-          db.pageSize,
-          db.pageCount,
-          db.freePages,
-          db.paging,
-          canReuse,
-          allowed,
-          defer,
-          cat,
-        );
+  let write: IncrementalWrite;
+  if (db.paging !== null && db.persistHook === null) {
+    incrMergeBudget(db, budget);
+    write = planInMemory(db, snap, canReuse, budget);
+  } else {
+    write = yield* incrementalImageSteps(
+      snap,
+      db.pageSize,
+      db.pageCount,
+      db.freePages,
+      db.paging,
+      canReuse,
+      allowed,
+      defer,
+      cat,
+    );
+  }
   if (deferring && write.remap === null) write.remap = new RemapState(); // a fold publishes an empty list
   if (db.paging === null) return write; // a bare engine with no byte store: nothing to write
   const reclaim = canReclaim ?? db.openStreams === 0;
@@ -463,7 +590,7 @@ function* persistBodySteps(
         db.environment.clockSource(),
       );
     }
-  } else commitInMemory(db, snap, write, reclaim);
+  } else commitInMemory(db, snap, write, budget?.prev ?? null, reclaim);
   snap.catGrew = false; // the commit is done; the fact was its plan's
   return write;
 }
@@ -832,15 +959,17 @@ function* commitFileSteps(
 
 // commitInMemory is the IN-MEMORY branch of persistImpl: a MemoryBlockStore is never reopened, so it
 // keeps its free-list in RAM and persists NO page_type 7 pages (writing them would waste memory pages);
-// the meta write + sync are no-ops on the store. Within-session reclamation is a POST-commit RAM rebuild
-// (maybeCompact).
+// the meta write + sync are no-ops on the store. The commit lists the pages it orphans in prev, the
+// committed snapshot, on that in-RAM list (incremental-reclaim.md §10).
 function commitInMemory(
   db: Engine,
   snap: Snapshot,
   write: IncrementalWrite,
+  prev: Snapshot | null,
   canReclaim: boolean,
 ): void {
   const paging = db.paging!;
+  const staged = stagedFromWrite("", write, incrPlanMemory(db, write, prev));
   paging.reserve(write.pageCount);
   for (const pg of write.pages) {
     paging.writeBlock(pg.index, pg.bytes);
@@ -852,7 +981,7 @@ function commitInMemory(
   paging.writeBlock(Number(snap.txid & 1n), meta);
   paging.sync();
   snap.publishGist(write.diskGist);
-  adoptStaged(db, snap, stagedFromWrite("", write), canReclaim);
+  adoptStaged(db, snap, staged, canReclaim);
 }
 
 // commitDurableAttachment durably commits a FILE-backed host attachment's working snapshot into its own
@@ -870,34 +999,6 @@ export function* commitDurableAttachmentSteps(
 ): Steps<void> {
   yield* persistSteps(db, snap, canReclaim, canReuse, budget);
   yield* snap.demoteCleanLeavesSteps();
-}
-
-// maybeCompact reclaims within-session copy-on-write orphans IN RAM by rebuilding the free-list from the
-// live (reachable) set — the POST-commit form used by never-reopened stores (session temp, in-memory
-// attachments, in-memory main), which need no persisted free-list. (A file-backed store instead reclaims
-// IN-COMMIT so the reclaimed list is durable — planFreeList.) It is:
-//   - a no-op for a non-reclaim domain (reclaimWithinSession false);
-//   - deferred while any older version is pinned (canReclaim false): compaction frees pages unreachable
-//     from the committed root, which an older reader may still observe, so it waits for the pins to drain;
-//   - periodic: it walks (O(pages)) only once the pages off the free list pass ~2× the live count at
-//     the last compaction (reclaimDue), so the walk is amortized O(height)/commit.
-export function maybeCompact(
-  db: Engine,
-  snap: Snapshot,
-  catRoot: number,
-  canReclaim: boolean,
-  catTag?: Uint8Array,
-): void {
-  if (!db.reclaimWithinSession || !canReclaim || db.paging === null) return;
-  if (!reclaimDue(db.pageCount, db.freePages.length, db.liveAtCompaction)) return;
-  const reached = reachablePages(snap, db.paging, catRoot, catTag);
-  const free: number[] = [];
-  for (let p = capFirstBody(db.paging.cap()); p < db.pageCount; p++) {
-    if (!reached.has(p)) free.push(p);
-  }
-  db.freePages = free;
-  db.liveAtCompaction = reached.size;
-  db.freeGenTxid = snap.txid; // the recomputed list is proven dead at snap.txid (the §8 reuse gate)
 }
 
 // tempSpills counts the session-local temp domains spilled to a scratch file in this process
@@ -919,14 +1020,22 @@ export const tempSpills = { count: 0 };
 // tempBuffers. Residency only — the page layout, and so results, cost, and the 54P03 point, are
 // unchanged. An in-memory or OPFS database passes a null sink (or one without createScratchStore) and
 // stays resident.
+//
+// prev is the domain's committed snapshot, whose pages this commit orphans (null before the first
+// commit of a scratch build). canMerge is the session's cursor watermark: with no streaming cursor open
+// over the domain, every listed orphan is reusable (incremental-reclaim.md §10).
 export function stageTemp(
   db: Engine,
   snap: Snapshot,
+  prev: Snapshot | null,
+  canMerge: boolean,
   tempBuffers: number,
   sink: SpillSink | null,
 ): StagedCommit {
   const paging = db.paging!;
-  const staged = stageInMemory(db, snap, null, "");
+  incrMemoryState(db);
+  if (canMerge) incrMerge(db, MAX_TXID);
+  const staged = stageInMemoryPrev(db, snap, null, prev, "");
   const bytes = staged.pageCount * db.pageSize;
   if (
     !db.spilled &&
@@ -956,24 +1065,48 @@ export function stageInMemory(
   budget: BudgetCtx | null,
   name: string,
 ): StagedCommit {
+  incrMergeBudget(db, budget);
+  return stageInMemoryPrev(db, snap, budget, budget?.prev ?? null, name);
+}
+
+// stageInMemoryPrev is stageInMemory after the generation merge. prev is the domain's committed
+// snapshot (null when it has none): the commit lists the pages it orphans in it.
+function stageInMemoryPrev(
+  db: Engine,
+  snap: Snapshot,
+  budget: BudgetCtx | null,
+  prev: Snapshot | null,
+  name: string,
+): StagedCommit {
   const paging = db.paging!;
+  // The base of the free list is always reusable here: a page reaches it only when no reader pinned a
+  // version at which it was live, and a later reader pins a later version (transactions.md §8).
   const write = planInMemory(db, snap, true, budget);
+  let mem: MemReclaim;
+  try {
+    mem = incrPlanMemory(db, write, prev);
+  } catch (e) {
+    unassignPages(snap, write.pages);
+    throw e;
+  }
   paging.reserve(write.pageCount);
   for (const pg of write.pages) {
     paging.writeBlock(pg.index, pg.bytes);
-    // Drop any stale pool entry: within-session compaction may hand this page id back for a new node,
-    // and the pool caches by page id (bufferpool.ts invalidate). A no-op for a fresh page.
+    // Drop any stale pool entry: a reused free page comes back for a new node, and the pool caches by
+    // page id (bufferpool.ts invalidate). A no-op for a fresh page.
     paging.invalidate(pg.index);
   }
   // No meta write, no sync: never reopened, no durability barrier.
   snap.catGrew = false; // the commit is planned and written; the fact was its plan's
   snap.publishGist(write.diskGist);
   snap.demoteCleanLeaves();
-  return stagedFromWrite(name, write);
+  return stagedFromWrite(name, write, mem);
 }
 
 // adoptStaged is the second half of stageTemp / stageInMemory: adopt a staged commit's page accounting
-// and run the post-commit compaction relative to snap, its now-committed root.
+// and list the pages it orphaned, now that snap, its root, is committed. canReclaim is whether no
+// reader pins a version older than snap's (it gates only the leak rebuild of a store loaded from an
+// image).
 export function adoptStaged(
   db: Engine,
   snap: Snapshot,
@@ -982,8 +1115,7 @@ export function adoptStaged(
 ): void {
   db.pageCount = staged.pageCount;
   recordBudget(db, staged);
-  db.freePages = staged.freeRemaining;
-  maybeCompact(db, snap, staged.rootPage, canReclaim, staged.rootTag);
+  incrAdoptMemory(db, snap, staged, canReclaim);
 }
 
 // repairKeyBlockSteps finishes a credential change a crash interrupted (spec/design/encryption.md §5;

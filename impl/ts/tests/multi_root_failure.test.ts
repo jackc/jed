@@ -1,8 +1,9 @@
 // A multi-root commit that fails after an in-memory attachment was staged (attached-databases.md §5)
 // must leave that attachment's storage matching its still-published root. Before staging was split
-// from adoption, the attachment adopted its page accounting and compacted relative to the UNPUBLISHED
-// root, so its free list held pages the published root still referenced; the next commit overwrote
-// them under every reader of the old root (silent corruption or XX001). Fault injection and storage
+// from adoption, the attachment adopted its page accounting and freed pages relative to the
+// UNPUBLISHED root, so its free list held pages the published root still referenced; the next commit
+// overwrote them under every reader of the old root (silent corruption or XX001). A staged commit's
+// orphans join the free list only at adoption (incremental-reclaim.md §10.3). Fault injection and storage
 // internals are out of the corpus's reach (CLAUDE.md §10). Mirrors the Rust
 // shared::multi_root_failure_tests and impl/go/multi_root_failure_test.go.
 
@@ -61,8 +62,8 @@ function seedAttachment(s: Session): void {
   s.execute(`INSERT INTO a.t SELECT g, 0 FROM generate_series(1, ${ROWS}) AS g`);
 }
 
-// dirtyAttachment rewrites every leaf of a.t and doubles it, so the failing commit's high-water passes
-// twice the live count and its post-commit compaction is due.
+// dirtyAttachment rewrites every leaf of a.t and doubles it, so the failing commit orphans every page
+// of the published tree: adopting it early would list them all as free.
 function dirtyAttachment(s: Session): void {
   s.execute("UPDATE a.t SET v = 1");
   s.execute(`INSERT INTO a.t SELECT g, 1 FROM generate_series(${ROWS + 1n}, ${3n * ROWS}) AS g`);

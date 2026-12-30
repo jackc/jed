@@ -1,0 +1,18 @@
+# An in-memory database under single-row autocommit churn (incremental-reclaim.md §10). Measured: the
+# time of a commit, and the committed storage the database ends with, which every core must report
+# alike. In each churn statement {i} is the commit's number, from 0.
+warmup = 1
+samples = 5
+commits = 30000
+setup = [
+  "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b text)",
+  "CREATE INDEX t_a ON t (a)",
+  "INSERT INTO t SELECT g, g % 1000, 'row-' || g::text || '-padding-padding-padding-padding' FROM generate_series(1, 50000) AS s(g)"
+]
+# One per commit, in rotation: a plain update, an update of the indexed column, an insert.
+churn = [
+  "UPDATE t SET b = 'changed-{i}-padding-padding-padding-padding' WHERE id = ({i} * 7919) % 50000 + 1",
+  "UPDATE t SET a = {i} % 997 WHERE id = ({i} * 4099) % 50000 + 1",
+  "INSERT INTO t VALUES (50001 + {i}, {i} % 1000, 'new-{i}-padding-padding-padding-padding')"
+]
+check = "SELECT count(*)::text || ',' || sum(a)::text || ',' || sum(length(b))::text FROM t"

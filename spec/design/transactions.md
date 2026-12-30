@@ -399,15 +399,16 @@ enforced by the free-list generation gate (below).
 
 **Within-session reclamation has landed for temp domains (the watermark is now load-bearing there).**
 The temp-blockstore slice ([temp-tables.md §6](temp-tables.md)) routes session-local temp stores onto a
-never-reopened in-RAM `MemoryBlockStore`, which reconstruct-on-open can never reclaim — so it rebuilds
-the free-list *within the session* at commit (`maybe_compact`), and that reuse is gated on exactly this
-watermark: `oldest_live_version(new_txid) == new_txid` (no live reader or streaming cursor pins an older
-version), deferring compaction while a pin is held. This is the same coupling the general file
-follow-on will need, exercised first on a surface with **no cross-core byte contract** (a temp store is
-never serialized, so its physical page layout is per-core). The **file/in-memory main** domain **has since
-opted in** — continuous within-session reclamation landed with on-disk free-list persistence
-(`format_version` 25): the file main reclaims **in-commit** (`plan_free_list`), the in-memory main
-**post-commit** (`maybe_compact`), and both **reuse** the free-list under the watermark gate below.
+never-reopened in-RAM `MemoryBlockStore`, which reconstruct-on-open can never reclaim — so it
+reclaims *within the session*, and that reuse is gated on exactly this watermark (no live reader or
+streaming cursor pins an older version). It was the same coupling the general file follow-on needed,
+exercised first on a surface with **no cross-core byte contract** (a temp store is never serialized,
+so its physical page layout is per-core). The **file/in-memory main** domain **has since opted in** —
+continuous within-session reclamation landed with on-disk free-list persistence (`format_version`
+25). Every store now reclaims the same way: each commit lists the pages it orphans, a file in its
+persisted list and a never-reopened store in its in-memory list, and all **reuse** the free-list
+under the watermark gate below ([incremental-reclaim.md](incremental-reclaim.md) §3 and §10). The
+periodic rebuild these stores first used (`maybe_compact`) is gone.
 
 **The watermark lives on the `Database` core (§10).** A lone `Engine` (the single-threaded handle a
 session owns privately) has only one live snapshot at a time (`committed`, or an open tx's
@@ -440,7 +441,7 @@ violation). Two mechanisms, in every core (`shared`/`format`/`persist` — Go/Ru
   never changes *which* pages a single-handle commit picks. So no `format_version` bump, and every
   golden is identical.
 
-- **Per-commit generations (file commits).** A file commit lists its own orphans in its free list
+- **Per-commit generations (every commit).** A commit lists its own orphans in its free list
   (format.md *Reclamation*), so one generation for the whole list would freeze reuse whenever any
   reader is older than the last commit. Instead the writer keeps, in memory only, the base list (dead
   at `free_gen_txid`) plus each later commit's listed orphans tagged with that commit's `txid`. Before
@@ -448,7 +449,16 @@ violation). Two mechanisms, in every core (`shared`/`format`/`persist` — Go/Ru
   rises to the largest merged `txid`); the allocator reuses only the base. A reader pinned at `v`
   therefore holds back only what commits after `v` listed. At open the whole list is one generation
   again; a page-service owner withholds a client's reuse grant while any generation is unmerged
-  (page-service.md §6).
+  (page-service.md §6). **A domain whose versions are not the handle's merges all or nothing.** An
+  in-memory attachment numbers its own commits and a session temp domain has no version of its own,
+  while readers pin the handle's versions, so `txid ≤ oldest_live_txid` cannot be asked of their
+  generations. An in-memory attachment merges every generation when the handle has **no live reader
+  at all**, and none otherwise. It is not enough that no reader pins a version older than the
+  handle's committed one: an attachment-only commit does not advance that version
+  (§2.1), so a reader at the current version may hold any earlier root of the attachment
+  (`concurrency/attach_reader_reclaim.test`). A temp domain is read only by its own
+  session, so it merges every generation when the session has no open streaming cursor, and none
+  otherwise. A **file** attachment's commit is gated the same way (attached-databases.md §5).
 
 - **Atomic pin registration (the watermark can't be fooled).** A reader must not be invisible to the
   gate in the window between reading the committed root and registering its pin: were it, a writer could

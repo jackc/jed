@@ -90,8 +90,8 @@ concurrency runner skips the file before parsing (§4.4).
 
 A concurrency file may likewise carry **`# max_storage_bytes: N [database]`** (memory.md §8.1),
 applied to the shared handle when it is built, after the `# attach:` directives and in file order. It
-is how a schedule pins the reader watermark's hold on the committed-storage limit's forced compaction
-(`storage_watermark.test`). Gated by `resource.storage_memory`.
+is how a schedule pins the reader watermark's hold on the pages a commit may reuse under the
+committed-storage limit (`storage_watermark.test`, `storage_generations.test`). Gated by `resource.storage_memory`.
 
 ### 4.1 Directives
 

@@ -3137,15 +3137,11 @@ export class Engine {
   // dirSynced is whether this handle has made the file's directory entry durable (persist.ts
   // syncDirectoryOnce): false on open, set by the first durable file commit or a compaction.
   dirSynced: boolean;
-  // reclaimWithinSession turns on within-session free-list compaction (persist.ts maybeCompact): the
-  // never-reopened in-RAM temp domains set it (temp-tables.md §6, bplus-reshape.md), so their
-  // copy-on-write orphans are reclaimed rather than leaked. The main file/in-memory domain ALSO sets it
-  // (v25 continuous reclamation); its within-session reuse is watermark-gated by freeGenTxid (§8). When
-  // TS models a "storage" it is an Engine, so this rides here.
-  reclaimWithinSession: boolean;
-  // liveAtCompaction is the reachable page count recorded at the last compaction — the cheap trigger
-  // basis: compaction re-runs only once the pages off the free list pass ~2× it (periodic ~2× bound, no per-commit
-  // walk).
+  // liveAtCompaction is the reachable page count recorded at a file's last free-list rebuild — the
+  // trigger basis of a commit that does not list its orphans (a page client's, and its owner's
+  // maintenance commit: format.ts reclaimDue). Unused for an in-memory or temp domain, which lists each
+  // commit's orphans (incremental-reclaim.md §10). When TS models a "storage" it is an Engine, so this
+  // rides here.
   liveAtCompaction: number;
   // freeGenTxid is the version the current freePages list is "as of" — the last compaction's txid, or the
   // committed version at open. It gates within-session reuse under the reader-liveness watermark
@@ -3158,12 +3154,19 @@ export class Engine {
   // freeChain is the page ids of the persisted free-list chain that holds freePages (in chain order;
   // empty when the list is not persisted). The next commit orphans them (incremental-reclaim.md §3.1).
   freeChain: number[];
-  // incr is a durable file storage's incremental-reclamation state (incr_reclaim.ts): set by the load
-  // and by create, or lazily by the first commit; null for in-memory and temp domains.
+  // incr is the storage's incremental-reclamation state (incr_reclaim.ts): set by the load and by
+  // create, or lazily by the first commit. A file, an in-memory database or attachment, and a temp
+  // domain all keep one; null on an engine that never commits pages.
   incr: IncrState | null;
-  // live is the live-page accounting of the committed file state (spec/design/memory.md §8.7): read
-  // from the meta at open and advanced by every durable commit. Unused for an in-memory storage.
+  // live is the live-page accounting of the committed state (spec/design/memory.md §8.7): read from
+  // the meta at open and advanced by every commit. A file persists it in its meta; an in-memory or
+  // temp domain keeps it for its reclamation (incremental-reclaim.md §10).
   live: LiveCount;
+  // initial is the body pages of the empty image a fresh scratch domain (temp, in-memory attachment,
+  // rebuild scratch) was seeded with (format.ts newTempStorage). Its first snapshot does not adopt that
+  // image's catalog tree, so the first commit lists these pages as orphans; empty afterwards and on
+  // every other storage.
+  initial: number[];
   // lastCommitMeta and lastCommitWritten are the last durable file commit's meta page and the page
   // indices it wrote (body, free-list, and manifest-overflow pages; the meta slots excluded) — what a
   // page-service owner publishes to its clients (spec/pageservice/README.md §4). Set by persist.ts
@@ -3171,7 +3174,7 @@ export class Engine {
   lastCommitMeta: Uint8Array | null;
   lastCommitWritten: number[];
   // tempStorage is the SESSION-LOCAL temp domain's storage Engine (temp-tables.md §6): the private in-RAM
-  // MemoryBlockStore + pager + pinned pool its temp tables ride, with within-session compaction on.
+  // MemoryBlockStore + pager + pinned pool its temp tables ride, each commit listing its orphans.
   // Created lazily on the first session-local temp DDL (newTempStorage); null until then. Its pageCount
   // is the domain's footprint — the page-based temp ceiling. Released (its scratch file closed, if it
   // spilled) by releaseTempStorage when the session closes.
@@ -3182,11 +3185,12 @@ export class Engine {
   spilled: boolean;
   // openStreams counts this handle's live streaming cursors (Query's pull source, not a materialized
   // result). A streaming cursor pins a snapshot it faults lazily, so while one is open a temp-domain
-  // compaction (adoptStaged → maybeCompact) must NOT reclaim pages — it could free one the cursor still
-  // faults. Incremented when a streaming Rows opens (shared.ts), decremented on Close.
+  // commit must NOT reuse the pages earlier commits orphaned — the cursor could still fault one — and
+  // their generations stay unmerged (persist.ts stageTemp). Incremented when a streaming Rows opens
+  // (shared.ts), decremented on Close.
   openStreams: number;
-  // storageBudget is this storage domain's committed-storage limit (memory.md §8.1, Q4a) plus what its
-  // last successful in-memory commit wrote, for the forced compaction and the repair exemption (§8.3).
+  // storageBudget is this storage domain's committed-storage limit (memory.md §8.1, Q4a) plus the
+  // catalog root its last successful in-memory commit wrote (the integrity check reads it).
   // Only an in-memory main / in-memory attachment is checked against it (persist.ts planInMemory).
   storageBudget: StorageBudget;
   // relaxed is the handle's synchronous = off (spec/design/validated-cow.md §4): a durable (file or
@@ -3215,7 +3219,7 @@ export class Engine {
   commitStagesRows: boolean;
   // stagedAttachments is the in-memory attachment commits the last commitTx staged
   // (attached-databases.md §5): their pages are in each attachment's block store, but its page
-  // accounting and post-commit compaction are adopted only after main persists and the roots publish.
+  // accounting and the listing of its orphans are adopted only after main persists and the roots publish.
   // Taken by Session.publish; dropped (publishing nothing) on any failure before it.
   stagedAttachments: StagedCommit[] = [];
   // Per-top-level-statement de-duplication for transactional estimator-revision advances.
@@ -3279,12 +3283,12 @@ export class Engine {
     this.fileHost = null;
     this.rewriter = null;
     this.dirSynced = false;
-    this.reclaimWithinSession = false;
     this.liveAtCompaction = 0;
     this.freeGenTxid = 0n;
     this.freeChain = [];
     this.incr = null;
     this.live = { live: 0 };
+    this.initial = [];
     this.lastCommitMeta = null;
     this.lastCommitWritten = [];
     this.tempStorage = null;
@@ -3598,7 +3602,7 @@ export class Engine {
 
   // tempDomainPaging returns the MemoryBlockStore paging context for the session-local temp domain
   // (temp-tables.md §6), lazily creating the domain's storage Engine (newTempStorage — a private
-  // in-RAM store + pinned pool with within-session compaction on) on first use.
+  // in-RAM store + pinned pool, each commit listing its orphans) on first use.
   tempDomainPaging(): SharedPaging {
     if (this.tempStorage === null) {
       this.tempStorage = newTempStorage(this.pageSize, this.environment);
@@ -5145,9 +5149,18 @@ export class Engine {
     // and adopts the page accounting only after it — so a failed temp write (a scratch-file I/O error)
     // commits nothing, and a failed main persist leaves the temp store matching its still-committed
     // root. Zero main-file writes (temp-tables.md §6).
+    // The commit lists the pages it orphans in the committed temp snapshot; with no streaming cursor
+    // open over the domain every earlier listing is reusable (incremental-reclaim.md §10).
     const tempStaged =
       tx.tempDirty && this.tempStorage !== null
-        ? stageTemp(this.tempStorage, tx.tempWorking, this.session.tempBuffers, this.spillSink)
+        ? stageTemp(
+            this.tempStorage,
+            tx.tempWorking,
+            this.session.tempCommitted,
+            this.openStreams === 0,
+            this.session.tempBuffers,
+            this.spillSink,
+          )
         : null;
     this.commitStagesRows = false;
     // Only a changed main domain persists (transactions.md §2.1): a transaction that touched ONLY
@@ -5177,8 +5190,8 @@ export class Engine {
       working.freezeMutationGenerations();
       this.committed = working;
     }
-    // Adopt the staged temp commit's page accounting and run within-session compaction relative to the
-    // new temp root. Compaction is safe iff no streaming cursor holds an older temp tree.
+    // Adopt the staged temp commit's page accounting: the pages it orphaned join the domain's free
+    // list, reusable from the next commit once no streaming cursor holds an older temp tree.
     if (tempStaged !== null && this.tempStorage !== null) {
       adoptStaged(this.tempStorage, tx.tempWorking, tempStaged, this.openStreams === 0);
     }
@@ -5194,9 +5207,10 @@ export class Engine {
     // same incremental copy-on-write pack as temp, NO fsync, since an in-memory attachment has no
     // durability barrier) and adopt it into this engine's pinned attached view, so publish (shared.ts)
     // swaps the new attached roots in one atomic step. Like temp this touches no MAIN file; unlike temp
-    // the root is DATABASE-scoped (published, cross-session-visible). Within-session compaction is safe
-    // only when no cross-session reader pins an older root (the live-registry watermark — the committing
-    // writer holds the gate but is not itself a live reader). Skipped for a bare/core-less engine.
+    // the root is DATABASE-scoped (published, cross-session-visible). The pages earlier commits
+    // orphaned are reusable only when no cross-session reader pins an older root (the live-registry
+    // watermark — the committing writer holds the gate but is not itself a live reader). Skipped for a
+    // bare/core-less engine.
     if (tx.attachDirty !== undefined && tx.attachDirty.size > 0 && this.core !== null) {
       const core = this.core;
       const na = new Map(this.attachedCommitted);
@@ -5217,7 +5231,7 @@ export class Engine {
         const stagesRows = ws.stagedBytes() !== 0;
         ws.clearStaged();
         // The committed-storage context (memory.md §8.3, §8.7): a file attachment's live-page delta and
-        // an in-memory one's forced compaction both start from the attachment's committed root.
+        // an in-memory one's orphan listing both start from the attachment's committed root.
         const prev = core.committedAttachment(name);
         // A FILE attachment commits DURABLY (dirty pages + alternating meta slot + fsync, its own page
         // space); an in-memory one packs via stageInMemory (NO fsync). At most one file attachment is
@@ -5244,9 +5258,12 @@ export class Engine {
           // Every commit advances an in-memory attachment's version as a file attachment's, so the
           // integrity check can tell a commit that raced its capture (integrity-check.md §2).
           ws.txid = (this.attachedCommitted.get(name)?.txid ?? 0n) + 1n;
-          // The budget's forced compaction rebuilds the free list from the attachment's committed
-          // root (memory.md §8.3).
-          const budget = prev === undefined ? null : { name, prev, canCompact, stagesRows };
+          // The commit lists the pages it orphans in the attachment's committed root, and reuses
+          // earlier listings only when the handle has no live reader at all (canReclaim): a reader
+          // at the handle's current version may still hold an older root of the attachment, since
+          // an attachment-only commit does not advance that version (transactions.md §8).
+          const budget =
+            prev === undefined ? null : { name, prev, canCompact: canReclaim, stagesRows };
           staged.push(stageInMemory(att.storage, ws, budget, name));
         }
         ws.freezeMutationGenerations();
@@ -5464,9 +5481,10 @@ export class Engine {
     // committed MemoryBlockStore high-water × page size — the honest resident-RAM measure now that temp
     // rides a pager (a record-byte walk would skip demoted OnDisk leaves and undercount a multi-leaf temp
     // table, defeating the §13 bound). Deterministic and cross-core-identical: pageCount is a pure
-    // function of operations via the B+tree + within-session compaction. It reflects the state one commit
-    // behind (the pending write commits at statement end), so a domain already over budget aborts the
-    // NEXT temp write and rolls it back — the "already over budget ⇒ further writes abort" contract (§7).
+    // function of operations via the B+tree + the free list each commit extends. It reflects the state
+    // one commit behind (the pending write commits at statement end), so a domain already over budget
+    // aborts the NEXT temp write and rolls it back — the "already over budget ⇒ further writes abort"
+    // contract (§7).
     const used = this.tempStorage !== null ? this.tempStorage.pageCount * this.pageSize : 0;
     if (used > limit) {
       throw engineError(
@@ -32796,12 +32814,12 @@ export class Engine {
     e.pageCount = 0;
     e.freePages = [];
     e.persistHook = null;
-    e.reclaimWithinSession = false;
     e.liveAtCompaction = 0;
     e.freeGenTxid = 0n;
     e.freeChain = [];
     e.incr = null;
     e.live = { live: 0 };
+    e.initial = [];
     e.tempStorage = null;
     e.spilled = false;
     e.openStreams = 0;

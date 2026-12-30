@@ -1144,25 +1144,31 @@ record-byte sum would miss. It is **not** the physical buffer length, which also
 includes geometric preallocation slack that is outside the byte contract
 ([pager.md](pager.md) §7).
 
-Within-session compaction ([temp-tables.md](temp-tables.md) §6; `maybe_compact`)
-keeps `page_count` between `live` and roughly `2 × live`. So a limit of B bytes
-reliably holds about B/2 bytes of live pages and may hold up to B. Hosts size the
-limit with this in mind, and the public docs must say so.
+Every commit lists the pages it orphans, and the next commit reuses them
+([incremental-reclaim.md](incremental-reclaim.md) §10). With no reader pinned behind
+the committed version, `page_count` is therefore the largest "live pages plus pages
+one commit wrote" the domain has needed. So a limit of B bytes holds B bytes of live
+pages less the pages of the largest commit. A pinned reader holds back the pages
+listed after its version, and the high-water grows while it stays open. Hosts size
+the limit with this in mind, and the public docs must say so. (Until this rule the
+stores rebuilt their free list periodically and a limit of B reliably held about
+B/2.)
 
 ### 8.2.1 The page counts a commit plans
 
 **Pin.** For an in-memory domain, every `54P06` point and every gauge reading
-depend on three counts and on how many pages each commit takes: the high-water
-`page_count`, the free-list length `F`, and `L`, the live count the last rebuild
-found. Page ids are not observable here. A core may assign them however it likes,
+depend on how many pages each commit takes and orphans, and on three counts: the
+high-water `page_count`, the reusable free count `F` (the base of the free list),
+and the **generations**, one `(version, count)` per commit whose orphans are not yet
+reusable. Page ids are not observable here. A core may assign them however it likes,
 or keep no pages at all, as long as it computes these counts exactly. The file form
 (§8.7) has its own measure, and its ids and bytes are pinned by
 [format.md](../fileformat/format.md).
 
 **The empty image.** `create` leaves `page_count = 3`: two meta slots and the
 catalog tree's one leaf, which holds the database entry. `F = 0`, and there is no
-last commit, so a forced compaction has nothing to reclaim. Until the first
-rebuild, the trigger below is the `compact_min_pages` floor alone.
+generation. An in-memory attachment and a session temp domain start from the same
+image.
 
 **What a commit takes.** Only a domain the transaction changed commits
 ([transactions.md](transactions.md) §2.1). An unchanged domain takes no page and is
@@ -1190,33 +1196,54 @@ That is all. An in-memory commit defers no interior
 (format.md *Deferral* applies only to files). It writes no free-list or manifest
 page, and it never lowers the high-water (format.md *Trailing truncation*).
 
-**Allocation.** When reuse is allowed, the commit takes `t = min(W, F)` pages from
-the free list and the rest past the high-water. So `page_count' = page_count + W − t`
-and `F' = F − t`. Reuse is allowed when no live reader pins a version older than the
-free list's generation (format.md *The watermark*), where the generation is the
-version of the last rebuild (creation before any rebuild). Otherwise
-`page_count' = page_count + W` and `F` is unchanged. An in-memory commit lists no
-orphans: its free list changes only when a rebuild replaces it.
+**What a commit orphans.** A changed domain's commit orphans `O` pages: every body
+page reachable from the domain's last committed root that its new root does not
+reach. They are the nodes of the last committed trees outside the subtrees the new
+trees share with them (table, index, GIN and catalog trees), the overflow chains of
+the orphaned leaves except the chains a rewritten record kept, and the GiST pages
+outside retained subtrees (format.md *Reclamation*). So `R' = R + W − O`, where `R`
+counts the body pages reachable from the committed root, shared subtrees once. It
+is the `orphaned` term of the file form's per-commit delta (§8.7). A core that keeps
+no pages must count `O` exactly, as it counts `W`.
 
-**Rebuilds.** A rebuild sets `F = page_count − 2 − R` and `L = R`, where `R` counts
-the body pages reachable from its catalog root, including all GiST trees,
-other tree nodes and live overflow chains. Shared subtrees count once. It leaves `page_count` alone and sets the
-generation to that version. Two rebuilds exist:
+**Merging.** Before a commit plans, the generations its readers no longer need join
+`F` (format.md *The watermark*; [transactions.md](transactions.md) §8):
 
-- **Periodic.** After a commit adopts its plan, and only when no live reader pins an
-  older version, rebuild from the new version once
-  `page_count − F > compact_min_pages` and `page_count − F > compact_growth × L`
-  (§8.4).
-- **Forced** (§8.3 step 2). Rebuild from the last committed version. It is skipped
-  before the first commit and while an older version is pinned. It takes effect
-  only when the new `F` is larger than the old. Then the commit re-plans with reuse
-  allowed.
+- **main**: every generation whose version is at most the oldest version a live
+  reader pins (the committed version when none is pinned);
+- **an in-memory attachment**: every generation when the handle has no live reader
+  at all, otherwise none (a reader at the handle's current version may still hold
+  an older root of the attachment, since an attachment-only commit does not advance
+  that version);
+- **a session temp domain**: every generation when the session has no open
+  streaming cursor, otherwise none.
+
+**Allocation.** The commit takes `t = min(W, F)` pages from the base of the free
+list and the rest past the high-water. So `page_count' = page_count + W − t` and
+`F' = F − t`. It then appends the generation `(N, O)` for its version `N`. A commit
+never reuses its own orphans: they are pages of the still-committed root until the
+new root is adopted ([incremental-reclaim.md](incremental-reclaim.md) §10.3).
+
+With no reader pinned behind the committed version, every generation merges before
+each plan, so `F = page_count − 2 − R` and
+
+    page_count(N) = max(page_count(N−1), 2 + R(N−1) + W)
+
+**There is no rebuild.** Every dead page is on the list from the commit that
+orphaned it, so after each commit
+
+    page_count − 2 − R − F − (pages in generations) = 0
+
+and a reachability walk could find nothing more. The exception is a domain loaded
+from an image that carried dead pages no list names (`deserialize` of raw file bytes
+written by another writer; an exported image has none). Its first commit also lists
+the image's free-list chain and manifest-overflow pages, and it keeps the file
+form's backstop: a commit rebuilds the list by the reachability walk, when no
+reader pins an older version, once the unlisted dead pages exceed
+`compact_min_pages` and `live / leak_den` (format.md *Reclamation*).
 
 **Host compaction** ([api.md](api.md) §2.6) restarts the counts from its
-from-scratch image: `page_count = 2 + live pages` and `F = 0`. The last-commit record
-is cleared, as before the first commit. **Pin (artifact):** `L` becomes
-`page_count`, meta slots included, unlike a rebuild's `L`. It is the estimate a load
-takes from `page_count − F`.
+from-scratch image: `page_count = 2 + live pages`, `F = 0`, and no generation.
 
 ### 8.3 Admission
 
@@ -1233,20 +1260,14 @@ holds, tried in this order:
 1. **It fits:** the domain is unlimited, or the plan does not raise the high-water
    (`page_count(after) ≤ page_count(before)`, so a limit lowered below the current
    size still admits commits that fit in free pages), or
-   `page_count(after) × page_size ≤ max_storage_bytes`.
-2. **It fits after a forced compaction.** Periodic compaction can leave a domain
-   at its limit with dead pages not yet on the free list. So the commit runs one
-   forced compaction of the **committed** snapshot — the same reachability walk,
-   from the last commit's catalog root including retained GiST pages, without
-   the periodic trigger — and, when that freed anything new,
-   discards the plan's page assignment and re-plans against the larger free list.
-   Compacting the committed version is safe when **no live reader pins an older
-   version**: a reader *at* that version keeps every page the walk keeps. If an
-   older version is pinned (a read session or streaming cursor that predates the
-   last commit), there is no forced compaction; closing the old readers is the
-   remedy. The walk is O(pages), but it only runs on a commit that would otherwise
-   fail.
-3. **The repair exemption:** the commit holds no staged record version (§7.1 — pure
+   `page_count(after) × page_size ≤ max_storage_bytes`. The plan already draws on
+   every dead page its readers allow (§8.2.1), so there is nothing to compact
+   first. While a reader pins an older version (a read session or streaming cursor
+   that predates the last commit), the pages listed since stay out of reach, and
+   closing the old readers is the remedy. (A forced compaction ran here while the
+   stores rebuilt their lists periodically. The dead pages it found are now the
+   generations the earlier commits listed.)
+2. **The repair exemption:** the commit holds no staged record version (§7.1 — pure
    `DELETE`s and drops, and rows the transaction wrote and deleted again; `UPDATE`,
    upserts, and FK actions that write rows all stage) and rewrites no more catalog pages than the last commit did
    (**from format v56**, [catalog-tree.md](catalog-tree.md) §10.3: and its catalog edits add no entry
@@ -1257,8 +1278,8 @@ holds, tried in this order:
    without this rule a database at its limit could never delete its way back. The
    catalog clause keeps empty-object DDL (`CREATE TABLE` with no rows) from growing
    the database through the exemption. Such a commit can leave the domain over its
-   limit by the pages it rewrote; the next commit's forced compaction reclaims the
-   old path. That is bounded guardrail overshoot.
+   limit by the pages it rewrote; the old path is on the free list for the next
+   commit. That is bounded guardrail overshoot.
 
 Otherwise the commit fails.
 
@@ -1268,19 +1289,18 @@ transaction is discarded like a serialization-only commit error, and the handle
 stays usable without poisoning ([validated-cow.md](validated-cow.md)). An autocommit
 statement commits nothing. A `COMMIT` of an explicit block fails and the
 transaction ends rolled back, matching PostgreSQL, where a failed `COMMIT` does not
-leave the transaction open. A forced compaction that ran before the rejection
-stays in effect; it only changed which dead pages the free list holds.
+leave the transaction open. Generations the rejected commit merged before planning
+stay merged; that only changed which listed pages are reusable.
 
 **Multi-root commits.** A transaction that also dirties session temp tables or
-in-memory attachments packs those domains before main persists. Packing temp runs
-its post-commit compaction; an attachment only stages its pages, adopting its
-accounting and compaction after the roots publish
-([attached-databases.md](attached-databases.md) §5), but a `54P06` raised while it
-plans would still follow an earlier domain's pack. So when any such domain is
+in-memory attachments packs those domains before main persists. Each only stages
+its pages, adopting its accounting and its listed orphans after its root is
+committed ([attached-databases.md](attached-databases.md) §5), but a `54P06` raised
+while it plans would still follow an earlier domain's pack. So when any such domain is
 dirty, **every limited in-memory domain is prechecked before any domain packs a
 page**: attachments by name, then
-main, each planned (with any forced compaction), checked, and its plan's page
-assignment discarded; the real commit then re-plans the same allocation. A
+main, each merged and planned as its commit will be (§8.2.1), checked, and its
+plan's page assignment discarded; the real commit then re-plans the same allocation. A
 rejection in any domain discards the whole transaction like a `ROLLBACK`, temp
 changes and session sequence state included, and leaves every other domain's store
 untouched.
@@ -1296,15 +1316,16 @@ by a statement that has otherwise succeeded.
 `54P06` sits inside the contract, like `54P03` and unlike cache residency. Its trip
 point is a pure function of the sequence of operations, because each input is:
 
-- **Page allocation.** How many pages each commit takes, and how many come from
-  the free list, is the pin of §8.2.1. A core that writes pages meets it by running
+- **Page allocation.** How many pages each commit takes and orphans, and how many
+  come from the free list, is the pin of §8.2.1. A core that writes pages meets it by running
   format.md's commit without deferral, as the first cores' in-memory stores do.
-- **The compaction schedule.** The `16`-page floor, the in-memory `2 × live` trigger
-  (measured on the pages off the free list), and the file commit's leak trigger (`live / 16`; a file
-  commit lists its own orphans, format.md *Reclamation*) are shared data: `[reclamation]` in
-  `spec/cost/schedule.toml` (`compact_min_pages`, `compact_growth`, `leak_den`), codegen'd into every
-  core like the cost schedule. They were hand-mirrored constants before Q4a, though `54P03` already
-  depended on them.
+- **The reclamation schedule.** Every commit lists its own orphans (format.md
+  *Reclamation*), so no schedule decides when dead pages return. The one trigger left
+  is the leak backstop's, the `16`-page floor and `live / 16`, which an in-memory
+  domain meets only if it was loaded from an image that carried leaks (§8.2.1). Both
+  are shared data: `[reclamation]` in `spec/cost/schedule.toml` (`compact_min_pages`,
+  `leak_den`), codegen'd into every core like the cost schedule. The periodic
+  rebuild's `2 × live` trigger (`compact_growth`) is retired from the three cores.
 - **The reader watermark.** Which versions are pinned depends on the order of
   commits and pin points, and that order is the deterministic schedule the
   concurrency corpus already uses (CLAUDE.md §7). An in-memory database cannot be
@@ -1478,14 +1499,17 @@ bounded overshoot of at most one extra page per resident leaf.
 ### 8.9 Slices
 
 - **Q4a — committed in-memory storage.** The setting (§8.1), measure, admission,
-  and forced compaction (§8.2–§8.3), the `54P06` registry entry, the promoted
+  and forced compaction (§8.2–§8.3; the forced compaction retired when in-memory
+  commits began listing their orphans, [incremental-reclaim.md](incremental-reclaim.md)
+  §10), the `54P06` registry entry, the promoted
   compaction constants (§8.4), and the `storage_bytes` gauge (§8.6), in all three
   cores. Corpus: a database-level `# max_storage_bytes: N` directive (applied at
   `create`, in-memory mode only; capability `resource.storage_memory`) and
   `resource/storage_memory.test`, which pins exact trip points, the
-  shrink-and-repair exemption, and `DELETE` recovery through forced compaction. A
-  concurrency-format entry pins the watermark case: a pinned reader blocks
-  reclamation, so a commit is rejected `54P06` and succeeds once the reader closes.
+  shrink-and-repair exemption, and recovery after a `DELETE`. A
+  concurrency-format entry pins the watermark case: a pinned reader holds back the
+  pages listed after its version, so a commit is rejected `54P06` and succeeds once
+  the reader closes.
   Per-core tests cover the host API: setting on `create`/`attach`, the runtime
   setter, `0A000` on file backings, and multi-root rejection publishing nothing.
   `mise run conformance:query_memory` also records each record's final in-memory

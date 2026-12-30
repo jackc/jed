@@ -236,8 +236,8 @@ fn catalog_tree_defers_and_migrates() {
 }
 
 /// The storage limit's repair exemption (memory.md §8.3) must not admit a commit that grows the
-/// catalog, and a commit keeps that fact when forced compaction makes it plan a second time: the
-/// second plan finds the catalog tree already edited.
+/// catalog, and a commit keeps that fact if it is planned a second time: the second plan finds
+/// the catalog tree already edited.
 #[test]
 fn catalog_tree_growth_survives_replan() {
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
@@ -247,11 +247,12 @@ fn catalog_tree_growth_survives_replan() {
         &mut s,
         "INSERT INTO t SELECT g, lpad(g::text, 1000, 'x') FROM generate_series(0, 199) g",
     );
-    // The update leaves its old path dead until a compaction lists it.
+    // The update's old path is on the free list (incremental-reclaim.md §10), reusable by the next
+    // commit.
     exec(&mut s, "UPDATE t SET v = v || 'y' WHERE id < 20");
     db.set_max_storage_bytes("main", db.storage_bytes("main").unwrap())
         .unwrap();
-    // A view whose definition needs more pages than the compaction frees. It stages no row.
+    // A view whose definition needs more pages than the update freed. It stages no row.
     let mut x: u64 = 88172645463325252;
     let literals: Vec<String> = (0..400)
         .map(|_| {

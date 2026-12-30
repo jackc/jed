@@ -1,6 +1,10 @@
 // Incremental free-list reclamation (spec/design/incremental-reclaim.md; format.md *Reclamation*).
 // Each file commit lists the pages it orphans in its own persisted free list, so dead pages do not wait
-// for a reachability rebuild.
+// for a reachability rebuild. A never-reopened store (an in-memory database or attachment, a session
+// temp domain, a rebuild's scratch domain) follows the same rule with an in-memory list (design doc
+// §10): it has no fallback meta, no batch and no persisted chain, so nothing is held and no rebuild runs
+// unless the store was loaded from an image that carried leaks (persist.ts incrPlanMemory /
+// incrAdoptMemory).
 //
 // The rules (design doc §3):
 //   - commit T lists its orphans in its own free list, but never reuses them itself: they are
@@ -18,13 +22,21 @@ import { capFirstBody } from "./cap.ts";
 import type { ManifestEntry } from "./commit_manifest.ts";
 import { COMPACT_MIN_PAGES, RECLAIM_LEAK_DEN } from "./costs.ts";
 import type { Engine } from "./executor.ts";
-import type { FreeListPlan, IncrementalWrite } from "./format.ts";
+import type { FreeListPlan, IncrementalWrite, LiveCount } from "./format.ts";
 
 // FreeGen is the free pages one commit listed, sorted, tagged with the version from which they are
 // dead (the commit's txid).
 export type FreeGen = { txid: bigint; pages: number[] };
 
-// IncrState is a file storage's incremental-reclamation state. Nothing in it is persisted: it is
+// incrVerify, when enabled, makes every in-memory commit check the invariant of design doc §10.4 against
+// a reachability walk (persist.ts incrCheckMemory). Test tooling, expensive: the conformance harness
+// sets it from JED_INCR_VERIFY=on, as the Go core's switch of that name.
+export const incrVerify = { enabled: false };
+
+// MAX_TXID is past every version: merging up to it folds every generation (incrMerge).
+export const MAX_TXID = 0xffff_ffff_ffff_ffffn;
+
+// IncrState is a storage's incremental-reclamation state. Nothing in it is persisted: it is
 // rebuilt at open from what the load reads anyway, and its loss (a role change, a foreign commit) only
 // leaks pages until the leak-triggered rebuild.
 export type IncrState = {
@@ -53,6 +65,11 @@ export type IncrState = {
 // this commit) and whether the leak trigger fires.
 export type IncrPlan = { listed: number[]; due: boolean };
 
+// MemReclaim is what an in-memory commit's plan records for its adoption (persist.ts): the live count
+// it publishes, the orphans it lists (never reused by this commit: they are pages of the
+// still-committed root), and whether the leak trigger was due before the commit.
+export type MemReclaim = { live: LiveCount; listed: number[]; due: boolean };
+
 export function newIncrState(): IncrState {
   return {
     known: false,
@@ -75,12 +92,21 @@ export function freshImageIncr(): IncrState {
 
 // incrActive is whether db's commits reclaim incrementally: a durable file's owner (or alone process),
 // on the Node file host and the browser OPFS host alike. A page client's commit is planned against its
-// owner's free list and leaves orphans unlisted, like a rebuild-mode commit; in-memory and temp domains
-// keep the post-commit rebuild (persist.ts maybeCompact).
+// owner's free list and leaves orphans unlisted, like a rebuild-mode commit. A never-reopened store
+// reclaims incrementally through incrMemoryState.
 export function incrActive(db: Engine): boolean {
   if (db.persistHook === null || db.paging === null || db.paging.trustsMeta()) return false;
   if (db.incr === null) db.incr = newIncrState();
   return true;
+}
+
+// incrMemoryState is the reclamation state of never-reopened store db (an in-memory database or
+// attachment, a session temp domain in RAM or spilled, a rebuild's scratch domain), which lists each
+// commit's orphans (incremental-reclaim.md §10). The load of the store's image sets it; a store without
+// one starts with nothing to orphan but its trees.
+export function incrMemoryState(db: Engine): IncrState {
+  if (db.incr === null) db.incr = freshImageIncr();
+  return db.incr;
 }
 
 // incrMerge folds every generation no reader can still observe into the base generation.
@@ -146,6 +172,25 @@ export function incrDue(db: Engine): boolean {
   return leaked > COMPACT_MIN_PAGES && leaked * RECLAIM_LEAK_DEN > db.live.live;
 }
 
+// incrOrphanPages is every page the commit being planned orphans, ascending: the tree pages
+// (inc.tree), the previous manifest and free-list chain pages, and, withHeld, the held pages. A page
+// appears twice only in a store loaded from a corrupt image.
+export function incrOrphanPages(db: Engine, withHeld: boolean, write: IncrementalWrite): number[] {
+  const inc = db.incr!;
+  let all = inc.tree.slice();
+  if (inc.known) all.push(...inc.manifest);
+  all.push(...db.freeChain);
+  if (withHeld) all.push(...inc.held);
+  // Deferral (deferred-interior.md §9.5): a retained interior is still live at the page the previous
+  // snapshot's node holds, which the orphan walk reaches because it must descend through that node.
+  if (write.retainedIds.length > 0) {
+    const retained = new Set(write.retainedIds);
+    all = all.filter((p) => !retained.has(p));
+  }
+  all.sort((a, b) => a - b);
+  return all;
+}
+
 // incrOrphans is what the commit being planned orphans, split into the pages its free list may list now
 // and those written inside the pending batch, which are held (pending is the batch's pending set). A
 // commit planned with nothing pending also lists the held pages.
@@ -154,18 +199,7 @@ export function incrOrphans(
   pending: ManifestEntry[],
   write: IncrementalWrite,
 ): { listable: number[]; held: number[] } {
-  const inc = db.incr!;
-  let all = inc.tree.slice();
-  if (inc.known) all.push(...inc.manifest);
-  all.push(...db.freeChain);
-  if (pending.length === 0) all.push(...inc.held);
-  // Deferral (deferred-interior.md §9.5): a retained interior is still live at the page the previous
-  // snapshot's node holds, which the orphan walk reaches because it must descend through that node.
-  if (write.retainedIds.length > 0) {
-    const retained = new Set(write.retainedIds);
-    all = all.filter((p) => !retained.has(p));
-  }
-  all.sort((a, b) => a - b);
+  const all = incrOrphanPages(db, pending.length === 0, write);
   for (let i = 1; i < all.length; i++) {
     if (all[i] === all[i - 1]) {
       throw new Error(`incremental reclaim: page ${all[i]} orphaned twice`);

@@ -227,16 +227,17 @@ sits so the options stay open (CLAUDE.md §9).
   chain, GiST, free-list and manifest pages; from v56 the catalog is one of the walked trees and has
   no chain), reusable from the next commit, so the file stays at its
   live pages plus the last commit's writes and the O(live) reachability walk runs only as a backstop
-  for leaks (format.md *Reclamation*, [incremental-reclaim.md](incremental-reclaim.md)); an in-memory
-  store rebuilds periodically once the pages off its free list pass ~2× the live count at the last
-  rebuild — because with open no longer reconstructing, orphans left unpersisted would leak permanently
+  for leaks (format.md *Reclamation*, [incremental-reclaim.md](incremental-reclaim.md)) — because
+  with open no longer reconstructing, orphans left unpersisted would leak permanently
   (a short open→commit→close session especially). This is what makes the **oldest-live-snapshot
   watermark** (transactions.md §8 — a page listed by commit `T` is reusable only once
   `oldest_live_txid ≥ T`) **load-bearing**: reuse of a commit's listed orphans, and the rebuild, are
   deferred while any reader pins an older version. A free-list page is drawn from the free-list itself (never the
   high-water), so persisting the free-list does not grow the file, and it is torn-write-safe (a
-  reused/rewritten page is dead at the fallback snapshot). An in-memory database reclaims the
-  same way with **no persistence** (no meta, never reopened — post-commit RAM rebuild).
+  reused/rewritten page is dead at the fallback snapshot). An in-memory database, an in-memory
+  attachment and a session temp domain reclaim the same way with **no persistence** (no meta, never
+  reopened): each commit lists its orphans on an in-memory list, and no rebuild runs
+  (incremental-reclaim.md §10).
 - **Open reads only the interior spine** — ✅ **landed; exact counts persisted in v28.** After v25
   removed the reachability walk, the *last* reason open touched every leaf was summing the per-table
   row count from each leaf header. `read_skeleton` builds the demand-paged interior skeleton

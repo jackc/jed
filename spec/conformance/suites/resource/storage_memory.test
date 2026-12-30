@@ -1,6 +1,6 @@
 # Committed storage (memory.md §8, Q4a): a database-owned max_storage_bytes limits an in-memory
-# database's page_count × page_size. A commit that would raise the high-water past the limit first
-# compacts the committed snapshot, then fails 54P06 and commits nothing. A commit that does not raise
+# database's page_count × page_size. Each commit lists the pages it orphans and the next reuses them; a
+# commit that would still raise the high-water past the limit fails 54P06 and commits nothing. A commit that does not raise
 # the high-water, or that stages no record version and does not grow the catalog (pure deletes and
 # drops), is admitted — so a full database can always be repaired. A jed-specific resource contract,
 # not a PostgreSQL limit. The limit is a file-level ACTION (`# max_storage_bytes: N [database]`) set on
@@ -46,7 +46,7 @@ INSERT INTO t SELECT g, rpad(g::text, 1015, 'x') FROM generate_series(80, 89) g
 statement ok
 INSERT INTO t SELECT g, rpad(g::text, 1015, 'x') FROM generate_series(90, 99) g
 
-# The eleventh batch cannot fit even after compaction: the autocommit write commits nothing.
+# The eleventh batch cannot fit: the autocommit write commits nothing.
 statement error 54P06
 INSERT INTO t SELECT g, rpad(g::text, 1015, 'x') FROM generate_series(100, 109) g
 

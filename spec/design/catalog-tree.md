@@ -197,7 +197,7 @@ entries are whatever the tree holds.
   the limit when it stages no record version and "does not grow the catalog", measured today in
   catalog pages written. For the tree it is: the commit's catalog edits add no entry and lengthen no
   body. That is a function of the two catalogs, as §3.3's rule is, and it holds for the commit, not
-  for one plan of it: a commit planned twice (§8.3's forced compaction) is judged by its edits
+  for one plan of it: a commit planned twice (§8.3's multi-root precheck; once, its forced compaction) is judged by its edits
   against the committed catalog. It is stricter than the page count it replaces, which admits a
   definition that grows inside the catalog's last page.
 - **Reclamation and `live_pages`.** The catalog tree is one more tree in the orphan walk and the
