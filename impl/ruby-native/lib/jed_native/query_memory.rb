@@ -139,7 +139,9 @@ module JedNative
 
     def alter_table(statement)
       original = @tables[statement[:name]]
+      @rewritten_rows = nil
       result = super
+      written, @rewritten_rows = @rewritten_rows, nil
       name = statement[:action] == :rename ? statement[:new_name] : statement[:name]
       stored = @tables[name]
       return result unless original && stored
@@ -155,14 +157,10 @@ module JedNative
       return result if statement[:action]
       rebuilt = rebuilt_index_names(stored)
       kept = catalog_indexes(stored).map { |index| index[:name] } - rebuilt
-      rewrite = alter_rewrite(original, statement[:actions] || [])
-      query_memory_release_records { |key| key[0] == name && (key[1] == :index ? !kept.include?(key[2]) : rewrite) }
-      if rewrite
-        written = written_rows(stored.merge(rows: [], rowids: [], next_rowid: 0), stored[:rows].map { |row| [nil, row] })
+      query_memory_release_records { |key| key[0] == name && (key[1] == :index ? !kept.include?(key[2]) : written) }
+      if written && !stored[:temporary]
         codec = statistics_codec
         written.each_with_index do |write, index|
-          charge_checked(write.compress_units * CostSchedule::VALUE_COMPRESS) if write.compress_units.positive?
-          next if stored[:temporary]
           key = stored[:constraints].any? { |constraint| constraint[:kind] == :primary_key } ? write.new_key : codec.encode_int(8, stored[:rowids][index])
           stage_record([name, :primary, key], write.stored_bytes)
         end

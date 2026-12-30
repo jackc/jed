@@ -74,18 +74,6 @@ module JedNative
       !user_type_kind(base).nil?
     end
 
-    # A NOT NULL virtual column checks every row by evaluating its expression
-    # (generated-columns.md §4.1).
-    def check_virtual_not_null(t, index)
-      column = t[:columns][index]
-      return unless column[:virtual] && column[:nullable] == false
-      expression = compile({ kind: :column, native_ordinal: index }, table_columns(t))
-      t[:rows].each do |row|
-        next unless evaluate(expression, row).nil?
-        raise not_null_violation(t, column[:name])
-      end
-    end
-
     # An INSERT may target a generated column only with DEFAULT in every VALUES
     # row (§3.1), checked before any source row is read.
     def validate_generated_insert(t, stmt, indices)

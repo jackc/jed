@@ -315,7 +315,7 @@ module JedNative
       targets.each do |stored, definitions|
         next if definitions.empty?
         definitions.each { |index| secondary_metadata(stored, index) }
-        definitions.each { |index| charge_index_build(stored, index) }
+        definitions.each { |index| scan_index_build(stored, index) }
         if stored[:rows].is_a?(PagedRows)
           replacements << [stored[:name], rebuild_paged_indexes(stored, definitions)]
           next

@@ -338,18 +338,14 @@ module JedNative
         raise Error.new('42P07', 'index exists')
       end
       raise Error.new('0A000', 'only btree indexes are implemented') if stmt[:method] && stmt[:method] != 'btree'
-      charge_index_build(t, stmt)
       scope = table_columns(t)
       (stmt[:elements] || []).each { |element| validate_index_expression(element[:expr], scope) }
       if stmt[:where]
         validate_index_expression(stmt[:where], scope)
         compile_filter(stmt[:where], scope)
       end
-      updated = t.merge(indexes: t[:indexes] + [stmt])
-      # Building an index validates its keys. A session-dependent CHECK may
-      # have been satisfied under a different session when the row was written.
-      validate_rows(updated.merge(constraints: []), updated[:rows])
-      @tables[t[:name]] = updated
+      scan_index_build(t, stmt)
+      @tables[t[:name]] = t.merge(indexes: t[:indexes] + [stmt])
       catalog_changed(t)
       Result.new
     end

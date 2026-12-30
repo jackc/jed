@@ -20,6 +20,7 @@ module JedNative
       # Resolve every VALUES slot first so its uncorrelated subqueries fold in
       # row-major order. Materialize all rows before RETURNING and conflict
       # subqueries are allowed to run (cost.md §3).
+      refused = {}
       prepared = if source
         inputs.each do |input|
           raise Error.new('42601', 'INSERT column count mismatch') unless input.length == indices.length
@@ -44,7 +45,14 @@ module JedNative
             column = t[:columns][indices[position]]
             expression = compiled[row][position]
             if expression
-              require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
+              begin
+                require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
+              rescue Error => error
+                raise unless stored_literal?(node, column[:type])
+                # The rows before a literal its column refuses are written first.
+                (refused[row] ||= {})[position] = error
+                next
+              end
               next composite_literal_rows(expression, column[:type]) unless literal_container?(expression)
               expression.extra = expression.extra.merge(values_slot: true) if site_bare_literal?(expression)
               expression
@@ -90,6 +98,8 @@ module JedNative
           next if column[:generated]
           position = positions[ordinal]
           next default_value(t, defaults[ordinal], column) unless position
+          error = refused[row_index]&.[](position)
+          raise error if error
           expression = source ? prepared[position] : prepared[row_index][position]
           next assign_default(t, values[position], defaults[ordinal], column) unless expression
           next assign_stored(t, values[position], column, expression) if source
@@ -251,6 +261,14 @@ module JedNative
       bare = node[:kind] == :literal && SourcePosition.of(node) == start
       store_error(error, t) if bare && !column[:type].end_with?('[]')
       raise place_value_error(error, node)
+    end
+
+    # A VALUES slot that is read as its row is stored: a literal for a scalar column, or an array of
+    # literals. Anything else for a container is read when the statement resolves.
+    def stored_literal?(node, type)
+      node = node[:expr] if node[:kind] == :unary && node[:op] == '-'
+      return type.end_with?('[]') && node[:args].all? { |element| stored_literal?(element, element[:kind] == :array ? type : 'text') } if node[:kind] == :array
+      node[:kind] == :literal && !type.end_with?('[]') && !composite_type?(type) && !Types::RANGES.key?(type)
     end
 
     def assign_slot(t, value, column, expression, node)
