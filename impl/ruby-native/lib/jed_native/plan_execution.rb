@@ -10,7 +10,8 @@ module JedNative
     # EXISTS probes of the blocks being run, by expression; and the profile
     # EXPLAIN ANALYZE reads. `pending` is the plan of the statement about to be
     # dispatched, `write` that of the write being run.
-    PlanRun = Struct.new(:common, :frames, :existence, :profile, :pending, :write, :source_calls)
+    # `statement` is the plan the run is of.
+    PlanRun = Struct.new(:common, :frames, :existence, :profile, :statement, :pending, :write, :source_calls)
 
     # What execution derives from a SelectPlan once.
     BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, :deferrable, keyword_init: true)
@@ -31,7 +32,10 @@ module JedNative
       if (plan = @plan_run&.pending)
         @plan_run.pending = nil
         adopt_source_literals(plan, statement) if @plan_run.write
-        return with_read_tables { execute_plan(plan, root: root_output?) }
+        return with_read_tables do
+          run_query_sources(plan) unless @plan_run.write
+          execute_plan(plan, root: root_output?)
+        end
       end
       return super if @query_planner
       captured, @captured_read = @captured_read, nil
@@ -63,7 +67,14 @@ module JedNative
       end
     end
 
-    def insert(statement) = @plan_run&.pending.is_a?(QueryPlan::MutationPlan) ? run_write { super } : super
+    # An INSERT is planned when it is explained, or for the key-bound sources of
+    # subqueries in the clauses after its rows.
+    def insert(statement)
+      return run_write { super } if @plan_run&.pending.is_a?(QueryPlan::MutationPlan)
+      return super unless host_subquery?({ clauses: [statement[:returning], statement[:on_conflict]].flatten })
+      plan_write(statement) { super }
+    end
+
     def update(statement) = plan_write(statement) { super }
     def delete(statement) = plan_write(statement) { super }
 
@@ -71,7 +82,7 @@ module JedNative
       return run_write(&) if @plan_run&.pending.is_a?(QueryPlan::MutationPlan)
       enclosing, plan = @plan_run, execution_plan(statement)
       begin
-        @plan_run = new_plan_run(nil)
+        @plan_run = new_plan_run(plan, nil)
         @plan_run.pending = plan
         run_write(&)
       ensure
@@ -86,6 +97,7 @@ module JedNative
       enclosing, before = @plan_run.write, @session_cost.total
       @plan_run.write = plan
       @plan_run.pending = (plan.source unless plan.source&.statement.equal?(plan.statement))
+      run_write_sources(plan)
       result = yield
       @plan_run.profile&.record(plan, :mutation, @session_cost.total - before)
       result
@@ -110,23 +122,24 @@ module JedNative
     def analyzed(plan, profile)
       raise Error.new('0A000', 'EXPLAIN ANALYZE of this plan is not supported') unless executable_plan?(plan)
       enclosing = @plan_run
-      @plan_run = new_plan_run(profile)
+      @plan_run = new_plan_run(plan, profile)
       @plan_run.pending = plan
       yield
     ensure
       @plan_run = enclosing
     end
 
-    def new_plan_run(profile)
-      PlanRun.new({}.compare_by_identity, {}.compare_by_identity, {}.compare_by_identity, profile)
+    def new_plan_run(plan, profile)
+      PlanRun.new({}.compare_by_identity, {}.compare_by_identity, {}.compare_by_identity, profile, plan)
     end
 
     # Runs a statement's plan. The rows of a root plan go to the host as they
     # are produced; any other plan's are collected.
     def run_plan(plan, root: false, profile: nil)
       enclosing = @plan_run
-      @plan_run = new_plan_run(profile)
+      @plan_run = new_plan_run(plan, profile)
       @plan_run.common, @plan_run.frames = enclosing.common, enclosing.frames if enclosing
+      run_query_sources(plan)
       execute_plan(plan, root: root)
     ensure
       @plan_run = enclosing
@@ -275,7 +288,11 @@ module JedNative
         @plan_run.profile&.record(table, :common_table, @session_cost.total - before, output: rows&.length)
         bind_common_table(table, rows) if writes
       end
-      result = nested_execution { writes && plan.body.is_a?(QueryPlan::MutationPlan) ? execute_body_write(plan) : execute_plan(plan.body) }
+      result = nested_execution do
+        next execute_body_write(plan) if plan.body.is_a?(QueryPlan::MutationPlan)
+        run_query_sources(plan.body, within: true) if plan.equal?(@plan_run.statement)
+        execute_plan(plan.body)
+      end
       guard_statement_total
       result
     ensure

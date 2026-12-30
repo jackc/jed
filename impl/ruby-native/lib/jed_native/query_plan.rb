@@ -72,7 +72,7 @@ module JedNative
       attr_accessor :statement, :relations, :joins, :filter, :aggregate, :group_keys, :group_expressions,
                     :group_sets, :groupings, :aggregates, :windows, :window_keys, :having, :order,
                     :order_expressions, :projections, :columns, :distinct, :distinct_on, :limit, :offset,
-                    :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join, :execution, :streams, :columnar, :pipelined
+                    :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join, :execution, :streams, :columnar, :pipelined, :sources
 
       def input_width = relations.sum(&:width)
       def grouped_width = group_keys.length + aggregates.length + groupings.length
@@ -110,11 +110,11 @@ module JedNative
       def output_types = columns.map { |column| column[:type] }
     end
 
-    SetPlan = Struct.new(:statement, :operation, :all, :left, :right, :columns, :order, :limit, :offset, keyword_init: true) do
+    SetPlan = Struct.new(:statement, :operation, :all, :left, :right, :columns, :order, :limit, :offset, :sources, keyword_init: true) do
       def output_types = columns.map { |column| column[:type] }
     end
 
-    ValuesPlan = Struct.new(:statement, :rows, :columns, keyword_init: true) do
+    ValuesPlan = Struct.new(:statement, :rows, :columns, :sources, keyword_init: true) do
       def output_types = columns.map { |column| column[:type] }
     end
 
@@ -148,6 +148,6 @@ module JedNative
     # target row, then EXCLUDED. `returning` reads the slots of
     # `returning_scope`: the current row, then the OLD and NEW rows it names.
     MutationPlan = Struct.new(:statement, :kind, :name, :detail, :source, :defaults, :target, :on, :hash_keys, :unmatched,
-                              :assignments, :conflict_filter, :returning, :returning_scope, :returning_columns, :merge, keyword_init: true)
+                              :assignments, :conflict_filter, :returning, :returning_scope, :returning_columns, :merge, :sources, keyword_init: true)
   end
 end

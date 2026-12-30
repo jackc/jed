@@ -44,6 +44,16 @@ module JedNative
 
     def ran?(plan) = @ran.key?(plan.object_id)
 
+    # Charges what the block runs, before any plan it belongs to starts, to the
+    # Filter of `block` and to the outermost step of `plan`, a plan around it.
+    def prepay(block, plan)
+      before = @clock.call
+      yield
+      units = @clock.call - before
+      @own[[block.object_id, :filter, 0]] += units if block
+      @own[root(plan)] += units unless plan.nil? || plan.equal?(block)
+    end
+
     # Leaves out what is charged while the block runs, such as by another
     # cursor of the session between two rows of this one.
     def suspend

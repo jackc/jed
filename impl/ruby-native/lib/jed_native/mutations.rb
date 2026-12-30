@@ -83,12 +83,15 @@ module JedNative
       end
       conflict = stmt[:on_conflict]
       scope = table_columns(t, stmt[:alias] || t[:name])
-      return_scope, return_exprs, return_columns = mutation_returning(stmt, t, :insert)
+      planned = @plan_run&.write
+      run_clause_sources(planned) if planned && !source
+      return_scope, return_exprs, return_columns =
+        planned ? [planned.returning_scope, planned.returning, planned.returning_columns] : mutation_returning(stmt, t, :insert)
       if conflict
         arbiters = conflict_arbiters(t, conflict)
         update_scope = scope + table_columns(t, 'excluded').map { |c| c.merge(qualified_only: true) }
-        assignments = resolve_assignments(t, conflict[:assignments] || [], update_scope)
-        predicate = compile_source_order_filter(conflict[:where], update_scope)
+        assignments = planned ? planned.assignments : resolve_assignments(t, conflict[:assignments] || [], update_scope)
+        predicate = planned ? planned.conflict_filter : compile_source_order_filter(conflict[:where], update_scope)
       end
       checks = mutation_checks(t)
       generation = generation_plan(t)
