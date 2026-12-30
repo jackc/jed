@@ -798,8 +798,8 @@ module JedNative
 
     # The same for rows whose projections only name columns, so that none can fail or owe anything.
     def project_columns(rows)
-      # Text takes its collation with it.
-      slots = @plan.projections.map(&:value) if @plan.projections.none?(&:collation)
+      # Text takes its collation with it where there are others.
+      slots = @plan.projections.map(&:value) if @plan.projections.none? { |expression| expression.collation && !expression.collation.lone }
       rows.each_slice(CursorOutput::BATCH) do |slice|
         pass_all(slice.map { |row| slots && row.instance_of?(Array) ? row.values_at(*slots) : @projection.call(@engine, row, @params) })
       end
