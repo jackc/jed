@@ -177,24 +177,6 @@ module JedNative
       return alter_view(statement) if @views.key?(statement[:name])
       bind_view_dependents(statement[:name])
       original_columns = @tables[statement[:name]]&.dig(:columns)&.map { |column| column[:name] } || []
-      (statement[:actions] || []).each do |action|
-        if %i[drop_column drop_identity].include?(action[:kind])
-          ordinal = @tables[statement[:name]]&.dig(:columns)&.index { |column| column[:name] == action[:column] }
-          owned = @sequences.select { |_, sequence| sequence[:owned_by] == [statement[:name], ordinal] }.keys
-          drop_catalog_view_dependencies(:sequence_dependencies, owned, action[:cascade])
-        end
-        next unless action[:kind] == :drop_column
-        dependents = @views.select { |_, view| (view_dependencies(view)[statement[:name]] || []).include?(action[:column]) }.keys
-        next if dependents.empty?
-        raise Error.new('2BP01', 'view depends on column') unless action[:cascade]
-        drop_dependent_views(dependents, true, except: dependents)
-        dependents.each { |name| @views.delete(name) }
-      end
-      (statement[:actions] || []).each do |action|
-        if action[:kind] == :set_type && @views.any? { |_, view| (view_dependencies(view)[statement[:name]] || []).include?(action[:column]) }
-          raise Error.new('0A000', 'view depends on column type')
-        end
-      end
       result = super
       revalidate_view_bindings(statement[:name]) if (statement[:actions] || []).any? { |action| action[:kind] == :add_column }
       (statement[:actions] || []).each do |action|
@@ -214,6 +196,29 @@ module JedNative
         rewrite_view_column(statement[:name], statement[:column], statement[:new_name])
       end
       result
+    end
+
+    # The views reading a column or a sequence that an ALTER TABLE action drops (views.md §6.1, §6.2).
+    def release_view_dependents(table, action)
+      return unless %i[drop_column drop_identity].include?(action[:kind])
+      ordinal = table[:columns].index { |column| column[:name] == action[:column] }
+      owned = @sequences.select { |_, sequence| sequence[:owned_by] == [table[:name], ordinal] }.keys
+      drop_catalog_view_dependencies(:sequence_dependencies, owned, action[:cascade])
+      return unless action[:kind] == :drop_column
+      dependents = column_views(table[:name], action[:column])
+      return if dependents.empty?
+      raise Error.new('2BP01', 'view depends on column') unless action[:cascade]
+      drop_dependent_views(dependents, true, except: dependents)
+      dependents.each { |name| @views.delete(name) }
+    end
+
+    # Read after every action, so that a view which a CASCADE drops does not count (views.md §6.1).
+    def validate_view_column_types(table, columns)
+      raise Error.new('0A000', 'view depends on column type') if columns.any? { |column| !column_views(table[:name], column).empty? }
+    end
+
+    def column_views(table, column)
+      @views.select { |_, view| (view_dependencies(view)[table] || []).include?(column) }.keys
     end
 
     # Validated and folded as a table column's (views.md §16.1).

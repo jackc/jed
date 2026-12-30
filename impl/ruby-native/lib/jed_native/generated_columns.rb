@@ -28,9 +28,28 @@ module JedNative
     end
 
     def alter_table(stmt)
-      original = stmt[:action] ? nil : @tables[stmt[:name]]
-      stmt = validate_generated_alter(original, stmt) if original
-      super(stmt)
+      table = @tables[stmt[:name]]
+      drops = (stmt[:actions] || []).any? { |action| action[:kind] == :drop_column && action[:cascade] }
+      super(table && drops ? stmt.merge(actions: cascaded_generated_drops(table, stmt[:actions])) : stmt)
+    end
+
+    # The actions with, before each CASCADE drop of a column, the drop of every generated column that
+    # reads it (§6.6), so that the dependents of those go too.
+    def cascaded_generated_drops(table, actions)
+      expressions = table[:columns].to_h { |column| [column[:name], column[:generated]] }
+      actions.flat_map do |action|
+        name = action[:column]
+        case action[:kind]
+        when :add_column then expressions[name[:name]] ||= name[:generated]
+        when :set_expression then expressions[name] = action[:expr]
+        when :drop_expression then expressions[name] = nil
+        when :drop_column
+          readers = action[:cascade] && expressions.key?(name) ? expressions.select { |reader, expression| expression && reader != name && generation_column_names(expression).include?(name) }.keys : []
+          [name, *readers].each { |dropped| expressions.delete(dropped) }
+          next readers.map { |reader| action.merge(column: reader) } << action
+        end
+        [action]
+      end
     end
 
     # §2.2: an index may not read a virtual column.
@@ -87,20 +106,21 @@ module JedNative
       end
     end
 
-    # The generation plan for a table: [ordinal, compiled expression] in
-    # column order, compiled once per statement.
+    # The generation plan for a table: [ordinal, compiled expression, column]
+    # in column order, compiled once per statement. A later action of the same
+    # ALTER TABLE may move the column, not the values the plan reads.
     def generation_plan(t, ordinals = nil)
       ordinals ||= t[:columns].each_index.select { |index| t[:columns][index][:generated] }
       # A virtual column is never computed or stored: its slot stays NULL (§3.1).
       ordinals = ordinals.reject { |index| t[:columns][index][:virtual] }
       return [] if ordinals.empty?
       scope = table_columns(t)
-      ordinals.map { |ordinal| [ordinal, compile_bound(t[:columns][ordinal][:generated], scope, t[:columns][ordinal][:generated_deps] || [])] }
+      ordinals.map { |ordinal| [ordinal, compile_bound(t[:columns][ordinal][:generated], scope, t[:columns][ordinal][:generated_deps] || []), t[:columns][ordinal].dup] }
     end
 
     def compute_generated(t, row, plan)
-      plan.each do |ordinal, expression|
-        row[ordinal] = assign_stored(t, evaluate(expression, row), t[:columns][ordinal].merge(nullable: true), expression)
+      plan.each do |ordinal, expression, column|
+        row[ordinal] = assign_stored(t, evaluate(expression, row), column.merge(nullable: true), expression)
       end
       row
     end
@@ -337,105 +357,82 @@ module JedNative
       end
     end
 
-    # ALTER TABLE forms that a generated column restricts (§4).
-    # A CASCADE drop of a referenced column also drops each generated column
-    # that references it (§4.4); the statement gains those drops.
-    def validate_generated_alter(table, stmt)
-      columns = table[:columns].map(&:dup)
-      actions = []
-      (stmt[:actions] || []).each do |action|
-        actions << action
-        case action[:kind]
-        when :add_column
-          column = action[:column]
-          if column[:generated]
-            column = column.merge(type: Types.normalize(column[:type]))
-            check_virtual_column_type(column[:name], column[:type]) if column[:virtual]
-            definition = { name: table[:name], columns: columns + [column], constraints: [] }
-            # The expression may read a column an earlier ADD COLUMN of the
-            # same statement added (§6.1).
-            validate_generation(definition, column)
-            inline = column[:references] ? [column[:references].merge(columns: [column[:name]])] : []
-            validate_generated_foreign_keys(columns + [column], [], inline)
-            validate_virtual_constraints(columns + [column], inline_constraints([column]))
-          end
-          columns << column
-        when :add_constraint
-          constraint = action[:constraint]
-          if constraint
-            validate_generated_foreign_keys(columns, [constraint], []) if constraint[:kind] == :foreign_key
-            validate_virtual_constraints(columns, [constraint])
-          end
-        when :set_default, :drop_default
-          column = columns.find { |candidate| candidate[:name] == action[:column] }
-          if column&.dig(:generated)
-            # DROP EXPRESSION is refused for a virtual column, so that drop suggests nothing.
-            change = action[:kind] == :set_default ? 'SET' : 'DROP'
-            hint = "Use ALTER TABLE ... ALTER COLUMN ... #{change} EXPRESSION instead." unless change == 'DROP' && column[:virtual]
-            raise Error.new('42601', "column \"#{column[:name]}\" of relation \"#{table[:name]}\" is a generated column", hint: hint)
-          end
-        when :drop_expression
-          column = columns.find { |candidate| candidate[:name] == action[:column] }
-          if column&.dig(:virtual)
-            raise Error.new('0A000', 'ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns',
-                            detail: virtual_column_detail(column, table))
-          end
-          if column&.dig(:generated)
-            column.delete(:generated)
-          end
-        when :set_expression
-          column = columns.find { |candidate| candidate[:name] == action[:column] }
-          raise Error.new('42703', "column \"#{action[:column]}\" of relation \"#{table[:name]}\" does not exist") unless column
-          unless column[:generated]
-            raise Error.new('55000', "column \"#{column[:name]}\" of relation \"#{table[:name]}\" is not a generated column")
-          end
-          if column[:virtual] && table[:constraints].any? { |constraint| constraint[:kind] == :check }
-            raise Error.new('0A000', 'ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints',
-                            detail: virtual_column_detail(column, table))
-          end
-          if !column[:virtual] && generated_column_referenced?(table, column[:name])
-            raise Error.new('0A000', 'SET EXPRESSION on a column a foreign key references is not supported yet')
-          end
-          updated = column.merge(generated: action[:expr])
-          definition = { name: table[:name], columns: columns.map { |candidate| candidate.equal?(column) ? updated : candidate }, constraints: [] }
-          validate_generation(definition, updated)
-          column[:generated] = action[:expr]
-        when :set_type
-          column = columns.find { |candidate| candidate[:name] == action[:column] }
-          if column&.dig(:generated)
-            if action[:using]
-              raise Error.new('42611', 'cannot specify USING when altering type of generated column',
-                              detail: "Column \"#{column[:name]}\" is a generated column.")
-            end
-            type = Types.normalize(action[:type])
-            check_virtual_column_type(column[:name], type) if column[:virtual]
-            definition = { name: table[:name], columns: columns, constraints: [] }
-            expression = compile_bound(column[:generated], table_columns(definition), column[:generated_deps] || [])
-            unless generation_assignable?(expression, type)
-              raise Error.new('42804', "generation expression for column \"#{column[:name]}\" cannot be cast automatically to type #{action[:type]}")
-            end
-            column[:type] = type
-            column[:type_mod] = action[:type_mod]
-          end
-          user = columns.find { |candidate| candidate[:generated] && generation_references(candidate).include?(action[:column]) }
-          if user
-            raise Error.new('0A000', 'cannot alter type of a column used by a generated column',
-                            detail: "Column \"#{action[:column]}\" is used by generated column \"#{user[:name]}\".")
-          end
-        when :drop_column
-          users = columns.select { |candidate| candidate[:generated] && candidate[:name] != action[:column] && generation_references(candidate).include?(action[:column]) }
-          if !users.empty? && !action[:cascade]
-            raise Error.new('2BP01', "cannot drop column #{action[:column]} of table #{table[:name]} because other objects depend on it")
-          end
-          columns.reject! { |candidate| candidate[:name] == action[:column] }
-          users.each do |user|
-            actions << { kind: :drop_column, column: user[:name], if_exists: true, cascade: true }
-            columns.reject! { |candidate| candidate[:name] == user[:name] }
-          end
+    # What generated columns forbid of one ALTER TABLE action (§4), whose earlier actions have reached
+    # `table`.
+    def validate_generated_action(table, action)
+      columns = table[:columns]
+      column = columns.find { |candidate| candidate[:name] == action[:column] }
+      case action[:kind]
+      when :add_column
+        added = action[:column]
+        return unless added[:generated] && columns.none? { |candidate| candidate[:name] == added[:name] }
+        added = added.merge(type: Types.normalize(added[:type]))
+        check_virtual_column_type(added[:name], added[:type]) if added[:virtual]
+        # The expression may read a column an earlier ADD COLUMN of the
+        # same statement added (§6.1).
+        validate_generation({ name: table[:name], columns: columns + [added], constraints: [] }, added)
+        inline = added[:references] ? [added[:references].merge(columns: [added[:name]])] : []
+        validate_generated_foreign_keys(columns + [added], [], inline)
+        validate_virtual_constraints(columns + [added], inline_constraints([added]))
+      when :add_constraint
+        constraint = action[:constraint]
+        validate_generated_foreign_keys(columns, [constraint], []) if constraint[:kind] == :foreign_key
+        validate_virtual_constraints(columns, [constraint])
+      when :set_default, :drop_default
+        if column&.dig(:generated)
+          # DROP EXPRESSION is refused for a virtual column, so that drop suggests nothing.
+          change = action[:kind] == :set_default ? 'SET' : 'DROP'
+          hint = "Use ALTER TABLE ... ALTER COLUMN ... #{change} EXPRESSION instead." unless change == 'DROP' && column[:virtual]
+          raise Error.new('42601', "column \"#{column[:name]}\" of relation \"#{table[:name]}\" is a generated column", hint: hint)
         end
+      when :drop_expression
+        if column&.dig(:virtual)
+          raise Error.new('0A000', 'ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns',
+                          detail: virtual_column_detail(column, table))
+        end
+      when :set_expression
+        validate_set_expression(table, column, action)
+      when :set_type
+        validate_generated_retype(table, column, action) if column&.dig(:generated)
+        user = columns.find { |candidate| candidate[:generated] && generation_references(candidate).include?(action[:column]) }
+        if user
+          raise Error.new('0A000', 'cannot alter type of a column used by a generated column',
+                          detail: "Column \"#{action[:column]}\" is used by generated column \"#{user[:name]}\".")
+        end
+      when :drop_column
+        users = columns.select { |candidate| candidate[:generated] && candidate[:name] != action[:column] && generation_references(candidate).include?(action[:column]) }
+        return if users.empty?
+        raise Error.new('2BP01', "cannot drop column #{action[:column]} of table #{table[:name]} because other objects depend on it")
       end
-      return stmt if actions.length == (stmt[:actions] || []).length
-      stmt.merge(actions: actions)
+    end
+
+    def validate_set_expression(table, column, action)
+      raise Error.new('42703', "column \"#{action[:column]}\" of relation \"#{table[:name]}\" does not exist") unless column
+      unless column[:generated]
+        raise Error.new('55000', "column \"#{column[:name]}\" of relation \"#{table[:name]}\" is not a generated column")
+      end
+      if column[:virtual] && table[:constraints].any? { |constraint| constraint[:kind] == :check }
+        raise Error.new('0A000', 'ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints',
+                        detail: virtual_column_detail(column, table))
+      end
+      updated = column.merge(generated: action[:expr])
+      columns = table[:columns].map { |candidate| candidate.equal?(column) ? updated : candidate }
+      validate_generation({ name: table[:name], columns: columns, constraints: [] }, updated)
+      if !column[:virtual] && generated_column_referenced?(table, column[:name])
+        raise Error.new('0A000', 'SET EXPRESSION on a column a foreign key references is not supported yet')
+      end
+    end
+
+    def validate_generated_retype(table, column, action)
+      if action[:using]
+        raise Error.new('42611', 'cannot specify USING when altering type of generated column',
+                        detail: "Column \"#{column[:name]}\" is a generated column.")
+      end
+      type = Types.normalize(action[:type])
+      check_virtual_column_type(column[:name], type) if column[:virtual]
+      expression = compile_bound(column[:generated], table_columns(table), column[:generated_deps] || [])
+      return if generation_assignable?(expression, type)
+      raise Error.new('42804', "generation expression for column \"#{column[:name]}\" cannot be cast automatically to type #{action[:type]}")
     end
 
     # Whether a foreign key of any table references this table's column.

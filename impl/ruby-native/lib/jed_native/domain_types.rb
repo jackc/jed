@@ -430,7 +430,7 @@ module JedNative
       end
       expression = compile(node, [])
       unless %w[unknown null].include?(expression.type) || context_assignable?(expression, domain[:type])
-        position = expression_location(node, []) if expression_default?({ type: domain[:type] })
+        position = expression_location(node, []) if expression_default_type?(domain[:type])
         raise Error.new('42804', "column is of type #{domain[:type]} but default expression is of type #{expression.type}",
                         hint: ErrorDetails::ASSIGNMENT_HINT, position: position)
       end

@@ -26,6 +26,8 @@ module JedNative
         apply_rename(stmt, original, t)
       else
         (stmt[:actions] || []).each do |action|
+          validate_generated_action(t, action)
+          release_view_dependents(t, action)
           case action[:kind]
           when :add_column
             column = action[:column].dup
@@ -56,13 +58,15 @@ module JedNative
               # Each existing row's value is the expression over that row
               # (generated-columns.md §6.1).
               generation = compile(column[:generated], table_columns(t))
-              steps << ->(row) { row << assign_stored(t, evaluate(generation, row), column, generation) }
+              added = column.dup
+              steps << ->(row) { row << assign_stored(t, evaluate(generation, row), added, generation) }
             else
               record_default(column, column[:default]) if column[:default] && !identity && !serial
               default_node = column_default_node(column)
               # The DEFAULT folds at plan time like an INSERT's (planner.md §3.7).
               expression = default_node && fold_constants(compile(default_node, []))
-              steps << ->(row) { row << assign_stored(t, expression && evaluate(expression, []), column, expression) }
+              added = column.dup
+              steps << ->(row) { row << assign_stored(t, expression && evaluate(expression, []), added, expression) }
             end
             t[:columns] << column
             if column[:primary_key]
@@ -174,6 +178,7 @@ module JedNative
               raise Error.new('42P16', 'primary key cannot be nullable') if t[:constraints].any? { |c| c[:kind] == :primary_key && c[:columns].include?(column[:name]) }
               column[:nullable] = true
             when :set_type
+              refuse_attached_columns([{ name: column[:name], **action.slice(:type, :domain, :collation) }]) if t[:database]
               revalidate = :all unless column[:virtual]
               revalidate ||= :checks
               retyped |= [column[:name]]
@@ -192,18 +197,19 @@ module JedNative
               if %w[json jsonpath].include?(column[:type]) && t[:constraints].any? { |constraint| %i[primary_key unique].include?(constraint[:kind]) && constraint[:columns].include?(column[:name]) }
                 raise Error.new('0A000', 'type is not keyable')
               end
-              validate_schema_foreign_types(t)
               retype_identity_sequence([t[:name], index], column, old_type) if column[:identity]
               retype_column_default(column, declared, action)
               # The slot of a virtual column stays NULL; reads evaluate under the new type (§6.4).
               unless column[:virtual]
                 convert, checked = column_conversion(column, declared, action, source_columns)
+                # A later action may change the column again.
+                converted = column.dup
                 steps << lambda do |row|
                   value = evaluate(convert, row)
                   charge_checked if checked
-                  value = deferring_domain_checks { store_retyped(t, value, column, convert) }
+                  value = deferring_domain_checks { store_retyped(t, value, converted, convert) }
                   charge_checked if action[:domain]
-                  domains = column[:domain] || ([:composite, column[:type]] if composite_type_has_domains?(column[:type]))
+                  domains = converted[:domain] || ([:composite, converted[:type]] if composite_type_has_domains?(converted[:type]))
                   domain_check(value, domains) if domains
                   row[index] = value
                 end
@@ -214,6 +220,11 @@ module JedNative
         end
       end
       number_unkeyed_rows(original, t) if primary_ordinals(t).empty? && !primary_ordinals(original).empty?
+      unless retyped.empty?
+        validate_view_column_types(original, retyped)
+        validate_schema_foreign_types(t)
+        validate_retyped_indexes(original, t)
+      end
       rebind_retyped_expressions(original, t, retyped) if revalidate
       validate_definition(t)
       t[:rows] = rewrite_rows(original, t, steps, rekey: rewrite == :keys) if rewrite
@@ -390,9 +401,9 @@ module JedNative
     def reject_constraint_name(original, table, constraint)
       name = constraint[:name]
       named = ->(definition) { definition[:constraints].any? { |item| item[:kind] != :primary_key && item[:name] == name } }
-      if %i[unique exclude].include?(constraint[:kind]) && relation_exists?(name)
-        removed = named.call(original) && !named.call(table)
-        raise Error.new('42P07', "relation already exists: #{name}") unless removed
+      if %i[unique exclude].include?(constraint[:kind])
+        keyed = ->(definition) { definition[:constraints].any? { |item| %i[unique exclude].include?(item[:kind]) && item[:name] == name } }
+        raise Error.new('42P07', "relation already exists: #{name}") if keyed.call(table) || relation_exists?(name) && !keyed.call(original)
       end
       raise Error.new('42710', "constraint \"#{name}\" for relation \"#{table[:name]}\" already exists") if named.call(table)
     end

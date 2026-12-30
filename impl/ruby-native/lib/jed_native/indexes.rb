@@ -138,7 +138,7 @@ module JedNative
         rows = stored[:rows] if imported
         stored = stored.merge(rows: rows, native_primary_metadata: metadata, native_primary_entries: entries, native_primary_codec: codec, native_primary_tree: tree,
                               native_primary_ordinal: integer, native_primary_index: integer && ResidentTables::IntegerLookup.new(rows, integer))
-        stored[:native_row_keys] = ordinals.empty? ? entries.to_h { |key, row| [row, key] }.compare_by_identity : nil
+        stored[:native_row_keys] = ordinals.empty? ? entries.each_with_object({}.compare_by_identity) { |(key, row), keys| keys[row] = key } : nil
         stored[:rowids] = PageSequence.new(rows.length, ordinals.empty? ? ->(index) { codec.decode_int(8, entries[index][0]) } : ->(index) { index })
         stored[:native_page_signature] = resident_signatures(stored, page_size)[:native_page_signature]
         @tables[name] = stored

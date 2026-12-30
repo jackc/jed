@@ -3,12 +3,19 @@
 module JedNative
   # What a column's DEFAULT is recorded as (constraints.md §2). A literal over a
   # scalar column is a constant, converted when it is declared. The default of a
-  # composite, array, range or domain column is always an expression, evaluated
+  # composite, array, range, enum or domain column is always an expression, evaluated
   # for each row that uses it.
   module ColumnDefaults
     def expression_default?(column)
-      type = column[:type]
-      !column[:domain].nil? || type.end_with?('[]') || Types::RANGES.key?(type) || @types.key?(type)
+      !column[:domain].nil? || expression_default_type?(column[:type])
+    end
+
+    def expression_default_type?(type)
+      container_default_type?(type) || !enum_type(type).nil?
+    end
+
+    def container_default_type?(type)
+      type.end_with?('[]') || Types::RANGES.key?(type) || @types.key?(type)
     end
 
     def literal_default?(node)
@@ -32,7 +39,7 @@ module JedNative
         begin
           assign(expression.value, checked, expression)
         rescue Error => error
-          raise expression_default?(column) && !column[:domain] ? place_value_error(error, node) : error
+          raise expression_default_type?(column[:type]) ? place_value_error(error, node) : error
         end
       end
       column[:default] = node
@@ -44,7 +51,7 @@ module JedNative
       node = old[:default]
       return unless node
       length = character_length?(column)
-      type, modifier = length ? [column[:type], nil] : [action[:type], action[:type_mod]]
+      type, modifier = length ? [column[:type], nil] : [column[:domain] || action[:type], (action[:type_mod] unless column[:domain])]
       text = length ? unbounded_type_text(column[:type], (action[:type_text] unless column[:domain])) : action[:type_text] || SQLRender.type_name(type, modifier)
       if literal_default?(node) && !expression_default?(old)
         expression = compile(node, [])
@@ -57,7 +64,7 @@ module JedNative
         column[:default][:deferred] = true if checked
         return
       end
-      if node[:kind] == :literal && expression_default?(old) && !old[:domain] && old[:type] != column[:type]
+      if node[:kind] == :literal && container_default_type?(old[:type]) && !old[:domain] && old[:type] != column[:type]
         node = default_cast(node, old[:type], nil, SQLRender.type_name(old[:type], nil))
       end
       cast = default_cast(node, type, modifier, text)

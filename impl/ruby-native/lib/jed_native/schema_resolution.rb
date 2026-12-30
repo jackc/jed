@@ -139,7 +139,7 @@ module JedNative
       end
       return if context_assignable?(expression, target) || %w[unknown null].include?(expression.type)
       # A constant of a scalar column is checked as it is stored, where no text is at hand.
-      position = expression_location(node, []) if expression_default?(column.merge(type: target)) && !@domains.key?(target)
+      position = expression_location(node, []) if expression_default_type?(domain_erase(target)&.first || target)
       raise Error.new('42804', 'DEFAULT has incompatible type', hint: ErrorDetails::ASSIGNMENT_HINT, position: position, placed: true)
     end
 
@@ -266,40 +266,26 @@ module JedNative
       if statement[:action] == :rename_constraint && constraint && %i[unique exclude].include?(constraint[:kind]) && statement[:new_name].start_with?('jed_')
         raise Error.new('42939', 'reserved constraint name')
       end
-      if table && (statement[:actions] || []).any? { |action| action[:kind] == :set_type }
-        columns = table[:columns].map(&:dup)
-        statement[:actions].each do |action|
-          if action[:kind] == :add_column
-            columns << action[:column].merge(type: Types.normalize(Sequences::SERIAL_TYPES[action[:column][:type]] || action[:column][:type]))
-            next
-          elsif action[:kind] == :drop_column
-            columns.reject! { |column| column[:name] == action[:column] }
-            next
-          end
-          next unless action[:kind] == :set_type
-          refuse_attached_columns([{ name: action[:column], **action.slice(:type, :domain, :collation) }]) if table[:database]
-          column = columns.find { |candidate| candidate[:name] == action[:column] }
-          raise Error.new('42703', 'column does not exist') unless column
-          validate_type(Types.normalize(action[:type]), action[:type_mod])
-          compile(action[:using], table_columns(table)) if action[:using]
-          column[:type] = Types.normalize(action[:type])
-        end
-        table[:indexes].each do |index|
-          (index[:elements] || []).each do |element|
-            node = element[:expr]
-            type = compile(node, table_columns(table.merge(columns: columns))).type
-            if %w[gin gist].include?(index[:method])
-              if node[:kind] != :column && type != compile_bound(node, table_columns(table), index[:host_deps]).type
-                raise Error.new('0A000', 'cannot change the result type of an index expression')
-              end
-              auxiliary_type_gate(index[:method], type)
-            else
-              index_key_gate(node, type)
+      super
+    end
+
+    # An index that a column's new type reaches passes the gate of CREATE INDEX again (alter.md §3.3).
+    def validate_retyped_indexes(original, table)
+      scope = table_columns(table)
+      table[:indexes].each do |index|
+        (index[:elements] || []).each do |element|
+          node = element[:expr]
+          type = compile(node, scope).type
+          if %w[gin gist].include?(index[:method])
+            if node[:kind] != :column && type != compile_bound(node, table_columns(original), index[:host_deps]).type
+              raise Error.new('0A000', 'cannot change the result type of an index expression')
             end
+            auxiliary_type_gate(index[:method], type)
+          else
+            index_key_gate(node, type)
           end
         end
       end
-      super
     end
   end
   Engine.prepend(SchemaResolution)
