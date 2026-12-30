@@ -312,6 +312,17 @@ module NativeCompiledExpressionTests
     assert(JedNative::CompiledExpression.prepare_many([leaf], types: {}).nil?, 'trivial argument vector created a program')
   end
 
+  # The null tests of a record ask about its fields, which the generated null check cannot see.
+  def record_null_tests
+    { 'pair' => { 'pair' => [{ name: 'x', type: 'i32' }] }, 'record' => {}, 'i32' => {} }.each do |type, types|
+      ['is null', 'is not null'].each do |operator|
+        column = JedNative::Expression.new(kind: :column, type: type, value: 0)
+        test = JedNative::Expression.new(kind: :unary, type: 'boolean', value: operator, args: [column])
+        assert(build(test, types).nil? == (type != 'i32'), "#{type} #{operator} compiled to a plain null check")
+      end
+    end
+  end
+
   def run
     integer_kernels
     boolean_control_flow
@@ -321,6 +332,7 @@ module NativeCompiledExpressionTests
     bounded_fallback
     retained_objects
     prepared_programs
+    record_null_tests
     puts 'ruby-native compiled expressions: interpreter parity, cost prefixes, NULL control flow, delayed faults, trusted source, bounds and code lifetime passed'
   end
 end

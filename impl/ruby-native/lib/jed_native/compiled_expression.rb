@@ -387,7 +387,8 @@ module JedNative
       end
       charge_checked
       if argument.kind == :column && ['is null', 'is not null'].include?(operator)
-        raise Unsupported if @node_count >= MAX_NODES
+        # The null tests of a record read its fields.
+        raise Unsupported if @node_count >= MAX_NODES || argument.type == 'record' || @types[argument.type]
         @node_count += 1
         line("#{output} = row.is_a?(::JedNative::LoadedOnDemand) ? row.null_at?(#{argument.value}) : row[#{argument.value}].nil?")
         line("#{output} = !#{output}") if operator == 'is not null'
