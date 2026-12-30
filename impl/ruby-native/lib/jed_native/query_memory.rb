@@ -44,6 +44,9 @@ module JedNative
       @peak = bytes if bytes > @peak
       bytes <= @limit
     end
+
+    # The bytes reserved beside the pending writes.
+    def held = @used - @pending
   end
 
   module QueryMemory
@@ -234,6 +237,14 @@ module JedNative
       names = statement[:names] || [statement[:name]]
       result = super
       query_memory_forget_tables(names)
+      result
+    end
+
+    # EXPLAIN ANALYZE counts the statement's rows and drops them (memory.md §5.3).
+    def drained_result
+      before = @query_memory&.held
+      result = yield
+      @query_memory&.release(@query_memory.held - before)
       result
     end
 

@@ -25,10 +25,14 @@ module JedNative
     # A statement the query API would read through a cursor: its root SELECT
     # keeps the cursor's projection schedule under every API (root_output?).
     def run(statement, params = [])
+      read_result(statement) { super(statement, params) }
+    end
+
+    def read_result(statement)
       previous = @native_root_read
       @native_root_read = statement.is_a?(Hash) && CURSOR_KINDS.include?(statement[:kind]) &&
                           !Session.statement_writes?(statement)
-      super
+      yield
     ensure
       @native_root_read = previous
     end
