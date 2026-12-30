@@ -83,6 +83,11 @@ module JedNative
       @ctes, @outer, @native_nested_with = saved_ctes, saved_outer, saved_nested
     end
 
+    # The rows of a write's own query, whose WITH is a nested one (cte.md §7).
+    def select_source(query)
+      planning_scope(nested: (query[:with] || []).map { |item| item[:name] }) { nested_execution { select(query) } }
+    end
+
     # A write marks its WHERE's uncorrelated subqueries before it chooses the
     # access path of its target, so one is a constant operand there.
     def planning_target

@@ -15,7 +15,7 @@ module JedNative
                  (stmt[:rows] || []).any? { |row| row[position]&.dig(:kind) == :default }
         (node = column_default_node(column)) && needed ? fold_constants(compile(node, [])) : nil
       end
-      source = stmt[:query] && nested_execution { select(stmt[:query]) }
+      source = stmt[:query] && select_source(stmt[:query])
       inputs = source ? source.rows : stmt[:rows]
       # Resolve every VALUES slot first so its uncorrelated subqueries fold in
       # row-major order. Materialize all rows before RETURNING and conflict

@@ -251,7 +251,7 @@ module JedNative
         end
       when :subquery, :derived, :join_group
         query = source[:query] || join_group_query(source)
-        query = query.merge(native_relation: true) if query[:kind] == :values && %i[order_by limit offset].all? { |clause| [nil, []].include?(query[clause]) }
+        query = query.merge(native_relation: true) if query[:kind] == :values && %i[with order_by limit offset].all? { |clause| [nil, []].include?(query[clause]) }
         body = plan_lateral_body(query, source, scope) if !first && !right_side && lateral_item?(source)
         relation = Relation.new(**base, kind: :derived, name: source[:alias], lateral: !body.nil?,
                                         **(body || plan_body(query, ctes: @engine.planning_ctes, outer: @engine.planning_outer)))

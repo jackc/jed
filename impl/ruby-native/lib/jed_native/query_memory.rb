@@ -96,7 +96,7 @@ module JedNative
     def collected_source(query)
       previous = @query_memory_materialize
       @query_memory_materialize = true if @query_memory
-      nested_execution { select(query) }
+      select_source(query)
     ensure
       @query_memory_materialize = previous
     end
