@@ -321,7 +321,7 @@ module JedNative
       case shape.kind
       when :initplan
         return nil unless %i[in quantified].include?(shape.value) && shape.lhs && same?(key, shape.lhs)
-        return nil if expression.extra[:row_value] || !point_types?(type, expression.extra[:field_types]&.first)
+        return nil if expression.extra[:row_value] || !member_types?(type, expression.extra[:field_types]&.first)
 
         usable = shape.value == :in ? !shape.negated && collation == '' : shape.op == '=' && !shape.all && comparison_collation(expression) == collation
         usable ? expression : nil
@@ -331,6 +331,11 @@ module JedNative
 
         point_array_source?(shape.rhs, type) ? shape.rhs : nil
       end
+    end
+
+    # A subquery's integer or decimal value meets a float key as an f64 (float.md §6).
+    def member_types?(type, element)
+      point_types?(type, element) || PlanFacts::FLOAT_TYPES.include?(type) && (integer_type?(element) || element == 'decimal')
     end
 
     def point_types?(type, element)

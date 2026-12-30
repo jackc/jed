@@ -28,9 +28,9 @@ module JedNative
       return plan_insert(statement, table, name) if statement[:kind] == :insert
 
       scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name])
+      assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
       filter = statement[:where] && compile_filter(statement[:where], scope)
       read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
-      assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
       QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
                                   detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
     end
@@ -68,7 +68,9 @@ module JedNative
         same_items?(args, node.args) ? node : node.dup.tap { |copy| copy.args = args }
       when :initplan
         rows = @engine.source_rows(node) or return node
-        type = node.extra[:element_type] == 'unknown' ? 'text' : node.extra[:element_type]
+        operand, type = node.args.first.type, node.extra[:element_type]
+        type = 'text' if type == 'unknown'
+        type = 'f64' if member_types?(operand, type) && !point_types?(operand, type)
         values = literal("#{type}[]", ArrayValue.new(rows.map(&:first), element_type: type))
         copy = Expression.new(kind: :quantified, type: 'boolean', args: [node.args.first, values], extra: { op: '=', quantifier: 'any' })
         copy.instance_variable_set(:@native_collation, node.instance_variable_get(:@native_collation))

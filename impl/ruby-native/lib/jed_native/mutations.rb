@@ -223,7 +223,8 @@ module JedNative
       return unless @subquery_hoists && expression.kind == :query_membership && key_bound_source?(expression)
       body = expression.extra[:native_subplan]
       scope = body ? plan_scope(body) : subquery_cte_scope(expression.value)
-      @subquery_hoists[expression.value]&.[](scope)&.rows
+      rows = @subquery_hoists[expression.value]&.[](scope)&.rows
+      rows && operand_members(expression, rows)
     end
 
     def delete(stmt)

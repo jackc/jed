@@ -97,12 +97,13 @@ module JedNative
     end
 
     # memory.md §5.4 "Folded membership lists": the same base scalar type, or
-    # both in the integer and decimal family without both being decimal.
+    # both in the integer and decimal family without both being decimal. An
+    # integer or decimal value meets a float operand as an f64 (float.md §6).
     def point_source_types?(left, right)
       left, right = Types.normalize(left.to_s), Types.normalize(right.to_s)
       scalar = ->(type) { !%w[null unknown record].include?(type) && !type.end_with?('[]') && !Types::RANGES.key?(type) && !@types.key?(type) }
       return false unless scalar.call(left) && scalar.call(right)
-      return true if left == right || [left, right].sort == %w[f32 f64]
+      return true if left == right || [left, right].sort == %w[f32 f64] || %w[f32 f64].include?(left) && float_crossing?(left, right)
       exact = ->(type) { Types::INTEGER_BITS.key?(type) || type == 'decimal' }
       exact.call(left) && exact.call(right) && !(left == 'decimal' && right == 'decimal')
     end

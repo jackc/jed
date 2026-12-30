@@ -144,6 +144,11 @@ module JedNative
       members[key] ||= float_members(rows, types, others)
     end
 
+    # The values of a one-column source as its operand compares with them.
+    def operand_members(expression, rows)
+      hoisted_members(rows, expression.extra[:field_types], [expression.args.first.type])
+    end
+
     # The implicit cast the subquery's values take to meet the operand, nil
     # when they need none (host-types.md §5.2).
     def membership_cast(_fields, _columns, _row_value) = nil
@@ -211,7 +216,7 @@ module JedNative
         if expression.kind == :binary && (expression.value == 'and' || expression.value == 'or')
           pending.concat(expression.args.reverse)
         elsif expression.kind == :query_membership && expression.extra[:rows].nil? && key_bound_source?(expression)
-          rows = hoisted_query(expression.value, expression.extra[:native_subplan]).rows
+          rows = operand_members(expression, hoisted_query(expression.value, expression.extra[:native_subplan]).rows)
           # A plan outlives the run whose rows these are.
           expression.extra = expression.extra.merge(rows: rows, native_unfolded: false) unless expression.extra[:native_subplan]
         end

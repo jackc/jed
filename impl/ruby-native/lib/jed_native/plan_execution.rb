@@ -392,7 +392,8 @@ module JedNative
       return data[:rows] if data[:rows]
       body = data[:native_subplan]
       return unless body && @plan_run && !data[:correlated]
-      @subquery_hoists[expression.value]&.[](plan_scope(body))&.rows
+      rows = @subquery_hoists[expression.value]&.[](plan_scope(body))&.rows
+      rows && operand_members(expression, rows)
     end
 
     # Key-bound sources run before the block reads a row, those of the ON clauses first (cost.md §3).
