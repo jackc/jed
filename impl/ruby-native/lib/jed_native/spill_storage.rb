@@ -181,7 +181,7 @@ module JedNative
       data = @file.read(length)
       raise Error.new('58030', 'truncated scratch value') unless data && data.bytesize == length
       key, value = @objects.load(data)
-      [previous.zero? ? nil : previous - 1, following.zero? ? nil : following - 1, room, key, value]
+      [previous.zero? ? nil : previous - 1, following.zero? ? nil : following - 1, room, OrderUnits.shared_nan(key), value]
     rescue SystemCallError, IOError => error
       raise Error.new('58030', error.message)
     end

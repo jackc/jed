@@ -74,6 +74,7 @@ module JedNative
       value.is_a?(Float) ? Float::NAN : value.dup.map! { |item| shared_nan(item) }
     end
 
+    extend self
   end
   Engine.include(OrderUnits)
 end

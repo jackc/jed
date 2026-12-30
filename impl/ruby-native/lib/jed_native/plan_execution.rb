@@ -424,8 +424,13 @@ module JedNative
       return cached if cached
       [plan.filter, plan.residual_filter, plan.having, *plan.relations.each_index.map { |index| plan.relation_filter(index) },
        *plan.joins.flat_map.with_index { |join, index| [join.on, plan.join_on(index)] }].each { |filter| mark_filter_conjunction(filter) }
+      mark_nested_checkpoints(plan.projections)
+      mark_nested_checkpoints(plan.order_expressions)
+      mark_nested_checkpoints(plan.group_expressions)
+      [plan.residual_filter, plan.having, *plan.joins.each_index.map { |index| plan.join_on(index) }].compact.each { |filter| mark_nested_checkpoint(filter, false) }
       filters = plan.relations.each_with_index.map do |relation, index|
         filter = plan.relation_filter(index)
+        mark_nested_checkpoint(filter, false) if filter
         filter && !relation.offset.zero? ? relation_expression(filter, relation.offset) : filter
       end
       map_grouped_subqueries(plan)

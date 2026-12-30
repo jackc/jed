@@ -46,7 +46,7 @@ module JedNative
 
     # Appends the row the block makes of each group, in creation order.
     def finish(output)
-      @keys.each { |key| output << yield(key, @states.get(key).last) }
+      @keys.each { |key| output << yield(key, @states.get(@engine.grouping_key(key)).last) }
     end
 
     def results(state) = @aggregates.map { |aggregate| aggregate.finish(state) }
@@ -372,7 +372,7 @@ module JedNative
         count += 1
         comparison = @engine.compare_order_keys(keys, direct, orders)
         if comparison.zero? then equal += 1
-        elsif comparison.negative? && (distinct.nil? || distinct.insert(keys)) then before += 1
+        elsif comparison.negative? && (distinct.nil? || distinct.insert(@engine.grouping_key(keys))) then before += 1
         end
       end
       case @call.value

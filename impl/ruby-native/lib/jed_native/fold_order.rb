@@ -33,6 +33,12 @@ module JedNative
       true
     end
 
+    # Whether an aggregate can fail on a value it takes.
+    def refuses_values?(aggregate)
+      return true if aggregate.extra[:host_aggregate]
+      aggregate.value == 'array_agg' ? aggregate.args.first.type.end_with?('[]') : aggregate.value.include?('_object_agg')
+    end
+
     # The expressions a fold evaluates per row.
     def fold_inputs(aggregates)
       aggregates.flat_map do |aggregate|
@@ -57,7 +63,7 @@ module JedNative
     def fold_groups(rows, keys, aggregates, whole:, owners:)
       inputs = fold_inputs(aggregates)
       # Groups hold what their aggregates retain at the same time.
-      ordered = !inputs.all? { |input| trap_free?(input) } ||
+      ordered = !inputs.all? { |input| trap_free?(input) } || aggregates.any? { |aggregate| refuses_values?(aggregate) } ||
                 @query_memory && aggregates.any? { |aggregate| holds_inputs?(aggregate) }
       return [collect_groups(rows, keys, whole: whole, owners: owners), nil] unless ordered
       if cost_limited? || @query_memory || inputs.any? { |input| volatile_expression?(input) }

@@ -364,6 +364,7 @@ require_relative 'jed_native/sessions'
 # independent subqueries, whose rows belong to the enclosing query.
 require_relative 'jed_native/plan_profile'
 require_relative 'jed_native/execution_paths'
+require_relative 'jed_native/nested_checkpoints'
 require_relative 'jed_native/plan_execution'
 require_relative 'jed_native/cursors'
 require_relative 'jed_native/page_service_database'

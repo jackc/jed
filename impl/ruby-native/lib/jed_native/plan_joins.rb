@@ -133,7 +133,7 @@ module JedNative
     # mode makes it cost; while selecting a plan only its rows matter.
     def estimate_common_scan(table)
       body = @common_estimates && @common_estimates[table]
-      return PlanEstimate.new(table.rows ||= estimate_query(table.plan).root.rows) unless body
+      return PlanEstimate.new(table.rows ||= estimate_common_table(table).root.rows) unless body
       return body.root.dup unless table.mode == :materialize
 
       PlanEstimate.new(body.root.rows).add_unit(PlanUnits::CTE_SCAN_ROW, body.root.rows)

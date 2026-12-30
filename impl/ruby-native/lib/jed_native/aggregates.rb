@@ -376,12 +376,15 @@ module JedNative
 
     def compile_ordered_aggregate(node, columns)
       name = node[:name]
+      raise Error.new('42803', 'aggregate function calls cannot contain window function calls') unless window_nodes(node[:args]).empty?
       args = (node[:args] || []).map { |arg| compile(arg, columns) }
-      node[:within_group].each { |order| refuse_aggregate(order[:expr], columns, 'ordered-set ordering key cannot contain aggregates') }
+      keys = node[:within_group].map { |order| order[:expr] }
+      refuse_aggregate(keys, columns, 'ordered-set ordering key cannot contain aggregates')
+      refuse_window(keys, columns, 'ordered-set ordering key cannot contain window functions')
       orders = node[:within_group].map { |order| [compile(order[:expr], columns), order] }
       if HYPOTHETICAL.include?(name)
         raise Error.new('42883', 'hypothetical row and ordering keys must have equal widths') unless args.length == orders.length
-        args.zip(orders).each do |arg, (key, _)|
+        args = args.zip(node[:args], orders).map do |arg, written, (key, _)|
           # A bare string literal takes an adopting key's type (host-types.md §5.3 step 1).
           if arg.kind == :literal && arg.extra.is_a?(Hash) && arg.extra[:untyped] && arg.value.is_a?(String) && literal_adopting?(key.type)
             arg.value = cast_value(arg.value, key.type, source_type: 'text')
@@ -389,12 +392,17 @@ module JedNative
           end
           # Each pair is also a common-type site: a bare literal reads as the key's type.
           adapt_site_literals([arg, key])
-          common_type(arg.type, key.type)
+          if numeric_literal_node?(written) && %w[f32 f64].include?(key.type)
+            arg = fold_constants(compile({ kind: :cast, expr: written, type: key.type }, columns))
+          end
+          raise Error.new('42883', "function #{name} does not exist") unless hypothetical_pair?(arg.type, key.type)
+          arg
         end
         type = %w[rank dense_rank].include?(name) ? 'i64' : 'f64'
       else
         raise Error.new('42883', 'ordered-set aggregate requires one ordering key') unless orders.length == 1
         raise Error.new('42883', 'incorrect ordered-set direct argument count') unless args.length == (name == 'mode' ? 0 : 1)
+        refuse_aggregate(node[:args], columns, 'aggregate function calls cannot be nested')
         # The fraction is a number or an array of them; an untyped NULL is one too (aggregates.md §17).
         fraction = args.first&.type.to_s.delete_suffix('[]')
         unless args.empty? || NUMERIC.include?(fraction) || %w[unknown null].include?(args.first.type)
@@ -412,6 +420,14 @@ module JedNative
       end
       Expression.new(kind: :call, type: type, value: name, args: args,
                      extra: node.merge(aggregate_cache_id: node.object_id, aggregate_order: orders, filter_expr: compile_boolean_value(node[:filter], columns)))
+    end
+
+    # A hypothetical row's value is compared with keys of its own family (aggregates.md §19).
+    def hypothetical_pair?(argument, key)
+      return true if %w[unknown null].include?(argument)
+      argument, key = [argument, key].map { |type| Types.base(type) }
+      return false if [argument, key].any? { |type| type == 'record' || type.end_with?('[]') || Types::RANGES.key?(type) || @enums.key?(type) || composite_type?(type) }
+      argument == key || [argument, key].all? { |type| Types::INTEGER_BITS.key?(type) } || [argument, key].all? { |type| %w[f32 f64].include?(type) }
     end
 
     def aggregate(expression, group)
@@ -611,7 +627,7 @@ module JedNative
         end
         return case name
                when 'rank' then before.length + 1
-               when 'dense_rank' then before.uniq.length + 1
+               when 'dense_rank' then before.uniq { |row| grouping_key(row) }.length + 1
                when 'percent_rank' then rows.empty? ? 0.0 : before.length.to_f / rows.length
                when 'cume_dist' then (before.length + equal + 1).to_f / (rows.length + 1)
                end
@@ -620,8 +636,8 @@ module JedNative
       if name == 'mode'
         return nil if values.empty?
         counts = {}
-        values.each { |value| counts[value] = (counts[value] || 0) + 1 }
-        return counts.max_by { |_, count| count }.first
+        values.each { |value| (counts[grouping_key([value])] ||= [value, 0])[1] += 1 }
+        return counts.each_value.max_by(&:last).first
       end
       fraction = direct.first
       if fraction.is_a?(Array)

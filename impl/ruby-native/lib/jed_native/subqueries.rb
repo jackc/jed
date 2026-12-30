@@ -45,9 +45,11 @@ module JedNative
     def evaluate(expression, row, group = nil)
       case expression.kind
       when :initplan
+        guard
         value = initplan_value(expression)
         # A folded composite is a ROW of its fields' constants, nested ones too.
         charge_checked(composite_nodes(value)) if value.is_a?(CompositeValue) || expression.extra[:row_value] && value
+        nested_checkpoint(expression, value)
         value
       when :query_value
         charge
@@ -58,7 +60,9 @@ module JedNative
         end
         relation = correlated(expression.extra[:scope], row) { nested_execution { correlated_query(expression) } }
         begin
-          query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
+          value = query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
+          nested_checkpoint(expression, value)
+          value
         ensure
           query_memory_release(relation) if @query_memory
         end
@@ -91,15 +95,17 @@ module JedNative
         if data[:correlated]
           charge
           query_relation = correlated(data[:scope], row) { nested_execution { correlated_query(expression) } }
+          guard
           left = evaluate(operand, row, group)
           choices = float_members(query_relation.rows, data[:field_types], types)
           choices = cast_members(choices, data[:member_cast]) if data[:member_cast]
         else
           # An uncorrelated source runs on first use, before the node is paid for.
+          guard
           choices = data[:rows] || hoisted_query(expression.value, data[:native_subplan]).rows
           choices = hoisted_members(choices, data[:field_types], types)
           choices = ((@cast_members ||= {}.compare_by_identity)[choices] ||= {})[data[:member_cast]] ||= cast_members(choices, data[:member_cast]) if data[:member_cast]
-          charge
+          charge_checked
           left = evaluate(operand, row, group)
         end
         left = float_fields(left, types, data[:field_types]) if data[:row_value]
@@ -198,6 +204,7 @@ module JedNative
       @native_initplan_spent = (@native_initplan_spent || 0) + (@cost - before)
       value = query_expression_value(data[:query_kind], relation, expression.type, data[:row_value], data[:negated])
       entries[scope] = value if entries
+      guard
       value
     end
 

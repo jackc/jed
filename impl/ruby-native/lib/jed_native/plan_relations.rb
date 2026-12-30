@@ -18,6 +18,8 @@ module JedNative
       return inputs.first if plan.relations.length == 1
       return chained_rows(plan, order, inputs[order.first]) if @spilling && indexed_chain?(plan, order)
       rows = placed_rows(plan, order.first, inputs[order.first])
+      # A scan tests the meter once more at its end, before a body runs for its first row.
+      guard if plan.relations[order.first].base? && plan.relations[order[1]].lateral
       order.drop(1).each_with_index { |index, step| rows = join_step(plan, step, index, rows, inputs[index]) }
       inputs.each { |input| input&.close }
       rows
@@ -167,6 +169,8 @@ module JedNative
       candidates = fetched ? fetched.rows : table ? table.probe(left) : input.rows
       ordinary = table.nil? && plan.physical.probes[index].nil?
       width = joined_width(plan, relation)
+      # The meter is tested where a predicate starts. One of operators does that by itself.
+      bare = shape.predicates.any? { |predicate| %i[literal param column outer].include?(predicate.kind) }
       found = false
       candidates.each_with_index do |right, position|
         if ordinary
@@ -176,6 +180,7 @@ module JedNative
           guard
         end
         joined = join_rows(width, left, relation.offset, right)
+        guard if bare
         next unless shape.tests.all? { |test| test.call(self, joined, @params) == true }
         found = true
         yield joined, position
