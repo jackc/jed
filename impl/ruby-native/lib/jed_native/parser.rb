@@ -1031,6 +1031,7 @@ module JedNative
           advance
           syntax('a signed number has no elements')
         end
+        number = %i[integer decimal].include?(current.kind)
         value = expression(op == 'not' ? 25 : 70)
         if op == '-' && value[:kind] == :literal && %w[i32 i64 decimal].include?(value[:type])
           if value[:type] == 'decimal' && !value[:integer_magnitude]
@@ -1039,6 +1040,7 @@ module JedNative
           else
             folded = integer_literal(-value[:value].to_i)
           end
+          folded = SourcePosition.expression(folded) unless number
           return placed(folded, start)
         end
         return placed({ kind: :unary, op: op, expr: value }, start)
@@ -1117,7 +1119,7 @@ module JedNative
           end
         end
         expect(')')
-        return value
+        return SourcePosition.expression(value)
       end
       syntax('expected expression') unless identifier_token?
       # Qualification wins over keyword meaning: null.x is a column reference.

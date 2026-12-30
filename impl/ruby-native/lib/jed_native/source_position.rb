@@ -26,6 +26,15 @@ module JedNative
       node
     end
 
+    # A literal or a constructor written with parentheses or a second sign, which the grammar reads
+    # as an expression and not as a literal_value.
+    def expression(node)
+      node.instance_variable_set(:@source_expression, true)
+      node
+    end
+
+    def expression?(node) = node.instance_variable_defined?(:@source_expression)
+
     # The node with each value replaced by what the block makes of it, at the same place.
     def rebuild(node, &) = keep(node, node.transform_values(&))
 
