@@ -89,10 +89,10 @@ module JedNative
       raise Error.new('42883', 'unnest is only available as a table function') if node[:kind] == :call && node[:name] == 'unnest'
       if node[:kind] == :field
         value = compile(node[:expr], columns)
-        fields = @types[value.type] || value.instance_variable_get(:@record_fields)
-        raise Error.new('42809', 'field access requires a composite') unless fields
+        fields = @types[value.type] || value.instance_variable_get(:@record_fields) unless value.type.end_with?('[]')
+        raise Error.new('42809', "column notation .#{node[:name]} applied to type #{value.type}, which is not a composite type") unless fields
         index = fields.index { |field| field[:name] == node[:name] }
-        raise Error.new('42703', 'unknown record field') unless index
+        raise Error.new('42703', "column #{node[:name]} not found in data type #{value.type}") unless index
         result = Expression.new(kind: :field, type: fields[index][:type], value: index, args: [value])
         result.instance_variable_set(:@record_fields, fields[index][:record_fields])
         return result

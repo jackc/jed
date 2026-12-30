@@ -91,7 +91,7 @@ module JedNative
           charge_checked
           a, b = comparison_values(left, right, expression.args.first.type, expression.args.last.type.delete_suffix('[]'))
           scalar_work(expression.extra[:op], a, b) if a.is_a?(Decimal) || b.is_a?(Decimal)
-          value = Types.binary(expression.extra[:op], a, b, type: 'boolean')
+          value = Types.element_compare(expression.extra[:op], a, b)
           return !all if value == !all
           unknown ||= value.nil?
         end
@@ -119,7 +119,7 @@ module JedNative
           else
             a, b = comparison_values(left, right, operand.type, data[:element_type])
             scalar_work(data[:op], a, b) if a.is_a?(Decimal) || b.is_a?(Decimal)
-            Types.binary(data[:op], a, b, type: 'boolean')
+            data[:quantified] ? Types.element_compare(data[:op], a, b) : Types.binary(data[:op], a, b, type: 'boolean')
           end
           unknown ||= value.nil?
           if all

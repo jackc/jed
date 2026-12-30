@@ -254,7 +254,7 @@ module JedNative
         types.concat(Array.new((array || []).length, type))
       end
       result = Functions.call(expression.value, values, context: self, arg_types: types)
-      charge_checked(result.bytesize) if expression.value == 'concat' && result && !constant_expression?(expression)
+      charge_checked(result.bytesize) if expression.value == 'concat' && result && !growth_constant?(expression)
       result
     end
   end

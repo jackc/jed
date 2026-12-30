@@ -30,16 +30,6 @@ module JedNative
       when :collate
         raise Error.new('42704', "collation #{node[:name]} is not loaded") unless node[:name] == 'C'
         super(node[:expr], columns)
-      when :field
-        value = compile(node[:expr], columns)
-        fields = @types[value.type]
-        if value.type == 'record' && value.kind == :row
-          fields = value.args.each_with_index.map { |e, i| { name: "f#{i + 1}", type: e.type } }
-        end
-        raise Error.new('42804', 'field access needs a composite') unless fields
-        index = fields.index { |f| f[:name] == node[:name] }
-        raise Error.new('42703', "unknown field #{node[:name]}") unless index
-        Expression.new(kind: :field, type: fields[index][:type], value: index, args: [value])
       when :subscript
         value = compile(node[:expr], columns)
         raise Error.new('42804', 'subscript needs an array') unless value.type.end_with?('[]')
@@ -87,9 +77,16 @@ module JedNative
       if %w[+ - * / %].include?(op)
         unknown = ->(expr) { %w[unknown null].include?(expr.type) ||
                                expr.kind == :literal && expr.type == 'text' && expr.extra&.dig(:untyped) }
-        raise Error.new('42725', 'operator is not unique') if unknown.call(left) && unknown.call(right)
+        if unknown.call(left) && unknown.call(right)
+          # A subquery beside a string literal: neither operand chooses the other's type.
+          untyped = [left, right].partition { |arg| arg.extra.is_a?(Hash) && arg.extra[:untyped] && arg.type == 'text' }
+          if untyped.first.length == 1 && !%i[literal param].include?(untyped.last.first.kind)
+            raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}")
+          end
+          raise Error.new('42725', "operator is not unique: unknown #{op} unknown")
+        end
         [[left, right], [right, left]].each do |arg, sibling|
-          next unless arg.kind == :literal && %w[unknown null].include?(arg.type)
+          next unless arg.kind != :param && %w[unknown null].include?(arg.type)
           raise Error.new('42725', 'operator is not unique') if op == '+' && %w[time date].include?(sibling.type)
           arg.type = if op == '+' && %w[timestamp timestamptz].include?(sibling.type)
             'interval'
@@ -109,6 +106,8 @@ module JedNative
           next if %w[f32 f64].include?(other.type) && %w[i16 i32 i64 decimal].include?(constant.type)
         end
         next if %i[literal param].include?(other.kind) || other.type == 'unknown'
+        # A composite reads no bare literal (composite.md §5).
+        next if (other.type == 'record[]' || @types.key?(other.type)) && constant.kind == :literal
         numeric = %w[i16 i32 i64 f32 f64 decimal]
         next unless comparison || numeric.include?(constant.type) && numeric.include?(other.type)
         if constant.kind == :literal
@@ -246,7 +245,7 @@ module JedNative
         all = expr.extra[:quantifier] == 'all'
         unknown = false
         values.each do |right|
-          value = Types.binary(expr.extra[:op], left, right, type: 'boolean')
+          value = Types.element_compare(expr.extra[:op], left, right)
           return !all if value == !all
           unknown ||= value.nil?
         end

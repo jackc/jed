@@ -879,6 +879,52 @@ end
       raise Error.new('42804', "cannot compare #{infer(a)} and #{infer(b)}") if comparison.nil?
       comparison
     end
+    # A composite, or a query's row.
+    def row_value?(value) = value.is_a?(Array) && !value.is_a?(ArrayValue)
+
+    # A composite `=` is element-wise in three-valued logic (composite.md §5): nil when a field is
+    # NULL and none differs.
+    def sql_equal?(a, b)
+      return nil if a.nil? || b.nil?
+      return compare(a, b).zero? unless row_value?(a) && row_value?(b)
+      equal = true
+      a.each_index do |index|
+        field = sql_equal?(a[index], b[index])
+        return false if field == false
+        equal = nil if field.nil?
+      end
+      equal
+    end
+
+    # The first field that is not equal decides, and a NULL there leaves the order unknown.
+    def sql_order(a, b)
+      return nil if a.nil? || b.nil?
+      return compare(a, b) unless row_value?(a) && row_value?(b)
+      a.each_index do |index|
+        order = sql_order(a[index], b[index])
+        return order unless order == 0
+      end
+      0
+    end
+
+    # ANY and ALL over an array compare composite elements in their total order (array-functions.md §13).
+    def element_compare(op, a, b)
+      return binary(op, a, b, type: 'boolean') unless a.is_a?(CompositeValue) && b.is_a?(CompositeValue)
+      order = compare(a, b)
+      return order != 0 if %w[<> !=].include?(op)
+      op == '=' ? order.zero? : order.public_send(op, 0)
+    end
+
+    def compare_composites(op, a, b)
+      return sql_equal?(a, b) if op == '='
+      if %w[<> !=].include?(op)
+        equal = sql_equal?(a, b)
+        return equal.nil? ? nil : !equal
+      end
+      order = sql_order(a, b)
+      order && order.public_send(op, 0)
+    end
+
     def unary(op, value, type: nil)
       return nil if value.nil?
       case op.to_s.downcase
@@ -901,6 +947,7 @@ end
       return compare(a, b) != 0 if ['is distinct from', 'is_distinct_from'].include?(op)
       return compare(a, b) == 0 if ['is not distinct from', 'is_not_distinct_from'].include?(op)
       return nil if a.nil? || b.nil?
+      return compare_composites(op, a, b) if a.is_a?(CompositeValue) && %w[= <> != < <= > >=].include?(op)
       case op
       when 'and' then return a && b
       when 'or' then return a || b

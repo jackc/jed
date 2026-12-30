@@ -46,6 +46,12 @@ module JedNative
       when :cast
         arg = expression.args.first
         validate_explicit_cast(arg, expression.type)
+        # A subquery whose column has no type is NULL in the type it is cast to; only a number or a
+        # boolean keeps the cast.
+        if arg.type == 'unknown' && %i[initplan query_value].include?(arg.kind) && expression.type != 'boolean' && !NUMERIC_CAST_TYPES.include?(expression.type)
+          arg.type = expression.type
+          return arg
+        end
         # An array cast with the same element type is the identity (array.md
         # §7), including a constructor whose elements already have that type.
         return arg if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
@@ -148,7 +154,7 @@ module JedNative
         charge_checked
         value = runtime_cast(evaluate(expression.args.first, row, group), expression.type, expression.args.first.type)
         source = expression.args.first.type
-        if !constant_expression?(expression) && expression.type == 'text' && (source.end_with?('[]') || %w[bytea jsonb].include?(source))
+        if !growth_constant?(expression) && expression.type == 'text' && (source.end_with?('[]') || %w[bytea jsonb].include?(source))
           charge_checked(LogicalMemory.payload(value, expression.type))
         end
         return explicit_modifier(value, expression.type, expression.extra[:type_mod])
@@ -261,13 +267,13 @@ module JedNative
       return if source == 'text' && arg.kind == :literal && arg.extra&.dig(:untyped)
 
       from, to = source.delete_suffix('[]'), target.delete_suffix('[]')
-      return unless [from, to].all? { |type| TypeDirectory::PRELOADED.key?(type) || Types::RANGES.key?(type) || composite_type?(type) }
+      return unless [from, to].all? { |type| TypeDirectory::PRELOADED.key?(type) || Types::RANGES.key?(type) || type == 'record' || composite_type?(type) }
 
       arrays = source.end_with?('[]') && target.end_with?('[]')
       if arrays
-        return if from == to || element_castable?(from, to)
+        return if from == to || from != 'record' && element_castable?(from, to)
 
-        deferred = composite_type?(from) || composite_type?(to) || FunctionCatalog::CAST_MODES.key?([from, to])
+        deferred = from == 'record' || composite_type?(from) || composite_type?(to) || FunctionCatalog::CAST_MODES.key?([from, to])
       elsif source.end_with?('[]')
         return if STRING_CAST_TYPES.include?(target)
       elsif target.end_with?('[]')
@@ -318,9 +324,9 @@ module JedNative
     end
 
     def validate_comparison(left, right)
-      return if left.type == 'unknown' || right.type == 'unknown'
       ensure_comparable_type(left.type)
       ensure_comparable_type(right.type)
+      return if left.type == 'unknown' || right.type == 'unknown'
       if left.type == 'record' && right.type == 'record'
         if left.kind == :row && right.kind == :row
           raise Error.new('42601', 'row comparison widths differ') unless left.args.length == right.args.length
@@ -364,22 +370,7 @@ module JedNative
         equal = left.zip(right).all? { |a, b| a.nil? || b.nil? ? a.nil? && b.nil? : Types.compare(a, b).zero? }
         return operator == 'is distinct from' ? !equal : equal
       end
-      return nil if left.nil? || right.nil?
-      equality = %w[= <> !=].include?(operator)
-      unknown = false
-      left.zip(right).each do |a, b|
-        if a.nil? || b.nil?
-          return nil unless equality
-          unknown = true
-          next
-        end
-        comparison = Types.compare(a, b)
-        next if comparison.zero?
-        return operator != '=' if equality
-        return %w[< <=].include?(operator) ? comparison.negative? : comparison.positive?
-      end
-      return nil if unknown
-      %w[= <= >=].include?(operator)
+      Types.compare_composites(operator, left, right)
     end
   end
   Engine.prepend(Resolution)

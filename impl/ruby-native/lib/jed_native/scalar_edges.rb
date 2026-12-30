@@ -43,10 +43,6 @@ module JedNative
       if expression.kind == :call && %w[coalesce greatest least].include?(expression.value)
         expression.type = 'text' if %w[null unknown].include?(expression.type)
         ensure_comparable_type(expression.type) if %w[greatest least].include?(expression.value)
-      elsif expression.kind == :case && expression.args[0].nil?
-        expression.args[1].each do |test, _|
-          raise Error.new('42804', 'CASE condition must be boolean') unless %w[boolean null unknown].include?(test.type)
-        end
       end
       expression
     end
@@ -72,21 +68,24 @@ module JedNative
     end
 
     def binary_type(operator, left, right)
-      if %w[/ %].include?(operator) && (Types::RANGES.key?(left) || Types::RANGES.key?(right))
+      if %w[&< &> -|-].include?(operator) && [left, right].all? { |type| %w[null unknown].include?(type) }
+        raise Error.new('42883', "operator does not exist: unknown #{operator} unknown")
+      elsif %w[/ %].include?(operator) && (Types::RANGES.key?(left) || Types::RANGES.key?(right))
         raise Error.new('42883', "operator does not exist: #{left} #{operator} #{right}")
       elsif operator == '||' && (Types::RANGES.key?(left) || Types::RANGES.key?(right)) && [left, right].any? { |type| %w[text bpchar null unknown].include?(type) }
         raise Error.new('0A000', 'casting a range to text is not supported yet')
       elsif %w[+ - *].include?(operator) && (Types::RANGES.key?(left) || Types::RANGES.key?(right))
-        raise Error.new('42883', 'range operators require identical range types') unless left == right
+        raise Error.new('42883', 'range operators require identical range types') unless left == right || [left, right].intersect?(%w[null unknown])
+        return Types::RANGES.key?(left) ? left : right
       elsif operator == '||' && !left.end_with?('[]') && !right.end_with?('[]')
         return 'bytea' if [left, right].include?('bytea') && [left, right].all? { |type| %w[bytea null unknown].include?(type) }
-        if [left, right].include?('bpchar') && %w[bytea json jsonb].intersect?([left, right])
+        if [left, right].include?('bpchar') && %w[bytea jsonb].intersect?([left, right])
           raise Error.new('42883', "operator does not exist: #{left} || #{right}")
         end
         return 'text' if [left, right].any? { |type| %w[text bpchar null unknown].include?(type) }
         return 'bytea' if left == 'bytea' && right == 'bytea'
         return 'jsonb' if left == 'jsonb' && right == 'jsonb'
-        raise Error.new('42883', 'concatenation requires text, bytea, jsonb, or an array')
+        raise Error.new('42883', "operator does not exist: #{left} || #{right}")
       end
       super
     end

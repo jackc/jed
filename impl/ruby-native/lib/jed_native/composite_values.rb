@@ -13,10 +13,14 @@ module JedNative
         elsif child[:kind] == :column
           columns.find { |column| column[:name] == child[:name] && (!child[:table] || column[:table] == child[:table]) }&.dig(:type)
         end
-        # A length or padding applies to the text a user-defined value renders as.
-        rendered = source_type && (@types[source_type] || @enums&.key?(source_type) || target == 'bpchar' && source_type.end_with?('[]'))
-        if rendered && (target == 'bpchar' || target == 'text' && node[:type_mod])
-          return compile(node.merge(expr: SourcePosition.keep(child, { kind: :cast, expr: child, type: 'text', type_mod: nil })), columns)
+        # A length or padding applies to the text that a container or a user-defined value renders as.
+        if (target == 'bpchar' || target == 'text' && node[:type_mod]) && !%i[literal param].include?(child[:kind])
+          operand = compile(child, columns)
+          child = SourcePosition.keep(child, { kind: :resolved_expression, expression: operand })
+          node = node.merge(expr: child)
+          if operand.type == 'record' || @types[operand.type] || @enums&.key?(operand.type) || target == 'bpchar' && operand.type.end_with?('[]')
+            return compile(node.merge(expr: SourcePosition.keep(child, { kind: :cast, expr: child, type: 'text', type_mod: nil })), columns)
+          end
         end
         if @types[target] && child[:kind] == :row
           fields = @types[target]
@@ -42,11 +46,6 @@ module JedNative
         end
       end
       super
-    rescue Error => error
-      if node[:kind] == :field && error.sqlstate == '42804' && error.message.include?('field access needs')
-        raise Error.new('42809', 'field access requires a composite')
-      end
-      raise
     end
 
     def evaluate(expression, row, group = nil)
@@ -80,6 +79,7 @@ module JedNative
     end
 
     def cast_value(value, type, source_type: nil)
+      raise Error.new('42846', 'could not convert type text to record[]') if type == 'record[]' && value.is_a?(String)
       if value.is_a?(String) && (fields = @types[type])
         values = Types.split_record(value)
         values = [] if fields.empty? && values == [nil]

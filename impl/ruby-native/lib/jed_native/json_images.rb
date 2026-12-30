@@ -139,7 +139,7 @@ module JedNative
         text = json_image_text(values[0], args[0].type, args[0], pretty: values[1] == true)
       end
       result = JsonValue.parse(text, binary: binary)
-      unless respond_to?(:constant_expression?) && constant_expression?(expression)
+      unless respond_to?(:growth_constant?) && growth_constant?(expression)
         charge_checked(defined?(LogicalMemory) ? LogicalMemory.payload(result, expression.type) : binary ? JsonValue.payload(result.value) : text.bytesize)
       end
       result

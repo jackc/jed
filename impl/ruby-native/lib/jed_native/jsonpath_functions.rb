@@ -69,14 +69,7 @@ module JedNative
       raise Error.new('42883', 'JSON path target and path are required') unless arguments[0] && arguments[1]
       arguments[2] ||= Expression.new(kind: :literal, type: 'jsonb', value: JsonValue.new({}))
       arguments[3] ||= Expression.new(kind: :literal, type: 'boolean', value: false)
-      arguments.each_with_index do |argument, index|
-        expected = %w[jsonb jsonpath jsonb boolean][index]
-        if argument.kind == :literal && (%w[null unknown].include?(argument.type) || argument.type == expected || argument.extra&.dig(:untyped))
-          argument.value = cast_value(argument.value, expected)
-          argument.type = expected
-        end
-        raise Error.new('42883', 'invalid JSON path function argument type') unless argument.type == expected || argument.type == 'unknown'
-      end
+      arguments = json_adapt_arguments(arguments, %w[jsonb jsonpath jsonb boolean])
       Expression.new(kind: :jsonpath_function, type: JsonPathFunctions.result_type(node[:name]), value: node[:name], args: arguments, extra: {})
     end
 
@@ -84,7 +77,7 @@ module JedNative
       return super unless expression.kind == :jsonpath_function
       charge_checked
       args = expression.args.map { |arg| evaluate(arg, row, group) }
-      JsonPathFunctions.call(expression.value, args, context: self, operator: expression.extra[:operator], constant: respond_to?(:constant_expression?) && constant_expression?(expression))
+      JsonPathFunctions.call(expression.value, args, context: self, operator: expression.extra[:operator], constant: respond_to?(:growth_constant?) && growth_constant?(expression))
     end
 
     def source_relation(source)

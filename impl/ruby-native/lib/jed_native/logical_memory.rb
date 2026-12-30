@@ -40,7 +40,11 @@ module JedNative
       when Expression
         # An uncorrelated subquery is one value per statement: constant for the
         # growth rule (cost.md), never for planning, which sees it before it runs.
-        return @native_growth_mode && %i[literal initplan].include?(value.kind) if value.kind == :initplan || value.extra.is_a?(Hash) && value.extra[:subquery_origin]
+        if value.kind == :initplan || value.extra.is_a?(Hash) && value.extra[:subquery_origin]
+          return false unless @native_growth_mode
+          return true if %i[literal initplan].include?(value.kind)
+          return value.kind == :query_membership && !value.extra[:correlated] && constant_expression?(value.args)
+        end
         memo = @native_growth_mode ? :@native_growth_constant : :@native_constant
         return value.instance_variable_get(memo) if value.instance_variable_defined?(memo)
         constant = case value.kind
@@ -48,7 +52,8 @@ module JedNative
         when :column, :outer, :subquery, :exists, :array_query, :query_compare, :query_value, :query_membership, :row_query_compare then false
         when :call
           entries = FunctionCatalog::VOLATILITY[value.value]
-          (!entries || entries.all? { |_, volatility| volatility == 'immutable' }) && constant_expression?(value.args)
+          fixed = @native_growth_mode ? %w[immutable stable] : %w[immutable]
+          (!entries || entries.all? { |_, volatility| fixed.include?(volatility) }) && constant_expression?(value.args)
         else constant_expression?(value.args)
         end
         value.instance_variable_set(memo, constant)
@@ -66,7 +71,7 @@ module JedNative
                expression.kind == :call && GROWTH_FUNCTIONS.include?(expression.value)
       if expression.kind == :cast
         source = expression.args[0].type
-        growth ||= expression.type == 'text' && !expression.extra&.dig(:type_mod) && (source.end_with?('[]') || %w[bytea jsonb].include?(source) || @types[source].is_a?(Array)) ||
+        growth ||= expression.type == 'text' && !expression.extra&.dig(:type_mod) && (source.end_with?('[]') || %w[bytea jsonb record].include?(source) || @types[source].is_a?(Array)) ||
                    expression.type == 'json' && source == 'jsonb' || expression.type == 'text[]' && source == 'bytea[]'
       end
       charge_checked(LogicalMemory.payload(result, expression.type)) if growth

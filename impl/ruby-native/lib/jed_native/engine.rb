@@ -1387,12 +1387,12 @@ module JedNative
         unless Parser::PRECEDENCE.key?(op) && op != '^' || %w[like ilike not\ like not\ ilike is\ distinct\ from is\ not\ distinct\ from].include?(op)
           raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}")
         end
-        contextual_binary(op, left, right) if respond_to?(:contextual_binary)
-        comparison = %w[= <> != < <= > >= and or like ilike not\ like not\ ilike ~ ~* !~ !~* is\ distinct\ from is\ not\ distinct\ from @> <@ && ? ?| ?&].include?(op)
-        type = respond_to?(:binary_type) ? binary_type(op, left.type, right.type) : (comparison ? 'boolean' : common_type(left.type, right.type))
         if %w[and or].include?(op) && [left.type, right.type].any? { |t| !%w[boolean unknown null].include?(t) }
           raise Error.new('42804', 'boolean operands required')
         end
+        contextual_binary(op, left, right) if respond_to?(:contextual_binary)
+        comparison = %w[= <> != < <= > >= and or like ilike not\ like not\ ilike ~ ~* !~ !~* is\ distinct\ from is\ not\ distinct\ from @> <@ && ? ?| ?&].include?(op)
+        type = respond_to?(:binary_type) ? binary_type(op, left.type, right.type) : (comparison ? 'boolean' : common_type(left.type, right.type))
         Expression.new(kind: kind, type: type, value: op, args: [left, right])
       when :call
         name = node[:name].downcase
@@ -1409,10 +1409,10 @@ module JedNative
           # Categories are checked before any conversion: an array beside a
           # non-array is 42804 even when two arrays could not convert.
           known = args.reject { |a| a.kind == :literal && a.extra&.dig(:untyped) }.map(&:type).reject { |t| %w[unknown null].include?(t) }
-          if known.any? { |t| t.end_with?('[]') } && (other = known.find { |t| !t.end_with?('[]') })
-            raise Error.new('42804', "types #{known.find { |t| t.end_with?('[]') }} and #{other} cannot be matched")
-          end
           begin
+            if known.any? { |t| t.end_with?('[]') } && (other = known.find { |t| !t.end_with?('[]') })
+              raise Error.new('42804', "types #{known.find { |t| t.end_with?('[]') }} and #{other} cannot be matched")
+            end
             site_common_type(args)
           rescue Error => error
             # NULLIF compares its arguments, so a mismatch is a missing operator.
@@ -1536,7 +1536,7 @@ module JedNative
         value = evaluate(operand, row, group) if operand
         branches.each do |condition, result|
           test = evaluate(condition, row, group)
-          matches = operand ? (!value.nil? && !test.nil? && Types.compare(value, test).zero?) : test == true
+          matches = operand ? Types.sql_equal?(value, test) : test == true
           return cast_value(evaluate(result, row, group), expr.type) if matches
         end
         cast_value(evaluate(fallback, row, group), expr.type)
@@ -1550,9 +1550,9 @@ module JedNative
         end
         answer = false
         choices.each do |item|
-          if item.nil? || value.nil?
-            answer = nil
-          elsif Types.compare(value, item).zero?
+          equal = Types.sql_equal?(value, item)
+          answer = nil if equal.nil?
+          if equal
             answer = true
             break
           end

@@ -126,7 +126,7 @@ module JedNative
       a, b, c, d = args
       case name
       when 'coalesce' then args.find { |v| !v.nil? }
-      when 'nullif' then !a.nil? && !b.nil? && Types.compare(a, b).zero? ? nil : a
+      when 'nullif' then Types.sql_equal?(a, b) ? nil : a
       when 'greatest' then args.compact.max { |x, y| Types.compare(x, y) }
       when 'least' then args.compact.min { |x, y| Types.compare(x, y) }
       when 'num_nulls' then args.count(nil)

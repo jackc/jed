@@ -94,7 +94,7 @@ module JedNative
             charge
             value = JsonValue.new(item)
             result = name.end_with?('_text') ? value.text : value
-            charge_checked(result.bytesize) if name.end_with?('_text') && (item.is_a?(Hash) || item.is_a?(Array)) && !arguments.all? { |arg| constant_expression?(arg) }
+            charge_checked(result.bytesize) if name.end_with?('_text') && (item.is_a?(Hash) || item.is_a?(Array)) && !arguments.all? { |arg| growth_constant?(arg) }
             [result]
           end
         else
@@ -113,7 +113,7 @@ module JedNative
         end
         rows = entries.map do |key, value|
           charge
-          if name.end_with?('_text') && value.binary && (value.value.is_a?(Hash) || value.value.is_a?(Array)) && !arguments.all? { |arg| constant_expression?(arg) }
+          if name.end_with?('_text') && value.binary && (value.value.is_a?(Hash) || value.value.is_a?(Array)) && !arguments.all? { |arg| growth_constant?(arg) }
             charge_checked(value.text.bytesize)
           end
           name.end_with?('object_keys') ? [key] : [key, name.end_with?('_text') ? value.binary ? value.text : value.subtree(value.tree, text: true) : value]

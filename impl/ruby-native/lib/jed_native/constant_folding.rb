@@ -222,7 +222,7 @@ module JedNative
         # Resolved instants compare and subtract as UTC microseconds. A cast
         # that still needs a session zone cannot enter this exception.
         return true if expression.args.all? do |arg|
-          arg.kind == :literal && arg.type == 'timestamptz' && !arg.extra&.dig(:subquery_origin)
+          arg.kind == :literal && arg.type == 'timestamptz' && !arg.value.nil? && !arg.extra&.dig(:subquery_origin)
         end
       end
       if expression.kind == :cast

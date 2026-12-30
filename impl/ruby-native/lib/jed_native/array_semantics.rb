@@ -16,12 +16,16 @@ module JedNative
         end
         if node[:name] == 'array_to_string' && node[:args].length.between?(2, 3)
           argument = compile(node[:args].first, columns)
-          raise Error.new(%w[text null unknown].include?(argument.type) ? '42804' : '42883', 'array_to_string requires an array') unless argument.type.end_with?('[]')
+          unless argument.type.end_with?('[]')
+            rest = node[:args].drop(1).map { |arg| compile(arg, columns) }
+            polymorphic = [argument, *rest].all? { |arg| %w[text null unknown].include?(arg.type) }
+            raise Error.new(polymorphic ? '42804' : '42883', 'array_to_string requires an array')
+          end
           node = node.merge(args: [{ kind: :resolved_expression, expression: argument }] + node[:args].drop(1))
         end
       elsif node[:kind] == :quantified && node[:right][:kind] != :subquery
         left, right = compile(node[:left], columns), compile(node[:right], columns)
-        if right.kind == :literal && right.extra&.dig(:untyped) && right.value.is_a?(String) && !%w[null unknown record].include?(left.type)
+        if right.kind == :literal && right.extra&.dig(:untyped) && right.value.is_a?(String) && !%w[null unknown record].include?(left.type) && !left.type.end_with?('[]') && !Types::RANGES.key?(left.type)
           right.type = left.type + '[]'
           right.value = cast_value(right.value, right.type)
         end
@@ -33,7 +37,7 @@ module JedNative
           right.type = "#{Types.normalize(left.type)}[]"
         end
         raise Error.new('42P18', 'could not determine the array element type of a NULL ANY/ALL operand') if %w[null unknown].include?(right.type)
-        raise Error.new('42809', 'ANY/ALL requires an array operand') unless right.type.end_with?('[]')
+        raise Error.new('42809', 'op ANY/ALL (array) requires array on right side') unless right.type.end_with?('[]')
         element = Expression.new(kind: :element, type: right.type.delete_suffix('[]'))
         if left.kind == :row && right.kind == :array && element.type == 'record'
           right.args.each do |record|
@@ -124,7 +128,7 @@ module JedNative
     def contextual_binary(operator, left, right)
       [[left, right], [right, left]].each do |value, sibling|
         if value.kind == :literal && value.extra&.dig(:untyped) && value.value.is_a?(String) &&
-            (sibling.type.end_with?('[]') || Types::RANGES.key?(sibling.type))
+            (sibling.type.end_with?('[]') && sibling.type != 'record[]' || Types::RANGES.key?(sibling.type))
           value.value = cast_value(value.value, sibling.type)
           value.type = sibling.type
         end

@@ -179,7 +179,7 @@ module JedNative
         children = expression.extra[:aggregate_order].map(&:first) if expression.kind == :call && expression.extra&.dig(:within_group)
         children = children.compact
         label = expression.instance_variable_get(:@native_collation) if expression.kind == :domain_check
-        label ||= CollationRules.combine(children.map { |child| child.instance_variable_get(:@native_collation) })
+        label ||= combine_collations(node, columns, children)
         label ||= CollationRules.label(expression.value) if expression.kind == :literal
         label ||= collation_label(default_collation, default: true) if expression.kind == :literal && collatable_type?(expression.type)
       end
@@ -192,6 +192,14 @@ module JedNative
         raise CollationRules.indeterminate
       end
       expression
+    end
+
+    def combine_collations(node, columns, children)
+      CollationRules.combine(children.map { |child| child.instance_variable_get(:@native_collation) })
+    rescue Error => error
+      # A runtime label has no location, so the statement's own text is asked where the mismatch is.
+      query_expression_collation(node, columns, {}, ParameterBindings.new(self, nil)) unless error.position || node[:kind] == :resolved_expression
+      raise error
     end
 
     def cast_value(value, type, source_type: nil)

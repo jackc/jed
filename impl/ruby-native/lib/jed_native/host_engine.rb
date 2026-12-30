@@ -501,6 +501,7 @@ module JedNative
         return super(rebuilt, columns)
       end
       return compile(search_case(node), columns) if node[:kind] == :case && node[:operand]
+      node = resolve_case_conditions(node, columns) if node[:kind] == :case
       if UNIFYING_KINDS.include?(node[:kind]) && (rebuilt = compile_unifying(node, columns))
         return super(rebuilt, columns)
       end
@@ -1558,6 +1559,20 @@ module JedNative
 
     # CASE x WHEN 'lit': a bare string literal compared with a host operand reads as the operand's type.
     # `CASE x WHEN v` tests `x = v`, each tested branch evaluating x again (cost.md §3).
+    # The conditions resolve before the results take a common type.
+    def resolve_case_conditions(node, columns)
+      branches = node[:branches].map do |branch|
+        condition, value = branch.is_a?(Array) ? branch : [branch[:when], branch[:then]]
+        next [condition, value] if condition[:kind] == :resolved_expression
+        test = compile(condition, columns)
+        unless %w[boolean null unknown].include?(test.type)
+          raise boolean_argument_error(condition, columns, "argument of CASE/WHEN must be type boolean, not type #{test.type}")
+        end
+        [{ kind: :resolved_expression, expression: test }, value]
+      end
+      node.merge(branches: branches)
+    end
+
     def search_case(node)
       whens = SourcePosition.part(node, :whens)
       branches = node[:branches].each_with_index.map do |branch, index|
@@ -2276,7 +2291,7 @@ module JedNative
       end
     end
 
-    def unify(nodes, scope, wanted = nil)
+    def unify(nodes, scope, wanted = nil, comparison: false)
       if nodes.any? { |node| @engine.untyped_string_node?(node) }
         types = nodes.map { |node| @engine.untyped_string_node?(node) || @engine.null_node?(node) ? nil : expression(node, scope) }
         adopted = types.compact.find { |type| @engine.literal_adopting?(type) }
@@ -2292,7 +2307,7 @@ module JedNative
          nodes.any? { |node| !@engine.untyped_string_node?(node) && !@engine.null_node?(node) && @engine.host_involved?(expression(node, scope).to_s) }
         wanted = nil
       end
-      super(nodes, scope, wanted)
+      super(nodes, scope, wanted, comparison: comparison)
     end
 
     def statement(node, outer = [], targets = nil)

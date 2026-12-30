@@ -11,7 +11,7 @@ module JedNative
         end
         return types[1] == 'timestamptz' ? 'timestamp' : 'timestamptz'
       elsif name == 'date_trunc'
-        unless types.length.between?(2, 3) && %w[text unknown null].include?(types[0]) && %w[timestamp timestamptz interval unknown null].include?(types[1]) && (types.length == 2 || types[1] == 'timestamptz' && %w[text unknown null].include?(types[2]))
+        unless types.length.between?(2, 3) && %w[text unknown null].include?(types[0]) && %w[timestamp timestamptz interval].include?(types[1]) && (types.length == 2 || types[1] == 'timestamptz' && %w[text unknown null].include?(types[2]))
           raise Error.new('42883', 'invalid date_trunc argument types')
         end
         return types[1] == 'unknown' ? 'timestamptz' : types[1]

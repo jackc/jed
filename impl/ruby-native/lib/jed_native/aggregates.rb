@@ -436,6 +436,9 @@ module JedNative
       end
       expression = super
       types = expression.args.map { |arg| Types.base(arg.type) }
+      if types.length == 1 && OVERLOADED_UNARY.include?(name) && types.first == 'unknown' && expression.args.first.kind != :param
+        raise Error.new('42725', "function #{name}(unknown) is not unique")
+      end
       if (%w[sum avg] + MOMENTS + PAIRS).include?(name) && types.any? { |type| !NUMERIC.include?(type) }
         raise Error.new('42883', "#{name} requires numeric arguments")
       elsif %w[bool_and bool_or every].include?(name) && types.any? { |type| !%w[boolean unknown null].include?(type) }
@@ -458,8 +461,6 @@ module JedNative
           raise Error.new('42883', 'string_agg arguments must both be text or bytea')
         end
         expression.type = types.include?('bytea') ? 'bytea' : 'text'
-      elsif name == 'array_agg' && %w[unknown null].include?(types.first)
-        raise Error.new('42725', 'array_agg(NULL) is ambiguous')
       elsif %w[min max].include?(name) && %w[json jsonpath].include?(types.first)
         raise Error.new('42883', 'type has no ordering operator')
       end

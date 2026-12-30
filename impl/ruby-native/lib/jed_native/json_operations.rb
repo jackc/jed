@@ -84,7 +84,8 @@ module JedNative
       if node[:kind] == :binary && JSON_OPERATORS.include?(node[:op])
         left = compile(node[:left], columns)
         right = nil
-        if left.kind == :literal && (left.value.nil? && %w[unknown null].include?(left.type) && JSON_ONLY_OPERATORS.include?(node[:op]) || left.extra&.dig(:untyped) && %w[? ?| ?& #-].include?(node[:op]))
+        if left.kind != :param && %w[unknown null].include?(left.type) && JSON_ONLY_OPERATORS.include?(node[:op]) ||
+           left.kind == :literal && left.extra&.dig(:untyped) && %w[? ?| ?& #-].include?(node[:op])
           left = json_adapt_argument(left, 'jsonb')
         elsif %w[@> <@].include?(node[:op]) && left.kind == :literal && left.extra&.dig(:untyped)
           right = compile(node[:right], columns)
@@ -104,10 +105,15 @@ module JedNative
           when '@>', '<@', '||' then 'jsonb'
           when '?' then 'text'
           end
-          right = json_adapt_argument(right, wanted) if wanted && !(wanted == 'text' && right.type == 'bpchar')
+          raise Error.new('42883', "operator does not exist: json #{op} #{right.type}") if left.type == 'json' && !JSON_TEXT_OPERATORS.include?(op) && op != '||'
+          right = Expression.new(kind: :cast, type: 'text', args: [right]) if wanted == 'text' && right.type == 'bpchar'
+          right = json_adapt_argument(right, wanted) if wanted
           require_json_operands(op, left.type, right)
           type = %w[? ?| ?& @> <@].include?(op) ? 'boolean' : %w[->> #>>].include?(op) ? 'text' : left.type
           return Expression.new(kind: :json_operator, value: op, type: type, args: [left, right])
+        end
+        if JSON_ONLY_OPERATORS.include?(node[:op]) && left.kind != :param
+          raise Error.new('42883', "operator does not exist: #{left.type} #{node[:op]} ...")
         end
         # The ordinary operator still needs the operand that we resolved while
         # selecting the JSON overload. Reusing it keeps left-deep trees linear.
@@ -126,7 +132,7 @@ module JedNative
         raise Error.new('42883', 'invalid JSON mutator arguments') if args.length > maximum || args.first(3).length < 3 || args.first(3).any?(&:nil?)
         args[3] ||= Expression.new(kind: :literal, type: 'boolean', value: name != 'jsonb_insert')
         args[4] ||= Expression.new(kind: :literal, type: 'text', value: 'use_json_null') if name == 'jsonb_set_lax'
-        args = args.each_with_index.map { |arg, i| json_adapt_argument(arg, %w[jsonb text[] jsonb boolean text][i]) }
+        args = json_adapt_arguments(args, %w[jsonb text[] jsonb boolean text])
         return Expression.new(kind: :json_mutator, type: 'jsonb', value: name, args: args)
       end
       super
@@ -134,25 +140,38 @@ module JedNative
 
     JSON_TEXT_OPERATORS = %w[-> ->> #> #>>].freeze
 
-    # json has the accessors alone; an accessor's or a deletion's key is a text, an integer or, for
-    # jsonb deletion, a text[] (json.md).
+    # An accessor's or a deletion's key is a text, an integer or, for jsonb deletion, a text[] (json.md).
     def require_json_operands(op, left, right)
       keys = right.type
-      found = left == 'jsonb' || JSON_TEXT_OPERATORS.include?(op) || op == '||'
-      found &&= case op
-                when '->', '->>' then %w[text unknown null].include?(keys) || Types::INTEGER_BITS.key?(keys)
-                when '-' then %w[text text[] unknown null].include?(keys) || Types::INTEGER_BITS.key?(keys)
-                else true
-                end
+      found = case op
+              when '->', '->>' then %w[text unknown null].include?(keys) || Types::INTEGER_BITS.key?(keys)
+              when '-' then %w[text text[] unknown null].include?(keys) || Types::INTEGER_BITS.key?(keys)
+              else true
+              end
       raise Error.new('42883', "operator does not exist: #{left} #{op} #{keys}") unless found
+    end
+
+    # Every argument is resolved before a literal among them is read.
+    def json_adapt_arguments(arguments, types)
+      pairs = arguments.zip(types)
+      pairs.each { |argument, type| require_json_argument(argument, type) }
+      pairs.map { |argument, type| json_adapt_argument(argument, type) }
+    end
+
+    def json_literal_argument?(argument, type)
+      argument.kind == :literal && (%w[null unknown].include?(argument.type) || argument.type == 'text' && (type == 'text' || argument.extra&.dig(:untyped)))
+    end
+
+    def require_json_argument(argument, type)
+      return if json_literal_argument?(argument, type) || argument.type == type || argument.type == 'unknown'
+      raise Error.new('42883', 'invalid JSON argument type')
     end
 
     def json_adapt_argument(argument, type)
       return argument unless type
-      if argument.kind == :literal && (%w[null unknown].include?(argument.type) || argument.type == 'text' && (type == 'text' || argument.extra&.dig(:untyped)))
-        return Expression.new(kind: :literal, type: type, value: cast_value(argument.value, type))
-      end
-      raise Error.new('42883', 'invalid JSON argument type') unless argument.type == type || argument.type == 'unknown'
+      return Expression.new(kind: :literal, type: type, value: cast_value(argument.value, type)) if json_literal_argument?(argument, type)
+      require_json_argument(argument, type)
+      argument.type = type unless argument.kind == :param
       argument
     end
 
@@ -164,7 +183,7 @@ module JedNative
         return JsonMutator.delete(left, right) if expression.value == '-'
         return JsonMutator.change(left, right, mode: :delete) if expression.value == '#-'
         result = Types.binary(expression.value, left, right, type: expression.type)
-        if %w[->> #>>].include?(expression.value) && left.binary && result && !constant_expression?(expression)
+        if %w[->> #>>].include?(expression.value) && left.binary && result && !growth_constant?(expression)
           selected = left.operator(expression.value == '->>' ? '->' : '#>', right)
           charge_checked(result.bytesize) if selected && (selected.value.is_a?(Hash) || selected.value.is_a?(Array))
         end

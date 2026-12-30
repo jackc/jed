@@ -380,8 +380,8 @@ module JedNative
       super
     end
     def constant_expression?(expression)
-      return false if expression.is_a?(Expression) && expression.kind == :host_call
-      super
+      return super unless expression.is_a?(Expression) && expression.kind == :host_call
+      @native_growth_mode && expression.value.volatility != :volatile && constant_expression?(expression.args)
     end
     def validate_index_dependencies(expression)
       if expression.kind == :host_call

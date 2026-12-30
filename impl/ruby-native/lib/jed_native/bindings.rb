@@ -531,11 +531,11 @@ module JedNative
         unify(values, scope, wanted)
       when :in
         nodes = [node[:expr] || node[:left]] + (node[:values] || node[:list] || [])
-        unify(nodes, scope)
+        unify(nodes, scope, comparison: true)
         statement(node[:query], scope) if node[:query]
         'boolean'
       when :between
-        unify([node[:expr], node[:low] || node[:lower], node[:high] || node[:upper]], scope)
+        unify([node[:expr], node[:low] || node[:lower], node[:high] || node[:upper]], scope, comparison: true)
         'boolean'
       when :quantified
         left = expression(node[:left], scope)
@@ -656,7 +656,8 @@ module JedNative
       raise @engine.place_column_error(error, nodes, scope)
     end
 
-    def unify(nodes, scope, wanted = nil)
+    # Inputs that are compared, not unified, have no operator when their types do not match.
+    def unify(nodes, scope, wanted = nil, comparison: false)
       # Only parameters can absorb a new type hint in this metadata pass. A
       # parameterized subtree may still be revisited by several enclosing
       # constructors, so reuse its type for the same scope/hint/binding revision.
@@ -665,16 +666,16 @@ module JedNative
       # Categories first: an array beside a non-array is 42804, before two arrays' 42846 (types.md §4).
       typed = types.select { |type| known?(type) && type != 'null' }
       if typed.any? { |type| type.end_with?('[]') } && (scalar = typed.find { |type| !type.end_with?('[]') })
-        raise Error.new('42804', "array and #{scalar} cannot be matched")
+        raise Error.new(comparison ? '42883' : '42804', "array and #{scalar} cannot be matched")
       end
       # A bare string literal takes the type the other inputs choose when that
       # type reads it (types.md §5 "At a common-type site").
       bare = nodes.each_index.select { |i| Types.untyped_string?(nodes[i]) }
       unless bare.empty? || bare.length == nodes.length
-        chosen = types.each_index.reject { |i| bare.include?(i) }.map { |i| types[i] }.reduce(wanted || UNKNOWN) { |a, b| common(a, b) }
+        chosen = types.each_index.reject { |i| bare.include?(i) }.map { |i| types[i] }.reduce(wanted || UNKNOWN) { |a, b| common(a, b, comparison: comparison) }
         bare.each { |i| types[i] = chosen } if known?(chosen) && @engine.site_literal_target?(chosen)
       end
-      type = types.reduce(wanted || UNKNOWN) { |a, b| common(a, b) }
+      type = types.reduce(wanted || UNKNOWN) { |a, b| common(a, b, comparison: comparison) }
       # bpchar and text inputs take the first non-literal input's type (bpchar.md §5)
       if types.include?('bpchar') && types.all? { |t| %w[bpchar text].include?(t) || !known?(t) }
         first = nodes.each_index.find { |i| %w[bpchar text].include?(types[i]) && !(nodes[i][:kind] == :literal && nodes[i][:untyped]) }
@@ -684,12 +685,15 @@ module JedNative
       type
     end
 
-    def common(left, right)
+    def common(left, right, comparison: false)
       left, right = left || UNKNOWN, right || UNKNOWN
       return right unless known?(left)
       return left unless known?(right)
       return left if left == right
       @engine.common_type(left, right)
+    rescue Error => error
+      raise unless comparison && error.sqlstate == '42804'
+      raise Error.new('42883', "operator does not exist: #{left} = #{right}")
     end
 
     def known?(type) = type && ![UNKNOWN, 'unknown[]'].include?(type)

@@ -35,16 +35,22 @@ module JedNative
         # column instead of allocating rows × columns identical expressions.
         source.columns.map { |column| Expression.new(kind: :source, type: column[:type]) }
       else
-        inputs.map do |input|
+        # The names of every row resolve before any slot is held to its column's type.
+        compiled = inputs.map do |input|
           unless stmt[:default_values] || input.length == indices.length
             raise Error.new('42601', 'INSERT column count mismatch')
           end
           input.each_with_index.map do |node, position|
             column = t[:columns][indices[position]]
-            if stmt[:default_values] || node[:kind] == :default || column[:identity] && stmt[:overriding] == 'user'
-              nil
-            else
-              expression = fold_constants(compile(node, []))
+            next if stmt[:default_values] || node[:kind] == :default || column[:identity] && stmt[:overriding] == 'user'
+            fold_constants(compile(node, []))
+          end
+        end
+        inputs.each_with_index.map do |input, row|
+          input.each_with_index.map do |node, position|
+            column = t[:columns][indices[position]]
+            expression = compiled[row][position]
+            if expression
               require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
               next composite_literal_rows(expression, column[:type]) unless literal_container?(expression)
               expression.extra = expression.extra.merge(values_slot: true) if site_bare_literal?(expression)
@@ -311,6 +317,10 @@ module JedNative
         # A string literal is read when the statement resolves; its type modifier applies at the store.
         if site_bare_literal?(expression) && !(column[:type] == 'date' && date_clock_offset(expression.value))
           deferring_domain_checks { cast_value(expression.value, column[:type], source_type: 'text') }
+        elsif expression.kind == :literal && expression.value.is_a?(Numeric) && expression.type != column[:type] &&
+              Resolution::NUMERIC_CAST_TYPES.include?(column[:type])
+          # So is a number, whose range is the column type's.
+          deferring_domain_checks { cast_value(expression.value, column[:type]) }
         end
         return
       end

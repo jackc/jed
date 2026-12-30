@@ -25,12 +25,15 @@ module JedNative
     # A VALUES query is SELECT * over a VALUES relation (grammar.md §25), which
     # a FROM item without ORDER BY or LIMIT is already.
     def values_select(statement)
-      if statement[:rows].any? { |row| row.any? { |node| node[:kind] == :default } }
-        raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot')
-      end
+      reject_default_slots(statement)
       body = statement.reject { |key, _| %i[order_by limit offset].include?(key) }.merge(native_relation: true)
       { kind: :select, from: [{ kind: :subquery, query: body, alias: '*VALUES*' }], joins: [], columns: [{ expr: { kind: :star } }],
         order_by: statement[:order_by], limit: statement[:limit], offset: statement[:offset] }
+    end
+
+    def reject_default_slots(statement)
+      slot = statement[:rows].flatten(1).find { |node| node[:kind] == :default }
+      raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot', position: SourcePosition.of(slot)) if slot
     end
 
     def resolve(node, scope) = @engine.send(:plan_compile, node, scope)
@@ -38,7 +41,7 @@ module JedNative
 
     def compile_filter(node, scope)
       expression = compile(node, scope)
-      raise Error.new('42804', 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
+      raise @engine.boolean_argument_error(node, scope, 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
       order_conjuncts(expression)
     end
 
@@ -64,9 +67,7 @@ module JedNative
     def query_columns(statement) = @engine.send(:query_metadata, statement, outer_columns)[:columns]
 
     def plan_values(statement)
-      if statement[:rows].any? { |row| row.any? { |node| node[:kind] == :default } }
-        raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot')
-      end
+      reject_default_slots(statement)
       raise Error.new('42803', 'aggregate functions are not allowed in VALUES') if @engine.send(:local_aggregate?, statement[:rows])
 
       columns = query_columns(statement)
@@ -74,10 +75,18 @@ module JedNative
         row.each_with_index.map do |expression, index|
           value = resolve(expression, [])
           type = columns[index][:type]
+          next values_literal(statement, index, value, type) if Types.untyped_string?(expression) && type != 'text'
           type.to_s.end_with?('[]') ? @engine.send(:convert_to_common, value, type) : value
         end
       end
       ValuesPlan.new(statement: statement, rows: rows, columns: columns)
+    end
+
+    # A bare string literal is read as its column's type while the query resolves.
+    def values_literal(statement, index, literal, type)
+      Expression.new(kind: :literal, type: type, value: @engine.cast_value(literal.value, type))
+    rescue Error => error
+      raise @engine.place_column_error(error, statement[:rows].map { |row| row[index] })
     end
 
     def plan_set(statement, pushed)
@@ -222,9 +231,8 @@ module JedNative
     def plan_relation(source, scope, right_side:, first:)
       common = source[:kind] == :table && !source[:database] ? @engine.planning_ctes[source[:name]] : nil
       joined = source[:kind] == :join_group && !source[:alias]
-      columns = joined ? [] : relation_columns(source, scope)
-      if right_side && @engine.send(:lateral_source_dependency?, source, scope)
-        raise @engine.send(:lateral_join_error)
+      columns = @engine.send(:query_joined_columns, source, scope, right_side ? :right : :inner, []) do
+        joined ? [] : relation_columns(source, scope)
       end
       name = source[:name]
       base = { source: source, name: name, label: source[:alias] || name, columns: columns, offset: 0, lateral: false }
@@ -268,7 +276,8 @@ module JedNative
     def relation_columns(source, scope)
       analyzer = ParameterBindings.new(@engine, nil)
       ctes = @engine.planning_ctes.transform_values(&:columns)
-      @engine.send(:query_source_columns, source, ctes, outer_columns + scope, analyzer)
+      visible = lateral_item?(source) ? outer_columns + scope : outer_columns
+      @engine.send(:query_source_columns, source, ctes, visible, analyzer)
     end
 
     # A parenthesized join is the SELECT * of its chain, plus the columns only
@@ -490,6 +499,8 @@ module JedNative
     def plan_grouping(plan, frame)
       statement, scope = frame[:statement], frame[:scope]
       plan.aggregate = !(statement[:group_by] || []).empty? || !!statement[:having] || @engine.send(:local_aggregate?, [statement[:columns], statement[:windows], statement[:distinct_on]])
+      # A key's collation is settled before the outputs are held to the keys.
+      query_columns(statement) if statement[:group_by] && @engine.send(:labeled_collations?)
       # A call no aggregate matches is reported before the columns it reads.
       frame[:aliases].each { |item| compile(item[:expr], scope) if within_group?(item[:expr]) }
       @engine.send(:validate_aggregate_scope, statement, scope, plan.aggregate)

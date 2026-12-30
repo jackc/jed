@@ -52,7 +52,7 @@ module JedNative
         validate_comparison(left, Expression.new(kind: :source, type: right[:type]))
       end
       type = row_fields ? 'record' : kind == :exists ? 'boolean' : metadata[:columns].first[:type]
-      type = 'text' if type == 'unknown'
+      type = 'text' if type == 'unknown' && kind == :array_query
       type += '[]' if kind == :array_query && !type.end_with?('[]')
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
       correlated = reads_enclosing_row?(body, metadata)

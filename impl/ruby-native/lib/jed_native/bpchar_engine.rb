@@ -41,7 +41,7 @@ module JedNative
         end
       end
       expression = super
-      return expression unless expression.is_a?(Expression)
+      return expression if !expression.is_a?(Expression) || node[:kind] == :resolved_expression
 
       case expression.kind
       when :binary then bpchar_binary(expression)
