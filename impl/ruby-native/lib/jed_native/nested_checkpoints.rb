@@ -12,30 +12,49 @@ module JedNative
 
     private
 
-    # Marks the subqueries of expressions evaluated one after another. `after` is
-    # whether a node follows the last of them: true, false, or the value
-    # (:null, :true, :false) for which one does.
-    def mark_nested_checkpoints(expressions, after = false)
-      expressions.each_with_index do |expression, index|
-        mark_nested_checkpoint(expression, index + 1 < expressions.length || after)
+    # Marks the subqueries of expressions evaluated one after another.
+    def mark_nested_checkpoints(expressions)
+      expressions.each_with_index { |expression, index| mark_nested_checkpoint(expression, index + 1 < expressions.length) }
+    end
+
+    # `after` is whether a node follows the expression: true, false, or the value
+    # for which one does (:null, :true, :not_true, :not_false). A statement may
+    # nest to the parser's limit, so this keeps its own stack.
+    def mark_nested_checkpoint(expression, after)
+      pending = [[expression, after]]
+      until pending.empty?
+        node, after = pending.pop
+        if node.is_a?(Array) then push_operands(pending, node, after)
+        elsif nested_kind?(node) then node.extra = node.extra.merge(native_followed: after)
+        elsif node.is_a?(Expression) && node.args && !node.args.empty? then push_node_operands(pending, node, after == true)
+        end
       end
     end
 
-    def mark_nested_checkpoint(node, after)
-      return mark_nested_checkpoints(node, after) if node.is_a?(Array)
-      return unless node.is_a?(Expression) && node.args && !node.args.empty? || nested_kind?(node)
-      return node.extra = node.extra.merge(native_followed: after) if nested_kind?(node)
-      case
-      when node.kind == :case then mark_case(node.args, after == true)
-      when node.kind == :binary && %w[and or].include?(node.value)
-        mark_nested_checkpoint(node.args[0], after == true || (node.value == 'and' ? :not_false : :not_true))
-        mark_nested_checkpoint(node.args[1], after == true)
-      when node.kind == :call && node.value == 'coalesce'
+    def push_operands(pending, operands, after)
+      operands.each_with_index { |operand, index| pending << [operand, index + 1 < operands.length || after] }
+    end
+
+    def push_node_operands(pending, node, after)
+      if node.kind == :case then push_case_operands(pending, node.args, after)
+      elsif node.kind == :binary && %w[and or].include?(node.value)
+        pending << [node.args[0], after || (node.value == 'and' ? :not_false : :not_true)] << [node.args[1], after]
+      elsif node.kind == :call && node.value == 'coalesce'
         *earlier, last = node.args
-        earlier.each { |argument| mark_nested_checkpoint(argument, after == true || :null) }
-        mark_nested_checkpoint(last, after == true)
-      else mark_nested_checkpoints(node.args, after == true || compares_operands?(node))
+        earlier.each { |argument| pending << [argument, after || :null] }
+        pending << [last, after]
+      else push_operands(pending, node.args, after || compares_operands?(node))
       end
+    end
+
+    # A CASE without ELSE evaluates nothing once its last condition fails.
+    def push_case_operands(pending, (operand, branches, fallback), after)
+      open = after || !operand.nil? || !(fallback.kind == :literal && fallback.value.nil?)
+      pending << [operand, true] if operand
+      branches.each_with_index do |(condition, result), index|
+        pending << [condition, open || index + 1 < branches.length || :true] << [result, after]
+      end
+      pending << [fallback, after]
     end
 
     # A comparison pays for its operands' sizes and tests the meter once it has both.
@@ -44,17 +63,6 @@ module JedNative
     end
 
     def nested_kind?(node) = node.is_a?(Expression) && NESTED_KINDS.include?(node.kind) && node.extra.is_a?(Hash)
-
-    # A CASE without ELSE evaluates nothing once its last condition fails.
-    def mark_case((operand, branches, fallback), after)
-      open = after || !(fallback.kind == :literal && fallback.value.nil?)
-      mark_nested_checkpoint(operand, true) if operand
-      branches.each_with_index do |(condition, result), index|
-        mark_nested_checkpoint(condition, open || !operand.nil? || index + 1 < branches.length || :true)
-        mark_nested_checkpoint(result, after)
-      end
-      mark_nested_checkpoint(fallback, after)
-    end
 
     # A write evaluates each value it stores and each condition by itself.
     def mark_mutation_checkpoints(plan)
