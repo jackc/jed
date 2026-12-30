@@ -11,6 +11,7 @@ module JedNative
       @locations_by_base = {}
       @container_bases = {}.compare_by_identity
       @active_base = 0
+      @stack_depth = 0
       @next_base = variable_bases + 1
       @passing = passing
       @source_text = source_text
@@ -93,8 +94,24 @@ module JedNative
 
     def collect(node, current, last, suppressed)
       result = []
-      testing(false) { evaluate(node, current, last, suppressed) { |item| result << item } }
+      on_deep_stack { testing(false) { evaluate(node, current, last, suppressed) { |item| result << item } } }
       result
+    end
+
+    # A path nests as deep as its limit allows, which is more frames than a cursor's Fiber holds.
+    # Only a step that gathers its items or answers a predicate may move: a throw cannot leave a Fiber.
+    STACK_SLICE = 24
+
+    def on_deep_stack(&block)
+      depth = @stack_depth
+      if depth >= STACK_SLICE
+        @stack_depth = 0
+        return HostRegistry.on_new_stack(&block)
+      end
+      @stack_depth = depth + 1
+      yield
+    ensure
+      @stack_depth = depth
     end
 
     # Runs an evaluation that only asks whether there is an item, or one that
@@ -227,7 +244,9 @@ module JedNative
       index
     end
 
-    def predicate(node, current, last, suppressed)
+    def predicate(node, current, last, suppressed) = on_deep_stack { predicate_value(node, current, last, suppressed) }
+
+    def predicate_value(node, current, last, suppressed)
       case node[:kind]
       when :connective
         left = predicate(node[:left], current, last, suppressed)
