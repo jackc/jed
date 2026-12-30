@@ -12,18 +12,4 @@ module JedNative
     end
   end
   ParameterBindings.prepend(ViewSourceBindings)
-
-  module ViewMutationPlanning
-    def explain_query(statement)
-      inner = statement[:statement]
-      if %i[insert update delete].include?(inner[:kind]) && plain_view?(inner[:table])
-        rewrite_view_mutation(inner, inner[:kind]) do |rewritten|
-          super(statement.merge(statement: rewritten))
-        end
-      else
-        super
-      end
-    end
-  end
-  Engine.prepend(ViewMutationPlanning)
 end

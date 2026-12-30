@@ -19,7 +19,9 @@ module JedNative
 
     def plan_row_mutation(statement)
       if @engine.send(:plain_view?, statement[:table])
-        return @engine.send(:rewrite_view_mutation, statement, statement[:kind]) { |rewritten| plan_row_mutation(rewritten) }
+        return @engine.send(:rewrite_view_mutation, statement, statement[:kind]) do |rewritten, checks, visibility|
+          plan_row_mutation(rewritten).tap { |plan| plan.view_checks, plan.view_visibility = checks, visibility }
+        end
       end
 
       stored = @engine.send(:table, statement[:table])
@@ -110,6 +112,7 @@ module JedNative
       statement, view = @engine.send(:merge_target_statement, original)
       merge = @engine.send(:merge_prepare, statement, view)
       plan = plan_merge_loop(merge)
+      plan.view_checks = view && view[:checks]
       plan.statement = original
       plan.name = "#{(original[:origin] || :merge).to_s.capitalize} #{merge[:t][:local_name] || merge[:t][:name]}"
       plan.detail = original[:origin] ? 'joined' : "when=#{original[:clauses].length}"

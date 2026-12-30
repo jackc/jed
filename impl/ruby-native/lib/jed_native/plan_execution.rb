@@ -68,10 +68,10 @@ module JedNative
     end
 
     # An INSERT is planned when it is explained, or for the key-bound sources of
-    # subqueries in the clauses after its rows.
+    # subqueries in the clauses after its rows or in the view it goes through.
     def insert(statement)
       return run_write { super } if @plan_run&.pending.is_a?(QueryPlan::MutationPlan)
-      return super unless host_subquery?({ clauses: [statement[:returning], statement[:on_conflict]].flatten })
+      return super unless host_subquery?({ clauses: [statement[:returning], statement[:on_conflict]].flatten }) || view_subquery?(statement[:table])
       plan_write(statement) { super }
     end
 

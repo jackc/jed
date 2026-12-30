@@ -67,13 +67,21 @@ module JedNative
 
     # The clauses of a write, after its source query.
     def gather_write(plan, found)
-      if plan.kind == :merge then gather_merge(plan, found)
+      case plan.kind
+      when :insert
+        gather_all(plan.returning, found)
+        gather_all(plan.view_visibility, found)
+        gather_all(plan.assignments, found)
+        gather_all([plan.conflict_filter], found)
+      when :merge
+        gather_merge(plan, found)
+        gather_all(plan.merge[:return_exprs], found)
       else
         gather_all(plan.assignments, found)
-        gather_expression(plan.conflict_filter, found) if plan.conflict_filter
-        gather_filter(plan.target&.filter, nil, found)
+        gather_filter(plan.target.filter, nil, found)
+        gather_all(plan.returning, found)
       end
-      gather_all(plan.kind == :merge ? plan.merge[:return_exprs] : plan.returning, found)
+      gather_all(plan.view_checks, found)
       found
     end
 

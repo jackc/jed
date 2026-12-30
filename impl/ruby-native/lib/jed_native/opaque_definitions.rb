@@ -62,9 +62,9 @@ module JedNative
     end
 
     def rewrite_view_mutation(statement, operation)
-      super do |rewritten|
+      super do |rewritten, checks, visibility|
         require_parsed_write(@tables[rewritten[:table]], rewritten)
-        yield rewritten
+        yield rewritten, checks, visibility
       end
     end
 

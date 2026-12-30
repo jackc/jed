@@ -76,6 +76,36 @@ module NativeKeyBoundSourceTests
            'a WHEN condition no row reaches ran its subquery')
   end
 
+  # A check option's subqueries run their sources after RETURNING's and ON CONFLICT's, whether or
+  # not the write has a row (views.md §15.6). Its own membership test is no key bound.
+  def view_checks(session)
+    session.execute("CREATE VIEW v AS SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND b.k #{CONVERTS}) WITH CHECK OPTION")
+    session.execute("CREATE VIEW own AS SELECT * FROM a WHERE k #{CONVERTS} WITH CHECK OPTION")
+    returning = "RETURNING (SELECT max(k) FROM b WHERE k #{DIVIDES})"
+    {
+      'INSERT INTO v SELECT 9, 9 WHERE false' => '22P02',
+      "INSERT INTO v SELECT 9, 9 WHERE false #{returning}" => '22012',
+      "INSERT INTO v SELECT 9, 9 WHERE false ON CONFLICT (id) DO UPDATE SET k = (SELECT max(k) FROM b WHERE k #{DIVIDES})" => '22P02',
+      "INSERT INTO a SELECT 9, 9 WHERE false ON CONFLICT (id) DO UPDATE SET k = (SELECT max(k) FROM b WHERE k #{DIVIDES}) " \
+      "RETURNING (SELECT max(k) FROM b WHERE k #{CONVERTS})" => '22P02',
+      'INSERT INTO own SELECT 9, 9 WHERE false' => nil
+    }.each { |sql, expected| assert((got = state(session, sql)) == expected, "#{sql}: expected #{expected}, got #{got.inspect}") }
+
+    session.execute('CREATE VIEW kept AS SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND b.k IN (SELECT y FROM c)) WITH CHECK OPTION')
+    body = session.execute('SELECT y FROM c').cost
+    statement = session.prepare('INSERT INTO kept SELECT 9, 9 WHERE false')
+    costs = Array.new(3) { session.execute_prepared(statement).cost }
+    assert(costs == [body] * 3, "a check without a row cost #{costs}, not #{body} each time")
+    base = session.execute('DELETE FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND b.k IN (SELECT y FROM c)) AND id = 5').cost
+    cost = session.execute('DELETE FROM kept WHERE id = 5').cost
+    assert(cost == base, "a DELETE through the view cost #{cost}, not #{base}")
+    update = 'UPDATE kept SET k = 1 WHERE id = 5'
+    cost = session.execute(update).cost
+    assert(cost == base + body, "an UPDATE through the view cost #{cost}, not #{base + body}")
+    analyzed = session.execute("EXPLAIN ANALYZE #{update}").rows.first[2]
+    assert(analyzed.start_with?("cost=#{cost} "), "EXPLAIN ANALYZE measured #{analyzed}, not #{cost}")
+  end
+
   # Without a ceiling the projection reserves its columns once all are gathered.
   # Under one it is an attempt, and the rows replace it one by one.
   def limited_projection(session)
@@ -97,9 +127,10 @@ module NativeKeyBoundSourceTests
       session = database.session
       sources(session)
       merge_conditions(session)
+      view_checks(session)
       limited_projection(session)
     end
-    puts 'ruby-native key-bound sources: ON before WHERE, contradictions, unreached subqueries, MERGE conditions and limited projections passed'
+    puts 'ruby-native key-bound sources: ON before WHERE, contradictions, unreached subqueries, MERGE conditions, view checks and limited projections passed'
   end
 end
 

@@ -652,7 +652,7 @@ module JedNative
       if view_context
         actions.each do |_, _, new_row, _|
           next unless new_row
-          view_context[:checks].each do |name, predicate|
+          @plan_run.write.view_checks.each do |name, predicate|
             next if evaluate(predicate, new_row) == true
             raise Error.new('44000', %(new row violates check option for view "#{name}"))
           end

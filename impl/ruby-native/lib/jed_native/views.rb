@@ -431,27 +431,41 @@ module JedNative
         end
       end
       previous_checks, previous_visibility = @view_write_checks, @view_conflict_visibility
-      @view_write_checks = plan[:checks].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label))] }
+      @view_write_checks =
+        if operation != :delete
+          plan[:checks].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label))] }
+        end
       @view_conflict_visibility =
         if operation == :insert && statement.dig(:on_conflict, :action) == :update
           plan[:visibility].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label))] }
         end
-      yield rewritten
+      yield rewritten, @view_write_checks, @view_conflict_visibility
     ensure
       @view_write_checks, @view_conflict_visibility = previous_checks, previous_visibility
+    end
+
+    # Whether a view of the chain that a write through `name` goes through has a subquery in its WHERE.
+    def view_subquery?(name)
+      seen = [] # a recursive view reads a query of its own name
+      while !seen.include?(name) && (view = bound_view(name))
+        return true if host_subquery?(view[:query][:where])
+        seen << name
+        name = view[:query][:from]&.first&.[](:name)
+      end
+      false
     end
 
     # views.md §15.7: the existing row a DO UPDATE through a view would update must be visible
     # through every view of the chain, nearest the table first.
     def validate_view_conflict_visibility(row)
-      (@view_conflict_visibility || []).each do |name, predicate|
+      (@plan_run&.write&.view_visibility || @view_conflict_visibility || []).each do |name, predicate|
         next if evaluate(predicate, row) == true
         raise Error.new('55000', %(conflicting row is not visible through view "#{name}"))
       end
     end
 
     def validate_view_candidate(_table, row)
-      (@view_write_checks || []).each do |name, predicate|
+      (@plan_run&.write&.view_checks || @view_write_checks || []).each do |name, predicate|
         next if evaluate(predicate, row) == true
         raise Error.new('44000', %(new row violates check option for view "#{name}"))
       end

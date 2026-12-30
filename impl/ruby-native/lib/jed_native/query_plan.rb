@@ -147,7 +147,11 @@ module JedNative
     # [column, expression] and `conflict_filter` the latter's WHERE, over the
     # target row, then EXCLUDED. `returning` reads the slots of
     # `returning_scope`: the current row, then the OLD and NEW rows it names.
+    # `view_checks` and `view_visibility` pair each view of the chain that a
+    # write goes through with the condition its new rows, or the rows that an ON
+    # CONFLICT updates, must meet (views.md §15.6, §15.7).
     MutationPlan = Struct.new(:statement, :kind, :name, :detail, :source, :defaults, :target, :on, :hash_keys, :unmatched,
-                              :assignments, :conflict_filter, :returning, :returning_scope, :returning_columns, :merge, :sources, keyword_init: true)
+                              :assignments, :conflict_filter, :returning, :returning_scope, :returning_columns, :merge, :sources,
+                              :view_checks, :view_visibility, keyword_init: true)
   end
 end
