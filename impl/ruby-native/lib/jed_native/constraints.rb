@@ -4,21 +4,6 @@ module JedNative
   # Schema resolution happens before a table is published, even when it has no
   # rows. Runtime enforcement uses the resolved column names stored here.
   module Constraints
-    def flush_foreign_keys
-      return if @foreign_key_checks.empty?
-      refresh_primary_indexes
-      @checking_foreign_keys = true
-      @foreign_key_checks.each do |name, keys|
-        stored = @tables[name]
-        next unless stored
-        foreign = stored[:constraints].select { |constraint| constraint[:kind] == :foreign_key }
-        rows = keys == true ? stored[:rows] : keys.keys.filter_map { |key| stored_point(stored, key) }
-        validate_rows(stored.merge(constraints: foreign, indexes: []), rows)
-      end
-    ensure
-      @checking_foreign_keys = false
-    end
-
     def validate_definition(table)
       columns = table_columns(table)
       table[:constraints].each do |constraint|

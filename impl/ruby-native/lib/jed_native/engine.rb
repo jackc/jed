@@ -43,7 +43,7 @@ module JedNative
       @cost, @scalar_bytes, @params = 0, 0, params
       @statement_clock, @uuid_counter = nil, 0
       @running_statement = statement
-      @foreign_key_checks = {}
+      @queued_references = []
       refuse_in_aborted_transaction(statement)
       raise Error.new('25001', 'already in transaction') if statement[:kind] == :begin && @transaction
       before = snapshot
@@ -53,7 +53,8 @@ module JedNative
           raise StatementTags.read_only_error(statement)
         end
         result = dispatch(statement)
-        flush_foreign_keys
+        settle_queued_references
+        apply_temp_commit_actions if !@transaction && !@read_only
         # A frozen reader already captured prepared catalog/index metadata.
         # Eager reads can also reuse a completed refresh, within the same
         # catalog and immutable host-function environment. Changed catalogs,

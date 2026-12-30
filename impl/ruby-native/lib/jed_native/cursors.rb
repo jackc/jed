@@ -124,7 +124,7 @@ module JedNative
     SHARED_CACHES = %i[@native_execution_plans @native_select_plans @native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates
                        @native_cte_validation].freeze
     REPLACED_STATE = (SharedDatabase::CATALOGS + %i[@native_binding_plans @savepoints
-      @params @foreign_key_checks @native_query_shape_cache @subquery_hoists]).freeze
+      @params @queued_references @native_query_shape_cache @subquery_hoists]).freeze
     # These maps carry no mutable execution state. Domain routing rechecks its
     # namespace qualifications on each use; the other two caches are consulted
     # only when constructing a cursor. Service roles are replaced wholesale at

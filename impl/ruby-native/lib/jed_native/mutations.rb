@@ -91,6 +91,8 @@ module JedNative
       # row and ON CONFLICT pay after every check (cost.md §2 "Calibration").
       per_row_write = !conflict && (source || candidates.length > 1)
       key_probes = unique_key_probes(t) unless conflict
+      # An index key that cannot be computed fails before its row is paid for.
+      computed_keys = conflict ? [] : t[:indexes].reject { |index| index[:unique] }.filter_map { |index| built_key(index, table_columns(t)) }
       candidates.each_with_index do |values, row_index|
         # An omitted column's default is evaluated in its place among the columns, so that sequence
         # defaults in an ON CONFLICT update interleave with the next candidate's.
@@ -123,6 +125,7 @@ module JedNative
           changes << [existing, replacement]
         else
           key_probes&.each { |probe| probe.call(candidate) }
+          computed_keys.each { |key| add_built_key(t, key, candidate) }
           validate_view_candidate(t, candidate) if respond_to?(:validate_view_candidate, true)
           affected[candidate] = true
           rows.append(candidate, next_id)

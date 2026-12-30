@@ -8,14 +8,38 @@ module JedNative
   module ForeignKeyWork
     MAX_ACTION_DEPTH = 256
 
+    # A check that waits for the end of the statement: the written child rows of a foreign key, or a
+    # referenced tuple that a parent lost.
+    QueuedReference = Struct.new(:child, :foreign, :rows, :parent, :columns, :tuple, :update)
+
+    # The foreign keys of the rows a statement writes, against the +rows+ it leaves. A writable WITH
+    # checks them once all of its statements have run (writable-cte.md §7). An action of `assigned`
+    # columns checks every row it wrote, whether or not a value changed (constraints.md §6.7).
+    def check_written_references(table, rows, changes, assigned: nil)
+      foreign = table[:constraints].select { |constraint| constraint[:kind] == :foreign_key }
+      return if foreign.empty?
+      columns = table_columns(table)
+      stored = table.merge(rows: rows)
+      foreign.sort_by { |constraint| constraint[:name].to_s.b }.each do |constraint|
+        ordinals = constraint[:columns].map { |name| columns.index { |column| column[:name] == name } }
+        written = if assigned
+          assigned.intersect?(constraint[:columns]) ? changes.map(&:last) : []
+        else
+          changes.filter_map { |before, after| after if after && !(before && ordinals.all? { |ordinal| before[ordinal] == after[ordinal] }) }
+        end
+        next if written.empty?
+        if @cte_mutation
+          @queued_references << QueuedReference.new(table[:name], constraint, written)
+        else
+          validate_foreign(stored, written, constraint, columns)
+        end
+      end
+    end
+
     def enforce_references(parent, changes, operation)
       return if changes.empty?
       # An action reads and writes the tables this statement's own rows are in.
       merge_cte_write if @cte_mutation && !@cte_mutation[:merged]
-      if @reverse_check_statement != @foreign_key_checks.object_id
-        @reverse_check_statement = @foreign_key_checks.object_id
-        @reverse_checks = []
-      end
       event = operation == :delete ? :on_delete : :on_update
       references = @tables.values.flat_map do |child|
         child[:constraints].filter_map { |foreign| [child[:name], foreign] if foreign[:kind] == :foreign_key && foreign[:table] == parent[:name] }
@@ -27,28 +51,25 @@ module JedNative
         run_reference_action(@tables[name], parent, foreign, foreign[event], operation, transitions) unless transitions.empty?
       end
       checked.each do |name, foreign|
-        transitions = reference_transitions(parent, foreign, changes)
-        next if transitions.empty?
-        remote = referenced_columns(parent, foreign)
-        transitions.each { |key, _| @reverse_checks << [name, foreign[:name], parent[:name], remote, key] }
+        reference_transitions(parent, foreign, changes).each do |tuple, _|
+          @queued_references << QueuedReference.new(name, foreign, nil, parent[:name], referenced_columns(parent, foreign), tuple, operation == :update)
+        end
       end
     end
 
-    def flush_foreign_keys
-      if @reverse_check_statement == @foreign_key_checks.object_id && @reverse_checks && !@reverse_checks.empty?
-        refresh_primary_indexes
-        @reverse_checks.each_with_index.sort_by { |(entry, index)| [entry[0].b, entry[1].b, index] }.each do |(child_name, constraint_name, parent_name, remote, key), _|
-          child, parent = @tables[child_name], @tables[parent_name]
-          next unless child && parent
-          foreign = child[:constraints].find { |constraint| constraint[:name] == constraint_name }
-          next unless foreign
-          indices = remote.map { |name| parent[:columns].index { |column| column[:name] == name } }
-          next if holds_key?(parent, indices, key)
-          fk_reverse_check(child, parent, foreign, remote, key)
-        end
-        @reverse_checks.clear
+    # The queue settles in the order it was filled, against the tables as the statement leaves them.
+    def settle_queued_references
+      return if @queued_references.empty?
+      refresh_primary_indexes
+      @queued_references.each do |check|
+        child = @tables[check.child]
+        next validate_foreign(child, check.rows, check.foreign, table_columns(child)) if check.rows
+        parent = @tables[check.parent]
+        ordinals = check.columns.map { |name| parent[:columns].index { |column| column[:name] == name } }
+        next if check.update && holds_key?(parent, ordinals, check.tuple)
+        fk_reverse_check(child, parent, check.foreign, check.columns, check.tuple)
       end
-      super
+      @queued_references = []
     end
 
     private
@@ -79,9 +100,9 @@ module JedNative
       refresh_primary_indexes
       child = @tables[child[:name]]
       locals = foreign[:columns].map { |name| child[:columns].index { |column| column[:name] == name } }
+      changes = []
       if action == :cascade && operation == :delete
-        targets = fk_gather(child, parent, foreign, transitions)
-        changes = targets.map { |row, _| [row, nil] }
+        fk_gather(child, parent, foreign, transitions) { |row, _| changes << [row, nil] }
         write = :delete
       else
         checks = mutation_checks(child)
@@ -90,8 +111,7 @@ module JedNative
           child[:columns][index][:generated] && generation_references(child[:columns][index]).intersect?(foreign[:columns])
         end
         generation = generation_plan(child, generated) unless generated.empty?
-        targets = fk_gather(child, parent, foreign, transitions)
-        changes = targets.map do |row, tuple|
+        fk_gather(child, parent, foreign, transitions) do |row, tuple|
           replacement = mutation_copy_row(child, row)
           locals.each_with_index do |index, position|
             value = case action
@@ -102,7 +122,7 @@ module JedNative
           end
           compute_generated(child, replacement, generation) if generation
           validate_candidate(child, replacement, checks)
-          [row, replacement]
+          changes << [row, replacement]
         end
         write = :update
       end
@@ -110,7 +130,9 @@ module JedNative
       rows = pending_rows(child)
       changes.each { |before, after| rows.replace(before, after) }
       if write == :update
-        validate_rows(child.merge(constraints: child[:constraints].reject { |constraint| constraint[:kind] == :check }), rows)
+        validate_rows(child.merge(constraints: child[:constraints].reject { |constraint| %i[check foreign_key].include?(constraint[:kind]) }), rows)
+        assigned = foreign[:columns] + (generated || []).map { |index| child[:columns][index][:name] }
+        check_written_references(child, rows, changes, assigned: assigned)
       end
       written = written_rows(child, changes)
       charge_row_writes(changes, written)
@@ -191,8 +213,8 @@ module JedNative
       end
     end
 
-    # The child rows that hold one of the old tuples, in storage-key order, each
-    # with the tuple that replaces it.
+    # Yields the child rows that hold one of the old tuples, in storage-key order,
+    # each with the tuple that replaces it.
     def fk_gather(child, parent, foreign, transitions)
       path, locals = fk_access_path(child, parent, foreign, referenced_columns(parent, foreign))
       if path
@@ -205,24 +227,20 @@ module JedNative
           found_rows.concat(found)
         end
         rows = found_rows.to_h { |row| [stored_row_key(child, row), row] }.sort_by(&:first).map(&:last)
-        charge_each(rows.length)
       else
         debit(full_scan_pages(child))
         charge_scan_payload(child, nil, locals)
-        charge_each(child[:rows].length)
         rows = child[:rows]
       end
       replacements = transitions.to_h
-      targets = []
       rows.each do |row|
+        charge
         tuple = locals.map { |index| row[index] }
         next if tuple.any?(&:nil?)
         key = replacements.key?(tuple) ? tuple : replacements.each_key.find { |candidate| fk_tuple_equal?(tuple, candidate) }
-        targets << [row, replacements[key]] if key
+        yield row, replacements[key] if key
       end
-      targets
     end
-
   end
   Engine.prepend(ForeignKeyWork)
 end

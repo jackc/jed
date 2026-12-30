@@ -3,29 +3,12 @@
 module JedNative
   # The key checks of a written row, in the order constraints.md §7 fixes: a
   # candidate's primary key and unique indexes before the next candidate is
-  # built, and its foreign keys before the statement pays for its writes.
+  # built.
   module InsertChecks
     # One probe per unique key of a table. Calling it raises 23505 when a
     # candidate repeats the key of a stored row or of an earlier candidate.
     def unique_key_probes(table)
       unique_key_specs(table).map { |spec| unique_key_probe(table, spec) }
-    end
-
-    # The foreign keys of the rows a statement writes, against the +rows+ it
-    # leaves. A writable WITH checks them once all of its statements have run.
-    def check_written_references(table, rows, changes)
-      foreign = table[:constraints].select { |constraint| constraint[:kind] == :foreign_key }
-      return if foreign.empty?
-      return if @cte_mutation
-      columns = table_columns(table)
-      stored = table.merge(rows: rows)
-      foreign.sort_by { |constraint| constraint[:name].to_s.b }.each do |constraint|
-        ordinals = constraint[:columns].map { |name| columns.index { |column| column[:name] == name } }
-        written = changes.filter_map do |before, after|
-          after if after && !(before && ordinals.all? { |ordinal| before[ordinal] == after[ordinal] })
-        end
-        validate_foreign(stored, written, constraint, columns) unless written.empty?
-      end
     end
 
     private

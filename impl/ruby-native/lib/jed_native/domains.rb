@@ -180,11 +180,6 @@ module JedNative
       @read_only = previous_read_only
     end
 
-    def flush_foreign_keys
-      super
-      apply_temp_commit_actions if !@transaction && !@read_only
-    end
-
     def create_table(statement)
       name = statement[:name]
       return Result.new if statement[:if_not_exists] && relation_exists?(name)

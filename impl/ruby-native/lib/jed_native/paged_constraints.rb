@@ -7,6 +7,7 @@ module JedNative
   module PagedConstraints
     ExclusionCheck = Struct.new(:name, :expressions, :operators, :predicate)
 
+    # Every constraint but the foreign keys, which check_written_references checks.
     def validate_rows(table, rows)
       columns = table_columns(table)
       table[:constraints].each do |constraint|
@@ -14,12 +15,6 @@ module JedNative
         when :primary_key, :unique
           ordinals = constraint[:columns].map { |name| columns.index { |column| column[:name] == name } }
           check_unique_key(table, rows, constraint) { |row| ordinals.map { |ordinal| row[ordinal] } }
-        when :foreign_key
-          if @checking_foreign_keys
-            validate_foreign(table, rows, constraint, columns)
-          else
-            note_foreign_key_check(table, rows)
-          end
         when :exclude
           check_exclusion(table, rows, constraint, columns)
         when :check
@@ -123,14 +118,6 @@ module JedNative
         collation = column[:collation]
         codec.key_body(column[:type], statistics_value(column[:type], key[index]), collation == 'C' ? nil : collation)
       end.join.b
-    end
-
-    # The foreign keys of these rows wait for the end of the statement.
-    def note_foreign_key_check(table, rows)
-      return if @foreign_key_checks[table[:name]] == true
-      return @foreign_key_checks[table[:name]] = true unless rows.is_a?(PendingRows)
-      keys = @foreign_key_checks[table[:name]] ||= {}
-      rows.edits.each { |key, row| keys[key] = true if row }
     end
 
     # Each of +rows+ references a key of its parent. A self-reference reads +table+.
