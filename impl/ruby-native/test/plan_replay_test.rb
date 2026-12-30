@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'tmpdir'
 require_relative '../lib/jed_native'
 
 # Plan choices and requests (plan-replay.md) at the planner. The corpus sees
@@ -176,11 +177,15 @@ module RubyPlanReplayTest
     session&.close
   end
 
-  def run
-    database = JedNative.memory
+  def seeded(database)
     database.execute('CREATE TABLE orders (id integer PRIMARY KEY, amount integer)')
     database.execute('INSERT INTO orders SELECT g, g * 100 FROM generate_series(1, 10) g')
     database.execute('CREATE INDEX "order amount" ON orders(amount)')
+    database
+  end
+
+  def run
+    database = seeded(JedNative.memory)
     captures(database)
     requests(database)
     malformed(database)
@@ -189,6 +194,13 @@ module RubyPlanReplayTest
     prepared(database)
     execution(database)
     preparation(database)
+    # A file database may spill, which changes no plan and no cost.
+    Dir.mktmpdir('jed-plan-replay-') do |directory|
+      stored = seeded(JedNative.create(File.join(directory, 'replay.jed')))
+      captures(stored)
+      execution(stored)
+      stored.close
+    end
     puts 'plan replay: ok'
   end
 end

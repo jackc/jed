@@ -195,8 +195,8 @@ aggregation, subqueries and mutation targets, each with its estimate. EXPLAIN
 renders that plan. A host session can capture it and prepare a SELECT with a
 [plan request](plan-replay.md). Reads, writes and EXPLAIN ANALYZE run the selected
 plan. The exceptions still select their own paths with the older code described
-above, so their cost can differ from the plan's: blocks that may spill, which a
-file database has, and simple cached SELECTs over a table without indexes.
+above: queries that read a host set-returning function, and simple cached SELECTs
+over a table without indexes.
 
 The historical [`PIPELINE_FOLLOWUP.md`](../../impl/ruby-native/PIPELINE_FOLLOWUP.md)
 records a multi-page LIMIT cost defect and 71 lazy-audit failures already present
