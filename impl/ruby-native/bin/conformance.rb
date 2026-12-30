@@ -301,7 +301,10 @@ class NativeCorpus
       append_failure(file: relative(path), error: "unsupported harness directives: #{directives.join(', ')}")
       return
     end
-    directory = @mode == 'disk' ? Dir.mktmpdir('jed-ruby-native') : nil
+    # A fixture is a writable memory image in every walk, so its loader cannot change query-memory
+    # reservations (conformance.md §1).
+    fixture = contents[/^#\s*fixture:\s*(.+)$/, 1]
+    directory = @mode == 'disk' && !fixture ? Dir.mktmpdir('jed-ruby-native') : nil
     file = directory && File.join(directory, 'database.jed')
     clock, random = NativeCorpusClock.new, NativeCorpusRandom.new
     clock.reset
@@ -312,17 +315,11 @@ class NativeCorpus
     contents.scan(/^#\s*load-extension:\s*(\S+)/).flatten.each do |name|
       environment = JedNative::HostExt.load(name, environment)
     end
-    fixture = contents[/^#\s*fixture:\s*(.+)$/, 1]
     if fixture
       fixture_path, expected_error = fixture.split(/\s+error\s+/, 2)
       bytes = File.binread(File.join(ROOT, 'spec', fixture_path.strip))
       begin
-        if file
-          File.binwrite(file, bytes)
-          db = JedNative.open(file, environment: environment, locking: ENV.fetch('JED_NATIVE_LOCKING', 'auto').to_sym)
-        else
-          db = JedNative.from_image(bytes, environment: environment)
-        end
+        db = JedNative.from_image(bytes, environment: environment)
       rescue JedNative::Error => error
         raise unless expected_error && error.sqlstate == expected_error.strip
         return
@@ -472,10 +469,12 @@ class NativeCorpus
         warn "#{relative(path)}:#{start}: #{error.message}" if ENV['JED_NATIVE_VERBOSE'] == '1'
       ensure
         pending = {}
-        if file && !db.engine.transaction_open?
+        # Only committed state survives a record here; a file whose transactions span records says
+        # `skip: disk` (conformance.md §2).
+        if file
           db.close
           core.close
-          core = JedNative.open(file, environment: environment, locking: ENV.fetch('JED_NATIVE_LOCKING', 'auto').to_sym, **(fixture ? {} : credential_options))
+          core = JedNative.open(file, environment: environment, locking: ENV.fetch('JED_NATIVE_LOCKING', 'auto').to_sym, **credential_options)
           db = core.session
           storage_limits.each { |name, bytes| db.set_max_storage_bytes(bytes, name) }
         end
