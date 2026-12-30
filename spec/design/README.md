@@ -119,6 +119,9 @@ engine in context (CLAUDE.md §10). A doc's own status line says what is built; 
 - [encryption.md](encryption.md) — encryption at rest; bytes in
   [../fileformat/encrypted.md](../fileformat/encrypted.md).
 - [replication.md](replication.md) — **not built**: block-shipping replication.
+- [operational-durability.md](operational-durability.md) — **unratified proposal**: group commit
+  with a durable acknowledgement, `pause_writes`, the public backup name, and replicas that
+  acknowledge so a commit can wait for one.
 
 Historical records: [durable-commit-experiments.md](durable-commit-experiments.md),
 [free-list-kept-chain.md](free-list-kept-chain.md) (closed),

@@ -394,6 +394,18 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ back up a file attachment, and to an OPFS destination.
   - [ ] **Phase 7 — replication**: the tee, retained log, `subscribe`, lineage and timelines (a format
     change), replicas, and the encryption key-block item ([replication.md](spec/design/replication.md)).
+- [ ] **Operational durability for production use.** _decide (maintainer):_ ratify or replace the
+  [operational-durability.md](spec/design/operational-durability.md) proposal (2026-12-29), then
+  apply its §11 amendments. Its build order, each step testable alone:
+  - [ ] the public backup API and `jed backup` (resolves the backup-name decision above);
+  - [ ] the local durable acknowledgement and group commit: a commit level, `wait_durable`,
+    `durable_version`, `flush`, the waiter-driven flush, and a begin after durability. Adds a
+    concurrent-committer benchmark. _(size: L)_
+  - [ ] `pause_writes` / `resume_writes`; _(size: M)_
+  - [ ] phase 7 with acknowledged subscriber cursors and a replication status probe;
+  - [ ] the `replica` commit level (a commit waits for a replica's acknowledgement);
+  - [ ] _follow-on (after phase 7):_ a logical changeset stream, beside block-shipping. Not a
+    production blocker; its first use is a format change without a dump and restore. _(size: XL)_
 - [x] **Encryption at rest.** → [encryption.md](spec/design/encryption.md), [encrypted.md](spec/fileformat/encrypted.md)
   - [ ] _follow-on:_ measure the browser's Argon2id cost.
   - [ ] _follow-on (2026-11 review, [encryption.md §9](spec/design/encryption.md)):_ a host API for the
@@ -926,4 +938,3 @@ Not backlog: doors nearer-term work must not quietly close.
     land — a `citext`-like host type's case-insensitivity from a collation (§3.6 item 4).
 - **Full-text search** — a type pair, a tokenizer/stemmer bundle loaded through the `Environment`,
   and a GIN opclass.
-- **A logical changeset stream**, beside block-shipping replication.
