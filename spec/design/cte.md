@@ -164,6 +164,10 @@ differ — Rust's lazy iterators vs Go/TS materialized slices, TS generators —
    Each reference observes the same sequence with its own position and
    selection. [Typed readers](go-typed-execution.md#owned-integer-ctes-in-rust-and-typescript)
    owe the same logical scan and memory charges as row readers.
+   For a variable-width host column retain its resolved type, original
+   body bytes and validity. An empty body is present. Neither a page
+   view nor a writable callback buffer may outlive its owner. See
+   [owned host columns](go-typed-execution.md#owned-host-columns).
 3. **Meter continuity.** CTE materialization accrues into the **running statement cost**, not a
    per-CTE meter that resets the ceiling — so a `54P01` cost-limit abort during materialization
    happens at the identical accrued cost in every core.

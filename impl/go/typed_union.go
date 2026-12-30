@@ -13,7 +13,7 @@ func (db *engine) unionSchema(s *setOpPlan, ctes *cteCtx) []colType {
 		}
 	}
 	left := db.relationSchema(&s.lhs, ctes)
-	if left == nil {
+	if left == nil || !nativeOrderSlots(s.order, left) {
 		return nil
 	}
 	right := db.relationSchema(&s.rhs, ctes)

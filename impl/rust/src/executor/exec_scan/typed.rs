@@ -37,6 +37,10 @@ enum Keys {
 
 impl Keys {
     fn bind(key_cols: &[usize], types: &[ColType]) -> Option<Option<Self>> {
+        Self::bind_source(key_cols, types, false)
+    }
+
+    fn bind_source(key_cols: &[usize], types: &[ColType], sealed: bool) -> Option<Option<Self>> {
         Some(match key_cols {
             [] => None,
             [c] if let Some(ty) = pipeline::integer_slot(types.get(*c)?) => {
@@ -51,9 +55,12 @@ impl Keys {
                 }))
             }
             cols if cols.len() <= expressions::SLOTS
-                && cols
-                    .iter()
-                    .all(|&c| types.get(c).and_then(pipeline::word_carrier).is_some()) =>
+                && cols.iter().all(|&c| {
+                    types.get(c).is_some_and(|t| {
+                        pipeline::word_carrier(t).is_some()
+                            || (sealed && stored_byte_key(t).is_some())
+                    })
+                }) =>
             {
                 Some(Self::Tuple {
                     columns: cols.to_vec(),
@@ -112,6 +119,7 @@ impl Keys {
             Self::Tuple { columns, scratch } => {
                 scratch.clear();
                 scratch.extend(columns.iter().map(|&c| cols.value(c, i)));
+                charge_hash_keys(meter, scratch.iter())?;
                 table.group(scratch, meter, rejected)
             }
         }

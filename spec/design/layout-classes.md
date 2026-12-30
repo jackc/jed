@@ -938,11 +938,12 @@ An expression subquery still checks scalar cardinality after execution
 and converts membership results in order. A consumer requiring rows can
 read them from the same result without rerunning the producer.
 
-A materialized block also owns its UTF-8 payloads. Charge each touched
-payload by its byte length, including when projecting aliases or reading
-a CTE with a different mask. A borrowed span can be retained only after
-copying it or establishing immutable ownership. Missing and empty spans
-remain distinct.
+A materialized block also owns its UTF-8 and
+[variable-width host payloads](go-typed-execution.md#owned-host-columns).
+Charge each projected alias by its byte length while the result overlaps
+the input. Transfer only the payloads touched by the next reader. A
+borrowed span can be retained only after copying it or establishing
+immutable ownership. Missing and empty spans remain distinct.
 
 A reader of an already buffered input can order private row ordinals.
 Use the same comparison, NULL placement and sort-key charges as the
@@ -1087,9 +1088,9 @@ traps and spill keep the existing ordered handover. Both ceilings and
 path capture admit these windows.
 
 **Reading sealed CTEs.** Keep the producer's result immutable until the
-last reference finishes. Fixed-width projections may share owned backing
-storage across blocks or repeated output columns. Copy only the selected
-positions into the result in producer order. A block's visible extent
+last reference finishes. Fixed-width projections and immutable host bodies
+may share owned backing storage across repeated output columns. Copy
+only the selected positions in producer order. A block's visible extent
 must exclude unused capacity. Neither a page borrow nor temporary
 evaluation storage may escape into a sealed result.
 

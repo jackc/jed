@@ -69,17 +69,11 @@ func (g *projectionLanes) keyBytes() int64 {
 	total = int64(o.dest.n) * int64(len(g.gather)) * memoryValue
 	for _, c := range g.gather {
 		j := o.output[c]
-		if !o.dest.types[j].Scalar.IsText() && o.dest.types[j].DecSlot == 0 {
+		if !o.dest.types[j].Scalar.isClass(layoutVarbytes) && o.dest.types[j].DecSlot == 0 {
 			continue
 		}
 		for _, b := range o.dest.blocks {
-			if s := b.columns[j].spans; s != nil {
-				total += s.payload
-				continue
-			}
-			for i := range b.rows {
-				total += b.columns[j].payloadBytes(i)
-			}
+			total += b.columns[j].selectedPayload(b.rows, nil)
 		}
 	}
 	return total
@@ -88,7 +82,7 @@ func (g *projectionLanes) keyBytes() int64 {
 func (g *projectionLanes) accepts(pk *packedLeaf) bool {
 	for _, c := range g.gather {
 		class, ok := typedValueLayout(&pk.colTypes[c])
-		if !ok || !pk.dirs.acceptsTyped(c, class) {
+		if !ok || !pk.dirs.acceptsValue(c, class, pk.colTypes[c].Host) {
 			return false
 		}
 		// appendFixed decodes into the destination's physical lane.

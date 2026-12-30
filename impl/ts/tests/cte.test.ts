@@ -7,7 +7,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { EngineError, type Session } from "../src/tooling.ts";
+import { createMemoryDatabase, EngineError, Environment, type Session } from "../src/tooling.ts";
+import { registerLayouts } from "../src/hostext/layouts.ts";
 import { integerBlockWriter, type FloatLane, type IntegerBlocks } from "../src/integer_cte.ts";
 import { INTEGER_BATCH, NULL_INTEGER } from "../src/integer_pipeline.ts";
 import { type Handle, dbWith, queryOutcome } from "./util.ts";
@@ -24,6 +25,62 @@ function t3(): Session {
 function cost(db: Handle, sql: string): bigint {
   return queryOutcome(db, sql).cost;
 }
+
+test("owned host columns share sealed bodies without exposing writable aliases or numeric ordinals", () => {
+  const environment = registerLayouts(Environment.builder()).build();
+  const db = createMemoryDatabase({ environment });
+  const s = db.session({
+    maxCost: 500000n,
+    lifetimeMaxCost: 5000000n,
+    maxQueryMemoryBytes: 1n << 20n,
+    capturePaths: true,
+  });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY, a rawbytes, b icase, c opaque)");
+    s.execute(
+      "INSERT INTO t VALUES (1,'\\x00ff','X',''), (2,'\\x','x',NULL),(3,NULL,'Y','ok'), (4,'\\x00ff','y','ok')",
+    );
+    const prefix = "WITH d AS MATERIALIZED (SELECT id,a,a AS other,b,c FROM t) ";
+    const read = (sql: string) => {
+      const q = s.query(prefix + sql);
+      const rows = [...q];
+      q.close();
+      return { rows, paths: q.stats.paths.map((p) => p.path) };
+    };
+    // Opaque and custom-key bodies can supply validity. Only binary
+    // equality can group using the original bytes.
+    const counts = read("SELECT count(a),count(other),count(b),count(c) FROM d");
+    assert(counts.paths.includes("aggregate/typed"));
+    assert.deepEqual(
+      counts.rows[0]?.map((v) => v.kind === "int" && v.int),
+      [3n, 3n, 4n, 3n],
+    );
+    const binary = read("SELECT a,count(*) FROM d GROUP BY a");
+    assert(binary.paths.includes("group/typed"));
+    assert.equal(binary.rows.length, 3);
+    const folded = read("SELECT count(*) FROM d GROUP BY b");
+    assert(!folded.paths.includes("group/typed"));
+    assert.equal(folded.rows.length, 2);
+    const { rows } = read("SELECT a,other,b,c,row_number() OVER (ORDER BY id) FROM d ORDER BY id");
+    const [a, other, b, c] = rows[0]!;
+    assert(
+      a?.kind === "host" && other?.kind === "host" && b?.kind === "host" && c?.kind === "host",
+    );
+    assert.deepEqual(
+      [a.type, other.type, b.type, c.type],
+      ["rawbytes", "rawbytes", "icase", "opaque"],
+    );
+    assert.deepEqual(a.body, Uint8Array.of(0, 255));
+    a.body![0] = 9;
+    assert.deepEqual(other.body, Uint8Array.of(0, 255));
+    const empty = rows[1]![0]!;
+    assert(empty.kind === "host" && empty.body?.length === 0);
+    assert.equal(rows[2]![0]!.kind, "null");
+  } finally {
+    s.close();
+    db.close();
+  }
+});
 
 test("sealed integer blocks own selected slots across windows and share aliases", () => {
   const result: IntegerBlocks = { blocks: [], rowBytes: 128, length: 0 };

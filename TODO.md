@@ -643,6 +643,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     covers mixed exact and floating-point operands, narrow host inputs,
     unused slots and composite grouping keys. All 320 cases pass on
     each core with both cost ceilings enabled.
+  - [x] Keep [variable-width host columns](spec/design/go-typed-execution.md#owned-host-columns)
+    in materialized CTE blocks and bind their readers independently
+    for selection, grouping, aggregation and repeated references. The
+    [362-case matrix](spec/design/benchmarks.md#aggregate-combinations)
+    passes on all three cores with both cost ceilings enabled.
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

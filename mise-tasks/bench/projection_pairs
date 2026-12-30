@@ -53,6 +53,13 @@ combined = {
   "filtered_lane" => "(sum(lane_scale(v,3)) FILTER (WHERE v>0))::i64,count(*)"
 }
 lane_setup = BenchPaths.lane_fixture
+payload_setup = [
+  "CREATE TABLE s(id i32 PRIMARY KEY,k i32,v i64,l label,m rawbytes,x f32,y f64)",
+  "INSERT INTO s SELECT g,g%64,CASE WHEN g%7<>0 THEN (g-2048)::i64 END," \
+  "CASE WHEN g%17=0 THEN NULL WHEN g%13=0 THEN ''::label ELSE ('é'||(g%64)::text)::label END," \
+  "CASE WHEN g%7=0 THEN NULL WHEN g%5=0 THEN '\\x'::rawbytes WHEN g%3=0 THEN '\\x00ff'::rawbytes " \
+  "ELSE '\\xff00'::rawbytes END,(g%64)::f32,(1+g%2)::f64 FROM generate_series(1,4096) g"
+]
 # Each input layout has two equivalent operand lists. Keep the same
 # slots on both sides, including unrelated projected columns.
 spellings = {
@@ -73,6 +80,13 @@ layouts = {
 }
 columns = {}
 group_keys = {}
+shared_reads = {}
+payload_layouts = {
+  "payload" => ["k,v,l,m", "l", "m"],
+  "aliases" => ["k,v,l AS a,l AS b", "a", "b"],
+  "payload_real" => ["k,v,l,m,x,y", "l", "m", :ratio],
+  "payload_keys" => ["k,v,l,m,x,y", "l", "m", :ratio, "l,m"]
+}
 answers = {}
 equal_work = {}
 %w[group whole].each do |kind|
@@ -96,18 +110,48 @@ equal_work = {}
       equal_work[family] = %w[extra forward count_float two_keys].include?(form)
     end
   end
+  # Duplicate the label on opposite sides of the materialization fence.
+  payload_layouts.each do |form, (slots, left, right, extra, keys)|
+    next if keys && kind == "whole"
+    spellings.each do |side, expressions|
+      family = "#{kind}_#{form}_#{side}"
+      folds = ["sum(#{expressions.fetch(:product)})::i64", "count(#{left})", "count(#{right})", "count(*)"]
+      folds.unshift("sum(#{expressions.fetch(extra)})::i64") if extra
+      families[family] = folds.join(",")
+      fixtures[family] = payload_setup
+      columns[family] = slots
+      group_keys[family] = keys if keys
+      shared_reads[family] = folds if kind == "whole" && form == "payload"
+      answers[family] = "#{kind}_#{form}_sql"
+      equal_work[family] = !extra
+    end
+  end
+end
+# The drivers checksum numeric results. Grouping by the actual body
+# distinguishes byte values even when all the presence bits agree.
+body_groups = {"l" => 34, "m" => 4, "l,m" => 136}
+{"group_label_key" => "l", "group_raw_key" => "m"}.each do |family, slot|
+  families[family] = "sum(k),count(*)"
+  columns[family] = "k,#{slot}"
+  group_keys[family] = slot
+  fixtures[family] = payload_setup
+  equal_work[family] = false
 end
 outputs = {}
 cases = families.flat_map do |family, aggregates|
   grouped = family != "whole" && !family.start_with?("whole_")
   keys = group_keys.fetch(family, "k")
-  key = grouped ? "#{keys}," : ""
+  key = grouped && !body_groups.key?(keys) ? "#{keys}," : ""
   tail = grouped ? " GROUP BY #{keys}" : ""
   operand = family == "computed" ? "v+v" : "v"
   value = family == "computed" ? "v+v AS v" : "v"
   slots = columns.fetch(family, "k,#{value}")
   reversed = columns.key?(family) ? slots.split(",").reverse.join(",") : "#{operand} AS x,k AS g"
   forwarded = columns.fetch(family, "g AS k,x AS v")
+  if family.include?("_aliases_")
+    reversed = "l,v,k"
+    forwarded = "#{slots},l AS spare"
+  end
   predicate_key = columns.key?(family) ? "k" : "g"
   cutoff = family == "sparse" ? 59 : 31
   body = "SELECT #{slots} FROM s WHERE k>#{cutoff}"
@@ -122,8 +166,13 @@ cases = families.flat_map do |family, aggregates|
     "reader" => "WITH c AS MATERIALIZED (SELECT #{reversed} FROM s WHERE k>=16) #{outer} (SELECT #{forwarded} FROM c WHERE #{predicate_key}>#{cutoff}) d"
   }
   if family.include?("_forward_")
-    # Demand through a chain of bare aliases stops at an owned result.
-    variants = variants.slice("derived", "inline", "chain")
+    variants.delete("direct")
+  elsif fixtures[family].equal?(payload_setup)
+    variants = variants.slice("materialized", "reader")
+    if shared_reads.key?(family)
+      reads = shared_reads.fetch(family).map { |agg| "(SELECT #{agg} FROM p WHERE k>31)" }
+      variants["shared"] = "WITH p AS MATERIALIZED (SELECT #{slots} FROM s WHERE k>=16) SELECT #{reads.join(',')}"
+    end
   elsif family == "computed"
     # Move the addition across the boundary, keeping both the input
     # and the result fixed. Materialization must still happen once.
@@ -144,7 +193,7 @@ cases = families.flat_map do |family, aggregates|
     variants["pair"] = "WITH p AS MATERIALIZED (SELECT k,v FROM s WHERE k>=16),q AS MATERIALIZED (SELECT v FROM s WHERE k>31) " \
       "SELECT (SELECT sum(v)::i64 FROM p WHERE k>31),(SELECT count(v) FROM q),(SELECT count(*) FROM p WHERE k>31)"
   end
-  outputs[family] = group_keys.key?(family) ? 448 : (grouped ? 63 - cutoff : 1)
+  outputs[family] = body_groups.fetch(keys) { keys == "k,w" ? 448 : (grouped ? 63 - cutoff : 1) }
   variants.map do |variant, query|
     {"name" => "projection_#{family}_#{variant}", "kind" => "query", "dataset" => "scratch",
      "seed" => 30, "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
@@ -152,7 +201,7 @@ cases = families.flat_map do |family, aggregates|
      "setup_sql" => fixtures.fetch(family, BenchPaths::KERNEL_SETUP), "sql" => query + tail}
   end
 end
-abort "incomplete projection matrix" unless cases.map { |c| c.fetch("name") }.uniq.size == 320
+abort "incomplete projection matrix" unless cases.map { |c| c.fetch("name") }.uniq.size == 362
 
 resume = ENV["usage_resume"]
 abort "resume restores the time target" if resume && ENV["usage_time_ms"]
@@ -193,8 +242,12 @@ BenchRun.lock do
       if equal_work.fetch(family)
         abort "#{name} unequal SQL and callback profiles" unless nodes == profiles.fetch("projection_#{reference}_#{variant}")
       end
-      totals = nodes.filter_map { |node| node[6].take(2) if node[4] == "Aggregate" }
-      abort "#{name} aggregate cardinality #{totals.inspect}" unless totals == [[outputs.fetch(family), kept]]
+      # Scalar subplans are absent from the outer plan tree. Check their
+      # combined aggregate inputs in the execution paths below.
+      if variant != "shared"
+        totals = nodes.filter_map { |node| node[6].take(2) if node[4] == "Aggregate" }
+        abort "#{name} aggregate cardinality #{totals.inspect}" unless totals == [[outputs.fetch(family), kept]]
+      end
     end
     # Require exactly one complete result per materialized producer.
     expected_ctes = case variant
@@ -207,18 +260,23 @@ BenchRun.lock do
       node[6][0] if node[4].start_with?("CTE ") && node[5] == "materialized"
     end
     abort "#{name} CTE row counts #{ctes.inspect} on #{core}" unless ctes == expected_ctes
+    readers = variant == "shared" ? (family == "whole" ? 3 : shared_reads.fetch(family).size) : 0
     inputs = case variant
     when "direct" then [scanned]
     when "materialized", "sealed" then [kept]
     when "reader", "producer", "consumer" then [kept, buffered]
-    when "shared" then [3 * kept, 3 * buffered]
+    when "shared" then [readers * kept, readers * buffered]
     when "pair" then [3 * kept, 2 * buffered + kept]
     else [kept, scanned]
     end
     allowed = ["#{kind}/typed"]
     allowed << "#{kind}/packed" if variant == "direct"
+    # A batch fold over rows rebuilt by either projection still loses
+    # the owned representation. Exclude only scalar subquery output.
+    owned = !ctes.empty? && (fixtures[family].equal?(payload_setup) || family.include?("_forward_"))
     abort "#{name} lost batch #{kind} on #{core}: #{events.inspect}" unless
       folds.all? { |event| allowed.include?(event.first) && event[3] == 0 } &&
+      (!owned || events.none? { |label, _, rows| %w[project/row project/column].include?(label) && rows > readers }) &&
       inputs.include?(folds.sum { |event| event[2] }) && events.none? { |event| event.first == "fallback/#{kind}" }
     report << [name, core, format("%.2f", row.fetch("ns_per_op") / 1000.0), profiles.fetch(name).first[2],
                cost, events.map(&:first).join(" "), row["allocs_per_op"]&.round(2), row["bytes_per_op"]&.round]

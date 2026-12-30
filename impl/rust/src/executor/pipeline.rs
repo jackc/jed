@@ -18,9 +18,16 @@ pub(crate) use owned::CteBuffer;
 /// fixed-width slot preserves its unconverted bits and separate validity.
 /// An unrequested logical column has no slot, including on a slow suffix.
 #[derive(Clone, Copy)]
+enum BoundSlot {
+    Word(usize),
+    Body(usize),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct BoundColumns<'a> {
     columns: &'a [&'a [Option<i64>]],
-    slots: &'a [Option<usize>],
+    slots: &'a [Option<BoundSlot>],
+    owned: Option<(&'a chain::Mixed, &'a owned::Block, usize)>,
     pub rows: &'a [u8],
     pub types: &'a [ColType],
 }
@@ -28,10 +35,26 @@ pub(super) struct BoundColumns<'a> {
 impl BoundColumns<'_> {
     #[inline]
     pub fn get(self, c: usize, i: usize) -> Option<i64> {
-        self.columns[self.slots[c]?][self.rows[i] as usize]
+        let BoundSlot::Word(slot) = self.slots[c]? else {
+            return None;
+        };
+        self.columns[slot][self.rows[i] as usize]
+    }
+
+    pub fn present(self, c: usize, i: usize) -> bool {
+        let row = self.rows[i] as usize;
+        match self.slots[c] {
+            Some(BoundSlot::Body(source)) => self.owned.unwrap().1[source][row].is_some(),
+            Some(BoundSlot::Word(slot)) => self.columns[slot][row].is_some(),
+            None => false,
+        }
     }
 
     pub fn value(self, c: usize, i: usize) -> Value {
+        if let Some(BoundSlot::Body(source)) = self.slots[c] {
+            let (m, block, b) = self.owned.unwrap();
+            return m.value(source, b, self.rows[i] as usize, &block[source]);
+        }
         match self.get(c, i) {
             None => Value::Null,
             Some(x) => match &self.types[c] {

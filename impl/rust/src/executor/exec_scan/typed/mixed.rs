@@ -53,12 +53,13 @@ impl MixedWindow {
         types: &[ColType],
         batch: Option<&HostBatch>,
         env: &EvalEnv,
+        sealed: bool,
     ) -> Option<Self> {
         if !plan.group_exprs.is_empty() || plan.agg_specs.len() > SLOTS {
             return None;
         }
         let db = env.exec;
-        let keys = Keys::bind(&plan.group_keys, types)?;
+        let keys = Keys::bind_source(&plan.group_keys, types, sealed)?;
         let mut units = if keys.is_some() { COSTS.state_entry } else { 0 };
         let mut inputs = Vec::new();
         let mut tags = Vec::new();
@@ -80,7 +81,9 @@ impl MixedWindow {
             let mut float_units = 0;
             let operand = if let Some(RExpr::Column(c)) = &spec.operand
                 && matches!(spec.plan, AggPlan::Count)
-                && pipeline::word_carrier(types.get(*c)?).is_some()
+                && (pipeline::word_carrier(types.get(*c)?).is_some()
+                    || (sealed
+                        && matches!(&types[*c], ColType::Host(h) if h.class() == crate::layout_gen::LayoutClass::Varbytes)))
             {
                 Operand::Present(*c)
             } else if let Some(e) = &spec.operand {
@@ -293,7 +296,7 @@ impl MixedWindow {
             whole,
             meter,
             progress,
-            |_, _| {},
+            |_, _, _| {},
         )
     }
 
@@ -306,7 +309,7 @@ impl MixedWindow {
         whole: &mut [Acc],
         meter: &mut Meter,
         progress: &mut Progress,
-        mut resident: impl FnMut(usize, i64),
+        mut resident: impl FnMut(usize, i64, i64),
     ) -> Result<()> {
         // Advance one scan position at a time. A variable-width exact
         // numerator can force handover after any complete group row.
@@ -355,7 +358,7 @@ impl MixedWindow {
                         };
                         let present = match source {
                             Source::Leaf(node, start) => !node.col_is_null(start + offset, *c),
-                            Source::Projected(cols) => cols.get(*c, offset).is_some(),
+                            Source::Projected(cols) => cols.present(*c, offset),
                         };
                         *n += i64::from(present);
                     }
@@ -388,7 +391,7 @@ impl MixedWindow {
             if let Some(groups) = table.as_deref_mut()
                 && groups.bounded
             {
-                resident(groups.groups.len(), groups.resident);
+                resident(groups.groups.len(), groups.resident, groups.key_payload);
                 if rejected || groups.resident > self.budget {
                     groups.handover()?;
                     break;
@@ -421,7 +424,7 @@ impl<'a> ProjectedFold<'a> {
             return None;
         }
         let host = HostBatch::for_fold(plan, env);
-        let window = MixedWindow::bind(plan, types, host.as_ref(), env)?;
+        let window = MixedWindow::bind(plan, types, host.as_ref(), env, sealed)?;
         let mut table = GroupTable::new(env.exec, plan, meter);
         if sealed {
             // The eager reader accounts for all overlapping structures,
@@ -449,6 +452,10 @@ impl<'a> ProjectedFold<'a> {
         self.table.groups.len() as i64
     }
 
+    pub fn key_payload(&self) -> i64 {
+        self.table.key_payload
+    }
+
     pub fn finish(self, meter: &mut Meter) -> Result<LaneGroups> {
         self.table.finish(meter)
     }
@@ -460,7 +467,7 @@ impl<'a> ProjectedFold<'a> {
         meter: &mut Meter,
         mut pending: i64,
         through: impl Fn(usize, usize) -> i64,
-        mut resident: impl FnMut(usize, i64),
+        mut resident: impl FnMut(usize, i64, i64),
     ) -> Result<()> {
         let n = input.rows.len();
         if n == 0 {
@@ -562,7 +569,11 @@ impl<'a> ProjectedFold<'a> {
                 },
             )?;
             if self.table.bounded {
-                resident(self.table.groups.len(), self.table.resident);
+                resident(
+                    self.table.groups.len(),
+                    self.table.resident,
+                    self.table.key_payload,
+                );
             }
         }
         meter.charge(pending);

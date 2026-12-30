@@ -17,6 +17,7 @@ import {
 import { HostBatch, bindOrderedFold } from "./host_batch.ts";
 import { intEntryValue } from "./host_type.ts";
 import { integerColumn } from "./integer_pipeline.ts";
+import { bodyValue, type BodyColumns } from "./integer_cte.ts";
 import type { ProjectedColumns } from "./integer_window.ts";
 import { AggregateFilters } from "./span_filter.ts";
 import { minOf } from "./types.ts";
@@ -30,6 +31,7 @@ export function bindProjectedFold(
   meter: Meter,
   streamed: boolean,
   replace?: (delta: number) => boolean,
+  bodies?: BodyColumns,
 ) {
   const ci = plan.rels[0]!.cte;
   const source = ci === undefined ? undefined : env.ctes.bindings[ci]!.source;
@@ -45,13 +47,18 @@ export function bindProjectedFold(
         : col.kind === "host"
           ? hostColType(col.t)
           : undefined;
-    if (!t || (col.kind === "float" ? col.ty !== input.floats[i]?.width : !integerColumn(t)))
+    if (
+      !t ||
+      (!bodies?.[i] &&
+        (col.kind === "float" ? col.ty !== input.floats[i]?.width : !integerColumn(t)))
+    )
       return null;
     types[i] = t;
   }
   // Sealed blocks contain exact compact keys. The streamed adapter can
   // carry wide operands but the integer group index needs exact numbers.
   for (const c of plan.groupKeys) {
+    if (bodies?.[c]) continue;
     if (!integerColumn(types[c])) return null;
     if (streamed) {
       const t = types[c]!;
@@ -91,6 +98,8 @@ export function bindProjectedFold(
   const at = (j: number, c: number) => {
     const x = input.read(c, j);
     if (x === null) return nullValue();
+    const body = bodies?.[c];
+    if (body) return bodyValue(body, Number(x));
     const f = input.floats[c];
     if (f) return f.width === "f32" ? float32Value(Number(x)) : float64Value(Number(x));
     const t = types[c]!;

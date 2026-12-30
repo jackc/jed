@@ -117,8 +117,8 @@ func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
 		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
 }
 
-// These payloads remain opaque to the expression lanes. They may appear
-// in a retained join input, including when some columns are untouched.
+// A retained join input can also keep opaque binary values outside
+// the expression lanes, including when some columns are untouched.
 func retainedBinary(t *colType) bool {
 	return t.Host != nil && (t.Scalar.isClass(layoutBytes) || t.Scalar.isClass(layoutVarbytes))
 }
@@ -274,9 +274,15 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		}
 		var part []byte
 		switch c.class {
+		case layoutVarbytes:
+			if c.host == nil || !c.host.customKey() {
+				part = encodeTerminated(c.textAt(i))
+				break
+			}
+			fallthrough
 		case layoutBytes:
 			var err error
-			part, err = encodeTypedKey(types[j], c.binary[i], nil)
+			part, err = encodeTypedKey(types[j], c.value(i), nil)
 			if err != nil {
 				return nil, false, err
 			}
@@ -285,8 +291,6 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 			part = buf.encode(c.words(i), c.decScale)
 		case layoutBool:
 			part = encodeBool(c.bit(i) != 0)
-		case layoutVarbytes:
-			part = encodeTerminated(c.textAt(i))
 		case layoutFloat32:
 			part = encodeFloat32Key(math.Float32bits(c.f32[i]))
 		case layoutFloat64:
@@ -403,7 +407,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			}
 		}
 	}
-	if !p.isAgg && !p.hasWindow && !p.distinct && p.distinctOn == 0 && len(p.order) > 0 && directOrder(p) {
+	if !p.isAgg && !p.hasWindow && !p.distinct && p.distinctOn == 0 && len(p.order) > 0 && directOrder(p) && nativeOrderSlots(p.order, combinedTypes) {
 		out.pairs = newJoinPositions(inputs, driver, combinedTypes, p.order, out.budget)
 	}
 	on := p.joinOn(0)

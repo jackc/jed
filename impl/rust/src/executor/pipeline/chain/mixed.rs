@@ -6,12 +6,25 @@ use std::rc::Rc;
 enum Lane {
     Integer,
     Host(HostEntry),
+    Body(usize),
     Word(Word),
     Text(Vec<Option<String>>),
     Decimal(Vec<Option<i128>>),
 }
+
+// One immutable arena per distinct projected byte source. The block
+// slot is its nullable length, so COUNT and memory accounting do not
+// need to visit the bytes. A present empty body has length Some(0).
+struct Bodies {
+    column: usize,
+    ty: HostEntry,
+    starts: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
 pub(in crate::executor::pipeline) struct Mixed {
     lanes: Vec<Lane>,
+    bodies: Vec<Bodies>,
     starts: Vec<usize>,
     pub(super) slots: Vec<Option<fixed::Slot>>,
     pub(super) width: usize,
@@ -20,9 +33,22 @@ pub(in crate::executor::pipeline) struct Mixed {
 
 impl Mixed {
     pub(super) fn variable(&self) -> bool {
-        self.lanes
-            .iter()
-            .any(|c| matches!(c, Lane::Text(_) | Lane::Decimal(_)))
+        !self.bodies.is_empty()
+            || self
+                .lanes
+                .iter()
+                .any(|c| matches!(c, Lane::Text(_) | Lane::Decimal(_)))
+    }
+
+    pub(super) fn has_bodies(&self) -> bool {
+        !self.bodies.is_empty()
+    }
+
+    fn body_len(&self, c: usize) -> Option<i64> {
+        let Lane::Body(slot) = self.lanes[c] else {
+            return None;
+        };
+        Some(self.bodies[slot].bytes.len() as i64)
     }
 
     pub(in crate::executor::pipeline) fn value(
@@ -35,12 +61,116 @@ impl Mixed {
         match &self.lanes[c] {
             Lane::Integer => col[i].map_or(Value::Null, Value::Int),
             Lane::Host(h) => col[i].map_or(Value::Null, |v| host_int_value_of(h, v)),
+            Lane::Body(slot) => col[i].map_or(Value::Null, |len| {
+                let column = &self.bodies[*slot];
+                let start = column.starts[self.starts[b] + i];
+                let body = &column.bytes[start..start + len as usize];
+                crate::host_type::host_value_of(&column.ty, body.to_vec())
+            }),
             Lane::Word(ty) => col[i].map_or(Value::Null, |v| ty.value(v)),
             Lane::Text(v) => v[self.starts[b] + i]
                 .clone()
                 .map_or(Value::Null, Value::Text),
             Lane::Decimal(v) => self.slots[c].unwrap().value(v[self.starts[b] + i]),
         }
+    }
+}
+
+// A CTE reference admits each touched column once. A derived table
+// admits each output (including aliases), then relinquishes the ones
+// its consumer does not touch. Keep the original column ordinals so a
+// filter, OFFSET or LIMIT can measure precisely its surviving spans.
+pub(super) struct ReaderPayload {
+    touched: Vec<usize>,
+    projected: Vec<usize>,
+    input: Vec<usize>,
+    pub original: i64,
+    pub max_projection: i64,
+    pub max_keys: i64,
+    pub matched: i64,
+    pub emitted: i64,
+    pub admitted: i64,
+    pub filtered: i64,
+}
+
+impl ReaderPayload {
+    pub fn bind(m: &Mixed, stage: Option<&SelectPlan>, plan: &SelectPlan) -> Option<Self> {
+        if m.lanes
+            .iter()
+            .any(|l| matches!(l, Lane::Text(_) | Lane::Decimal(_)))
+        {
+            return None;
+        }
+        let touched: Vec<_> = stage.unwrap_or(plan).rel_masks[0]
+            .iter()
+            .enumerate()
+            .filter_map(|(c, &used)| (used && m.body_len(c).is_some()).then_some(c))
+            .collect();
+        let mut projected = Vec::new();
+        let mut input = Vec::new();
+        let mut max_keys = 0;
+        for (c, &used) in plan.rel_masks[0].iter().enumerate() {
+            let source = match stage {
+                Some(s) => match s.projections[c] {
+                    RExpr::Column(i) => i,
+                    _ => continue,
+                },
+                None => c,
+            };
+            if let Some(size) = m.body_len(source) {
+                projected.push(source);
+                if used {
+                    input.push(source);
+                    max_keys += size * plan.group_keys.iter().filter(|&&k| k == c).count() as i64;
+                }
+            }
+        }
+        let total = |cols: &[usize]| cols.iter().map(|&c| m.body_len(c).unwrap()).sum();
+        Some(Self {
+            original: total(&touched),
+            max_projection: if stage.is_some() {
+                total(&projected)
+            } else {
+                total(&input)
+            },
+            max_keys,
+            touched,
+            projected,
+            input,
+            matched: 0,
+            emitted: 0,
+            admitted: 0,
+            filtered: 0,
+        })
+    }
+
+    fn sum(block: &owned::Block, cols: &[usize], rows: &[u8]) -> i64 {
+        cols.iter()
+            .map(|&c| {
+                let lengths = &block[c];
+                rows.iter()
+                    .map(|&i| lengths[i as usize].unwrap_or(0))
+                    .sum::<i64>()
+            })
+            .sum()
+    }
+
+    pub fn matches(&mut self, block: &owned::Block, rows: &[u8]) {
+        self.matched += Self::sum(block, &self.touched, rows);
+    }
+
+    pub fn project(&mut self, block: &owned::Block, rows: &[u8]) {
+        let size = Self::sum(block, &self.projected, rows);
+        self.emitted += size;
+        self.admitted += if self.projected.len() == self.input.len() {
+            size
+        } else {
+            Self::sum(block, &self.input, rows)
+        };
+    }
+
+    pub fn filter(&mut self, block: &owned::Block, rows: &[u8]) {
+        self.filtered += Self::sum(block, &self.input, rows);
     }
 }
 
@@ -66,19 +196,28 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     let source = store.col_types();
     let (cols, mut aliases) = text_inputs(source, &plan.rel_masks[0]);
     let mut fixed = fixed::Program::default();
-    let Some(mut p) = Project::bind(plan, source, &mut aliases, &mut fixed, true, None, None)
-    else {
+    let Some(mut p) = Project::bind(
+        plan,
+        source,
+        &mut aliases,
+        &mut fixed,
+        true,
+        None,
+        None,
+        true,
+    ) else {
         return Ok(None);
     };
     let mut lanes = Vec::new();
+    let mut bodies = Vec::<Bodies>::new();
+    let mut distinct = Vec::new();
+    let mut gathered = vec![false; source.len()];
     for (c, expr) in plan.projections.iter().enumerate() {
-        if gather
-            && (!matches!(expr, RExpr::Column(_))
-                || plan.projections[..c]
-                    .iter()
-                    .any(|e| matches!((e,expr),(RExpr::Column(a),RExpr::Column(b)) if a==b)))
-        {
-            return Ok(None);
+        if gather {
+            let RExpr::Column(i) = expr else {
+                return Ok(None);
+            };
+            distinct.push(!std::mem::replace(&mut gathered[*i], true));
         }
         lanes.push(if aliases[c].is_some() {
             Lane::Text(vec![])
@@ -86,6 +225,20 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             Lane::Decimal(vec![])
         } else if let Some(ty) = p.word(c) {
             Lane::Word(ty)
+        } else if let Some(input) = p.bytes.iter().find(|b| b.slot == c) {
+            let slot = bodies
+                .iter()
+                .position(|b| b.column == input.column)
+                .unwrap_or_else(|| {
+                    bodies.push(Bodies {
+                        column: input.column,
+                        ty: input.ty.entry.clone(),
+                        starts: Vec::new(),
+                        bytes: Vec::new(),
+                    });
+                    bodies.len() - 1
+                });
+            Lane::Body(slot)
         } else if let ColType::Host(h) = &types[c] {
             Lane::Host(h.entry.clone())
         } else {
@@ -95,12 +248,13 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     let extra = if !gather {
         0
     } else if store.is_file_backed() {
-        MEMORY_VALUE * types.len() as i64
+        MEMORY_VALUE * distinct.iter().filter(|&&b| b).count() as i64
     } else {
         MEMORY_ROW + MEMORY_VALUE * source.len() as i64
     };
     let mut m = Mixed {
         lanes,
+        bodies,
         starts: vec![],
         slots: fixed.columns.clone(),
         width: fixed.values.len(),
@@ -116,7 +270,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     };
     let predicate = match &p.test {
         None => 0,
-        Some(Test::Integer(_, _, unit)) if writer.is_some() && store.is_file_backed() => *unit,
+        Some(Test::Integer(_, _, unit)) if store.is_file_backed() => *unit,
         _ if gather => return Ok(None),
         _ => 0,
     };
@@ -134,6 +288,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     let mut scan = meter.accrued;
     let (mut scanned, mut kept) = (0, 0);
     let mut filter = 0;
+    let mut gathered_payload = 0;
     let mut declined = false;
     store.store_scan(bound, plan.phys.pk_reverse).fold_prefix(
         INTEGER_BATCH,
@@ -162,6 +317,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                 return Ok(true);
             }
             let mut text = vec![None; cols.len()];
+            let mut bodies = vec![None; m.bodies.len()];
             let mut block = vec![vec![]; data.types.len()];
             let mut pending = 0;
             let start = data.len;
@@ -174,6 +330,13 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                 pending += COSTS.storage_row_read;
                 scan += COSTS.storage_row_read;
                 scanned += 1;
+                for (body, column) in bodies.iter_mut().zip(&m.bodies) {
+                    let Ok(value) = node.bytes_at(i, column.column, false) else {
+                        declined = true;
+                        return Ok(false);
+                    };
+                    *body = value;
+                }
                 for (v, &c) in text.iter_mut().zip(&cols) {
                     let Ok(s) = node.text_at(i, c) else {
                         declined = true;
@@ -204,28 +367,40 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                     declined = true;
                     return Ok(false);
                 }
-                let payload = m
-                    .lanes
-                    .iter()
-                    .enumerate()
-                    .map(|(c, lane)| match lane {
+                let mut payload = 0;
+                let mut temporary = 0;
+                for (c, lane) in m.lanes.iter().enumerate() {
+                    let len = match lane {
                         Lane::Integer | Lane::Word(_) | Lane::Host(_) => 0,
+                        Lane::Body(slot) => bodies[*slot].map_or(0, <[u8]>::len),
                         Lane::Text(_) => text[aliases[c].unwrap()].map_or(0, str::len),
                         Lane::Decimal(_) => {
                             fixed.values[m.slots[c].unwrap().index].map_or(0, fixed::payload)
                         }
-                    })
-                    .sum::<usize>() as i64;
+                    } as i64;
+                    payload += len;
+                    if gather && distinct[c] {
+                        temporary += len;
+                    }
+                }
                 if !meter
                     .query
-                    .try_reserve(row_bytes + payload + extra + if gather { payload } else { 0 })
+                    .try_reserve(row_bytes + payload + extra + temporary)
                 {
                     declined = true;
                     return Ok(false);
                 }
+                gathered_payload += temporary;
+                for (body, column) in bodies.iter().zip(&mut m.bodies) {
+                    column.starts.push(column.bytes.len());
+                    if let Some(span) = body {
+                        column.bytes.extend_from_slice(span);
+                    }
+                }
                 for (c, lane) in m.lanes.iter_mut().enumerate() {
                     match lane {
                         Lane::Integer | Lane::Word(_) | Lane::Host(_) => {}
+                        Lane::Body(slot) => p.slots[c] = bodies[*slot].map(|b| b.len() as i64),
                         Lane::Decimal(v) => v.push(fixed.values[m.slots[c].unwrap().index]),
                         Lane::Text(v) => v.push(text[aliases[c].unwrap()].map(str::to_owned)),
                     }
@@ -253,7 +428,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
         return Ok(None);
     }
     if gather {
-        meter.release_query(extra * data.len as i64 + m.payload)
+        meter.release_query(extra * data.len as i64 + gathered_payload)
     }
     if let Some(p) = engine.explain_actual.borrow_mut().as_mut() {
         p.begin_frame();

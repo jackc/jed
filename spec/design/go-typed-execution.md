@@ -5741,10 +5741,11 @@ perform the prescribed handover or report the first error. Compare against the
 
 The first resident readers use the following eligibility boundaries.
 
-- An owned mixed projection reads a single base scan. The grouped consumer
-  reads all its columns without a residual filter, optionally through a
-  derived table that permutes them once without dropping rows. Other consumers can read
-  the same blocks through the masked row adapter.
+- An owned mixed projection reads a single base scan. Readers can use
+  [owned host columns](#owned-host-columns) with numeric slots across a
+  selection or a projection. Separate text and decimal lanes retain
+  their earlier permutation-only rules. Other consumers can read the
+  same blocks through the masked row adapter.
 - A direct group can carry Boolean and floating-point keys and extrema.
   A single integer comparison can select between two integer expressions
   in CASE. COALESCE reads integer expressions until one is present.
@@ -5772,6 +5773,37 @@ The first resident readers use the following eligibility boundaries.
   for each distinct partition including NULL and rank before slicing so an
   OFFSET inside a partition preserves the correct row number. Incompatible
   orders and set conversions use the general executor.
+
+## Owned host columns
+
+A materialized projection can store variable-width host bodies in
+immutable column blocks alongside fixed-width slots. Bind by layout
+and operation. Preserve the original bytes, NULLs, resolved host type
+and output order. Arbitrary bodies need no text conversion. Neither a
+key encoding nor a comparison key substitutes for a value. Use binary
+grouping only for types with the corresponding equality semantics.
+Retain validation, deferred read and error ordering requirements.
+
+Own every projected slot once the producer completes. Aliases may
+share immutable storage. A reference can skip a slot, test its validity,
+group by its contents or pass the value to an ordinary consumer. Opaque
+types and types with custom keys can supply presence independently of
+their comparison support. Give each reference independent positions,
+selection and scratch. Keep these
+properties through permutations and additional filtering. In particular
+a numeric aggregate or callback need not reconstruct rows to cross a
+block containing variable-width data. A row adapter must reconstruct
+the original typed values for other consumers.
+
+Apply the [ordinary memory accounting](memory.md#3-the-logical-size-schedule)
+to each logical copy. Count aliases separately, measure reference rows
+under their own touched masks and account for actual selected payloads,
+including grouping keys and overlapping results. Account for the full
+producer until its normal release. Keep both cost ceilings, charge
+each logical visit and preserve the ordinary spill handover. Establish
+safe admission before dispatching callbacks that cannot be replayed.
+The [benchmark matrix](benchmarks.md#aggregate-combinations) checks
+both the owned result and its readers.
 
 ## Reusing fixed-width materialized CTE payloads in Go
 

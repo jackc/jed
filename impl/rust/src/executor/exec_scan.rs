@@ -4696,7 +4696,7 @@ impl Engine {
                         && floats.is_none()
                         && integers.is_none()))
             {
-                typed::MixedWindow::bind(plan, col_types, host.as_ref(), env)
+                typed::MixedWindow::bind(plan, col_types, host.as_ref(), env, false)
             } else {
                 None
             };
@@ -5239,6 +5239,7 @@ pub(crate) struct GroupTable<'a> {
     bounded: bool,
     base: i64,
     resident: i64,
+    key_payload: i64,
     spilled: Option<super::blocking_spill::LaneGroupSpill>,
 }
 impl<'a> GroupTable<'a> {
@@ -5262,6 +5263,7 @@ impl<'a> GroupTable<'a> {
             bounded,
             base,
             resident: 0,
+            key_payload: 0,
             spilled: None,
         }
     }
@@ -5271,7 +5273,9 @@ impl<'a> GroupTable<'a> {
         Ok(match self.index.get(keys, &self.groups) {
             Ok(g) => g,
             Err(key) => {
-                let entry = self.base + keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
+                let payload = keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
+                self.key_payload += payload;
+                let entry = self.base + payload;
                 if self.bounded {
                     // The bounded table reserves what it measures (memory.md §6.6).
                     *rejected |= !self.charge.try_reserve_direct(entry);

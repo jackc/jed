@@ -154,7 +154,7 @@ impl<'a> Bind<'a> {
 
 pub(super) enum SourceWindow<'a> {
     Leaf(&'a Node, Range<usize>, bool),
-    Block(&'a owned::Block),
+    Block(&'a owned::Block, Option<(&'a Mixed, usize)>),
 }
 
 struct Window<'a> {
@@ -242,6 +242,7 @@ impl Program {
         residual: &mut i64,
         log: Option<&paths::PathLog>,
         mut prices: Option<&mut [i64]>,
+        mut payload: Option<&mut mixed::ReaderPayload>,
     ) -> std::result::Result<Window<'a>, ()> {
         let mut window = Window {
             columns: [&[]; MAX_SLOTS],
@@ -264,7 +265,7 @@ impl Program {
         } else {
             window.count = match &source {
                 SourceWindow::Leaf(_, span, _) => span.len(),
-                SourceWindow::Block(cols) => cols[0].len(),
+                SourceWindow::Block(cols, _) => cols[0].len(),
             };
             window.rows = std::array::from_fn(|i| i as u8);
         }
@@ -303,6 +304,9 @@ impl Program {
                     window.count = kept;
                 }
                 Step::Window(i) => {
+                    if let (Some(p), SourceWindow::Block(block, _)) = (&mut payload, &source) {
+                        p.matches(block, &window.rows[..window.count]);
+                    }
                     let stage = &mut stages[*i];
                     stage.matches += window.count as i64;
                     let skip = stage.skip.min(window.count as i64) as usize;
@@ -313,6 +317,9 @@ impl Program {
                     }
                     stage.left -= window.count as i64;
                     stage.count += window.count as i64;
+                    if let (Some(p), SourceWindow::Block(block, _)) = (&mut payload, &source) {
+                        p.project(block, &window.rows[..window.count]);
+                    }
                     if let Some(prices) = prices.as_deref_mut() {
                         for &row in &window.rows[..window.count] {
                             prices[row as usize] += stage.unit;
@@ -326,7 +333,7 @@ impl Program {
                     let rows = &window.rows[..window.count];
                     window.columns[next] = match *op {
                         Operation::Read(c, ty) => match &source {
-                            SourceWindow::Block(cols) => &cols[c],
+                            SourceWindow::Block(cols, _) => &cols[c],
                             SourceWindow::Leaf(node, span, _) => {
                                 Self::gather(
                                     self.selection.as_ref(),
@@ -360,6 +367,9 @@ impl Program {
                     next += 1;
                 }
             }
+        }
+        if let (Some(p), SourceWindow::Block(block, _)) = (payload, &source) {
+            p.filter(block, &window.rows[..window.count]);
         }
         Ok(window)
     }
@@ -398,7 +408,7 @@ impl<'a> Bind<'a> {
         for (i, stage) in fold.stages.iter().enumerate() {
             let terminal = i == plans.len();
             if !stage.branches.is_empty()
-                || !stage.bytes.is_empty()
+                || (leaf && !stage.bytes.is_empty())
                 || (!terminal && !stage.decimal_ops.is_empty())
                 || stage.exprs.len() > MAX_SLOTS
             {
@@ -516,9 +526,14 @@ impl Reduction {
         meter: &Meter,
         log: Option<&paths::PathLog>,
     ) -> std::result::Result<i64, ()> {
-        let window =
-            self.program
-                .run(source, &mut fold.stages, &mut fold.filter_cost, log, None)?;
+        let window = self.program.run(
+            source,
+            &mut fold.stages,
+            &mut fold.filter_cost,
+            log,
+            None,
+            None,
+        )?;
         fold.done = fold.stages.iter().any(|s| s.left == 0);
         let n = window.count;
         if n == 0 {
@@ -682,6 +697,7 @@ impl Writer {
             &mut 0,
             log,
             None,
+            None,
         )?;
         self.rows[..window.count].copy_from_slice(&window.rows[..window.count]);
         Ok(window.count)
@@ -749,7 +765,7 @@ impl Writer {
 /// consumer directly, without an eager terminal operand projection.
 pub(super) struct Projected<'a> {
     program: Program,
-    slots: Vec<Option<usize>>,
+    slots: Vec<Option<BoundSlot>>,
     types: Vec<ColType>,
     pub consumer: exec_scan::ProjectedFold<'a>,
     // A spilling map commits a new entry only after its first row.
@@ -792,11 +808,22 @@ impl<'a> Projected<'a> {
         // columns demanded by the aggregate, its keys and predicates.
         let slots = (0..types.len())
             .map(|c| {
-                if plan.rel_masks[0][c] {
-                    Some(Some(bind.column(c)?))
-                } else {
-                    Some(None)
+                if !plan.rel_masks[0][c] {
+                    return Some(None);
                 }
+                if fold.budget.payload.is_some()
+                    && matches!(&types[c], ColType::Host(h) if h.class() == crate::layout_gen::LayoutClass::Varbytes)
+                {
+                    let source = match plans.last() {
+                        Some(p) => match p.projections[c] {
+                            RExpr::Column(source) => source,
+                            _ => return None,
+                        },
+                        None => c,
+                    };
+                    return Some(Some(BoundSlot::Body(source)));
+                }
+                Some(Some(BoundSlot::Word(bind.column(c)?)))
             })
             .collect::<Option<_>>()?;
         let detailed = leaf
@@ -827,6 +854,7 @@ impl<'a> Projected<'a> {
                 &mut fold.filter_cost,
                 env.exec.paths.as_deref(),
                 prices,
+                fold.budget.payload.as_deref_mut(),
             )
             .map_err(|()| {
                 EngineError::new(SqlState::NumericValueOutOfRange, "integer out of range")
@@ -843,9 +871,9 @@ impl<'a> Projected<'a> {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<()> {
-        let (n, reverse) = match &source {
-            SourceWindow::Leaf(_, span, reverse) => (span.len(), *reverse),
-            SourceWindow::Block(_) => (0, false),
+        let (n, reverse, owned) = match &source {
+            SourceWindow::Leaf(_, span, reverse) => (span.len(), *reverse, None),
+            SourceWindow::Block(block, mixed) => (0, false, mixed.map(|(m, b)| (m, *block, b))),
         };
         let mut prices = self.prices.as_deref_mut();
         if let Some(p) = &mut prices {
@@ -853,6 +881,7 @@ impl<'a> Projected<'a> {
         }
         let w = Self::produce(&mut self.program, fold, source, env, prices.as_deref_mut())?;
         let input = BoundColumns {
+            owned,
             columns: &w.columns,
             slots: &self.slots,
             rows: &w.rows[..w.count],
@@ -894,14 +923,21 @@ impl<'a> Projected<'a> {
             read * COSTS.storage_row_read + work
         };
         let budget = &mut fold.budget;
-        self.consumer
-            .consume(input, env, meter, pending, through, |groups, bytes| {
+        self.consumer.consume(
+            input,
+            env,
+            meter,
+            pending,
+            through,
+            |groups, bytes, key_payload| {
                 if budget.reference != 0 {
                     self.committed = groups as i64;
-                    budget.variable = bytes - self.committed * budget.state;
+                    budget.key_payload = key_payload;
+                    budget.variable = bytes - self.committed * budget.state - key_payload;
                     budget.reader_state(self.committed);
                 }
-            })
+            },
+        )
     }
 
     pub fn leaf(
@@ -982,10 +1018,14 @@ impl<'a> Projected<'a> {
         }
         self.consumer.start(meter)?;
         meter.charge(scan);
-        let mut blocks = data.blocks.iter();
+        let mut blocks = data
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(b, block)| SourceWindow::Block(block, data.mixed.as_ref().map(|m| (m, b))));
         while let Some(block) = blocks.next() {
             meter.checkpoint()?;
-            if let Err(error) = self.batch(&mut fold, SourceWindow::Block(block), env, meter) {
+            if let Err(error) = self.batch(&mut fold, block, env, meter) {
                 if matches!(
                     error.state(),
                     SqlState::CostLimitExceeded
@@ -997,18 +1037,12 @@ impl<'a> Projected<'a> {
                 // A sealed reader logically finishes its input before the
                 // first operand. Complete only the unvisited, total producer
                 // work. No aggregate or host call runs in this suffix.
-                if stages.is_empty() && fold.test.is_none() {
+                if stages.is_empty() && fold.test.is_none() && fold.budget.payload.is_none() {
                     fold.kept = data.len as i64;
                 } else {
                     for block in blocks {
                         meter.checkpoint()?;
-                        let w = Self::produce(
-                            &mut self.program,
-                            &mut fold,
-                            SourceWindow::Block(block),
-                            env,
-                            None,
-                        )?;
+                        let w = Self::produce(&mut self.program, &mut fold, block, env, None)?;
                         meter.charge(w.pending);
                     }
                 }
@@ -1022,15 +1056,19 @@ impl<'a> Projected<'a> {
                 }
                 let b = &mut fold.budget;
                 let charged = if b.work.is_some() {
-                    let map = self.committed * b.state + b.variable;
-                    b.peak_map_and_keys = b.peak_map_and_keys.max(map + reached * b.key_row);
+                    let map = self.committed * b.state + b.variable + b.key_payload;
+                    b.peak_map_and_keys = b
+                        .peak_map_and_keys
+                        .max(map + reached * b.key_row + self.consumer.key_payload());
                     self.committed
                 } else {
+                    b.key_payload = self.consumer.key_payload();
                     reached
                 };
                 fold.admit_resident_reader(meter, charged, 0)?;
                 return Err(error);
             }
+            fold.budget.key_payload = self.consumer.key_payload();
             fold.admit_resident_reader(meter, self.consumer.groups(), 0)?;
         }
         fold.record(env, plan, stages, scan);
@@ -1054,9 +1092,14 @@ impl Budget {
     fn resident_reader_fits(&self, meter: &Meter, n: usize, groups: usize, columns: usize) -> bool {
         let groups = groups as i128;
         let digits = 20 * i128::from(crate::costs::MEMORY_DECIMAL_GROUP) * columns as i128;
-        let input = n as i128 * i128::from(self.input_width);
-        let state = groups * (i128::from(self.state) + digits);
-        let keys = groups * i128::from(self.key_row);
+        let key_payload = self.payload.as_ref().map_or(0, |p| i128::from(p.max_keys));
+        let projection = self
+            .payload
+            .as_ref()
+            .map_or(0, |p| i128::from(p.max_projection));
+        let input = n as i128 * i128::from(self.input_width) + projection;
+        let state = groups * (i128::from(self.state) + digits) + key_payload;
+        let keys = groups * i128::from(self.key_row) + key_payload;
         let output = keys + groups * (digits + i128::from(MEMORY_VALUE) * columns as i128);
         let original = i128::from(self.original);
         let peak = (original + input)

@@ -35,6 +35,9 @@ func (k *typedGroupKeys) bind(program *typedExpressions, plan *selectPlan, types
 	for _, col := range plan.groupKeys {
 		var expr *rExpr
 		if col < len(types) {
+			if needsHostKey(&types[col]) {
+				return false
+			}
 			expr = &rExpr{kind: reColumn, index: col}
 		} else {
 			expr = plan.groupExprs[col-len(types)]
@@ -168,6 +171,9 @@ func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int)
 		p.tuple = t
 	} else if class == layoutVarbytes {
 		p.text = newTextGroups()
+		if h := b.columns[k.roots[0].slot].host; h != nil {
+			p.text.binary = &colType{Scalar: h.carrier(), Host: h}
+		}
 		k.integerText = bindIntegerTextIndex(k.roots[0], b)
 	} else {
 		p.wordClass, p.wordKey = class, true

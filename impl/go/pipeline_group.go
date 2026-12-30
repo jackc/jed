@@ -149,7 +149,7 @@ func (g *pipelineGroups) foldRow(row storedRow) error {
 				// operands, but commits the state only after the entire row.
 				// The eager reader reserves just its index entry up front.
 				if g.bounded {
-					b.keys += b.keyWidth
+					b.keys += b.keyWidth + size - g.base
 					change = size
 				} else {
 					g.resident += size
@@ -601,7 +601,7 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 }
 
 // A sealed reader with callbacks has already passed callbackGroupsFit.
-// Its keys are fixed-width input slots, so the suffix can continue in
+// Its keys are input slots, so the suffix can continue in
 // place even if a callback requests ordered execution or raises a trap.
 // Keep the buffered reader's deferred memory and state-entry accounting.
 func (g *pipelineGroups) resumeReader(r *typedReader, block int) (err error) {
@@ -632,6 +632,9 @@ func (g *pipelineGroups) resumeReader(r *typedReader, block int) (err error) {
 			row := src.row(i)
 			for j, col := range g.plan.groupKeys {
 				g.keys[j] = row[col]
+			}
+			if err = chargeHashKeys(g.meter, g.keys); err != nil {
+				return err
 			}
 			if err = g.foldRow(row); err != nil {
 				return err

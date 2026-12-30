@@ -329,7 +329,7 @@ impl Project {
             };
             operands.push(Some(index));
         }
-        let mut stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields), None)?;
+        let mut stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields), None, false)?;
         stage.unit += render_cost;
         // Bind each occurrence for its charge before sharing the
         // projection. The ordered program includes widths and literal
@@ -369,6 +369,7 @@ impl Project {
         leaf: bool,
         direct: Option<&[(&RExpr, bool)]>,
         demand: Option<&[bool]>,
+        owned: bool,
     ) -> Option<Self> {
         let test = Test::bind(plan, types, text, leaf, fixed)?;
         let width = direct.map_or(plan.projections.len(), <[_]>::len);
@@ -396,7 +397,20 @@ impl Project {
             if direct.is_none()
                 && matches!(&plan.column_types[c], ResolvedType::Host(h) if !h.is_int())
             {
-                return None;
+                let RExpr::Column(i) = expr else { return None };
+                let ColType::Host(ty) = &types[*i] else {
+                    return None;
+                };
+                if !owned || ty.class() != crate::layout_gen::LayoutClass::Varbytes {
+                    return None;
+                }
+                bytes.push(ByteInput {
+                    slot: c,
+                    column: *i,
+                    ty: ty.clone(),
+                });
+                exprs.push(None);
+                continue;
             }
             if exact {
                 decimal[c] = Some(if direct.is_some() {
@@ -534,6 +548,7 @@ impl Window {
                 schema.is_none(),
                 None,
                 None,
+                false,
             )?);
             schema = Some(output);
         }
@@ -875,6 +890,7 @@ fn update_winner(
 // bounded, separate filtered, creation-order and output spools (memory.md §6).
 struct Budget {
     work: Option<i64>,
+    payload: Option<Box<mixed::ReaderPayload>>,
     reference: i64,
     eager: bool,
     original: i64,
@@ -949,14 +965,15 @@ impl Budget {
         let input = match stage {
             Some(s) => {
                 let size = s.count * self.input_width;
-                if !self.admit(meter, s.matches * self.reference + size) {
+                let transient = self.payload.as_ref().map_or(0, |p| p.matched + p.emitted);
+                if !self.admit(meter, s.matches * self.reference + size + transient) {
                     return false;
                 }
-                size
+                size + self.payload.as_ref().map_or(0, |p| p.admitted)
             }
             None => self.original,
         };
-        let filtered = kept * self.input_width;
+        let filtered = kept * self.input_width + self.payload.as_ref().map_or(0, |p| p.filtered);
         let decorated = filtered + kept * self.decoration_width + self.decoration_payload;
         let state = n * self.state + self.key_payload + self.variable;
         if let Some(w) = self.work {
@@ -1144,6 +1161,7 @@ impl Chain {
                 data.is_none() && projected.is_none(),
                 None,
                 Some(&demand[i + 1]),
+                data.is_some(),
             )?);
             projected = Some(projected_types(p)?);
         }
@@ -1152,14 +1170,27 @@ impl Chain {
         // one final projection after the consumer's residual WHERE.
         // A FILTER or callback binds against the final producer, never
         // an eager terminal projection of every aggregate argument.
-        let mixed = !direct
-            && plan.agg_specs.iter().any(|s| {
-                !vectorized_spec_eligible(s)
-                    || matches!(s.operand, Some(RExpr::Neg { .. } | RExpr::Cast { .. }))
-            });
+        let payload = match data
+            .and_then(|d| d.mixed.as_ref())
+            .filter(|m| m.has_bodies())
+        {
+            Some(m) => Some(Box::new(mixed::ReaderPayload::bind(
+                m,
+                producers.first().copied(),
+                plan,
+            )?)),
+            None => None,
+        };
+        let mixed = payload.is_some()
+            || !direct
+                && plan.agg_specs.iter().any(|s| {
+                    !vectorized_spec_eligible(s)
+                        || matches!(s.operand, Some(RExpr::Neg { .. } | RExpr::Cast { .. }))
+                });
         if mixed
             && (!plan.group_exprs.is_empty()
-                || data.is_some_and(|d| d.mixed.as_ref().is_some_and(Mixed::variable)))
+                || (payload.is_none()
+                    && data.is_some_and(|d| d.mixed.as_ref().is_some_and(Mixed::variable))))
         {
             return None;
         }
@@ -1326,7 +1357,9 @@ impl Chain {
             held: 0,
             eager: false,
             reference: data.map_or(0, |d| d.row_bytes),
-            original: data.map_or(0, |d| d.row_bytes * d.len as i64),
+            original: data.map_or(0, |d| d.row_bytes * d.len as i64)
+                + payload.as_ref().map_or(0, |p| p.original),
+            payload,
             input_width: MEMORY_ROW + schema.len() as i64 * MEMORY_VALUE,
             decoration_width: plan.group_exprs.len() as i64 * MEMORY_VALUE,
             decoration_payload: 0,
@@ -2023,7 +2056,7 @@ pub(super) fn materialized(
     // Fixed-width words need no extra payload reservation. Reuse the
     // integer reader's filtered and decorated spool accounting.
     let mixed = data.mixed.as_ref().filter(|m| m.variable());
-    if mixed.is_some()
+    if mixed.is_some_and(|m| !m.has_bodies())
         && (plan.filter.get().is_some()
             || !plan.rel_masks[0].iter().all(|v| *v)
             || stage.is_some_and(|p| {
@@ -2080,7 +2113,8 @@ pub(super) fn materialized(
         meter.checkpoint()?;
         let mut pending = 0;
         if let Some(windows) = &mut windows {
-            let Ok(cost) = windows.batch(&mut fold, SourceWindow::Block(block), meter, None) else {
+            let Ok(cost) = windows.batch(&mut fold, SourceWindow::Block(block, None), meter, None)
+            else {
                 meter.rewind(mark);
                 return Ok(None);
             };

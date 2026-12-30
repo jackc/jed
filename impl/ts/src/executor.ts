@@ -39272,7 +39272,6 @@ export class Engine {
       source = { store };
       producers = [scan, ...chain.stages.map(s => s.plan)];
     } else {
-      if (!grouped && !typedWhole) return null;
       const edge = plan.rels[0]!;
       const stage = edge.derived ? pipelineChild(plan, env.ctes) : null;
       if (edge.derived && (!stage || stage.order.length || pushedFilter(stage, 0).local !== null))
@@ -39281,7 +39280,8 @@ export class Engine {
       if (ci === undefined) return null;
       const data = env.ctes.buffers[ci]!;
       const set = plan.groupSets[0];
-      if (Array.isArray(data) || !pipelineBlock(plan) || pushedFilter(plan, 0).local !== null ||
+      if (Array.isArray(data) || (!grouped && !typedWhole && !data.bodies) ||
+          !pipelineBlock(plan) || pushedFilter(plan, 0).local !== null ||
           !set || plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
           set.keyCols.length !== plan.groupKeys.length || set.slotSrc.length !== plan.groupKeys.length ||
           plan.groupKeys.some((c, i) => set.keyCols[i] !== c || set.slotSrc[i] !== i) ||

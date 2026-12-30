@@ -36,7 +36,7 @@ func newJoinPositions(inputs []*rowSpool, driver int, types []colType, order []o
 	}
 	for _, k := range order {
 		t := &types[k.idx]
-		if t.DecSlot != 0 || t.Scalar.IsText() {
+		if t.DecSlot != 0 || t.Scalar.isClass(layoutVarbytes) {
 			r.keys = append(r.keys, k.idx)
 		}
 	}

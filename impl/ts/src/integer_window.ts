@@ -139,6 +139,7 @@ export function bindColumnWindow(
   sourceAliases?: number[],
   projected?: ProjectedColumns,
   sealedFloats?: (FloatView | undefined)[],
+  selected?: (step: number, block: Slots, rows: Uint8Array, count: number) => void,
 ) {
   let remaining = 32;
   const sources = new Map<number, Slot & { col: number }>();
@@ -304,6 +305,7 @@ export function bindColumnWindow(
       }
       counts[i + 1] = n;
       if (!n) continue;
+      if (selected && block) selected(i, block, rows, n);
       if (i === 0 && !block) {
         for (const s of source) {
           if (s.float) {

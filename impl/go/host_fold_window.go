@@ -102,10 +102,11 @@ func (w *hostFoldWindow) bindOperands(b *hostBatch, types []colType, specs []agg
 			if spec.operand.kind == reColumn {
 				t, ok = types[spec.operand.index], true
 			}
-			if !ok || !batchReduction(spec, &t) || !(leafIntegerLayout(&t) || leafFloatType(&t) || leafBool(&t)) {
+			if !ok || !batchReduction(spec, &t) || !(leafIntegerLayout(&t) || leafFloatType(&t) || leafBool(&t) ||
+				spec.plan == planCount && spec.operand.kind == reColumn && t.Scalar.isClass(layoutVarbytes)) {
 				return false
 			}
-			x := w.bindValue(spec.operand, types, env)
+			x := w.bindProjection(spec.operand, types, env)
 			if x == nil {
 				return false
 			}

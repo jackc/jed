@@ -71,6 +71,9 @@ func groupResultTypes(p *selectPlan, input []colType) []colType {
 
 // Final results have no fixed-width arithmetic requirement.
 func groupLayout(t *colType) (layoutClass, bool) {
+	if needsHostKey(t) {
+		return 0, false
+	}
 	if variableDecimal(t) {
 		return layoutDecimal, true
 	}
@@ -293,7 +296,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 			cols, at = out.reader.source.blocks[i/typedBatchRows].columns, i%typedBatchRows
 			if !installed {
 				for j, v := range g.keys() {
-					// Pack retained UTF-8 keys together. The incoming strings
+					// Pack retained span keys together. The incoming strings
 					// belong to the group table, which can now be released.
 					if cols[j].class == layoutVarbytes && n >= typedBatchRows && !v.IsNull() {
 						cols[j].text[at] = labels.store(v.str())

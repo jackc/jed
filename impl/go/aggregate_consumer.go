@@ -285,30 +285,37 @@ func (c *aggregateConsumer) nextAnswer() *hostBatch {
 // Before submitting any calls, prove that the resident map, key spool and
 // output can all fit, even if every row starts a new group. These bounds
 // are private probes. The existing state and output owners still charge
-// actual sizes. Fixed-width group columns add no key payload or hash cost.
+// actual sizes. Each selected span can occur once in each of the three
+// owners, and its hash work is bounded by its length in bytes.
 func (r *typedReader) callbackGroupsFit(g *pipelineGroups) bool {
+	var payload int64
 	for _, j := range r.plan.groupKeys {
 		if j >= len(r.source.types) {
 			return false // computed keys have a separate, fallible decoration pass
 		}
 		t := &r.source.types[j]
+		if leafTextKey(t) || typedHostSpan(t) {
+			payload = saturatingCostAdd(payload, r.columnPayload(j))
+			continue
+		}
 		if !(leafIntegerLayout(t) || leafFloatType(t) || leafBool(t)) {
 			return false
 		}
 	}
 	n := int64(r.count)
 	charge := r.consumer.bound + costs.StateEntry
-	if g.meter.pendingTrips(saturatingCostMul(n, charge)) {
+	hash := saturatingCostMul(payload, costs.HashKey)
+	if g.meter.pendingTrips(saturatingCostAdd(saturatingCostMul(n, charge), hash)) {
 		return false
 	}
 	growth := r.callbackGrowth()
 	entry := g.base + growth
 	keys := memoryRow + int64(len(g.keys))*memoryValue
 	output := keys + int64(len(r.roots))*memoryValue + growth
-	if g.bounded && n*max(entry, output) > int64(g.env.exec.session.workMem) {
+	if g.bounded && n*max(entry, output) > int64(g.env.exec.session.workMem)-payload {
 		return false
 	}
-	return g.buffered == nil || n*(entry+keys+output) <= g.buffered.free
+	return g.buffered == nil || n*(entry+keys+output) <= g.buffered.free-saturatingCostMul(payload, 3)
 }
 
 // Only exact sums have a variable-size state among the admitted

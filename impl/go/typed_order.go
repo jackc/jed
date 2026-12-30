@@ -97,6 +97,15 @@ func directOrder(p *selectPlan) bool {
 	return true
 }
 
+func nativeOrderSlots(order []orderSlot, types []colType) bool {
+	for _, key := range order {
+		if uint(key.idx) >= uint(len(types)) || needsHostKey(&types[key.idx]) {
+			return false
+		}
+	}
+	return true
+}
+
 // The heap root is the worst retained position. The input ordinal
 // breaks ties exactly as in the ordinary stable row sorter.
 type positionHeap struct {
@@ -190,13 +199,13 @@ func (src *typedRelation) orderPrefix(order []orderSlot, selected [][4]uint64, c
 }
 
 func (src *typedRelation) chargedOrder(order []orderSlot) []orderSlot {
-	// Only text and decimal keys can owe a payload charge. Skip the
+	// Only span and decimal keys can owe a payload charge. Skip the
 	// per-row walk entirely for fixed-size keys and omit trailing
 	// tie breakers without changing the charge order of earlier keys.
 	charged := order[:0]
 	for j, key := range order {
 		t := &src.types[key.idx]
-		if t.Scalar.IsText() || t.Scalar.IsDecimal() {
+		if t.Scalar.isClass(layoutVarbytes) || t.Scalar.IsDecimal() {
 			charged = order[:j+1]
 		}
 	}

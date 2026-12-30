@@ -4,7 +4,9 @@ import type { Meter, QueryAccount } from "./cost.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import type { Acc, RExpr, SelectPlan } from "./executor.ts";
 import { hostColType } from "./catalog.ts";
-import { type HostTypeEntry, intEntryValue } from "./host_type.ts";
+import { type HostTypeEntry, hostValueOf, intEntryValue } from "./host_type.ts";
+import { ByteGroupSlot } from "./typed_group_keys.ts";
+import { rowBytesMasked } from "./memsize.ts";
 import type { KeyBound } from "./pmap.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { inRange } from "./types.ts";
@@ -41,8 +43,26 @@ export type MixedLane =
   | FloatLane
   | { kind: "text"; bytes: (Uint8Array | null)[]; points: number[] }
   | { kind: "decimal"; scale: number; values: (bigint | null)[] };
+// One arena per sealed block. A present slot addresses (block, row)
+// at stride INTEGER_BATCH even when a block ends early. Empty bodies
+// have equal offsets. Only NULL_INTEGER represents a missing value.
+export type BodyLane = {
+  host: HostTypeEntry;
+  blocks: { bytes: Uint8Array; offsets: Uint32Array }[];
+  payload: number;
+};
+export type BodyColumns = (BodyLane | undefined)[];
+
+export function bodyValue(lane: BodyLane, ordinal: number) {
+  if (ordinal === NULL_INTEGER) return nullValue();
+  const { bytes, offsets } = lane.blocks[Math.floor(ordinal / INTEGER_BATCH)]!;
+  const j = ordinal % INTEGER_BATCH;
+  return hostValueOf(lane.host, bytes.slice(offsets[j], offsets[j + 1]));
+}
+
 export type IntegerBlocks = {
   mixed?: { lanes: (MixedLane | undefined)[]; payload: number };
+  bodies?: BodyColumns;
   // The block stores the primitive carrier. Ordinary consumers still
   // need its nominal SQL type when a value crosses the row boundary.
   hosts?: HostTypeEntry[];
@@ -128,7 +148,11 @@ export function integerBlockWriter(
 export function cteBytes(acct: QueryAccount, buf: CteBuffer): number {
   return Array.isArray(buf)
     ? acct.measureRows(buf)
-    : buf.rowBytes * buf.length + (buf.mixed?.payload ?? 0);
+    : buf.rowBytes * buf.length + (buf.mixed?.payload ?? 0) + bodyBytes(buf.bodies);
+}
+
+export function bodyBytes(columns?: BodyColumns, mask?: boolean[]): number {
+  return columns?.reduce((n, col, i) => n + (col && mask?.[i] !== false ? col.payload : 0), 0) ?? 0;
 }
 
 // Fold a single projected integer column into the ordered point list.
@@ -153,9 +177,11 @@ export function* integerRowsSteps(
   for (const [b, block] of data.blocks.entries()) {
     if (shouldCooperate(block[0]!.length)) yield COOPERATE;
     for (let i = 0; i < block[0]!.length; i++) {
-      if (data.mixed || data.hosts) {
+      if (data.mixed || data.hosts || data.bodies) {
         const j = rows.length;
         const row = block.map((col, c) => {
+          const body = data.bodies?.[c];
+          if (body) return mask[c] === false ? nullValue() : bodyValue(body, col[i]!);
           const lane = data.mixed?.lanes[c];
           if (lane?.kind === "float") {
             if (lane.missing[b]?.[i]) return nullValue();
@@ -196,13 +222,38 @@ export function* integerBlocksSteps(
   costs?: import("./typed_chain.ts").ChainCosts,
 ): Steps<IntegerBlocks | null> {
   let hosts: HostTypeEntry[] | undefined;
+  const types = store.columnTypes();
+  const bodies: BodyColumns = [];
+  const sources = new Map<number, { slot: ByteGroupSlot; lane: BodyLane; columns: number[] }>();
   for (const [c, t] of (sink?.plan ?? plan).columnTypes.entries()) {
     if (t.kind !== "host") continue;
+    const e = plan.projections[c];
+    if (
+      !sink &&
+      e?.kind === "column" &&
+      t.t.cls === "varbytes" &&
+      !t.t.inline &&
+      !t.t.storedValid
+    ) {
+      const source = types[e.index];
+      if (source?.kind !== "scalar" || source.host !== t.t) return null;
+      let binding = sources.get(e.index);
+      if (!binding) {
+        binding = {
+          slot: new ByteGroupSlot(e.index, t.t, source.hostWidth ?? 0),
+          lane: { host: t.t, blocks: [], payload: 0 },
+          columns: [],
+        };
+        sources.set(e.index, binding);
+      }
+      binding.columns.push(c);
+      bodies[c] = binding.lane;
+      continue;
+    }
     if (!integerColumn(hostColType(t.t)) || t.t.valueKind) return null;
     hosts ??= [];
     hosts[c] = t.t;
   }
-  const types = store.columnTypes();
   // With no inline sink the filter and column writers visit a range
   // separately. Bound their shared scratch as for the inline stage.
   const width = Math.max(1, Math.min(INTEGER_BATCH, Math.floor(4096 / plan.projections.length)));
@@ -217,6 +268,10 @@ export function* integerBlocksSteps(
   let project = COSTS.rowProduced;
   for (const expr of plan.projections) {
     if (gather && expr.kind === "column") touched.add(expr.index);
+    if (bodies[cols.length]) {
+      cols.push(null);
+      continue;
+    }
     const p = integerProjection(expr, inputs);
     if (p) {
       project += p.cost;
@@ -260,9 +315,12 @@ export function* integerBlocksSteps(
   const rowBytes = MEMORY_ROW + MEMORY_VALUE * writers.length;
   const unit = COSTS.storageRowRead + (source?.cost ?? 0n);
   const data: IntegerBlocks = { blocks: [], length: 0, rowBytes, hosts };
+  if (bodies.length) data.bodies = bodies;
   if (lanes.length) data.mixed = { lanes, payload: 0 };
   const mark = meter.mark();
   const units = yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
+  // Deferred reads must be handled by the ordinary scan, in its own order.
+  if (data.bodies && (units.slabs || units.pages !== store.overlapNodeCount(bound))) return null;
   meter.charge(
     COSTS.pageRead * BigInt(units.pages) +
       COSTS.valueDecompress * BigInt(units.slabs) +
@@ -276,10 +334,11 @@ export function* integerBlocksSteps(
   const keep = source || slots || reverse ? new Uint32Array(width) : null;
   const projections = [{ filter: plan.filter, expressions: plan.projections }];
   if (sink) projections.push({ filter: sink.filter, expressions: sink.plan.projections });
-  const window = !reverse ? bindColumnWindow(types, projections, null) : null;
+  const window = !reverse && !data.bodies ? bindColumnWindow(types, projections, null) : null;
   const writer = window && integerBlockWriter(data, window.values!, window.floats);
   const cursor = store.scanRowsStepsIter(bound, reverse);
   let declined = false;
+  let payload = 0;
   try {
     yield* cursor.foldPrefixSteps(width, (node, first, end) => {
       meter.guard();
@@ -352,8 +411,12 @@ export function* integerBlocksSteps(
         (project + (test?.cost ?? 0n)) * BigInt(projected) +
         emit * BigInt(count);
       // An eager scan owns every input, then only survivors overlap the result.
-      inputBytes += eager * scanned;
-      const peak = Math.max(inputBytes, (rowBytes + gatherBytes + eager) * (data.length + count));
+      if (eager && data.bodies) {
+        for (let j = first; j !== i; j += step)
+          inputBytes += rowBytesMasked(node.vals[j]!, plan.relMasks[0]!);
+      } else inputBytes += eager * scanned;
+      const fixed = (rowBytes + gatherBytes + eager) * (data.length + count);
+      const peak = Math.max(inputBytes, fixed + payload);
       if (!meter.query.tryReserve(peak - held)) return false;
       held = peak;
       if (count > 0 && selected >= 0) {
@@ -363,7 +426,45 @@ export function* integerBlocksSteps(
         // writer between packed windows. Publish the preceding tail first.
         writer?.seal();
         const block: Float64Array[] = [];
+        // The gathered input owns one copy per source column. The
+        // materialized result owes its payload for every logical alias.
+        const buffers: Uint8Array[] = [];
+        for (const { slot, lane, columns } of sources.values()) {
+          const ordinals = new Float64Array(count);
+          const offsets = new Uint32Array(count + 1);
+          let size = 0;
+          for (let j = 0; j < count; j++) {
+            if (!slot.read(node, keep ? keep[j]! : start + j)) return false;
+            ordinals[j] = slot.missing ? NULL_INTEGER : slot.start;
+            if (!slot.missing) {
+              buffers[j] = slot.buf;
+              size += slot.end - slot.start;
+              if (size > 0xffffffff) return false;
+            }
+            offsets[j + 1] = size;
+          }
+          slot.release();
+          payload += size * (columns.length + Number(gather));
+          if (fixed + payload > held) {
+            if (!meter.query.tryReserve(fixed + payload - held)) return false;
+            held = fixed + payload;
+          }
+          const bytes = new Uint8Array(size);
+          const base = lane.blocks.length * INTEGER_BATCH;
+          for (let j = 0; j < count; j++) {
+            const from = ordinals[j]!;
+            if (from === NULL_INTEGER) continue;
+            const dest = offsets[j]!;
+            const length = offsets[j + 1]! - dest;
+            bytes.set(buffers[j]!.subarray(from, from + length), dest);
+            ordinals[j] = base + j;
+          }
+          lane.blocks.push({ bytes, offsets });
+          lane.payload += size;
+          for (const c of columns) block[c] = ordinals;
+        }
         for (let c = 0; c < writers.length; c++) {
+          if (bodies[c]) continue;
           const values = new Float64Array(count);
           const get = writers[c];
           if (!get) {
@@ -378,7 +479,7 @@ export function* integerBlocksSteps(
               } else values[j] = x;
             }
             lanes[c]!.missing.push(missing);
-            block.push(values);
+            block[c] = values;
             continue;
           }
           for (let i = 0; i < count; i++) {
@@ -386,7 +487,7 @@ export function* integerBlocksSteps(
             if (Number.isNaN(x)) return false;
             values[i] = x;
           }
-          block.push(values);
+          block[c] = values;
         }
         data.blocks.push(block);
         data.length += count;
@@ -418,7 +519,7 @@ export function* integerBlocksSteps(
     return null;
   }
   writer?.seal();
-  meter.releaseQuery(held - rowBytes * data.length);
+  meter.releaseQuery(held - rowBytes * data.length - bodyBytes(data.bodies));
   return data;
 }
 
@@ -434,7 +535,7 @@ export function* foldIntegerBlocksSteps(
   meter: Meter,
   record: (scan: bigint, filter: bigint, kept: number) => void,
 ): Steps<boolean> {
-  if (data.mixed) return false;
+  if (data.mixed || data.bodies) return false;
   const test = filter && integerPredicate(filter);
   if (filter && !test) return false;
   const columns: number[] = [];

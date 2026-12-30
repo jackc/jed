@@ -789,6 +789,9 @@ always true and the row constructor is outside the direct fold's
   interleaved, repeated argument tuples with distinct NULL positions
   against independent arithmetic and aggregate FILTER evaluation.
   Permute projected columns across inline and materialized producers.
+  Move duplicate aliases and a selection across materialization. Group
+  by nullable text-like and binary host bodies, comparing presence counts
+  and a callback sum with an independent row fold on the original table.
   Compare exact, real and narrow host operands in the same reduction
   against a guarded reference, including two nullable grouping keys.
   Cross a reverse scan with OFFSET and LIMIT, renamed inputs and a

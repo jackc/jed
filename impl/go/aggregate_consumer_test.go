@@ -1,10 +1,12 @@
 package jed
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -78,6 +80,112 @@ func TestAggregateConsumer(t *testing.T) {
 			}
 			if total < 651 || total >= 651+typedBatchRows {
 				t.Fatalf("%s: callback submitted %d rows", sql, total)
+			}
+		}
+	}
+}
+
+// Ownership and presence need no ordering. A key callback can merge
+// unequal bodies, and the original representative must survive a reader.
+func TestLeafTypedHostSpanCapabilities(t *testing.T) {
+	b := NewEnvironmentBuilder()
+	makeType := func(name string) *HostType {
+		return NewHostType(name, "test/bytes", func(s string) ([]byte, error) {
+			return []byte(s), nil
+		}, func(body []byte) string { return string(body) })
+	}
+	for _, typ := range []*HostType{makeType("folded").WithKey(bytes.ToLower), makeType("opaque").NotComparable()} {
+		if err := b.RegisterType(typ); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path, env := filepath.Join(t.TempDir(), "custom.jed"), b.Build()
+	createGeoFile(t, path, env,
+		"CREATE TABLE t(id i32 PRIMARY KEY,k folded,v opaque)",
+		"INSERT INTO t VALUES (1,'a',''),(2,'A',NULL),(3,'B','b')")
+	db := openGeoFile(t, path, env)
+	t.Cleanup(func() { db.Close() })
+	s := mustSession(db, SessionOptions{MaxCost: 1_000_000, LifetimeMaxCost: 10_000_000})
+	run := blockingMemoryRun(t, s, true)
+	const source = "WITH p AS MATERIALIZED (SELECT k,v,id FROM t) "
+	for i, query := range []string{
+		"SELECT count(k),count(v) FROM p",
+		"SELECT k,count(v) FROM p GROUP BY k ORDER BY k",
+		"SELECT DISTINCT k FROM p ORDER BY k",
+		"SELECT id FROM p ORDER BY k,id",
+		"SELECT count(*) FROM p a JOIN p b ON a.k=b.k",
+	} {
+		want := run(source+query, true, 1<<24, 1<<20)
+		got := run(source+query, false, 1<<24, 1<<20)
+		paths := s.engine.session.lane.typed
+		if !strings.HasPrefix(got.out, "cost ") || !got.matches(want, 1<<24) || paths.materializedBlocks == 0 ||
+			i == 0 && paths.packedProjectionRows != 3 {
+			t.Fatalf("%s: got %+v, want %+v, paths %+v", query, got, want, paths)
+		}
+	}
+}
+
+// Only the host can check the nominal tag, the number of callback
+// submissions, and the peak when a filtered view aliases a payload.
+func TestLeafTypedOwnedHostSpans(t *testing.T) {
+	calls := &hostCalls{}
+	b := NewEnvironmentBuilder()
+	if err := b.RegisterType(NewHostCodecType("blobkey", "test/bytes", "bytea_io")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterFunction(twiceLane(calls, -1)); err != nil {
+		t.Fatal(err)
+	}
+	path, env := filepath.Join(t.TempDir(), "owned.jed"), b.Build()
+	createGeoFile(t, path, env,
+		"CREATE TABLE t(id i64 PRIMARY KEY, k blobkey)",
+		"INSERT INTO t SELECT g,CASE WHEN g%4=0 THEN NULL WHEN g%4=1 THEN '\\x'::blobkey WHEN g%4=2 THEN '\\xff00'::blobkey ELSE ('item'||g::text)::blobkey END FROM generate_series(1,1025) g")
+	db := openGeoFile(t, path, env)
+	t.Cleanup(func() { db.Close() })
+	const high = 1 << 24
+	s := mustSession(db, SessionOptions{MaxCost: high, LifetimeMaxCost: 10_000_000})
+	s.setMaxQueryMemoryBytesRaw(high)
+	const source = "WITH p AS MATERIALIZED (SELECT k,id,k AS spare FROM t) "
+	out, err := queryOutcome(s, source+"SELECT k,spare FROM p WHERE id<=4 ORDER BY id", nil)
+	if err != nil || len(out.Rows) != 4 {
+		t.Fatalf("read host aliases: %v, %v", out.Rows, err)
+	}
+	for i, body := range [][]byte{{}, {0xff, 0}, []byte("item3"), nil} {
+		for _, v := range out.Rows[i] {
+			if v.IsNull() != (body == nil) || body != nil && (v.HostTypeName() != "blobkey" || !reflect.DeepEqual(v.HostBody(), body)) {
+				t.Fatalf("row %d: %q %x, want %x", i, v.HostTypeName(), v.HostBody(), body)
+			}
+		}
+	}
+	run := blockingMemoryRun(t, s, true)
+	for _, query := range []string{
+		"SELECT a,sum(host_twice(id)),count(b) FROM (SELECT id,k AS a,k AS b,k AS unused FROM p WHERE id>1) d GROUP BY a ORDER BY a",
+		"SELECT sum(host_twice(id)),count(a) FROM (SELECT k AS unused,id,k AS a FROM p WHERE id>1) d",
+		"SELECT (SELECT count(k) FROM p WHERE id<700),(SELECT count(spare) FROM p WHERE id>400),(SELECT sum(id) FROM p)",
+	} {
+		sql := source + query
+		s.setWorkMemRaw(high)
+		base := run(sql, true, high, high)
+		if !strings.HasPrefix(base.out, "cost ") {
+			t.Fatal(base.out)
+		}
+		for _, limits := range [][2]int64{{high, high}, {base.peak, high}, {base.peak - 1, high}, {high, 4096}} {
+			s.setWorkMemRaw(int(limits[1]))
+			want := run(sql, true, limits[0], high)
+			before := len(calls.get())
+			got := run(sql, false, limits[0], high)
+			if !got.matches(want, limits[0]) {
+				t.Fatalf("limits %v: got %.60s cost %d peak %d files %v, want %.60s cost %d peak %d files %v", limits, got.out, got.cost, got.peak, got.files, want.out, want.cost, want.peak, want.files)
+			}
+			if strings.Contains(sql, "host_twice") && strings.HasPrefix(got.out, "cost ") {
+				batches := calls.get()[before:]
+				n := 0
+				for _, size := range batches {
+					n += size
+				}
+				if n != 1024 || limits[0] == high && limits[1] == high && (slices.Max(batches) <= 1 || s.engine.session.lane.typed.forwardedBlocks == 0) {
+					t.Fatalf("limits %v: %d submissions in %d calls", limits, n, len(batches))
+				}
 			}
 		}
 	}

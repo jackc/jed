@@ -37,7 +37,7 @@ func initTypedColumns(cols []batchColumn, schema []colType) bool {
 
 func initBlockColumns(cols []batchColumn, schema []colType, retained bool, storage *ctePayloads) bool {
 	for j := range schema {
-		if retained && retainedBinary(&schema[j]) {
+		if retained && retainedBinary(&schema[j]) && !typedHostSpan(&schema[j]) {
 			// Retain the original carrier, including the host type. A join
 			// uses its own SQL key encoder, never a text comparison.
 			cols[j].class = layoutBytes
@@ -57,12 +57,13 @@ func initBlockColumns(cols []batchColumn, schema []colType, retained bool, stora
 		if ok && retained && layout.class == layoutVarbytes {
 			// Choose the representation on the first present value.
 			cols[j].class = layoutVarbytes
+			cols[j].host = schema[j].Host
 			continue
 		}
 		if !ok || !cols[j].initPayload(layout.class, storage) {
 			return false
 		}
-		if layoutClasses[layout.class].integer {
+		if layoutClasses[layout.class].integer || layout.class == layoutVarbytes {
 			cols[j].host = schema[j].Host
 		}
 	}
@@ -82,10 +83,10 @@ type batchColumn struct {
 	f64      []float64
 	decimals *[typedBatchRows]Decimal     // exact results with per-cell scales
 	truth    *[typedBatchRows / 64]uint64 // TRUE bits, independent of nulls
-	text     *[typedBatchRows][]byte      // owned or borrowed UTF-8, nil span means NULL
-	spans    *textSpans                   // compact alternative for retained UTF-8
+	text     *[typedBatchRows][]byte      // text or host bodies, nil span means NULL
+	spans    *textSpans                   // compact alternative for retained spans
 	binary   *[typedBatchRows]Value       // retained hash join operands
-	host     *hostTypeEntry               // declared type of an integer kernel slot
+	host     *hostTypeEntry               // declared type of an integer or byte slot
 }
 
 // Forward projections can share span headers. An owned result, a scan
@@ -192,9 +193,26 @@ func typedLayout(t *colType) (layoutClass, bool) {
 	return l.class, true
 }
 
-// These slots preserve a host integer's tag. A column typmod can narrow
+// Storing or counting a byte body does not require class equality.
+// Specialized codecs and fixed-width typmods keep their own decoders.
+func typedHostSpan(t *colType) bool {
+	return t.Host != nil && !t.Composite && t.Elem == nil && t.RangeElem == nil && t.Enum == nil &&
+		t.Scalar.isClass(layoutVarbytes) && t.Host.class() == layoutVarbytes && t.Host.stringInput == nil &&
+		t.Host.valueKind == 0 && t.Host.storedValid == nil
+}
+
+// Native key operators compare complete spans. An opaque body or one
+// with a custom key can travel beside a key but cannot supply one.
+func needsHostKey(t *colType) bool {
+	return retainedBinary(t) && !leafBinaryKey(t)
+}
+
+// These slots preserve a host value's tag. A column typmod can narrow
 // the physical width, so read its layout rather than the registry default.
 func typedValueLayout(t *colType) (layoutClass, bool) {
+	if typedHostSpan(t) {
+		return layoutVarbytes, true
+	}
 	if t.Host != nil && t.Host.isIntClass() && leafIntegerLayout(t) {
 		l, _ := t.Scalar.layout()
 		return l.class, true
@@ -206,11 +224,12 @@ func typedValueLayout(t *colType) (layoutClass, bool) {
 // source used a narrower typmod. Preserve the SQL tag across projections
 // and grouped output, then check the operation's layout separately.
 func batchExpressionType(t resolvedType) (colType, bool) {
-	if t.kind == rtHost && t.host.isIntClass() {
-		return colType{Scalar: t.host.carrier(), Host: t.host}, true
+	if t.kind == rtHost {
+		slot := colType{Scalar: t.host.carrier(), Host: t.host}
+		return slot, t.host.isIntClass() || typedHostSpan(&slot)
 	}
 	st, ok := resolvedToScalar(t)
-	return colType{Scalar: st}, ok && t.kind != rtHost
+	return colType{Scalar: st}, ok
 }
 
 type executionPaths struct {

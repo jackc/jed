@@ -476,6 +476,68 @@ fn hex_out(body: &[u8]) -> String {
     body.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[test]
+fn materialized_bodies_keep_their_type_across_independent_readers() {
+    let calls = new_calls();
+    let environment = Environment::builder()
+        .register_type(HostType::new("opaque", "test/opaque", hex_in, hex_out).not_comparable())
+        .unwrap()
+        .register_function(twice_lane(calls.clone(), None))
+        .unwrap()
+        .build();
+    let mut db = jed::Database::create_memory(MemoryOptions {
+        environment,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions {
+        max_cost: crate::Limit::At(1_000_000),
+        lifetime_max_cost: crate::Limit::At(2_000_000),
+        max_query_memory_bytes: crate::Limit::At(1 << 20),
+        capture_paths: true,
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute("CREATE TABLE t (id i64 PRIMARY KEY, b opaque)", &[])
+        .unwrap();
+    db.execute(
+        "INSERT INTO t SELECT g, CASE WHEN g%3=0 THEN NULL WHEN g%3=1 THEN ''::opaque ELSE '00ff'::opaque END FROM generate_series(1,600) g",
+        &[],
+    ).unwrap();
+    // The first reader ignores both aliases. The second needs validity
+    // only. A final row reader must still see the intact binary bodies.
+    let mut cursor = db
+        .query(
+            "WITH p AS MATERIALIZED (SELECT id,b AS a,b AS b FROM t)
+         SELECT id,a,b,(SELECT sum(host_twice(id))::i64 FROM p WHERE id>300),
+                (SELECT count(a) FROM p WHERE id>150)
+         FROM p ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    let rows = cursor.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+    assert_eq!(rows.len(), 600);
+    assert_eq!(calls.lock().unwrap().iter().sum::<usize>(), 300);
+    assert!(largest(&calls) > 1);
+    for p in ["project/typed", "aggregate/typed"] {
+        assert!(cursor.stats().paths.iter().any(|s| s.path == p), "{p}");
+    }
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row[0], Value::Int(i as i64 + 1));
+        for v in &row[1..3] {
+            if i % 3 == 2 {
+                assert_eq!(*v, Value::Null);
+            } else {
+                assert_eq!(v.host_type_name(), Some("opaque"));
+                let body: &[u8] = if i % 3 == 0 { &[] } else { &[0, 255] };
+                assert_eq!(v.host_body(), Some(body));
+            }
+        }
+        assert_eq!(row[3], Value::Int(270_300));
+        assert_eq!(row[4], Value::Int(300));
+    }
+}
+
 /// Host types of every class a host may claim, for the round trip.
 fn lane_types() -> Vec<HostType> {
     vec![

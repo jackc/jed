@@ -113,17 +113,31 @@ func (r *typedRelation) measureBlock(k int, mask []bool, active *[4]uint64) int6
 		if c.class != layoutVarbytes && c.class != layoutDecimal && c.binary == nil || j < len(mask) && !mask[j] {
 			continue
 		}
-		if c.spans != nil && active == nil {
-			total += c.spans.payload
-			continue
-		}
-		for i := range b.rows {
-			if active == nil || active[i/64]&(uint64(1)<<(63-i%64)) != 0 {
-				total += c.payloadBytes(i)
-			}
-		}
+		total += c.selectedPayload(b.rows, active)
 	}
 	return total
+}
+
+// The producer, each reader and each alias own their logical payload.
+// Complete compact blocks already know that sum. Filtered views can
+// measure just the selected positions without constructing any Values.
+func (c *batchColumn) selectedPayload(rows int, active *[4]uint64) int64 {
+	if c.spans != nil && (active == nil || selectedCount(active) == rows) {
+		return c.spans.payload
+	}
+	var size int64
+	if active == nil {
+		for i := range rows {
+			size += c.payloadBytes(i)
+		}
+		return size
+	}
+	for j, w := range active {
+		for ; w != 0; w &= w - 1 {
+			size += c.payloadBytes(j*64 + 63 - bits.TrailingZeros64(w))
+		}
+	}
+	return size
 }
 
 func (r *typedRelation) writableBlock() *typedBlock {
@@ -245,7 +259,7 @@ func (r relationBuffer) bytes(acct queryAccount) int64 {
 }
 
 // A reference owes the entire CTE scan before admission of its own
-// relation buffer. Only touched text and decimal slots contribute payload bytes.
+// relation buffer. Only touched variable-width slots contribute payload bytes.
 func (r relationBuffer) readCTE(m *costMeter, mask []bool) (int64, error) {
 	for left := r.count(); left > 0; {
 		n, err := m.chargeFixedRun(left, costs.CteScanRow)
@@ -482,15 +496,17 @@ func (r *typedExpressions) loadInputs(b *typedBlock, inputs []typedInput) {
 // Logical payload of the selected positions, excluding the fixed value slots.
 func (r *typedReader) columnPayload(j int) int64 {
 	t := &r.source.types[j]
-	if !t.Scalar.IsText() && !t.Scalar.IsDecimal() {
+	if !t.Scalar.isClass(layoutVarbytes) && !t.Scalar.IsDecimal() {
 		return 0
 	}
 	var n int64
-	for i := range r.source.n {
-		if r.selectedAt(i) {
-			col, at := r.source.slot(i, j)
-			n += col.payloadBytes(at)
+	for k := range r.source.blocks {
+		b := &r.source.blocks[k]
+		var active *[4]uint64
+		if r.selected != nil {
+			active = &r.selected[k]
 		}
+		n += b.columns[j].selectedPayload(b.rows, active)
 	}
 	return n
 }
@@ -697,12 +713,25 @@ func bindStageReader(p *selectPlan, env *evalEnv, types []colType, demand projec
 		}
 	} else {
 		if p.hasWindow {
+			if !nativeOrderSlots(p.windowSpecs[0].order, types) {
+				return nil
+			}
 			for _, j := range p.windowSpecs[0].partition {
-				if types[j].DecSlot != 0 {
+				if types[j].DecSlot != 0 || needsHostKey(&types[j]) {
 					return nil
 				}
 			}
 			types = rowNumberTypes(types)
+		}
+		if !nativeOrderSlots(p.order, types) {
+			return nil
+		}
+		if p.distinct {
+			for _, e := range p.projections {
+				if needsHostKey(&types[e.index]) {
+					return nil
+				}
+			}
 		}
 		if !r.bindOutputs(types, demand) {
 			return nil
@@ -978,11 +1007,7 @@ func (r *typedReader) reserveOutput(dest *typedRelation, active *[4]uint64, kept
 		if c.class != layoutVarbytes && c.class != layoutDecimal {
 			continue
 		}
-		for j, w := range active {
-			for ; w != 0; w &= w - 1 {
-				size += c.payloadBytes(j*64 + 63 - bits.TrailingZeros64(w))
-			}
-		}
+		size += c.selectedPayload(r.batch.rows, active)
 	}
 	return q.tryReserve(size)
 }
@@ -1003,8 +1028,8 @@ func (p *typedProjection) release(m *costMeter) {
 }
 
 // Transfer the private selection after applying the projection's window.
-// Immutable fixed-width columns can be aliased in any order. Each alias
-// still occupies its own logical slot while the input is retained.
+// Immutable columns can be aliased in any order. Each alias still owes
+// its own logical slot and selected payload while the input is retained.
 func (p *typedProjection) forward(dest *typedRelation, reader *typedReader, m *costMeter, n int64) (bool, error) {
 	if p.order != nil || p.mixed != nil || p.selected == nil || p.plan.isAgg ||
 		p.plan.hasWindow || p.plan.distinct || !projectsOnlyColumns(p.plan) ||
@@ -1012,10 +1037,20 @@ func (p *typedProjection) forward(dest *typedRelation, reader *typedReader, m *c
 		return false, nil
 	}
 	identity := len(p.plan.projections) == len(p.source.types)
+	size := n * dest.rowBytes()
+	mask := reader.plan.relMasks[0]
+	var untouched int64
 	for j, e := range p.plan.projections {
 		t := &p.source.types[e.index]
-		if t.Scalar != dest.types[j].Scalar || t.Scalar.IsText() || t.Scalar.IsDecimal() || retainedBinary(t) {
+		if t.Scalar != dest.types[j].Scalar || t.Host != dest.types[j].Host || t.Scalar.IsDecimal() {
 			return false, nil
+		}
+		if t.Scalar.isClass(layoutVarbytes) {
+			payload := p.columnPayload(e.index)
+			size += payload
+			if j < len(mask) && !mask[j] {
+				untouched += payload
+			}
 		}
 		identity = identity && j == e.index
 	}
@@ -1030,11 +1065,13 @@ func (p *typedProjection) forward(dest *typedRelation, reader *typedReader, m *c
 	if !identity && n < int64(blocks)*16 {
 		return false, nil
 	}
-	size := n * dest.rowBytes()
 	if m.pendingTrips(n*costs.RowProduced) || !m.query.tryReserve(size) {
 		return false, nil
 	}
-	reader.count, reader.retained = int(n), size
+	// As for a dense projection, admit every output first. Only the
+	// reader's touched payloads transfer into its input and WHERE spools.
+	m.releaseQuery(untouched)
+	reader.count, reader.retained = int(n), size-untouched
 	if identity && blocks == len(p.source.blocks) && m.cancel == nil {
 		reader.selected = p.selected
 		dest.blocks, dest.n = p.source.blocks, p.source.n
@@ -1054,7 +1091,7 @@ func (p *typedProjection) forward(dest *typedRelation, reader *typedReader, m *c
 		if m.cancel != nil {
 			kept := selectedCount(&p.selected[k])
 			if err := m.pollBatch(kept); err != nil {
-				m.releaseQuery(size)
+				m.releaseQuery(reader.retained)
 				return true, err
 			}
 			m.Charge(int64(kept) * costs.RowProduced)

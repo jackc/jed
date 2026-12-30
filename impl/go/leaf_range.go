@@ -98,7 +98,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 					continue
 				}
 			}
-			if total && stageTotals || leafTextKey(t) || fixedDecimalColumn(t) {
+			if total && stageTotals || leafTextKey(t) || typedHostSpan(t) || fixedDecimalColumn(t) {
 				// Only stored keys can supply COUNT here. Computed operands
 				// and computed keys have separate sets of synthetic ordinals.
 				col := operands.column(s.operand.index)

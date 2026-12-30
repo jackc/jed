@@ -9487,6 +9487,7 @@ def gen_host_fold(seed)
            types.f32 types.f64 cast.string_literal cast.explicit
            null.three_valued resource.cost_limit resource.query_memory]
   req += %w[query.derived_table query.table_alias query.cte query.order_by_pk_scan query.order_by_keys query.limit query.offset types.i16]
+  req += %w[host.type_codecs]
   out = header(seed, req, "host kernels over direct and projected inputs")
   out.insert(-2, "# load-extension: layouts")
   stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64, f flag, keep bool)")
@@ -9823,6 +9824,38 @@ def gen_host_fold(seed)
       out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
       q(out, grouped ? "IIRRRRR" : "IRRRRR", sql, answers)
     end
+  end
+  # Vary body lengths, null masks and repeated values independently.
+  # Move an alias and the selection across the materialization fence.
+  # A guarded row fold reads the original table as an independent route.
+  stmt(out, "CREATE TABLE packets(id i32 PRIMARY KEY,v i64,t label,b rawbytes)")
+  packets = Array.new(531) do |i|
+    [i, rng.rand(-30..30), [nil, "", "é", "éa", "aa", "a" * 79].sample(random: rng),
+     [nil, "", "00", "00ff", "ff00", "00" * 67].sample(random: rng)]
+  end
+  packets.each_slice(128) do |chunk|
+    values = chunk.map do |i, v, t, b|
+      "(#{i},#{v},#{t ? "'#{t}'" : 'NULL'},#{b ? "'\\x#{b}'" : 'NULL'})"
+    end
+    stmt(out, "INSERT INTO packets VALUES #{values.join(',')}")
+  end
+  start = rng.rand(17..179)
+  %w[t b].each_with_index do |key, pos|
+    groups = packets.drop(start).group_by { |row| row[2 + pos] }
+    expected = groups.values.map do |rows|
+      [rows.sum(&:first), rows.count { |r| r[2] }, rows.count { |r| r[3] }, rows.sum { |r| r[1] * 3 }]
+    end.sort.flatten.map(&:to_s)
+    [["SELECT id,v,t,b,t AS a FROM packets WHERE id>=#{start}", "p"],
+     ["SELECT b,t,v,id FROM packets", "(SELECT id,v,t,b,t AS a,t AS spare FROM p WHERE id>=#{start}) q"]].each do |body, reader|
+      sql = "WITH p AS MATERIALIZED (#{body}) SELECT sum(id),count(a),count(b),sum(lane_scale(v,3)) " \
+            "FROM #{reader} GROUP BY #{key} ORDER BY sum(id),count(a),count(b),sum(lane_scale(v,3))"
+      out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+      q(out, "IIIT", sql, expected)
+    end
+    sql = "SELECT sum(id),count(t)#{ROW_FOLD_FILTER},count(b),sum(v*3) FROM packets WHERE id>=#{start} " \
+          "GROUP BY #{key} ORDER BY sum(id),count(t)#{ROW_FOLD_FILTER},count(b),sum(v*3)"
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "IIIT", sql, expected)
   end
   out.join("\n") + "\n"
 end

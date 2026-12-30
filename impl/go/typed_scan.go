@@ -108,11 +108,7 @@ func (s *typedScan) acceptsLeaf(n *pnode) bool {
 	// never hide validation errors or reads of deferred payloads.
 	for _, j := range s.unused {
 		t := &n.packed.colTypes[j]
-		if class, ok := typedValueLayout(t); ok && l.acceptsTyped(j, class) {
-			continue
-		}
-		if !leafBinaryKey(t) || t.Host.class() != layoutVarbytes || t.Host.valueKind != 0 ||
-			t.Host.storedValid != nil || !l.groupSpans(j, t) {
+		if class, ok := typedValueLayout(t); !ok || !l.acceptsValue(j, class, t.Host) {
 			return false
 		}
 	}

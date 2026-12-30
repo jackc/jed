@@ -182,12 +182,32 @@ sources. Compare plans and charges across cores for each statement.
 SQL casts, negation and registered calls can have different costs.
 Keep the profile equality check between spellings for the product pairs.
 
-Separately check backwards demand through the three inline projection
-forms (derived, inline CTE and chain). Forward an unused variable-width
-host label beside k and v, and run the SQL product and callback product
-grouped and ungrouped. These 12 controls bring the total to 320 per
-core. A direct scan has no forwarding stage. A materialized producer
-must retain the label for other potential readers.
+Forward an unused variable-width host label beside k and v through
+all five projections. A direct scan has no forwarding stage. Run the
+SQL product and callback product grouped and ungrouped. These 20
+controls distinguish backwards demand through an inline projection
+from the obligation to retain every column of an owned result.
+
+Exercise the [owned host columns](go-typed-execution.md#owned-host-columns)
+in 34 additional cases. Include NULL, empty, multibyte and non-UTF-8
+values. Check both materialized forms with the following consumers.
+
+- Count two host columns or two aliases of one column alongside each
+  grouped and ungrouped product. Duplicate the slot before the fence
+  in one form and afterwards in the other. Leave a third alias unused
+  in the reader projection to check the consumer mask (16).
+- Group by each host column, checking 34 label groups and four binary
+  groups by their counts and key sums (4).
+- Combine the product and both presence counts with a floating-point
+  ratio. Run this whole, grouped by integer and grouped by both host
+  columns together (136 groups), using both spellings (12).
+- Read one producer from four independent scalar subqueries, one
+  each for the product, the two presence counts and COUNT(*) (2).
+
+This makes 362 cases per core. Require the same complete batch input,
+profile and result checks. Reject row or column projections of the
+owned inputs, allowing the final four scalar results. Scalar subplans
+are absent from the outer tree, so check their combined input counts.
 
 ### Registered engine kernels and host callbacks
 

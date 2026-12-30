@@ -90,8 +90,12 @@ func (p *typedExpressions) bindProjection(e *rExpr, types []colType, env *evalEn
 	}
 	if e.kind == reColumn {
 		t := &types[e.index]
-		if leafTextKey(t) {
-			return p.input(e.index, layoutVarbytes)
+		if leafTextKey(t) || typedHostSpan(t) {
+			x := p.input(e.index, layoutVarbytes)
+			if x != nil {
+				p.batch.columns[x.slot].host = t.Host
+			}
+			return x
 		}
 		if fixedDecimalColumn(t) {
 			x := p.input(e.index, layoutDecimal)
@@ -327,9 +331,19 @@ func (l *paxLeaf) acceptsTyped(column int, class layoutClass) bool {
 	return r.body != nil && !r.isFOR && !r.elided
 }
 
+// A binary host span has the same framing as text, without UTF-8
+// validation. Compressed and deferred bodies still need a record read.
+func (l *paxLeaf) acceptsValue(column int, class layoutClass, host *hostTypeEntry) bool {
+	if class == layoutVarbytes && host != nil {
+		return l.groupSpans(column, &colType{Scalar: carrierVarbytes, Host: host})
+	}
+	return l.acceptsTyped(column, class)
+}
+
 func (p *typedExpressions) accepts(l *paxLeaf) bool {
 	for _, in := range p.inputs {
-		if !l.acceptsTyped(in.column, p.batch.columns[in.expr.slot].class) {
+		c := &p.batch.columns[in.expr.slot]
+		if !l.acceptsValue(in.column, c.class, c.host) {
 			return false
 		}
 	}
@@ -486,6 +500,9 @@ func (c *batchColumn) value(i int) Value {
 	case layoutBool:
 		return BoolValue(c.bit(i) != 0)
 	case layoutVarbytes:
+		if c.host != nil {
+			return hostValueOf(c.host, string(c.textAt(i)))
+		}
 		return TextValue(string(c.textAt(i)))
 	case layoutFloat32:
 		return Float32Value(c.f32[i])

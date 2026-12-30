@@ -38,7 +38,7 @@ func (l membershipList) at(i int) Value {
 // evaluation site, even if a quantified probe would stop on its first row.
 func (r relationBuffer) membership(db *engine, e *rExpr) (membershipList, int64, error) {
 	if r.native != nil && !e.rowValued && e.floatConv == nil && e.hostElemMode == 0 &&
-		len(r.native.types) == 1 && r.native.types[0].DecSlot == 0 &&
+		len(r.native.types) == 1 && r.native.types[0].DecSlot == 0 && !retainedBinary(&r.native.types[0]) &&
 		(e.collation == nil || e.op == opEq || e.op == opNe) {
 		db.laneTools().typed.membership++
 		l := membershipList{native: r.native}
