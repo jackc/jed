@@ -126,7 +126,7 @@ module JedNative
 
     def fold_tree(expression)
       case expression.kind
-      when :subquery, :exists, :literal, :column, :param, :outer
+      when :subquery, :exists, :literal, :column, :param, :outer, :grouping
         return expression
       when :call
         # Aggregate and window inputs are evaluated by their own operators.
@@ -203,8 +203,9 @@ module JedNative
     def fold_safe_function?(expression)
       name = expression.value
       return false if expression.extra&.dig(:over) || expression.extra&.dig(:filter_expr) || expression.extra&.dig(:array_operator)
+      return true if %w[num_nulls num_nonnulls].include?(name)
       return false if name.start_with?('regexp_') || expression.args.any? { |a| Types::RANGES.key?(a.type) } || %w[timezone extract nullif].include?(name)
-      return true if %w[div gcd lcm mod width_bucket num_nulls num_nonnulls].include?(name)
+      return true if %w[div gcd lcm mod width_bucket].include?(name)
       return expression.args.none? { |a| a.type == 'timestamptz' } if name == 'date_trunc'
       rows = FunctionCatalog::VOLATILITY[name]
       return false unless rows

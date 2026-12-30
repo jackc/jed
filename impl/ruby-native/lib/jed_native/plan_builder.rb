@@ -546,15 +546,18 @@ module JedNative
       frame[:explicit_keys] = 0
       written = (statement[:group_by] || []).length
       implied = nodes.drop(written)
+      identities = frame[:identities] = []
       plan.group_sets = @engine.send(:expand_grouping_sets, nodes).map do |set|
         set.map do |node|
           key = implied_group_slot(node, scope) if implied.any? { |other| other.equal?(node) }
+          identity = key ? @engine.send(:aggregate_expression_key, key) : written_key(node, scope)
           key ||= compile(node, scope)
-          position = frame[:keys].index { |prior| same?(prior, key) }
+          position = frame[:keys].index.with_index { |prior, index| identities[index] == identity && same?(prior, key) }
           unless position
             position = frame[:keys].length
             frame[:keys] << key
-            stored = key.kind == :column && !conversion_node?(node, key.type)
+            identities << identity
+            stored = key.kind == :column && identity.first == :column && !conversion_node?(node, key.type)
             slot = stored ? key.value : plan.input_width + plan.group_expressions.length
             plan.group_expressions << key unless stored
             plan.group_keys << slot
@@ -566,7 +569,7 @@ module JedNative
       # A key the primary key implies compares nothing: the primary key tells its groups apart.
       own = @engine.send(:expand_grouping_sets, explicit).flatten(1).map { |node| compile(node, scope) }
       ensure_comparable(own)
-      frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| compile(node, scope) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }.length
+      frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| written_key(node, scope) }.uniq.length
     end
 
     # Expressions resolve in the order they are written, the keys first, so an
@@ -656,7 +659,9 @@ module JedNative
           return slot
         end
         if expression.kind == :grouping
-          plan.groupings << expression.args.map { |argument| frame[:keys].index { |key| same?(key, argument) } }
+          plan.groupings << expression.args.map do |argument|
+            frame[:identities].index(@engine.send(:aggregate_expression_key, argument)) || frame[:keys].index { |key| same?(key, argument) }
+          end
           return slot_expression(expression, 2 * ORDER_EXPRESSION + plan.groupings.length - 1)
         end
       end
@@ -767,7 +772,7 @@ module JedNative
         node = output_occurrence(frame[:aliases][node[:value] - 1][:expr])
       elsif node[:kind] == :column && !node[:table] && !node.key?(:native_ordinal) && collation.nil?
         named = frame[:aliases].select { |item| item[:name] == node[:name] }
-        targets = named.map { |item| compile(item[:expr], frame[:scope]) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }
+        targets = named.map { |item| written_key(item[:expr], frame[:scope]) }.uniq
         raise Error.new('42702', 'ORDER BY name is ambiguous') if targets.length > 1
 
         node = output_occurrence(named.first[:expr]) unless named.empty?
@@ -786,13 +791,19 @@ module JedNative
     # subqueries are other subqueries, which run and are charged by themselves.
     def output_occurrence(node) = @engine.send(:host_subquery?, node) ? Marshal.load(Marshal.dump(node)) : node
 
+    # What keys are matched by: the expression as written, before it folds.
+    def written_key(node, scope) = @engine.send(:aggregate_expression_key, resolve(node, scope))
+
     def plan_order(plan, frame)
       plan.order, plan.order_expressions = [], []
       items = (frame[:statement][:order_by] || []).map { |item| [order_target(item[:expr], frame), item] }
       items, plan.distinct_on = distinct_on_order(items, frame) if frame[:statement][:distinct_on]
       plan.distinct = !!frame[:statement][:distinct] && plan.distinct_on.nil?
       items.each do |(node, collation), item|
-        expression = compile(node, frame[:scope])
+        expression = resolve(node, frame[:scope])
+        # Only a key written as a column is one a scan can give in order (planner.md §3.7).
+        written = expression.kind == :column && node[:kind] != :cast
+        expression = fold(expression)
         ensure_comparable([expression])
         if collation && !@engine.send(:collatable_type?, expression.type) && !%w[null unknown].include?(expression.type)
           raise Error.new('42804', "collations are not supported by type #{expression.type}")
@@ -801,7 +812,7 @@ module JedNative
         lifted = lift(expression, plan, frame)
         name = collation || order_collation(expression, node, frame[:scope])
         # A cast that changes nothing is still an expression key (grammar.md §10).
-        slot = if expression.kind == :column && node[:kind] != :cast
+        slot = if written
           lifted.value
         else
           plan.order_expressions << lifted
@@ -821,7 +832,7 @@ module JedNative
     # The effective sort keys of DISTINCT ON, and how many of them it groups by.
     def distinct_on_order(items, frame)
       identity = lambda do |(node, collation)|
-        [@engine.send(:aggregate_expression_key, compile(node, frame[:scope])), collation]
+        [written_key(node, frame[:scope]), collation]
       end
       keys = frame[:statement][:distinct_on].map { |node| order_target(node, frame) }
       identities = keys.map(&identity)
