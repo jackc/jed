@@ -16,7 +16,7 @@ module JedNative
     def initialize(engine, statement)
       @engine, @statement = engine, statement
       @cursor_metadata = engine.instance_variable_get(:@resolving_cursor_columns)
-      @types, @modifiers = [], {}
+      @types = []
       @count = highest_parameter(statement)
       @ctes = engine.instance_variable_get(:@ctes).transform_values(&:columns)
       @scope_depth = 0
@@ -143,11 +143,7 @@ module JedNative
       Array.new(values.length) do |index|
         value = values[index]
         validate_host_text(value, @types[index])
-        result = coerce(value, @types[index])
-        if (modifiers = @modifiers[index])
-          modifiers.each { |mod| result = @engine.send(:explicit_modifier, result, @types[index], mod) }
-        end
-        result
+        coerce(value, @types[index])
       end
     end
 
@@ -243,7 +239,7 @@ module JedNative
 
     private
 
-    def constrain(node, type, modifier = nil)
+    def constrain(node, type)
       return unless node && node[:kind] == :param
       type = Types.normalize(type || UNKNOWN)
       return if [UNKNOWN, 'record', 'unknown[]'].include?(type)
@@ -258,7 +254,6 @@ module JedNative
       @types[index] = type
       position = occurrence_position(node)
       @first_typed[index] = position if @first_typed[index].nil? || (position <=> @first_typed[index]) == -1
-      (@modifiers[index] ||= []) << modifier if modifier && !(@modifiers[index] || []).include?(modifier)
     end
 
     # Once the scalar inputs have a single known scope, use the executor's
@@ -562,7 +557,7 @@ module JedNative
       when :cast
         @engine.require_cast_type(node)
         type = @engine.domain_param_type(Types.normalize(node[:type]))
-        constrain(node[:expr], type, node[:type_mod])
+        constrain(node[:expr], type)
         converted(node[:expr], scope, type)
         type
       when :binary then binary(node, scope, wanted)
