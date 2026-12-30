@@ -267,6 +267,7 @@ module JedNative
         volatility = 'immutable'
         result = 'text'
         strict = true
+        keeps_inputs = false
         kernel = case name.delete_prefix("#{COMPONENT_ID}.")
                  when "describe"
                    strict = false
@@ -297,7 +298,7 @@ module JedNative
                    result, strict = 'i64', false
                    ->(a, b, c) { Types.check_integer(a + b + (c || 1000)) if a && b } if args == %w[i64 i64 i64]
                  when "array_append"
-                   result, strict = args.first, false
+                   result, strict, keeps_inputs = args.first, false, true
                    if args.size == 2 && (args == %w[anycompatiblearray anycompatible] || args.first == "#{args.last}[]")
                      ->(a, b) { ArrayValue.new(a.to_a + [b], element_type: args.last) }
                    end
@@ -332,7 +333,7 @@ module JedNative
         raise Error.new('XX002', 'kernel version changed') unless definition[:version].zero?
         args = args.each_with_index.map { |t, i| signature[i][:table] ? 'record' : t }
         InternalFunction.new(definition[:name], definition: definition, args: args, returns: result, component_id: name,
-                             volatility: volatility.to_sym, cost: cost, strict: strict, cross_core: true, &kernel)
+                             volatility: volatility.to_sym, cost: cost, strict: strict, keeps_inputs: keeps_inputs, cross_core: true, &kernel)
       end
 
       def register(env) = env.component(COMPONENT_ID) { |scoped| register_all(scoped) }

@@ -299,7 +299,7 @@ module JedNative
 
     def self.engine_facts(facts)
       { strict: facts.fetch('strict'), volatility: facts.fetch('volatility').to_sym, traps: facts.fetch('traps'),
-        preserves_equality: facts.fetch('preserves_equality', false) }
+        preserves_equality: facts.fetch('preserves_equality', false), keeps_inputs: facts.fetch('keeps_inputs', false) }
     end
   end
 

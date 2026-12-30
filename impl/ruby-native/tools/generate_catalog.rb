@@ -59,6 +59,7 @@ lines.concat(["    KERNEL_CLASSES = #{kernel_slots.inspect}.freeze", "    KERNEL
 kernels.each do |kernel|
   facts = kernel.slice('args', 'result', 'volatility', 'strict', 'traps', 'cost')
   facts['preserves_equality'] = true if kernel['preserves_equality']
+  facts['keeps_inputs'] = true if kernel['keeps_inputs']
   facts['aggregate'] = true if kernel['aggregate']
   facts['reserved'] = true if kernel['host'] == false
   builtin = kernel.dig('builtin', 0, 'name')

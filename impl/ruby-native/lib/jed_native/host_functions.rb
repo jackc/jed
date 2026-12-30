@@ -9,17 +9,18 @@ module JedNative
     include HostRoutine
 
     attr_reader :name, :args, :result, :names, :defaults, :variadic, :prepare, :strict, :component, :context,
-                :cost, :size_cost, :volatility, :cross_core, :traps, :preserves_equality, :component_id,
+                :cost, :size_cost, :volatility, :cross_core, :traps, :preserves_equality, :keeps_inputs, :component_id,
                 :semantic_version, :kernel, :batch_kernel, :lane_kernel, :result_bounds, :host_call
 
     def initialize(name, args:, returns:, cost: 1, volatility: :volatile, cross_core: false, component_id: nil,
                    semantic_version: 0, kernel: nil, batch_kernel: nil, lane_kernel: nil, strict: true,
                    context: false, size_cost: 0, traps: true, preserves_equality: false, names: [], defaults: [],
-                   variadic: false, prepare: nil, &block)
+                   keeps_inputs: false, variadic: false, prepare: nil, &block)
       @name = String(name).dup.freeze
       normalize_signature(args, returns, names, defaults, variadic)
       @strict, @component, @context, @prepare = strict, '', context, prepare
       @traps, @preserves_equality, @cross_core = traps, preserves_equality, !!cross_core
+      @keeps_inputs = keeps_inputs # as an aggregate's transition, its result retains its arguments
       raise Error.new('22023', 'invalid size cost') unless size_cost.is_a?(Integer) && size_cost >= 0
       raise Error.new('22023', 'host function cost must be nonnegative') unless cost.is_a?(Integer) && cost >= 0
       raise Error.new('22023', 'invalid host function volatility') unless %i[immutable stable volatile].include?(volatility)

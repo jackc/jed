@@ -62,8 +62,7 @@ module JedNative
         end
         TransitionAggregate.new(name: d[:name], definition: d, args: args, state: state, step: step,
                                 final: final, result: final ? final.result : state, initial: initial,
-                                retains: step.result.end_with?('[]') || step.result == 'anycompatiblearray' ||
-                                  (step.is_a?(InternalFunction) && step.definition[:kernel] == 'text_concat'))
+                                retains: step.keeps_inputs)
       end
       aggregate = build.call('')
       if d[:moving_step]
