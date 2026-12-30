@@ -14,7 +14,7 @@ module NativeTypedOperatorsTests
 
   TABLE = <<~SQL
     CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i64, n numeric(12,2), free numeric, f f64, c text, day date, at timestamp,
-      flag boolean, name varchar(8), pad char(4))
+      flag boolean, name varchar(8), pad char(4), g f64)
   SQL
   VALUES = {
     a: -> (r) { r.rand(12) - 4 }, b: -> (r) { [r.rand(5), -r.rand(10**13), 9 * 10**17, -(2**63)].sample(random: r) },
@@ -24,10 +24,12 @@ module NativeTypedOperatorsTests
     c: -> (r) { "'#{%w[a bb Ab été é].sample(random: r)}#{r.rand(4)}'" },
     day: -> (r) { ["'2024-0#{1 + r.rand(9)}-11'", "'infinity'", "'-infinity'"].sample(random: r) },
     at: -> (r) { ["'2024-01-01 0#{r.rand(9)}:00:00'", "'infinity'"].sample(random: r) },
-    flag: -> (r) { r.rand(2).zero?.to_s }, name: -> (r) { "'n#{r.rand(5)}'" }, pad: -> (r) { "'p#{r.rand(3)}'" }
+    flag: -> (r) { r.rand(2).zero?.to_s }, name: -> (r) { "'n#{r.rand(5)}'" }, pad: -> (r) { "'p#{r.rand(3)}'" },
+    # Without the values that a Hash and SQL group differently.
+    g: -> (r) { ['0', "'inf'", "'-inf'", '1.5', '-2.25', (r.rand(5) / 4.0).to_s].sample(random: r) }
   }.freeze
   COLUMNS = ['id', *VALUES.keys.map(&:to_s)].freeze
-  NUMBERS = %w[id a b n free f].freeze
+  NUMBERS = %w[id a b n free f g].freeze
 
   def assert(value, message) = (raise(message) unless value)
 
@@ -88,7 +90,7 @@ module NativeTypedOperatorsTests
     # The table, or a block over it with the same columns.
     def table
       pick('t', 't', 't', "(SELECT * FROM t#{where}) AS t",
-           "(SELECT id, a + 1 AS a, b, n * 2 AS n, free, f, c, day, at, NOT flag AS flag, name, pad FROM (SELECT * FROM t#{where}) y) AS t")
+           "(SELECT id, a + 1 AS a, b, n * 2 AS n, free, f, c, day, at, NOT flag AS flag, name, pad, g * 2 AS g FROM (SELECT * FROM t#{where}) y) AS t")
     end
 
     def where = pick('', " WHERE #{condition}", " WHERE #{condition}", " WHERE #{pick('a', 'b')} IN (SELECT a FROM t WHERE id < #{@random.rand(60)})",
@@ -142,13 +144,13 @@ module NativeTypedOperatorsTests
       when 9
         "WITH x AS (SELECT a % 5 AS k, b AS v, n, c FROM #{table}#{where}) SELECT k, count(*), min(v), sum(n), max(c) FROM x#{pick('', ' WHERE k > 0')} GROUP BY k"
       when 17, 18
-        value = "#{pick('count', 'count', 'sum', 'max')}(DISTINCT #{pick('a', 'b', 'a % 5')})"
+        value = "#{pick('count', 'count', 'sum', 'max')}(DISTINCT #{pick('a', 'b', 'a % 5', 'g', 'f')})"
         value = "count(DISTINCT #{pick('c', 'name', 'flag', 'upper(c)')})" if @random.rand(3).zero?
         calls = [value, *some(['count(*)', 'sum(a)', 'min(b)', 'max(id)', 'count(c)', 'sum(b)', 'avg(a)'], 2)].shuffle(random: @random)
-        key = pick(nil, 'a', 'c', 'flag, day', 'a % 3')
+        key = pick(nil, 'a', 'c', 'flag, day', 'a % 3', 'g')
         "SELECT #{[key, *calls].compact.join(', ')} FROM #{table}#{where}#{" GROUP BY #{key}" if key}"
       when 15, 16
-        key = pick('a', 'c', 'a % 5', 'day')
+        key = pick('a', 'c', 'a % 5', 'day', 'g', 'g * 2', 'f')
         having = pick('', ' HAVING count(*) > 1')
         pick("SELECT #{key} AS k, #{pick('sum(sum(b))', 'sum(count(*))', 'rank()')} OVER (ORDER BY #{key}) FROM #{table}#{where} GROUP BY #{key}#{having}",
              "SELECT DISTINCT count(*), min(a) FROM #{table}#{where} GROUP BY #{key}#{having}",
@@ -223,6 +225,10 @@ module NativeTypedOperatorsTests
     "SELECT id FROM t WHERE f = (SELECT avg(f) FROM t WHERE id < 90)",
     "SELECT upper('z' || k::text) AS label, count(*) FROM (SELECT a + 1 AS k FROM t) x GROUP BY 1 ORDER BY 1 LIMIT 4",
     "SELECT a, count(DISTINCT c), sum(id), count(*) FROM t GROUP BY a",
+    'SELECT g, a, count(*), sum(id) FROM t GROUP BY g, a ORDER BY g, a',
+    'SELECT f, count(*), sum(id) FROM t GROUP BY f ORDER BY f',
+    'SELECT DISTINCT g FROM t ORDER BY g DESC',
+    'SELECT DISTINCT f FROM t ORDER BY f',
     "SELECT id, sum(a * 2) OVER (ORDER BY id), count(*) FILTER (WHERE a > 5) OVER (ORDER BY id) FROM t"
   ].freeze
 

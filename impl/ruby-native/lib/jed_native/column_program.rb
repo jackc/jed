@@ -1128,7 +1128,9 @@ module JedNative
     def emit_keys(keys, openings)
       values = keys.map do |key|
         read = loaded(key)
-        raise Unsupported if read.form == :float || read.form == :text && key.kind != :column
+        raise Unsupported if read.form == :text && key.kind != :column
+        # A Hash tells NaN from NaN and negative zero from zero, which SQL does not: the row operators group them.
+        line("return if #{read.code} != #{read.code} || #{read.code}.eql?(-0.0)") if read.form == :float
         hash_work(read)
         read
       end

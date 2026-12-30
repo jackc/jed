@@ -89,7 +89,7 @@ module JedNative
       return false unless folds_one_scan?(plan, plan.aggregates - [call]) && plan.aggregates.all? { |aggregate| composable?(aggregate) }
       extra = call.extra
       return false if extra[:host_aggregate] || extra[:filter_expr] || extra[:within_group] || !(extra[:aggregate_order] || []).empty?
-      return false unless call.args.length == 1 && (call.args.first.kind == :column || discard_safe?(call.args.first)) && %w[i16 i32 i64 boolean text].include?(call.args.first.type)
+      return false unless call.args.length == 1 && (call.args.first.kind == :column || discard_safe?(call.args.first)) && %w[i16 i32 i64 f64 boolean text].include?(call.args.first.type)
       ValueSetPlan.new(self, plan, call)
     end
 
