@@ -373,6 +373,50 @@ module RubyEncryptionTest
     end
   end
 
+  # The outline that a rekey fills holds one leaf of records, and is the tree that inserting them builds.
+  def self.outline_is_the_built_tree
+    random = Random.new(12)
+    capacity = 1000
+    codec = JedNative::FileFormat.new
+    [0, 1, 40, 4000].each do |count|
+      # Long keys leave some splits no two-way division.
+      keys = Array.new(count) { |i| [i].pack('N') + random.bytes(random.rand(20).zero? ? random.rand(200..440) : random.rand(1..12)) }
+      records = keys.map { |key| [key, codec.index_record(key)] }
+      shape = lambda do |node|
+        next [] unless node
+        next node[:count] || node[:keys].length if node[:children].empty?
+        [node[:keys], node[:children].map(&shape)]
+      end
+      held = ->(node) { node[:recs].length + node[:children].sum(&held) }
+      outline = JedNative::AscendingTree.new(codec, capacity) { records.each }.outline
+      built = codec.build_tree(records, capacity)
+      assert(shape.call(outline) == shape.call(built), "the outline of #{count} records differs from their tree")
+      assert(outline.nil? || held.call(outline) <= 200, "the outline of #{count} records holds #{outline && held.call(outline)}")
+    end
+  end
+
+  # A result past the storage limit fails before the file is replaced.
+  def self.rekey_over_the_limit
+    Dir.mktmpdir('ruby-native-rekey') do |dir|
+      path = File.join(dir, 'limit.jed')
+      JedNative.create(path, page_size: 1024, fsync: false, scratch_encryption: :on, locking: :exclusive) do |db|
+        db.execute('CREATE TABLE t (id i32 PRIMARY KEY, v text)')
+        db.execute("INSERT INTO t SELECT g, repeat('x', 100) || g::text FROM generate_series(1, 200) g")
+        db.compact('main')
+        db.max_storage_bytes = db.storage_bytes
+        before = File.binread(path)
+        refused = begin
+          db.rekey('main', golden_key)
+        rescue JedNative::Error => error
+          error.sqlstate
+        end
+        assert(refused == '54P06', "a rekey past the limit gave #{refused.inspect}")
+        assert(File.binread(path) == before && Dir.children(dir).grep(/jedtmp/).empty?, 'a refused rekey changed the file')
+        assert(db.query('SELECT count(*) FROM t').rows == [[200]], 'rows after a refused rekey')
+      end
+    end
+  end
+
   # A rekey inserts an index's records as they are (encrypted.md §12), also where a build would pack
   # the posting runs of a GIN index otherwise.
   def self.rekey_keeps_posting_runs
@@ -431,7 +475,7 @@ module RubyEncryptionTest
   end
 
   def self.run
-    tests = %i[vector_xaes vector_keys golden_roundtrip golden_sql golden_rekey credential_errors credential_change
+    tests = %i[vector_xaes vector_keys golden_roundtrip golden_sql golden_rekey outline_is_the_built_tree rekey_over_the_limit credential_errors credential_change
                compaction_and_backup scratch_and_attachments rekey_keeps_posting_runs backup_after_a_kept_interior refused_changes_draw]
     tests.each do |name|
       public_send(name)

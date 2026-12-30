@@ -346,8 +346,9 @@ as `credential: JedNative::Credential.key(bytes)` or `.passphrase(text)` to
 `rekey(name, credential, kdf)` and `scratch_encryption: :auto | :on` follow
 spec/design/api.md. The corpus's encrypted mode is
 `JED_NATIVE_STORAGE=disk JED_NATIVE_ENCRYPTED=1` (or `JED_CONFORMANCE_ENCRYPTED=1`),
-writing its cost transcript to `JED_CONFORMANCE_TRANSCRIPT`. A rekey rebuilds the
-trees in memory rather than in a sealed, spillable scratch domain.
+writing its cost transcript to `JED_CONFORMANCE_TRANSCRIPT`. A rekey reads
+each table twice, first to find the bounds of the new leaves and then to write them, so
+it holds one leaf of records at a time and needs no scratch domain.
 
 `tools/generate_catalog.rb` snapshots only
 mechanical function metadata from shared spec data using the existing development

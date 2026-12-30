@@ -102,87 +102,48 @@ module JedNative
 
     private
 
-    # The ordered trees are rebuilt at the new capacity from the records they hold, so a GIN index
-    # keeps the bounds of its runs. GiST preserves the edit history encoded by its existing shape
-    # (gist.md §4.1).
-    def rebuilt_snapshot
+    # The ordered trees are rebuilt at the capacity of `writer` from the records they hold, so a GIN
+    # index keeps the bounds of its runs. GiST keeps the shape its edits gave it (gist.md §4.1). The
+    # records of a tree are read from this file as it is written, a leaf at a time.
+    def rebuilt_snapshot(writer)
+      capacity = writer.payload_capacity(@page_size)
       tables = @snapshot.fetch(:tables, []).map do |table|
-        entries = @codec.table_entries(table).map do |key, row|
-          [key, row.map { |value| value.is_a?(StoredValue) ? value.resolve : value }]
-        end
         indexes = table.fetch(:indexes, []).map do |index|
-          unless index[:kind] == 'gist'
-            keys = index.fetch(:tree_profile).fetch(:paged_rows).keys.to_a
-            next index.except(:physical_tree, :tree_profile).merge(stored_keys: keys)
+          next index if index[:kind] == 'gist'
+          keys, gin = index.fetch(:tree_profile).fetch(:paged_rows).keys, index[:kind] == 'gin'
+          tree = AscendingTree.new(writer, capacity) do
+            Enumerator.new { |records| keys.each { |key| records.yield(key, writer.index_record(key, gin)) } }
           end
-          tree = index[:physical_gist] || index.dig(:gist_profile, :tree)
-          tree ? index.merge(physical_gist: tree) : index
+          index.merge(physical_tree: tree)
         end
-        table.reject { |key, _| %i[physical_tree tree_profile].include?(key) }
-             .merge(rows: entries.map(&:last), storage_keys: entries.map(&:first), indexes: indexes,
-                    row_count: entries.length)
+        tree = AscendingTree.new(writer, capacity) do
+          Enumerator.new do |records|
+            @codec.table_entries(table).each { |key, row| records.yield(key, rebuilt_record(writer, capacity, table, key, row)) }
+          end
+        end
+        table.merge(physical_tree: tree, indexes: indexes)
       end
       @snapshot.merge(tables: tables)
     end
 
+    def rebuilt_record(writer, capacity, table, key, row)
+      values = row.map { |value| value.is_a?(StoredValue) ? value.resolve : value }
+      forms, comps, size = writer.plan_record(table, key, values, capacity)
+      { key: key, row: values, table: table, forms: forms, comps: comps, size: size, pointer_tag: writer.cap_tag(capacity) }
+    end
+
     def rekey_file(target)
       writer = @codec.reader(crypto: target)
-      state = rebuilt_snapshot
-      writer.set_types(state.fetch(:types, []))
-      image = begin
-        writer.build_pages(state[:types] || [], state[:sequences] || [], state[:tables], @page_size,
-                           state[:collations] || [], definitions: state.fetch(:definitions, []), views: state[:views] || [], txid: @meta[:txid] + 1)
+      writer.set_types(@snapshot.fetch(:types, []))
+      replace_file(writer) do |output|
+        image = PhysicalImage.new(writer, @page_size)
+        meta = image.write(rebuilt_snapshot(writer), @meta[:txid] + 1) { |page, bytes| write_at(output, bytes, page * @page_size) }
+        if @max_storage_bytes.positive? && meta[:live] * @page_size > @max_storage_bytes
+          raise Error.new('54P06', 'database storage limit exceeded')
+        end
+        meta
       rescue NotImplementedError => error
         raise Error.new('0A000', error.message)
-      end
-      live = image.page_count - writer.first_body
-      if @max_storage_bytes.positive? && live * @page_size > @max_storage_bytes
-        raise Error.new('54P06', 'database storage limit exceeded')
-      end
-      temporary = "#{@path}.jedtmp"
-      renamed = false
-      begin
-        mode = @file.stat.mode & 0o7777
-        Storage.open_temporary(temporary, mode) do |output|
-          output.chmod(mode)
-          image.pages.keys.sort.each { |page| write_at(output, image.pages.fetch(page), page * @page_size) }
-          output.truncate(image.page_count * @page_size)
-          durable_sync(output) if @sync
-        end
-        @file.close
-        File.rename(temporary, @path)
-        renamed = true
-        @file = File.open(@path, 'r+b')
-        @file.close_on_exec = true
-        sync_directory if @sync
-        @codec.crypto = target
-        @snapshot = decode_file
-        @meta = @snapshot.fetch(:meta)
-        @free_pages, @free_generation = [], @meta[:txid]
-        @live_at_compaction = @meta[:live]
-        @needs_stabilization = @needs_directory_sync = false
-        reset_durability_image
-        @service_owner&.replace_image(@meta, @image.byteslice((@meta[:slot] || 0) * @page_size, @page_size))
-        @meta
-      rescue SystemCallError, IOError => error
-        @poisoned = true if renamed
-        if !renamed && @file.closed?
-          begin
-            @file = File.open(@path, 'r+b')
-            @file.close_on_exec = true
-          rescue SystemCallError, IOError
-            @poisoned = true
-          end
-        end
-        raise Error.new('58030', error.message)
-      rescue Error
-        @poisoned = true if renamed
-        raise
-      rescue StandardError => error
-        @poisoned = true if renamed
-        raise Error.new('XX001', error.message)
-      ensure
-        File.unlink(temporary) if File.exist?(temporary)
       end
     end
   end

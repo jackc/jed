@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'ascending_tree'
+
 module JedNative
   # Rewrites existing nodes without rebalancing them. The sink owns each page
   # immediately, so a file rewrite never buffers the complete database image.
@@ -91,11 +93,14 @@ module JedNative
       @sink.call(page, buffer.pages.fetch(page))
     end
 
-    def write_tree(node)
+    # `unread` holds the records of an AscendingTree from the first of the next leaf on.
+    def write_tree(node, unread = nil)
       return 0 unless node
-      children = node[:children].map { |child| write_tree(child) }
+      return write_tree(node.outline, node.records) if node.is_a?(AscendingTree)
+      children = node[:children].map { |child| write_tree(child, unread) }
       page = allocate
       if children.empty?
+        node = filled_leaf(node, unread) if unread && node[:count]
         if node.is_a?(PagedLeaf)
           raw = node.pool.page(node.page)
           payload = rewrite_leaf(raw[:payload].dup, raw[:item_count], node.columns, node.pool)
@@ -108,6 +113,11 @@ module JedNative
         emit(page, FileFormat::PAGE_INTERIOR, node[:keys].length, @codec.emit_interior(node[:keys], children))
       end
       page
+    end
+
+    def filled_leaf(node, unread)
+      keys, records = Array.new(node[:count]) { unread.next }.transpose
+      { keys: keys, recs: records, children: [] }
     end
 
     def rewrite_leaf(payload, count, columns, pool)
@@ -305,53 +315,56 @@ module JedNative
     end
 
     def compact_file
+      writer = image_writer
+      replace_file(writer) { |output| physical_scratch(writer: writer) { |page, bytes| write_at(output, bytes, page * @page_size) } }
+    end
+
+    # Writes the image that the block sends to a new file, as `writer` seals it, and puts it in this
+    # file's place. The block answers the image's meta.
+    def replace_file(writer)
       temporary = "#{@path}.jedtmp"
       renamed = false
-      writer = image_writer
-      begin
-        mode = @file.stat.mode & 0o7777
-        Storage.open_temporary(temporary, mode) do |output|
-          output.chmod(mode)
-          meta = physical_scratch(writer: writer) { |page, bytes| write_at(output, bytes, page * @page_size) }
-          output.truncate(meta[:page_count] * @page_size)
-          durable_sync(output) if @sync
-        end
-        @file.close
-        File.rename(temporary, @path)
-        renamed = true
-        @file = File.open(@path, 'r+b')
-        @file.close_on_exec = true
-        sync_directory if @sync
-        @codec.crypto = writer.crypto if writer.encrypted?
-        @snapshot = decode_file
-        @meta = @snapshot.fetch(:meta)
-        @free_pages, @free_generation = [], @meta[:txid]
-        @live_at_compaction = @meta[:live]
-        @needs_stabilization = @needs_directory_sync = false
-        reset_durability_image
-        @service_owner&.replace_image(@meta, @image.byteslice((@meta[:slot] || 0) * @page_size, @page_size))
-        @meta
-      rescue SystemCallError, IOError => error
-        if renamed
-          @poisoned = true
-        elsif @file.closed?
-          begin
-            @file = File.open(@path, 'r+b')
-            @file.close_on_exec = true
-          rescue SystemCallError, IOError
-            @poisoned = true
-          end
-        end
-        raise Error.new('58030', error.message)
-      rescue Error
-        @poisoned = true if renamed
-        raise
-      rescue StandardError => error
-        @poisoned = true if renamed
-        raise Error.new('XX001', error.message)
-      ensure
-        File.unlink(temporary) if File.exist?(temporary)
+      mode = @file.stat.mode & 0o7777
+      Storage.open_temporary(temporary, mode) do |output|
+        output.chmod(mode)
+        meta = yield output
+        output.truncate(meta[:page_count] * @page_size)
+        durable_sync(output) if @sync
       end
+      @file.close
+      File.rename(temporary, @path)
+      renamed = true
+      @file = File.open(@path, 'r+b')
+      @file.close_on_exec = true
+      sync_directory if @sync
+      @codec.crypto = writer.crypto
+      @snapshot = decode_file
+      @meta = @snapshot.fetch(:meta)
+      @free_pages, @free_generation = [], @meta[:txid]
+      @live_at_compaction = @meta[:live]
+      @needs_stabilization = @needs_directory_sync = false
+      reset_durability_image
+      @service_owner&.replace_image(@meta, @image.byteslice((@meta[:slot] || 0) * @page_size, @page_size))
+      @meta
+    rescue SystemCallError, IOError => error
+      renamed ? @poisoned = true : reopen_file
+      raise Error.new('58030', error.message)
+    rescue Error
+      @poisoned = true if renamed
+      raise
+    rescue StandardError => error
+      @poisoned = true if renamed
+      raise Error.new('XX001', error.message)
+    ensure
+      File.unlink(temporary) if temporary && File.exist?(temporary)
+    end
+
+    def reopen_file
+      return unless @file.closed?
+      @file = File.open(@path, 'r+b')
+      @file.close_on_exec = true
+    rescue SystemCallError, IOError
+      @poisoned = true
     end
   end
   Storage.prepend(StorageRewrite)
