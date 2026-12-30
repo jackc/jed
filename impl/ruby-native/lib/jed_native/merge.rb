@@ -57,7 +57,7 @@ module JedNative
           else
             expect('values')
             expect('(')
-            clause[:values] = separated { expression }
+            clause[:values] = separated { value_slot }
             expect(')')
           end
         else

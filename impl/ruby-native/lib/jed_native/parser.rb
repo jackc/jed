@@ -591,7 +591,11 @@ module JedNative
 
     def values_query
       expect('values')
-      { kind: :values, rows: separated { parenthesized_expressions }, order_by: [] }
+      # Only the VALUES that an INSERT itself starts with has DEFAULT slots.
+      insert_source, @insert_source = @insert_source, false
+      result = { kind: :values, rows: separated { parenthesized_expressions { value_slot } }, order_by: [] }
+      reject_default_slots(result) unless insert_source
+      result
     end
 
     def select_items
@@ -888,6 +892,8 @@ module JedNative
           if minimum <= 30 && (at?('is') || at?('between') || at?('in') || at?('like') || at?('ilike') || similar_to?(0) ||
                                 (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
             if compared && (compared == :distinct || !boolean_test?)
+              # IS that begins no predicate is a label.
+              break if at?('is') && %w[not null distinct json true false unknown].none? { |word| at?(word, 1) }
               advance if at?('is')
               syntax('comparison predicates cannot be chained')
             end
@@ -909,7 +915,7 @@ module JedNative
             compared = precedence == 30 if precedence <= 30
             at = @index
             advance
-            if precedence == 30 && %w[any some all].any? { |word| at?(word) }
+            if %w[= <> != < <= > >=].include?(op) && %w[any some all].any? { |word| at?(word) }
               quantifier = advance.value
               expect('(')
               right = query_start? ? { kind: :subquery, query: at?('with') ? with_statement : query } : expression
@@ -1042,7 +1048,7 @@ module JedNative
         elsif accept('[')
           specs = []
           loop do
-            low = at?(':') || at?(']') ? nil : expression
+            low = at?(':') ? nil : expression
             slice = accept(':')
             high = slice && !at?(']') ? expression : nil
             expect(']')
@@ -1119,7 +1125,6 @@ module JedNative
         when 'null' then return literal(nil, 'null')
         when 'true' then return literal(true, 'boolean')
         when 'false' then return literal(false, 'boolean')
-        when 'default' then return { kind: :default } unless at?('(')
         when 'current_timestamp', 'localtimestamp', 'localtime'
           call = { kind: :call, name: name == 'current_timestamp' ? 'now' : name, args: [] }
           return call unless at?('(')
@@ -1137,16 +1142,19 @@ module JedNative
           return { kind: :call, name: name, args: [] } unless at?('(')
         when 'case' then return case_expression(start)
         when 'exists'
-          expect('(')
-          body = nested { at?('with') ? with_statement : query }
-          expect(')')
-          return { kind: :exists, query: body }
+          if at?('(') && query_start?(1)
+            advance
+            body = nested { at?('with') ? with_statement : query }
+            expect(')')
+            return { kind: :exists, query: body }
+          end
         when 'array'
           if accept('[')
             args = at?(']') ? [] : separated { expression }
             expect(']')
             return { kind: :array, args: args }
-          elsif accept('(')
+          elsif at?('(') && query_start?(1)
+            advance
             body = nested { at?('with') ? with_statement : query }
             expect(')')
             return { kind: :array_query, query: body }
@@ -1283,10 +1291,19 @@ module JedNative
       starts = []
       values = separated do
         starts << @index
-        expression
+        block_given? ? yield : expression
       end
       expect(')')
       placed(values, nil, slots: starts)
+    end
+
+    # DEFAULT is a word like any other, so it names a column unless it is the
+    # whole value (grammar.md §16).
+    def value_slot
+      return expression unless at?('default') && (token(1).kind == :eof || [',', ')', ';', 'from', 'where', 'returning', 'when'].any? { |stop| at?(stop, 1) })
+      start = @index
+      advance
+      placed({ kind: :default }, start)
     end
 
     # TRIM([BOTH | LEADING | TRAILING] [chars] [FROM] s [, more]) is btrim,
@@ -1340,6 +1357,7 @@ module JedNative
           syntax('positional argument follows named argument') if !arg_name && names.any?
           semantic('42601', 'duplicate named argument') if arg_name && names.include?(arg_name)
           syntax('star must be the only function argument') if at?('*') && (!args.empty? || arg_name || variadic)
+          syntax('expected expression') if at?('*') && !quoted && name == 'row'
           arg = accept('*') ? { kind: :star } : expression
           syntax('star must be the only function argument') if arg[:kind] == :star && !at?(')')
           args << arg
@@ -2281,6 +2299,9 @@ module JedNative
         result[:rows] = [[]]
         result[:default_values] = true
       else
+        source = @index
+        source += 1 while at?('(', source - @index)
+        @insert_source = at?('values', source - @index)
         body = at?('with') ? with_statement : query
         if body[:kind] == :values && (body[:order_by] || []).empty? && !body[:limit] && !body[:offset] && !body[:with]
           result[:rows] = body[:rows]
@@ -2342,7 +2363,7 @@ module JedNative
         fields = []
         fields << identifier while accept('.')
         expect('=')
-        value = { column: column, expr: expression }
+        value = { column: column, expr: value_slot }
         value[:field] = fields.first unless fields.empty?
         placed(value, start)
       end
