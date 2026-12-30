@@ -102,6 +102,7 @@ module JedNative
       case node
       when Array then node.each { |child| validate_cte_structure(child) }
       when Hash
+        return if node[:kind] == :literal
         if node[:with] && !node[:with].empty?
           names = node[:with].map { |cte| cte[:name] }
           raise Error.new('42712', 'duplicate CTE name') unless names.uniq.length == names.length

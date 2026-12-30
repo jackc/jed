@@ -35,6 +35,7 @@ module JedNative
         case node
         when Array then pending.concat(node)
         when Hash
+          next if node[:kind] == :literal
           return true if %i[field field_star].include?(node[:kind]) && node.dig(:expr, :kind) == :column && !node[:expr][:table]
           return true if node[:kind] == :select && star_candidate?(node)
           pending.concat(node.values)

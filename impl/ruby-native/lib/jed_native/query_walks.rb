@@ -13,7 +13,7 @@ module JedNative
           node.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
         elsif node.is_a?(Hash)
           kind = node[:kind]
-          next if kind == :subquery || kind == :exists || kind == :array_query
+          next if kind == :literal || kind == :subquery || kind == :exists || kind == :array_query
           return true if kind == :call && Functions.aggregate_call?(node) && !node[:over]
           node.each { |key, child| pending << child if key != :query && (child.is_a?(Hash) || child.is_a?(Array)) }
         end
@@ -46,7 +46,7 @@ module JedNative
           node.reverse_each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
         elsif node.is_a?(Hash)
           kind = node[:kind]
-          next if kind == :subquery || kind == :exists || kind == :array_query
+          next if kind == :literal || kind == :subquery || kind == :exists || kind == :array_query
           result << node if kind == :call && node[:over]
           start = pending.length
           node.each { |key, child| pending.insert(start, child) if key != :query && key != :with && (child.is_a?(Hash) || child.is_a?(Array)) }
@@ -63,6 +63,7 @@ module JedNative
           validate_opaque_query_tree(child, ctes) if child.is_a?(Hash) || child.is_a?(Array)
         end
       when Hash
+        return if node[:kind] == :literal
         definitions = node[:with]
         # Recursive validation only reads the scope. Copy it when this node
         # introduces bindings, preserving shadowing without a hash per AST node.

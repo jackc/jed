@@ -109,12 +109,14 @@ module JedNative
     end
 
     def storage_record_plan(table, key, row, codec, capacity)
-      values = table[:columns].each_index.map do |index|
-        reference = row.storage_reference(index) if row.respond_to?(:storage_reference)
-        reference.is_a?(StoredValue) ? reference : statistics_value(table[:columns][index][:type], row[index])
+      columns, types, stored = table[:columns], storage_type_registry, row.respond_to?(:storage_reference)
+      values = Array.new(columns.length) do |index|
+        reference = row.storage_reference(index) if stored
+        reference.is_a?(StoredValue) ? reference : Types.storage_value(columns[index][:type], row[index], types)
       end
       units = 0
       forms, compressed, size = codec.plan_record(table, key, values, capacity, compression_units: ->(count) { units += count })
+      return [values, forms, compressed, size, units] unless stored
       changed = false
       values.each_with_index do |value, index|
         next unless value.is_a?(StoredValue) && forms[index] != value.form

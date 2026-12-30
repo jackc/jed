@@ -325,7 +325,8 @@ module JedNative
       case node
       when Array then SourcePosition.keep(node, node.map { |item| route_domain_node(item, checks) })
       when Hash
-        return node if node[:native_routed]
+        # A literal names nothing, and an INSERT may have many thousands.
+        return node if node[:native_routed] || node[:kind] == :literal
         node = drop_present_views(node) if node[:if_exists] && %i[drop_view drop_matview].include?(node[:kind])
         routed = WrittenExpression.bind(node) { |value| route_domain_node(value, checks) }
         kind, database = routed[:kind], routed[:database]

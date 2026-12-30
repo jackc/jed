@@ -139,6 +139,7 @@ module JedNative
         case value
         when Array then value.each { |child| visit.call(child) }
         when Hash
+          next if value[:kind] == :literal
           sites << value if value[:kind] == :select && value[:into]
           value.each_value { |child| visit.call(child) }
         end
@@ -1308,6 +1309,10 @@ module JedNative
     # DEFAULT is a word like any other, so it names a column unless it is the
     # whole value (grammar.md §16).
     def value_slot
+      if %i[integer decimal string].include?(current.kind) && (at?(',', 1) || at?(')', 1))
+        complexity!(1)
+        return primary
+      end
       return expression unless at?('default') && (token(1).kind == :eof || [',', ')', ';', 'from', 'where', 'returning', 'when'].any? { |stop| at?(stop, 1) })
       start = @index
       advance

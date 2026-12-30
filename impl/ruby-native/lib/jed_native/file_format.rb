@@ -2250,9 +2250,24 @@ module JedNative
       records + leaf_overhead(n, cols, fixed_key) - saving
     end
 
+    # A record's size with every value inline and plain.
+    def plain_record_size(shape, key, row)
+      shape.variable.sum(key.bytesize + shape.fixed_bytes) { |i| plain_size(shape, i, row[i]) }
+    end
+
+    # A variable-width column's part of it.
+    def plain_size(shape, i, value)
+      if value.nil? then 0
+      elsif value.is_a?(StoredValue) then value.plain_size
+      elsif shape.kinds[i] == :string then 1 + value.bytesize
+      else leaf_inline(shape.cols[i], value).bytesize
+      end
+    end
+
     # A fixed-width column's slot for a present value: the untagged inline body, or a fixed-width
     # decimal's unscaled integer (v51).
     def fixed_slot(c, v)
+      return encode_int(WIDTH.fetch(c[:type]), v) if v.instance_of?(Integer) && c[:type].instance_of?(String) && INTEGER_KEYS.key?(c[:type])
       fixed_decimal_width(c) ? encode_fixed_decimal(c, v) : encode_value(c[:type], v).byteslice(1..)
     end
 
@@ -2319,6 +2334,10 @@ module JedNative
     def plan_record(table, key, row, cap, compression_units: nil)
       shape = leaf_shape(table)
       cols = shape.cols
+      max = record_max(cap, cols.size)
+      size = plain_record_size(shape, key, row)
+      return [LeafRecord.inline_forms(cols.size), LeafRecord.no_blocks(cols.size), size] if size <= max
+
       # Each column's inline-plain contribution to record_size (the v24 basis — format.md "Record"):
       # a fixed-width column always its width (NULL occupies a zero-filled slot); a variable column 0
       # when NULL (a zero-length span) else its tagged inline encoding.
@@ -2329,18 +2348,9 @@ module JedNative
         elsif (w = shape.fixed_width(i))
           w
         else
-          value = row[i]
-          if value.nil? then 0
-          elsif value.is_a?(StoredValue) then value.plain_size
-          elsif kind == :string then 1 + value.bytesize
-          else leaf_inline(c, value).bytesize
-          end
+          plain_size(shape, i, row[i])
         end
       end
-      size = key.bytesize + inline.sum
-      max = record_max(cap, cols.size)
-      return [LeafRecord.inline_forms(cols.size), LeafRecord.no_blocks(cols.size), size] if size <= max
-
       forms = Array.new(cols.size, :inline)
       comps = Array.new(cols.size)
       cur = inline.dup

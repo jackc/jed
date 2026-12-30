@@ -128,7 +128,8 @@ module JedNative
       @places.insert(index, record)
       @own ||= !record.inline?
       slots = record.slots(@codec, @shape)
-      @columns.each_with_index { |column, i| column.insert(index, slots[i]) }
+      slot = -1
+      @columns.each { |column| column.insert(index, slots[slot += 1]) }
       self
     end
 
@@ -155,9 +156,29 @@ module JedNative
       self
     end
 
-    def +(other) = to_a + other.to_a
+    # Two parts of one page join as they are. The records of another page become records of their own.
+    def +(other)
+      if other.is_a?(ColumnarRecords)
+        columns = @columns.zip(other.columns).map { |mine, its| mine + its } if @shape.same_layout?(other.shape)
+        return to_a + other.to_a unless columns
+        places = @places + (other.page.equal?(@data) ? other.places : other.to_a)
+      else
+        return to_a + other if other.any? { |record| !@shape.same_layout?(@codec.leaf_shape(record.table)) }
+        places, slots = @places + other, other.map { |record| record.slots(@codec, @shape) }
+        columns = @columns.each_with_index.map { |column, i| column + slots.map { |record| record[i] } }
+      end
+      own = @own || (other.is_a?(ColumnarRecords) ? other.own_values? : other.any? { |record| !record.inline? })
+      ColumnarRecords.new(@leaf, @codec, @table, @data, @shape, @tag, places, columns, own)
+    end
+
     # Array#+ asks its argument for this.
     alias to_ary to_a
+
+    protected
+
+    attr_reader :places
+
+    def page = @data
 
     private
 

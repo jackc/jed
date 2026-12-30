@@ -41,8 +41,9 @@ module JedNative
       lambda do |row|
         unmetered_index_entries do
           values = unique_key(spec, row) or next
-          key = table[:native_primary_metadata] ? ordered_key(table, index, values) : grouping_key(values)
-          raise unique_violation(table, spec.key, values) if seen.key?(key) || !stored_key_rows(table, index, values).none?
+          ordered = ordered_key(table, index, values) if table[:native_primary_metadata]
+          key = ordered || grouping_key(values)
+          raise unique_violation(table, spec.key, values) if seen.key?(key) || !stored_key_rows(table, index, values, ordered).none?
           seen[key] = true
         end
       end

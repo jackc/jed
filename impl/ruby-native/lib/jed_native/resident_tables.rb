@@ -43,10 +43,11 @@ module JedNative
     end
 
     # The rows stored with `values` in the primary key, or in the ordered index `name`.
-    def stored_key_rows(table, name, values)
+    # `key` is their encoded form where the caller has it.
+    def stored_key_rows(table, name, values, key = nil)
       return [] if table[:rows].empty?
-      return [stored_point(table, primary_prefix_key(table, values))].compact unless name
-      stored_key_prefix_rows(table, name, secondary_prefix_key(table, name, values))
+      key ||= ordered_key(table, name, values)
+      name ? stored_key_prefix_rows(table, name, key) : [stored_point(table, key)].compact
     end
 
     # The rows whose entries begin with `prefix` in the primary key, or in the ordered index `name`.

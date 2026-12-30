@@ -18,9 +18,9 @@ module JedNative
     # fixed-width column, the content of an inline string, the span of another inline value, and :own
     # for a value that is not plain inline.
     def leaf_slots(record, shape)
-      row, forms, cols, widths = record.row, record.forms, shape.cols, shape.widths
-      shape.kinds.each_with_index.map do |kind, i|
-        value = row[i]
+      row, forms, cols, kinds, widths = record.row, record.forms, shape.cols, shape.kinds, shape.widths
+      Array.new(kinds.length) do |i|
+        kind, value = kinds[i], row[i]
         if kind == :elided
           check_elided_value(record, cols[i], value)
           next

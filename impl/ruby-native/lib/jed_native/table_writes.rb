@@ -173,13 +173,18 @@ module JedNative
     end
 
     def stage_record(key, bytes)
-      @query_memory_pending += bytes
-      return stage_earlier(key, bytes) unless @query_memory
-      @query_memory_pending -= @query_memory_versions[key] || 0
+      return stage_unnamed([*key[0...-1], :earlier], bytes) unless @query_memory
+      @query_memory_pending += bytes - (@query_memory_versions[key] || 0)
       @query_memory_versions[key] = bytes
     end
 
     # Bytes whose keys are not remembered: only replacing their whole tree returns them.
+    def stage_unnamed(tree, bytes)
+      @query_memory_pending += bytes
+      @query_memory_versions[tree] = (@query_memory_versions[tree] || 0) + bytes
+    end
+
+    # The same of bytes that are pending already.
     def stage_earlier(key, bytes)
       tree = [*key[0...-1], :earlier]
       @query_memory_versions[tree] = (@query_memory_versions[tree] || 0) + bytes
@@ -191,7 +196,8 @@ module JedNative
     def staging_hooks(table, *owner)
       hooks = { checkpoint: -> { guard } }
       return hooks if table[:temporary]
-      hooks.merge(staged: ->(key, bytes) { stage_record([table[:name], *owner, key], bytes) },
+      earlier = [table[:name], *owner, :earlier].freeze
+      hooks.merge(staged: ->(key, bytes) { @query_memory ? stage_record([table[:name], *owner, key], bytes) : stage_unnamed(earlier, bytes) },
                   unstaged: ->(key) { unstage_record([table[:name], *owner, key]) })
     end
 

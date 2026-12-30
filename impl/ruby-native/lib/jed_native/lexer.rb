@@ -334,6 +334,13 @@ module JedNative
 
     def number
       start = @offset
+      finish = start
+      finish += 1 while (byte = @sql.getbyte(finish)) && byte >= 48 && byte <= 57
+      # Most numbers are a short run of digits.
+      if finish > start && finish - start < 19 && (byte.nil? || byte < 128 && byte != 46 && byte != 95 && !alpha?(byte))
+        @offset = finish
+        return Token.new(:integer, @sql.byteslice(start, finish - start).to_i, start)
+      end
       prefix = @sql.byteslice(@offset, 2)
       if (base = prefix.ascii_only? && RADIX_BASES[prefix.downcase])
         @offset += 2
@@ -373,6 +380,7 @@ module JedNative
 
     def scan_digits(base)
       loop do
+        @offset += 1 while (byte = @sql.getbyte(@offset)) && byte >= 48 && byte <= 57 && base == 10
         if radix_digit?(@sql.getbyte(@offset), base)
           @offset += 1
         elsif @sql.getbyte(@offset) == 95 && radix_digit?(@sql.getbyte(@offset + 1), base)

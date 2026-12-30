@@ -13,25 +13,26 @@ module JedNative
 
     # The tree so far. Its nodes no longer change once it is read.
     def root
-      @tail = nil
+      @leaves.clear
       @root
     end
 
     def initialize(codec, root, capacity, staged: nil, unstaged: nil, checkpoint: nil)
       @codec, @root, @capacity = codec, root, capacity
       @staged, @unstaged, @checkpoint = staged, unstaged, checkpoint
+      @leaves = {}.compare_by_identity
     end
 
     def checkpoint = @checkpoint&.call
 
     # Store `record` under `key`, over any record already there.
     def put(key, record, bytes = record.size)
-      return @staged&.call(key, bytes) if append(key, record)
+      return @staged&.call(key, bytes) if enter(key, record)
       singleton = { keys: [key], recs: [record], children: [] }
       raise Error.new('0A000', 'record exceeds page capacity after spilling') unless @codec.leaf_fits?(singleton, @capacity)
       @staged&.call(key, bytes)
       @root = @root ? @codec.grow_root(@codec.put_tree_key(@root, key, record, @capacity), @capacity) : singleton
-      @tail = tail_holding(key)
+      @leaves[leaf_for(key)] = true
     end
 
     # Store a record whose key must be new; false when it is taken.
@@ -76,45 +77,57 @@ module JedNative
 
     private
 
-    # A put replaces the leaf it reaches, so the last leaf of the tree is this writer's own once a put
-    # has left its key at the end of it. Until the writer hands out its root, ascending keys can then
-    # enter that leaf in place, with the result that a put of each would give.
-    def append(key, record)
-      leaf = @tail
-      return false unless leaf && (leaf[:keys].last <=> key).negative?
-      measure = @codec.leaf_measure(leaf, leaf[:recs])
-      unless measure.replace(@codec, nil, record)
+    # A put replaces the leaf it reaches, so that leaf is this writer's own (`@leaves`). Until the
+    # writer hands out its root, a later record can enter it in place, with the result that a put
+    # would give. False when the leaf is not the writer's, or has no room.
+    def enter(key, record)
+      return false if @leaves.empty?
+      leaf = leaf_for(key)
+      return false unless @leaves.key?(leaf)
+      keys, records = leaf[:keys], leaf[:recs]
+      measure = @codec.leaf_measure(leaf, records)
+      last = keys.last
+      slot = last && (last <=> key).negative? ? keys.length : keys.bsearch_index { |item| item >= key } || keys.length
+      replaced = records[slot] if keys[slot] == key
+      unless measure.replace(@codec, replaced, record)
         leaf.delete(:measure)
         return false
       end
-      leaf[:keys] << key
-      leaf[:recs] << record
-      return true if measure.fits?(@codec, leaf[:recs], @capacity)
-      leaf[:keys].pop
-      leaf[:recs].pop
-      measure.replace(@codec, record, nil)
+      if replaced
+        records[slot] = record
+      else
+        keys.insert(slot, key)
+        records.insert(slot, record)
+      end
+      return true if measure.fits?(@codec, records, @capacity)
+      if replaced
+        records[slot] = replaced
+      else
+        keys.delete_at(slot)
+        records.slice!(slot, 1)
+      end
+      measure.replace(@codec, record, replaced)
       false
     end
 
-    # The tree's last leaf when `key` ends it. Any other leaf may not be resident, so a key that went
-    # left of a separator ends the search.
-    def tail_holding(key)
+    # The leaf that a put of `key` reaches.
+    def leaf_for(key)
       node = @root
-      until node[:children].empty?
-        separator = node[:keys].last
-        return if separator && (key <=> separator).negative?
-        node = node[:children].last
+      until (children = node[:children]).empty?
+        separators = node[:keys]
+        last = separators.last
+        node = last.nil? || last <= key ? children.last : children[separators.bsearch_index { |item| item > key }]
       end
-      node if node[:keys].last.equal?(key)
+      node
     end
 
     def remove_group(key, run)
       return false unless @root
-      @tail = nil
       node = @codec.delete_tree_path(@root, key, @capacity, run)
       return false if node.equal?(@root)
       node = node[:children].first while !node[:children].empty? && node[:keys].empty?
       @root = node[:children].empty? && node[:keys].empty? ? nil : node
+      @leaves.clear unless @root
       true
     end
   end

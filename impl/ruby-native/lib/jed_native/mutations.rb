@@ -33,6 +33,7 @@ module JedNative
         end
       else
         # The names of every row resolve before any slot is held to its column's type.
+        literals = {}
         compiled = inputs.map do |input|
           unless stmt[:default_values] || input.length == indices.length
             raise Error.new('42601', 'INSERT column count mismatch')
@@ -40,7 +41,7 @@ module JedNative
           input.each_with_index.map do |node, position|
             column = t[:columns][indices[position]]
             next if stmt[:default_values] || node[:kind] == :default || overridden_identity?(stmt, column)
-            fold_constants(compile(node, []))
+            compile_slot(node, literals)
           end
         end
         inputs.each_with_index.map do |input, row|
@@ -48,6 +49,7 @@ module JedNative
             column = t[:columns][indices[position]]
             expression = compiled[row][position]
             if expression
+              next expression if expression.kind == :literal && stored_as_it_is?(expression.value, expression, column)
               begin
                 require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
               rescue Error => error
@@ -68,10 +70,6 @@ module JedNative
       assignment_columns = t[:columns].map { |column| column.merge(nullable: true) }
       positions = t[:columns].each_with_index.map do |column, ordinal|
         indices.index(ordinal) unless stmt[:default_values] || overridden_identity?(stmt, column)
-      end
-      # The columns a source fills with integers of their own type, which need no conversion or check.
-      exact = source && t[:columns].each_with_index.map do |column, ordinal|
-        (position = positions[ordinal]) && Types::INTEGER_BITS.key?(column[:type]) && column[:domain].nil? && prepared[position].type == column[:type]
       end
       # Every VALUES slot is evaluated before a row is coerced to its columns.
       candidates = source ? inputs : inputs.each_with_index.map do |input, row_index|
@@ -117,7 +115,7 @@ module JedNative
           raise error if error
           expression = source ? prepared[position] : prepared[row_index][position]
           next assign_default(t, values[position], defaults[ordinal], column) unless expression
-          next values[position] if source && exact[ordinal]
+          next values[position] if stored_as_it_is?(values[position], expression, column)
           if source
             # A bare literal of the select list was read as its column's type before the source ran.
             value = stmt[:adapted_literals]&.fetch(position) { values[position] } || values[position]
@@ -263,6 +261,38 @@ module JedNative
     def identity_write_error(column, hint = nil)
       Error.new('428C9', "cannot write a non-DEFAULT value to column #{column[:name]}", hint: hint,
                 detail: "Column \"#{column[:name]}\" is an identity column defined as GENERATED ALWAYS.")
+    end
+
+    # A VALUES slot's expression. `literals` holds the first bare text, i32 and i64 that the statement
+    # compiled: another one differs from it only in its value.
+    def compile_slot(node, literals)
+      return fold_constants(compile(node, [])) unless node[:kind] == :literal && node[:untyped]
+      model = literals[node[:type]]
+      if model
+        expression = model.dup
+        expression.value, expression.extra = node[:value], node
+        return expression
+      end
+      expression = fold_constants(compile(node, []))
+      plain = expression.kind == :literal && expression.value.equal?(node[:value]) && expression.extra.equal?(node)
+      literals[node[:type]] = expression if plain && (node[:type] == 'text' || INTEGER_LITERALS.include?(node[:type]))
+      expression
+    end
+
+    INTEGER_LITERALS = %w[i32 i64].freeze
+
+    # Whether the column keeps an expression's value as it is, with nothing to convert or to check: an
+    # integer or a text of the column's own type, or an integer literal that fits it.
+    def stored_as_it_is?(value, expression, column)
+      type = column[:type]
+      return false unless column[:domain].nil?
+      if value.instance_of?(Integer)
+        width = Types::INTEGER_BITS[type]
+        return false unless width && value.bit_length < width
+        expression.type == type || expression.kind == :literal && INTEGER_LITERALS.include?(expression.type)
+      else
+        value.instance_of?(String) && type == 'text' && expression.type == 'text' && !column[:type_mod] && !column[:typmod]
+      end
     end
 
     # OVERRIDING USER VALUE leaves out the identity columns, whatever is written for them (sequences.md §13.3).
@@ -478,7 +508,8 @@ module JedNative
     def apply_assignments(t, original, context, assignments, retain: false)
       replacement = retain ? mutation_copy_row(t, original) : original.dup
       assignments.each do |target, expression|
-        replacement[target] = assign_stored(t, evaluate(expression, context), t[:columns][target].merge(nullable: true), expression)
+        value, column = evaluate(expression, context), t[:columns][target]
+        replacement[target] = stored_as_it_is?(value, expression, column) ? value : assign_stored(t, value, column.merge(nullable: true), expression)
       end
       replaced_values(replacement, assignments.map(&:first))
       replacement
