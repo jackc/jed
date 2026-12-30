@@ -22,13 +22,17 @@ module JedNative
     # EXTRACT's field is checked against its source type while resolving (grammar.md §50); date_part's
     # unit is a value, read per row.
     EXTRACT_SAMPLES = {
-      'date' => DateValue.new(0), 'time' => TimeValue.new(0), 'interval' => IntervalValue.new(0, 0, 0), 'timestamp' => TimestampValue.new(0)
+      'date' => DateValue.new(0), 'time' => TimeValue.new(0), 'interval' => IntervalValue.new(0, 0, 0), 'timestamp' => TimestampValue.new(0),
+      'timestamptz' => Types.from_storage_value('timestamptz', 0)
     }.freeze
 
     def validate_extract_field(args)
       field, source = args
       sample = EXTRACT_SAMPLES[source.type]
-      Functions.call('extract', [field.value, sample]) if sample && field.kind == :literal
+      return unless sample && field.kind == :literal
+      # The zone fields are a timestamptz's alone, and read the session's zone.
+      return if source.type == 'timestamptz' && field.value.to_s.downcase.match?(/\Atimezone(\z|_h|_m)/)
+      Functions.call('extract', [field.value, sample])
     end
 
     def binary_type(op, left, right)
