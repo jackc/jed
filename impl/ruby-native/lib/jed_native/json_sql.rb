@@ -12,6 +12,8 @@ module JedNative
       unless %w[text json jsonb bytea null unknown].include?(spec[:context].type)
         raise Error.new('42804', 'JSON context requires JSON or text')
       end
+      # A bare literal is jsonb input, refused where it is written rather than on a row that reads it.
+      JsonValue.parse(node[:context][:value], binary: true) if node[:context][:kind] == :literal && node[:context][:type] == 'text'
       spec[:path] = compile(node[:path], columns)
       unless %w[text jsonpath null unknown].include?(spec[:path].type)
         raise Error.new('42804', 'JSON path requires a jsonpath value')
