@@ -12,7 +12,7 @@ module JedNative
     NEGATED = { '=' => '<>', '<>' => '=', '<' => '>=', '>=' => '<', '>' => '<=', '<=' => '>' }.freeze
     ORDERING = %w[< <= > >=].freeze
     FAMILIES = { 'text' => 'text', 'decimal' => 'decimal', 'date' => 'date', 'timestamp' => 'timestamp',
-                 'timestamptz' => 'timestamptz', 'boolean' => 'boolean', 'uuid' => 'uuid' }.freeze
+                 'timestamptz' => 'timestamptz', 'boolean' => 'boolean', 'uuid' => 'uuid', 'time' => 'time' }.freeze
 
     def initialize(engine)
       @engine, @remaining = engine, 10_000

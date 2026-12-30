@@ -7,7 +7,7 @@
 # index (the WHERE stays the residual filter); the `# cost:` lines pin which queries use it — each
 # implied query reads only the index range, each non-implied one costs the full scan.
 # Format: ../../../design/conformance.md.
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, expr.in_list, query.set_returning, query.index_range, query.index_partial, query.index_partial_implication, types.i32, types.text, types.decimal, types.date, null.three_valued, resource.cost_metering
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, expr.in_list, query.set_returning, query.index_range, query.index_partial, query.index_partial_implication, types.i32, types.text, types.decimal, types.date, types.time, null.three_valued, resource.cost_metering
 
 statement ok
 CREATE TABLE pi (id i32 PRIMARY KEY, status text, amt i32, price decimal, d date)
@@ -184,6 +184,33 @@ SELECT id FROM pi WHERE d >= '2024-05-01' AND amt = 30
 
 statement ok
 DROP INDEX pi_recent
+
+# --- times of day are ordered constants too --------------------------------------------------------
+
+statement ok
+CREATE TABLE pt (id i32 PRIMARY KEY, t time)
+
+statement ok
+INSERT INTO pt SELECT g, time '00:00' + interval '1 minute' * g FROM generate_series(1, 200) AS g
+
+statement ok
+CREATE INDEX pt_late ON pt (t) WHERE t > '03:00'
+
+# cost: 37
+query I nosort
+SELECT id FROM pt WHERE t = '03:10'
+----
+190
+
+# an earlier time does not imply it
+# cost: 402
+query I nosort
+SELECT id FROM pt WHERE t = '02:59'
+----
+179
+
+statement ok
+DROP TABLE pt
 
 # --- a conjunctive predicate: every conjunct must be implied ---------------------------------------
 
