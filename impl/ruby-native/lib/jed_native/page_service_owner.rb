@@ -11,6 +11,7 @@ module JedNative
       @incarnation = Random.urandom(16)
       @incarnation = Random.urandom(16) while @incarnation.bytes.all?(&:zero?)
       @mutex, @condition = Mutex.new, ConditionVariable.new
+      @writers_waiting = 0
       @connections, @next_connection, @window, @resolution = {}, 1, [], {}
       @local_pins = {}
       @window_start = storage.meta[:txid]
@@ -111,9 +112,14 @@ module JedNative
         await_admission_locked unless @writer.equal?(token)
         while @writer && !@writer.equal?(token)
           remaining = deadline && deadline - now
-          raise Error.new('55P03', 'writer lock timeout') if remaining && remaining <= 0
+          raise Error.new('55P03', 'could not obtain the database writer lock') if remaining && remaining <= 0
           raise Error.new('08006', 'page-service owner is closing') if @closed
-          @condition.wait(@mutex, remaining)
+          @writers_waiting += 1
+          begin
+            @condition.wait(@mutex, remaining)
+          ensure
+            @writers_waiting -= 1
+          end
           await_admission_locked
         end
         @writer = token
@@ -134,6 +140,17 @@ module JedNative
           @writer = nil
           @condition.broadcast
         end
+      end
+    end
+    # Whether the writer gate became free, with no one in its queue, before `limit`.
+    def await_idle_gate(limit)
+      @mutex.synchronize do
+        while @writer || @writers_waiting.positive?
+          remaining = limit - now
+          return false unless remaining.positive?
+          @condition.wait(@mutex, remaining)
+        end
+        true
       end
     end
     def with_exclusive_operation

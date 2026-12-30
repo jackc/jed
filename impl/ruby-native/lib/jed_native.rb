@@ -402,6 +402,7 @@ module JedNative
 end
 require_relative 'jed_native/materialized_views'
 require_relative 'jed_native/change_notifications'
+require_relative 'jed_native/durable_commits'
 require_relative 'jed_native/user_type_syntax'
 require_relative 'jed_native/enum_types'
 JedNative::Engine.prepend(JedNative::EnumTypes)

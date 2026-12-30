@@ -90,7 +90,8 @@ module JedNative
       @shared_reader_watermark_provider = method(:shared_reader_watermark)
       @attachment_watermark_provider = method(:attachment_watermark)
       @sessions, @pins = {}, {}
-      @writer = nil
+      # @writers_waiting: the sessions that await the writer gate.
+      @writer, @writers_waiting = nil, 0
       @logical_version = @publication_generation = 0
       @database_closed = false
       super
@@ -267,8 +268,13 @@ module JedNative
         shared_open!
         while @writer && !@writer.equal?(child)
           remaining = deadline && deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          raise Error.new('55P03', 'writer lock timeout') if remaining && remaining <= 0
-          @writer_condition.wait(@shared_mutex, remaining)
+          raise Error.new('55P03', 'could not obtain the database writer lock') if remaining && remaining <= 0
+          @writers_waiting += 1
+          begin
+            @writer_condition.wait(@shared_mutex, remaining)
+          ensure
+            @writers_waiting -= 1
+          end
           shared_open!
         end
         @writer = child

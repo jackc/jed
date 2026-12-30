@@ -78,6 +78,17 @@ begin
       # COMMIT_EVENTS_WAIT n does so once at least n arrived (at most 10 s): another process's commit
       # arrives on a delivery thread.
       when 'DATA_VERSION' then value = database.data_version(argument.empty? ? 'main' : argument).to_s
+      # The durable floor (spec/design/api.md §2.11): DURABLE_VERSION [database], FLUSH [database], and
+      # EXEC_LOCAL, one statement of a session whose commits wait until they are durable.
+      when 'DURABLE_VERSION' then value = database.durable_version(argument.empty? ? 'main' : argument).to_s
+      when 'FLUSH' then database.flush(argument.empty? ? 'main' : argument)
+      when 'EXEC_LOCAL'
+        local = database.session(commit_durability: :local)
+        begin
+          local.execute(sql.call)
+        ensure
+          local.close
+        end
       when 'COMMIT_HOOK'
         database.set_commit_hook do |event|
           tables = event.tables.nil? ? '?' : (event.tables.empty? ? '-' : event.tables.join(','))
@@ -90,10 +101,9 @@ begin
         end
         value = events_mutex.synchronize { events.join('; ').tap { events.clear } }
       when 'BACKUP'
-        # The driver's forms are `pages` and `compact` (scripts/process_conformance.rb).
+        # encrypted_key_block_planted.process.toml still says `pages` and `compact`.
         form, destination = argument.split("\t", 2)
-        form = { 'pages' => :page_identical, 'compact' => :compacted }.fetch(form, form.to_sym)
-        database.backup(destination, form: form)
+        database.backup(destination, form: { 'pages' => :page_identical, 'compact' => :compacted }.fetch(form, form))
       when 'CLOSE'
         reader&.close
         writer&.close

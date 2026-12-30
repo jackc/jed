@@ -204,6 +204,17 @@ follow-up reports about them are history. Two host cursors resolve a statement o
 their own: a point read by integer key, where no other access can win, and a SELECT
 without FROM.
 
+In-memory domains list the pages each commit orphans and reuse them from the next
+commit ([incremental-reclaim.md §10](incremental-reclaim.md)). Files report a
+[durable floor](validated-cow.md): a session of `commit_durability: :local` commits as
+a relaxed one, releases the writer gate, and waits for a barrier that the commits
+beside it share, on Ruby threads as Rust and Go do on theirs. The Ruby owner flushes
+its batch before it answers any page client's `begin_write`, so it never has a client
+that plans against a pending set, and a waiter flush never waits for one (§4.2 rule 2).
+The timeout of `wait_durable` therefore bounds the wait for the writers queue and for a
+commit or barrier that has the file. The deterministic simulation has no Ruby actor;
+the process corpus is what checks these across Ruby and Go.
+
 The historical [`PIPELINE_FOLLOWUP.md`](../../impl/ruby-native/PIPELINE_FOLLOWUP.md)
 records a multi-page LIMIT cost defect and 71 lazy-audit failures already present
 at source revision `0912e9e2eff424eac777954c0e22040cc2075003`. The explicitly

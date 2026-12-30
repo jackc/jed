@@ -96,7 +96,7 @@ JedNative.memory do |db|
 end
 ```
 
-`JedNative.create(path)` and `JedNative.open(path)` use the shared v56 file format
+`JedNative.create(path)` and `JedNative.open(path)` use the shared file format
 and a pure Ruby `flock` host. The default `locking: :auto` uses protocol-v2
 page-service ownership: one process owns the file and other processes run their
 own Ruby engine as page clients. Use `locking: :exclusive` to require sole access.
@@ -107,10 +107,20 @@ DML stages changed rows over immutable pages. `locking: :none` is only for hosts
 already exclude every other opener.
 
 `synchronous: :off` batches durable barriers with cumulative validated manifests;
-closing the database flushes the pending batch. `db.compact('main')` rewrites a file
-without changing its tree shape and refuses active readers or writers. File backups
-use `db.backup(path, form: :page_identical)` or `form: :compacted`; memory databases
-support the compacted form.
+closing the database flushes the pending batch. `db.durable_version('main')` is the
+newest commit known durable (0 after an open until this handle's first barrier),
+`db.flush('main')` makes every commit durable now, and
+`db.wait_durable('main', txid, timeout_ms: nil)` waits for one and answers whether it
+was reached. A session of `db.session(commit_durability: :local)` returns from each
+commit once it is durable; threads that commit at once share one barrier. An error
+`58030` from such a commit says that the commit was published and may not survive.
+A page client cannot see its owner's floor, so these calls answer `0A000` there.
+
+`db.compact('main')` rewrites a file without changing its tree shape and refuses
+active readers or writers. `db.backup(path, form: :page_identical)` copies the
+committed main database, with the page numbers and version of its source, while other
+sessions read and write. `form: :compacted` writes the smallest file, and is the only
+form of a memory database. Every call names the form.
 
 `db.integrity_check('main', level: :full, constraints: false, max_findings: 100)`
 walks the pinned generation of `main` or an attachment and returns an
@@ -183,7 +193,8 @@ Database settings and grants become defaults for future sessions, including the
 fresh sessions used by convenience calls. Existing sessions retain their settings;
 explicit options to `db.session` override the defaults. Sessions expose
 `max_cost=`, `lifetime_max_cost=`, `lifetime_cost`, `max_scalar_bytes=`,
-`max_query_memory_bytes=`, and `work_mem=`. Closing an exhausted writer rolls back
+`max_query_memory_bytes=`, `work_mem=`, `lock_timeout_ms=` (how long a write waits for
+the writer gate, then `55P03`; 0 is no limit) and `commit_durability=`. Closing an exhausted writer rolls back
 its transaction and releases its lock without refunding the accrued cost.
 
 `path`, `page_size`, `read_only?`, and `resident_leaves` describe the storage host.

@@ -44,7 +44,9 @@ module JedNative
       @path_mutex
     end
 
-    attr_reader :path, :page_size, :meta
+    # floor_txid: the newest generation known durable (validated-cow.md §4.2). It is 0 from an open until
+    # the first barrier, and it never moves back.
+    attr_reader :path, :page_size, :meta, :floor_txid
     attr_writer :reader_watermark_provider
     def read_only? = @read_only
     def encrypted? = @codec.encrypted?
@@ -74,6 +76,9 @@ module JedNative
       raise Error.new('22023', 'synchronous must be on or off') unless %i[on off].include?(synchronous.to_sym)
       @synchronous = synchronous.to_sym
       @durability_pending = {}
+      @floor_txid = 0
+      # @floor_flushing: a waiter is running the flush that the others wait for.
+      @floor_mutex, @floor_condition, @floor_flushing = Mutex.new, ConditionVariable.new, false
       unless flush_interval_ms.is_a?(Integer) && flush_interval_ms >= 0
         raise Error.new('22023', 'flush_interval_ms must be a nonnegative integer')
       end
@@ -154,6 +159,8 @@ module JedNative
       @free_generation = @meta[:txid]
       @free_pages = @snapshot.fetch(:free_pages)
       @live_at_compaction = create ? 0 : @meta[:page_count] - @free_pages.length
+      # A created image was made durable before it got its name.
+      raise_floor if create
       @needs_stabilization = !create
       @needs_directory_sync = !create
       initialize_service_owner if @locking == :auto
@@ -188,6 +195,48 @@ module JedNative
         flush_pending(shrink: shrink)
       end
     end
+
+    # Whether another process owns the file, so that its barriers and their floor are not seen here.
+    def page_client? = !!@service_remote
+
+    def relaxed? = @synchronous == :off
+
+    # The floor, as the host may see it.
+    def durable_version
+      ensure_open
+      refuse_page_client
+      @floor_txid
+    end
+
+    # A waiter flush (validated-cow.md §4.2): afterwards the newest generation is the floor, unless the
+    # handle is read-only and runs no barrier. It answers false when `deadline` passes first.
+    #
+    # One waiter at a time runs the flush, and the others wait for what it makes durable. They must not
+    # wait for the lock of the file itself: a Ruby mutex is not fair, so a thread that commits again at
+    # once keeps it from waiters whose own commits are durable already.
+    def flush_to_floor(txid = nil, deadline = nil)
+      @floor_mutex.synchronize do
+        while @floor_flushing
+          return true if txid && @floor_txid >= txid
+          remaining = deadline && deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          return false if remaining && remaining <= 0
+          @floor_condition.wait(@floor_mutex, remaining)
+        end
+        return true if txid && @floor_txid >= txid
+        @floor_flushing = true
+      end
+      begin
+        run_waiter_flush(txid, deadline)
+      ensure
+        @floor_mutex.synchronize do
+          @floor_flushing = false
+          @floor_condition.broadcast
+        end
+      end
+    end
+
+    # Waits until no writer holds or awaits the page service's gate, at most until `limit`.
+    def await_idle_gate(limit) = @service_owner.nil? || @service_owner.await_idle_gate(limit)
 
     # Serialization completes before the first storage mutation. A size/codec
     # error leaves the handle usable; an I/O failure poisons it until reopen.
@@ -240,14 +289,7 @@ module JedNative
         overlay = PageOverlay.new(@image, pages)
         prepared_snapshot = published_snapshot(snapshot, plan, overlay)
         begin
-          if @needs_directory_sync
-            sync_directory if @sync
-            @needs_directory_sync = false
-          end
-          if @needs_stabilization
-            durable_sync(@file) if @sync
-            @needs_stabilization = false
-          end
+          stabilize
           body = pages.pages.keys.select { |page| page >= 2 }.sort
           high = [pages.page_count, body.last.to_i + 1].max
           allocated = @file.size / @page_size
@@ -274,9 +316,7 @@ module JedNative
           @shrink_pending ||= pages.page_count < @meta[:page_count]
           trim_slack(pages.page_count) if @synchronous == :on && @shrink_pending
         rescue SystemCallError, IOError => error
-          @poisoned = true
-          @service_owner&.close
-          raise Error.new("58030", error.message)
+          revoke(error)
         end
         @meta = { txid: txid, root_page: root, page_count: pages.page_count,
                   free_head: free_plan.head, live: live, slot: slot, protected: free_plan.protected, remap: free_plan.remap, free_chain: free_plan.free_chain, manifest_pages: free_plan.manifest_ids }
@@ -291,6 +331,7 @@ module JedNative
         @snapshot = prepared_snapshot.merge(meta: @meta, free_pages: @free_pages)
         if @synchronous == :on
           reset_durability_floor(@meta)
+          raise_floor
         else
           manifest = free_plan.manifest_ids.to_set
           pages.pages.each { |page, bytes| @durability_pending[page] = @codec.listed_crc(bytes) if page >= 2 && !manifest.include?(page) }
@@ -332,6 +373,72 @@ module JedNative
     end
 
     private
+
+    def refuse_page_client
+      raise Error.new('0A000', 'the durable floor of a database reached as a page client') if @service_remote
+    end
+
+    # The flush excludes commits. The owner flushes before it lets a page client plan a commit, so this
+    # one never has to wait for a client.
+    def run_waiter_flush(txid, deadline)
+      return false unless lock_file_until(deadline)
+
+      begin
+        ensure_open
+        refuse_page_client
+        return true if @read_only || txid && @floor_txid >= txid
+
+        stabilize
+        flush_pending
+        # With nothing pending, only a barrier of this handle proves an adopted image durable.
+        if @floor_txid < @meta[:txid]
+          durable_sync(@file) if @sync
+          raise_floor
+        end
+        true
+      rescue SystemCallError, IOError => error
+        revoke(error)
+      ensure
+        @mutex.unlock
+      end
+    end
+
+    # Takes the lock that commits and barriers hold, or answers false at `deadline`.
+    def lock_file_until(deadline)
+      if deadline
+        until @mutex.try_lock
+          return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+          sleep 0.001
+        end
+      else
+        @mutex.lock
+      end
+      true
+    end
+
+    # The handle's newest generation is durable: one of its barriers has covered it.
+    def raise_floor
+      @floor_txid = @meta[:txid] if @meta[:txid] > @floor_txid
+    end
+
+    # The barriers an adopted image needs before anything is written over it (validated-cow.md §3).
+    def stabilize
+      if @needs_directory_sync
+        sync_directory if @sync
+        @needs_directory_sync = false
+      end
+      return unless @needs_stabilization
+      durable_sync(@file) if @sync
+      @needs_stabilization = false
+      raise_floor
+    end
+
+    # A failed barrier or write leaves the file's durable state unknown until it is reopened.
+    def revoke(error)
+      @poisoned = true
+      @service_owner&.close
+      raise Error.new('58030', error.message)
+    end
 
     def reset_durability_floor(meta = @meta)
       @durability_floor_slot = meta[:slot] || (meta[:txid] & 1)
@@ -430,11 +537,10 @@ module JedNative
       return if @durability_pending.empty?
       durable_sync(@file) if @sync
       reset_durability_floor
+      raise_floor
       trim_slack(@meta[:page_count]) if shrink && @shrink_pending
     rescue SystemCallError, IOError => error
-      @poisoned = true
-      @service_owner&.close
-      raise Error.new('58030', error.message)
+      revoke(error)
     end
 
     # Adopt the already validated commit roots directly. The owner foreground
@@ -731,8 +837,13 @@ module JedNative
     def ensure_open(write: false)
       ensure_pid
       raise Error.new("55000", "database is closed") if @closed
-      raise Error.new("58030", "storage handle failed; reopen through recovery") if @poisoned
+      ensure_unrevoked
       raise Error.new("25006", "database is read-only") if write && @read_only
+    end
+
+    # A failed barrier or write ends the use of the file until it is reopened.
+    def ensure_unrevoked
+      raise Error.new("58030", "storage handle failed; reopen through recovery") if @poisoned
     end
 
     def release_resources

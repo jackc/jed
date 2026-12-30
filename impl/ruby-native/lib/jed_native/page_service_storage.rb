@@ -128,6 +128,7 @@ module JedNative
 
     def service_ensure_role
       ensure_pid
+      ensure_unrevoked
       return unless @service_reselect || @service_remote&.connection&.failure
       @service_role_mutex.synchronize do
         return unless @service_reselect || @service_remote&.connection&.failure
@@ -267,6 +268,7 @@ module JedNative
         durable_sync(@file)
         @meta = meta.merge(slot: slot)
         reset_durability_floor(@meta)
+        raise_floor
         # Clients only consume the owner's free list. They never add newly
         # orphaned pages, so the reuse watermark remains its rebuild generation.
         @free_pages = free
