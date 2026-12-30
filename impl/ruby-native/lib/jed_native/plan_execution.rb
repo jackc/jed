@@ -30,10 +30,14 @@ module JedNative
         adopt_source_literals(plan, statement) if @plan_run.write
         return with_read_tables { execute_plan(plan) }
       end
-      return super unless plan_driven?(statement)
-      plan = execution_plan(statement)
-      return super unless executable_plan?(plan)
-      with_read_tables { run_plan(plan, root: root_output?) }
+      return super unless @captured_read || plan_driven?(statement)
+      captured, @captured_read = @captured_read, nil
+      plan = captured ? captured.plan : execution_plan(statement)
+      unless executable_plan?(plan)
+        raise Error.new('0A000', 'a plan request for this statement is not supported') if statement[:plan_request]
+        return super
+      end
+      with_read_tables { run_plan(plan, root: root_output?, profile: captured&.profile) }
     end
 
     # An INSERT reads the bare string literals of its source as values of the

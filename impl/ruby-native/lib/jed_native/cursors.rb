@@ -234,7 +234,8 @@ module JedNative
         @columns = @row_names.map(&:dup)
         @column_types = columns.map { |column| column[:type].dup }
       end
-      Fiber.yield(Row.new(row.map { |value| HostValues.copy(value) }, @row_names))
+      delivered = Row.new(row.map { |value| HostValues.copy(value) }, @row_names)
+      @captured_plan ? @captured_plan.profile.suspend { Fiber.yield(delivered) } : Fiber.yield(delivered)
     end
     def next
       row = deliver
@@ -336,9 +337,9 @@ module JedNative
       @database.shared_capture(self, pin: true, read: true) if transient_pin
       params = params.map { |value| HostValues.copy(value) }
       captured = @engine.cursor_plan(ast, params) if @engine.capture_plan || ast[:plan_request]
-      rows = ScalarRows.build(self, statement, params) || PointRows.build(self, statement, params) unless ast[:plan_request]
+      rows = ScalarRows.build(self, statement, params) || PointRows.build(self, statement, params) unless captured || ast[:plan_request]
       rows ||= Rows.new(self, statement, params)
-      rows.captured_plan = captured
+      rows.captured_plan = captured if captured
       rows
     rescue Error
       @engine.instance_variable_set(:@failed, true) if @engine.transaction_open? && $!.sqlstate != '25001'

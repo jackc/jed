@@ -216,9 +216,12 @@ separate host tests cover settings, callbacks, cursor lifetimes and file operati
 with their estimates) and `plan_choices`, a request that
 `session.prepare_with_plan(sql, request)` accepts
 ([plan-replay.md](../../spec/design/plan-replay.md)). A malformed, unsupported or
-unavailable request is refused as the specification says. Execution does not
-follow the selected plan yet, so a request changes the captured plan and not the
-work done, and the actual counts of each `plan` node stay unknown.
+unavailable request is refused as the specification says. The statement runs the
+requested plan, and at the end of the rows each `plan` node has the actual cost
+and counts that `EXPLAIN ANALYZE` reports. A file database does not run every plan
+yet: there a request for a statement that may spill fails with `0A000`, and its
+captured plan has no actual counts. A captured read does not use the specialized
+point and scalar cursors.
 
 An immutable `Environment` can register Ruby scalar or batch functions with
 `register_function(name:, args:, returns:, ...)`. Pass it as `environment:` when

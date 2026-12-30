@@ -7,11 +7,34 @@ module JedNative
                         :actual_rows, :input_rows, :rows_removed, :loops, :hash_build_rows, :hash_probe_rows)
   ExecutionStats = Struct.new(:actual_rows, :actual_cost, :complete, :plan, :plan_choices)
 
-  # The plan a cursor captured and the request that reproduces it.
-  CapturedPlan = Struct.new(:nodes, :choices)
+  # The plan a cursor captured, which is the one it runs, and the request that
+  # reproduces it.
+  class CapturedPlan
+    attr_reader :plan, :profile, :choices
+
+    def initialize(plan, lines, choices, profile)
+      @plan, @lines, @choices, @profile = plan, lines, choices, profile
+      @nodes = lines.map do |line|
+        PlanNode.new(line.depth, line.node, line.detail, line.estimate.rows, line.estimate.cost, 0, -1, -1, -1, -1, -1, -1)
+      end
+    end
+
+    def nodes = @nodes.map(&:dup)
+
+    # Fills in what the run did, once it has returned its last row.
+    def finish(cost, delivered)
+      return unless @profile.ran?(@plan)
+
+      @profile.measure(@lines, cost, delivered).each_with_index do |measured, index|
+        node = @nodes[index]
+        node.actual_cost, node.actual_rows, node.input_rows, node.rows_removed, node.loops, node.hash_build_rows, node.hash_probe_rows = *measured
+      end
+    end
+  end
 
   module PlanCapture
     attr_accessor :capture_plan
+    attr_writer :captured_read
 
     def initialize(capture_plan: false, **options)
       super(**options)
@@ -35,23 +58,23 @@ module JedNative
       plan, lines = planner.explain(ast)
       return unless @capture_plan
 
-      CapturedPlan.new(lines.map { |line| captured_node(line) }, planner.plan_choices(plan) || [])
+      CapturedPlan.new(plan, lines, planner.plan_choices(plan) || [], PlanProfile.new { @session_cost.total })
     ensure
       @params, @native_binding_types, @native_binding_active = saved if saved
-    end
-
-    def captured_node(line)
-      PlanNode.new(line.depth, line.node, line.detail, line.estimate.rows, line.estimate.cost, 0, -1, -1, -1, -1, -1, -1)
     end
   end
   Engine.prepend(PlanCapture)
 
   class Rows
-    attr_writer :captured_plan
+    # Attaches a captured plan, for this cursor to run and to report.
+    def captured_plan=(captured)
+      @captured_plan = captured
+      @engine.captured_read = captured
+    end
 
     # What this execution did so far. The snapshot is the caller's own.
     def stats
-      ExecutionStats.new(@delivered || 0, cost, !!@complete, @captured_plan ? @captured_plan.nodes.map(&:dup) : [],
+      ExecutionStats.new(@delivered || 0, cost, !!@complete, @captured_plan ? @captured_plan.nodes : [],
                          @captured_plan ? @captured_plan.choices.map(&:dup) : [])
     end
 
@@ -65,6 +88,7 @@ module JedNative
         @delivered = (@delivered || 0) + 1
       elsif !closed
         @complete = true
+        @captured_plan&.finish(cost, @delivered || 0)
       end
       row
     end

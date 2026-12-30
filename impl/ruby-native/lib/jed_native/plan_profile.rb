@@ -41,6 +41,19 @@ module JedNative
       true
     end
 
+    def ran?(plan) = @ran.key?(plan.object_id)
+
+    # Leaves out what is charged while the block runs, such as by another
+    # cursor of the session between two rows of this one.
+    def suspend
+      before = @clock.call
+      yield
+    ensure
+      skipped = @clock.call - before
+      @mark += skipped if @mark
+      @blocks.each { |block| block[2] += skipped if block[2] }
+    end
+
     # Ends the plan entered last, which returned `rows` rows.
     def leave(rows)
       output(:limit, rows) if (@plan.is_a?(QueryPlan::SelectPlan) || @plan.is_a?(QueryPlan::SetPlan)) && (@plan.limit || @plan.offset)
