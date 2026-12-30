@@ -46,6 +46,14 @@ module NativeAlterActionTests
     equal([[3]], session.query('SELECT * FROM c').rows, 'an index dropped before the type changes')
   end
 
+  def test_key_dropped_with_its_column(session)
+    session.execute('CREATE TABLE k (a i32, b i32, d i32, UNIQUE (a, b))')
+    session.execute('INSERT INTO k VALUES (1, 2, 3), (2, 2, 3)')
+    session.execute('ALTER TABLE k DROP COLUMN b, ALTER COLUMN d TYPE i64')
+    session.execute('INSERT INTO k VALUES (1, 9)')
+    equal([[1, 3], [1, 9], [2, 3]], session.query('SELECT * FROM k ORDER BY a, d').rows, 'no key left')
+  end
+
   # What an earlier action adds or drops decides whether a later one is allowed.
   def test_earlier_actions_count(session)
     session.execute('CREATE TABLE o (a i32, b i32, v i32 GENERATED ALWAYS AS (a * 2))')
@@ -60,7 +68,7 @@ module NativeAlterActionTests
   end
 
   def run
-    actions = %i[test_equal_rows test_column_changed_again test_earlier_actions_count]
+    actions = %i[test_equal_rows test_column_changed_again test_key_dropped_with_its_column test_earlier_actions_count]
     JedNative.memory { |database| actions.each { |test| send(test, database.session) } }
     Dir.mktmpdir do |directory|
       path = File.join(directory, 'alter.jed')

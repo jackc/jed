@@ -92,7 +92,7 @@ module JedNative
             steps << ->(row) { row.delete_at(index) }
             t[:constraints].reject! { |c| c[:columns]&.include?(action[:column]) }
             t[:constraints].reject! { |constraint| schema_uses_column?(constraint[:expr], action[:column]) || schema_uses_column?(constraint[:elements], action[:column]) }
-            t[:indexes].reject! { |entry| schema_uses_column?(entry, action[:column]) }
+            t[:indexes].reject! { |entry| entry[:columns]&.include?(action[:column]) || schema_uses_column?(entry, action[:column]) }
             @sequences = @sequences.filter_map do |name, sequence|
               owner = sequence[:owned_by]
               next if owner == [t[:name], index]
