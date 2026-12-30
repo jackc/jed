@@ -348,11 +348,11 @@ as it crosses. See the two docs for the full designs.
   the host-independent `Pager`. A pure refactor —
   the goldens, the conformance corpus, the crash-recovery suites, and the NoREC sweep are all
   unchanged. Foundation for every host below.
-  - **In-memory path — MemoryBlockStore host landed, engine routing still open.** The byte-buffer host
+  - **In-memory path — ✅ landed** ([bplus-reshape.md](bplus-reshape.md) B3). The byte-buffer host
     exists in all three cores (`MemoryBlockStore` / `memoryBlockStore`) and is covered by direct
-    contract tests. The database path still holds its data as a decoded tree (`persist` a no-op, fully
-    resident, `resident_leaves() == 0`); routing it through `MemoryBlockStore` + pager + pool is the
-    behavior-changing B3 follow-on.
+    contract tests. An in-memory database reads and commits through it with the same pager, pool and
+    packed leaves as a file; the pool never evicts, and `resident_leaves()` is a real count. The
+    decoded-tree path it replaced is gone.
 - **OPFS host** — ✅ **landed** in the TS core (§5): `OpfsBlockStore`, a thin adapter against the
   extracted seam (not a second pager), plus the Web-Worker packaging + async client. Validated by
   file-host byte parity (Node parity test) + a real-browser e2e (`mise run e2e:ts`, in `ci`). TS-only.

@@ -1386,9 +1386,10 @@ the reader watermark, other processes, or host compaction (which rewrites the fi
 keeps every live page). It answers disk use, the need SQLite's `max_page_count` and
 PostgreSQL's `53100 disk_full` answer, but as a deterministic logical count.
 
-The file's length may exceed the measure by dead pages: up to roughly the live size
-again under periodic reclamation (§8.2's `2 × live` trigger), and more while a pinned
-reader (local, or a page client's) defers reuse. Those dead pages are bounded by
+The file's length may exceed the measure by dead pages: about the pages the last
+commit wrote, since every file commit lists its orphans (format.md *Reclamation*),
+and more while a pinned reader (local, or a page client's) or a relaxed batch
+defers reuse. Those dead pages are bounded by
 the work that wrote them, which `max_cost` and `lifetime_max_cost` meter, not by
 this limit. Reclamation resumes once the reader closes, and host compaction returns
 them

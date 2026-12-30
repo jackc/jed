@@ -8,6 +8,9 @@ free list holds more entries, and every older binary reads it (it only stops lis
 changed is the content of each commit's free list, which is part of the cross-core byte contract, so
 the three cores adopted it together.
 
+The adopted rule covers file commits. **§10 proposes the same rule for in-memory stores; it is not
+built.**
+
 **Format v56** ([catalog-tree.md](catalog-tree.md)) makes the catalog
 a B+tree. The catalog chain this document subtracts and carries (§2, §3.1 item 2) is then gone: the
 catalog tree's orphaned nodes are found by the same walk as any tree's, and the writer carries manifest page ids. An incremental commit
@@ -407,6 +410,7 @@ last row, is the absence of a compaction that moves pages down, not a leak.
 2. Whether the free list wants a structure that takes middle insertions without a rewrite (§3.7),
    folding in the kept-chain idea.
 3. Whether in-memory databases should follow the same rule, retiring `maybeCompact`'s walk there too.
+   Proposed in §10.
 
 ## 9. Adoption
 
@@ -424,3 +428,214 @@ asynchronously (pageservice/README.md §6.3). So two byte-identical scenarios (`
 `cow_stale_orphan`) were reordered: the owner takes the writer gate after a client commit, which waits
 for its maintenance decision, before its pinned reader closes; and the replacement client starts after
 the owner's commit, not before it.
+
+## 10. In-memory stores (proposed)
+
+**Status: proposed, not built.** This section answers §8 question 3. Until it is adopted the
+normative rules are unchanged: format.md *Reclamation* ("In-memory stores keep the periodic
+rebuild") and [memory.md](memory.md) §8.2.1. Adoption is the list in §10.8, in one change across the
+three cores.
+
+"In-memory store" here means every store that is never reopened: an in-memory database, an
+in-memory attachment, and a session temp domain, whether its bytes are in RAM or in a spilled scratch
+file ([temp-tables.md](temp-tables.md) §6). All three use one mechanism today (`maybe_compact`).
+
+### 10.1 The problem
+
+These stores still reclaim by the periodic rebuild §1 describes. The two costs of §1 carry over, and
+the first is worse here, because the slack is RAM rather than disk:
+
+- **A store sits between 1× and about 2× its live size.** Measured on the Go core at `56ee8e333`
+  (2026-12-29, 8 KiB pages): a 200,000-row table with one secondary index, then 80,000 single-row
+  autocommit updates and inserts. The in-memory database ended at 16.3 MiB of `storage_bytes` and
+  20.4 MiB of heap. The same statements against a file ended at 8.1 MiB of live pages, an 8.5 MiB
+  file, and 8.4 MiB of heap including its leaf pool. Timings were taken on a loaded machine and
+  are not recorded here.
+- **Every rebuild walks the whole reachable store**, and so does the forced compaction a commit runs
+  at its limit (memory.md §8.3 step 2).
+- **A limit holds half of what it names.** `max_storage_bytes` and `max_temp_storage_bytes` measure
+  the page high-water, so a limit of B bytes reliably holds about B/2 of live pages (memory.md §8.2),
+  and the public documentation has to say so.
+
+### 10.2 The rule
+
+**Commit `N` of an in-memory store lists its orphan set on the store's free list and does not reuse
+any of it.** From `N+1` on the pages are ordinary free pages, subject to the reader watermark through
+the per-commit generations of §3.3, which apply unchanged.
+
+This is §3.2 with the parts a never-reopened store does not have removed:
+
+- **The orphan set is items 1 and 3 of §3.1**: the B-tree nodes outside the subtrees `N` shares with
+  `N−1` (table, index, GIN and catalog trees), the overflow chains of the orphaned leaves except the
+  chains a rewritten record kept, and the GiST pages outside retained subtrees. Items 4 and 5 do not
+  exist: the store writes no free-list page and no manifest page.
+- **No batch rule.** The store has no floor and no pending set, so no page is held (§3.4).
+- **No trailing truncation.** The high-water never lowers, as today (format.md *Trailing
+  truncation*; §10.9 item 1).
+- **No rebuild**, periodic or forced (§10.4).
+
+### 10.3 Why `N` must not reuse its own orphans
+
+The file's reason is the fallback meta (§3.2), which an in-memory store does not have. The same rule
+holds here for three other reasons:
+
+1. **Stage, then adopt.** A commit writes its pages before its root publishes. A failure in between
+   must leave the store matching its still-committed root: another domain's persist failing in a
+   multi-root commit, a spilled temp domain's scratch-file error, or `54P06` raised by a later domain
+   (temp-tables.md §6, [attached-databases.md](attached-databases.md) §5). The recipe that
+   guarantees this is that staged pages occupy only free pages and pages past the high-water. A
+   commit's orphans are pages of the committed root.
+2. **Readers at `N−1`.** A reader that pinned `N−1` before the publish reads those pages. They are
+   dead only from `N` on, which is what the generation tagged `N` records.
+3. **Admission precedes writing.** The storage limit is checked against a plan made from the
+   committed state (memory.md §8.3). Pages that become free only if the commit succeeds cannot be
+   part of that plan.
+
+So the allocator keeps the file's distinction: the orphans join the list the commit leaves behind,
+not the pages it draws from.
+
+### 10.4 Leaks, and why no rebuild remains
+
+Each leak source of §3.5 is absent:
+
+- no close or crash survives the store, and nothing is held;
+- the list lives in memory, so a one-entry list is kept like any other;
+- no page client can open the store (an in-memory database is not shared across processes);
+- a commit that fails after planning adopts no accounting, so its staged pages stay free.
+
+A commit therefore leaves no dead page unlisted, and a reachability walk could only find the pages
+the rule already lists. The periodic rebuild and the forced compaction both retire, with
+`compact_growth` and each core's `maybe_compact`. `compact_min_pages` stays: the file's leak trigger
+uses it.
+
+**The invariant.** After every commit, every page below the high-water is a meta page, live, or on
+the free list (base or an unmerged generation):
+
+    page_count − first_body_page − live_pages − |free list| = 0
+
+It is an equality, not the bound of §5, and it holds with readers pinned. Each core checks it in a
+test build after every in-memory commit, with the reachability walk as the oracle for `live_pages`.
+
+**A store loaded from an image** (`deserialize`, [api.md](api.md) §2.8) is the one exception, because
+the image may be the raw bytes of a file. It starts as a file opened from those bytes: the image's
+persisted free list is the base list. Its first commit's orphan set also holds the image's
+free-list chain pages and manifest-overflow pages (items 4 and 5 of §3.1, once), and that commit
+applies the file's leak test (§3.5) to the image's meta, rebuilding once when it passes. No later
+commit rebuilds, and the invariant holds from that commit on, less any leak the test left in place.
+An exported image (`serialize`) has an empty free list and no leak, so only raw file bytes reach
+this. What each core's load does with those pages today is to be confirmed when this is built.
+
+**Host compaction** (api.md §2.6) is unchanged: `page_count = 2 + live pages`, an empty free list,
+no generations.
+
+### 10.5 The pinned counts
+
+This replaces *Allocation* and *Rebuilds* in memory.md §8.2.1. The counts are the high-water
+`page_count`, the base free count `F`, and the generations, each a `(txid, count)`. `L` is gone. Page
+ids stay unobservable, and a temp store's layout stays per-core.
+
+- **What a commit orphans.** `O` is the size of the orphan set of §10.2. It is the `orphaned` term of
+  the file's per-commit delta (memory.md §8.7), so `R(N) = R(N−1) + W − O`, where `R` counts the
+  reachable body pages. A core that keeps no pages must count `O` exactly, as it counts `W`.
+- **Before planning**, every generation with `txid ≤ oldest_live_txid` merges into `F`.
+- **Allocation.** The commit takes `t = min(W, F)` pages from the base and the rest past the
+  high-water: `page_count' = page_count + W − t` and `F' = F − t`. It then appends the generation
+  `(N, O)`.
+- **The empty image** is `page_count = 3`, `F = 0`, no generation, as today.
+
+With no reader pinned behind the committed version, every generation merges before each plan, so
+`F = page_count − 2 − R(N−1)` and
+
+    page_count(N) = max(page_count(N−1), 2 + R(N−1) + W)
+
+The high-water is the largest "live pages plus pages written" any commit has needed. A store under
+single-row churn stays at its live pages plus one commit's path, where today it climbs to twice its
+live pages between rebuilds.
+
+Today's rule allocates from a free list that is a subset of the dead pages, so its high-water obeys
+the same recurrence with `≥`. For the same statements with no pinned reader, the new `page_count` is
+therefore never larger than today's, and `54P06` and `54P03` trip at the same commit or a later one.
+
+**A pinned reader** at version `v` holds back the generations after `v` and nothing else. Today it
+blocks the whole list when it predates the last rebuild, and defers every rebuild. Commits under a
+long-lived reader grow the high-water in both designs; closing the reader is still the remedy.
+
+### 10.6 Admission
+
+Changes to memory.md §8.3:
+
+- **Step 1** (it fits) is unchanged.
+- **Step 2** (forced compaction) retires. The dead pages it found are the generation the last commit
+  listed, which is already merged whenever step 2 was allowed to run.
+- **Step 3** (the repair exemption) stays, for the reason it gives: copy-on-write needs fresh pages
+  for a delete's new path before the old path is dead. Its last sentence changes: the old path is on
+  the free list for the next commit, with no walk.
+- **The multi-root precheck** plans, checks and discards each limited domain as today, without a
+  compaction.
+
+A limit of B bytes then holds B bytes less the pages of the largest commit, rather than about B/2.
+
+### 10.7 What it costs
+
+Added to every in-memory commit: the orphan walk the file commit already runs (§2). It visits the
+previous snapshot's nodes outside the shared subtrees, which is about the number of pages the commit
+wrote. It reads each orphaned leaf of a table with a spillable column and one header per orphaned
+overflow page; in a memory store those reads return the stored block. It charges no cost unit, as in
+the file commit: cost is identical in memory and disk mode today, and disk mode runs this walk.
+
+Removed: the walk of the whole reachable store each time the pages off the free list double, and the
+forced compaction at a limit.
+
+A commit that rewrites most of a table with a spillable column walks most of its old leaves. That is
+the order of the rebuild it replaces, paid by the commit that did the work instead of by whichever
+commit crossed the trigger.
+
+Before adoption this needs numbers (CLAUDE.md §10): CPU per single-row commit on an in-memory
+database before and after, and `storage_bytes` after churn, from a new in-memory churn benchmark.
+
+### 10.8 Adoption
+
+Observable changes are confined to pins: the `storage_bytes` gauge of an in-memory database or
+attachment, the page bytes of a temp domain, and the commits at which `54P06` and `54P03` trip.
+Results, errors other than those two trip points, plans, estimates and cost do not change. No
+format change: these stores are never serialized as stored.
+
+- **Spec.** format.md *Reclamation* (replace the in-memory bullet) and *The watermark*;
+  memory.md §8.2 (the `2 × live` paragraph), §8.2.1, §8.3, §8.4 (the compaction schedule);
+  [transactions.md](transactions.md) §8 (generations for every commit, `maybe_compact` gone);
+  temp-tables.md §6 and §7; [storage.md](storage.md) §6; attached-databases.md §5; §7 and §8 here.
+- **Shared data.** Remove `compact_growth` from `[reclamation]` in `spec/cost/schedule.toml` and
+  regenerate each core's constants.
+- **Cores.** Run the orphan-id walk and the generations for in-memory commits, which today run them
+  only for files. The walk needs the previous snapshot at every in-memory commit; Go passes it today
+  only when the domain has a limit. Delete `maybe_compact`, the forced compaction, and
+  `live_at_compaction` for these stores.
+- **Corpus.** Re-pin `resource/storage_memory*.test` and `resource/temp_budget.test`, and the final
+  storage figures `mise run conformance:query_memory` records. A reader holding back newer
+  generations belongs in the schedule corpus, through `storage_bytes`.
+- **Per-core tests.** The invariant of §10.4, and the loaded-image case, which the corpus cannot
+  express.
+- **Simulation** ([simulation-testing.md](simulation-testing.md) §8.3). Extend the live checker and
+  the growth check to the session temp domain with the equality of §10.4.
+- **Web.** `web/src/routes/docs/api/resource-limits/+page.md`: the in-memory paragraph of *Storage
+  limit* (what a limit of B holds).
+- **Benchmark.** The in-memory churn benchmark of §10.7.
+
+### 10.9 Not in this change
+
+1. **Returning memory after a large delete.** The high-water stays at its peak and the store keeps
+   the blocks of its free pages, as today. A memory store could drop the block of a base-list page
+   without changing any count, which would return the RAM but not lower the measure. Measuring live
+   pages instead, as the file form does (memory.md §8.7), would make the two forms one, but would
+   then not count RAM the store still holds. Undecided.
+2. **Deferred interiors.** An in-memory commit still rewrites every interior on its path
+   (memory.md §8.2.1). Deferral saves written pages, and here it would save only their encoding.
+   Separate question.
+
+### 10.10 To decide before building
+
+1. **Temp domains follow the rule** (recommended). Leaving them on the periodic rebuild keeps
+   `maybe_compact` and `compact_growth` alive for one store kind.
+2. **The loaded-image rule of §10.4**, against the alternative of leaving an image's leaks until
+   host compaction.
+3. **The measure stays the high-water** (recommended for this change; §10.9 item 1).

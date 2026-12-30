@@ -823,7 +823,7 @@ and what is superseded:
 | Prototype element | Under PAX (this doc) |
 |---|---|
 | Goal: no resident `Vec<Row>`, leaf ≈ page_size, reconstruct at emit | **Kept** — still unmet on master (§1) |
-| Decoded/Packed duality; interior always Decoded; in-memory stays Decoded | **Kept** (§3) |
+| Decoded/Packed duality; interior always Decoded; in-memory stays Decoded | **Kept** (§3); the in-memory part was later retired ([bplus-reshape.md](bplus-reshape.md) B3) |
 | `row_at` accessor seam (S1) | **Kept + extended** with touched-column `col_at` (§4) |
 | Snapshot / COW / mutation-materializes-to-Decoded / `Arc` pin (§7) | **Kept** (§7) |
 | Cost/byte/result invariance, no format bump (§8) | **Kept** (§8) |

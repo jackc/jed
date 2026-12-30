@@ -413,6 +413,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     that no `(key, nonce)` pair repeats; passphrase hardening (refuse an empty passphrase, an Argon2id
     floor at `create`, a host-set ceiling on the KDF cost an opened key block may demand); a model
     (TLA+ or similar) of the replication key-block item before building it.
+- [ ] **Incremental reclamation for in-memory stores** — proposed, not built: an in-memory database,
+  attachment or temp domain lists each commit's orphans as a file does, retiring the periodic rebuild
+  that lets it hold about twice its live pages. Three decisions are open first.
+  → [incremental-reclaim.md §10](spec/design/incremental-reclaim.md#10-in-memory-stores-proposed)
 - [x] **File compaction.** → [api.md §2.6](spec/design/api.md)
   - [ ] _follow-on:_ repack half-empty leaves, and change `page_size` during the rewrite. _(size: M)_
 - [x] **Sort and hash spill.** → [spill.md](spec/design/spill.md), [memory.md](spec/design/memory.md)
