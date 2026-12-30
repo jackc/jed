@@ -46,7 +46,7 @@ Where the spec already stands:
 | 5 | The blocking commit is the primary surface; `wait_durable`, a probe and a hook event are beside it (§5) | agreed |
 | 6 | A write transaction can begin only after a named `txid`, or everything, is durable (§6) | agreed in outline |
 | 7 | `pause_writes` / `resume_writes` on the handle; a paused write fails at once by default (§7) | agreed |
-| 8 | Public backup API and CLI command (§8) | proposed; not confirmed |
+| 8 | Public backup names: `backup(destination, form)` and `jed backup <source> <destination>`, page-identical by default (§8) | agreed |
 | 9 | Subscribers acknowledge a durable cursor from the first protocol version (§9.1) | agreed |
 | 10 | Local flush, then ship, then the replica's sync (§9.2) | agreed |
 | 11 | The engine reports replication faults and never refuses writes on its own; the host decides (§9.3) | agreed; revises page-service.md §10 |
@@ -233,14 +233,17 @@ to their own callers with the outcome of §5, so no caller is told something fal
 
 ## 8. Backup
 
-The mechanism is built (page-service.md §9). Proposed for the open name (not confirmed):
+The mechanism is built (page-service.md §9). Agreed (2026-12-29) for the open name:
 
 - host API: `backup(destination, form)`, `form` being `page_identical` or `compacted`;
 - CLI: `jed backup <source> <destination>`, where the source is a path or an `ssh://` URL, opened
   as a page client with `ownership = yield`.
 
-Open: which form is the default, attachments, and progress reporting (page-service.md §9 lists
-them).
+`jed backup` writes the page-identical form unless told otherwise (agreed 2026-12-29): it is the
+form that can seed a replica (page-service.md §9), and the one a retained log could later be
+replayed onto. The host API names the form in every call and has no default.
+
+Open: attachments and progress reporting (page-service.md §9 lists them).
 
 ## 9. Replication
 
@@ -352,7 +355,6 @@ mutation layer, as replication.md §7 sketches.
 - Names: the session default for the level, the per-core spelling of every call in §5 and §7.
 - The result or SQLSTATE of a wait that did not confirm (§5) and of a rejected paused write (§7).
 - Whether a credential change is refused while paused (§7).
-- Backup: confirm the names; the default form (§8).
 - Which subscribers count toward the replica floor and how many are required (§9.1).
 - The retained log's directory name and its hard limit (§9.4).
 - The in-process subscriber callback (§9.1) was proposed and not discussed further.
