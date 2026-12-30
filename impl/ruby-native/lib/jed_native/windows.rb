@@ -230,31 +230,38 @@ module JedNative
       if rank.call(frame[:start]) > rank.call(frame[:end])
         raise Error.new('42P20', 'frame end cannot precede its start category')
       end
-      if frame[:mode] == :groups && order_exprs.empty?
-        raise Error.new('42P20', 'GROUPS requires ORDER BY')
-      end
+      check_frame_offsets(frame, order_exprs)
+      type = order_exprs.first&.type
       [:start, :end].each do |side|
         bound = frame[side]
         next unless bound[:kind] == :offset
-        expression = compile(bound[:value], [])
-        offset = evaluate(expression, [])
-        raise Error.new('22004', 'frame offset cannot be NULL') if offset.nil?
-        raise Error.new('22013', 'frame offset must not be negative') if offset.negative?
-        if frame[:mode] == :range
-          raise Error.new('42P20', 'RANGE offset requires one ORDER BY key') unless order_exprs.length == 1
-          type = order_exprs.first.type
-          unless Types::INTEGER_BITS.key?(type) || %w[decimal f32 f64].include?(type)
-            raise Error.new('0A000', 'RANGE offsets require a numeric ordering key')
-          end
-          if Types::INTEGER_BITS.key?(type) && !offset.is_a?(Integer)
-            raise Error.new('0A000', 'integer RANGE keys require integer offsets')
-          end
-        elsif !offset.is_a?(Integer)
-          raise Error.new('42804', 'frame offset must be an integer')
+        if frame[:mode] == :range && !Types::INTEGER_BITS.key?(type) && !%w[decimal f32 f64].include?(type)
+          raise Error.new('0A000', "RANGE with offset PRECEDING/FOLLOWING is not supported for column type #{type}")
+        end
+        offset = evaluate(compile(bound[:value], []), [])
+        raise Error.new('22013', 'frame starting or ending offset must not be negative') if offset.negative?
+        if frame[:mode] == :range && Types::INTEGER_BITS.key?(type) && !offset.is_a?(Integer)
+          raise Error.new('0A000', "RANGE with offset PRECEDING/FOLLOWING is not supported for column type #{type} and offset type decimal")
         end
         bound[:offset] = offset
       end
       frame
+    end
+
+    public
+
+    # What the text of a frame's offsets decides: each is a numeric literal (window.md §6).
+    def check_frame_offsets(frame, orders)
+      raise Error.new('42P20', 'GROUPS mode requires an ORDER BY clause') if frame[:mode] == :groups && orders.empty?
+      offsets = [frame[:start], frame[:end]].select { |bound| bound[:kind] == :offset }
+      return if offsets.empty?
+      range = frame[:mode] == :range
+      raise Error.new('42P20', 'RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column') if range && orders.length != 1
+      offsets.each do |bound|
+        value = bound[:value]
+        next if value[:kind] == :literal && (Types::INTEGER_BITS.key?(value[:type]) || range && value[:type] == 'decimal')
+        raise Error.new('0A000', "frame offset must be a non-negative #{range ? 'numeric' : 'integer'} literal")
+      end
     end
 
     def window_frame_edge(bound, ending, mode, partition, index, orders)

@@ -897,6 +897,7 @@ module JedNative
     def window_expressions(window, scope)
       (window[:partition_by] || []).each { |expr| expression(expr, scope) }
       (window[:order_by] || []).each { |order| expression(order[:expr], scope) }
+      @engine.check_frame_offsets(window[:frame], window[:order_by] || []) if window[:frame] && !window[:base]
     end
   end
 
