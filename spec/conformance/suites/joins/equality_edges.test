@@ -1,6 +1,6 @@
 # WHERE equality, aggregate consumers and chained probes. The ceilings reject
 # a Cartesian product. Repeated keys and NULLs exercise the ON recheck.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.table_alias, query.qualified_column, query.where_eq, query.logical_connectives, query.hash_join, query.index_nested_loop, query.comma_from, query.cross_join, query.comparison_order, query.set_returning, query.aggregates, query.order_by, expr.arithmetic, types.i64, types.uuid, types.bytea, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, cast.explicit, cast.operator
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.table_alias, query.qualified_column, query.where_eq, query.logical_connectives, query.hash_join, query.index_nested_loop, query.comma_from, query.cross_join, query.comparison_order, query.set_returning, query.aggregates, query.order_by, expr.arithmetic, types.i64, types.uuid, types.bytea, null.three_valued, query.is_null, resource.cost_limit, resource.cost_metering, resource.query_memory, cast.explicit, cast.operator
 
 statement ok
 CREATE TABLE ll(id bigint PRIMARY KEY,k bigint)
@@ -109,3 +109,37 @@ SELECT count(*),max(c.id) FROM ll a JOIN rr b ON a.k=b.k JOIN ll c ON c.id=b.id 
 ----
 20
 324
+
+# A probe above every stored key finds nothing and leaves the next one below it unaffected.
+statement ok
+CREATE TABLE below(id bigint PRIMARY KEY,v bigint)
+
+statement ok
+INSERT INTO below SELECT g,g*2 FROM generate_series(-3000,-10) AS g
+
+statement ok
+CREATE TABLE probes(id bigint PRIMARY KEY,k bigint)
+
+statement ok
+INSERT INTO probes SELECT g*2,-3000+g*5 FROM generate_series(1,300) AS g
+
+statement ok
+INSERT INTO probes SELECT g*2+1,g FROM generate_series(1,300) AS g
+
+query III nosort
+SELECT count(*),count(b.id),sum(b.v) FROM probes p LEFT JOIN below b ON p.k=b.id
+----
+600
+300
+-1348500
+
+query II nosort
+SELECT count(*),sum(b.v) FROM probes p JOIN below b ON p.k=b.id
+----
+300
+-1348500
+
+query I nosort
+SELECT count(*) FROM probes p LEFT JOIN below b ON p.k=b.id WHERE b.id IS NULL
+----
+300

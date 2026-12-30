@@ -412,7 +412,7 @@ module JedNative
       # Makes the batch that would hold `key` the current one.
       def open(key)
         holder = holder(key)
-        return @low, @high = 1, 0 unless holder
+        return @high = @low - 1 unless holder
         @batch = (@batches[holder] ||= batch(holder))
         @keys = JoinFrames.typed(@batch, @ordinal).values
         @low, @high = @keys.empty? ? [1, 0] : [@keys.first, @keys.last]
