@@ -30,17 +30,6 @@ module JedNative
       '?' => 40, '?|' => 40, '?&' => 40, '#-' => 40, '@?' => 40, '@@' => 40,
       '+' => 50, '-' => 50, '*' => 60, '/' => 60, '%' => 60, '^' => 62
     }.freeze
-    # PostgreSQL's reserved keywords (spec/grammar/pg_keywords.toml, category
-    # `reserved`): one never heads a typed string literal (grammar.md §36).
-    RESERVED_WORDS = %w[
-      all analyse analyze and any array as asc asymmetric both case cast check collate column
-      constraint create current_catalog current_date current_role current_time current_timestamp
-      current_user default deferrable desc distinct do else end except false fetch for foreign from
-      grant group having in initially intersect into lateral leading limit localtime localtimestamp
-      not null offset on only or order placing primary references returning select session_user some
-      symmetric system_user table then to trailing true union unique user using variadic when where
-      window with
-    ].to_h { |word| [word, true] }.freeze
     TYPE_ALIASES = {
       'smallint' => 'i16', 'int2' => 'i16', 'int' => 'i32', 'integer' => 'i32', 'int4' => 'i32',
       'bigint' => 'i64', 'int8' => 'i64', 'numeric' => 'decimal', 'bool' => 'boolean',
@@ -1223,12 +1212,12 @@ module JedNative
       if !quoted && %w[char character nchar].include?(name)
         name = accept('varying') ? 'character varying' : 'bpchar'
       end
-      if current.kind == :string && (quoted || !RESERVED_WORDS.key?(name))
+      if current.kind == :string && (quoted || !PgKeywords::RESERVED.key?(name))
         value = { kind: :cast, expr: string_literal(true), type: TYPE_ALIASES.fetch(name, name), type_mod: nil, typed_literal: true }
         value[:type_mod] = interval_modifier if name == 'interval' && interval_field?
         return value
       end
-      return typmod_literal(name) if at?('(') && (quoted || !RESERVED_WORDS.key?(name)) && typmod_literal?(name)
+      return typmod_literal(name) if at?('(') && (quoted || !PgKeywords::RESERVED.key?(name)) && typmod_literal?(name)
       syntax("expected a string literal after #{name}") if !quoted && name.include?(' ')
       return function_call(name, quoted) if at?('(')
       @column_tokens << [nil, @index - 1] if @positions

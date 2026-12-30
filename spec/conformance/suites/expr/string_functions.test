@@ -976,6 +976,15 @@ abort
 name
 selects
 
+# type and function words are quoted keywords too, and `$` is not a safe identifier character
+query TTTT nosort
+SELECT quote_ident('time'), quote_ident('between'), format('%I', 'coalesce'), quote_ident('a$b')
+----
+"time"
+"between"
+"coalesce"
+"a$b"
+
 # a keyword is matched exactly: an upper-case spelling is quoted for its case alone
 query TT nosort
 SELECT quote_ident('SELECT'), quote_ident('_select')

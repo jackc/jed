@@ -3,6 +3,7 @@
 require_relative 'types'
 require_relative 'json_value'
 require_relative 'json_parser'
+require_relative 'pg_keywords'
 require_relative 'decimal_math'
 require_relative 'function_catalog'
 require 'openssl'
@@ -283,7 +284,7 @@ module JedNative
         length = d || b.length
         tail = Types.check_integer(c + length, 'i32')
         (a[0, c - 1] || a) + b + (a[[tail - 1, 0].max..] || '')
-      when 'quote_ident' then /\A[a-z_][a-z0-9_$]*\z/.match?(a) && !%w[select from where table user order group limit null true false integer left right xmltable].include?(a) ? a : '"' + a.gsub('"', '""') + '"'
+      when 'quote_ident' then a.match?(/\A[a-z_][a-z0-9_]*\z/) && !PgKeywords::QUOTED.key?(a) ? a : SQLRender.identifier(a)
       when 'quote_literal', 'quote_nullable' then a.nil? ? 'NULL' : quote_literal(Types.format(a))
       when 'format' then sql_format(a, args[1..])
       when 'to_hex' then (a.negative? ? a & 0xffffffffffffffff : a).to_s(16)
