@@ -1,6 +1,6 @@
 # time(p) statistics must survive disk reopen with the same comparison keys.
 # jed_statistics and EXPLAIN have jed-specific results (statistics.md §4).
-# requires: ddl.create_table, dml.insert, dml.insert_multi_row, maintenance.analyze, introspect.statistics, query.select, query.where_eq, query.explain, types.time, types.i32, cast.string_literal, null.three_valued
+# requires: ddl.create_table, dml.insert, dml.insert_multi_row, dml.insert_select, ddl.primary_key, query.set_returning, query.comparison_order, maintenance.analyze, introspect.statistics, query.select, query.where_eq, query.explain, types.time, types.i32, cast.string_literal, null.three_valued
 
 statement ok
 CREATE TABLE hours (slot time(3))
@@ -33,3 +33,28 @@ Scan hours
 Full scan; touched=1
 5
 6
+
+# A time has a numeric distance, so a bound inside a histogram bucket counts part of the bucket
+# (statistics.md §6.2).
+statement ok
+CREATE TABLE minutes (id i32 PRIMARY KEY, slot time)
+
+statement ok
+INSERT INTO minutes SELECT g, time '00:00' + interval '1 minute' * g FROM generate_series(1, 1000) g(g)
+
+statement ok
+ANALYZE minutes
+
+query ITTII nosort
+EXPLAIN SELECT id FROM minutes WHERE slot > '10:03:30'
+----
+0
+Filter
+conjuncts=1
+396
+2399
+1
+Scan minutes
+Full scan; touched=2
+1000
+1003

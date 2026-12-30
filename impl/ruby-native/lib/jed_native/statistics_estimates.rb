@@ -6,12 +6,12 @@ module JedNative
   module StatisticsEstimates
     private
 
-    INTERPOLATING_TYPES = %w[i16 i32 i64 date timestamp timestamptz decimal].freeze
+    INTERPOLATING_TYPES = %w[i16 i32 i64 date time timestamp timestamptz decimal].freeze
 
     # The types with an exact numeric distance between values.
     def statistics_interpolating?(type) = INTERPOLATING_TYPES.include?(type)
 
-    # floor(S × (v - lo) / (hi - lo)), exactly. Dates and timestamps compare
+    # floor(S × (v - lo) / (hi - lo)), exactly. Dates and times compare
     # by their stored integers, whose ±infinity sentinels are the extremes.
     def statistics_bucket_offset(type, low, value, high, scale)
       if type == 'decimal'
