@@ -32,9 +32,14 @@ module JedNative
       nil
     end
 
-    def backup(destination, form: :page_identical)
-      form = form.to_sym
-      raise Error.new('22023', 'unknown backup form') unless %i[page_identical compacted].include?(form)
+    BACKUP_FORMS = %i[page_identical compacted].freeze
+
+    # Copies the committed main database into a new file while other sessions read and write
+    # (api.md §2.10). `form` is :page_identical, with the page numbers and txid of the source, or
+    # :compacted, the smallest file. Every call names it.
+    def backup(destination, form:)
+      form = form.to_sym if form.is_a?(String)
+      raise Error.new('22023', 'a backup form is page_identical or compacted') unless BACKUP_FORMS.include?(form)
       reader = read_session
       storage = @engine.instance_variable_get(:@storage)
       if storage

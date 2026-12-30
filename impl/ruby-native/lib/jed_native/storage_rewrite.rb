@@ -220,9 +220,8 @@ module JedNative
       @service_owner ? @service_owner.with_exclusive_operation(&operation) : operation.call
     end
 
-    def backup(destination, form: :page_identical)
+    def backup(destination, form:)
       ensure_open
-      raise Error.new('22023', 'unknown backup form') unless %i[page_identical compacted].include?(form)
       captured = nil
       loop do
         load

@@ -310,7 +310,7 @@ module RubyEncryptionTest
       JedNative.create(path, credential: golden_key, fsync: false, page_size: 1024) do |db|
         populate(db)
         want = db.query(PROBE).rows
-        db.backup(File.join(dir, 'identical.jed'))
+        db.backup(File.join(dir, 'identical.jed'), form: :page_identical)
         db.backup(File.join(dir, 'compacted.jed'), form: :compacted)
         before = File.size(path)
         db.compact

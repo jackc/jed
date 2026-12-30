@@ -28,7 +28,7 @@ Dir.mktmpdir('jed-ruby-operations') do |directory|
   assert(db.query('SELECT count(*), max(id) FROM t').rows == [[10, 10]], 'memory compaction changed rows')
   db.execute("INSERT INTO t VALUES (11, 'tail')")
   destination = File.join(directory, 'memory-copy')
-  expect_state('0A000') { db.backup(destination) }
+  expect_state('0A000') { db.backup(destination, form: :page_identical) }
   db.backup(destination, form: :compacted)
   copy = JedNative.open(destination)
   assert(copy.query('SELECT count(*) FROM t').rows == [[11]], 'memory backup changed rows')

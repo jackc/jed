@@ -35,7 +35,7 @@ module RubyV53StorageTest
         assert(db.execute('SELECT sum(v) FROM t').rows == [[expected]], 'deferred publication lost a row update')
         next unless i == 8 || i == 45
         copy = File.join(dir, "backup-#{i}")
-        db.backup(copy)
+        db.backup(copy, form: :page_identical)
         JedNative.open(copy, locking: :exclusive, **credential) do |backup|
           assert(backup.execute('SELECT sum(v) FROM t').rows == [[expected]], 'bootstrap backup lost remap')
         end

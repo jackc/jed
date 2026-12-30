@@ -83,8 +83,19 @@ module NativeSessionTests
       held = core.write_session
       impatient = core.session(lock_timeout_ms: 1)
       error('55P03') { impatient.execute('insert into t values(5)') }
+      # The wait lasts as long as the setting says, and leaves no transaction and no row behind.
+      impatient.lock_timeout_ms = 50
+      [-> { impatient.execute('insert into t values(5)') }, -> { impatient.begin(true) }, -> { impatient.update { nil } }].each do |write|
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error('55P03', &write)
+        assert(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started >= 0.05, 'a writer gave up before its timeout')
+        assert(impatient.status == :idle, 'a timed-out writer has a transaction')
+      end
       held.rollback
       held.close
+      impatient.execute('insert into t values(6)')
+      assert(core.query('select id from t where id > 4').rows == [[6]], 'a timed-out write ran')
+      impatient.execute('delete from t where id = 6')
       impatient.close
     end
     JedNative.memory do |core|
