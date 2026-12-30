@@ -17,10 +17,17 @@ module JedNative
       seen = unaccounted { SpillStateMap.new(self) } if rekey && !keys.empty?
       rows = original[:rows].map do |stored|
         charge
-        row = stored.respond_to?(:storage_reference) ? CarriedRow.new(stored, []) : stored.dup
+        resident = resident_references(original, stored) unless stored.respond_to?(:storage_reference)
+        source = resident ? ResidentRow.new(stored, resident) : stored
+        row = source.respond_to?(:storage_reference) ? CarriedRow.new(source, []) : stored.dup
         steps.each { |step| step.call(row) }
         require_values(table, row, required)
         keys.each { |key| row.discard_storage_reference(key) } if row.is_a?(CarriedRow)
+        if resident
+          references = row.storage_references
+          row = row.to_a
+          @carried_values[row] = references
+        end
         if seen
           values = keys.map { |key| row[key] }
           raise unique_violation(table, primary, values, existing: true) unless seen.insert(grouping_key(values))

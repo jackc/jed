@@ -23,7 +23,7 @@ module JedNative
       reader = codec.reader
       @catalog = reader.load_catalog_tree(LeafPool.new(reader, image, page_size, @page_count), @root)
       @catalog = { tree: @catalog[:tree], entries: @catalog[:entries].to_h }
-      @page_ids, @overflow_ids = {}.compare_by_identity, {}.compare_by_identity
+      @page_ids, @overflow_ids, @chains = {}.compare_by_identity, {}.compare_by_identity, {}.compare_by_identity
       @version = version || state&.dig(:meta, :txid) || 0
       @state = state || { tables: [], types: [], sequences: [], views: [], collations: [], definitions: [] }
       @live = state&.dig(:meta, :live)
@@ -33,7 +33,7 @@ module JedNative
     # `oldest` is the oldest version a reader pins, nil when none gates this domain. The free list
     # may be reused once no reader is older than the version it was computed at (transactions.md §8).
     # `compact`: the committed root is the only one read, so an over-limit commit may reclaim.
-    def prepare(state, limit: 0, oldest: nil, compact: true, version: 0, stages_rows: -> { true })
+    def prepare(state, limit: 0, oldest: nil, compact: true, version: 0)
       plan = build(state, reuse: oldest.nil? || oldest >= @free_version)
       unless fits?(plan, limit)
         reached = live_pages.to_set | @last_written.to_set
@@ -43,11 +43,7 @@ module JedNative
           @live_at_compaction = reached.length
           plan = build(state, reuse: true)
         end
-        # The repair exemption (memory.md §8.3): no record version staged and no catalog entry added or
-        # lengthened, judged against the committed catalog.
-        unless fits?(plan, limit) || !plan.catalog_grew && !stages_rows.call
-          raise Error.new('54P06', 'database storage limit exceeded')
-        end
+        raise Error.new('54P06', 'database storage limit exceeded') unless fits?(plan, limit) || plan.repairs?(@state[:tables])
       end
       plan
     end
@@ -76,7 +72,7 @@ module JedNative
 
     def build(state, reuse:)
       @reused = reuse
-      CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, reuse ? @free : []), page_ids: @page_ids, overflow_ids: @overflow_ids, catalog: @catalog, committed: [live_pages, @live ||= live_pages.count])
+      CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, reuse ? @free : []), page_ids: @page_ids, overflow_ids: @overflow_ids, chains: @chains, catalog: @catalog, committed: [live_pages, @live ||= live_pages.count])
     end
 
     def fits?(plan, limit)

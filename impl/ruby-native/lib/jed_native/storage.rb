@@ -206,7 +206,8 @@ module JedNative
         @durability_floor_slot ||= @meta[:slot] || (@meta[:txid] & 1)
         plan = plan_commit(snapshot)
         pages, root, live = plan.pages, plan.root, plan.live
-        if @max_storage_bytes.positive? && live > @meta[:live] && live * @page_size > @max_storage_bytes
+        if @max_storage_bytes.positive? && live > @meta[:live] && live * @page_size > @max_storage_bytes &&
+           !plan.repairs?(@snapshot[:tables])
           raise Error.new("54P06", "database storage limit exceeded")
         end
         txid = @meta.fetch(:txid) + 1

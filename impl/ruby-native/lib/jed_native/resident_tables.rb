@@ -62,6 +62,18 @@ module JedNative
         table[:native_page_signature]&.first == table[:rows].object_id
     end
 
+    # The stored records that hold the out-of-line values of a resident row: column => [record, its
+    # column there]. nil for a row that has none.
+    def resident_references(table, row)
+      return @carried_values[row] if @carried_values.key?(row)
+      return unless table.dig(:native_primary_metadata, :scan_units)&.key?(row)
+      record = tree_record(statistics_codec, table[:native_primary_tree], stored_row_key(table, row))
+      record[:forms].each_index.filter_map do |column|
+        next unless %i[external external_comp].include?(record[:forms][column])
+        [column, record.dig(:carried, column) || [record, column]]
+      end.to_h
+    end
+
     def storage_row(table, row) = row.is_a?(Integer) ? table[:rows][row] : row
 
     # A resident table's [storage key, row] pairs, ascending.

@@ -35,9 +35,11 @@ module JedNative
 
     def run(statement, params = [])
       @staged_tables = {}
+      # New row => column => the stored record it carries that column's value from, and its place there.
+      @carried_values = {}.compare_by_identity
       super
     ensure
-      @staged_tables = nil
+      @staged_tables = @carried_values = nil
     end
 
     def restore(state)
@@ -67,6 +69,8 @@ module JedNative
         new_key = written_key(table, codec, primary, after, rowid)
         values, forms, comps, size, units = storage_record_plan(table, new_key, after, codec, capacity)
         record = { key: new_key, row: values, table: shape, forms: forms, comps: comps, size: size, pointer_tag: codec.cap_tag(capacity) }
+        carried = carried_chains(after, forms)
+        record[:carried] = carried if carried
         WrittenRow.new(before, after, rowid, old_key, new_key, record, stored_record_bytes(table, record, codec), units)
       end
     end

@@ -11,7 +11,7 @@ module JedNative
       @pending = (0...source.length).to_a
       @references = @pending.map do |column|
         value = source.storage_reference(column) unless excluded.include?(column)
-        value if value&.large?
+        value if value.is_a?(Array) || value&.large?
       end
     end
     def [](index, count = nil)
@@ -59,7 +59,17 @@ module JedNative
     def ==(other) = to_a == other.to_a
     def storage_reference(column) = @references[column]
     def discard_storage_reference(column) = @references[column] = nil
+    # By column. In place of a stored value, an array names a resident record and the column's place there.
+    def storage_references = @references.each_with_index.filter_map { |reference, column| [column, reference] if reference }.to_h
     def null_at?(column) = @pending[column] ? @source.null_at?(@pending[column]) : self[column].nil?
+  end
+
+  # A resident row with the records that hold its out-of-line values.
+  ResidentRow = Struct.new(:row, :references) do
+    def [](column) = row[column]
+    def length = row.length
+    def null_at?(column) = row[column].nil?
+    def storage_reference(column) = references[column]
   end
 
   class MutationFrame < Array
@@ -191,9 +201,12 @@ module JedNative
       value = @node[:recs][slot][:row][column]
       value.is_a?(StoredValue) ? value.resolve : value
     end
+    # A value written here has its chain from its record.
     def storage_reference(slot, column)
-      value = @node[:recs][slot][:row][column]
-      value if value.is_a?(StoredValue)
+      record = @node[:recs][slot]
+      value = record[:row][column]
+      return value if value.is_a?(StoredValue)
+      record.dig(:carried, column) || [record, column] if %i[external external_comp].include?(record[:forms][column])
     end
     def null_at?(slot, column) = @node[:recs][slot][:row][column].nil?
     def units(slot, selected = nil)

@@ -121,6 +121,7 @@ module JedNative
             replacement[index] = assign_stored(child, value, child[:columns][index].merge(nullable: true))
           end
           compute_generated(child, replacement, generation) if generation
+          replaced_values(replacement, locals + (generated || []))
           validate_candidate(child, replacement, checks)
           changes << [row, replacement]
         end

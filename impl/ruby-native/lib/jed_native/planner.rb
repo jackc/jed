@@ -111,7 +111,7 @@ module JedNative
     def storage_record_plan(table, key, row, codec, capacity)
       values = table[:columns].each_index.map do |index|
         reference = row.storage_reference(index) if row.respond_to?(:storage_reference)
-        reference || statistics_value(table[:columns][index][:type], row[index])
+        reference.is_a?(StoredValue) ? reference : statistics_value(table[:columns][index][:type], row[index])
       end
       units = 0
       forms, compressed, size = codec.plan_record(table, key, values, capacity, compression_units: ->(count) { units += count })
@@ -124,6 +124,17 @@ module JedNative
       end
       forms, compressed, size = codec.plan_record(table, key, values, capacity) if changed
       [values, forms, compressed, size, units]
+    end
+
+    # The columns of a row's record that keep the overflow chain of a resident record, each with that
+    # record and the column's place in it.
+    def carried_chains(row, forms)
+      return if forms.all?(:inline)
+      carried = row.is_a?(CarriedRow) ? row.storage_references : @carried_values&.[](row)
+      carried = carried&.select do |column, source|
+        source.is_a?(Array) && %i[external external_comp].include?(forms[column]) && source[0][:forms][source[1]] == forms[column]
+      end
+      carried unless carried.nil? || carried.empty?
     end
 
     def statistics_codec

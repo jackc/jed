@@ -155,7 +155,9 @@ module JedNative
     def apply_assignments(t, original, context, assignments, retain: false)
       replacement = super
       plan = assignments.instance_variable_get(:@native_generated)
-      plan ? compute_generated(t, replacement, plan) : replacement
+      return replacement unless plan
+      replaced_values(replacement, plan.map(&:first))
+      compute_generated(t, replacement, plan)
     end
 
     # A generated column that the assignments make to be computed again counts as written (§3.2).

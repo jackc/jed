@@ -22,6 +22,42 @@ module JedNative
     def remaining = @free.drop(@position)
   end
 
+  # The overflow chains of an in-memory domain's committed records, whose values stay resident. A
+  # record that carries a column over from the record it replaces keeps that column's chain
+  # (large-values.md §15.2).
+  class RecordChains
+    attr_reader :written, :kept_pages
+
+    # `committed` maps a record to the pages of each of its chains by column.
+    def initialize(committed)
+      @committed, @written, @kept_pages = committed, {}.compare_by_identity, []
+    end
+
+    # Yields the first page of the chain the value keeps, or nil and what allocates its fresh one.
+    def place(record, column, value, alloc)
+      source, position = record.dig(:carried, column) || [record, column]
+      pages = @committed.dig(source, position)
+      # A value read from a compacted image names its chain.
+      pages ||= value.each_overflow_page.to_a if value.is_a?(StoredValue) && value.form == record[:forms][column]
+      if pages
+        @kept_pages.concat(pages)
+        bytes = yield pages.first, alloc
+      else
+        pages = []
+        bytes = yield nil, -> { alloc.call.tap { |page| pages << page } }
+      end
+      (@written[record] ||= {})[column] = pages
+      bytes
+    end
+
+    # The leaves of `replaced` left the tree, and this commit's records are committed.
+    def adopt(replaced)
+      replaced.each { |node| node[:recs].each { |record| @committed.delete(record) } if node[:children]&.empty? && node[:recs] }
+      @written.each_key { |record| record.delete(:carried) }
+      @committed.merge!(@written)
+    end
+  end
+
   # Encoding is a preparation step: neither the file nor a node's committed page
   # identity changes until every page and manifest has been validated and synced.
   class CommitPlan
@@ -33,9 +69,11 @@ module JedNative
     # page client's), so with no tree page to write it puts the database entry (format.md *Catalog*,
     # *Commit* step 2). `committed_free` is the committed free list, against which the migration page
     # is chosen (format.md *Deferral* step 1); it defaults to the allocator's list. `committed` is the
-    # committed generation's pages and how many there are; it defaults to `previous`'s.
+    # committed generation's pages and how many there are; it defaults to `previous`'s. `chains` maps
+    # the committed resident records to their overflow chains.
     def initialize(codec, snapshot, page_size, allocator, page_ids: {}.compare_by_identity, overflow_ids: {}.compare_by_identity,
-                   previous: nil, force_page: false, catalog: nil, committed_free: nil, committed: nil)
+                   previous: nil, force_page: false, catalog: nil, committed_free: nil, committed: nil, chains: nil)
+      @chains = chains && RecordChains.new(chains)
       @codec, @page_size, @allocator = codec, page_size, allocator
       @retained, @forced = {}.compare_by_identity, {}.compare_by_identity
       @remap = {}
@@ -57,7 +95,7 @@ module JedNative
       collations = snapshot.fetch(:collations, []).sort_by { |collation| collation[:name].b }
       views = snapshot.fetch(:views, []).sort_by { |view| view[:name].b }
       tables = snapshot.fetch(:tables, []).sort_by { |table| table[:name].b }
-      @table_catalog = []
+      @table_catalog, @tables = [], tables
       prepare_deferral(tables, catalog && catalog[:tree]) if previous
       data_roots = []
       index_roots = []
@@ -119,8 +157,18 @@ module JedNative
         page_ids.delete(node)
         overflow_ids.delete(node)
       end
+      @chains&.adopt(@committed.walked)
       page_ids.merge!(@next_page_ids)
       overflow_ids.merge!(@overflow_ids)
+    end
+
+    # The repair exemption of a storage limit (memory.md §8.3): the commit frees records or replaces
+    # definitions, and stores no new version of either. `committed` are the committed tables. Asked
+    # only of a commit over its limit.
+    def repairs?(committed)
+      return false if @catalog_grew
+      previous = committed.to_h { |table| [table[:name], table] }
+      @tables.none? { |table| stages_records?(previous[table[:name]], table) }
     end
 
     # Every live page, for a full rebuild of the free list.
@@ -129,6 +177,43 @@ module JedNative
     private
 
     def page_of(node) = @page_ids[node] || node[:page]
+
+    # Whether a table's trees hold a record that the committed ones do not. A GiST entry is new only
+    # beside a new row, unless the index was built again.
+    def stages_records?(committed, table)
+      return !table[:rows].empty? unless committed && table.key?(:physical_tree)
+      indexes = table.fetch(:indexes, [])
+      return true if table[:rebuild_generation] != committed[:rebuild_generation] && !table[:rows].empty? && !indexes.empty?
+      return true if new_record?(tree_of(committed), table[:physical_tree])
+      previous = committed.fetch(:indexes, []).to_h { |index| [index[:name], index] }
+      indexes.any? do |index|
+        index[:kind] != 'gist' && new_record?(previous[index[:name]] && tree_of(previous[index[:name]]), index[:physical_tree])
+      end
+    end
+
+    def tree_of(entry)
+      return entry[:rows].tree if entry[:rows].is_a?(PagedRows)
+      entry.key?(:physical_tree) ? entry[:physical_tree] : entry.dig(:tree_profile, :tree)
+    end
+
+    def new_record?(committed, node)
+      return false if node.nil? || page_of(node)
+      return node[:children].any? { |child| new_record?(committed, child) } unless node[:children].empty?
+      node[:recs].any? { |record| !held_record?(committed, record) }
+    end
+
+    # Whether the committed tree holds `record`: the same object, or, where it is read from its page,
+    # the same values.
+    def held_record?(node, record)
+      return false unless node
+      node = node[:children][@codec.child_slot(node, record[:key])] until node[:children].empty?
+      slot = node[:keys].bsearch_index { |key| key >= record[:key] }
+      return false unless slot && node[:keys][slot] == record[:key]
+      old = node[:recs][slot]
+      return old.equal?(record) if node.is_a?(Hash)
+      stored = ->(value) { value.is_a?(StoredValue) ? value.stored_bytes : value }
+      old[:row].map(&stored) == record[:row].map(&stored)
+    end
 
     # A table's entry as a reader of the committed file has it.
     def committed_entry(table, data_root, roots)
@@ -367,13 +452,13 @@ module JedNative
       if children.empty?
         overflow = {}
         kept = []
-        retain = lambda do |reference|
-          reference.each_overflow_page do |id|
-            raise Error.new('XX001', 'overflow chain belongs to multiple records') unless @live_pages.add?(id)
-            kept << id
-          end
+        retain = ->(reference) { kept.concat(reference.each_overflow_page.to_a) }
+        @chains&.kept_pages&.clear
+        payload = @codec.emit_leaf_pax(node, @capacity, -> { @allocator.allocate }, overflow, retain: retain, chains: @chains)
+        kept.concat(@chains.kept_pages) if @chains
+        unless kept.all? { |id| @live_pages.add?(id) }
+          raise Error.new('XX001', 'overflow chain belongs to multiple records')
         end
-        payload = @codec.emit_leaf_pax(node, @capacity, -> { @allocator.allocate }, overflow, retain: retain)
         overflow.each do |id, descriptor|
           @body[id] = descriptor
           @live_pages.add(id)

@@ -396,17 +396,26 @@ module JedNative
     end
 
     def mutation_copy_row(table, original)
-      return original.dup unless original.respond_to?(:storage_reference)
+      unless original.is_a?(PagedRow) || table.dig(:native_primary_metadata, :paged_rows)
+        copy = original.dup
+        carried = resident_references(table, original)
+        @carried_values[copy] = carried.except(*primary_ordinals(table)) if carried
+        return copy
+      end
       names = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }&.dig(:columns) || []
       excluded = table[:columns].each_index.select { |index| names.include?(table[:columns][index][:name]) }
       CarriedRow.new(original, excluded)
     end
+
+    # The written columns of a copy have new values, even where they equal the old ones.
+    def replaced_values(copy, columns) = @carried_values[copy]&.reject! { |column, _| columns.include?(column) }
 
     def apply_assignments(t, original, context, assignments, retain: false)
       replacement = retain ? mutation_copy_row(t, original) : original.dup
       assignments.each do |target, expression|
         replacement[target] = assign_stored(t, evaluate(expression, context), t[:columns][target].merge(nullable: true), expression)
       end
+      replaced_values(replacement, assignments.map(&:first))
       replacement
     end
 

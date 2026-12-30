@@ -214,7 +214,10 @@ module JedNative
                             # A page client's commit must list a page (catalog-tree.md §13.1).
                             force_page: true, committed_free: @storage.instance_variable_get(:@free_pages))
       maximum = @storage.instance_variable_get(:@max_storage_bytes)
-      raise Error.new('54P06', 'database storage limit exceeded') if maximum.positive? && plan.live > base[:live] && plan.live * @page_size > maximum
+      if maximum.positive? && plan.live > base[:live] && plan.live * @page_size > maximum &&
+         !plan.repairs?(@storage.instance_variable_get(:@snapshot)[:tables])
+        raise Error.new('54P06', 'database storage limit exceeded')
+      end
       txid, slot = base[:txid] + 1, (base[:slot] || base[:txid] & 1) ^ 1
       free_plan = FreeListPlan.new(@codec, plan, @page_size, base[:live], txid, slot, truncate: false, reclaim: false,
                                   deferred_free: @grant ? [] : @storage.instance_variable_get(:@free_pages))

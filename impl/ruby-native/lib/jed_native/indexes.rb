@@ -107,7 +107,10 @@ module JedNative
         records = stored[:rows].each_with_index.map do |row, index|
           key = imported ? stored[:storage_keys][index] : resident_storage_key(stored, codec, row, index, ordinals)
           values, forms, comps, size = storage_record_plan(shape, key.freeze, row, codec, capacity)
-          { key: key, row: values, table: shape, forms: forms, comps: comps, size: size, pointer_tag: codec.cap_tag(capacity) }
+          record = { key: key, row: values, table: shape, forms: forms, comps: comps, size: size, pointer_tag: codec.cap_tag(capacity) }
+          carried = carried_chains(row, forms)
+          record[:carried] = carried if carried
+          record
         end
         order = records.each_index.to_a
         order.sort_by! { |index| records[index][:key] } unless records.each_cons(2).all? { |left, right| left[:key] < right[:key] }
@@ -569,10 +572,11 @@ module JedNative
     end
 
     def secondary_tree_profile(codec, entries, table = nil, previous: nil, imported: nil, gin: false)
-      pairs = entries.map do |key, _|
-        [key, codec.index_record(key, gin)]
+      if imported && imported[:paged_rows]
+        tree = imported[:tree]
+        return tree_profile(tree).merge(physical_tree: tree)
       end
-      page_size = storage_page_size(table)
+      pairs = entries.map { |key, _| [key, codec.index_record(key, gin)] }
       tree = imported ? codec.tree_from_profile(imported, pairs, gin: gin) : codec.patch_tree(previous, pairs, storage_capacity(table))
       tree_profile(tree).merge(physical_tree: tree)
     end

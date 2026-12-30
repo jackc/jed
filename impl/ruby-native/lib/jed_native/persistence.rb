@@ -197,7 +197,7 @@ module JedNative
         # Unique/exclusion backing indexes also become regular paged indexes.
         raw_indexes.each_value { |index| indexes << import_index(entry, index) }
         rowids = entry[:pk].empty? ? rows.rowids(FileFormat.new) : PageSequence.new(rows.length, ->(index) { index })
-        clean = table.reject { |key, _| key.to_s.start_with?('native_') }
+        clean = table.reject { |key, _| key == :index_rebuild_generation || key.to_s.start_with?('native_') }
         clean.merge(storage_entry: entry, rows: rows, rowids: rowids, indexes: indexes,
                     storage_rows: rows, storage_statistics: entry[:statistics], storage_tree_profile: rows.profile,
                     storage_tree_rows: rows, storage_keys: rows.keys)

@@ -2421,10 +2421,12 @@ module JedNative
     # One value's on-disk body given its disposition (the value codec, unchanged across row-major and PAX):
     # inline-plain is encode_value; the large-value forms carry a pointer / inline block and allocate
     # overflow chains via `alloc` (large-values.md §12/§13). `comp` is the LZ4 block for a compressed form.
-    def emit_value(c, v, form, comp, cap, alloc, pages, retain: nil)
+    # `chain` is the first page of a chain that already holds the payload.
+    def emit_value(c, v, form, comp, cap, alloc, pages, retain: nil, chain: nil)
       if v.is_a?(StoredValue)
         if v.form == form
           return v.stored_bytes unless v.external?
+          return v.stored_bytes if chain
           if retain
             retain.call(v)
             return v.stored_bytes
@@ -2441,14 +2443,14 @@ module JedNative
       case form
       when :external
         payload = value_payload(c[:type], v)
-        first = write_overflow_chain(payload, cap, alloc, pages)
+        first = chain || write_overflow_chain(payload, cap, alloc, pages)
         [TAG_EXTERNAL].pack("C") + u32(first) + u32(payload.bytesize) + tag_of(first)
       when :inline_comp
         payload = value_payload(c[:type], v)
         [TAG_INLINE_COMP].pack("C") + u32(payload.bytesize) + length16(comp) + comp
       when :external_comp
         payload = value_payload(c[:type], v)
-        first = write_overflow_chain(comp, cap, alloc, pages) # the chain carries the COMPRESSED block
+        first = chain || write_overflow_chain(comp, cap, alloc, pages) # the chain carries the COMPRESSED block
         [TAG_EXTERNAL_COMP].pack("C") + u32(first) + u32(comp.bytesize) + u32(payload.bytesize) + tag_of(first)
       else
         leaf_inline(c, v)
@@ -2470,8 +2472,9 @@ module JedNative
     # (record, column) order (so overflow chains allocate deterministically), then assembled as
     # key dir (N end offsets) | key blob | col dir (K+1) | per region: flags byte, then null bitmap +
     # dense untagged slots (fixed-width) or an N-entry end-offset value directory + tagged bodies
-    # (variable; NULL = a zero-length span). The node's records are record plans.
-    def emit_leaf_pax(node, cap, alloc, pages, retain: nil)
+    # (variable; NULL = a zero-length span). The node's records are record plans. `chains` knows the
+    # chains that committed records have.
+    def emit_leaf_pax(node, cap, alloc, pages, retain: nil, chains: nil)
       recs = node[:recs]
       shape = leaf_shape(recs[0][:table])
       cols = shape.cols
@@ -2489,6 +2492,10 @@ module JedNative
               nil
             elsif v.nil? then nil # a zero-filled slot / a zero-length span
             elsif shape.fixed_width(ci) then fixed_slot(c, v)
+            elsif chains && (rec[:forms][ci] == :external || rec[:forms][ci] == :external_comp)
+              chains.place(rec, ci, v, alloc) do |chain, allocate|
+                emit_value(c, v, rec[:forms][ci], rec[:comps][ci], cap, allocate, pages, chain: chain)
+              end
             else emit_value(c, v, rec[:forms][ci], rec[:comps][ci], cap, alloc, pages, retain: retain)
             end
         end
