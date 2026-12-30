@@ -410,7 +410,8 @@ module JedNative
       type = common_type(left[1], right[1])
       type = 'text' if type == 'unknown'
       require_set_equality(type)
-      [type, cast_value(left[0], type), cast_value(right[0], type)]
+      # Each keeps its own type; a NULL takes the common one.
+      [type, *[left, right].map { |value, own, _| value.nil? ? [nil, type] : [cast_value(value, own), own] }]
     end
 
     def cte_generated_expressions(cte, columns, added)
@@ -434,12 +435,12 @@ module JedNative
       end
       filter = nil
       if (cycle = cte[:cycle])
-        type, yes_value, no_value = cycle_mark_values(cycle)
-        yes = { kind: :literal, type: type, value: yes_value }
-        no = { kind: :literal, type: type, value: no_value }
+        type, *values = cycle_mark_values(cycle)
+        yes, no = values.map { |value, own| { kind: :literal, type: own, value: value } }
         row = key_row.call(cycle[:columns])
         condition = { kind: :quantified, op: '=', quantifier: 'any', left: row, right: parent.call(cycle[:path]) }
-        anchor.concat([no, singleton.call(row)])
+        # The anchor converts a default of a narrower type by a cast node.
+        anchor.concat([no[:type] == type ? no : { kind: :cast, type: type, expr: no }, singleton.call(row)])
         step.concat([{ kind: :case, branches: [[condition, yes]], else: no }, append.call(cycle[:path], row)])
         filter = compile({ kind: :binary, op: '<>', left: parent.call(cycle[:mark]), right: yes }, scope)
       end

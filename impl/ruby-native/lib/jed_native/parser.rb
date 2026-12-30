@@ -409,11 +409,9 @@ module JedNative
           yes = literal(true, 'boolean')
           no = literal(false, 'boolean')
           if accept('to')
-            syntax('CYCLE marks must be unsigned constants') if at?('-') || at?('+')
-            yes = expression(31)
+            yes = cycle_mark
             expect('default')
-            syntax('CYCLE marks must be unsigned constants') if at?('-') || at?('+')
-            no = expression(31)
+            no = cycle_mark
           end
           expect('using')
           cte[:cycle] = placed({ columns: keys, mark: mark, value: yes, default: no, path: identifier }, clause)
@@ -847,6 +845,14 @@ module JedNative
     end
 
     MAX_IN_LIST_EXPANSION = 1_048_576
+
+    # A number, string, TRUE, FALSE, NULL or typed literal, with no sign (grammar.ebnf).
+    def cycle_mark
+      syntax('CYCLE marks must be unsigned constants') if %w[- + ( cast].any? { |token| at?(token) }
+      value = primary
+      syntax('CYCLE marks must be unsigned constants') if at?('::')
+      value
+    end
 
     def expression(minimum = 0)
       nested do
