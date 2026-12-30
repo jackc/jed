@@ -20,6 +20,14 @@ module JedNative
       (byte == 92 ? '\\\\' : byte.zero? || byte > 127 ? Kernel.format('\\%03o', byte) : byte.chr).freeze
     end.freeze
     module_function
+
+    # A built-in name keeps its kind (builtin-registration.md D10).
+    def check_builtin_kind(name, kind)
+      builtin = FunctionCatalog::ROUTINE_KINDS[name]
+      builtin ||= 'scalar' if FunctionCatalog::SIGNATURES.key?(name) || FunctionCatalog::HAND_RESOLVED.include?(name) || Types::RANGES.key?(Types.normalize(name))
+      raise Error.new('42723', "function \"#{name}\" is a built-in #{builtin} function") if builtin && builtin != kind
+    end
+
     def aggregate?(name) = AGGREGATES.include?(name.to_s.downcase)
     def return_type(name, arg_types)
       name = name.to_s.downcase

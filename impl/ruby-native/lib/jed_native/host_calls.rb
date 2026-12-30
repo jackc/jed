@@ -644,31 +644,30 @@ module JedNative
       return entry.for_types(self, types, result) if entry.is_a?(InternalFunction)
       return entry unless entry.context || entry.generic?
       collation ||= 'C' if types.any? { |type| COLLATABLE_SLOTS.include?(type) }
-      infos = types.each_with_index.map { |type, index| host_type_info(type, arguments[index]) } if entry.context
+      infos = types.each_with_index.map { |type, index| host_type_info(type, arguments[index] && argument_record_fields(arguments[index])) } if entry.context
       entry.for_call(HostCall.new(types, result, infos: infos, result_info: infos && host_type_info(result), variadic: !!variadic,
                                   collation: collation, constants: constants))
     end
     COLLATABLE_SLOTS = %w[text bpchar text[] bpchar[]].freeze
 
-    def host_type_info(type, expression = nil)
+    # `fields`: a record's, which its type does not name.
+    def host_type_info(type, fields = nil)
       if type.end_with?('[]')
-        element = type.delete_suffix('[]')
-        return HostTypeInfo.new(name: type, element: host_type_info(element))
+        return HostTypeInfo.new(name: type, element: host_type_info(type.delete_suffix('[]'), fields))
       end
       element = Types::RANGES[type]
       host = host_type(type)
+      fields = @types[type] || @tables.dig(type, :columns) unless type == 'record'
+      described = fields.map { |field| [field[:name], host_type_info(field[:type], field[:record_fields])] } if fields.is_a?(Array) && !host && !element
       HostTypeInfo.new(name: type, element: element && host_type_info(element), labels: enum_type(type)&.labels&.map(&:first),
-                       fields: host || element ? nil : host_type_fields(type, expression), component_id: host&.component_id)
+                       fields: described, component_id: host&.component_id)
     end
 
-    def host_type_fields(type, expression)
-      fields = if type == 'record'
-                 expression&.instance_variable_get(:@record_fields) ||
-                   Array(expression&.args).each_with_index.map { |argument, index| { name: "f#{index + 1}", type: argument.type } }
-               else
-                 @types[type] || @tables.dig(type, :columns)
-               end
-      fields.map { |field| [field[:name], field[:type]] } if fields.is_a?(Array)
+    def argument_record_fields(argument)
+      known = argument.instance_variable_get(:@record_fields)
+      return known if known || !%i[row array].include?(argument.kind)
+      return argument.args.filter_map { |element| argument_record_fields(element) }.first if argument.kind == :array
+      argument.args.each_with_index.map { |value, index| { name: "f#{index + 1}", type: value.type, record_fields: argument_record_fields(value) } }
     end
   end
 
@@ -745,7 +744,7 @@ module JedNative
     end
 
     def default_expression(engine, index, type)
-      @definition ? engine.compile_parameter_default(defaults[index], type) : super
+      @definition ? engine.compile_parameter_default(defaults[index]) : super
     end
 
     protected

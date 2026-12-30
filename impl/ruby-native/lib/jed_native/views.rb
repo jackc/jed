@@ -575,6 +575,21 @@ module JedNative
       end
     end
 
+    # A view's column types are not catalog facts (views.md §3): its body resolves again when a
+    # routine it may call changes, and so do the bodies that read it.
+    def retype_views
+      loop do
+        @native_query_shape_cache&.clear
+        changed = @views.select do |_, view|
+          next if view[:materialized] || view[:schema].nil? || opaque_definition?(view[:query])
+          types = view_query_columns(view[:query]).map { |column| column[:type] == 'unknown' ? 'text' : Types.normalize(column[:type]) }
+          types != view[:schema].map { |column| column[:type] }
+        end
+        return if changed.empty?
+        changed.each { |name, view| @views[name] = view.merge(schema: view_schema(view.except(:schema))) }
+      end
+    end
+
     def view_query_columns(query, ctes = {}, outer = [])
       analyzer = ParameterBindings.new(self, query)
       analyzer.instance_variable_set(:@ctes, ctes)

@@ -255,17 +255,20 @@ module JedNative
       if stmt[:kind] == :create_aggregate
         name, args = stmt.values_at(:name, :args)
         refuse_reserved_function_name(name)
+        Functions.check_builtin_kind(name, stmt[:direct] ? 'ordered-set aggregate' : 'aggregate')
         if aggregate_definitions.any? { |d| d[:name] == name && d[:direct].nil? != stmt[:direct].nil? }
           raise Error.new('42723', 'aggregate kind conflict')
         end
-        if defs.any? { |d| [FileFormat::CAT_FUNCTION, FileFormat::CAT_AGGREGATE].include?(d[:group]) && d[:name] == name && d[:args] == args } ||
-           builtin_function_signature?(name, args) || host_function_name?(name) ||
-           host_registry.aggregates.fetch(name, []).any? { |entry| entry.args == args }
-          raise Error.new('42723', 'aggregate already exists')
+        if host_function_name?(name) || defs.any? { |d| d[:group] == FileFormat::CAT_FUNCTION && d[:name] == name }
+          raise Error.new('42723', "aggregate #{name}: a function has this name")
         end
         check_aggregate_types(stmt)
         entry = FileFormat.new.aggregate_entry(stmt)
         bound = bind_kernel_aggregate(entry, host_registry)
+        if builtin_function_signature?(name, args) || aggregate_definitions.any? { |d| d[:name] == name && d[:args] == args } ||
+           host_registry.aggregates.fetch(name, []).any? { |known| known.args == args }
+          raise Error.new('42723', 'aggregate already exists')
+        end
         if bound.is_a?(TransitionAggregate) && bound.initial && domain_erase(entry[:state])
           paid = @cost
           begin

@@ -191,7 +191,7 @@ module JedNative
     def names = @notation[0]
     def defaults = @notation[1]
     def variadic = @notation[2]
-    def default_expression(engine, index, type) = engine.compile_parameter_default(defaults[index], type)
+    def default_expression(engine, index, _type) = engine.compile_parameter_default(defaults[index])
 
     # The function over a call's types, where its own are polymorphic.
     def for_types(engine, types, result)
@@ -399,7 +399,11 @@ module JedNative
       end
     end
 
+    ROUTINE_CHANGES = %i[create_function alter_function drop_function create_aggregate drop_aggregate
+                         create_operator drop_operator create_cast drop_cast].freeze
+
     def dispatch(statement)
+      return super.tap { retype_views } if ROUTINE_CHANGES.include?(statement[:kind])
       return super if !@stored_definitions || @stored_definitions.empty?
       case statement[:kind]
       when :drop_type, :drop_domain, :drop_table
@@ -441,30 +445,17 @@ module JedNative
     end
 
     # A DEFAULT's text, compiled where a call omits the parameter.
-    def compile_parameter_default(param, type)
+    def compile_parameter_default(param)
       @definition_depth ||= 0
       raise Error.new('54001', 'function expansion too deep') if @definition_depth >= 64
       @definition_depth += 1
       value = Parser.new(param[:default]).parse_expression
-      if domain_erase(param[:type])
-        value = compile({ kind: :cast, type: param[:type], expr: value }, [])
-        value.extra = value.extra.merge(parameter_default: true)
-        return value
-      end
-      convert_to_parameter(compile(value, []), type)
+      # A default is a cast to its parameter's type, whatever type it already has.
+      converted = compile({ kind: :cast, type: param[:type], expr: value }, [])
+      converted.extra = converted.extra.merge(parameter_default: true) if domain_erase(param[:type])
+      converted
     ensure
       @definition_depth -= 1
-    end
-
-    def convert_to_parameter(value, type)
-      argument = host_call_argument(value)
-      if argument.unknown? || argument.string?
-        return host_constant(value, type) if value.kind == :literal && !value.value.nil?
-        value.type = type
-        return value
-      end
-      _, _, cast = host_slot_conversion(type, argument)
-      convert_host_value(value, type, cast, scalar: true)
     end
 
     def function_definition(target, skip: false)
@@ -682,12 +673,12 @@ module JedNative
         if !@allow_host_kernels && host_registry.kernels.key?(stmt[:kernel])
           raise Error.new('42501', 'binding host kernels is not permitted')
         end
+        check_routine_kind(stmt)
         check_function_signature(stmt)
         rows = stmt[:options]['rows']
         raise Error.new('22023', 'ROWS must be positive') if rows && rows < 1
         raise Error.new('22023', 'ROWS is not applicable when function does not return a set') if rows && ![1, 2].include?(stmt[:returns])
         stmt = stmt.merge(columns: stmt[:columns].map { |column| column.values_at(:name, :type) }) if stmt[:columns]
-        check_routine_kind(stmt)
         existing = function_definition(stmt, skip: true)
         if existing
           raise Error.new('42723', "#{definition_text(existing)} already exists with same argument types") unless stmt[:replace]
@@ -752,13 +743,14 @@ module JedNative
     def check_routine_kind(stmt)
       name = stmt[:name]
       kind = routine_kind(stmt)
+      Functions.check_builtin_kind(name, { scalar: 'scalar', set: 'set-returning', window: 'window' }.fetch(kind))
       raise Error.new('42723', 'name belongs to an aggregate') if host_registry.aggregates.key?(name) || aggregate_definitions.any? { |d| d[:name] == name }
-      conflict = preloaded_aggregate?(name) && kind != :window || (@stored_definitions || []).any? do |d|
+      conflict = (@stored_definitions || []).any? do |d|
         d[:group] == FileFormat::CAT_FUNCTION && d[:name] == name && d[:args] != stmt[:args] && routine_kind(d) != kind
       end
-      conflict ||= kind != :window && (WindowExecution::WINDOW_ARITIES.key?(name) || host_registry.windows.key?(name))
-      conflict ||= kind != :set && (GeneratedColumns::SET_RETURNING.include?(name) || host_registry.sets.key?(name))
-      conflict ||= kind != :scalar && (FunctionCatalog::SIGNATURES.key?(name) || host_function_name?(name))
+      conflict ||= kind != :window && host_registry.windows.key?(name)
+      conflict ||= kind != :set && host_registry.sets.key?(name)
+      conflict ||= kind != :scalar && @environment&.functions&.any? { |entry| entry.name == name }
       raise Error.new('42723', 'incompatible routine kind') if conflict
     end
 
@@ -775,9 +767,8 @@ module JedNative
       type = domain_param_type(param[:type])
       raise Error.new('0A000', "a default for a parameter of type #{type} is not supported (a call decides its type)") if PSEUDO_TYPES.include?(type)
       value = compile(node, [])
-      return cast_value(node[:value], type) if Types.untyped_string?(node)
-      argument = host_call_argument(value)
-      return if argument.unknown? || host_slot_conversion(type, argument)
+      checked = !%w[unknown null].include?(value.type) && !host_type?(type) && !type.end_with?('[]') && !@types.key?(type)
+      return compile_parameter_default(param) unless checked && !context_assignable?(value, type)
       raise Error.new('42804', "argument of DEFAULT must be type #{type}, not type #{value.type}")
     end
   end

@@ -61,7 +61,7 @@ module JedNative
         return "#{info.name}<#{describe_type(info.element)}>" if info.element
         return "#{info.name}{#{info.labels.join(',')}}" if info.labels
         return "#{info.name}@#{info.component_id}" if info.component_id
-        return "#{info.name}(#{info.fields.map { |field| field.join(' ') }.join(', ')})" if info.fields
+        return "#{info.name}(#{info.fields.map { |field| "#{field.first} #{describe_type(field.last)}" }.join(', ')})" if info.fields
         info.name
       end
 

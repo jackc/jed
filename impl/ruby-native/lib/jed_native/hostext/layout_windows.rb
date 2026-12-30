@@ -34,7 +34,8 @@ module JedNative
         add.call('frame_bounds', [], 'text', frame_sensitive: true) { |w| w.frame_bounds.join('..') }
         add.call('frame_peek', [], 'text') { |w| w.frame_bounds.join('..') }
         add.call('bad_window', %w[i64], 'i32', frame_sensitive: true) do |w|
-          case w.in_partition(0).first
+          value = w.in_partition(0).first
+          case value
           when 1 then 1 << 40
           when 2 then 'wrong type'
           when 3 then w.in_partition(1)
@@ -49,6 +50,7 @@ module JedNative
             rescue Error
               1
             end
+          else value
           end
         end
         kernels = %w[win_row_number win_lag frame_sum].to_h do |name|

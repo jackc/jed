@@ -213,11 +213,7 @@ module JedNative
     # at argument counts that do not meet.
     def check_routine_name(routine, kind)
       name = routine.name
-      reserved = FunctionCatalog::ROUTINE_KINDS[name]
-      builtin = FunctionCatalog::SIGNATURES.key?(name) || FunctionCatalog::HAND_RESOLVED.include?(name) || Types::RANGES.key?(Types.normalize(name))
-      if reserved ? reserved != kind : builtin && kind != 'scalar'
-        raise Error.new('42723', "function \"#{name}\" is a built-in #{reserved || 'scalar'} function")
-      end
+      Functions.check_builtin_kind(name, kind)
       routine_entries(name).each do |other_kind, entry|
         next if other_kind == kind
         shared = [other_kind, kind].sort == %w[aggregate scalar]
