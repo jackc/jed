@@ -15,17 +15,6 @@ module JedNative
       @subquery_hoists = @initplan_values = @native_top_statement = nil
     end
 
-    # Any WITH but the statement's own leading one is a nested WITH node.
-    def select(statement)
-      nested = statement.is_a?(Hash) && !(statement[:with] || statement[:ctes] || []).empty? &&
-               @native_top_statement && !statement.equal?(@native_top_statement)
-      previous = @native_nested_with
-      @native_nested_with = Array(previous) | (statement[:with] || statement[:ctes]).map { |cte| cte[:name] } if nested
-      super
-    ensure
-      @native_nested_with = previous
-    end
-
     # A WHERE / ON's key-bound sources run when its block is set up (cost.md
     # "Subqueries — Key-bound sources"): an uncorrelated, non-negated
     # `col IN (SELECT …)` / `col = ANY (SELECT …)` over a bare column whose

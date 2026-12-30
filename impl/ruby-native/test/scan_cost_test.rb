@@ -85,80 +85,21 @@ module NativeScanCostTests
     session&.close
   end
 
-  def structural_guard_before_row_access(database)
+  # A statement its page block stops looks at one row at most.
+  def pages_before_rows(database)
     session = database.session
-    engine = session.engine
-    table = engine.tables.fetch('t')
-    pages = engine.primary_page_count(table)
-    engine.instance_variable_set(:@native_scan_columns, { 't' => [0] })
-    trace = []
-    engine.define_singleton_method(:storage_row) do |*arguments|
-      trace << :row
-      super(*arguments)
-    end
-    (1..pages).each do |ceiling|
-      engine.instance_variable_set(:@cost, 0)
-      engine.max_cost = ceiling
-      begin
-        engine.storage_stream_rows(table).first
-        raise 'expected page-block ceiling failure'
-      rescue JedNative::Error => error
-        assert(error.sqlstate == '54P01' && engine.cost == ceiling, 'page block debit passed its ceiling')
-        assert(trace.empty?, 'page-block failure resolved a row before guarding')
-      end
-    end
-    engine.max_cost = 0
-    engine.instance_variable_set(:@cost, 0)
-    views = 0
-    probe = TracePoint.new(:call) do |event|
-      views += 1 if event.defined_class == JedNative::PagedRows && event.method_id == :row_at
-    end
-    probe.enable do
-      input = engine.storage_stream_rows(table)
-      assert(engine.cost == pages && views.zero?, 'pricing fixed-width rows pulled data eagerly')
-      assert(input.first[0] == 1, 'first row changed')
-    end
-    assert(views <= 1 && trace == [:row], 'short scan constructed later row views')
-    engine.define_singleton_method(:storage_row) { |*| raise JedNative::Error.new('XX001', 'injected row fault') }
-    engine.instance_variable_set(:@cost, 0)
-    engine.max_cost = pages + 1
-    begin
-      engine.storage_stream_rows(table).first
-      raise 'expected injected row fault'
-    rescue JedNative::Error => error
-      assert(error.sqlstate == 'XX001' && engine.cost == pages, 'row fault moved ahead of the page block')
-    end
-  ensure
-    session&.close
-  end
-
-  def interval_blocks(database)
-    session = database.session
-    session.execute('CREATE TABLE tuples(a i32, b i32, v i32, PRIMARY KEY(a,b))')
-    values = (1..3).flat_map { |a| (1..70).map { |b| "(#{a},#{b},#{a})" } }.join(',')
-    session.execute("INSERT INTO tuples VALUES #{values}")
-    session.execute('CREATE INDEX tuples_v_b ON tuples(v,b)')
-    engine = session.engine
-    table = engine.tables.fetch('tuples')
-    scope = engine.table_columns(table, 'tuples')
-    engine.instance_variable_set(:@native_stream_scan, true)
-    engine.instance_variable_set(:@native_scan_columns, { 'tuples' => [0, 1, 2] })
-    [['a', :primary_interval], ['v', :secondary_interval]].each do |column, kind|
-      statement = JedNative::Statement.new("SELECT a,b FROM tuples WHERE #{column} IN (1,3) AND b >= 1").ast
-      predicate = engine.compile_filter(statement[:where], scope)
-      access = engine.scan_access_candidates(table, predicate).find { |candidate| candidate[:kind] == kind && candidate[:tuple_members] }
-      assert(access, "missing #{kind} fixture")
-      intervals = engine.send(:tuple_scan_intervals, table, access)
-      pages = intervals.map { |lower, upper| engine.storage_tree_page_count(table, access[:name], lower: lower, upper: upper) }
-      assert(pages.length == 2 && pages.all? { |count| count > 1 }, 'intervals must each span multiple pages')
-      lookup = access[:name] ? table[:native_primary_metadata][:height] + JedNative::CostSchedule::INDEX_FETCH : 0
-      { 0 => 0, 1 => pages.first + lookup, 71 => pages.sum + lookup * 71 }.each do |count, expected|
-        engine.instance_variable_set(:@cost, 0)
-        input = engine.send(:execute_interval_access, table, predicate, access)
-        assert(engine.cost.zero?, 'unstarted interval was charged')
-        rows = input.take(count)
-        assert(rows.length == count && engine.cost == expected,
-          "#{kind} consumed #{count} rows at cost #{engine.cost}, expected #{expected}")
+    pages = session.engine.primary_page_count(session.engine.tables.fetch('t'))
+    rows = 0
+    trace = TracePoint.new(:call) { |event| rows += 1 if event.defined_class == JedNative::PagedRow && event.method_id == :initialize }
+    trace.enable do
+      (1..pages).each do |ceiling|
+        session.max_cost, rows = ceiling, 0
+        begin
+          session.execute('SELECT id + 1 FROM t')
+          raise 'expected page-block ceiling failure'
+        rescue JedNative::Error => error
+          assert(error.sqlstate == '54P01' && session.engine.cost == ceiling && rows <= 1, 'page block was not paid before its rows')
+        end
       end
     end
   ensure
@@ -210,8 +151,7 @@ module NativeScanCostTests
       with_database(mode) do |database|
         ordered_page_blocks(database)
         payload_blocks(database)
-        structural_guard_before_row_access(database)
-        interval_blocks(database)
+        pages_before_rows(database)
         correlated_budget_prefixes(database)
       end
     end

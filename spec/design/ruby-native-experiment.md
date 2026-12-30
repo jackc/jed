@@ -193,10 +193,15 @@ The planner behind EXPLAIN is now one component, `QueryPlanner`, that follows
 once and returns its selected plan as immutable data: accesses, join steps, order,
 aggregation, subqueries and mutation targets, each with its estimate. EXPLAIN
 renders that plan. A host session can capture it and prepare a SELECT with a
-[plan request](plan-replay.md). Reads, writes and EXPLAIN ANALYZE run the selected
-plan. The exceptions still select their own paths with the older code described
-above: queries that read a host set-returning function, and simple cached SELECTs
-over a table without indexes.
+[plan request](plan-replay.md). Every read, write and EXPLAIN ANALYZE runs the
+selected plan. A session keeps the plans of its last 64 statements, at most eight
+for each, under the custom-plan rule of [estimator.md §6.1](estimator.md); a plan is
+dropped when the tables it read change. The first run of a plan evaluates its
+expressions, and later runs use the methods compiled for them. The older executors,
+their estimators and the retained join planning described above are removed, so the
+follow-up reports about them are history. Two host cursors resolve a statement on
+their own: a point read by integer key, where no other access can win, and a SELECT
+without FROM.
 
 The historical [`PIPELINE_FOLLOWUP.md`](../../impl/ruby-native/PIPELINE_FOLLOWUP.md)
 records a multi-page LIMIT cost defect and 71 lazy-audit failures already present

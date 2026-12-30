@@ -6,11 +6,6 @@ module JedNative
   module CTEs
     CTEBinding = Struct.new(:columns, :rows, :query, :ctes, :outer, :side_effect, :native_body_pushable, :table, keyword_init: true)
 
-    def cte_body_pushable?(name)
-      binding = @ctes[name]
-      binding.is_a?(CTEBinding) && binding.native_body_pushable == true
-    end
-
     def dispatch(statement)
       owns_structure = !@cte_structure_active
       if owns_structure
@@ -29,14 +24,6 @@ module JedNative
         @cte_read_tables = @cte_working_tables = nil
       end
       @cte_structure_active = false if owns_structure
-    end
-
-    def select(statement)
-      previous_tables = @tables
-      @tables = @cte_read_tables if @cte_read_tables
-      super
-    ensure
-      @tables = previous_tables if @cte_read_tables
     end
 
     def table(name)
@@ -88,79 +75,6 @@ module JedNative
       all_names = names + added.map { |column| column[:name] }
       raise Error.new('42601', 'SEARCH/CYCLE output column already exists', position: SourcePosition.of(cte[:search] || cte[:cycle])) unless all_names.uniq.length == all_names.length
       added
-    end
-
-    def materialize_ctes(statement)
-      items = statement[:with] || statement[:ctes] || []
-      names = items.map { |item| item[:name] }
-      raise Error.new('42712', 'duplicate CTE name') unless names.uniq.length == names.length
-      items = recursive_cte_order(items) if statement[:recursive]
-      primary = statement.reject { |key, _| %i[with ctes].include?(key) }
-      items.each_with_index do |cte, ordinal|
-        body = cte[:query]
-        if statement[:recursive] && cte_reference_count(body, cte[:name]).positive?
-          materialize_recursive_cte(cte)
-          next
-        end
-        references = cte_reference_count(primary, cte[:name])
-        items.drop(ordinal + 1).each do |later|
-          references += cte_reference_count(later[:query], cte[:name])
-        end
-        modifying = %i[insert update delete merge].include?(body[:kind])
-        if modifying && !body[:returning] && references.positive?
-          raise Error.new('0A000', 'data-modifying CTE has no RETURNING clause')
-        end
-        metadata = query_metadata(body, @outer.flat_map(&:first))
-        columns = metadata[:columns]
-        if cte[:columns] && cte[:columns].length > columns.length
-          raise Error.new('42P10', 'too many CTE column names')
-        end
-        columns = columns.each_with_index.map { |column, index| column.merge(name: cte[:columns]&.[](index) || column[:name]) }
-        declaration = @ctes.dup
-        materialized = modifying || references.positive? && (cte[:materialized] == true || cte[:materialized].nil? && references > 1)
-        if materialized
-          definition_start = @cost
-          if modifying
-            result = nested_execution { dispatch(body) }
-            relation = Relation.new(columns: columns, rows: result.rows)
-          else
-            relation = nested_execution { select(body) }
-          end
-          guard_statement_total
-          @ctes[cte[:name]] = CTEBinding.new(columns: columns, rows: relation.rows, side_effect: modifying && !body[:returning])
-          explain_cte_definition(cte[:name], definition_start) if respond_to?(:explain_cte_definition)
-        else
-          @ctes[cte[:name]] = CTEBinding.new(columns: columns, query: body, ctes: declaration, outer: @outer.dup,
-                                           native_body_pushable: references == 1 && !metadata[:correlated])
-        end
-      end
-    end
-
-    def source_relation(source)
-      binding = source[:kind] == :table && !source[:database] && @ctes[source[:name]]
-      return super unless binding.is_a?(CTEBinding)
-      raise Error.new('0A000', 'data-modifying CTE has no RETURNING clause') if binding.side_effect
-      body = respond_to?(:explain_cte_source_query) ? explain_cte_source_query(source, binding) : source[:native_body_query] || binding.query
-      if binding.query
-        previous_ctes, previous_outer = @ctes, @outer
-        begin
-          @ctes, @outer = binding.ctes.dup, binding.outer.dup
-          relation = nested_execution { select(body) }
-        ensure
-          @ctes, @outer = previous_ctes, previous_outer
-        end
-      else
-        relation = binding
-        charge_each(relation.rows.length, CostSchedule::CTE_SCAN_ROW)
-      end
-      aliases = source[:columns] || source[:column_aliases]
-      raise Error.new('42P10', 'too many relation column names') if aliases && aliases.length > binding.columns.length
-      columns = binding.columns.each_with_index.map do |column, index|
-        column.merge(table: source[:alias] || source[:name], name: aliases&.[](index) || column[:name], source_ordinal: index)
-      end
-      result = Relation.new(columns: columns, rows: relation.rows)
-      query_memory_transfer(relation, result) if @query_memory && binding.query
-      result
     end
 
     def insert(statement)
@@ -400,24 +314,6 @@ module JedNative
       anchor_expressions, step_expressions, cycle_filter = cte_generated_expressions(cte, columns, added)
       { columns: columns, added: added, scope: recursive_scope, literals: literal_columns,
         anchor: anchor_expressions, step: step_expressions, filter: cycle_filter }
-    end
-
-    def materialize_recursive_cte(cte)
-      body = cte[:query]
-      relation = nested_execution { select(body[:left]) }
-      guard_statement_total
-      resolved = resolve_recursive_cte(cte, relation.columns)
-      recursive_query = body[:right]
-      unless resolved[:added].empty?
-        sources = (recursive_query[:from] || []) + (recursive_query[:joins] || []).map { |join| join[:relation] }
-        source = sources.find { |item| item[:kind] == :table && item[:name] == cte[:name] }
-        extras = resolved[:added].map { |column| { expr: { kind: :column, table: source[:alias] || source[:name], name: column[:name] } } }
-        recursive_query = recursive_query.merge(columns: recursive_query[:columns] + extras)
-      end
-      @ctes[cte[:name]] = grow_recursive_table(body[:all], resolved, relation) do |working|
-        @ctes[cte[:name]] = working
-        nested_execution { select(recursive_query) }
-      end
     end
 
     # The rows of a recursive CTE from those of its anchor. The block runs the

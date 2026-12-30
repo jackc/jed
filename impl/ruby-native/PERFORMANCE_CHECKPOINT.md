@@ -348,7 +348,7 @@ state. It must retain exact values, costs and error timing across schema,
 statistics and host-context changes. Three further compiler candidates remain:
 
 1. **Scalar expressions and typed comparisons inside file blocking operators.**
-   [spill_select.rb](lib/jed_native/spill_select.rb) still interprets WHERE,
+   `spill_select.rb` still interprets WHERE,
    computed grouping keys, rewritten HAVING, projections and ordering keys.
    Reuse scalar kernels at those existing call sites while keeping spool
    iteration, memory reservations, fold/replay order and cleanup intact.

@@ -16,7 +16,7 @@ module NativePreparedPointTests
     counts = Hash.new(0)
     trace = TracePoint.new(:call) do |event|
       counts[:point] += 1 if event.defined_class == JedNative::PagedRows && event.method_id == :point_slot
-      counts[:plan] += 1 if event.defined_class == JedNative::AccessPlanning && event.method_id == :scan_access_plan
+      counts[:plan] += 1 if event.defined_class == JedNative::QueryPlanner && event.method_id == :plan
     end
     value = nil
     trace.enable { value = yield }

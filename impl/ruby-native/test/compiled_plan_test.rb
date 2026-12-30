@@ -2,6 +2,7 @@
 
 require 'tmpdir'
 require_relative '../lib/jed_native'
+require_relative 'cached_plans'
 
 # Generated code is an internal execution choice. Exercise its reuse through
 # host APIs, where bindings, snapshots, permissions and cursor accounts change.
@@ -58,13 +59,7 @@ module NativeCompiledPlanTests
     result.close if result.is_a?(JedNative::Rows)
   end
 
-  def states(session)
-    %i[@native_select_plans @native_read_plans].flat_map do |name|
-      (session.engine.instance_variable_get(name) || {}).values.filter_map do |plan|
-        plan.instance_variable_get(:@native_compiled_state)
-      end
-    end
-  end
+  def states(session) = NativeCachedPlans.states(session)
 
   def kernels(session)
     states(session).flat_map { |state| state.kernels.to_a.compact }
@@ -245,13 +240,13 @@ module NativeCompiledPlanTests
       sql = 'SELECT CASE WHEN flag THEN v + $1 ELSE v - 1 END FROM compiled_t WHERE id BETWEEN 1 AND $2 ORDER BY id'
       statement = current.prepare(sql)
       3.times { current.query_prepared(statement, 2, 4).rows }
-      cache = current.engine.instance_variable_get(:@native_read_plans)
-      plan = cache.values.last
+      plan = NativeCachedPlans.plans(current).last
       kernels = plan&.instance_variable_get(:@native_compiled_state)&.kernels
       assert(kernels && (kernels.projection || kernels.pipeline),
         'reused table CASE did not retain compiled expressions')
       assert(current.query_prepared(statement, 10, 3).rows == [[13], [nil], [-8]], 'conditional plan retained old bindings')
-      assert(cache.values.last.equal?(plan), 'safe CASE/BETWEEN rebuilt the same read plan')
+      assert(current.query_prepared(statement, 2, 4).rows == [[5], [nil], [-8], [2]] && NativeCachedPlans.plans(current).any? { |kept| kept.equal?(plan) },
+        'another binding displaced a plan that still applies')
 
       # Context checks still happen before scanning, even for an unselected arm.
       current.execute('CREATE TABLE narrow_case(id i16 PRIMARY KEY, v i16)')
@@ -261,14 +256,12 @@ module NativeCompiledPlanTests
       error('22003') { current.query_prepared(narrow, 32_768).rows }
       assert(current.query_prepared(narrow, nil).rows == [[7]], 'failed contextual binding poisoned compiled CASE')
 
-      ["SELECT id + 1, CASE WHEN TRUE THEN v ELSE lastval() END FROM compiled_t ORDER BY id",
-       'SELECT id + 1, CASE WHEN TRUE THEN v ELSE (SELECT 7::i64) END FROM compiled_t ORDER BY id'].each do |unsafe|
-        prepared = current.prepare(unsafe)
-        before = (current.engine.instance_variable_get(:@native_read_plans) || {}).values.map(&:object_id)
-        3.times { current.query_prepared(prepared).rows }
-        after = (current.engine.instance_variable_get(:@native_read_plans) || {}).values.map(&:object_id)
-        assert(after == before, 'dead stateful or subquery branch became a reusable read plan')
-      end
+      # A subquery and a sequence are read again by every run of a kept plan.
+      current.execute('CREATE SEQUENCE compiled_s')
+      stateful = current.prepare("SELECT CASE WHEN flag THEN nextval('compiled_s') ELSE (SELECT max(v) FROM narrow_case) END FROM compiled_t WHERE id IN (1, 3) ORDER BY id")
+      assert((1..3).map { current.execute_prepared(stateful).rows } == [[[1], [7]], [[2], [7]], [[3], [7]]], 'kept plan retained a stateful value')
+      current.execute('UPDATE narrow_case SET v = 8')
+      assert(current.execute_prepared(stateful).rows == [[4], [8]], 'kept plan retained a subquery result')
       current.close
     end
   end

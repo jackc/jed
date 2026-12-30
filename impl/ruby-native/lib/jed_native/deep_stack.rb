@@ -10,17 +10,6 @@ module JedNative
     # materializing source boundary: the root SELECT must yield directly to
     # its cursor's Fiber, and is deliberately not moved onto another stack.
     SOURCE_STACK_SLICE = 4
-    def source_relation(source)
-      depth = @native_source_depth || 0
-      if depth >= SOURCE_STACK_SLICE
-        @native_source_depth = 0
-        return HostRegistry.on_new_stack { source_relation(source) }
-      end
-      @native_source_depth = depth + 1
-      super
-    ensure
-      @native_source_depth = depth
-    end
 
     def compile(node, columns)
       depth = @native_compile_depth || 0
@@ -53,20 +42,6 @@ module JedNative
       @native_constant_depth = depth
     end
 
-    def estimate_predicate(rows, expression)
-      depth = @native_predicate_estimate_depth || 0
-      if depth >= STACK_SLICE
-        @native_predicate_estimate_depth = 0
-        return HostRegistry.on_new_stack { estimate_predicate(rows, expression) }
-      end
-      # A flat IN list becomes a long OR tree without deep SQL nesting.
-      # Keep all estimator layers and their table/parameter context in order.
-      @native_predicate_estimate_depth = depth + 1
-      super
-    ensure
-      @native_predicate_estimate_depth = depth
-    end
-
     def expression_work(expression)
       depth = @native_expression_work_depth || 0
       if depth >= STACK_SLICE
@@ -89,18 +64,6 @@ module JedNative
       super
     ensure
       @native_pushdown_depth = depth
-    end
-
-    def symbolic_interval_shape(expression, names)
-      depth = @native_interval_shape_depth || 0
-      if depth >= STACK_SLICE
-        @native_interval_shape_depth = 0
-        return HostRegistry.on_new_stack { symbolic_interval_shape(expression, names) }
-      end
-      @native_interval_shape_depth = depth + 1
-      super
-    ensure
-      @native_interval_shape_depth = depth
     end
 
     def reduce_intervals(expression, key, encoder)

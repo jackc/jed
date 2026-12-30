@@ -13,35 +13,6 @@ module NativeCompiledRelationTests
              { name: 'flag', type: 'boolean' }].freeze
   VALUES = [[1, 3, true], [2, nil, nil], [3, -7, false], [4, 0, true]].freeze
 
-  class << self
-    attr_accessor :source_failure, :nonarray_source, :nonarray_groups
-  end
-
-  class EnumerableRows
-    include Enumerable
-    def initialize(rows) = (@rows = rows)
-    def each(&block) = block ? @rows.each(&block) : enum_for(:each)
-    def length = @rows.length
-  end
-
-  module SourceFault
-    def source_relation(source)
-      result = super
-      if NativeCompiledRelationTests.source_failure && source[:name] == 'relation_t'
-        raise JedNative::Error.new('XX001', 'source materialization failed')
-      end
-      result.rows = EnumerableRows.new(result.rows) if NativeCompiledRelationTests.nonarray_source && source[:name] == 'relation_t'
-      result
-    end
-    def build_aggregate_contexts(statement, relation, group_nodes)
-      if NativeCompiledRelationTests.nonarray_groups
-        relation = JedNative::Relation.new(columns: relation.columns, rows: EnumerableRows.new(relation.rows))
-      end
-      super(statement, relation, group_nodes)
-    end
-  end
-  JedNative::Engine.prepend(SourceFault)
-
   def assert(value, message) = (raise(message) unless value)
 
   def engine(params = [], types = [])
@@ -369,27 +340,12 @@ module NativeCompiledRelationTests
         end
       end
     end
-    [true, false].each do |disabled|
-      current = session(database, disabled: disabled)
-      sql = 'SELECT sum(v) FROM relation_t WHERE 10 / v > 0'
-      statement = current.prepare(sql)
-      3.times { outcome(current, statement, sql, [], :query_prepared) }
-      calls = dispatched { outcome(current, statement, sql, [], :query_prepared) }
-      assert(disabled || !calls.empty?, 'source-fault probe did not warm a relation kernel')
-      self.source_failure = true
-      failure = outcome(current, statement, sql, [], :query_prepared)
-      assert(failure[0] == :error && failure[2] == 'XX001', 'predicate ran before source materialization completed')
-      self.source_failure = false
-      current.close
-    end
-  ensure
-    self.source_failure = false
   end
 
   def plan_reuse(database)
     %i[execute query execute_prepared query_prepared].each do |api|
       current = session(database)
-      sql = 'SELECT id % $1, sum(v) FROM relation_t WHERE v + 1 > $2 GROUP BY id % $1 ORDER BY 1'
+      sql = 'SELECT a.id % $1, sum(a.v) FROM relation_t a JOIN relation_t b ON a.id = b.id WHERE a.v + b.v > $2 GROUP BY a.id % $1 ORDER BY 1'
       statement = current.prepare(sql)
       assert(dispatched { outcome(current, statement, sql, [3, -8], api) }.empty?, 'first relation resolution compiled eagerly')
       kernels = dispatched { outcome(current, statement, sql, [3, -8], api) }.uniq
@@ -460,7 +416,7 @@ module NativeCompiledRelationTests
       current = session(database)
       first = nil
       80.times do |index|
-        statement = current.prepare("SELECT sum(v) FROM relation_t WHERE v + #{index} > 0")
+        statement = current.prepare("SELECT count(*) FROM relation_t GROUP BY v + #{index}")
         2.times { current.execute_prepared(statement) }
         kernel = dispatched { current.execute_prepared(statement) }.first
         assert(kernel, 'relation LRU did not admit repeated source')
@@ -494,24 +450,9 @@ module NativeCompiledRelationTests
       JedNative.create(File.join(directory, 'relation.jed'), locking: :exclusive, work_mem: 128) do |database|
         setup(database)
         sql = 'SELECT id % 2, count(*) FROM relation_t WHERE v + 1 > -9 GROUP BY id % 2 ORDER BY 1'
-        assert(dispatched { compare(database, sql) }.empty?, 'file query entered memory relation compiler')
+        assert(dispatched { compare(database, sql) }.empty?, 'rows that may spill entered the indexed relation loop')
       end
     end
-  end
-
-  def nonarray_fallback
-    JedNative.memory do |database|
-      setup(database)
-      self.nonarray_source = true
-      sql = 'SELECT sum(v) FROM relation_t WHERE v + 1 > -9'
-      assert(dispatched { compare(database, sql) }.empty?, 'non-Array source entered indexed relation filter')
-      self.nonarray_source = false
-      self.nonarray_groups = true
-      sql = 'SELECT id % 2, count(*) FROM relation_t GROUP BY id % 2 ORDER BY 1'
-      assert(dispatched { compare(database, sql) }.empty?, 'non-Array group input entered indexed key loop')
-    end
-  ensure
-    self.nonarray_source = self.nonarray_groups = false
   end
 
   def run
@@ -526,7 +467,6 @@ module NativeCompiledRelationTests
     host_fallback
     cache_and_lifetime
     file_fallback
-    nonarray_fallback
     puts 'ruby-native compiled relation: row/key order, exact guards, ownership release, warmed APIs, cache bounds and cursor captures passed'
   end
 end

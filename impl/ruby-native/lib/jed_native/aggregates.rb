@@ -20,20 +20,6 @@ module JedNative
                                jsonb_object_agg jsonb_object_agg_strict jsonb_object_agg_unique jsonb_object_agg_unique_strict]).freeze
     NUMERIC = %w[i16 i32 i64 decimal f32 f64 unknown null].freeze
 
-    def select(statement)
-      old_states = @aggregate_group_states
-      old_cache = @aggregate_cached_results
-      @aggregate_group_states = {}
-      @aggregate_cached_results = {}
-      [statement[:where], *(statement[:joins] || []).map { |join| join[:on] }].each do |value|
-        raise Error.new('42803', 'aggregate functions are not allowed in this clause') if local_aggregate?(value)
-      end
-      super
-    ensure
-      @aggregate_group_states = old_states
-      @aggregate_cached_results = old_cache
-    end
-
     def evaluate(expression, row, group = nil)
       state = group && @aggregate_group_states && @aggregate_group_states[group.object_id]
       if expression.kind == :grouping
@@ -90,31 +76,6 @@ module JedNative
         end
       end
       nodes
-    end
-
-    # The grouping keys a plain GROUP BY works over: a key its primary key implies is kept only
-    # when an output reads it, and all of them when an output computes (aggregates.md §16).
-    def physical_group_nodes(statement, nodes, columns)
-      return nodes unless nodes.any? { |node| node[:implied] } && nodes.all? { |node| node[:kind] == :column }
-      return nodes if statement[:having] || statement[:distinct_on] || grouping_call?([statement[:columns], statement[:order_by]])
-
-      projections = expand_stars(statement[:columns], columns)
-      names = projections.map { |item| { name: item[:alias] || expression_name(item[:expr]) } }
-      sorted = (statement[:order_by] || []).map { |order| order[:expr] }.reject { |node| order_names_output?(node, names) }
-      outputs = projections.map { |item| item[:expr] } + sorted
-      read = []
-      outputs.each do |node|
-        next if plain_aggregate_call?(node)
-        return nodes unless node[:kind] == :column && (slot = compile(node, columns)).kind == :column
-
-        read << slot.value
-      end
-      nodes.reject { |node| node[:implied] && !read.include?(node[:native_ordinal]) }
-    end
-
-    def plain_aggregate_call?(node)
-      node[:kind] == :call && !node[:over] && !node[:within_group] && node[:name] != 'mode' &&
-        Functions.aggregate_call?(node) && !host_aggregate_name?(node[:name])
     end
 
     # Whether two references name one column, however either is written.
@@ -216,127 +177,7 @@ module JedNative
     AggregatePlan = Struct.new(:sets, :keys, :compiled, :signatures, :key_slots, :having, :aggregates, :contexts, :rows_owner,
                                :synthetic_rows, :columnar)
 
-    def aggregate_plan(statement, columns, group_nodes)
-      sets = expand_grouping_sets(group_nodes)
-      keys = sets.flatten(1).uniq
-      compiled = keys.map { |key| fold_constants(compile(key, columns)) }
-      aggregates = projection_aggregates([statement[:columns], statement[:having], statement[:order_by]]).map { |node| compile(node, columns) }
-      # An ORDER BY ordinal or alias resolves its select expression afresh. Its
-      # aggregate occurrences have independent accumulator slots, as explicit
-      # aggregate sort expressions do.
-      (statement[:order_by] || []).each do |order|
-        key = order[:expr]
-        projection = if key[:kind] == :literal && key[:value].is_a?(Integer)
-          statement[:columns][key[:value] - 1]
-        elsif key[:kind] == :column && !key[:table]
-          statement[:columns].find { |item| (item[:alias] || expression_name(item[:expr])) == key[:name] }
-        end
-        next unless projection
-        projection_aggregates(projection[:expr]).each { |node| aggregates << compile(node.dup, columns) }
-      end
-      plan = AggregatePlan.new(sets, keys, compiled, compiled.map { |expression| aggregate_expression_key(expression) },
-                               keys.each_with_index.to_h, compile_filter(statement[:having], columns), aggregates, [])
-      if @query_memory
-        plan.rows_owner = query_memory_owner
-        plan.synthetic_rows = []
-        plan.columnar = @query_memory_contexts.last[:vector_group]
-      end
-      plan
-    end
-
-    def build_aggregate_contexts(statement, relation, group_nodes)
-      plan = aggregate_plan(statement, relation.columns, group_nodes)
-      unless plan.keys.empty?
-        key_kernel = native_compiled_relation_keys(plan.compiled) if relation.rows.is_a?(Array)
-        key_values = if key_kernel
-          key_kernel.call(self, relation.rows, @params)
-        else
-          relation.rows.map { |row| plan.compiled.map { |expression| evaluate(expression, row) } }
-        end
-      end
-      owners = []
-      # A computed key is appended to its buffered row (memory.md §5.1).
-      computed = plan.compiled.each_index.reject { |slot| plan.compiled[slot].kind == :column }
-      if @query_memory && !computed.empty? && !@query_memory_contexts.last[:vector_group]
-        appended = query_memory_owner
-        types = computed.map { |slot| plan.compiled[slot].type }
-        key_values.each { |values| query_memory_add(appended, query_memory_key_bytes(values.values_at(*computed), types)) }
-      end
-      plan.sets.each do |set|
-        slots = set.map { |key| plan.key_slots.fetch(key) }
-        # Grouping-set membership is fixed for this query. Read a resolved slot
-        # instead of hashing an AST for every key of every input row.
-        keys = slots.empty? ? EMPTY_GROUP_KEYS : ->(_, index) { values = key_values[index]; slots.map { |slot| values[slot] } }
-        set_owners = {} if @query_memory
-        groups, runs = fold_groups(relation.rows, keys, plan.aggregates, whole: set.empty?, owners: set_owners)
-        finish_groups(plan, set, groups, runs, set_owners, relation.columns.length)
-        owners << set_owners if set_owners
-      end
-      finish_aggregate_memory(plan, owners)
-      query_memory_release(relation) if @query_memory
-      query_memory_release(appended) if appended
-      surviving_groups(plan)
-    end
     EMPTY_GROUP_KEYS = ->(_, _) { [] }
-
-    # Reduces every group of one grouping set, in creation order, to
-    # [representative row, group rows].
-    def finish_groups(plan, set, groups, runs, owners, width)
-      positions = plan.keys.map { |key| set.index(key) }
-      groups.each do |values, group|
-        row = (group.first || Array.new(width)).dup
-        state = { keys: {}, active: [] }
-        plan.compiled.each_with_index do |expression, key_index|
-          signature = plan.signatures[key_index]
-          index = positions[key_index]
-          state[:keys][signature] = index ? values[index] : nil
-          state[:active] << signature if index
-          row[expression.value] = nil if !index && expression.kind == :column
-        end
-        @aggregate_group_states[group.object_id] = state
-        results = with_fold_owner(owners && owners[values]) do
-          runs ? finish_runs(plan.aggregates, runs.fetch(values), group) : plan.aggregates.map { |expression| aggregate(expression, group) }
-        end
-        if owners
-          synthetic = plan.signatures.map { |signature| state[:keys][signature] } + results
-          plan.synthetic_rows << synthetic
-          unless plan.columnar
-            query_memory_release(owners[values])
-            query_memory_add_row(plan.rows_owner, synthetic)
-          end
-        end
-        plan.contexts << [row, group]
-      end
-    end
-
-    # HAVING reads the finished groups, once all of them are admitted.
-    def surviving_groups(plan)
-      return plan.contexts unless plan.having
-      kept = plan.contexts.each_with_index.select do |(row, group), index|
-        guard
-        accepted = evaluate(plan.having, row, group) == true
-        query_memory_release(plan.rows_owner, query_memory_row_bytes(plan.synthetic_rows[index])) if !accepted && @query_memory
-        accepted
-      end
-      kept.map(&:first)
-    end
-
-    def finish_runs(aggregates, runs, group)
-      aggregates.each_with_index.map do |expression, index|
-        value = runs[index].finish.call
-        cache_id = expression.extra[:aggregate_cache_id]
-        @aggregate_cached_results[[cache_id, group.object_id]] = value if cache_id
-        value
-      end
-    end
-
-    # The columnar lane returns its entries after the last group is finished and
-    # only then admits the finished rows (memory.md §5.4).
-    def finish_aggregate_memory(plan, owners)
-      return unless plan.columnar
-      owners.each { |set_owners| set_owners.each_value { |owner| query_memory_release(owner) } }
-      plan.synthetic_rows.each { |row| query_memory_add_row(plan.rows_owner, row) }
-    end
 
     def expand_grouping_sets(nodes)
       result = [[]]
@@ -374,20 +215,6 @@ module JedNative
       return value.any? { |child| grouping_call?(child) } if value.is_a?(Array)
       return false unless value.is_a?(Hash) && !%i[subquery exists array_query].include?(value[:kind])
       value[:kind] == :call && value[:name] == 'grouping' || value.each_value.any? { |child| grouping_call?(child) }
-    end
-
-    def projection_aggregates(value, result = [])
-      if value.is_a?(Array)
-        value.each { |child| projection_aggregates(child, result) }
-      elsif value.is_a?(Hash)
-        return result if %i[subquery exists array_query].include?(value[:kind])
-        if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]
-          result << value
-        else
-          value.each { |key, child| projection_aggregates(child, result) unless %i[with query].include?(key) }
-        end
-      end
-      result
     end
 
     def compile(node, columns)

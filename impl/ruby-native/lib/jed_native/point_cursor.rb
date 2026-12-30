@@ -5,7 +5,8 @@ module JedNative
   # point operator, not a copy of every executor subsystem. The general Rows
   # cursor still owns expressions, transactions, and resource-limited reads.
   module PointCursorPlanning
-    PointCursorPlan = Struct.new(:table, :binding, :read, :names, :types, :ordinals,
+    PointRead = Struct.new(:expression, :index, :minimum, :maximum, :pages, keyword_init: true)
+    PointCursorPlan = Struct.new(:table, :binding, :point, :scan_columns, :names, :types, :ordinals,
       :labels, :schema_types, :environment, :timezone, :collation, keyword_init: true)
 
     def point_cursor_plan(statement)
@@ -21,7 +22,7 @@ module JedNative
       cached = @native_point_cursor_plans[statement]
       if cached && cached.table.equal?(stored) && cached.schema_types.equal?(@types) &&
          cached.environment.equal?(@environment) && cached.timezone == timezone && cached.collation == default_collation
-        return cached if cached.read
+        return cached if cached.point
         return nil
       end
 
@@ -35,28 +36,31 @@ module JedNative
         previous_params, previous_types = @params, @native_binding_types
         begin
           @params, @native_binding_types = Array.new(binding.count), binding.types
-          read = resolved_read_plan(ast, stored)
+          source = ast[:from].first
+          scope = table_columns(stored, source[:alias] || source[:name])
+          expressions = expand_stars(ast[:columns], scope).map { |item| compile(item[:expr], scope) }
+          point = point_read(stored, compile_filter(ast[:where], scope))
         ensure
           @params, @native_binding_types = previous_params, previous_types
         end
-        if read.point && binding.types.all? { |type| Types::INTEGER_BITS.key?(type) } &&
-           read.expressions.all? { |expression| expression.kind == :column }
-          plan.binding, plan.read = binding, read
+        if point && binding.types.all? { |type| Types::INTEGER_BITS.key?(type) } &&
+           expressions.all? { |expression| expression.kind == :column }
+          plan.binding, plan.point, plan.scan_columns = binding, point, scan_column_inventory(ast)
           plan.names = metadata.map { |column| column[:name].dup.freeze }.freeze
           plan.types = metadata.map { |column| column[:type].dup.freeze }.freeze
-          plan.ordinals = read.expressions.map(&:value).freeze
-          plan.labels = read.expressions.map { |expression| expression.instance_variable_get(:@native_collation) }.freeze
+          plan.ordinals = expressions.map(&:value).freeze
+          plan.labels = expressions.map { |expression| expression.instance_variable_get(:@native_collation) }.freeze
         end
       end
       @native_point_cursor_plans.shift if @native_point_cursor_plans.length >= 64
       @native_point_cursor_plans[statement] = plan
-      plan if plan.read
+      plan if plan.point
     end
 
     private
 
     def point_cursor_syntax?(statement)
-      return false unless statement[:from].length == 1 && streaming_select_syntax?(statement)
+      return false unless statement[:from].length == 1 && single_table_syntax?(statement)
       return false if statement[:into] || statement[:distinct] || statement[:distinct_on] || statement[:limit] || statement[:offset] ||
                       !(statement[:order_by] || []).empty?
       return false unless statement[:columns].all? { |item| %i[column star].include?(item[:expr][:kind]) }
@@ -66,6 +70,32 @@ module JedNative
       left, right = right, left if right[:kind] == :column
       return false unless left[:kind] == :column
       right[:kind] == :param || right[:kind] == :literal && (right[:value].nil? || right[:value].is_a?(Integer))
+    end
+
+    def single_table_syntax?(statement)
+      return false if statement[:with] || statement[:having] || (statement[:windows] || {}).any?
+      return false unless (statement[:joins] || []).empty? && (statement[:group_by] || []).empty?
+      source = statement[:from].first
+      source[:kind] == :table && !source[:columns] && !source[:column_aliases]
+    end
+
+    # A single exact integer key has only a full scan and equivalent primary
+    # bounds when no index can answer it. The primary bound always wins that
+    # comparison, independent of the binding or statistics. Everything else
+    # uses the cost planner.
+    def point_read(stored, predicate)
+      return unless stored[:native_primary_index] && stored[:collation_skew].to_a.empty?
+      return unless predicate&.kind == :binary && predicate.value == '='
+      left, right = predicate.args
+      left, right = right, left if right.kind == :column
+      return unless left.kind == :column && left.value == stored[:native_primary_ordinal]
+      return unless %i[literal param].include?(right.kind) && Types::INTEGER_BITS.key?(right.type) && !right.extra&.dig(:subquery_origin)
+      return unless (stored[:native_secondary_metadata] || {}).each_value.none? { |index| index[:predicate] || same_key_expression?(index[:expressions].first, left) }
+      return unless auxiliary_scan_bounds(stored, predicate).empty?
+      bits = Types::INTEGER_BITS.fetch(stored[:columns][stored[:native_primary_ordinal]][:type])
+      PointRead.new(expression: right, index: stored[:native_primary_index],
+        minimum: -(1 << (bits - 1)), maximum: (1 << (bits - 1)) - 1,
+        pages: stored[:rows].empty? ? 0 : (stored.dig(:native_primary_metadata, :height) || 1) + primary_point_fetch(stored, point: true))
     end
   end
   Engine.prepend(PointCursorPlanning)
@@ -81,7 +111,7 @@ module JedNative
       binding = plan.binding
       bound = binding.admit(params)
       engine.send(:authorize_node, statement.ast, {}, true, []) unless engine.unrestricted_capabilities?
-      expression = plan.read.point.expression
+      expression = plan.point.expression
       key = expression.kind == :param ? bound[expression.value] : expression.value
       new(session, plan, key)
     end
@@ -129,14 +159,14 @@ module JedNative
         storage.send(:ensure_open)
         raise Error.new('08006', 'transaction belongs to an earlier page-service role') unless storage.service_generation == generation
       end
-      point = @plan.read.point
+      point = @plan.point
       return finish if @key.nil? || !@key.between?(point.minimum, point.maximum)
       debit(point.pages) unless point.pages.zero?
       row = point.index[@key]
       return finish unless row
       stored = @plan.table
       if stored[:native_primary_metadata]
-        selected = @plan.read.scan_columns[stored[:name]]
+        selected = @plan.scan_columns[stored[:name]]
         units = if row.is_a?(PagedRow) && stored[:rows].is_a?(PagedRows)
                   row.storage_leaf.units(row.storage_slot, selected)
                 else

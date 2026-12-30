@@ -97,8 +97,8 @@ module JedNative
           native_secondary_metadata: secondary, native_secondary_indexes: entries, native_secondary_codec: codec,
           native_auxiliary_indexes: auxiliary, native_auxiliary_codec: codec)
       end
-      @native_select_plans&.delete_if { |_, plan| plan.source && !@tables[plan.source[:name]].equal?(plan.table) }
-      @native_read_plans&.delete_if { |_, plan| !@tables[plan.table[:name]].equal?(plan.table) }
+      # A plan of an older version of the tables would keep its pages alive.
+      @native_execution_plans&.delete_if { |_, cached| !same_objects?(cached.tables, @tables) }
     rescue StandardError
       @tables = resident.merge(paged) if defined?(resident) && resident
       raise
@@ -107,12 +107,6 @@ module JedNative
     def primary_scan_units(table, row_ordinals = nil, columns = nil)
       return super unless table[:rows].is_a?(PagedRows)
       table[:rows].scan_units(row_ordinals, columns)
-    end
-
-    def paged_scan_ordinals(table, index_name = nil, lower: nil, upper: nil)
-      PagedScanOrdinals.new do |reverse|
-        storage_scan_entries(table, index_name, lower: lower, upper: upper, reverse: reverse)
-      end
     end
 
     def storage_scan_entries(table, index_name = nil, lower: nil, upper: nil, reverse: false)
@@ -145,27 +139,6 @@ module JedNative
         end
         walk.call(metadata[:tree])
       end
-    end
-
-    def storage_stream_rows(table, lower: nil, upper: nil, reverse: false)
-      # Cost counts every structural page and touched payload in the bound,
-      # even when LIMIT stops before reaching its last leaf. The page block is
-      # paid before pulling rows; physical row/value reads remain lazy.
-      debit(primary_page_count(table, lower, upper) + primary_point_fetch(table, lower, upper))
-      ordinals = paged_scan_ordinals(table, lower: lower, upper: upper) if lower || upper
-      charge_scan_payload(table, ordinals)
-      Enumerator.new do |output|
-        storage_scan_entries(table, lower: lower, upper: upper, reverse: reverse).each do |_, ordinal|
-          # A suspended cursor shares its session's lifetime budget. Recheck
-          # it before resolving a row when another query spent that budget.
-          guard
-          output << storage_row(table, ordinal)
-        end
-      end
-    end
-
-    def storage_tree_page_count(table, index_name = nil, lower: nil, upper: nil)
-      index_name ? secondary_page_count(table, index_name, lower, upper) : primary_page_count(table, lower, upper)
     end
 
     def dispatch(statement)

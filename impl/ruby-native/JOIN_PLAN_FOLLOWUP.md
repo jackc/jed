@@ -12,7 +12,7 @@ task, SQL behavior or public API changes in this slice.
 
 The checkpoint's indexed join returned at most one row but resolved expressions
 repeatedly during pushdown, physical planning and execution. The new
-[`prepared_joins.rb`](lib/jed_native/prepared_joins.rb) retains complete resolved
+`prepared_joins.rb` retains complete resolved
 expression roots and table-column scopes alongside a prepared statement. Repeated
 ordinary SQL within a persistent session benefits through the existing
 parsed-statement cache too. Database convenience calls create fresh sessions and
@@ -88,7 +88,7 @@ The shared conformance harness is unchanged.
 ## Correctness
 
 The final frozen library passed all four full-corpus lanes and all 62 host test
-files, including the new [`prepared_join_plan_test.rb`](test/prepared_join_plan_test.rb).
+files, including the new `prepared_join_plan_test.rb`.
 
 | Storage/API | Runtime | Passing records | Failures |
 | --- | --- | ---: | ---: |

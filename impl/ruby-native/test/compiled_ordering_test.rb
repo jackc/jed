@@ -2,6 +2,7 @@
 
 require 'tmpdir'
 require_relative '../lib/jed_native'
+require_relative 'cached_plans'
 
 # SQL ordering is specified by the shared corpus. These checks exercise the
 # generated comparator's admission, plan reuse, and host execution boundaries.
@@ -127,11 +128,7 @@ module NativeCompiledOrderingTests
     current
   end
 
-  def states(current)
-    %i[@native_select_plans @native_read_plans].flat_map do |name|
-      (current.engine.instance_variable_get(name) || {}).values.filter_map { |plan| plan.instance_variable_get(:@native_compiled_state) }
-    end
-  end
+  def states(current) = NativeCachedPlans.states(current)
 
   def kernels(current) = states(current).filter_map { |state| state.kernels.ordering }
 
@@ -343,8 +340,7 @@ module NativeCompiledOrderingTests
         statement = current.prepare(sql)
         2.times { current.query_prepared(statement).rows }
       end
-      cache = current.engine.instance_variable_get(:@native_read_plans)
-      assert(cache.length <= JedNative::PreparedSelect::CACHE_ENTRIES && !kernels(current).empty?, 'ordering cache admission or bound failed')
+      assert(NativeCachedPlans.statements(current).length <= JedNative::PlanExecution::PLAN_CACHE_ENTRIES && !kernels(current).empty?, 'ordering cache admission or bound failed')
       states(current).each do |state|
         bytes = state.kernels.to_a.compact.sum(&:source_bytes)
         assert(bytes == state.source_bytes && bytes <= JedNative::CompiledPlans::MAX_PLAN_SOURCE_BYTES,

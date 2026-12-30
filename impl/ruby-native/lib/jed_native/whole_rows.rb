@@ -67,26 +67,10 @@ module JedNative
   ParameterBindings.prepend(WholeRowBindings)
 
   module WholeRows
-    def source_relation(source)
-      result = super
-      result.columns = WholeRowColumns.decorate(source, result.columns, self, @ctes)
-      result
-    end
-
     def query_join_columns(left, right, join)
       left = left.map { |column| column.merge(whole_nullable: true) } if %i[right full right_outer full_outer].include?(join[:kind])
       right = right.map { |column| column.merge(whole_nullable: true) } if %i[left full left_outer full_outer].include?(join[:kind])
       super(left, right, join)
-    end
-
-    def join(left, source, kind, on, using)
-      result = super
-      left_names = left.columns.map { |column| column[:table] }.uniq
-      result.columns = result.columns.map do |column|
-        extended = left_names.include?(column[:table]) ? %i[right full right_outer full_outer].include?(kind) : %i[left full left_outer full_outer].include?(kind)
-        extended ? column.merge(whole_nullable: true) : column
-      end
-      result
     end
 
     def compile(node, columns)

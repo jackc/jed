@@ -4,67 +4,7 @@ module JedNative
   # Half-open byte intervals share the storage key's order. Canonical unions
   # avoid reading or mutating a row twice, including adjacent point sources.
   module IntervalScans
-    def primary_scan(stored, predicate)
-      return super unless predicate
-      candidates = []
-      primary = stored[:native_primary_metadata]
-      if primary && primary[:columns].length == 1
-        key = Expression.new(kind: :column, type: primary[:types][0], value: primary[:columns][0])
-        encoder = ->(value) { primary_prefix_key(stored, [value]) }
-        intervals = scan_intervals(predicate, key, encoder)
-        candidates << [nil, intervals] unless intervals.nil?
-      end
-      (stored[:native_secondary_metadata] || {}).keys.sort_by(&:b).each do |name|
-        details = stored[:native_secondary_metadata][name]
-        next if details[:orders][0][0]
-        terms = conjunctions(predicate)
-        next if details[:predicate] && !conjunctions(details[:predicate]).all? { |part| terms.any? { |term| same_key_expression?(part, term) } }
-        key = details[:expressions][0]
-        encoder = ->(value) { secondary_prefix_key(stored, name, [value]) }
-        intervals = scan_intervals(predicate, key, encoder)
-        candidates << [name, intervals] unless intervals.nil?
-      end
-      return super if candidates.empty?
-      name, intervals = candidates.first
-      entries = name ? stored[:native_secondary_indexes][name] : stored[:native_primary_entries]
-      intervals = intervals.reverse if @native_reverse_scan
-      iterator = Enumerator.new do |output|
-        intervals.each do |lower, upper|
-          debit(name ? secondary_page_count(stored, name, lower, upper) : primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
-          if stored[:rows].is_a?(PagedRows)
-            found = paged_scan_ordinals(stored, name, lower: lower, upper: upper)
-          else
-            first = lower ? entries.bsearch_index { |key, _| key >= lower } || entries.length : 0
-            last = upper ? entries.bsearch_index { |key, _| key >= upper } || entries.length : entries.length
-            found = entries[first...last].map(&:last)
-          end
-          charge_scan_payload(stored, found) unless name
-          if name && @native_reverse_scan
-            scan_rows(stored, secondary_walk_entries(stored, name, lower, upper).map(&:last), lookup: true, reverse: false).each { |row| output << row }
-          else
-            scan_rows(stored, found, lookup: !!name).each { |row| output << row }
-          end
-        end
-      end
-      @native_stream_scan ? iterator : iterator.to_a
-    end
-
     private
-
-    def scan_intervals(predicate, key, encoder)
-      terms = conjunctions(predicate)
-      source = terms.find do |term|
-        interval_set_source?(term) && !reduce_intervals(term, key, encoder).nil?
-      end
-      return nil unless source
-      intervals = reduce_intervals(source, key, encoder)
-      terms.each do |term|
-        next if term.equal?(source) || interval_set_source?(term)
-        clip = reduce_intervals(term, key, encoder)
-        intervals = intersect_intervals(intervals, clip) if clip
-      end
-      merge_intervals(intervals)
-    end
 
     def interval_set_source?(expression)
       expression.kind == :binary && expression.value == 'or' ||

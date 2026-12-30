@@ -14,15 +14,6 @@ module JedNative
   ParameterBindings.prepend(ViewSourceBindings)
 
   module ViewMutationPlanning
-    def build_query_plan(statement)
-      return super unless statement[:kind] == :view_source
-      root = build_query_plan(statement[:query])
-      work = statement[:defaults].sum { |_, node| expression_work(plan_compile(node, [])) }
-      root.cost = [QueryPlans::MAX_ESTIMATE, root.cost + root.rows * work].min
-      @explain_plans[statement.object_id] = root
-      root
-    end
-
     def explain_query(statement)
       inner = statement[:statement]
       if %i[insert update delete].include?(inner[:kind]) && plain_view?(inner[:table])

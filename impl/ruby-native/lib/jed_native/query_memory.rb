@@ -218,28 +218,6 @@ module JedNative
       result
     end
 
-    def select(statement)
-      return super unless @query_memory
-      context = { statement: statement, depth: @query_memory_contexts.length, owners: [] }
-      context[:vector_group] = fold_lane?(statement) || index_fold?(statement)
-      @query_memory_contexts << context
-      if context[:vector_group] && (statement[:group_by] || []).empty?
-        # A whole-table lane opens its one group before it reads a row.
-        group = query_memory_owner
-        query_memory_add(group, MemorySchedule::ENTRY)
-        query_memory_release(group)
-      end
-      result = super
-      result
-    ensure
-      if context
-        output = result&.instance_variable_get(:@native_memory_owner)
-        context[:owners].each { |owner| query_memory_release(owner) unless owner.equal?(output) }
-        @query_memory_contexts.pop
-        @query_memory_contexts.last&.dig(:owners)&.push(output) if output
-      end
-    end
-
     def source_relation(source)
       relation = super
       return relation unless @query_memory
@@ -339,25 +317,6 @@ module JedNative
       query_memory_attach(relation, owner, mask)
     end
 
-    # Releases a buffered relation and reserves the +rows+ of it that are kept.
-    def query_memory_readmit(relation, rows)
-      owner = relation.instance_variable_get(:@native_memory_owner) or return
-      mask = relation.instance_variable_get(:@native_memory_mask)
-      query_memory_release(owner)
-      rows.each { |row| query_memory_add_row(owner, row, relation.columns, mask) }
-    end
-
-    def query_memory_filter(relation)
-      owner = relation.instance_variable_get(:@native_memory_owner)
-      mask = relation.instance_variable_get(:@native_memory_mask)
-      rows = relation.rows.select do |row|
-        accepted = yield row
-        query_memory_release(owner, query_memory_row_bytes(row, relation.columns, mask)) unless accepted
-        accepted
-      end
-      query_memory_transfer(relation, Relation.new(columns: relation.columns, rows: rows))
-    end
-
     def query_memory_collect_result?
       @query_memory_contexts.length > 1 || @query_memory_materialize || @query_memory_contexts.last&.dig(:statement, :with)
     end
@@ -407,10 +366,6 @@ module JedNative
     def query_memory_forget_tables(names)
       query_memory_release_records { |key| names.include?(key[0]) }
       query_memory_check_pending
-    end
-
-    def query_memory_storage_key(table, row, rowid, codec)
-      statistics_storage_rows(table.merge(rows: [row], rowids: [rowid]), codec).first.first
     end
 
   end

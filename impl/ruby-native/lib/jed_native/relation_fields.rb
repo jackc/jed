@@ -21,15 +21,20 @@ module JedNative
 
     def column(node, relation) = { kind: :column, table: relation, name: node[:name] }
 
+    # A stored query may nest deeper than a call stack allows.
     def candidate?(value)
-      case value
-      when Array then value.any? { |child| candidate?(child) }
-      when Hash
-        %i[field field_star].include?(value[:kind]) && value.dig(:expr, :kind) == :column && !value[:expr][:table] ||
-          value[:kind] == :select && star_candidate?(value) ||
-          value.each_value.any? { |child| candidate?(child) }
-      else false
+      pending = [value]
+      until pending.empty?
+        node = pending.pop
+        case node
+        when Array then pending.concat(node)
+        when Hash
+          return true if %i[field field_star].include?(node[:kind]) && node.dig(:expr, :kind) == :column && !node[:expr][:table]
+          return true if node[:kind] == :select && star_candidate?(node)
+          pending.concat(node.values)
+        end
       end
+      false
     end
 
     # A star's columns are needed one by one where a clause may name them by

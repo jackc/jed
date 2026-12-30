@@ -4,14 +4,6 @@ module JedNative
   # A secondary bound selects immutable row ordinals. The original predicate
   # remains the residual filter, including expression keys and partial indexes.
   module IndexScans
-    def select(statement)
-      previous = @native_scan_columns
-      @native_scan_columns = scan_column_inventory(statement)
-      super
-    ensure
-      @native_scan_columns = previous
-    end
-
     def update(statement)
       previous = @native_scan_columns
       @native_scan_columns = scan_column_inventory(statement, mutation: true)
@@ -26,12 +18,6 @@ module JedNative
       super
     ensure
       @native_scan_columns = previous
-    end
-
-    def primary_scan(stored, predicate)
-      result = primary_key_scan(stored, predicate)
-      return result unless result.nil?
-      secondary_scan(stored, predicate)
     end
 
     def full_scan_pages(stored)
@@ -50,22 +36,6 @@ module JedNative
       charge_each(stored[:rows].length)
       names = index[:columns].to_a | catalog_column_names(index.slice(:elements, :where))
       charge_scan_payload(stored, nil, stored[:columns].each_index.select { |ordinal| names.include?(stored[:columns][ordinal][:name]) })
-    end
-
-    def scan_rows(stored, ordinals, lookup: false, reverse: @native_reverse_scan)
-      iterator = Enumerator.new do |output|
-        sequence = reverse ? ordinals.reverse_each : ordinals.each
-        sequence.each do |ordinal|
-          if lookup
-            # A secondary-index hit's table point fetch: its descent's
-            # page_read plus one index_fetch (cost.md §3 "index_fetch").
-            charge((stored.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH)
-            charge_scan_payload(stored, [ordinal])
-          end
-          output << storage_row(stored, ordinal)
-        end
-      end
-      @native_stream_scan ? iterator : iterator.to_a
     end
 
     private
@@ -133,202 +103,9 @@ module JedNative
           end
           ordinals.concat(sources)
         end
-        unless mutation || (statement[:group_by] || []).empty?
-          analyzer = ParameterBindings.new(self, statement)
-          scope = query_input_columns(statement, @ctes.transform_values(&:columns), [], analyzer)
-          visit.call(physical_group_nodes(statement, resolve_group_nodes(statement, scope), scope))
-        end
         result[stored[:name]] = ordinals.uniq.sort
       end
       result
-    end
-
-    def primary_key_scan(stored, predicate, bounds: nil)
-      metadata = stored[:native_primary_metadata]
-      return nil unless metadata && !metadata[:columns].empty? && predicate
-      bounds = nil if @native_join_bounds_disabled || !bounds&.prepared
-      terms = bounds ? join_bound_terms(bounds, predicate) : conjunctions(predicate)
-      values, range = [], nil
-      metadata[:columns].each_with_index do |column, i|
-        key = bounds&.keys&.[](i)
-        unless key
-          key = Expression.new(kind: :column, type: metadata[:types][i], value: column)
-          if bounds && bounds.units + 5 <= IndexNestedLoops::MAX_JOIN_BOUND_UNITS
-            bounds.units += 5
-            bounds.keys[i] = key.freeze
-          end
-        end
-        comparisons = bounds ? join_bound_comparisons(bounds, bounds.comparisons, i, key, terms) : key_comparisons(key, terms)
-        break if comparisons.empty?
-        equality = comparisons.find { |operator, _| operator == '=' || operator == 'is null' }
-        if equality
-          operator, source = equality
-          return [] if operator == 'is null'
-          value = evaluate(source, [])
-          return [] if value.nil?
-          value = normalize_scan_bound(key.type, value)
-          return [] if value == :unmatchable
-          return [] if scan_term_bound(key.type, '=', value) == :empty
-          # Multiple point bounds (including a LATERAL parameter and a
-          # pushed constant) must agree before the descent is charged.
-          comparisons.each do |other_op, other|
-            next unless other_op == '=' && !other.equal?(source)
-            candidate = normalize_scan_bound(key.type, evaluate(other, []))
-            return [] if candidate.nil? || candidate == :unmatchable || !Types.compare(value, candidate).zero?
-          end
-          if (bits = Types::INTEGER_BITS[key.type]) && !value.between?(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
-            return []
-          end
-          values << value
-        else
-          range = [i, comparisons]
-          break
-        end
-      end
-      return nil if values.empty? && !range
-      prefix = primary_prefix_key(stored, values)
-      lower, upper = prefix.empty? ? [nil, nil] : [prefix, prefix_successor(prefix)]
-      if range
-        i, comparisons = range
-        comparisons.each do |operator, source|
-          value = evaluate(source, [])
-          return [] if value.nil?
-          value = normalize_scan_bound(metadata[:types][i], value)
-          next if value == :unmatchable
-          adjusted = scan_term_bound(metadata[:types][i], operator, value)
-          return [] if adjusted == :empty
-          next if adjusted == :drop
-          operator, value = adjusted
-          if (bits = Types::INTEGER_BITS[metadata[:types][i]])
-            minimum, maximum = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-            if value < minimum
-              return [] if %w[< <=].include?(operator)
-              next
-            elsif value > maximum
-              return [] if %w[> >=].include?(operator)
-              next
-            end
-          end
-          key = primary_prefix_key(stored, values + [value])
-          if %w[> >=].include?(operator)
-            bound = operator == '>' ? prefix_successor(key) : key
-            return [] unless bound
-            lower = bound if lower.nil? || bound > lower
-          else
-            bound = operator == '<=' ? prefix_successor(key) : key
-            upper = bound if bound && (upper.nil? || bound < upper)
-          end
-        end
-      end
-      return [] if lower && upper && lower >= upper
-      if @native_stream_scan && @native_ordered_scan
-        return storage_stream_rows(stored, lower: lower, upper: upper, reverse: @native_reverse_scan)
-      end
-      entries = stored[:native_primary_entries]
-      if stored[:rows].is_a?(PagedRows)
-        ordinals = paged_scan_ordinals(stored, lower: lower, upper: upper)
-      else
-        first = lower ? entries.bsearch_index { |key, _| key >= lower } || entries.length : 0
-        last = upper ? entries.bsearch_index { |key, _| key >= upper } || entries.length : entries.length
-        ordinals = entries[first...last].map(&:last)
-      end
-      debit(primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
-      charge_scan_payload(stored, ordinals)
-      scan_rows(stored, ordinals)
-    end
-
-    def secondary_scan(stored, predicate, selected_name: nil, allow_full: false, bounds: nil)
-      indexes = stored[:native_secondary_indexes]
-      return nil unless indexes && predicate
-      bounds = nil if @native_join_bounds_disabled || !bounds&.prepared
-      terms = bounds ? join_bound_terms(bounds, predicate) : conjunctions(predicate)
-      choices = []
-      indexes.keys.sort_by(&:b).each do |name|
-        next if selected_name && name != selected_name
-        details = stored[:native_secondary_metadata][name]
-        next unless partial_predicate_implied?(details[:predicate], terms)
-        equalities = []
-        range = nil
-        empty = false
-        details[:expressions].each_with_index do |expression, ordinal|
-          comparisons = bounds ? join_bound_comparisons(bounds, bounds.comparisons, ordinal, expression, terms) : key_comparisons(expression, terms)
-          break if comparisons.empty?
-          equality = comparisons.find { |operator, _| operator == '=' || operator == 'is null' }
-          if equality
-            operator, value_expression = equality
-            value = operator == 'is null' ? nil : evaluate(value_expression, [])
-            if value.nil? && operator != 'is null'
-              empty = true
-              break
-            end
-            value = normalize_scan_bound(expression.type, value) unless value.nil?
-            return [] if value == :unmatchable
-            return [] if !value.nil? && scan_term_bound(expression.type, '=', value) == :empty
-            equalities << value
-          else
-            range = [ordinal, comparisons]
-            break
-          end
-        end
-        return [] if empty
-        next if equalities.empty? && !range && !allow_full
-        prefix = secondary_prefix_key(stored, name, equalities)
-        lower = prefix.empty? ? nil : prefix
-        upper = prefix.empty? ? nil : prefix_successor(prefix)
-        if range
-          ordinal, comparisons = range
-          present, = stored[:native_secondary_codec].ordered_slot_tags(*details[:orders][ordinal])
-          lower = prefix + [present].pack('C')
-          upper = prefix_successor(lower)
-          comparisons.each do |operator, value_expression|
-            value = evaluate(value_expression, [])
-            return [] if value.nil?
-            value = normalize_scan_bound(details[:types][ordinal], value)
-            next if value == :unmatchable
-            adjusted = scan_term_bound(details[:types][ordinal], operator, value)
-            return [] if adjusted == :empty
-            next if adjusted == :drop
-            operator, value = adjusted
-            key = secondary_prefix_key(stored, name, equalities + [value])
-            if details[:orders][ordinal][0]
-              operator = { '<' => '>', '<=' => '>=', '>' => '<', '>=' => '<=' }.fetch(operator)
-            end
-            if operator == '>' || operator == '>='
-              bound = operator == '>' ? prefix_successor(key) : key
-              return [] unless bound
-              lower = bound if lower.nil? || bound > lower
-            else
-              bound = operator == '<=' ? prefix_successor(key) : key
-              upper = bound if bound && (upper.nil? || bound < upper)
-            end
-          end
-        end
-        return [] if lower && upper && lower >= upper
-        entries = indexes[name]
-        if stored[:rows].is_a?(PagedRows)
-          selected = paged_scan_ordinals(stored, name, lower: lower, upper: upper)
-          choices << [selected.length, name.b, name, nil, nil, lower, upper, selected]
-        else
-          first = lower ? entries.bsearch_index { |key, _| key >= lower } || entries.length : 0
-          last = upper ? entries.bsearch_index { |key, _| key >= upper } || entries.length : entries.length
-          choices << [last - first, name.b, name, first, last, lower, upper, nil]
-        end
-      end
-      choice = choices.min
-      return nil unless choice
-      _, _, name, first, last, lower, upper, selected = choice
-      entries = indexes[name]
-      pages = if respond_to?(:secondary_page_count)
-        secondary_page_count(stored, name, lower, upper)
-      else
-        entries.empty? ? 0 : 1
-      end
-      debit(pages)
-      if @native_reverse_scan
-        return scan_rows(stored, secondary_walk_entries(stored, name, lower, upper).lazy.map(&:last), lookup: true, reverse: false)
-      end
-      ordinals = selected || entries[first...last].map(&:last)
-      scan_rows(stored, ordinals, lookup: true)
     end
 
     # A secondary index's entries over [lower, upper) in walk order. The

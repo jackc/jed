@@ -1,0 +1,152 @@
+# frozen_string_literal: true
+
+require 'tmpdir'
+require_relative '../lib/jed_native'
+require_relative 'cached_plans'
+
+# The corpus prepares each statement anew. These probes keep statements, and
+# hold a reused plan to the rows and costs of a fresh one.
+module NativePlanCacheTests
+  module_function
+
+  APIS = %i[execute query execute_prepared query_prepared].freeze
+  STATEMENTS = [
+    'SELECT a.id, b.v FROM pc_a a JOIN pc_b b ON b.id = a.k WHERE a.id >= $1 ORDER BY a.id',
+    'SELECT a.id, b.id FROM pc_a a LEFT JOIN pc_b b ON b.k = a.k AND b.v > $1 ORDER BY a.id, b.id',
+    'SELECT a.id, b.id FROM pc_a a FULL JOIN pc_b b ON b.id = a.k AND a.id > $1 ORDER BY a.id, b.id',
+    'SELECT a.id, b.id, c.id FROM pc_a a JOIN pc_b b ON b.id = a.k JOIN pc_c c ON c.id = b.k WHERE a.id > $1 ORDER BY 1, 2, 3',
+    'SELECT a.id, b.id, c.id, d.id FROM pc_a a JOIN pc_b b ON b.id = a.k JOIN pc_c c ON c.id = b.k JOIN pc_a d ON d.id = c.id WHERE d.id > $1 ORDER BY 1, 2, 3, 4',
+    'SELECT a.id, n.total FROM pc_a a CROSS JOIN LATERAL (SELECT sum(b.v) total FROM pc_b b WHERE b.k = a.k AND b.id > $1) n ORDER BY a.id',
+    'SELECT a.id, u.x FROM pc_a a CROSS JOIN unnest(ARRAY[a.k, $1]) u(x) ORDER BY a.id, u.x',
+    'SELECT b.k, count(*), sum(a.id) FROM pc_a a JOIN pc_b b ON b.id = a.k WHERE a.id >= $1 GROUP BY b.k ORDER BY b.k',
+    'SELECT id, (SELECT max(b.v) FROM pc_b b WHERE b.k = a.k AND b.id > $1) FROM pc_a a ORDER BY id',
+    'SELECT id FROM pc_a a WHERE EXISTS (SELECT 1 FROM pc_b b WHERE b.id = a.k AND b.v > $1) ORDER BY id',
+    'SELECT id, sum(k) OVER (PARTITION BY k % 2 ORDER BY id) FROM pc_a WHERE id > $1 ORDER BY id',
+    'WITH w AS MATERIALIZED (SELECT id, k FROM pc_a WHERE id > $1) SELECT x.id, y.k FROM w x JOIN w y ON x.id = y.id ORDER BY 1',
+    'SELECT k FROM pc_a WHERE id > $1 UNION SELECT k FROM pc_b ORDER BY 1'
+  ].freeze
+
+  def assert(value, message) = (raise(message) unless value)
+
+  def setup(database)
+    database.execute_script(<<~SQL)
+      CREATE TABLE pc_a(id i32 PRIMARY KEY, k i32);
+      CREATE TABLE pc_b(id i32 PRIMARY KEY, k i32, v i32);
+      CREATE TABLE pc_c(id i32 PRIMARY KEY, w text);
+      INSERT INTO pc_a SELECT g, CASE WHEN g = 7 THEN NULL ELSE g % 5 END FROM generate_series(1, 12) g;
+      INSERT INTO pc_b SELECT g, g % 4, g * 10 FROM generate_series(1, 6) g;
+      INSERT INTO pc_c SELECT g, 'w' || g::text FROM generate_series(1, 4) g;
+      CREATE INDEX pc_b_k ON pc_b(k);
+    SQL
+  end
+
+  def outcome(session, api, statement, sql, params)
+    before = session.lifetime_cost
+    result = api.to_s.end_with?('_prepared') ? session.public_send(api, statement, *params) : session.public_send(api, sql, *params)
+    rows = result.is_a?(JedNative::Rows) ? result.each.map(&:to_a) : result.rows
+    [rows, result.columns, result.column_types, result.cost, session.lifetime_cost - before]
+  rescue JedNative::Error => error
+    [error.sqlstate, error.message, session.lifetime_cost - before]
+  ensure
+    result.close if result.is_a?(JedNative::Rows)
+  end
+
+  def fresh(database, sql, params, api: :query_prepared, **limits)
+    session = database.session
+    limits.each { |name, value| session.public_send("#{name}=", value) }
+    outcome(session, api, session.prepare(sql), sql, params)
+  ensure
+    session&.close
+  end
+
+  def reuse(database)
+    APIS.each do |api|
+      session = database.session
+      STATEMENTS.each do |sql|
+        statement = session.prepare(sql)
+        [[1], [1], [2], [nil], [99], [1]].each do |params|
+          assert(outcome(session, api, statement, sql, params) == fresh(database, sql, params, api: api), "a kept plan changed #{api} #{params.inspect}: #{sql}")
+        end
+        next unless api == :query_prepared
+        kept = NativeCachedPlans.plans(session)
+        outcome(session, api, statement, sql, [1])
+        assert(NativeCachedPlans.plans(session).zip(kept).all? { |now, was| now.equal?(was) }, "the same binding was planned again: #{sql}")
+      end
+      session.close
+    end
+  end
+
+  # Every ceiling stops a kept plan where it stops a new one.
+  def ceilings(database)
+    session = database.session
+    STATEMENTS.each do |sql|
+      statement = session.prepare(sql)
+      3.times { outcome(session, :query_prepared, statement, sql, [1]) }
+      total = fresh(database, sql, [1])[3]
+      [*(1..12), total / 2, total - 1, total, total + 1].uniq.each do |ceiling|
+        session.max_cost = ceiling
+        assert(outcome(session, :query_prepared, statement, sql, [1]) == fresh(database, sql, [1], max_cost: ceiling), "a kept plan stopped elsewhere at #{ceiling}: #{sql}")
+      end
+      session.max_cost = 0
+      [64, 256, 1024, 65_536].each do |bytes|
+        session.max_query_memory_bytes = bytes
+        assert(outcome(session, :execute_prepared, statement, sql, [1]) == fresh(database, sql, [1], api: :execute_prepared, max_query_memory_bytes: bytes), "a kept plan reserved otherwise under #{bytes}: #{sql}")
+      end
+      session.max_query_memory_bytes = 0
+    end
+  ensure
+    session&.close
+  end
+
+  def changes(database)
+    reader, writer = database.session, database.session
+    kept = STATEMENTS.to_h { |sql| [sql, reader.prepare(sql)] }
+    steps = ['UPDATE pc_b SET v = v + 1 WHERE id = 2', 'INSERT INTO pc_a VALUES (20, 3)', 'DROP INDEX pc_b_k', 'ANALYZE pc_a',
+             'CREATE INDEX pc_a_k ON pc_a(k)', 'DELETE FROM pc_c WHERE id = 1', 'ALTER TABLE pc_b ALTER COLUMN v TYPE i64']
+    steps.each do |change|
+      kept.each { |sql, statement| 2.times { outcome(reader, :query_prepared, statement, sql, [1]) } }
+      suspended = kept.map do |sql, statement|
+        cursor, expected = reader.query_prepared(statement, 1), fresh(database, sql, [1]).first
+        [cursor, [cursor.next.to_a], expected]
+      end
+      writer.execute(change)
+      suspended.each { |cursor, first, expected| assert(first + cursor.map(&:to_a) == expected, "#{change} reached an open cursor") }
+      kept.each do |sql, statement|
+        assert(outcome(reader, :query_prepared, statement, sql, [1]) == fresh(database, sql, [1]), "#{change} left a stale plan: #{sql}")
+      end
+    end
+    assert(NativeCachedPlans.statements(reader).length <= STATEMENTS.length, 'a stale plan was kept beside its replacement')
+  ensure
+    reader&.close
+    writer&.close
+  end
+
+  def bounds(database)
+    session = database.session
+    statement = session.prepare(STATEMENTS.first)
+    (1..3 * JedNative::PlanExecution::CUSTOM_PLANS).each { |value| session.query_prepared(statement, value).rows }
+    assert(NativeCachedPlans.statements(session).all? { |cached| cached.plans.length <= JedNative::PlanExecution::CUSTOM_PLANS }, 'plans of one statement are unbounded')
+    (2 * JedNative::PlanExecution::PLAN_CACHE_ENTRIES).times { |value| session.query("SELECT a.id + #{value} FROM pc_a a JOIN pc_c c ON c.id = a.id").rows }
+    assert(NativeCachedPlans.statements(session).length <= JedNative::PlanExecution::PLAN_CACHE_ENTRIES, 'planned statements are unbounded')
+  ensure
+    session&.close
+  end
+
+  def check(database)
+    setup(database)
+    reuse(database)
+    ceilings(database)
+    bounds(database)
+    changes(database)
+  end
+
+  def run
+    JedNative.memory { |database| check(database) }
+    Dir.mktmpdir('jed-ruby-plan-cache') do |directory|
+      JedNative.create(File.join(directory, 'db'), page_size: 512, locking: :exclusive) { |database| check(database) }
+    end
+    puts 'ruby-native plan cache: reuse, bindings, ceilings, catalog changes, open cursors and bounds passed'
+  end
+end
+
+NativePlanCacheTests.run

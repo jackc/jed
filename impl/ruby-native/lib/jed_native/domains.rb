@@ -249,7 +249,6 @@ module JedNative
       # Prepared statements retain their routed syntax. Recheck qualifications
       # against the current namespace on every execution, without rebuilding the
       # whole tree or making the binding/selection caches miss by identity.
-      return route_domain_node(node, []) unless node.is_a?(Hash) && node[:kind] == :select && !node[:into]
       @native_domain_routes ||= {}.compare_by_identity
       if (entry = @native_domain_routes[node])
         entry[1].each { |database, name, relation| validate_domain_qualification(database, name, relation) }
@@ -257,6 +256,7 @@ module JedNative
       end
       checks = []
       routed = route_domain_node(node, checks)
+      return routed unless node.is_a?(Hash) && (node[:kind] == :select ? !node[:into] : CursorExecution::CURSOR_KINDS.include?(node[:kind]) && !Session.statement_writes?(node))
       @native_domain_routes.shift if @native_domain_routes.length >= 64
       @native_domain_routes[node] = [routed, checks]
       routed

@@ -103,13 +103,6 @@ module JedNative
       super
     end
 
-    def auxiliary_plan_usable?(stored, bound)
-      # A termless query is still a GIN plan; execution falls back to its full
-      # scan after extracting the runtime query value (gin.md §6).
-      return true if bound[:kind].to_s == 'gin'
-      super
-    end
-
     def gin_query_terms(stored, name, arm)
       position, operator, source = arm
       return super unless %w[@? @@].include?(operator)
@@ -122,107 +115,6 @@ module JedNative
       tree && [tree, :tree]
     end
 
-    def estimate_predicate(rows, expression)
-      if expression&.kind == :jsonpath_function && expression.extra&.dig(:operator)
-        estimate = @native_estimate_table && statistics_gin_predicate(expression, @native_estimate_table)
-        return estimate_scale(rows, estimate[:rows], @native_estimate_table[:rows].length) if estimate
-        return plan_constant(expression.args[1]).nil? ? 0 : (rows + 99) / 100
-      end
-      super
-    end
-
-    def statistics_gin_predicate(expression, stored)
-      bound = auxiliary_scan_bounds(stored, expression).find { |candidate| candidate[:kind] == 'gin' }
-      return nil if bound && bound[:arms].any? { |_, operator, _| operator == '=' }
-      bound && statistics_gin_bound(stored, bound)
-    end
-
-    def statistics_gin_bound(stored, bound)
-      names = bound[:arm_names] || Array.new(bound[:arms].length, bound[:name])
-      columns = []
-      arms = bound[:arms].each_with_index.map do |(position, operator, source), index|
-        metadata = stored[:native_auxiliary_indexes][names[index]]
-        columns << metadata[:columns][position] unless columns.include?(metadata[:columns][position])
-        distribution = statistics_distribution(stored, metadata[:columns][position])
-        return nil unless distribution && distribution[:fact][:terms]
-        value = plan_constant(source)
-        return nil if value == :unknown
-        array_ops = metadata[:types][position] != 'jsonb'
-        # The facts count no empty arrays: an empty-item gather has no term
-        # estimate (statistics.md §6.1).
-        return nil if array_ops && (operator == '<@' || operator == '=' && value.respond_to?(:to_a) && value.to_a.empty?)
-        replacement = Expression.new(kind: :literal, type: source.type, value: value)
-        prepared = gin_query_terms(stored, names[index], [position, operator, replacement])
-        return nil unless prepared
-        terms, mode = prepared
-        tree = mode == :tree ? terms : { mode: mode, terms: terms, children: [] }
-        estimate_gin_tree(tree, distribution, metadata[:columns].length > 1, array_ops).merge(column_rows: distribution[:rows], nonnull: distribution[:nonnull])
-      end
-      indexes = names.uniq.map do |name|
-        metadata = stored[:native_auxiliary_indexes][name]
-        total = metadata[:columns].sum do |ordinal|
-          fact = stored[:storage_statistics].find { |entry| entry[:column] == ordinal }
-          return nil unless fact && fact[:terms] && fact[:analyzed_rows].positive?
-          estimate_scale(stored[:rows].length, fact[:terms][:occurrences], fact[:analyzed_rows])
-        end
-        [name, arms.each_index.select { |index| names[index] == name }.sum { |index| arms[index][:entries] }, total]
-      end
-      if bound[:combined]
-        # Combined columns fold in key order like an AND node (statistics.md §6.1).
-        rows, entries = arms.first.values_at(:rows, :entries)
-        arms.drop(1).each do |arm|
-          entries += arm[:entries]
-          rows = estimate_scale(rows, arm[:rows], arm[:column_rows])
-        end
-        return { rows: rows, entries: entries, total_entries: indexes.first[2], indexes: indexes }
-      end
-      rows = arms.sum { |arm| arm[:rows] }
-      if bound[:arm_names]
-        # The union holds at most the arm columns' non-NULL rows (gin.md §6.3).
-        cap = columns.sum { |column| statistics_distribution(stored, column)[:nonnull] }
-        cap = [cap, stored[:rows].length].min if columns.length > 1
-        rows = [rows, cap].min
-      else
-        rows = [stored[:rows].length, rows].min
-      end
-      { rows: rows, entries: arms.sum { |arm| arm[:entries] }, total_entries: indexes.first[2], indexes: indexes }
-    end
-
-    def estimate_gin_tree(tree, distribution, tagged, categorized = false)
-      fact = distribution[:fact]
-      counts = tree[:terms].map do |term|
-        term = term.byteslice(1..) if tagged
-        # The term facts count the bare element key, without the array_ops
-        # category byte (gin.md §4).
-        term = term.byteslice(1..) if categorized
-        frequency = fact[:terms][:entries].find { |key, _| key == term }&.last
-        count = if frequency
-          [estimate_scale(distribution[:rows], frequency, fact[:analyzed_rows]), distribution[:nonnull]].min
-        elsif fact[:terms][:untracked_rows].zero? && !fact[:stale]
-          0
-        else
-          [1, [estimate_scale(distribution[:rows], (fact[:terms][:untracked_rows] + 1) / 2, fact[:analyzed_rows]), distribution[:nonnull]].min].max
-        end
-        [count, term]
-      end.sort
-      children = tree[:children].map { |child| estimate_gin_tree(child, distribution, tagged, categorized) }
-      if tree[:mode] == :any
-        entries = counts.sum(&:first) + children.sum { |child| child[:entries] }
-        rows = [distribution[:nonnull], counts.sum(&:first) + children.sum { |child| child[:rows] }].min
-      else
-        first = counts.empty? ? children.shift : { rows: counts.first[0], entries: counts.first[0] }
-        rows, entries = first ? first.values_at(:rows, :entries) : [0, 0]
-        counts.drop(1).each do |count, _|
-          entries += rows
-          rows = estimate_scale(rows, count, distribution[:rows])
-        end
-        children.each do |child|
-          entries += child[:entries]
-          rows = estimate_scale(rows, child[:rows], distribution[:rows])
-        end
-      end
-      { rows: rows, entries: entries }
-    end
   end
   Engine.prepend(GinQueries)
 end

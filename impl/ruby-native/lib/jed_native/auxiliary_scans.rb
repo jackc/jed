@@ -4,19 +4,6 @@ require_relative 'gin_gather'
 
 module JedNative
   module AuxiliaryScans
-    def primary_scan(stored, predicate)
-      result = super
-      return result unless result.nil?
-      bound = auxiliary_scan_bound(stored, predicate)
-      return nil unless bound
-      execute_auxiliary_scan(stored, bound)
-    end
-
-    def execute_auxiliary_scan(stored, bound)
-      keys = opclass_keys(stored, bound)
-      keys && scan_storage_keys(stored, keys)
-    end
-
     # The candidate storage keys of a GIN or GiST bound, ascending, or nil when
     # its operand asks for every row.
     def opclass_keys(stored, bound)
@@ -73,48 +60,6 @@ module JedNative
       keys
     end
 
-    # The rows an index names by storage key, each fetched as the scan pulls it.
-    def scan_storage_keys(stored, keys)
-      height = stored.dig(:native_primary_metadata, :height) || 1
-      rows = Enumerator.new do |output|
-        (@native_reverse_scan ? keys.reverse_each : keys.each).each do |key|
-          row = stored_point(stored, key) || raise(Error.new('XX001', 'index entry references absent row'))
-          charge(height + CostSchedule::INDEX_FETCH)
-          charge_scan_payload(stored, [row])
-          output << row
-        end
-      end
-      @native_stream_scan ? rows : rows.to_a
-    end
-
-    # Whether a GIN bound alone answers the query (gin.md §6 "Covering integer-array reads"): its
-    # postings are exactly the matches of the whole filter, and their storage keys are the one
-    # projected column, an integer primary key.
-    def gin_integer_cover?(stored, statement, predicate, projections, bound)
-      return false if statement[:distinct] || statement[:distinct_on] || projections.length != 1 || bound[:arms].length != 1
-      primary = primary_ordinals(stored)
-      return false unless primary.length == 1 && Types::INTEGER_BITS.key?(stored[:columns][primary[0]][:type])
-      return false unless projections[0].kind == :column && projections[0].value == primary[0]
-      position, operator, source = bound[:arms].first
-      type = stored[:native_auxiliary_indexes][bound[:name]][:types][position].to_s
-      return false unless type.end_with?('[]') && Types::INTEGER_BITS.key?(type.delete_suffix('[]'))
-      filter = PlanShape.of(predicate)
-      return filter.kind == :quantified && simple_integer_operand?(source) if operator == 'any'
-      return false unless filter.kind == :array_function && ['@>', '&&'].include?(operator)
-      operand = PlanShape.of(source)
-      return true if %i[const null param].include?(operand.kind)
-      # No other expression work may disappear with the recheck.
-      operand.kind == :array && operand.args.all? { |element| simple_integer_operand?(element) }
-    end
-
-    # An integer or NULL constant, or a parameter bound to one, plainly cast or not.
-    def simple_integer_operand?(expression)
-      expression = expression.args[0] if expression.kind == :cast && Types::INTEGER_BITS.key?(expression.type)
-      return false unless %i[literal param].include?(expression.kind)
-      value = expression.kind == :param ? @params[expression.value] : expression.value
-      value.nil? || value.is_a?(Integer)
-    end
-
     # The primary keys of a covered GIN scan as rows that hold nothing else, or nil when the operand
     # needs the full scan.
     def covered_gin_rows(stored, bound, reverse: @native_reverse_scan)
@@ -130,12 +75,6 @@ module JedNative
           output << row
         end
       end
-    end
-
-    # The plan inventory uses this same structural matcher. It reads no rows,
-    # evaluates no operands, and keeps their expression identities for execution.
-    def auxiliary_scan_bound(stored, predicate)
-      auxiliary_scan_bounds(stored, predicate).first
     end
 
     def auxiliary_scan_bounds(stored, predicate)
@@ -226,8 +165,6 @@ module JedNative
     end
 
     private
-
-    def auxiliary_row_identity(row) = row.is_a?(PagedRow) ? row.storage_key : row.object_id
 
     # A combined multi-column gather (gin.md §4.4): each column's terms in key
     # order; a provably-empty column empties the bound, a full-scan-fallback
@@ -336,8 +273,6 @@ module JedNative
       return nil if kind == 'gist' && operator == '@>' && Types::RANGES.key?(key.type) && !Types::RANGES.key?(right.type) && !%w[unknown text null].include?(right.type)
       [operator, right]
     end
-
-    def host_gist_opclass_of(_type) = nil
 
     def disjunction_terms(expression)
       expression.kind == :binary && expression.value == 'or' ? expression.args.flat_map { |arg| disjunction_terms(arg) } : [expression]

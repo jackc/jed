@@ -110,12 +110,6 @@ module JedNative
     ensure
       query_memory_release(owner) if @query_memory && owner
     end
-    def cacheable_select?(statement)
-      if cursor_output? && (!(statement[:from] || []).empty? || !(statement[:order_by] || []).empty?)
-        return false unless columnar_cursor?(statement)
-      end
-      super
-    end
     def query_memory_collect_result?
       return false if cursor_output?
       super
@@ -127,8 +121,8 @@ module JedNative
     include Enumerable
     attr_reader :columns, :column_types
     alias column_names columns
-    SHARED_CACHES = %i[@native_execution_plans @native_read_plans @native_select_plans @native_join_resolution_plans @native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates @native_cte_validation
-                       @native_window_shapes @native_spill_shapes @native_stream_shapes].freeze
+    SHARED_CACHES = %i[@native_execution_plans @native_select_plans @native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates
+                       @native_cte_validation].freeze
     REPLACED_STATE = (SharedDatabase::CATALOGS + %i[@native_binding_plans @savepoints
       @params @foreign_key_checks @native_query_shape_cache @subquery_hoists]).freeze
     # These maps carry no mutable execution state. Domain routing rechecks its
@@ -177,7 +171,6 @@ module JedNative
       @engine.instance_variable_set(:@cost, 0)
       @engine.instance_variable_set(:@native_cursor_emitted, false)
       @engine.instance_variable_set(:@cursor_select_depth, 0)
-      @engine.instance_variable_set(:@native_join_resolution_frame, nil)
       unless prebound_types
         binding = binding.dup
         binding.instance_variable_set(:@engine, @engine)

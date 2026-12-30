@@ -15,7 +15,7 @@ module NativeWindowPrefixTests
   def query(session, sql, expected, scanned)
     views = 0
     trace = TracePoint.new(:call) do |event|
-      views += 1 if event.defined_class == JedNative::PagedRows && event.method_id == :row_at
+      views += 1 if event.defined_class == JedNative::PagedRow && event.method_id == :initialize
     end
     result = nil
     trace.enable { result = session.query(sql); assert(result.rows == expected, "wrong prefix: #{sql}") }

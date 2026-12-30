@@ -2,6 +2,7 @@
 
 require 'tmpdir'
 require_relative '../lib/jed_native'
+require_relative 'cached_plans'
 
 # The shared corpus owns SQL behavior. These tests cover the generated loop's
 # internal schedule, lazy host APIs, retained plans and conservative admission.
@@ -185,13 +186,7 @@ module NativeCompiledPipelineTests
     current
   end
 
-  def pipeline_kernels(current)
-    %i[@native_select_plans @native_read_plans].flat_map do |name|
-      (current.engine.instance_variable_get(name) || {}).values.filter_map do |plan|
-        plan.instance_variable_get(:@native_compiled_state)&.kernels&.pipeline
-      end
-    end
-  end
+  def pipeline_kernels(current) = NativeCachedPlans.states(current).filter_map { |state| state.kernels.pipeline }
 
   def invoke(current, statement, sql, params, api)
     case api
@@ -374,16 +369,14 @@ module NativeCompiledPipelineTests
         'SELECT id + 1, ARRAY[id] FROM pipeline_t ORDER BY id',
         'SELECT DISTINCT id + 1 FROM pipeline_t ORDER BY id + 1',
         'SELECT id + 1 FROM pipeline_t ORDER BY v + 1',
-        'SELECT id + 1 FROM pipeline_t WHERE id=$1',
         'SELECT id + 1 FROM pipeline_t LIMIT 2'
       ]
       queries.each_with_index do |sql, index|
-        params = sql.include?('$1') ? [1] : []
         %i[query_prepared execute_prepared].each do |api|
-          compare(database, sql, params, api: api, calls: calls)
+          compare(database, sql, api: api, calls: calls)
           current = session(database)
           statement = current.prepare(sql)
-          3.times { outcome(current, statement, sql, params, api) }
+          3.times { outcome(current, statement, sql, [], api) }
           # LIMIT uses the same incremental executor for eager and lazy APIs.
           unless index == queries.length - 1
             assert(pipeline_kernels(current).empty?, "guarded shape acquired a fused loop: #{api} #{sql}")
@@ -398,12 +391,9 @@ module NativeCompiledPipelineTests
         statement = current.prepare(sql)
         2.times { current.query_prepared(statement).rows }
       end
-      cache = current.engine.instance_variable_get(:@native_read_plans)
-      assert(cache.length <= JedNative::PreparedSelect::CACHE_ENTRIES, 'fused plans exceeded cache entry bound')
-      assert(cache.values.any? { |plan| plan.instance_variable_get(:@native_compiled_state)&.kernels&.pipeline }, 'cache probe did not compile loops')
-      cache.each_value do |plan|
-        state = plan.instance_variable_get(:@native_compiled_state)
-        next unless state
+      assert(NativeCachedPlans.statements(current).length <= JedNative::PlanExecution::PLAN_CACHE_ENTRIES, 'fused plans exceeded cache entry bound')
+      assert(!pipeline_kernels(current).empty?, 'cache probe did not compile loops')
+      NativeCachedPlans.states(current).each do |state|
         source_bytes = state.kernels.to_a.compact.sum(&:source_bytes)
         assert(source_bytes == state.source_bytes && source_bytes <= JedNative::CompiledPlans::MAX_PLAN_SOURCE_BYTES,
           'fused source accounting exceeded the existing per-plan bound')

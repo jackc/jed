@@ -106,24 +106,6 @@ module JedNative
       result
     end
 
-    def select(statement)
-      result = super
-      if result.columns.any? { |column| %w[record record[]].include?(column[:type]) }
-        metadata = query_metadata(statement, @outer.flat_map(&:first))[:columns]
-        result.columns = result.columns.each_with_index.map { |column, i| column.merge(record_fields: metadata[i]&.dig(:record_fields)) }
-      end
-      result
-    end
-
-    def select_values(statement, relation_only: false)
-      result = super
-      if result.columns.any? { |column| %w[record record[]].include?(column[:type]) }
-        metadata = query_metadata(statement, @outer.flat_map(&:first))[:columns]
-        result.columns = result.columns.each_with_index.map { |column, i| column.merge(record_fields: metadata[i]&.dig(:record_fields)) }
-      end
-      result
-    end
-
     def expand_stars(projections, columns)
       expanded = projections.flat_map do |item|
         next item unless item.dig(:expr, :kind) == :field_star

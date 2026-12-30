@@ -4,33 +4,6 @@ module JedNative
   # A subquery remains symbolic during EXPLAIN. Its hidden plan supplies types
   # and scheduled work; only the ordinary executor may obtain its row values.
   module ExplainSubqueries
-    def build_query_plan(statement)
-      previous = @native_subquery_plan_frame
-      frame = { statement: statement, hidden: {} }
-      @native_subquery_plan_frame = frame
-      root = super
-      frame[:hidden].each_value do |entry|
-        next if entry[:correlated]
-        target = case entry[:clause]
-                 when :where then owned_plan_nodes(root).find { |node| node.phase == :filter }
-                 when :having then owned_plan_nodes(root).find { |node| node.phase == :aggregate }
-                 end || root
-        plan_add_hidden_cost(root, target, entry[:plan].cost)
-      end
-      root
-    ensure
-      @native_subquery_plan_frame = previous
-    end
-
-    def profile_checkpoint(phase, cost = @cost)
-      super
-      frame = @explain_profile_frames&.last
-      return unless phase == :scan && frame && frame[:hidden_subquery_work]
-      owned_plan_nodes(frame[:plan]).each do |node|
-        node.actual = [node.actual - frame[:hidden_subquery_work], 0].max if node.phase == :scan
-      end
-    end
-
     private
 
     def plan_compile(node, columns)
@@ -88,33 +61,6 @@ module JedNative
                               native_subplan: body, subquery_origin: true })
     end
 
-    def plan_subquery_body(site, query, columns, correlated)
-      frame = @native_subquery_plan_frame
-      return frame[:hidden][query.object_id][:plan] if frame[:hidden].key?(query.object_id)
-      previous = @outer
-      @outer = @outer + [[columns, Array.new(columns.length)]]
-      body = build_query_plan(query)
-      clause = %i[where having].find { |key| plan_contains_site?(frame[:statement][key], site) }
-      frame[:hidden][query.object_id] = { plan: body, clause: clause, correlated: correlated }
-      body
-    ensure
-      @outer = previous if previous
-    end
-
-    def plan_contains_site?(tree, site)
-      return true if tree.equal?(site)
-      return tree.any? { |child| plan_contains_site?(child, site) } if tree.is_a?(Array)
-      return tree.any? { |key, child| key != :query && plan_contains_site?(child, site) } if tree.is_a?(Hash)
-      false
-    end
-
-    def plan_add_hidden_cost(node, target, cost)
-      found = node.equal?(target)
-      node.children.each { |child| found = plan_add_hidden_cost(child, target, cost) || found }
-      node.cost = [QueryPlans::MAX_ESTIMATE, node.cost + cost].min if found
-      found
-    end
-
     def expression_work(expression)
       result = super
       if expression.is_a?(Expression) && expression.extra.is_a?(Hash) && expression.extra[:native_subplan] && expression.extra[:correlated]
@@ -141,20 +87,6 @@ module JedNative
       end
     end
 
-    def estimate_predicate(rows, expression)
-      if expression&.kind == :query_membership && expression.extra[:native_subplan] && interval_set_source?(expression)
-        return (rows + 2) / 3
-      end
-      super
-    end
-
-    def hoisted_query(query, _body = nil)
-      frame = @explain_profile_frames&.last
-      before = @cost
-      result = super
-      frame[:hidden_subquery_work] = (frame[:hidden_subquery_work] || 0) + @cost - before if frame
-      result
-    end
   end
   Engine.prepend(ExplainSubqueries)
 end

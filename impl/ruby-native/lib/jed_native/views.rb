@@ -14,17 +14,6 @@ module JedNative
       super
     end
 
-    def select(statement)
-      if statement[:kind] == :view_source
-        source = select(statement[:query])
-        defaults = statement[:defaults].map { |name, node| [name, compile(node, [])] }
-        columns = source.columns + defaults.map { |name, expression| { name: name, type: expression.type } }
-        rows = source.rows.map { |row| row + defaults.map { |_, expression| evaluate(expression, []) } }
-        return Relation.new(columns: columns, rows: rows)
-      end
-      super
-    end
-
     def create_view(statement)
       name = statement[:name]
       raise Error.new('42939', 'reserved relation name') if name.start_with?('jed_')
@@ -90,21 +79,6 @@ module JedNative
       revalidate_view_bindings(name) if old
       catalog_changed(view)
       Result.new
-    end
-
-    def source_relation(source)
-      view = source[:kind] == :table && plain_view(source[:name])
-      return super unless view && (source[:database] || !@ctes.key?(source[:name]))
-      names = view_schema(view).map { |column| column[:name] }
-      (source[:columns] || []).each_with_index { |name, index| names[index] = name }
-      raise Error.new('42P10', 'too many view column aliases') if names.length > view_schema(view).length
-      previous_ctes, previous_outer = @ctes, @outer
-      @ctes, @outer = {}, []
-      begin
-        super(source.merge(columns: names))
-      ensure
-        @ctes, @outer = previous_ctes, previous_outer
-      end
     end
 
     def insert(statement)
@@ -469,10 +443,6 @@ module JedNative
         next if evaluate(predicate, row) == true
         raise Error.new('55000', %(conflicting row is not visible through view "#{name}"))
       end
-    end
-
-    def view_checks_pending?
-      @view_write_checks && !@view_write_checks.empty?
     end
 
     def validate_view_candidate(_table, row)

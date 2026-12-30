@@ -2,6 +2,7 @@
 
 require 'tmpdir'
 require_relative '../lib/jed_native'
+require_relative 'cached_plans'
 
 # SQL transcripts prepare each record anew. These probes retain host statements
 # and exercise the catalog/session transitions that invalidate a resolved plan.
@@ -19,7 +20,8 @@ module NativePreparedCacheTests
 
   def plan(session, statement)
     routed = session.engine.instance_variable_get(:@native_domain_routes).fetch(statement.ast).first
-    session.engine.instance_variable_get(:@native_read_plans).fetch(routed)
+    kept = session.engine.instance_variable_get(:@native_execution_plans)&.fetch(routed, nil)
+    kept ? kept.plans.last.plan : session.engine.instance_variable_get(:@native_point_cursor_plans).fetch(statement.ast)
   end
 
   def publication(database)

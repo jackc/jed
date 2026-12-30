@@ -20,6 +20,7 @@ module JedNative
     end.concat(%w[coalesce nullif greatest least lower upper]).to_h { |name| [name, true] }.freeze
     EMPTY_ARRAY = [].freeze
     EMPTY_HASH = {}.freeze
+    ScalarPlan = Struct.new(:projections, :predicate, :parameters, :parameter_types, :context)
     ScalarCursorPlan = Struct.new(:ast, :binding, :metadata, :names, :types, :catalog_types, :general_projection, keyword_init: true)
 
     def scalar_cursor_plan(statement)
@@ -78,9 +79,8 @@ module JedNative
       types = @native_binding_types
       context = read_plan_context
       plan = @native_select_plans[statement]
-      unless plan && plan.table.nil? && plan.parameter_types == types && plan.context == context
-        plan = resolve_select_plan(statement, nil, nil, types)
-        plan.context = context
+      unless plan && plan.parameter_types == types && plan.context == context
+        plan = resolve_scalar_plan(statement, types, context)
         @native_select_plans.shift if @native_select_plans.length >= PreparedSelect::CACHE_ENTRIES
         @native_select_plans[statement] = plan
       end
@@ -96,6 +96,13 @@ module JedNative
     end
 
     private
+
+    def resolve_scalar_plan(statement, types, context)
+      projections = statement[:columns].map { |item| fold_constants(compile(item[:expr], [])) }
+      predicate = compile_filter(statement[:where], [])
+      parameters = expression_nodes([*projections, predicate]).select { |node| node.kind == :param }
+      ScalarPlan.new(projections, predicate, parameters, types, context)
+    end
 
     def scalar_cursor_syntax?(statement, host: true)
       return false if statement[:with] || statement[:into] || statement[:distinct] || statement[:distinct_on] ||

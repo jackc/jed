@@ -218,14 +218,7 @@ module JedNative
       decorate_collation_relation(relation, columns)
     end
 
-    def select(statement)
-      return super unless @environment && !@environment.collations.empty?
-      columns = view_query_columns(statement, nil, @outer.flat_map(&:first))
-      relation = super
-      decorate_collation_relation(relation, columns)
-    end
-
-    def apply_query_tail(statement, relation, set_operation:)
+    def apply_query_tail(statement, relation)
       if @environment && !@environment.collations.empty?
         columns = view_query_columns(statement, nil, @outer.flat_map(&:first))
         relation = decorate_collation_relation(relation, columns)

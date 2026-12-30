@@ -200,7 +200,7 @@ module JedNative
     def readable_intervals(access, table)
       @readable_intervals.fetch(access) do
         @readable_intervals[access] = if access.members.all? { |member| readable_member?(member) }
-          @engine.send(:pk_plan_intervals, table.stored, nil, access_descriptor(access))
+          @engine.send(:pk_plan_intervals, table.stored, access_descriptor(access))
         end
       end
     end

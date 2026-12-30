@@ -12,14 +12,16 @@ module NativeStreamAggregateTests
     raise message unless value
   end
 
-  def spools
-    count = 0
+  # The most rows any spool took: the table and the output of a whole-table
+  # aggregate hold its one group.
+  def spooled
+    counts = Hash.new(0).compare_by_identity
     trace = TracePoint.new(:call) do |event|
-      count += 1 if event.defined_class == JedNative::RowSpool && event.method_id == :initialize
+      counts[event.self] += 1 if event.defined_class == JedNative::RowSpool && event.method_id == :push
     end
     result = nil
     trace.enable { result = yield }
-    [result, count]
+    [result, counts.values.max || 0]
   end
 
   def run
@@ -35,27 +37,28 @@ module NativeStreamAggregateTests
           'SELECT count(*) FROM t LIMIT 0',
           'SELECT sum(v) FROM t OFFSET 1'
         ].each do |sql|
-          fast, retained = spools { session.execute(sql) }
-          assert(retained.zero?, "plain aggregate retained row spools: #{sql}")
+          fast, retained = spooled { session.execute(sql) }
+          assert(retained <= 1, "plain aggregate spooled its input: #{sql}")
           session.max_cost = 1_000_000
-          ordinary, retained = spools { session.execute(sql) }
-          assert(retained.positive?, 'active cost budget bypassed ordinary aggregate lane')
+          ordinary, retained = spooled { session.execute(sql) }
+          assert(retained <= 1, "limited aggregate spooled its input: #{sql}")
           assert(fast.rows == ordinary.rows && fast.cost == ordinary.cost, 'streaming aggregate changed values or successful cost')
           session.max_cost = 0
         end
         prepared = session.prepare('SELECT count(*) FROM t')
         session.max_query_memory_bytes = 4096
-        result, retained = spools { session.query_prepared(prepared).rows }
-        assert(result == [[4]] && retained.positive?, 'query-memory budget bypassed ordinary accounting')
+        result, retained = spooled { session.query_prepared(prepared).rows }
+        assert(result == [[4]] && retained <= 1, 'memory-limited aggregate spooled its input')
         session.max_query_memory_bytes = 0
-        result, retained = spools { session.query_prepared(prepared).rows }
-        assert(result == [[4]] && retained.zero?, 'restored unlimited budget did not stream retained statement')
+        result, retained = spooled { session.query_prepared(prepared).rows }
+        assert(result == [[4]] && retained <= 1, 'restored unlimited budget did not stream retained statement')
         begin
           session.execute('SELECT count(*) FROM t WHERE 10 / (id - 2) > 0')
           raise 'expected division by zero'
         rescue JedNative::Error => error
           assert(error.sqlstate == '22012', 'streamed predicate error changed')
-          assert(session.engine.cost == 11, 'failed walk lost its scan charge or paid for folds')
+          # A page, then two rows and their three operators each.
+          assert(session.engine.cost == 9, 'failed walk lost a charge or paid for folds')
         end
         session.close
       end

@@ -22,14 +22,17 @@ module JedNative
     def block_code(plan)
       filter, projections, keys = plan.residual_filter, plan.projections, plan.order_expressions
       slots = plan.order.map { |slot| slot_expression(plan, slot) } if streaming_sort?(plan)
-      kernels = native_compiled_kernels(plan, filter, projections, keys.empty? ? nil : keys, pipeline: pipeline_mode(plan),
+      mode = pipeline_mode(plan)
+      kernels = native_compiled_kernels(plan, filter, projections, keys.empty? ? nil : keys, pipeline: mode,
                                         offset: !plan.offset.nil?, limit: !plan.limit.nil?, slots: slots, orders: slots && block_facts(plan).orders)
       BlockCode.new(kernels&.predicate || filter && RowValue.new(filter), kernels&.projection || RowValues.new(projections),
-                    kernels&.keys || RowValues.new(keys), kernels&.pipeline, kernels&.ordering)
+                    kernels&.keys || RowValues.new(keys), (kernels&.pipeline if mode && !@native_pipeline_disabled),
+                    (kernels&.ordering unless @native_ordering_disabled))
     end
 
     # Which loop could run the whole block, or nil. A row that is measured,
-    # attributed or deduplicated passes through the lanes' own loops.
+    # attributed or deduplicated passes through the lanes' own loops, also when an
+    # earlier run compiled one.
     def pipeline_mode(plan)
       return if @query_memory || @plan_run.profile || plan.distinct || plan.distinct_on || plan.contradiction?
       return if plan.relations.length != 1 || !plan.relations.first.base? || !%i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)

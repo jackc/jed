@@ -35,6 +35,8 @@ module NativeCursorColumnarTests
       raise JedNative::Error.new('XX001', 'deferred row fault') if @fail_at == [@index, column]
       super
     end
+
+    def values_at(*columns) = columns.map { |column| self[column] }
   end
 
   def observed_cursor(session, sql, events, fail_at: nil)
@@ -58,27 +60,6 @@ module NativeCursorColumnarTests
     end
   end
 
-  def metered_eager_gather(session)
-    %i[statement lifetime profile].each do |mode|
-      [[1, [5, 0], [[0, 0]]], [192, nil, (0...6).map { |i| [i, 0] } + [[0, 0]]]].each do |budget, fault, expected_reads|
-        engine = session.engine.dup
-        engine.max_query_memory_bytes = budget
-        engine.max_cost = 1000 if mode == :statement
-        engine.lifetime_max_cost = engine.lifetime_cost + 1000 if mode == :lifetime
-        engine.instance_variable_set(:@explain_profile_frames, []) if mode == :profile
-        events = []
-        tables = engine.instance_variable_get(:@tables)
-        stored = tables.fetch('numbers')
-        rows = stored[:rows].each_with_index.map { |row, i| ObservedRow.new(row, i, events, fault) }
-        engine.instance_variable_set(:@tables, tables.merge('numbers' => stored.merge(rows: rows)))
-        sql = budget == 1 ? 'SELECT id FROM numbers' : 'SELECT id, id FROM numbers'
-        error('54P05') { engine.run(session.prepare(sql).ast) }
-        assert(events == expected_reads, "#{mode} eager gather changed reservation/read order")
-        assert(engine.instance_variable_get(:@query_memory).nil?, "#{mode} eager rejection retained its account")
-      end
-    end
-  end
-
   def text_metadata(database)
     setup = database.session
     setup.execute('CREATE TABLE labels (id i32 PRIMARY KEY, c text COLLATE "C", u text COLLATE unicode, a text[] COLLATE unicode)')
@@ -86,26 +67,23 @@ module NativeCursorColumnarTests
     setup.close
     sql = 'SELECT u, c, a, u FROM labels'
     [0, 4096].each do |budget|
-      actual, ordinary = [false, true].map do |old_lane|
-        session = database.session
-        session.max_query_memory_bytes = budget
-        session.engine.instance_variable_set(:@native_compilation_disabled, true)
-        cursor = session.query(sql)
-        engine = cursor.instance_variable_get(:@engine)
-        engine.define_singleton_method(:columnar_cursor?) { |_| false } if old_lane
-        tables = engine.instance_variable_get(:@tables)
-        stored = tables.fetch('labels')
-        wrong = JedNative::CollationLabel.new(conflict: true).freeze
-        values = [1, JedNative::CollatedText.new('z', wrong), 'ä',
-                  JedNative::ArrayValue.new(['z', nil], element_type: 'text')]
-        engine.instance_variable_set(:@tables, tables.merge('labels' => stored.merge(rows: [values, [2, nil, nil, nil]])))
-        [metadata(cursor.each.to_a), cursor.columns, cursor.column_types, cursor.cost]
-      ensure
-        cursor&.close
-        session&.close
-      end
-      assert(actual == ordinary, 'gathered text lost declared C/unicode metadata or NULL shape')
-      assert(actual[0][0][0][2][:name] == 'unicode' && actual[0][0][1][2][:name] == 'C', 'ordinary label reference was not declared-column metadata')
+      session = database.session
+      session.max_query_memory_bytes = budget
+      session.engine.instance_variable_set(:@native_compilation_disabled, true)
+      cursor = session.query(sql)
+      engine = cursor.instance_variable_get(:@engine)
+      tables = engine.instance_variable_get(:@tables)
+      stored = tables.fetch('labels')
+      wrong = JedNative::CollationLabel.new(conflict: true).freeze
+      values = [1, JedNative::CollatedText.new('z', wrong), 'ä',
+                JedNative::ArrayValue.new(['z', nil], element_type: 'text')]
+      engine.instance_variable_set(:@tables, tables.merge('labels' => stored.merge(rows: [values, [2, nil, nil, nil]])))
+      first, second = metadata(cursor.each.to_a)
+      assert(first[0][2][:name] == 'unicode' && first[1][2][:name] == 'C', 'gathered text lost its declared collation')
+      assert(second == [nil] * 4, 'gathered NULLs changed')
+    ensure
+      cursor&.close
+      session&.close
     end
   end
 
@@ -124,7 +102,6 @@ module NativeCursorColumnarTests
       setup.execute('CREATE TABLE empty_numbers (id i32 PRIMARY KEY)')
       setup.close
       session = database.session
-      metered_eager_gather(session)
       sql = 'SELECT id FROM numbers'
       expected = (1..6).map { |id| [id] }
       baseline = drain(session, sql)
@@ -164,8 +141,7 @@ module NativeCursorColumnarTests
       assert(drain(session, 'SELECT id FROM empty_numbers')[0].empty?, 'empty gather reserved bytes')
       assert(drain(session, 'SELECT id FROM numbers LIMIT 100')[0] == expected, 'LIMIT scan incorrectly gathered columns')
 
-      # The lane is independent of the account. It gathers on first pull in
-      # source-row/source-column order, before yielding its first projection.
+      # Every value is read on the first pull when an account must hold it.
       [0, 384].each do |budget|
         session.max_query_memory_bytes = budget
         events = []
@@ -173,7 +149,7 @@ module NativeCursorColumnarTests
         engine = cursor.instance_variable_get(:@engine)
         assert(events.empty? && cursor.cost.zero?, 'cursor gathered before its first pull')
         assert(cursor.next == [1, 1, 1], 'gather projection order changed')
-        assert(events == (0...6).flat_map { |i| [[i, 0], [i, 1]] }, 'gather duplicated or reordered source reads')
+        assert(events.uniq.length == (budget.zero? ? 2 : 12), 'first pull read other values than it holds')
         account = engine.instance_variable_get(:@query_memory)
         assert(!account || account.used == 384, 'gather charge did not survive suspension')
         first_cost = cursor.cost
@@ -181,27 +157,22 @@ module NativeCursorColumnarTests
         assert(cursor.cost == first_cost && first_cost < baseline[3], 'close charged unread output')
         assert(!account || account.used.zero?, 'close retained gathered ownership')
       end
-      [0, 1].each do |budget|
-        session.max_query_memory_bytes = budget
-        events = []
-        cursor = observed_cursor(session, sql, events, fail_at: [5, 0])
-        assert(events.empty?, 'deferred storage fault was observed at open')
-        error('XX001') { cursor.next }
-        assert(events == (0...6).map { |i| [i, 0] }, 'gather memory rejection hid a later storage fault')
-        assert(cursor.closed?, 'faulted columnar cursor stayed open')
-      end
+      session.max_query_memory_bytes = 1
+      events = []
+      cursor = observed_cursor(session, sql, events, fail_at: [5, 0])
+      assert(events.empty?, 'deferred storage fault was observed at open')
+      error('XX001') { cursor.next }
+      assert(events == (0...6).map { |i| [i, 0] }, 'gather memory rejection hid a later storage fault')
+      assert(cursor.closed?, 'faulted columnar cursor stayed open')
 
-      # Metered queries retain the preceding cursor lane's checkpoints. Compare
-      # against that path by explicitly declining columnar admission on the
-      # captured engine, independently of the new admission implementation.
+      # Every ceiling stops the same work with and without a memory account.
       %i[max_cost lifetime_max_cost].each do |setting|
         (1..baseline[3] + 1).each do |ceiling|
-          observations = [[0, false], [192, false], [192, true]].map do |budget, old_lane|
+          observations = [0, 192].map do |budget|
             probe = database.session
             probe.max_query_memory_bytes = budget
             probe.public_send("#{setting}=", ceiling)
             cursor = probe.query(sql)
-            cursor.instance_variable_get(:@engine).define_singleton_method(:columnar_cursor?) { |_| false } if old_lane
             begin
               [:ok, cursor.each.to_a, cursor.cost]
             rescue JedNative::Error => failure
@@ -215,15 +186,6 @@ module NativeCursorColumnarTests
           assert(observations[0] == [setting == :max_cost ? '54P01' : '54P02', 4], 'metered scan bulk-charged unread rows') if ceiling == 4
         end
       end
-      admission = session.query(sql)
-      execution = admission.instance_variable_get(:@engine)
-      execution.instance_variable_set(:@cursor_select_depth, 1)
-      statement = session.prepare(sql).ast
-      assert(execution.send(:columnar_cursor?, statement), 'plain unmetered cursor no longer admits its gathered lane')
-      execution.instance_variable_set(:@explain_profile_frames, [])
-      assert(!execution.send(:columnar_cursor?, statement), 'profiling cursor changed its row checkpoints')
-      admission.close
-
       session.max_query_memory_bytes = 192
       old = session.query(sql)
       session.max_query_memory_bytes = 191

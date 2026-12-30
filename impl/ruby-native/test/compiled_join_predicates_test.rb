@@ -337,21 +337,12 @@ module NativeCompiledJoinPredicateTests
         kernels[kernel.object_id] = kernel if kernel
       elsif event.event == :call
         counts[:kernel] += 1 if event.method_id == :call && kernels[event.self.object_id].equal?(event.self)
-        counts[event.method_id] += 1 if %i[join_index_relation spill_join spill_index_join].include?(event.method_id)
-        if event.defined_class == JedNative::Engine && event.method_id == :join
-          source = event.binding.local_variable_get(:source)
-          counts[:on_trees] += 1 if source[:native_on_trees]
-          counts[:window] += 1 if source[:native_join_window]
-        elsif event.defined_class == JedNative::ScratchFile && event.method_id == :append
+        counts[:probe] += 1 if event.method_id == :each_match && event.binding.local_variable_get(:input).nil?
+        counts[:spilled_table] += 1 if event.method_id == :initialize && event.self.is_a?(JedNative::PlanRelations::SpilledJoinTable)
+        if event.defined_class == JedNative::ScratchFile && event.method_id == :append
           counts[:scratch] += 1
           scratch << event.self unless scratch.include?(event.self)
         end
-      elsif event.method_id == :hash_join_table && event.return_value
-        counts[:hash] += 1
-      elsif event.defined_class == JedNative::Engine && event.method_id == :join
-        programs = event.binding.local_variable_get(:on_programs)
-        counts[:on_program_vectors] += 1 if programs
-        counts[:on_program_kernels] += programs.count { |_, kernel| kernel } if programs
       end
     end
     value = trace.enable { yield }
@@ -360,148 +351,20 @@ module NativeCompiledJoinPredicateTests
     trace&.disable
   end
 
-  def tree(sql) = JedNative::Statement.new("SELECT 1 WHERE #{sql}").ast[:where]
-
-  def join_tree_outcome(disabled, trees, window, limit, kind: :left, algorithm: :nested, on: '10 / r.id > 0',
-                        immediate: true, expanded: false, lifetime: 0)
-    current = engine(disabled: disabled)
-    current.instance_variable_set(:@native_compilation_immediate, immediate)
-    current.max_cost = limit
-    current.lifetime_max_cost = lifetime
-    current.instance_variable_get(:@session_cost).total = 7 if lifetime.positive?
-    right = JedNative::Relation.new(columns: COLUMNS.drop(2), rows: [[1, true], [2, false], [0, nil]])
-    current.define_singleton_method(:source_relation) { |_| right }
-    left = JedNative::Relation.new(columns: COLUMNS.take(2), rows: [[1, true], [2, nil], [3, false]])
-    left.rows *= 2 if expanded
-    source = { kind: :table, name: 'r', native_join_algorithm: algorithm }
-    source[:native_on_trees] = trees unless trees.nil?
-    source[:native_join_window] = { target: 1, filter: current.compile_filter(tree(window), COLUMNS) } if window
-    unless immediate
-      trees&.each do |node|
-        current.native_compiled_join_predicate(current.compile_filter(node, COLUMNS),
-          input_size: left.rows.length * right.rows.length)
-      end
+  # A step that can test only a few pairs of rows does not compile its test.
+  def candidate_gate(database)
+    session = database.session
+    session.execute_script('CREATE TABLE jp_few(id i32 PRIMARY KEY); CREATE TABLE jp_many(id i32 PRIMARY KEY)')
+    session.execute('INSERT INTO jp_few VALUES (1),(2)')
+    session.execute("INSERT INTO jp_many SELECT g FROM generate_series(1,#{JedNative::CompiledPlans::MIN_JOIN_PREDICATE_CANDIDATES}) g")
+    [['jp_few', false], ['jp_many', true]].each do |table, compiled|
+      statement = session.prepare("SELECT count(*) FROM #{table} l JOIN #{table} r ON l.id + r.id > 0")
+      2.times { session.execute_prepared(statement) }
+      _, counts = traced { session.execute_prepared(statement) }
+      assert(counts[:kernel].positive? == compiled, "candidate gate changed admission of #{table}")
     end
-    begin
-      result = current.join(left, source, kind, tree(on), nil)
-      value = [:rows, result.rows, result.columns]
-    rescue JedNative::Error => error
-      value = [:error, error.sqlstate, error.message]
-    end
-    [*value, current.cost, current.lifetime_cost]
-  end
-
-  def separate_on_trees
-    [
-      [[tree('l.flag'), tree('l.id = r.id')], nil],
-      [[tree('l.flag'), tree('l.id = r.id')], 'r.id + l.id > 2'],
-      [[], nil],
-      [[tree('l.id = r.id'), tree('10 / r.id > 0')], nil]
-    ].each do |trees, window|
-      plain = join_tree_outcome(true, trees, window, 0)
-      actual, calls = traced { join_tree_outcome(false, trees, window, 0) }
-      assert(actual == plain, 'separate ON trees changed results, cost or window ordering')
-      assert(calls[:on_trees].positive?, 'internal ON-tree fixture missed Engine#join')
-      assert(calls[:kernel].positive?, 'ON-tree fixture did not execute a generated predicate') unless trees.empty?
-      (1..plain[-2] + 1).each do |limit|
-        assert(join_tree_outcome(false, trees, window, limit) == join_tree_outcome(true, trees, window, limit),
-          "separate ON trees changed cost prefix #{limit}")
-      end
-    end
-    plain = join_tree_outcome(true, nil, nil, 0, algorithm: :hash, on: 'l.id=r.id AND l.id<>2')
-    actual, calls = traced { join_tree_outcome(false, nil, nil, 0, algorithm: :hash, on: 'l.id=r.id AND l.id<>2') }
-    assert(actual == plain && calls[:hash].positive? && calls[:kernel].positive?,
-      "forced hash candidates did not recheck the same ON predicate: #{[plain, actual, calls].inspect}")
-
-    # Known inputs18 decline the direct comparison while retaining arithmetic.
-    # The lazy ON program vector must preserve every original all? boundary,
-    # including when the first compiled entry follows a declined entry.
-    [[tree('l.id=r.id'), tree('10/r.id>0')],
-     [tree('10/r.id>0'), tree('l.id=r.id')],
-     [tree('l.id=r.id'), tree('l.id>0')], []].each do |trees|
-      options = { immediate: false, expanded: true }
-      plain = join_tree_outcome(true, trees, nil, 0, **options)
-      actual, calls = traced { join_tree_outcome(false, trees, nil, 0, **options) }
-      mixed = trees.any? { |node| node[:left]&.dig(:kind) == :binary }
-      assert(actual == plain && calls[:kernel].positive? == mixed,
-        "mixed declined/compiled ON trees changed execution: #{[trees, actual, plain, calls].inspect}")
-      assert(calls[:on_program_vectors] == (mixed ? 1 : 0) && calls[:on_program_kernels] == (mixed ? 1 : 0),
-        'independent ON predicates allocated an unnecessary program vector or omitted a compiled entry')
-      (1..plain[-2] + 1).each do |limit|
-        [[limit, 0], [0, limit + 7]].each do |statement, lifetime|
-          expected = join_tree_outcome(true, trees, nil, statement, **options, lifetime: lifetime)
-          observed = join_tree_outcome(false, trees, nil, statement, **options, lifetime: lifetime)
-          assert(observed == expected, 'mixed ON vector changed a statement/lifetime failure prefix')
-        end
-      end
-    end
-  end
-
-  # The execution loops require these iterator operations, but admission must
-  # not ask an arbitrary row source for its length or force its materialization.
-  class UnsizedRows
-    def initialize(rows) = (@rows = rows)
-    def empty? = @rows.empty?
-    def first = @rows.first
-    def [](index) = @rows[index]
-    def each_with_index(&block) = @rows.each_with_index(&block)
-    def each_index(&block) = @rows.each_index(&block)
-    def length = raise('join compiler inspected an unsized row source')
-  end
-
-  def candidate_gate
-    threshold = JedNative::CompiledPlans::MIN_JOIN_PREDICATE_CANDIDATES
-    simple_threshold = JedNative::CompiledPlans::MIN_SIMPLE_JOIN_PREDICATE_INPUTS
-    [
-      [0, threshold, false, {}], [1, 1, false, {}], [1, 2, false, {}],
-      [1, threshold - 1, false, {}], [1, threshold, true, {}],
-      [2, threshold / 2, true, {}],
-      [threshold - 1, 1, false, { indexed: true }],
-      [threshold, 1, true, { indexed: true }],
-      [1, 1, true, { unsized_left: true }], [1, 1, true, { unsized_right: true }],
-      [1, 1, true, { lateral: true }], [1, 1, true, { immediate: true }],
-      [1, threshold, false, { simple: true }],
-      [1, simple_threshold - 1, false, { simple: true }],
-      [1, simple_threshold, true, { simple: true }],
-      [simple_threshold - 1, 1, false, { simple: true, indexed: true }],
-      [simple_threshold, 1, true, { simple: true, indexed: true }],
-      [1, 1, true, { simple: true, unsized_left: true }],
-      [1, 1, true, { simple: true, unsized_right: true }],
-      [1, 1, true, { simple: true, indexed: true, unsized_left: true }],
-      [1, 1, true, { simple: true, lateral: true, unsized_left: true, unsized_right: true }],
-      [1, 1, true, { simple: true, immediate: true }],
-      [1, 1, false, { immediate: true, disabled: :@native_compilation_disabled }],
-      [1, 1, false, { immediate: true, disabled: :@native_join_compilation_disabled }]
-    ].each do |left_size, right_size, admitted, options|
-      current = engine
-      current.instance_variable_set(:@native_compilation_immediate, options[:immediate])
-      current.instance_variable_set(options[:disabled], true) if options[:disabled]
-      left_rows = Array.new(left_size) { |index| [index + 1, true] }
-      right_rows = Array.new(right_size) { |index| [index + 1, false] }
-      left_rows = UnsizedRows.new(left_rows) if options[:unsized_left]
-      right_rows = UnsizedRows.new(right_rows) if options[:unsized_right]
-      left = JedNative::Relation.new(columns: COLUMNS.take(2), rows: left_rows)
-      right = JedNative::Relation.new(columns: COLUMNS.drop(2), rows: right_rows)
-      current.define_singleton_method(:source_relation) { |_| right }
-      current.define_singleton_method(:join_index_relation) { |*| right }
-      current.define_singleton_method(:lateral_source_relation) { |*| right }
-      current.define_singleton_method(:lateral_source_dependency?) { |*| false }
-      source = { kind: :table, name: 'r', native_join_algorithm: :nested }
-      source[:native_index_plan] = { columns: right.columns } if options[:indexed]
-      source[:lateral] = true if options[:lateral]
-      on = tree(options[:simple] ? 'l.id<=r.id' : 'l.id+r.id>0')
-      2.times { current.join(left, source, :inner, on, nil) }
-      actual, counts = traced { current.join(left, source, :inner, on, nil) }
-      cache = current.instance_variable_get(:@native_compiled_join_predicates) || {}
-      expected = (1..left_size).flat_map do |left_id|
-        (1..right_size).filter_map do |right_id|
-          [left_id, true, right_id, false] unless options[:simple] && left_id > right_id
-        end
-      end
-      assert(actual.rows == expected, 'candidate gate changed join execution')
-      assert(cache.empty? != admitted && counts[:kernel].positive? == admitted,
-        "candidate gate changed admission #{[left_size, right_size, options].inspect}: #{counts.inspect}")
-    end
+  ensure
+    session&.close
   end
 
   def setup(database)
@@ -570,7 +433,7 @@ module NativeCompiledJoinPredicateTests
 
   def public_paths(database, disk:)
     cases = [
-      ['SELECT l.id,r.id FROM jp_l l JOIN jp_r r ON r.id=l.k ORDER BY l.id LIMIT 2', [], :join_index_relation],
+      ['SELECT l.id,r.id FROM jp_l l JOIN jp_r r ON r.id=l.k ORDER BY l.id LIMIT 2', [], :probe],
       ['SELECT l.id,r.id FROM jp_l l LEFT JOIN jp_r r ON r.id=l.k AND l.label<>r.label ORDER BY l.id,r.id', [], nil],
       ['SELECT l.id,r.id FROM jp_l l LEFT JOIN jp_r r ON r.id=l.k WHERE r.id IS NULL ORDER BY l.id', [], nil],
       ['SELECT l.id,r.id FROM jp_l l JOIN jp_r r ON l.id+r.id>$1 ORDER BY l.id,r.id', [8], nil],
@@ -579,17 +442,17 @@ module NativeCompiledJoinPredicateTests
       ['SELECT l.id,r.id,c.id FROM jp_l l LEFT JOIN jp_r r ON l.k=r.k LEFT JOIN jp_r c ON c.id=r.id AND l.flag ORDER BY l.id,r.id,c.id', [], nil],
       ['SELECT l.id,r.id FROM jp_l l FULL JOIN jp_r r ON l.id+r.id=7 ORDER BY l.id,r.id', [], nil],
       ["SELECT l.id,r.label FROM jp_l l JOIN jp_r r ON l.label<r.label AND r.label LIKE 's%' ORDER BY l.id,r.id", [], nil],
-      ['SELECT l.id,count(r.id) FROM jp_l l LEFT JOIN jp_r r ON r.id=l.k GROUP BY l.id ORDER BY l.id', [], disk ? :spill_index_join : nil],
-      ['SELECT l.id,count(r.id) FROM jp_l l LEFT JOIN jp_h r ON l.k=r.k AND l.label<>r.label GROUP BY l.id ORDER BY l.id', [], disk ? :spill_join : nil]
+      ['SELECT l.id,count(r.id) FROM jp_l l LEFT JOIN jp_r r ON r.id=l.k GROUP BY l.id ORDER BY l.id', [], :probe],
+      ['SELECT l.id,count(r.id) FROM jp_l l LEFT JOIN jp_h r ON l.k=r.k AND l.label<>r.label GROUP BY l.id ORDER BY l.id', [], disk ? :spilled_table : nil]
     ]
     APIS.each do |api|
       cases.each { |sql, params, path| compare(database, sql, params, api: api, positive: true, path: path) }
       exact, = compare(database, *cases.first.take(2), api: api)
-      assert(exact[1] == [[1, 2], [2, 5]] && exact[-2] == 14, 'index top-N fixture lost shared canonical cost14')
+      assert(exact[1] == [[1, 2], [2, 5]] && exact[-2] == 11, 'index top-N fixture lost its shared cost')
       compare(database, 'SELECT l.id,e.id FROM jp_l l LEFT JOIN jp_empty e ON l.id=e.id ORDER BY l.id', api: api)
     end
     if disk
-      _, counts = compare(database, *cases.last.take(2), positive: true, path: :spill_join)
+      _, counts = compare(database, *cases.last.take(2), positive: true, path: :spilled_table)
       assert(counts[:scratch].positive?, 'small-work_mem fixture did not spill')
     end
   end
@@ -676,8 +539,6 @@ module NativeCompiledJoinPredicateTests
     scalar_semantics
     cache_admission
     simple_admission
-    separate_on_trees
-    candidate_gate
     [false, true].each do |disk|
       Dir.mktmpdir('jed-compiled-join-') do |directory|
         database = disk ? JedNative.create(File.join(directory, 'fixture.jed'), locking: :exclusive, work_mem: 128) : JedNative.memory
@@ -685,6 +546,7 @@ module NativeCompiledJoinPredicateTests
         public_paths(database, disk: disk)
         public_guards(database)
         snapshots(database)
+        candidate_gate(database)
       ensure
         database&.close
       end

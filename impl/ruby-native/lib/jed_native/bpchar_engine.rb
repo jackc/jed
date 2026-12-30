@@ -87,10 +87,6 @@ module JedNative
       super(bpchar_set_literals(stmt))
     end
 
-    def select_values(stmt, **options)
-      super(bpchar_values_literals(stmt), **options)
-    end
-
     private
 
     def bpchar_literal_node?(node)
@@ -126,31 +122,6 @@ module JedNative
         changed == columns ? side : side.merge(columns: changed)
       end
       rewritten == [left, right] ? stmt : stmt.merge(left: rewritten[0], right: rewritten[1])
-    end
-
-    def bpchar_values_literals(stmt)
-      rows = stmt[:rows]
-      return stmt unless rows.is_a?(Array) && rows.length > 1 && rows.all? { |row| row.is_a?(Array) }
-
-      width = rows.first.length
-      targets = (0...width).map do |index|
-        next nil unless rows.any? { |row| bpchar_literal_node?(row[index]) }
-
-        first = rows.map { |row| row[index] }.find { |cell| cell.is_a?(Hash) && !bpchar_literal_node?(cell) && !(cell[:kind] == :literal && cell[:value].nil?) }
-        next nil unless first
-
-        type = begin
-          compile(first, []).type
-        rescue Error
-          nil
-        end
-        type == 'bpchar'
-      end
-      return stmt unless targets.any?
-
-      stmt.merge(rows: rows.map do |row|
-        row.each_with_index.map { |cell, index| targets[index] && bpchar_literal_node?(cell) ? bpchar_literal_cast(cell) : cell }
-      end)
     end
 
     def bpchar_literal?(expression)

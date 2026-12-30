@@ -23,47 +23,6 @@ module JedNative
       super(left, right)
     end
 
-    def select_values(stmt, relation_only: false)
-      raise Error.new('42803', 'aggregate functions are not allowed in VALUES') if local_aggregate?(stmt[:rows])
-      width = stmt[:rows].first&.length || 0
-      raise Error.new('42601', 'VALUES lists must all be the same length') unless stmt[:rows].all? { |row| row.length == width }
-      compiled = stmt[:rows].map do |row|
-        row.map do |node|
-          raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot', position: SourcePosition.of(node)) if node[:kind] == :default
-          compile(node, [])
-        end
-      end
-      # A VALUES column is a common-type site: bare literals read as its type.
-      width.times do |index|
-        adapt_site_literals(compiled.map { |row| row[index] })
-      rescue Error => error
-        raise place_column_error(error, stmt[:rows].map { |row| row[index] })
-      end
-      types = Array.new(width, 'unknown')
-      memory_owner = query_memory_owner if @query_memory
-      rows = compiled.map do |row|
-        charge_checked
-        values = row.each_with_index.map do |expr, index|
-          type, value = values_cell(expr)
-          types[index] = common_type(types[index], type)
-          value
-        rescue Error => error
-          raise place_column_error(error, stmt[:rows].map { |nodes| nodes[index] })
-        end
-        query_memory_add_row(memory_owner, values) if @query_memory
-        values
-      end
-      columns = types.each_with_index.map do |type, index|
-        { name: "column#{index + 1}", type: type == 'unknown' ? 'text' : type, table: '*VALUES*' }
-      end
-      rows.map! { |row| row.each_with_index.map { |value, index| cast_value(value, columns[index][:type]) } }
-      relation = Relation.new(columns: columns, rows: rows)
-      query_memory_attach(relation, memory_owner) if @query_memory
-      relation = apply_query_tail(stmt, relation, set_operation: false)
-      charge_checked(relation.rows.length) unless relation_only
-      relation
-    end
-
     def select_set(stmt)
       left = nested_execution(whole: true) { select_arm(stmt, :left) }
       right = nested_execution(whole: true) { select_arm(stmt, :right) }
@@ -155,7 +114,7 @@ module JedNative
       end
       relation = Relation.new(columns: columns, rows: rows)
       query_memory_attach(relation, memory_owner) if @query_memory
-      apply_query_tail(stmt, relation, set_operation: true)
+      apply_query_tail(stmt, relation)
     end
 
     def select_arm(stmt, side) = select(stmt[side])
@@ -193,53 +152,12 @@ module JedNative
       query_tail_keys(stmt, columns, set_operation: true)
     end
 
-    def source_relation(source)
-      if source[:columns] && source[:kind] == :subquery
-        width = query_metadata(source[:query], @outer.flat_map(&:first))[:columns].length
-        raise Error.new('42P10', 'too many derived column aliases') if source[:columns].length > width
-      end
-      query = source[:query]
-      if source[:kind] == :subquery && query[:kind] == :values &&
-          (query[:order_by] || []).empty? && !query[:limit] && !query[:offset] && !query[:with]
-        start = @cost
-        relation = select_values(query, relation_only: true)
-        # EXPLAIN ANALYZE attributes the VALUES node a derived list skips select for.
-        plan = @explain_runtime_plans && @explain_runtime_plans[query.object_id]
-        plan.actual = (plan.actual || 0) + @cost - start if plan
-        names = source[:columns] || []
-        if names.length > relation.columns.length
-          raise Error.new('42P10', 'too many VALUES column aliases')
-        end
-        columns = relation.columns.each_with_index.map do |column, index|
-          column.merge(name: names[index] || column[:name], table: source[:alias])
-        end
-        result = Relation.new(columns: columns, rows: relation.rows)
-        query_memory_transfer(relation, result) if @query_memory
-        return result
-      end
-      super
-    end
-
     private
 
     # An arm converted to the common column types holds the converted values.
     def reserve_coercion_growth(owner, rows, converted)
       growth = converted.each_with_index.sum { |row, index| query_memory_row_bytes(row) - query_memory_row_bytes(rows[index]) }
       query_memory_add(owner, growth) if growth.positive?
-    end
-
-    def values_cell(expression)
-      if expression.kind == :subquery
-        relation = nested_execution { select(expression.value) }
-        raise Error.new('42601', 'scalar subquery must have one column') unless relation.columns.length == 1
-        raise Error.new('21000', 'scalar subquery returned multiple rows') if relation.rows.length > 1
-        [relation.columns.first[:type], relation.rows.first&.first]
-      else
-        value = evaluate(expression, [])
-        type = Types.normalize(expression.type)
-        type = Types.infer(value) if type == 'unknown' && !value.nil?
-        [type, value]
-      end
     end
 
     def require_set_equality(type)
@@ -278,15 +196,14 @@ module JedNative
       end
     end
 
-    def apply_query_tail(stmt, relation, set_operation:)
+    # The ORDER BY, OFFSET and LIMIT of a set operation.
+    def apply_query_tail(stmt, relation)
       orders = stmt[:order_by] || []
-      keys = query_tail_keys(stmt, relation.columns, set_operation: set_operation)
+      keys = query_tail_keys(stmt, relation.columns, set_operation: true)
       offset, limit = select_window_bounds(stmt)
       rows = relation.rows
       unless keys.empty?
-        # VALUES sorts as the SELECT it abbreviates; a set operation's sort pays
-        # only for its keys (cost.md §3 "Set operations").
-        charge_order_work(rows.length, order_units(top_k_rows(limit, offset))) unless set_operation
+        # The sort pays only for its keys (cost.md §3 "Set operations").
         keyed = rows.each_with_index.map { |row, index| [row, keys.map { |key| evaluate(key, row) }, index] }
         keyed.each { |_, values| charge_sort_keys(values) }
         if @query_memory

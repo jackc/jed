@@ -4,6 +4,15 @@ module JedNative
   # Grouping and the window stage of a plan. A grouped row holds the grouping
   # keys, the aggregate results and the GROUPING masks; a window appends its
   # keys and then its results to the row it reads.
+  # A subquery of a grouped row names the slots of the row that was grouped.
+  module GroupedScopes
+    def correlated(columns, row)
+      slots = columns.instance_variable_get(:@native_group_slots)
+      row = slots.map { |index| index && row[index] } if slots
+      super(columns, row) { yield }
+    end
+  end
+
   module PlanGroups
     def grouped_rows(plan, input, columnar: false)
       @plan_run.profile&.at(:aggregate)
@@ -85,7 +94,7 @@ module JedNative
         expression_nodes(expression).each do |node|
           next unless node.extra.is_a?(Hash) && node.extra[:scope] && node.extra[:native_subplan]
           scope = node.extra[:scope].dup
-          scope.instance_variable_set(:@spill_outer_mapping, mapping)
+          scope.instance_variable_set(:@native_group_slots, mapping)
           node.extra = node.extra.merge(scope: scope)
         end
       end
@@ -236,4 +245,5 @@ module JedNative
     end
   end
   Engine.include(PlanGroups)
+  Engine.prepend(GroupedScopes)
 end

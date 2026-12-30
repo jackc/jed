@@ -1528,8 +1528,6 @@ module JedNative
       super(adopt_set_literals(stmt))
     end
 
-    def materialize_recursive_cte(cte) = super(adopt_recursive_literals(cte))
-
     def adopt_recursive_literals(cte)
       body = cte[:query]
       if body.is_a?(Hash) && plain_select?(body[:right]) && body[:right][:columns].any? { |item| untyped_string_node?(item[:expr]) }
@@ -1599,50 +1597,6 @@ module JedNative
         untyped_string_node?(element) ? SourcePosition.keep(element, { kind: :cast, expr: element, type: type, type_mod: nil, adopted_literal: true }) : element
       end
       node.merge(right: array.merge(args: adopted))
-    end
-
-    def select_values(stmt, *args, **options)
-      super(adopt_values_literals(stmt), *args, **options)
-    end
-
-    # A VALUES column's bare string literals read as the column's adopting common type.
-    def adopt_values_literals(stmt)
-      rows = stmt[:rows]
-      return stmt unless rows.is_a?(Array) && rows.length > 1 && rows.all? { |row| row.is_a?(Array) }
-      width = rows.first.length
-      columns = Array.new(width) { |index| rows.map { |row| row[index] } }
-      adopted = columns.map do |cells|
-        next nil unless cells.any? { |cell| untyped_string_node?(cell) }
-        typed = cells.reject { |cell| cell.nil? || untyped_string_node?(cell) || null_node?(cell) || cell[:kind] == :default }
-        next nil if typed.empty? || typed.any? { |cell| host_subquery_node?(cell) || host_param_node?(cell) }
-        types = typed.map { |cell| compile(cell, []).type }.reject { |type| %w[unknown null].include?(type) }
-        next nil if types.empty?
-        target = if types.any? { |type| host_involved?(type) }
-                   host_select_common_type('VALUES', types)
-                 else
-                   begin
-                     types.reduce { |a, b| common_type(a, b) }
-                   rescue Error
-                     nil
-                   end
-                 end
-        literal_adopting?(target) ? target : nil
-      end
-      return stmt if adopted.none?
-      stmt.merge(rows: rows.map do |row|
-        row.each_with_index.map do |cell, index|
-          next cell unless adopted[index] && untyped_string_node?(cell)
-          SourcePosition.keep(cell, { kind: :cast, expr: cell, type: adopted[index], type_mod: nil, adopted_literal: true })
-        end
-      end)
-    end
-
-    def host_param_node?(node)
-      case node
-      when Hash then node[:kind] == :param || node.each_value.any? { |value| host_param_node?(value) }
-      when Array then node.any? { |value| host_param_node?(value) }
-      else false
-      end
     end
 
     def plain_select?(arm) =arm.is_a?(Hash) && arm[:kind] == :select && arm[:columns].is_a?(Array)

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../lib/jed_native'
+require_relative 'cached_plans'
 
 # Callback schedules, cursor ownership, and resolved-plan lifetime are host
 # contracts that cannot be expressed by the language-neutral SQL corpus.
@@ -150,15 +151,14 @@ module NativeHostPlanTests
       session.execute_script('CREATE TABLE host_plan_rows(id i64 PRIMARY KEY); INSERT INTO host_plan_rows VALUES(1),(2)')
       statement = session.prepare('SELECT read_probe(id) FROM host_plan_rows WHERE id > $1::i64')
       assert(session.query_prepared(statement, 0).rows == [[1], [2]], 'initial host read plan failed')
-      cache = session.engine.instance_variable_get(:@native_read_plans)
-      first = cache.values.find { |plan| plan.expressions.any? { |expression| expression.kind == :host_call } }
+      first = NativeCachedPlans.plans(session).last
       assert(first, 'resolved host read plan was not retained')
       calls.clear
       assert(session.query_prepared(statement, 1).rows == [[2]] && calls == [2], 'reused host read plan lost the parameter or callback')
-      assert(cache.values.any? { |plan| plan.equal?(first) }, 'unchanged host read plan was rebuilt')
+      assert(NativeCachedPlans.plans(session).any? { |plan| plan.equal?(first) }, 'unchanged host read plan was rebuilt')
       session.execute('INSERT INTO host_plan_rows VALUES(3)')
       assert(session.query_prepared(statement, 1).rows == [[2], [3]], 'host read plan retained an older table snapshot')
-      assert(cache.values.none? { |plan| plan.equal?(first) }, 'host read plan survived a table replacement')
+      assert(NativeCachedPlans.plans(session).none? { |plan| plan.equal?(first) }, 'host read plan survived a table replacement')
 
       statement = session.prepare("SELECT time_probe('2001-02-03 00:00:00'::timestamptz) FROM host_plan_rows WHERE id = 1")
       session.timezone = 'UTC'
