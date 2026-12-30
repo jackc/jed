@@ -518,11 +518,7 @@ module JedNative
 
       def resolve_expression(node, scope, wanted = nil)
         if node.is_a?(Hash) && !@matched
-          if @target[:group] == FileFormat::CAT_CAST
-            if node[:kind] == :cast && node[:type] == @target[:args].last
-              @matched = expression(node[:expr], scope) == @target[:args].first
-            end
-          elsif @target[:group] == FileFormat::CAT_OPERATOR
+          if @target[:group] == FileFormat::CAT_OPERATOR
             if %i[binary unary].include?(node[:kind]) && node[:op] == @target[:name]
               args = node[:kind] == :unary ? [node[:expr]] : [node[:left], node[:right]]
               operands = args.map { |arg| binding_operand(arg, scope) }
@@ -559,6 +555,9 @@ module JedNative
     def function_view_dependencies(defn)
       @views.filter_map do |name, view|
         next unless view[:query]
+        if defn[:group] == FileFormat::CAT_CAST
+          next applies_cast?(defn) { QueryPlanner.new(self).plan(view[:query]) } ? name : nil
+        end
         next unless names_definition?(view[:query], defn)
         begin
           name if ViewBindings.new(self, view[:query], defn).depends?

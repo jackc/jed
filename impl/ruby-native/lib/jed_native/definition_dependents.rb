@@ -33,8 +33,8 @@ module JedNative
     end
 
     def stored_uses(defn)
-      each_stored_expression.filter_map do |text, bindings, node|
-        text if bindings ? bindings.any? { |binding| binds_definition?(binding, defn) } : default_uses?(node, defn)
+      each_stored_expression.filter_map do |text, bindings, node, column|
+        text if bindings ? bindings.any? { |binding| binds_definition?(binding, defn) } : default_uses?(node, defn, column)
       end
     end
 
@@ -45,7 +45,7 @@ module JedNative
       @tables.each_value do |table|
         table[:columns].each do |column|
           if column[:generated] then yield column_object(table, column[:name]).text, column[:generated_deps] || []
-          elsif column[:default].is_a?(Hash) then yield default_object(column[:name], relation_description(table)).text, nil, column[:default]
+          elsif column[:default].is_a?(Hash) then yield default_object(column[:name], relation_description(table)).text, nil, column[:default], column
           end
         end
         (table[:constraints] + table[:indexes]).each do |object|
@@ -73,12 +73,30 @@ module JedNative
     end
 
     # A default names a function by its text, whichever overload it selects.
-    def default_uses?(node, defn)
+    def default_uses?(node, defn, column = nil)
+      if defn[:group] == FileFormat::CAT_CAST
+        return applies_cast?(defn) do
+          expression = compile(node, [])
+          assignment_cast(expression, column) if column
+        end
+      end
       return false unless names_definition?(node, defn)
       return true if defn[:group] == FileFormat::CAT_FUNCTION
       ViewBindings.new(self, nil, defn).reads_in?(node)
     rescue Error
       true
+    end
+
+    # No text names an implicit cast, so an expression or a query uses the casts
+    # that resolving it applies. One that cannot resolve now keeps the dependency.
+    def applies_cast?(defn)
+      enclosing, @applied_casts = @applied_casts, []
+      yield
+      @applied_casts.include?(defn[:args])
+    rescue Error
+      true
+    ensure
+      @applied_casts = enclosing
     end
 
     def names_definition?(node, defn)
@@ -88,7 +106,6 @@ module JedNative
 
     def definition_node?(node, defn)
       case defn[:group]
-      when FileFormat::CAT_CAST then node[:kind] == :cast && node[:type] == defn[:args].last
       when FileFormat::CAT_OPERATOR then %i[binary unary].include?(node[:kind]) && node[:op] == defn[:name]
       else node[:kind] == :call && node[:name] == defn[:name]
       end

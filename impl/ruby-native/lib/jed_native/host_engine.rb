@@ -701,6 +701,7 @@ module JedNative
     end
 
     def host_cast_expression(cast, operand, target, array, node)
+      @applied_casts&.push([cast.source, cast.target])
       Expression.new(kind: :host_cast, type: target, value: cast.function, args: [operand],
                      extra: { array: array, node: node, cast: cast })
     end
