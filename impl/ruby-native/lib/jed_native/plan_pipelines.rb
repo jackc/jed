@@ -55,17 +55,8 @@ module JedNative
     # The pipeline a block heads, with its scan paid for, or nil when some block
     # below needs all of its input or could fail on a row never asked for.
     def open_pipeline(plan)
-      return unless plan.relations.length == 1 && !plan.relations.first.base? && pipeline_block?(plan)
-      stages = [PipelineStage.new(plan, @outer)]
+      stages = pipeline_stages(plan) or return
       stages.first.skip, stages.first.left = 0, nil if plan.aggregate
-      loop do
-        relation = stages.last.plan.relations.first
-        break if relation.base?
-        body = producer_body(relation) or return
-        return if body.aggregate || !pipeline_block?(body)
-        stages << PipelineStage.new(body, within(stages.last.outer) { body_outer(relation, nil) })
-        return if !body.relations.first.base? && !body.order.empty?
-      end
       base = stages.last.plan
       return unless pipeline_base?(base)
       access = base.physical.accesses.first || PlanAccess::FULL
@@ -80,6 +71,21 @@ module JedNative
       ranges = within(stages.last.outer) { primary_ranges(stored, access) }
       ranges.each { |range| charge_primary_range(stored, range, touched_ordinals(base, 0)) }
       Pipeline.new(stages.reverse, ranges)
+    end
+
+    # The blocks from `plan` down to the one that reads a base table, or nil. `consumer` says that `plan`
+    # asks for its rows one at a time as well.
+    def pipeline_stages(plan, consumer: true)
+      return unless plan.relations.length == 1 && !plan.relations.first.base? && (!consumer || pipeline_block?(plan))
+      stages = [PipelineStage.new(plan, @outer)]
+      loop do
+        relation = stages.last.plan.relations.first
+        return stages if relation.base?
+        body = producer_body(relation) or return
+        return if body.aggregate || !pipeline_block?(body)
+        stages << PipelineStage.new(body, within(stages.last.outer) { body_outer(relation, nil) })
+        return if !body.relations.first.base? && !body.order.empty?
+      end
     end
 
     # The plan a computed relation reads, if this block is its only reader.

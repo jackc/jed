@@ -54,7 +54,7 @@ module JedNative
       def layout(dense)
         @layouts.fetch(dense) do
           @layouts[dense] = agreed(dense) do
-            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, calls: @calls)
+            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, stages: @stages || [], calls: @calls)
           end
         end
       end
@@ -458,8 +458,14 @@ module JedNative
     # The finished groups of a columnar fold, or nil.
     def column_groups(plan)
       columnar = column_plan(plan) or return
+      fold_columns(plan, columnar) { |run, groups| resumed_groups(plan, columnar, run, groups) }
+    end
+
+    # The groups of a block whose rows come from the table that `base` reads. The block finishes a fold
+    # whose groups may not fit the limits.
+    def fold_columns(plan, columnar, base = plan)
       attempt = meter_mark
-      run, groups = column_run(plan, columnar, width: plan.aggregates.length)
+      run, groups = column_run(base, columnar, width: plan.aggregates.length)
       return unless run
       if !groups && @query_memory
         owner = query_memory_owner
@@ -471,11 +477,11 @@ module JedNative
       case outcome
       when :trap then return discard_column_run(attempt)
       when :ceiling then charge_checked(run.owed)
-      when :full then return resumed_groups(plan, columnar, run, groups)
+      when :full then return yield(run, groups)
       end
       debit(run.owed)
       charge_state_entry(groups.length) if groups
-      trace_columns(plan, run)
+      trace_columns(plan, run) if base.equal?(plan)
       return finish_column_groups(plan, columnar, run, groups) if groups
       row = columnar.folds.map { |fold| fold_result(fold, run.state) }
       query_memory_release(owner) if owner

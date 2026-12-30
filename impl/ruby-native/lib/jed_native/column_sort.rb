@@ -115,8 +115,9 @@ module JedNative
           throw(:wide, :full) if spill_available? && taken.rows.length * reader.widest > work_mem
         end
       end
-      if outcome == :ceiling
-        # Rows are left, so the scan cannot end within the ceiling.
+      if outcome == :ceiling && streaming_sort?(plan)
+        # Rows are left, so the scan cannot end within the ceiling. A sort that starts after its scan is
+        # tested only where a row leaves it.
         debit(run.owed)
         guard
       end

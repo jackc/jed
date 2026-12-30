@@ -73,13 +73,14 @@ module JedNative
     # column and of an input. Answers the program and its layout, or nil.
     # A `priced` projection also tells what was owed when each row left, and the slot it came from.
     # `sort` is for a scan that feeds a sort, whose output is an Array for the slots of the rows and one for
-    # each key. `existence` holds the plan's hashed EXISTS nodes with their joins. With `calls` a part that
-    # has no form is left to the evaluator.
-    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, calls: false)
-      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort)
+    # each key. `existence` holds the plan's hashed EXISTS nodes with their joins. `stages` are the blocks
+    # between the table and the one the other parts belong to. With `calls` a part that has no form is left
+    # to the evaluator.
+    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, stages: [], calls: false)
+      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort, stages)
     rescue Unsupported
       begin
-        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort) if calls
+        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort, stages) if calls
       rescue Unsupported
         nil
       end
@@ -91,6 +92,9 @@ module JedNative
     # a comparison; and the bound. A value as good as the bound goes on where later keys may still decide,
     # which `equal` says.
     Sort = Struct.new(:keys, :holds, :cutoff, :descending, :equal, keyword_init: true)
+
+    # A block that filters and projects the rows of the one before it.
+    Stage = Struct.new(:filter, :projections)
 
     # `ordinals` are the columns a program reads, in the order it takes them, and `inputs` the expressions
     # it takes the values of. One that `calls` the evaluator takes the engine after those.
@@ -107,7 +111,8 @@ module JedNative
       @work = 'work'
     end
 
-    def prepare(filter, outputs, keys, folds, priced = false, sort = nil)
+    def prepare(filter, outputs, keys, folds, priced = false, sort = nil, stages = [])
+      @staged = !stages.empty?
       line("def call(columns, first, last, inputs, state, #{priced ? 'prices' : sort&.cutoff ? 'cutoff' : 'groups'}, output)")
       @indent += 1
       prologue = @lines.length
@@ -123,6 +128,7 @@ module JedNative
       @indent += 1
       line('row += 1')
       open_segment('(last - first)')
+      stages.each { |stage| emit_stage(stage) }
       filter.is_a?(Array) ? emit_steps(filter) : emit_filter(filter) if filter
       kept = @segments.last
       kept[:needed] = true
@@ -393,9 +399,11 @@ module JedNative
 
     def column(expression)
       ordinal = expression.value
-      raise Unsupported unless ordinal.is_a?(Integer) && ordinal.between?(0, @columns.length - 1)
+      raise Unsupported unless ordinal.is_a?(Integer) && ordinal.between?(0, (@width || @columns.length) - 1)
       known = @scopes.reverse_each.find { |scope| scope[ordinal] }
-      return known[ordinal] if known
+      return known[ordinal].tap { |read| raise Unsupported unless read.form == form_of(expression.type) } if known
+      # The column of a stage that has no form.
+      raise Unsupported if @width
       definition = @columns[ordinal]
       form = ColumnForms.of(definition)
       raise Unsupported unless form && form == form_of(expression.type) && definition[:type] != 'f32'
@@ -418,7 +426,8 @@ module JedNative
     # A parameter or a column of the query around the block has one value for the whole run.
     def input(expression)
       form = form_of(expression.type)
-      raise Unsupported if form == :decimal
+      # Each block between the table and the last has its own rows around it.
+      raise Unsupported if form == :decimal || expression.kind == :outer && @staged
       slot = @inputs.index { |known| known.equal?(expression) } || (@inputs << expression).length - 1
       Value.new(code: "input#{slot}", form: form, scale: 0, digits: INTEGER_DIGITS[expression.type], nullable: !@dense)
     end
@@ -769,6 +778,24 @@ module JedNative
       Value.new(code: name, form: :boolean, nullable: nullable?(left, right))
     end
 
+    # A stage pays for each row it hands on. What reads its output from here on reads its projections.
+    def emit_stage(stage)
+      emit_filter(stage.filter) if stage.filter
+      owe
+      bound = {}
+      stage.projections.each_with_index { |expression, index| bound[index] = projected(expression) }
+      @scopes = [bound]
+      @width = bound.length
+    end
+
+    # The value of a projection. A bare column that no program holds matters only to what reads it.
+    def projected(expression)
+      value(expression)
+    rescue Unsupported
+      raise unless expression.kind == :column
+      nil
+    end
+
     # The top AND of a WHERE stops at whatever is not true.
     # A filter in the steps its rows take: what ANDs owe on the way, and the conditions to test.
     def emit_steps(steps) = steps.each { |step| step.is_a?(Integer) ? owe(step) : emit_filter(step) }
@@ -988,6 +1015,7 @@ module JedNative
       return line('output << row') if expressions == :slots
       raise Unsupported if expressions.length > MAX_NODES
       values = expressions.map do |expression|
+        next 'nil' unless expression
         label = expression.kind == :collate ? expression.value : expression.collation
         label = nil if expression.kind != :collate && label&.lone
         expression = expression.args.first while expression.kind == :collate

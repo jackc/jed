@@ -478,6 +478,7 @@ module JedNative
     end
 
     def sum_result(expression, total, count)
+      return total / Decimal.new(count, 0, check: false) if expression.value == 'avg' && total.is_a?(Decimal)
       return Types.binary('/', total, cast_value(count, expression.type), type: expression.type) if expression.value == 'avg'
       total.is_a?(Decimal) ? total.in_range : total
     end

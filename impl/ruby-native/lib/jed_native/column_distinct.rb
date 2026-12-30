@@ -44,7 +44,7 @@ module JedNative
       run, groups = column_run(plan, columnar, width: columnar.first ? OrderUnits::FULL_SORT * CostSchedule::ORDER_WORK : 0)
       return unless run
       outcome = run.call(output: groups, fits: group_allowance(columnar, groups)) {}
-      if outcome == :ceiling
+      if outcome == :ceiling && !columnar.first
         debit(run.owed)
         guard
       end

@@ -123,10 +123,14 @@ module JedNative
         shift = offset ? offset.value : 1
         WindowAnswer.new(WindowPasses.shifted(order, values, name == 'lag' ? -shift : shift, default && evaluate(default, [])), count, window_held(order, values, args[0].type))
       when 'first_value', 'last_value'
-        extent = running_extent(resolved.frame) if args[0].kind == :column
-        return unless extent
+        return unless args[0].kind == :column
         values = window_operand(rows, args[0])
-        WindowAnswer.new(WindowPasses.edges(order, values, name == 'first_value' ? nil : extent), count, window_held(order, values, args[0].type))
+        held = window_held(order, values, args[0].type)
+        if (extent = running_extent(resolved.frame))
+          WindowAnswer.new(WindowPasses.edges(order, values, name == 'first_value' ? nil : extent), count, held)
+        elsif (frames = window_frames(order, resolved.frame))
+          WindowAnswer.new(MovingFrames.edges(order, frames, values, name == 'first_value'), count, held)
+        end
       when 'count', 'count_star', 'sum', 'avg', 'min', 'max' then typed_window_aggregate(rows, order, resolved)
       end
     end
@@ -139,6 +143,13 @@ module JedNative
       when :unbounded then :partition
       when :current_row then frame[:mode] == :rows ? :row : :peers
       end
+    end
+
+    # The frame of each row, or nil where its bounds are distances between keys or it leaves rows out.
+    def window_frames(order, frame)
+      return unless [nil, :no_others].include?(frame[:exclude])
+      return if frame[:mode] == :range && [frame[:start], frame[:end]].any? { |bound| bound[:kind] == :offset }
+      MovingFrames.bounds(order, frame)
     end
 
     # The operand of each row as the evaluator reads it: text carries its collation.
@@ -156,34 +167,47 @@ module JedNative
 
     def typed_window_aggregate(rows, order, resolved)
       call, argument = resolved.call, resolved.call.args.first
+      return unless call.args.length == 1 && %i[star column].include?(argument.kind)
       extent = running_extent(resolved.frame)
-      return unless extent && call.args.length == 1 && %i[star column].include?(argument.kind)
+      frames = window_frames(order, resolved.frame) unless extent
+      return unless extent || frames
+      values = window_operand(rows, argument) unless argument.kind == :star
+      # Only a frame that is written out keeps its operands, and those of the rows no frame has are never read.
+      held = values && resolved.spec[:frame] ? window_held(order, values, argument.type) : 0
+      return if frames && held.positive? && !MovingFrames.whole?(order, frames)
       units = 2 * rows.length
-      return WindowAnswer.new(WindowPasses.counts(order, nil, extent), units, 0) if argument.kind == :star
-      values = window_operand(rows, argument)
-      # Only a frame that is written out keeps its operands.
-      held = resolved.spec[:frame] ? window_held(order, values, argument.type) : 0
       case call.value
-      when 'count' then return WindowAnswer.new(WindowPasses.counts(order, values, extent), units, held)
+      when 'count', 'count_star'
+        return WindowAnswer.new(WindowPasses.counts(order, values, extent), units, held) if extent
+        answers, moved = MovingFrames.counts(order, frames, values)
+        return WindowAnswer.new(answers, rows.length + moved, held)
       when 'min', 'max'
-        sample = values.find { |value| !value.nil? }
         # Comparing text costs by its length.
-        return if sample.is_a?(String)
-        codes = KeyOrder.codes(values) or return
-        return WindowAnswer.new(WindowPasses.extremes(order, values, codes, call.value == 'min', extent), units, held)
+        return if values.find { |value| !value.nil? }.is_a?(String)
+        codes, least = KeyOrder.codes(values) || return, call.value == 'min'
+        return WindowAnswer.new(WindowPasses.extremes(order, values, codes, least, extent), units, held) if extent
+        answers, folded = MovingFrames.extremes(order, frames, values, codes, least)
+        return WindowAnswer.new(answers, rows.length + folded, held)
       end
       integers, scale = window_sum_inputs(values, call.type)
       return unless integers
-      totals, work = WindowPasses.sums(order, integers, call.type == 'decimal' && scale)
+      decimal = call.type == 'decimal' && scale
+      if extent
+        totals, work = WindowPasses.sums(order, integers, decimal)
+        counts = WindowPasses.counts(order, values, :row) if call.value == 'avg'
+        units += work
+      else
+        totals, counts, folded = MovingFrames.sums(order, frames, integers, decimal)
+        units = rows.length + folded
+      end
       # A sum outside its type is an error wherever a row reads it.
-      return if call.type == 'i64' && call.value == 'sum' && totals.any? { |total| total && total.bit_length > 63 }
+      return if call.type == 'i64' && totals.any? { |total| total && total.bit_length > 63 }
       if call.value == 'avg'
-        counts = WindowPasses.counts(order, values, :row)
         totals = totals.each_with_index.map { |total, number| total && sum_result(call, Decimal.new(total, scale, check: false), counts[number]) }
-      elsif call.type == 'decimal'
+      elsif decimal
         totals.map! { |total| total && Decimal.new(total, scale, check: false).in_range }
       end
-      WindowAnswer.new(WindowPasses.spread(order, totals, extent), units + work, held)
+      WindowAnswer.new(extent ? WindowPasses.spread(order, totals, extent) : totals, units, held)
     end
 
     # The operands of a sum as Integers at one scale, or nil.
@@ -382,6 +406,191 @@ module JedNative
         end
       end
       [answers, work]
+    end
+  end
+
+  # Frames that move with the row. A frame is the places [low, high) in the window order of the rows it
+  # has. An aggregate that cannot take a row back folds the frame again when its start moves, and pays for
+  # that (window.md §6), though a sum here comes from the sums up to each place.
+  module MovingFrames
+    module_function
+
+    # The low and high bounds of each place.
+    def bounds(order, frame)
+      start, finish = [frame[:start], frame[:end]].map do |bound|
+        next if bound[:kind] == :unbounded
+        bound[:kind] == :current_row ? 0 : bound[:direction] == :preceding ? -bound[:offset] : bound[:offset]
+      end
+      lows, highs = [], []
+      if frame[:mode] == :rows
+        WindowPasses.each_partition(order) do |first, last|
+          (first...last).each do |place|
+            low = start ? (place + start).clamp(first, last) : first
+            high = finish ? (place + finish + 1).clamp(first, last) : last
+            lows << low
+            highs << (high > low ? high : low)
+          end
+        end
+        return [lows, highs]
+      end
+      peers = nil
+      WindowPasses.each_peers(order) do |from, to, first, last, peer|
+        peers = peer_starts(order, first, last) if peer.zero?
+        low = start ? peer_edge(peers, peer + start) : first
+        high = finish ? peer_edge(peers, peer + finish, 1) : last
+        high = low if high < low
+        (to - from).times do
+          lows << low
+          highs << high
+        end
+      end
+      [lows, highs]
+    end
+
+    # Where each group of peers of a partition starts, and the end of the partition.
+    def peer_starts(order, first, last)
+      return (first..last).to_a unless order.groups
+      from = order.groups.bsearch_index { |start| start >= first }
+      order.groups[from..order.groups.bsearch_index { |start| start >= last }]
+    end
+
+    def peer_edge(starts, peer, after = 0)
+      return starts.first if peer.negative?
+      peer >= starts.length - 1 ? starts.last : starts[peer + after]
+    end
+
+    # Whether some frame has each row, so that every operand is read.
+    def whole?(order, frames)
+      lows, highs = frames
+      order.starts.each_cons(2).all? do |first, last|
+        filled = (first...last).select { |place| highs[place] > lows[place] }
+        !filled.empty? && lows[filled.first] == first && highs[filled.last] == last
+      end
+    end
+
+    # Yields each place with its frame, the place its fold goes on from, and whether it starts anew there.
+    # Answers how many rows are folded in all.
+    def each_fold(order, frames)
+      lows, highs = frames
+      folded = 0
+      WindowPasses.each_partition(order) do |place, last|
+        last_low = last_high = nil
+        while place < last
+          low, high = lows[place], highs[place]
+          anew = low != last_low || high < last_high
+          from = anew ? low : last_high
+          folded += high - from
+          yield place, low, high, from, anew
+          last_low, last_high = low, high
+          place += 1
+        end
+      end
+      folded
+    end
+
+    def edges(order, frames, values, least)
+      lows, highs = frames
+      answers = Array.new(values.length)
+      order.rows.each_with_index do |number, place|
+        low, high = lows[place], highs[place]
+        answers[number] = values[order.rows[least ? low : high - 1]] if high > low
+      end
+      answers
+    end
+
+    # How many rows, or values, each frame has. A count takes back the rows that leave.
+    def counts(order, frames, values)
+      upto = 0
+      present = [0]
+      order.rows.each { |number| present << (upto += values.nil? || !values[number].nil? ? 1 : 0) }
+      lows, highs = frames
+      answers = Array.new(order.rows.length)
+      moved = 0
+      WindowPasses.each_partition(order) do |place, last|
+        last_low = last_high = place
+        while place < last
+          low, high = lows[place], highs[place]
+          if high < last_high then moved += high - low
+          else moved += (low < last_high ? low : last_high) - last_low + high - (low > last_high ? low : last_high)
+          end
+          answers[order.rows[place]] = present[high] - present[low]
+          last_low, last_high = low, high
+          place += 1
+        end
+      end
+      [answers, moved]
+    end
+
+    # The sums and counts of the values of each frame, and what they cost: a unit for each addition, and
+    # with a `scale` the digit groups it works on (see WindowPasses.sums).
+    def sums(order, frames, values, scale)
+      rows = order.rows
+      upto = [0]
+      present = [0]
+      sum = count = 0
+      rows.each do |number|
+        value = values[number]
+        if value
+          sum += value
+          count += 1
+        end
+        upto << sum
+        present << count
+      end
+      answers, counts = Array.new(rows.length), Array.new(rows.length)
+      folded = each_fold(order, frames) do |place, low, high, _, _|
+        number = rows[place]
+        counts[number] = held = present[high] - present[low]
+        answers[number] = upto[high] - upto[low] if held.positive?
+      end
+      folded += addition_work(order, frames, values, scale) if scale
+      [answers, counts, folded]
+    end
+
+    def addition_work(order, frames, values, scale)
+      rows = order.rows
+      opening = (scale + 3) / 4
+      work = 0
+      total = nil
+      each_fold(order, frames) do |_, _, high, from, anew|
+        total = nil if anew
+        while from < high
+          value = values[rows[from]]
+          from += 1
+          next unless value
+          size = value < 0 ? -value : value
+          if total.nil?
+            groups = ColumnProgram.groups(size)
+            work += (groups > opening ? groups : opening) - 1 if groups > 1 || opening > 1
+            total = value
+          else
+            other = total < 0 ? -total : total
+            size = other if other > size
+            work += size < 100_000_000 ? 1 : ColumnProgram.groups(size) - 1 if size >= 10_000
+            total += value
+          end
+        end
+      end
+      work
+    end
+
+    def extremes(order, frames, values, codes, least)
+      rows = order.rows
+      answers = Array.new(rows.length)
+      best = extreme = nil
+      folded = each_fold(order, frames) do |place, _, high, from, anew|
+        best = extreme = nil if anew
+        while from < high
+          number = rows[from]
+          from += 1
+          code = codes[number]
+          next unless code && (best.nil? || (least ? code < best : code > best))
+          best = code
+          extreme = values[number]
+        end
+        answers[rows[place]] = extreme
+      end
+      [answers, folded]
     end
   end
   Engine.include(TypedWindows)

@@ -64,7 +64,6 @@ module JedNative
       return if plan.physical.probes[index] || !%i[full primary].include?((plan.physical.accesses[index] || PlanAccess::FULL).kind)
       return if plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
       return if stored[:rows].length < MIN_ROWS || labeled_collations?
-      return unless filter || stored[:rows].is_a?(PagedRows)
       scan = scan_plan(plan, index, filter, residual) if filter
       return if filter && scan.nil?
       attempt = meter_mark
@@ -108,7 +107,7 @@ module JedNative
       end
     end
 
-    # Every row of a relation on file.
+    # Every row of a relation, paid for together.
     def whole_rows(plan, index)
       stored = plan.relations[index].stored
       ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
@@ -118,7 +117,9 @@ module JedNative
       return if cost_limited? && units + stored[:rows].length >= cost_headroom
       reader = BatchRows.new(plan, index, ordinals, row_reference_columns(plan, index))
       rows = []
-      source.each { |batch, first, last| rows.concat(reader.read(batch, (first...last).to_a)) }
+      source.each do |batch, first, last|
+        rows.concat(batch.is_a?(LeafBatch) ? reader.read(batch, (first...last).to_a) : batch.slice(first, last))
+      end
       debit(units + rows.length)
       trace_scan(plan, source, index)
       rows

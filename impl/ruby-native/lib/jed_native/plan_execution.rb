@@ -543,6 +543,7 @@ module JedNative
     # The first way of grouping that takes the block's shape (cost.md §3).
     def aggregate_rows(plan)
       return grouped_rows(plan, filtered_rows(plan)) if plan.contradiction?
+      groups = fused_groups(plan) and return groups
       pipeline = open_pipeline(plan)
       return pipeline_groups(plan, pipeline) if pipeline
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
@@ -552,8 +553,10 @@ module JedNative
 
     def filtered_rows(plan)
       filter = plan.residual_filter
-      rows = column_rows(plan, 0, nil, filter, residual: true) if filter && plan.relations.length == 1 && plan.relations.first.base?
-      rows ||= column_joined_rows(plan) if plan.relations.length > 1
+      rows = if plan.relations.length > 1 then column_joined_rows(plan)
+             elsif plan.relations.length == 1
+               plan.relations.first.base? ? filter && column_rows(plan, 0, nil, filter, residual: true) : fused_rows(plan)
+             end
       return rows if rows
       rows = joined_rows(plan)
       unless filter

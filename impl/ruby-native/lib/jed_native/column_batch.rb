@@ -316,6 +316,7 @@ module JedNative
     end
 
     def row(slot) = @rows[slot]
+    def slice(first, last) = first.zero? && last == @rows.length ? @rows : @rows[first...last]
     def values(ordinal, slots) = slots.map { |slot| @rows[slot][ordinal] }
   end
 

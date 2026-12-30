@@ -85,12 +85,20 @@ module NativeTypedOperatorsTests
       end
     end
 
+    # The table, or a block over it with the same columns.
+    def table
+      pick('t', 't', 't', "(SELECT * FROM t#{where}) AS t",
+           "(SELECT id, a + 1 AS a, b, n * 2 AS n, free, f, c, day, at, NOT flag AS flag, name, pad FROM (SELECT * FROM t#{where}) y) AS t")
+    end
+
     def where = pick('', " WHERE #{condition}")
 
     def window
       partition = pick('', "PARTITION BY #{some(COLUMNS, 2).join(', ')} ")
       keys = pick('', "ORDER BY #{order(some(COLUMNS, 2))}", "ORDER BY #{order(['id'])}")
-      frame = pick('', '', '', ' ROWS UNBOUNDED PRECEDING', ' ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING',
+      frame = " #{pick('RANGE', 'GROUPS', 'ROWS')} BETWEEN #{pick('1 PRECEDING', 'CURRENT ROW')} AND #{pick('CURRENT ROW', '1 FOLLOWING', 'UNBOUNDED FOLLOWING')}"
+      frame = '' if keys.empty? || frame.include?('RANGE') && frame.match?(/1 /)
+      frame = pick(frame, frame, '', '', '', ' ROWS UNBOUNDED PRECEDING', ' ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING',
                    " ROWS BETWEEN #{@random.rand(3)} PRECEDING AND CURRENT ROW", ' ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING',
                    ' ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING', ' ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW')
       call = case @random.rand(9)
@@ -109,21 +117,21 @@ module NativeTypedOperatorsTests
     def query
       case @random.rand(13)
       when 0, 1, 2
-        "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM t#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
-      when 3, 4, 5 then "SELECT id, #{Array.new(pick(1, 1, 2)) { window }.join(', ')} FROM t#{where}#{pick('', ' ORDER BY id')}"
+        "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM #{table}#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
+      when 3, 4, 5 then "SELECT id, #{Array.new(pick(1, 1, 2)) { window }.join(', ')} FROM #{table}#{where}#{pick('', ' ORDER BY id')}"
       when 6, 7
         columns = some(COLUMNS - ['id'], 3)
-        "SELECT DISTINCT #{columns.join(', ')} FROM t#{where}#{pick('', " ORDER BY #{order(columns)}")}#{limit}"
+        "SELECT DISTINCT #{columns.join(', ')} FROM #{table}#{where}#{pick('', " ORDER BY #{order(columns)}")}#{limit}"
       when 12
         keys = some(COLUMNS - ['id'], 2)
-        "SELECT DISTINCT ON (#{keys.join(', ')}) #{some(COLUMNS).join(', ')} FROM t#{where} ORDER BY #{order(keys + pick([], ['id']))}#{limit}"
-      when 8 then "SELECT x.k, x.s FROM (SELECT a AS k, id + a AS s FROM t#{where}) x WHERE x.s > #{@random.rand(200)}#{pick('', ' ORDER BY x.k, x.s')}"
+        "SELECT DISTINCT ON (#{keys.join(', ')}) #{some(COLUMNS).join(', ')} FROM #{table}#{where} ORDER BY #{order(keys + pick([], ['id']))}#{limit}"
+      when 8 then "SELECT x.k, x.s FROM (SELECT a AS k, id + a AS s FROM #{table}#{where}) x WHERE x.s > #{@random.rand(200)}#{pick('', ' ORDER BY x.k, x.s')}"
       when 9
-        "WITH x AS (SELECT a % 5 AS k, b AS v, n, c FROM t#{where}) SELECT k, count(*), min(v), sum(n), max(c) FROM x#{pick('', ' WHERE k > 0')} GROUP BY k"
-      when 10 then "WITH x AS (SELECT a, n FROM t#{where}) SELECT count(*), sum(n), min(a) FROM x WHERE a < (SELECT max(a) FROM x)"
+        "WITH x AS (SELECT a % 5 AS k, b AS v, n, c FROM #{table}#{where}) SELECT k, count(*), min(v), sum(n), max(c) FROM x#{pick('', ' WHERE k > 0')} GROUP BY k"
+      when 10 then "WITH x AS (SELECT a, n FROM #{table}#{where}) SELECT count(*), sum(n), min(a) FROM x WHERE a < (SELECT max(a) FROM x)"
       else
         columns = some(COLUMNS - ['id'], 2).join(', ')
-        "SELECT #{columns} FROM t#{where} #{pick('UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT', 'EXCEPT ALL')} SELECT #{columns} FROM t#{where}"
+        "SELECT #{columns} FROM #{table}#{where} #{pick('UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT', 'EXCEPT ALL')} SELECT #{columns} FROM #{table}#{where}"
       end
     end
   end
