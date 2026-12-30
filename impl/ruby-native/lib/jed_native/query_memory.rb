@@ -244,7 +244,7 @@ module JedNative
       relation = super
       return relation unless @query_memory
       mask = query_memory_mask(relation.columns)
-      binding = source[:kind] == :table && @ctes[source[:name]]
+      binding = source[:kind] == :table && !source[:database] && @ctes[source[:name]]
       if binding && (!binding.respond_to?(:query) || !binding.query)
         # A materialized CTE owns its body and every reference owns a copy.
         query_memory_relation(relation, mask: mask, copy: true)

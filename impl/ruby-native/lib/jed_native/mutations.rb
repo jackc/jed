@@ -47,7 +47,10 @@ module JedNative
             if stmt[:default_values] || node[:kind] == :default || column[:identity] && stmt[:overriding] == 'user'
               nil
             else
-              fold_constants(compile(node, [])).tap { |expression| require_assignable(expression, column) }
+              expression = fold_constants(compile(node, []))
+              require_assignable(expression, column)
+              expression.extra = expression.extra.merge(values_slot: true) if site_bare_literal?(expression)
+              expression
             end
           end
         end
@@ -266,7 +269,7 @@ module JedNative
       if context_assignable?(expression, Types.normalize(column[:type]))
         # A string literal is read when the statement resolves; its type modifier applies at the store.
         if site_bare_literal?(expression) && !(column[:type] == 'date' && date_clock_offset(expression.value))
-          cast_value(expression.value, column[:type], source_type: 'text')
+          deferring_domain_checks { cast_value(expression.value, column[:type], source_type: 'text') }
         end
         return
       end

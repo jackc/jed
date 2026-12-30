@@ -26,7 +26,7 @@ module JedNative
       end
       validate_column_default(column.merge(default: node))
       expression = compile(node, [])
-      if expression.kind == :literal
+      if expression.kind == :literal && !(column[:type] == 'date' && date_clock_offset(expression.value))
         checked = column.merge(nullable: true, domain: nil)
         checked[:type_mod] = nil if expression_default?(column)
         assign(expression.value, checked, expression)

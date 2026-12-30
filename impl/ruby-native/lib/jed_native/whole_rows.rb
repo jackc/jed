@@ -16,7 +16,7 @@ module JedNative
 
     def decorate(source, columns, engine, ctes)
       return columns if source[:kind] == :join_group && !source[:alias]
-      catalog = if source[:kind] == :table && !ctes.key?(source[:name])
+      catalog = if source[:kind] == :table && (source[:database] || !ctes.key?(source[:name]))
         stored = engine.instance_variable_get(:@tables)[source[:name]]
         view = engine.instance_variable_get(:@views)[source[:name]]
         stored&.dig(:columns) || view&.dig(:schema) || view&.dig(:columns)&.map { |name| { name: name } }

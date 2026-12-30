@@ -40,7 +40,7 @@ module JedNative
         element = expression.type.delete_suffix('[]')
         expression.args = expression.args.map do |arg|
           if arg.type.to_s.end_with?('[]') then convert_to_common(arg, expression.type)
-          else %w[f32 f64].include?(element) ? float_argument(arg, element) : arg
+          else %w[f32 f64].include?(element) ? float_element(arg, element) : arg
           end
         end
       when :cast
@@ -104,7 +104,7 @@ module JedNative
           # Float pairs widen in the operator. Crossing into the float
           # family and interval scaling need an explicit float8 operand.
           if %w[* /].include?(expression.value) && [left.type, right.type].include?('interval')
-            expression.args = expression.args.map { |arg| float_argument(arg, 'f64') }
+            expression.args = expression.args.map { |arg| float_cast(arg, 'f64') }
           elsif [left.type, right.type].any? { |t| %w[f32 f64].include?(t) }
             expression.args = expression.args.map { |arg| %w[f32 f64].include?(arg.type) ? arg : float_argument(arg, 'f64') }
           end
@@ -208,19 +208,33 @@ module JedNative
       [left, right]
     end
 
+    # A numeric constant beside a float is read as that float; any other exact
+    # value converts per row.
     def float_argument(arg, target)
       return arg unless FunctionCatalog::CAST_MODES[[arg.type, target]] == 'implicit'
-      if arg.kind == :literal && arg.value.is_a?(String) && arg.extra.is_a?(Hash) && arg.extra[:untyped]
-        return Expression.new(kind: :literal, type: target, value: cast_value(arg.value, target, source_type: arg.type))
-      end
+      return float_cast(arg, target) unless arg.kind == :literal && arg.extra.is_a?(Hash) && arg.extra[:untyped]
+
+      Expression.new(kind: :literal, type: target, value: cast_value(arg.value, target, source_type: arg.type))
+    end
+
+    def float_cast(arg, target)
+      return arg unless FunctionCatalog::CAST_MODES[[arg.type, target]] == 'implicit'
       Expression.new(kind: :cast, type: target, args: [arg])
+    end
+
+    # An element outside the float's range is reported where execution reaches it.
+    def float_element(arg, target)
+      float_argument(arg, target)
+    rescue Error => error
+      raise if arg.value.is_a?(String) || error.sqlstate != '22003'
+      float_cast(arg, target)
     end
 
     # An input of a common-type site as that type. A float takes an ordinary
     # charged cast, an array whose elements change a free one, and any other
     # value converts with the result (types.md §4, cost.md §3).
     def convert_to_common(expression, type)
-      return float_argument(expression, type) if %w[f32 f64].include?(type)
+      return float_cast(expression, type) if %w[f32 f64].include?(type)
       return expression unless type.to_s.end_with?('[]') && expression.type.to_s.end_with?('[]')
       return expression unless element_widens?(expression.type.delete_suffix('[]'), type.delete_suffix('[]'))
       Expression.new(kind: :cast, type: type, args: [expression], extra: { kind: :cast, type: type, implicit: true, unify: true })

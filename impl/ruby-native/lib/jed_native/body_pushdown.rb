@@ -16,7 +16,7 @@ module JedNative
       query = if %i[subquery derived].include?(source[:kind])
         source[:query]
       elsif source[:kind] == :table
-        binding = @ctes[source[:name]]
+        binding = @ctes[source[:name]] unless source[:database]
         binding.respond_to?(:query) ? (binding.query if cte_body_pushable?(source[:name])) : plain_view(source[:name])&.dig(:query)
       end
       return [source, terms] unless query

@@ -729,7 +729,7 @@ module JedNative
       case source[:kind]
       when :table, nil
         name = source[:name]
-        if @ctes.key?(name)
+        if !source[:database] && @ctes.key?(name)
           rel = @ctes[name]
           charge_each(rel.rows.length, CostSchedule::CTE_SCAN_ROW)
         elsif plain_view?(name)

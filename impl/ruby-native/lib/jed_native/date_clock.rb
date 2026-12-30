@@ -36,7 +36,8 @@ module JedNative
         unless source&.kind == :literal && source.extra&.dig(:untyped)
           raise Error.new('22007', 'clock-relative date data requires an explicit cast')
         end
-        charge_checked
+        # A literal VALUES slot is no node of its own: only the clock read is charged.
+        charge_checked unless source.extra[:values_slot]
         value = date_clock_value(offset)
       end
       super(value, column, source)

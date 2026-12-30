@@ -318,7 +318,7 @@ module JedNative
       base_columns = table_columns(table(top[:table]), label)
       context = {
         filter: top[:predicate] && relabel_view_targets(top[:predicate], label),
-        checks: top[:checks].map { |node| compile_source_order_filter(relabel_view_targets(node, label), base_columns) }
+        checks: top[:checks].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), base_columns)] }
       }
       [rewritten, context]
     end
@@ -675,8 +675,9 @@ module JedNative
       if view_context
         actions.each do |_, _, new_row, _|
           next unless new_row
-          view_context[:checks].each do |predicate|
-            raise Error.new('44000', 'new row violates check option for view') unless evaluate(predicate, new_row) == true
+          view_context[:checks].each do |name, predicate|
+            next if evaluate(predicate, new_row) == true
+            raise Error.new('44000', %(new row violates check option for view "#{name}"))
           end
         end
       end

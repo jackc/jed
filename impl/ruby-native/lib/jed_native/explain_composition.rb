@@ -81,7 +81,7 @@ module JedNative
     end
 
     def plan_relation(source, statement, scope)
-      binding = source[:kind] == :table && @ctes[source[:name]]
+      binding = source[:kind] == :table && !source[:database] && @ctes[source[:name]]
       return super unless binding && binding.instance_variable_defined?(:@native_plan_rows)
       count = binding.instance_variable_get(:@native_plan_rows)
       if binding.instance_variable_get(:@native_plan_inline)
@@ -140,7 +140,7 @@ module JedNative
     end
 
     def source_relation(source)
-      start = @cost if @explain_runtime_plans && source[:kind] == :table && @ctes[source[:name]]
+      start = @cost if @explain_runtime_plans && source[:kind] == :table && !source[:database] && @ctes[source[:name]]
       result = super
       if start && (node = source[:native_cte_profile])
         node.actual += @cost - start

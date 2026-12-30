@@ -115,11 +115,13 @@ module JedNative
     end
 
     def assign(value, column, source = nil)
+      return super if @domain_checks_deferred
+
       use = column[:domain]
       unless use
         return super if @domains.empty? || !composite_type_has_domains?(column[:type])
 
-        result = super
+        result = deferring_domain_checks { super }
         domain_check(result, [:composite, column[:type]])
         return result
       end
@@ -145,12 +147,38 @@ module JedNative
         result.instance_variable_set(:@native_collation, label) if label
         return result
       end
-      expression = super
-      if node[:kind] == :cast && expression.kind != :domain_check && !@domains.empty? && composite_has_domains?(expression.type)
+      if node[:kind] == :cast && !@domains.empty? && composite_has_domains?(Types.normalize(node[:type]))
+        expression = deferring_domain_checks { super }
+        return expression if expression.kind == :domain_check
+
         return Expression.new(kind: :domain_check, type: expression.type, value: [:composite, expression.type], args: [expression],
                               extra: { charge: false, type_mod: nil })
       end
-      expression
+      super
+    end
+
+    # A domain's check runs where it is evaluated (domain.md §4), so its value
+    # is no constant to an index bound or the growth rule (cost.md §8.1).
+    def constant_expression?(expression)
+      return false if expression.is_a?(Expression) && expression.kind == :domain_check
+
+      super
+    end
+
+    # A cast to a composite is checked where its value is used: by its own
+    # domain_check, or by the assignment it feeds.
+    def runtime_cast(value, type, source_type)
+      return super if @domains.empty? || !composite_type_has_domains?(type)
+
+      deferring_domain_checks { super }
+    end
+
+    # A composite's fields convert before the whole value is checked once.
+    def deferring_domain_checks
+      previous, @domain_checks_deferred = @domain_checks_deferred, true
+      yield
+    ensure
+      @domain_checks_deferred = previous
     end
 
     def evaluate(expression, row, group = nil)

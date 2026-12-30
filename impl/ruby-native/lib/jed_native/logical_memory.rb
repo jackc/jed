@@ -110,7 +110,8 @@ module JedNative
       # Free only over elements written as literals. A typed literal outside the
       # fold domain kept its constructor from folding, so it was never a bare one.
       return false if expression.args.any? do |arg|
-        arg.extra.is_a?(Hash) && arg.extra[:folded_from] || arg.kind == :literal && !fold_constant?(arg)
+        folded = arg.extra[:folded_from] if arg.extra.is_a?(Hash)
+        folded && !literal_container?(folded) || arg.kind == :literal && !fold_constant?(arg)
       end
 
       expression.args.all? { |arg| literal_container?(arg) }

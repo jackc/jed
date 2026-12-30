@@ -92,7 +92,7 @@ module JedNative
 
     def source_relation(source)
       view = source[:kind] == :table && plain_view(source[:name])
-      return super unless view && !@ctes.key?(source[:name])
+      return super unless view && (source[:database] || !@ctes.key?(source[:name]))
       names = view_schema(view).map { |column| column[:name] }
       (source[:columns] || []).each_with_index { |name, index| names[index] = name }
       raise Error.new('42P10', 'too many view column aliases') if names.length > view_schema(view).length
@@ -439,7 +439,7 @@ module JedNative
         end
       end
       previous_checks, previous_visibility = @view_write_checks, @view_conflict_visibility
-      @view_write_checks = plan[:checks].map { |node| compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label)) }
+      @view_write_checks = plan[:checks].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label))] }
       @view_conflict_visibility =
         if operation == :insert && statement.dig(:on_conflict, :action) == :update
           plan[:visibility].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label))] }
@@ -463,8 +463,9 @@ module JedNative
     end
 
     def validate_view_candidate(_table, row)
-      (@view_write_checks || []).each do |predicate|
-        raise Error.new('44000', 'new row violates view CHECK OPTION') unless evaluate(predicate, row) == true
+      (@view_write_checks || []).each do |name, predicate|
+        next if evaluate(predicate, row) == true
+        raise Error.new('44000', %(new row violates check option for view "#{name}"))
       end
     end
 
@@ -503,12 +504,14 @@ module JedNative
       end
       raise Error.new('55000', 'view has no updatable columns') if operation != :delete && writable.empty?
       predicate = rewrite_view_value(query[:where], input_map, [label], nil)
-      checks = child[:checks].dup
-      if view[:check_option]
-        condition = view[:check_option] == :local ? predicate : conjunction(child[:predicate], predicate)
-        checks << condition if condition
-      end
-      visibility = child[:visibility] + (predicate ? [[view[:name], predicate]] : [])
+      own = predicate ? [[view[:name], predicate]] : []
+      visibility = child[:visibility] + own
+      # views.md §15.6: CASCADED checks every view below, LOCAL those with their own option.
+      checks = case view[:check_option]
+               when nil then child[:checks]
+               when :local then child[:checks] + own
+               else visibility
+               end
       { table: child[:table], columns: columns, writable: writable,
         predicate: conjunction(child[:predicate], predicate), checks: checks, visibility: visibility, defaults: defaults }
     end
@@ -722,7 +725,7 @@ module JedNative
       label = source[:alias] || source[:name]
       columns = case source[:kind]
                 when :table
-                  if ctes.key?(source[:name])
+                  if !source[:database] && ctes.key?(source[:name])
                     ctes[source[:name]]
                   elsif (view = @views[source[:name]])
                     source = source.merge(view_bound_relation: true)
