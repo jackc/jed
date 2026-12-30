@@ -248,7 +248,7 @@ module JedNative
       return 'integer' if integer_type?(type) && constant.value.is_a?(Integer)
       return 'float' if FLOAT_TYPES.include?(type)
       return nil if type.end_with?('[]') || type == 'record' || type == 'bpchar' || Types::RANGES.key?(type) || %w[json jsonb jsonpath].include?(type)
-      return nil if constant.value.is_a?(Array)
+      return nil if constant.value.is_a?(Array) || @engine.enum_type(type)
 
       type
     end

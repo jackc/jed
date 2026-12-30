@@ -729,8 +729,14 @@ module JedNative
         type = first ? types[first] : 'bpchar'
       end
       type = untyped if untyped && !known?(type) && nodes.any? { |node| node[:kind] == :param }
+      # A result that is a container does not type a bare parameter (api.md §5).
+      nodes = nodes.reject { |node| node[:kind] == :param } if untyped == 'text' && container?(type)
       nodes.each { |node| expression(node, scope, type) } if @count.positive? && known?(type)
       type
+    end
+
+    def container?(type)
+      type.end_with?('[]') || Types::RANGES.key?(type) || !@engine.instance_variable_get(:@types)[type].nil?
     end
 
     def common(left, right, comparison: false)
