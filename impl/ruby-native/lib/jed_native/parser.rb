@@ -2046,11 +2046,10 @@ module JedNative
         element
       end
       expect(')')
-      include_columns = accept('include') ? name_list : []
       where = accept('where') ? written { expression } : nil
       { kind: :create_index, name: name, table: table, database: database, unique: unique,
         if_not_exists: skip, method: method, elements: elements, columns: elements.map { |item| item[:expr][:name] },
-        include: include_columns, where: where }
+        where: where }
     end
 
     # RESTART belongs to the ALTER forms only (sequences.md §15).
