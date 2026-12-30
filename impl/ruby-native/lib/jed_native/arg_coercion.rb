@@ -29,8 +29,10 @@ module JedNative
 
     # A bare string literal in an array or range slot is an unknown argument
     # (functions.md §9.1): it reads as the array or range the other arguments
-    # bind. Answers each such slot's type by position.
-    def container_literals(name, types, literals)
+    # bind, the common type of a widening family (array-functions.md §2.1). Answers
+    # each such slot's type by position. A call those types do not match answers
+    # none, so that it is refused before the literal is read.
+    def container_literals(name, types, literals, engine)
       return {} unless literals.any?
       signatures = FunctionCatalog::SIGNATURES[name].map(&:first)
       slots = signatures.find { |families| families.length == types.length }
@@ -42,13 +44,22 @@ module JedNative
 
       bound = nil
       slots.each_with_index do |slot, index|
-        next if bound || open.include?(index) || !slot.start_with?('any') || %w[null unknown].include?(types[index])
+        next if open.include?(index) || !slot.start_with?('any') || %w[null unknown].include?(types[index])
         return {} unless slot_matches?(slot, types[index])
-        bound = slot.end_with?('array') ? types[index].delete_suffix('[]') : types[index]
+        own = slot.end_with?('array') ? types[index].delete_suffix('[]') : types[index]
+        bound = bound ? common_element(engine, bound, own) : own
+        return {} if bound.nil? || bound == 'record' || bound.end_with?('[]')
       end
       bound ||= 'text' if slots.any? { |slot| slot.start_with?('anycompatible') }
       raise Error.new('42804', 'could not determine polymorphic type because input has type unknown') unless bound
       open.to_h { |index| [index, slots[index] == 'anyrange' ? bound : "#{bound}[]"] }
+    end
+
+    def common_element(engine, left, right)
+      engine.common_type(left, right)
+    rescue Error => error
+      raise unless error.sqlstate == '42804'
+      nil
     end
 
     def admits?(slot, type)
@@ -203,7 +214,11 @@ module JedNative
           next argument unless type == 'decimal' && Types::INTEGER_BITS.key?(Types.base(argument.type))
           next Expression.new(kind: :numeric_context, type: 'decimal', args: [argument])
         end
-        argument.value = cast_value(argument.value, type, source_type: argument.type) if argument.kind == :literal
+        if argument.kind == :literal
+          integer = Types::INTEGER_BITS.key?(argument.type)
+          argument.value = cast_value(argument.value, type, source_type: argument.type)
+          argument.extra = (argument.extra || {}).merge(native_integer_bound: true) if integer && type == 'decimal'
+        end
         argument.type = type
         argument
       end
@@ -225,7 +240,7 @@ module JedNative
           end
         end
         literals = arguments.map { |argument| argument.kind == :literal && argument.extra&.dig(:untyped) && argument.value.is_a?(String) }
-        ArgCoercion.container_literals(node[:name], arguments.map(&:type), literals).each do |index, type|
+        ArgCoercion.container_literals(node[:name], arguments.map(&:type), literals, self).each do |index, type|
           arguments[index].value = cast_value(arguments[index].value, type)
           arguments[index].type = type
         end
@@ -250,7 +265,7 @@ module JedNative
       name = node[:name].to_s.downcase
       if ArgCoercion.eligible?(node) && FunctionCatalog::SIGNATURES.key?(name) && !node[:args].any? { |argument| argument[:kind] == :param }
         types = node[:args].map { |argument| expression(argument, scope) }
-        containers = ArgCoercion.container_literals(name, types, node[:args].map { |argument| Types.untyped_string?(argument) })
+        containers = ArgCoercion.container_literals(name, types, node[:args].map { |argument| Types.untyped_string?(argument) }, @engine)
         unless containers.empty?
           containers.each { |index, type| types[index] = type }
           return Functions.return_type(name, types)

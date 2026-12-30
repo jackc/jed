@@ -172,3 +172,18 @@ SELECT array_cat(ARRAY[ARRAY[1,2]], ARRAY[ARRAY[3,4,5]]) FROM t WHERE id = 1
 # An element-type conflict matches no overload (42883).
 statement error 42883
 SELECT array_cat(ARRAY[1,2], ARRAY['a','b']) FROM t WHERE id = 1
+
+# --- a NULL array has no position to start from, and no operator adds to an array -----------------
+query I
+SELECT array_position(NULL::int[], 1, NULL)
+----
+NULL
+
+statement error 22004
+SELECT array_position(ARRAY[1], 1, NULL)
+
+statement error 42883
+SELECT ARRAY[1] + 1
+
+statement error 42883
+SELECT ARRAY[1] * ARRAY[2]

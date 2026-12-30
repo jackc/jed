@@ -28,7 +28,10 @@ module JedNative
         args = args.each_with_index.map do |arg, index|
           target = index < 2 ? element : 'text'
           if arg[:kind] == :literal && (arg[:untyped] || arg[:value].nil?)
-            if arg[:value].is_a?(Numeric) || arg[:type] == 'decimal' || arg[:value].nil?
+            if (bounds = Types::INTEGER_BOUNDS[target]) && arg[:value].is_a?(Integer) && !arg[:value].between?(bounds[0], bounds[1] - 1)
+              # The call refuses it when it runs.
+              arg
+            elsif arg[:value].is_a?(Numeric) || arg[:type] == 'decimal' || arg[:value].nil?
               { kind: :literal, value: cast_value(arg[:value], target), type: target }
             else
               SourcePosition.keep(arg, { kind: :cast, type: target, expr: arg })

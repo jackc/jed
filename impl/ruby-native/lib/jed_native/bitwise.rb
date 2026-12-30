@@ -31,7 +31,9 @@ module JedNative
       shift = Bitwise::SHIFTS.include?(op)
       return nil if shift && [left, right].any? { |operand| Types::RANGES.key?(operand.type) }
       names = [left, right].map { |operand| bitwise_operand_name(operand) }
-      if names.all?('unknown')
+      # A subquery without a type is not a literal, so a string beside it is text.
+      literals = [left, right].count { |operand| operand.kind == :literal }
+      if names.all?('unknown') && (literals != 1 || [left, right].none? { |operand| string_literal?(operand) })
         raise Error.new('42725', "operator is not unique: unknown #{op} unknown")
       end
       # Beside a typed operand, & | # name a string literal by its text type.

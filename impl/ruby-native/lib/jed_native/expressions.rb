@@ -171,16 +171,6 @@ module JedNative
       !!(wanted && actual && actual > wanted)
     end
 
-    def assign_range_element(op, left, right)
-      if op == '@>' && narrowed_range_element?(left.type, right.type)
-        [left, Expression.new(kind: :host_conversion, type: Types::RANGES[left.type], args: [right])]
-      elsif op == '<@' && narrowed_range_element?(right.type, left.type)
-        [Expression.new(kind: :host_conversion, type: Types::RANGES[right.type], args: [left]), right]
-      else
-        [left, right]
-      end
-    end
-
     def binary_type(op, left, right)
       if CONTAINER_OPERATORS.include?(op) && !container_operands?(op, left, right) || JsonOperations::JSON_ONLY_OPERATORS.include?(op) && !%w[unknown json jsonb].include?(left)
         raise Error.new('42883', "operator does not exist: #{left} #{op} #{right}")

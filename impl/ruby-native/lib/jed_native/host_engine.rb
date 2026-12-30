@@ -778,7 +778,7 @@ module JedNative
         end
         return super unless value.is_a?(HostValue)
         charge_checked
-        explicit_modifier(render_value(value, expression.args.first.type, meter: true), expression.type, expression.extra[:type_mod])
+        explicit_modifier(render_metered(value, expression.args.first.type), expression.type, expression.extra[:type_mod])
       when :binary
         if Resolution::COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
           charge_checked
@@ -796,7 +796,7 @@ module JedNative
       target, source = expression.type.delete_suffix('[]'), expression.args.first.type.delete_suffix('[]')
       elements = array.map do |element|
         next if element.nil?
-        explicit_modifier(cast_value(render_value(element, source, meter: true), target, source_type: 'text'), target, expression.extra[:type_mod])
+        explicit_modifier(cast_value(render_metered(element, source), target, source_type: 'text'), target, expression.extra[:type_mod])
       end
       ArrayValue.new(elements, element_type: target, dimensions: array.dimensions, lower_bounds: array.lower_bounds)
     end
@@ -1379,16 +1379,21 @@ module JedNative
       super
     end
 
-    def render_value(value, type = nil, meter: false)
+    def zone_render_count(value)
+      return super unless value.is_a?(HostValue)
+      value.host_type&.codec == 'timestamptz_io' ? zone_render_count(Types.from_storage_value('timestamptz', value.lane)) : 0
+    end
+
+    def render_value(value, type = nil)
       if value.is_a?(HostValue) && value.host_type&.codec == 'timestamptz_io'
-        return render_value(Types.from_storage_value('timestamptz', value.lane), 'timestamptz', meter: meter)
+        return render_value(Types.from_storage_value('timestamptz', value.lane), 'timestamptz')
       end
       super
     end
 
     def cast_value(value, type, source_type: nil)
       if type == 'text' && value.is_a?(HostValue) && value.host_type&.codec == 'timestamptz_io'
-        return render_value(value, source_type, meter: true)
+        return render_metered(value, source_type)
       end
       if (value.is_a?(HostValue) || value.is_a?(ArrayValue)) && (host_involved?(type.to_s) || value.is_a?(HostValue) && registered_cast(value.type_name, type.to_s))
         converted = host_convert_value(value, type)
@@ -1871,7 +1876,7 @@ module JedNative
 
     # A host value in JSON is a string of its output (host-types.md §4).
     def json_image_text(value, type, expression = nil, pretty: false)
-      return JsonValue.escape(render_value(value, type, meter: true)) if value.is_a?(HostValue)
+      return JsonValue.escape(render_value(value, type)) if value.is_a?(HostValue)
       super
     end
 

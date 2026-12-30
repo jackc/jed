@@ -281,6 +281,8 @@ module JedNative
       return nil if call &&
                     LogicalMemory.payload(value, expression.type) > FOLD_MAX_CALL_BYTES
       folded = Expression.new(kind: :literal, type: expression.type, value: value, extra: { folded: true, folded_from: expression })
+      # An integer in a decimal slot stays an integer constant.
+      folded.extra[:native_integer_bound] = true if expression.kind == :numeric_context
       label = expression.instance_variable_get(:@native_collation)
       folded.instance_variable_set(:@native_collation, label) if label
       folded
