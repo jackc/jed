@@ -260,7 +260,7 @@ counts the rows that reach it and the counts are multiplied at the end of the ru
 on the size of a value is added up row by row. A program supports integer and decimal arithmetic, integer
 and decimal casts, comparisons of one type, IN lists, BETWEEN, three-valued logic, CASE, COALESCE, LIKE
 with a simple pattern, and text length. One unsupported part declines the block. Text leaves a program with
-the collation label of its expression, as it leaves the evaluator.
+the collation label that the evaluator would give it.
 
 A fold of bare columns without a filter or groups needs no program. Each batch keeps the count, sum,
 least and greatest value of a column, and the fold adds those up. The size work of a decimal sum is

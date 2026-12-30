@@ -121,6 +121,7 @@ module NativeCompiledColumnsTests
   end
 
   QUERIES = [
+    'SELECT id, c, c COLLATE "C" FROM t WHERE a < 500',
     'SELECT id, a, c, d FROM t WHERE a < 100 AND b > 1000',
     "SELECT long, day FROM t WHERE c = 'aa' OR long LIKE 'bb%'",
     'SELECT id FROM t WHERE id > 40 AND id <= 900 AND (a BETWEEN 5 AND 300 OR s IN (1, 2, NULL))',

@@ -672,6 +672,7 @@ module JedNative
       raise Unsupported if expressions.length > MAX_NODES
       values = expressions.map do |expression|
         label = expression.kind == :collate ? expression.value : expression.collation
+        label = nil if expression.kind != :collate && label&.lone
         expression = expression.args.first while expression.kind == :collate
         read = loaded(expression)
         type = expression.type
