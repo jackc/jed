@@ -490,17 +490,8 @@ module JedNative
 
     WRITING_KINDS = %i[insert update delete merge truncate create_table drop_table alter_table create_view alter_view drop_view create_matview refresh_matview drop_matview alter_matview create_type drop_type alter_type create_enum create_domain alter_domain drop_domain create_function alter_function drop_function create_cast drop_cast create_operator drop_operator create_aggregate drop_aggregate create_index drop_index reindex analyze create_sequence drop_sequence alter_sequence].freeze
 
-    # A prepared statement asks at each run, so its tree keeps the answer.
-    def self.statement_writes?(statement)
-      return false unless statement.is_a?(Hash)
-      return statement.instance_variable_get(:@native_writes) if statement.instance_variable_defined?(:@native_writes)
-      writes = statement_part_writes?(statement)
-      statement.instance_variable_set(:@native_writes, writes) unless statement.frozen?
-      writes
-    end
-
     # A nested query is as deep as the parser allows, and a cursor's Fiber has a small stack.
-    def self.statement_part_writes?(statement)
+    def self.statement_writes?(statement)
       pending = [statement]
       while (node = pending.pop)
         next unless node.is_a?(Hash)
