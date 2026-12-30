@@ -75,6 +75,12 @@ module JedNative
       end
     end
 
+    # Whether a column holds decimals of any scale, which have no typed form.
+    def free_decimal?(column) = decimal?(column) && fixed_scale(column).nil?
+
+    # Whether a stored column is a decimal, and not a host type that is stored as one.
+    def decimal?(column) = column[:type].instance_of?(String) && column[:type] == 'decimal'
+
     # The scale every value of a decimal column has, or nil.
     def fixed_scale(column)
       precision, scale = modifier(column)
@@ -223,6 +229,48 @@ module JedNative
       false
     end
 
+    # What a Decimal and its place in an Array take, with a coefficient that is an immediate.
+    DECIMAL_BYTES = 48
+
+    # The values of a region of decimals of any scale, or nil when one of them is one `decimal` leaves.
+    def decimals(region)
+      return unless region[:ends]
+      body, low = region[:body], 0
+      region[:ends].map do |high|
+        span = body.byteslice(low, high - low)
+        low = high
+        next if span.empty?
+        decimal(span) || (return nil)
+      end.freeze
+    end
+
+    # A decimal from its bytes (format.md "Value codec"), or nil when it is compressed, kept outside the
+    # leaf or not as the codec writes it.
+    def decimal(span)
+      return if span.bytesize < 6
+      tag, flags, scale, count, *groups = span.unpack('CCnnn*')
+      return unless tag.zero? && flags < 2 && groups.length == count && span.bytesize == 6 + 2 * count
+      coefficient = 0
+      groups.each do |group|
+        return if group > 9999
+        coefficient = coefficient * 10_000 + group
+      end
+      Decimal.new(flags.zero? ? coefficient : -coefficient, scale)
+    end
+
+    # The value at `slot` of a region of decimals of one scale.
+    def fixed_decimal(column, region, slot)
+      scale, width = ColumnForms.fixed_scale(column), region[:width]
+      return if scale.nil? || width.nil? || (region[:bitmap].getbyte(slot / 8) & (0x80 >> (slot % 8))) != 0
+      coefficient = case width
+                    when 2 then region[:body].unpack1('n', offset: slot * 2) - 32_768
+                    when 4 then region[:body].unpack1('N', offset: slot * 4) - BIAS32
+                    when 8 then region[:body].unpack1('Q>', offset: slot * 8) - BIAS64
+                    else return
+                    end
+      Decimal.new(coefficient, scale, check: false)
+    end
+
     def decode_text(region, count, &large)
       if (codes = region[:codes])
         used = codes.uniq
@@ -277,16 +325,22 @@ module JedNative
     # The rows at `slots`, with the values of `ordinals` alone. nil when one of those has no typed form or
     # was left in storage.
     def rows(slots, ordinals, width)
-      return if ordinals.any? { |ordinal| (typed = column(ordinal)).nil? || typed.stored? }
+      return if ordinals.any? { |ordinal| (typed = column(ordinal)) ? typed.stored? : decimals(ordinal).nil? }
       return Array.new(slots.length) { Array.new(width) } if ordinals.empty?
       absent = Array.new(slots.length)
       Array.new(width) { |ordinal| ordinals.include?(ordinal) ? values(ordinal, slots) : absent }.transpose
     end
 
+    # The engine's values of a decimal column whose scales may differ, or nil.
+    def decimals(ordinal) = (@leaf.decimals(ordinal) if ColumnForms.free_decimal?(@rows.columns[ordinal]))
+
     # The engine's values of a column at `slots`.
     def values(ordinal, slots)
       typed = @leaf.column(ordinal)
-      return slots.map { |slot| row(slot)[ordinal] } unless typed
+      unless typed
+        values = decimals(ordinal) or return slots.map { |slot| row(slot)[ordinal] }
+        return slots.length == length ? values : values.values_at(*slots)
+      end
       values = slots.length == length ? typed.values : typed.values.values_at(*slots)
       case typed.form
       when :text then typed.dense ? values : values.map { |value| value.is_a?(StoredReference) ? value.value : value }
@@ -333,6 +387,32 @@ module JedNative
 
   # A leaf's typed columns are held with the leaf in the page cache.
   class PagedLeaf
+    # The engine's value of a decimal, or nil where only the page's codec tells what is there.
+    def decimal(slot, ordinal)
+      region = data[:regions].fetch(ordinal)
+      return LeafColumns.fixed_decimal(@columns[ordinal], region, slot) unless region[:ends]
+      low = slot.zero? ? 0 : region[:ends][slot - 1]
+      LeafColumns.decimal(region[:body].byteslice(low, region[:ends][slot] - low))
+    rescue StandardError
+      nil
+    end
+
+    # The engine's values of a decimal column without a typed form, or nil as below.
+    def decimals(ordinal)
+      leaf = data
+      decoded = leaf[:decoded] ||= {}
+      key = [:decimals, ordinal]
+      return decoded[key] if decoded.key?(key)
+      values = begin
+        LeafColumns.decimals(leaf[:regions].fetch(ordinal))
+      rescue Error
+        nil
+      end
+      decoded[key] = values
+      @pool.decoded_cache.hold(@cache_key, leaf, values.length * LeafColumns::DECIMAL_BYTES) if values
+      values
+    end
+
     # nil also for a column with a value that does not decode: reading that value reports it.
     def column(ordinal)
       leaf = data
@@ -353,6 +433,10 @@ module JedNative
 
   # The columns of a leaf not written yet, or of a one-leaf table, from its records.
   module RecordColumns
+    # What only a page has.
+    def decimal(_slot, _ordinal) = nil
+    def decimals(_ordinal) = nil
+
     def column(ordinal)
       @typed ||= {}
       return @typed[ordinal] if @typed.key?(ordinal)

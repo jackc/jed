@@ -438,8 +438,11 @@ module JedNative
       if (@loaded & mask).zero?
         long = @storage_leaf.long_value(self, index)
         return long if long
-        value = @storage_leaf.value(@storage_slot, index)
-        value = @converter.call(@storage_leaf.columns[index][:type], value) if @converter
+        value = @storage_leaf.decimal(@storage_slot, index) if @converter && ColumnForms.decimal?(@storage_leaf.columns[index])
+        unless value
+          value = @storage_leaf.value(@storage_slot, index)
+          value = @converter.call(@storage_leaf.columns[index][:type], value) if @converter
+        end
         return @storage_leaf.keep_long_value(self, index, value) if value.is_a?(String) && value.bytesize > RETAINED_BYTES
         self[index] = value
         @loaded |= mask

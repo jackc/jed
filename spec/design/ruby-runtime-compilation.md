@@ -252,6 +252,10 @@ page cache holds the result with the leaf, under a byte limit of its own equal t
 may hold; past that the columns decoded first go, before any leaf. A run of a resident table
 keeps up to 16 columns, and the versions of the table share them until a write touches the run. `ColumnSource` answers the batches of a scan's key ranges in key order.
 
+A numeric column without a precision may have a scale for each value and has no form here. Its values are
+decoded in bulk to the engine's decimals, and kept with the leaf in the same way, for a sort or a stage that
+needs rows.
+
 **Programs** (`column_program.rb`). A generated method takes the columns and at most 256 slots, and runs
 filter and output or folds in one `while` loop over integer locals. Neither Ruby JIT replaces a running
 loop, so one call per run is also what lets a method warm up. Each plan has two programs: one for dense
@@ -304,7 +308,8 @@ not projected.
 columns into Integers that compare as the values do, and packs the keys of a row and the row's number into
 one Integer, which stays immediate where 62 bits are enough. Sorting those without a block gives the order,
 with ties in order of arrival. Text and decimals of several scales go by their rank among the values
-present. Text with a collation of its own and types without such a form stay with the comparator. A sort
+present. A numeric key without a precision has no typed form for a program, so its values are read beside the
+slots the program lets through, and such a sort holds every row. Text with a collation of its own and types without such a form stay with the comparator. A sort
 over one base table takes slots and keys from a scan program. With a LIMIT it holds a few times the rows it
 keeps and then drops the rest, and the program skips rows whose first key comes after the last row kept so
 far. DISTINCT is a grouped fold without aggregates, and DISTINCT ON keeps the first row of each run of

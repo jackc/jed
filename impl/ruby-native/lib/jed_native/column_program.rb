@@ -1096,7 +1096,10 @@ module JedNative
     end
 
     def emit_cutoff(read, sort)
-      test = "(present.nil? ? #{read.code} #{sort.descending ? '>' : '<'}#{'=' if sort.equal} bound : present)"
+      test = "#{read.code} #{sort.descending ? '>' : '<'}#{'=' if sort.equal} bound"
+      # NaN comes after every other value.
+      test = "!(#{read.code} <#{'=' unless sort.equal} bound)" if read.form == :float && sort.descending
+      test = "(present.nil? ? #{test} : present)"
       line("next unless #{read.nullable ? "(#{read.code}.nil? ? absent : #{test})" : test}")
     end
 

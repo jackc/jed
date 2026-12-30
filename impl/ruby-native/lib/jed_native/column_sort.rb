@@ -12,15 +12,19 @@ module JedNative
 
     # What the scan of a sort compiles to.
     class SortPlan < PlanColumns::ColumnPlan
-      attr_reader :key_forms
+      # `late` are the keys no program has a form for, by their place in the order: decimals of any scale,
+      # whose values are taken from the rows the program lets through. Every row pays for them.
+      attr_reader :key_forms, :late
 
       def initialize(engine, plan, keep)
         prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
         @openings, @folds = [], []
         keys = engine.sort_key_expressions(plan)
         @key_forms = keys.map { |key| ColumnForms.of_type(key.type) }
+        @late = keys.each_with_index.filter_map { |key, index| [index, key.value] if key.kind == :column && ColumnForms.free_decimal?(@definitions[key.value]) }.to_h
         first = plan.order.first
-        @sort = ColumnProgram::Sort.new(keys: keys, holds: true, cutoff: !keep.nil? && %i[integer decimal text].include?(@key_forms.first),
+        @sort = ColumnProgram::Sort.new(keys: keys.reject.with_index { |_, index| @late.key?(index) }, holds: true,
+                                        cutoff: !keep.nil? && @late.empty? && %i[integer decimal text float].include?(@key_forms.first),
                                         descending: first.descending, equal: keys.length > 1)
       end
 
@@ -30,21 +34,28 @@ module JedNative
 
     # The rows a sort holds, and their keys: in the order they came until `sorted` answers.
     class HeldRows
-      attr_reader :rows, :output, :cutoff
+      # `units` are what the keys owe that the program does not pay for.
+      attr_reader :rows, :output, :cutoff, :units
 
       def initialize(columnar, order, keep)
         @columnar, @order, @keep = columnar, order, keep
         @rows, @slots = [], []
         @keys = order.map { [] }
-        @output = [@slots, *@keys]
+        @output = [@slots, *@keys.reject.with_index { |_, index| columnar.late.key?(index) }]
+        @units = 0
         # Every row goes on: whether NULL does, whether the other values do, and the bound.
         @cutoff = [true, true, nil]
       end
 
-      # Takes the rows whose slots the program has put out, as the block makes them.
-      def take
+      # Takes the rows of `batch` whose slots the program has put out, as the block makes them.
+      def take(batch)
         return if @slots.empty?
         @rows.concat(yield(@slots))
+        @columnar.late.each do |index, ordinal|
+          values = batch.values(ordinal, @slots)
+          @units += KeyOrder.key_units(values)
+          @keys[index].concat(values)
+        end
         @slots.clear
         narrow if @keep && @rows.length >= SLACK * @keep && @rows.length >= LEAST_HELD
       end
@@ -74,7 +85,11 @@ module JedNative
 
       private
 
-      def codes(index) = KeyOrder.raw_codes(@columnar.key_forms[index], @keys[index])
+      # The scales of decimals may lie too far apart for Integers.
+      def codes(index)
+        return KeyOrder.raw_codes(@columnar.key_forms[index], @keys[index]) unless @columnar.late.key?(index)
+        KeyOrder.codes(@keys[index]) || throw(:wide, :full)
+      end
 
       # Drops the rows the sort no longer keeps. Those left stay in the order they came, which decides ties.
       def narrow
@@ -86,7 +101,9 @@ module JedNative
         return unless @columnar.cutoff?
         ties = @order.length > 1
         first = @order.first.nulls_first
-        @cutoff.replace(last.nil? ? [ties, !first, nil] : [first, nil, last])
+        # No value comes after NaN, and nothing compares with it.
+        last = nil if (endless = last.is_a?(Float) && last.nan?)
+        @cutoff.replace(endless ? [first, true, nil] : last.nil? ? [ties, !first, nil] : [first, nil, last])
       end
     end
 
@@ -111,7 +128,7 @@ module JedNative
       reader = SortedRowReader.new(self, plan)
       outcome = catch(:wide) do
         run.call(output: taken.output) do |batch|
-          taken.take { |slots| reader.read(batch, slots) }
+          taken.take(batch) { |slots| reader.read(batch, slots) }
           throw(:wide, :full) if spill_available? && taken.rows.length * reader.widest > work_mem
         end
       end
@@ -121,13 +138,13 @@ module JedNative
         debit(run.owed)
         guard
       end
-      return discard_column_run(attempt) if outcome != :done || cost_limited? && run.owed >= cost_headroom
-      order = taken.sorted
+      order = catch(:wide) { taken.sorted } if outcome == :done
+      return discard_column_run(attempt) if outcome != :done || order == :full || cost_limited? && run.owed + taken.units >= cost_headroom
       order = taken.leaders(order, plan.distinct_on) if plan.distinct_on
       if held
         owner = sort_owner(held, run.folded, keep, taken.replaced?) or return discard_column_run(attempt)
       end
-      debit(run.owed)
+      debit(run.owed + taken.units)
       trace_column_sort(plan, run, keep)
       rows = KeyOrder.gather(taken.rows, row_window(plan, order))
       if reader.projected? then output.pass_all(rows)
@@ -149,7 +166,9 @@ module JedNative
         @texts = @ordinals.select { |ordinal| ColumnForms.of(definitions[ordinal]) == :text }
         decimals = @ordinals.count { |ordinal| definitions[ordinal][:type] == 'decimal' }
         @fixed = PlanStreams::HEAP_ROW + PlanStreams::HEAP_VALUE * @ordinals.length + DECIMAL_BYTES * decimals
-        @fixed = Float::INFINITY unless @ordinals.all? { |ordinal| ColumnForms.of(definitions[ordinal]) }
+        @unformed, others = @ordinals.reject { |ordinal| ColumnForms.of(definitions[ordinal]) }.partition { |ordinal| ColumnForms.free_decimal?(definitions[ordinal]) }
+        @fixed = Float::INFINITY unless others.empty?
+        @bounded = engine.spill_available?
         @widest = 0
         @rows = ColumnScans::BatchRows.new(plan, 0, @ordinals, nil) unless @projected
       end
@@ -160,6 +179,7 @@ module JedNative
 
       def read(batch, slots)
         width = @fixed + @texts.sum { |ordinal| batch.column(ordinal)&.widest || 0 }
+        width += @unformed.sum { |ordinal| batch.values(ordinal, slots).map { |value| LogicalMemory.payload(value) }.max || 0 } if @bounded
         @widest = width if width > @widest
         return @rows.read(batch, slots) unless @projected
         return @projected.map { |ordinal| batch.values(ordinal, slots) }.transpose if batch.is_a?(LeafBatch)
