@@ -20,6 +20,20 @@ module NativeKeyBoundSourceTests
     "UPDATE b SET n = 1 FROM (SELECT id, 1 / (id - id) AS z FROM a) s WHERE b.id = s.id AND b.k #{CONVERTS}" => '22P02'
   }.freeze
 
+  # A source inside an expression's subquery runs with the statement's blocks, so
+  # it fails or costs the same whether or not a row reaches the subquery.
+  UNREACHED = {
+    "SELECT * FROM a WHERE 1 / (id - id) > 5 AND EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND b.k #{CONVERTS})" => '22P02',
+    "SELECT 1 / (id - id) FROM a UNION ALL SELECT id FROM b WHERE k #{CONVERTS}" => '22P02',
+    "SELECT z FROM (SELECT 1 / (id - id) AS z FROM a UNION ALL SELECT id FROM b WHERE k #{CONVERTS}) s" => '22012',
+    "WITH w AS (SELECT 1) SELECT id FROM a WHERE id > 5 AND (SELECT max(k) FROM b WHERE k #{CONVERTS}) = 1" => '22P02',
+    "SELECT a.id FROM a, LATERAL (SELECT max(k) FROM b WHERE b.id = a.id AND k #{CONVERTS}) s WHERE a.id > 5" => nil,
+    "UPDATE a SET k = (SELECT max(k) FROM b WHERE b.id = a.id AND k #{CONVERTS}) WHERE id > 5" => '22P02',
+    "DELETE FROM a WHERE id > 5 RETURNING (SELECT max(k) FROM b WHERE b.id = a.id AND k #{CONVERTS})" => '22P02',
+    "INSERT INTO a VALUES (1, 1) ON CONFLICT DO NOTHING RETURNING (SELECT max(k) FROM b WHERE k #{CONVERTS})" => '22P02',
+    "INSERT INTO a VALUES (1 / (5 - 5), 1) RETURNING (SELECT max(k) FROM b WHERE k #{CONVERTS})" => '22012'
+  }.freeze
+
   def assert(condition, message) = (raise(message) unless condition)
 
   def state(session, sql)
@@ -39,13 +53,16 @@ module NativeKeyBoundSourceTests
   end
 
   def sources(session)
-    FAILURES.each do |sql, expected|
+    FAILURES.merge(UNREACHED).each do |sql, expected|
       got = state(session, sql)
       assert(got == expected, "#{sql}: expected #{expected}, got #{got.inspect}")
     end
     body = session.execute('SELECT y FROM c').cost
     cost = session.execute('SELECT id FROM a WHERE k = 1 AND k = 2 AND k IN (SELECT y FROM c)').cost
     assert(cost == body, "a contradiction ran its key-bound source for #{cost}, not #{body}")
+    nested = 'SELECT (SELECT max(k) FROM b WHERE b.id = a.id AND k IN (SELECT y FROM c)) FROM a WHERE id > 5'
+    cost = session.execute(nested).cost - session.execute('SELECT k FROM a WHERE id > 5').cost
+    assert(cost == body, "an unreached subquery ran its key-bound source for #{cost}, not #{body}")
   end
 
   # The condition of a WHEN clause is no key bound: its subquery runs when a row reaches it.
@@ -82,7 +99,7 @@ module NativeKeyBoundSourceTests
       merge_conditions(session)
       limited_projection(session)
     end
-    puts 'ruby-native key-bound sources: ON before WHERE, contradictions, MERGE conditions and limited projections passed'
+    puts 'ruby-native key-bound sources: ON before WHERE, contradictions, unreached subqueries, MERGE conditions and limited projections passed'
   end
 end
 
