@@ -16,8 +16,10 @@ module JedNative
         columns.each { |column| require_type(column[:type], column[:type_mod]) }
       elsif name.include?('_populate_record')
         arguments ||= source[:expr][:args].map { |arg| source_expression(arg) }
-        columns = @types[arguments[0].type]
-        raise Error.new('0A000', 'populate_record requires a named composite') unless columns
+        base = arguments[0]&.type
+        columns = @types[base]
+        raise Error.new('0A000', "#{name} over an anonymous record is not supported") if base == 'record'
+        raise Error.new('42804', "first argument of #{name} must be a row type") unless columns
       elsif name.end_with?('object_keys')
         columns = [{ name: source[:alias] || name, type: 'text' }]
       elsif name.include?('_each')
@@ -33,16 +35,17 @@ module JedNative
       columns.each_with_index.map { |column, i| column.merge(json_field: column[:name], name: source[:columns]&.[](i) || column[:name], table: source[:alias] || name) }
     end
 
+    def refuse_column_definitions(name)
+      return if name == 'unnest' || JSON_RELATIONS.include?(name) || host_function_name?(name)
+      return unless builtin_function_name?(name) || FunctionCatalog::HAND_RESOLVED.include?(name) || FunctionCatalog::SET_RETURNING.include?(name)
+
+      raise Error.new('42601', "a column definition list is only allowed for a record-returning function, not #{name}")
+    end
+
     def source_relation(source)
       node = source[:expr] || source
       name = node[:name]
-      unless JSON_RELATIONS.include?(name)
-        if source[:definitions] && name && name != 'unnest' && !host_function_name?(name) &&
-           (builtin_function_name?(name) || FunctionCatalog::HAND_RESOLVED.include?(name) || FunctionCatalog::SET_RETURNING.include?(name))
-          raise Error.new('42601', "a column definition list is only allowed for a record-returning function, not #{name}")
-        end
-        return super
-      end
+      return super unless JSON_RELATIONS.include?(name)
       arguments = node[:args].map { |arg| source_expression(arg) }
       raise Error.new('42883', 'invalid JSON argument') if host_scalar_type?(arguments.last&.type)
       columns = json_relation_columns(source, arguments)

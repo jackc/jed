@@ -111,6 +111,7 @@ module JedNative
   module RecordShapes
     def record_unnest_columns(source, type, fields)
       raise Error.new('42P18', 'could not determine the element type of an untyped NULL') if %w[unknown null].include?(type)
+      raise Error.new('42P18', 'could not determine the array type of unnest') if %w[unknown null].include?(type)
       raise Error.new('42883', 'unnest requires an array') unless type.end_with?('[]')
       type = type.delete_suffix('[]')
       definitions = source[:definitions]

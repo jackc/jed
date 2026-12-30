@@ -314,7 +314,8 @@ module JedNative
         compiled = nodes.map { |node| resolve(node, []) }
         candidates = @engine.send(:set_candidates, call) if call[:name]
         signature, _, compiled = @engine.resolve_set_call(call, compiled, candidates) if candidates
-        if call[:name] && !signature && !source[:definitions]
+        if call[:name] && !signature
+          @engine.send(:refuse_column_definitions, call[:name]) if source[:definitions]
           check_value_function(call)
           compiled = @engine.send(:bind_set_arguments, call, compiled)
         end
@@ -778,6 +779,7 @@ module JedNative
         if collation && !@engine.send(:collatable_type?, expression.type) && !%w[null unknown].include?(expression.type)
           raise Error.new('42804', "collations are not supported by type #{expression.type}")
         end
+        @engine.send(:resolve_collation, collation) if collation
         lifted = lift(expression, plan, frame)
         name = collation || order_collation(expression, node, frame[:scope])
         # A cast that changes nothing is still an expression key (grammar.md §10).
