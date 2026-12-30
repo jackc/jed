@@ -256,6 +256,9 @@ A numeric column without a precision may have a scale for each value and has no 
 decoded in bulk to the engine's decimals, and kept with the leaf in the same way, for a sort or a stage that
 needs rows.
 
+A program that groups by a float gives up at NaN and at negative zero, which a Ruby `Hash` does not group as
+SQL does. The row operators then run the block from the start, and only their work is charged.
+
 **Programs** (`column_program.rb`). A generated method takes the columns and at most 256 slots, and runs
 filter and output or folds in one `while` loop over integer locals. Neither Ruby JIT replaces a running
 loop, so one call per run is also what lets a method warm up. Each plan has two programs: one for dense
@@ -324,7 +327,8 @@ over that order. A frame that moves with the row is a pair of places in the orde
 differences of running totals, and the pass charges for the rows that the engine's frames fold again. An
 operator computes what it owes and holds before it changes anything. If that would reach a limit, or a
 value has no typed form, the window entries do the work and report the error. An operand or FILTER that is
-an expression is evaluated once for each row, where the window has no frame clause.
+an expression is evaluated once for each row, where the window has no frame clause. A running sum of
+floats adds in window order, and leaves infinity, NaN and an overflow to the entries.
 
 **Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
 down to one base table, compiles with the blocks below it into one program: the filter and the projections
