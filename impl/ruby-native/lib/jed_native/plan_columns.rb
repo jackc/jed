@@ -626,7 +626,7 @@ module JedNative
     # that lane has to run instead.
     def column_projection(plan, output)
       columnar = column_plan(plan) or return :declined
-      return project_held_columns(plan, columnar, output) unless output.code.pipeline
+      return project_held_columns(plan, columnar, output) if output.cursor? || !output.code.pipeline
       run, = column_run(plan, columnar)
       return :declined unless run
       return project_limited_columns(plan, output, run) if cost_limited?
@@ -664,7 +664,8 @@ module JedNative
       !!done
     end
 
-    # Rows that must all pass the filter before the first is projected are held until then.
+    # Rows that must all pass the filter before the first is projected are held until then. So are those of
+    # a cursor: its host may close it after any row, and has by then paid for the scan and what it took.
     def project_held_columns(plan, columnar, output)
       attempt = meter_mark
       run, = column_run(plan, columnar)

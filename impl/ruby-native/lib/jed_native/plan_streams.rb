@@ -193,8 +193,9 @@ module JedNative
         PlanKernels::UnpaidRows.new(self, plan, path: 'scan/row').each { |row| rows << row }
         charge_each(rows.length)
         @paths&.filter(rows.length) if plan.residual_filter
-        output.code.pipeline.call(self, rows, @params, output.rows)
-        charge_checked(output.rows.length) unless output.rows.empty?
+        kept = output.cursor? ? [] : output.rows
+        output.code.pipeline.call(self, rows, @params, kept)
+        output.settle(kept)
         return true
       end
       emit_gathered_rows(output, *gathered_rows(plan, scanned_rows(plan, output.code.filter)))
@@ -212,12 +213,13 @@ module JedNative
     # An error leaves the block to the stages, whose own checks decide it.
     def project_checked_columns(plan, output)
       if output.code.pipeline
+        kept = output.cursor? ? [] : output.rows
         done = lane_attempt(plan) do
-          each_unsettled_slice(plan) { |rows| output.code.pipeline.call(self, rows, @params, output.rows) }
+          each_unsettled_slice(plan) { |rows| output.code.pipeline.call(self, rows, @params, kept) }
           true
         end
-        output.rows.clear unless done
-        charge_checked(output.rows.length) unless output.rows.empty?
+        kept.clear unless done
+        output.settle(kept)
         return !!done
       end
       rows, gathered = lane_attempt(plan) { gathered_rows(plan, unsettled_rows(plan, output.code.filter)) }

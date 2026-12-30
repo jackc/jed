@@ -834,18 +834,26 @@ module JedNative
       @rows << values
     end
 
-    # Hands over projected rows whose price is settled with the block, and empties `rows` for the next.
+    # Whether the host takes the rows one by one, and may stop after any of them.
+    def cursor? = @rows.is_a?(CursorOutput)
+
+    # Collects projected rows whose price is settled with the block, and empties `rows` for the next.
     def pass_on(rows)
-      return if rows.empty?
-      @rows.is_a?(CursorOutput) ? @rows.append(rows) : @rows.concat(rows)
+      @rows.concat(rows)
       rows.clear
+    end
+
+    # Pays for the projected rows of a block. Those of a cursor leave only now.
+    def settle(rows)
+      return pass_all(rows) if cursor?
+      @engine.charge_checked(rows.length) unless rows.empty?
     end
 
     # Hands over projected rows, for each of which `prices` says what is owed before it leaves.
     def stream(rows, prices)
       return if rows.empty?
       return rows.each_with_index { |values, index| @engine.debit(prices[index]); emit(values) } if @spool || @owner
-      return @rows.append(rows, prices: prices) if @rows.is_a?(CursorOutput)
+      return @rows.append(rows, prices: prices) if cursor?
       @engine.debit(prices.sum)
       @rows.concat(rows)
     end
@@ -853,7 +861,7 @@ module JedNative
     # Pays for each of the rows, already projected, as it leaves.
     def pass_all(rows)
       return rows.each { |values| pass(values) } if @spool || @owner
-      return @rows.append(rows, priced: true) if @rows.is_a?(CursorOutput)
+      return @rows.append(rows, priced: true) if cursor?
       @engine.charge_checked(rows.length) unless rows.empty?
       @rows.concat(rows)
     end
@@ -865,7 +873,7 @@ module JedNative
           @engine.charge
           emit(values)
         end
-      elsif @rows.is_a?(CursorOutput) then @rows.append(rows, priced: true, spare: 0)
+      elsif cursor? then @rows.append(rows, priced: true, spare: 0)
       else
         @engine.charge_each(rows.length)
         @rows.concat(rows)

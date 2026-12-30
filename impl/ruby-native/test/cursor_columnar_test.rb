@@ -87,7 +87,47 @@ module NativeCursorColumnarTests
     end
   end
 
+  # A block of bare columns reads its whole scan before the first row leaves. A host that stops
+  # early has paid for that and for the rows it took, however the block is run.
+  def early_close
+    JedNative.memory do |database|
+      setup = database.session
+      setup.execute('CREATE TABLE early (id i32 PRIMARY KEY, g i32, b boolean)')
+      setup.execute('INSERT INTO early SELECT x, x % 7, x % 2 = 0 FROM generate_series(1, 300) x')
+      setup.close
+      modes = { evaluator: { :@native_compilation_disabled => true }, columns: { :@native_compilation_immediate => true },
+                rows: { :@native_compilation_immediate => true, :@native_columns_disabled => true } }
+      { 'SELECT b FROM early' => 301, 'SELECT id, g FROM early WHERE g > 1' => 601 }.each do |sql, scan|
+        [0, 1000, 400, 302, 100].product([1, 2, 200, 257, 300]) do |ceiling, wanted|
+          seen = modes.map do |mode, flags|
+            session = database.session
+            flags.each { |name, value| session.engine.instance_variable_set(name, value) }
+            session.lifetime_max_cost = ceiling
+            cursor = session.query(sql)
+            taken = []
+            state = begin
+              cursor.each do |row|
+                taken << row.to_a
+                break if taken.length == wanted
+              end
+              nil
+            rescue JedNative::Error => failure
+              failure.sqlstate
+            end
+            cursor.close
+            assert(session.lifetime_cost == scan + taken.length, "#{mode} did not charge what it delivered") if ceiling.zero?
+            [taken, state, session.lifetime_cost]
+          ensure
+            session&.close
+          end
+          assert(seen.uniq.length == 1, "an early close under #{ceiling} depends on the lane")
+        end
+      end
+    end
+  end
+
   def run
+    early_close
     calls = []
     environment = JedNative::Environment.new.load_unicode_data(File.binread(File.expand_path('../../../spec/collation/fixtures/unicode.jucd', __dir__)))
     environment = environment.register_function(name: 'columnar_probe', args: ['i32'], returns: 'i32', cost: 1) do |value|
