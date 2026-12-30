@@ -188,6 +188,15 @@ allowance. The 4,096-unit/64-KiB key limits, 128-root ceiling and 64-statement
 limit remain unchanged. Contextual checks, mutation/context invalidation and
 parameter-sensitive physical planning keep their existing rules.
 
+The planner behind EXPLAIN is now one component, `QueryPlanner`, that follows
+[planner.md](planner.md) and [estimator.md](estimator.md). It resolves a statement
+once and returns its selected plan as immutable data: accesses, join steps, order,
+aggregation, subqueries and mutation targets, each with its estimate. EXPLAIN
+renders that plan. A host session can capture it and prepare a SELECT with a
+[plan request](plan-replay.md). Ordinary execution and EXPLAIN ANALYZE still select
+their own paths with the older code described above, so their cost can differ from
+the plan's and a request does not change the work done.
+
 The historical [`PIPELINE_FOLLOWUP.md`](../../impl/ruby-native/PIPELINE_FOLLOWUP.md)
 records a multi-page LIMIT cost defect and 71 lazy-audit failures already present
 at source revision `0912e9e2eff424eac777954c0e22040cc2075003`. The explicitly
