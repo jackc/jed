@@ -758,7 +758,7 @@ module JedNative
         charge_checked
         explicit_modifier(render_value(value, expression.args.first.type, meter: true), expression.type, expression.extra[:type_mod])
       when :binary
-        if HOST_VARLEN_COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
+        if Resolution::COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
           charge_checked
           left, right = expression.args.map { |arg| evaluate(arg, row, group) }
           scalar_work(expression.value, left, right)
@@ -778,8 +778,6 @@ module JedNative
       end
       ArrayValue.new(elements, element_type: target, dimensions: array.dimensions, lower_bounds: array.lower_bounds)
     end
-
-    HOST_VARLEN_COMPARISONS = %w[= <> != < <= > >=].freeze
 
     # The MIN/MAX fold over host values compares each input with the running extreme, metered as
     # GREATEST/LEAST meter theirs (cost.md "Aggregate folds").
@@ -802,14 +800,14 @@ module JedNative
 
     # The spilling min/max fold charges a host comparison as the evaluated fold does.
     def minmax_fold_work(running, value)
-      return scalar_work('<', running, value) if running.is_a?(HostValue) && value.is_a?(HostValue)
-      super
+      return super unless running.is_a?(HostValue) && value.is_a?(HostValue)
+      scalar_work('<', running, value) unless value.lane.is_a?(Decimal)
     end
 
     def aggregate_state(expression, group = [])
       return host_aggregate_state(expression, group) if expression.extra.is_a?(Hash) && expression.extra[:host_aggregate]
       if %w[min max].include?(expression.value) && host_scalar_type?(expression.args.first.type)
-        return extreme_state(expression.value) { |extreme, value| scalar_work('<', extreme, value) }
+        return extreme_state(expression.value) { |extreme, value| minmax_fold_work(extreme, value) }
       end
       super
     end
@@ -832,6 +830,8 @@ module JedNative
     # host-types.md §10): varlen_compare × (W − 1) over the shorter body; IS [NOT] DISTINCT FROM none.
     def scalar_work(operator, left, right)
       if left.is_a?(HostValue) && right.is_a?(HostValue)
+        # A decimal-class value is compared as the decimal it holds.
+        return super(operator, left.lane, right.lane) if left.lane.is_a?(Decimal) && right.lane.is_a?(Decimal)
         return unless %w[= <> != < <= > >=].include?(operator)
         a, b = left.body, right.body
         return unless a && b
@@ -842,6 +842,11 @@ module JedNative
         return
       end
       super
+    end
+
+    def decimal_work(operator, left, right)
+      return super unless left.is_a?(HostValue) && right.is_a?(HostValue)
+      super(operator, left.lane, right.lane)
     end
 
     def host_cast_call(function, value)
@@ -1860,8 +1865,11 @@ module JedNative
     def assign(value, column, source = nil)
       if value.is_a?(String) && (mod = host_column_typmod(column)) &&
          (input_host = host_type(column[:type].to_s.delete_suffix('[]')))&.typmod_input
-        value = read_host_text(value, input_host, mod, column[:type].end_with?('[]'))
+        array = column[:type].end_with?('[]')
+        value = read_host_text(value, input_host, mod, array)
         source = Expression.new(kind: :source, type: column[:type])
+        # An array's elements were read under the modifier, in the literal's own reading.
+        return deferring_host_typmod { assign(value, column, source) } if array
       end
       if source && (target = column[:type]).is_a?(String) && host_assignable?(Types.normalize(source.type).to_s, target)
         value = host_assign_value(value, Types.normalize(source.type).to_s, target) unless value.nil?
@@ -1875,7 +1883,7 @@ module JedNative
       end
       if !result.nil? && !@host_typmod_deferred && !column[:type].to_s.end_with?('[]') &&
          (typmod = host_column_typmod(column)) && (host = host_type(column[:type].to_s))
-        result = host_apply_typmod(result, host, typmod, @native_retype_explicit == true)
+        result = host_apply_typmod(result, host, typmod, false)
       end
       result
     end
@@ -1894,6 +1902,12 @@ module JedNative
         modified.each { |index, host, typmod| row[index] = host_apply_typmod(row[index], host, typmod, false) }
         row
       end, columns)
+    end
+
+    # A conversion that ends in the modifier has applied it.
+    def store_retyped(table, value, column, conversion)
+      return super unless conversion.kind == :host_typmod
+      deferring_host_typmod { super }
     end
 
     def host_array_from_text(array, host)

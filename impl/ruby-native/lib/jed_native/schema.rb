@@ -201,8 +201,7 @@ module JedNative
                 steps << lambda do |row|
                   value = evaluate(convert, row)
                   charge_checked if checked
-                  # Only a null is a violation of the table (error-fields.md §4).
-                  value = deferring_domain_checks { value.nil? ? assign_stored(t, value, column, convert) : assign(value, column, convert) }
+                  value = deferring_domain_checks { store_retyped(t, value, column, convert) }
                   charge_checked if action[:domain]
                   domains = column[:domain] || ([:composite, column[:type]] if composite_type_has_domains?(column[:type]))
                   domain_check(value, domains) if domains
@@ -328,6 +327,11 @@ module JedNative
         end
       end
       rekeyed || key != primary ? :keys : (:rows if rows)
+    end
+
+    # Only a null is a violation of the table (error-fields.md §4).
+    def store_retyped(table, value, column, conversion)
+      value.nil? ? assign_stored(table, value, column, conversion) : assign(value, column, conversion)
     end
 
     # An index over rewritten values or other row keys, or of a constraint this statement adds, is built

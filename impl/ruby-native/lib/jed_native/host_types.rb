@@ -38,7 +38,7 @@ module JedNative
         @typmod_in, @typmod_out, @typmod_apply = typmod[:in], typmod[:out], typmod[:apply]
         @class_rule = typmod[:class_of]
         @typmod_input, @text_modifiers = typmod[:input], typmod[:text]
-        if (form != :bytes && @text_modifiers) || (!%i[bytes int].include?(form) && (@typmod_input || @class_rule))
+        if (form != :bytes && @text_modifiers) || (!%i[bytes int].include?(form) && (@typmod_input && codec != 'interval_io' || @class_rule))
           raise Error.new('22023', 'invalid modifier for layout')
         end
       end

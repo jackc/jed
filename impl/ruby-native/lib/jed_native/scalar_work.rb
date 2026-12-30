@@ -51,6 +51,11 @@ module JedNative
       end
     end
 
+    # What a comparison of two members charges beyond its own unit: only decimals scale it.
+    def decimal_work(operator, left, right)
+      scalar_work(operator, left, right) if left.is_a?(Decimal) || right.is_a?(Decimal)
+    end
+
     def scalar_work(operator, left, right)
       return if left.nil? || right.nil? || left.is_a?(EnumValue) || left.is_a?(UUID)
       if (left.is_a?(Decimal) || right.is_a?(Decimal)) && [left, right].all? { |value| value.is_a?(Decimal) || value.is_a?(Integer) }

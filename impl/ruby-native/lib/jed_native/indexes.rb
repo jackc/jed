@@ -328,6 +328,8 @@ module JedNative
           return nil if strategies[position] == '@>' && stored == :empty
           stored
         else
+          # A value its column's class cannot hold equals no stored one (layout-classes.md §13.7 7i item 6).
+          return { keys: [], pages: 0 } unless host_class_holds?(codec.host_codec_type(metadata[:types][position]), value)
           codec.key_body(metadata[:types][position], statistics_value(metadata[:types][position], value))
         end
       end

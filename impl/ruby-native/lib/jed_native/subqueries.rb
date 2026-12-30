@@ -80,7 +80,7 @@ module JedNative
         unknown = false
         values.each do |right|
           charge_checked
-          scalar_work(expression.extra[:op], left, right) if left.is_a?(Decimal) || right.is_a?(Decimal)
+          decimal_work(expression.extra[:op], left, right)
           charge_collated_ordering(left, right) if ORDERINGS.include?(expression.extra[:op])
           value = Types.element_compare(expression.extra[:op], left, right)
           return !all if value == !all
@@ -115,7 +115,7 @@ module JedNative
           value = if data[:row_value]
             compare_sql_rows(data[:op], left, right)
           else
-            scalar_work(data[:op], left, right) if left.is_a?(Decimal) || right.is_a?(Decimal)
+            decimal_work(data[:op], left, right)
             charge_collated_ordering(left, right) if ORDERINGS.include?(data[:op])
             data[:quantified] ? Types.element_compare(data[:op], left, right) : Types.binary(data[:op], left, right, type: 'boolean')
           end

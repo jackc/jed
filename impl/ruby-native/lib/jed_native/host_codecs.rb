@@ -61,6 +61,8 @@ module JedNative
           out: ->(p) { "(#{p})" },
           apply: ->(v, p, _) { temporal_precision(type, v, p) }
         }
+        # A string is read under the declared precision (interval.md §6.1).
+        options[:typmod][:input] = ->(text, p) { temporal_precision(type, Types.cast(text, type), p) } if type == 'interval'
       end
       options
     end

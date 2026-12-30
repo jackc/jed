@@ -267,10 +267,10 @@ module JedNative
 
     # Placing an error reads the statement again, which no meter sees.
     def uncharged
-      cost, bytes = @cost, @scalar_bytes
+      saved = [@cost, @session_cost.total, @scalar_bytes]
       yield
     ensure
-      @cost, @scalar_bytes = cost, bytes
+      @cost, @session_cost.total, @scalar_bytes = saved
     end
 
     def unchanged_cast?(cast, columns)
