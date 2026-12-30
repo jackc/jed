@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative 'source_position'
 require_relative 'lexer'
 
 module JedNative
@@ -52,14 +53,22 @@ module JedNative
 
     # With `positions`, the tokens of column references, of fields of a bare name,
     # and of a query's relations and stars are recorded for a definition's edits.
-    def initialize(sql, positions: false)
-      @tokens = Lexer.new(sql).tokens
+    #
+    # `places` are the character positions of the tokens in the statement that a host wrote: `:own` when
+    # `sql` is that statement (error-fields.md §10). Stored text has none.
+    def initialize(sql, positions: false, places: nil)
+      lexer = Lexer.new(sql)
+      @tokens = lexer.tokens
+      @places = places == :own ? SourcePosition.of_tokens(sql, @tokens) : places
       @index = 0
       @depth = 0
       @positions = positions
       @column_tokens = []
       @field_tokens = []
       compute_parenthesized_queries
+    rescue Error => error
+      error.position = SourcePosition.character(sql, lexer.error_offset) if places == :own && lexer&.error_offset && !error.sqlstate.start_with?('54')
+      raise
     end
 
     attr_reader :column_tokens, :field_tokens
@@ -74,6 +83,10 @@ module JedNative
         syntax('unexpected trailing token') unless current.kind == :eof || accept(';')
       end
       statements
+    rescue Error => error
+      # The parser never goes back, so the current token is the furthest one it has read.
+      error.position ||= @places[@index] if @places && !error.sqlstate.start_with?('54')
+      raise
     end
 
     # Useful for stored expressions whose grammar is independent of a statement.
@@ -84,6 +97,12 @@ module JedNative
     end
 
     private
+
+    # The node, written at the token `index`.
+    def placed(node, index, **parts)
+      return node unless @places
+      SourcePosition.mark(node, index && @places[index], **parts.transform_values { |value| value.is_a?(Array) ? value.map { |at| @places[at] } : value == true || @places[value] })
+    end
 
     # The expression the block parses, as a stored definition holds it.
     def written
@@ -197,9 +216,13 @@ module JedNative
 
     def name_list
       expect('(')
-      names = separated { identifier }
+      places = []
+      names = separated do
+        places << @index
+        identifier
+      end
       expect(')')
-      names
+      placed(names, nil, names: places)
     end
 
     def qualified_name
@@ -437,8 +460,7 @@ module JedNative
       count = at?('row') || at?('rows') ? integer_literal(1) : row_count('2201W', 'LIMIT')
       syntax('expected ROW or ROWS') unless accept('row') || accept('rows')
       if accept('with')
-        expect('ties')
-        unsupported('WITH TIES is not supported')
+        at?('ties') ? unsupported('WITH TIES is not supported') : expect('ties')
       end
       expect('only')
       count
@@ -539,12 +561,12 @@ module JedNative
     def star_item
       if at?('*')
         @index += 1
-        return spanned({ kind: :star }, @index - 1)
+        return placed(spanned({ kind: :star }, @index - 1), @index - 1)
       end
       return unless identifier_token? && at?('.', 1) && at?('*', 2)
       table = identifier
       @index += 2
-      spanned({ kind: :star, table: table }, @index - 3)
+      placed(spanned({ kind: :star, table: table }, @index - 3), @index - 3)
     end
 
     def spanned(star, start)
@@ -579,6 +601,7 @@ module JedNative
 
     def table_reference
       lateral = accept('lateral')
+      start = @index
       if accept('(')
         relation = if query_start?
                      { kind: :subquery, query: nested { at?('with') ? with_statement : query } }
@@ -592,9 +615,9 @@ module JedNative
         name, database = qualified_name
         relation = if at?('(')
                      syntax('table function names cannot be qualified') if database
-                     { kind: :function, expr: function_call(name, false) }
+                     { kind: :function, expr: placed(function_call(name, false), start) }
                    else
-                     { kind: :table, name: name, database: database }
+                     placed({ kind: :table, name: name, database: database }, start)
                    end
       end
       relation[:lateral] = lateral
@@ -787,6 +810,11 @@ module JedNative
       { kind: :literal, value: value, type: type, untyped: untyped }
     end
 
+    def string_literal(untyped = false)
+      start = @index
+      placed(literal(advance.value, 'text', untyped), start)
+    end
+
     MAX_IN_LIST_EXPANSION = 1_048_576
 
     def expression(minimum = 0)
@@ -800,12 +828,14 @@ module JedNative
                                 (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
             syntax('comparison predicates cannot be chained') if compared && (compared == :distinct || !boolean_test?)
             @left_tokens = @index - start
-            left = predicate(left)
+            at = @index
+            left = placed(predicate(left), at)
             compared = left[:kind] == :binary && left[:op].end_with?('distinct from') ? :distinct : true
           elsif minimum <= 65 && at?('at') && at?('time', 1) && at?('zone', 2)
+            at = @index
             @index += 3
             right = expression(66)
-            left = { kind: :call, name: 'timezone', args: [right, left], at_time_zone: true }
+            left = placed({ kind: :call, name: 'timezone', args: [right, left], at_time_zone: true }, at)
           else
             op = current.kind == :word || current.kind == :symbol ? current.value : nil
             precedence = PRECEDENCE[op]
@@ -813,6 +843,7 @@ module JedNative
             break unless precedence && precedence >= minimum
             syntax('comparison operators cannot be chained') if precedence == 30 && compared
             compared = precedence == 30 if precedence <= 30
+            at = @index
             advance
             if precedence == 30 && %w[any some all].any? { |word| at?(word) } && at?('(', 1)
               quantifier = advance.value
@@ -820,9 +851,10 @@ module JedNative
               right = query_start? ? { kind: :subquery, query: at?('with') ? with_statement : query } : expression
               expect(')')
               left = { kind: :quantified, op: op, left: left, right: right, quantifier: quantifier == 'some' ? 'any' : quantifier }
+              placed(left, at)
             else
               right = expression(precedence + 1)
-              left = { kind: :binary, op: op, left: left, right: right }
+              left = placed({ kind: :binary, op: op, left: left, right: right }, at)
             end
           end
           chain += 1
@@ -861,6 +893,7 @@ module JedNative
         end
         syntax('expected NULL, DISTINCT, boolean or JSON after IS')
       end
+      at = @index
       negated = accept('not')
       if accept('in')
         expect('(')
@@ -883,7 +916,7 @@ module JedNative
         low = expression(31)
         expect('and')
         high = expression(31)
-        between_node(left, low, high, negated)
+        between_node(left, low, high, negated, at)
       elsif similar_to?(0)
         # SIMILAR TO keeps its own node so stored text round-trips; resolution
         # desugars it to `~ similar_to_escape(p [, e])` (regex.md §8f.2).
@@ -910,8 +943,9 @@ module JedNative
     end
 
     def prefix
+      start = @index
       if generic_operator?
-        return { kind: :unary, op: advance.value, expr: expression(41) }
+        return placed({ kind: :unary, op: advance.value, expr: expression(41) }, start)
       end
       if (at?('-') || at?('not')) && !at?('.', 1)
         op = advance.value
@@ -923,23 +957,23 @@ module JedNative
           else
             folded = integer_literal(-value[:value].to_i)
           end
-          return folded
+          return placed(folded, start)
         end
-        return { kind: :unary, op: op, expr: value }
+        return placed({ kind: :unary, op: op, expr: value }, start)
       end
       # Only a parenthesized base, and a field of one, has fields (grammar.ebnf postfix).
       fields = at?('(')
-      start = @index
       value = primary
       chain = 0
       loop do
         break syntax('field access needs a parenthesized base') if at?('.') && !fields
         fields = at?('.')
+        at = @index
         if accept('::')
           type, modifier = type_name
-          value = { kind: :cast, expr: value, type: type, type_mod: modifier }
+          value = placed({ kind: :cast, expr: value, type: type, type_mod: modifier }, at, type: at + 1)
         elsif accept('collate')
-          value = { kind: :collate, expr: value, name: identifier }
+          value = placed({ kind: :collate, expr: value, name: identifier }, at)
         elsif accept('[')
           specs = []
           loop do
@@ -969,6 +1003,15 @@ module JedNative
     end
 
     def primary
+      start = @index
+      value = primary_expression
+      # A nested expression in parentheses keeps its own place.
+      return value if !@places || SourcePosition.of(value)
+      value[:kind] == :cast ? placed(value, start, type: start) : placed(value, start)
+    end
+
+    def primary_expression
+      start = @index
       case current.kind
       when :integer
         value = advance.value
@@ -1026,7 +1069,7 @@ module JedNative
           raise Error.new('0A000', 'CURRENT_TIME returns time with time zone, which is not supported')
         when 'current_date'
           return { kind: :call, name: name, args: [] } unless at?('(')
-        when 'case' then return case_expression
+        when 'case' then return case_expression(start)
         when 'exists'
           expect('(')
           body = nested { at?('with') ? with_statement : query }
@@ -1046,9 +1089,10 @@ module JedNative
           if accept('(')
             expr = expression
             expect('as')
+            type_start = @index
             type, modifier = type_name
             expect(')')
-            return { kind: :cast, expr: expr, type: type, type_mod: modifier }
+            return placed({ kind: :cast, expr: expr, type: type, type_mod: modifier }, start, type: type_start, keyword: true)
           end
         when 'extract'
           if accept('(')
@@ -1079,7 +1123,7 @@ module JedNative
         full = "#{name} #{zone} time zone"
         reject_timetz(full)
         syntax('expected a string literal') unless current.kind == :string
-        return { kind: :cast, expr: literal(advance.value, 'text'), type: TYPE_ALIASES.fetch(full, full),
+        return { kind: :cast, expr: string_literal, type: TYPE_ALIASES.fetch(full, full),
                  type_mod: { precision: [precision, 6].min, scale: nil } }
       end
       reject_timetz(name, quoted) if current.kind == :string
@@ -1094,7 +1138,7 @@ module JedNative
         name = accept('varying') ? 'character varying' : 'bpchar'
       end
       if current.kind == :string && (quoted || !RESERVED_WORDS.key?(name))
-        value = { kind: :cast, expr: literal(advance.value, 'text', true), type: TYPE_ALIASES.fetch(name, name), type_mod: nil, typed_literal: true }
+        value = { kind: :cast, expr: string_literal(true), type: TYPE_ALIASES.fetch(name, name), type_mod: nil, typed_literal: true }
         value[:type_mod] = interval_modifier if name == 'interval' && interval_field?
         return value
       end
@@ -1143,15 +1187,18 @@ module JedNative
         syntax('interval takes one precision') if modifier[:scale]
         modifier[:precision] = [modifier[:precision], 6].min
       end
-      value = { kind: :cast, expr: literal(advance.value, 'text'), type: type, type_mod: modifier }
+      value = { kind: :cast, expr: string_literal, type: type, type_mod: modifier }
       syntax('no interval qualifier follows a precision') if type == 'interval' && interval_field?
       value
     end
 
-    def case_expression
+    def case_expression(start)
       operand = at?('when') ? nil : expression
       branches = []
-      while accept('when')
+      whens = []
+      while at?('when')
+        whens << @index
+        advance
         condition = expression
         expect('then')
         branches << [condition, expression]
@@ -1161,19 +1208,23 @@ module JedNative
       expect('end')
       # Each branch computes an aggregate, window or subquery operand of its own.
       if repeated_subject?(operand)
-        branches.map! do |condition, value|
-          [{ kind: :binary, op: '=', left: Marshal.load(Marshal.dump(operand)), right: condition }, value]
+        branches = branches.zip(whens).map do |(condition, value), at|
+          [placed({ kind: :binary, op: '=', left: Marshal.load(Marshal.dump(operand)), right: condition }, at), value]
         end
         operand = nil
       end
-      { kind: :case, operand: operand, branches: branches, else: fallback }
+      placed({ kind: :case, operand: operand, branches: branches, else: fallback }, start, whens: whens)
     end
 
     def parenthesized_expressions
       expect('(')
-      values = at?(')') ? [] : separated { expression }
+      starts = []
+      values = at?(')') ? [] : separated do
+        starts << @index
+        expression
+      end
       expect(')')
-      values
+      placed(values, nil, slots: starts)
     end
 
     # TRIM([BOTH | LEADING | TRAILING] [chars] [FROM] s [, more]) is btrim,
@@ -1492,13 +1543,14 @@ module JedNative
         start = @index
         body = at?('with') ? with_statement : query
         definition = DefinitionText.render(@tokens[start...@index])
+      definition_places = @places[start..@index] if @places
         check = nil
         if accept('with')
           check = accept('local') ? :local : (accept('cascaded'); :cascaded)
           expect('check')
           expect('option')
         end
-        { kind: :create_view, name: name, database: database, columns: columns, query: body, definition: definition,
+        { kind: :create_view, name: name, database: database, columns: columns, query: body, definition: SourcePosition.mark(definition, nil, tokens: definition_places),
           temporary: temporary, replace: replace, recursive: recursive, if_not_exists: skip,
           options: options, check_option: check }
       else
@@ -1518,12 +1570,13 @@ module JedNative
       start = @index
       body = at?('with') ? with_statement : query
       definition = DefinitionText.render(@tokens[start...@index])
+      definition_places = @places[start..@index] if @places
       with_data = true
       if accept('with')
         with_data = !accept('no')
         expect('data')
       end
-      { kind: :create_matview, name: name, database: database, columns: columns, query: body, definition: definition,
+      { kind: :create_matview, name: name, database: database, columns: columns, query: body, definition: SourcePosition.mark(definition, nil, tokens: definition_places),
         if_not_exists: skip, with_no_data: !with_data }
     end
 
@@ -1639,9 +1692,10 @@ module JedNative
 
     def column_definition
       name = identifier
+      column_type = @index
       type, modifier = type_name
-      column = { name: name, type: type, type_mod: modifier, nullable: true, primary_key: false,
-                 unique: false, checks: [] }
+      column = placed({ name: name, type: type, type_mod: modifier, nullable: true, primary_key: false,
+                        unique: false, checks: [] }, column_type)
       loop do
         constraint_name = accept('constraint') ? identifier : nil
         if accept('primary')
@@ -1686,10 +1740,10 @@ module JedNative
     # An aggregate, window call or subquery in the BETWEEN subject is two of them, each run
     # and charged as in the written-out `x >= lo AND x <= hi` (grammar.md §21), so
     # it is written out here, where they are collected from the tree.
-    def between_node(left, low, high, negated)
+    def between_node(left, low, high, negated, at)
       return { kind: :between, expr: left, low: low, high: high, negated: negated } unless repeated_subject?(left)
-      body = { kind: :binary, op: 'and', left: { kind: :binary, op: '>=', left: left, right: low },
-               right: { kind: :binary, op: '<=', left: Marshal.load(Marshal.dump(left)), right: high } }
+      body = placed({ kind: :binary, op: 'and', left: placed({ kind: :binary, op: '>=', left: left, right: low }, at),
+                      right: placed({ kind: :binary, op: '<=', left: Marshal.load(Marshal.dump(left)), right: high }, at) }, at)
       negated ? { kind: :unary, op: 'not', expr: body } : body
     end
 
@@ -2042,6 +2096,7 @@ module JedNative
     def insert_statement
       expect('insert')
       expect('into')
+      target = @index
       table, database = qualified_name
       table_alias = accept('as') ? identifier : nil
       columns = at?('(') && (!query_start?(1) || (identifier_token?(1) && (at?(',', 2) || at?(')', 2)))) ? name_list : nil
@@ -2061,6 +2116,7 @@ module JedNative
         if body[:kind] == :values && (body[:order_by] || []).empty? && !body[:limit] && !body[:offset] && !body[:with]
           result[:rows] = body[:rows]
         else
+          reject_default_slots(body)
           result[:query] = body
         end
       end
@@ -2102,18 +2158,26 @@ module JedNative
         result[:on_conflict] = conflict
       end
       parse_returning(result)
-      result
+      placed(result, target)
+    end
+
+    # DEFAULT stands for a column only in the VALUES of the INSERT itself.
+    def reject_default_slots(node)
+      return node[:left] && [node[:left], node[:right]].each { |arm| reject_default_slots(arm) } unless node[:kind] == :values
+      slot = node[:rows].flatten(1).find { |value| value[:kind] == :default }
+      raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot', position: SourcePosition.of(slot)) if slot
     end
 
     def assignments
       separated do
+        start = @index
         column = identifier
         fields = []
         fields << identifier while accept('.')
         expect('=')
         value = { column: column, expr: expression }
         value[:field] = fields.first unless fields.empty?
-        value
+        placed(value, start)
       end
     end
 
@@ -2124,10 +2188,11 @@ module JedNative
 
     def update_statement
       expect('update')
+      target = @index
       table, database = qualified_name
       table_alias = target_alias('set')
       expect('set')
-      result = { kind: :update, table: table, database: database, alias: table_alias, assignments: assignments }
+      result = placed({ kind: :update, table: table, database: database, alias: table_alias, assignments: assignments }, target)
       return joined_write(result) if accept('from')
       result[:where] = expression if accept('where')
       parse_returning(result)
@@ -2137,9 +2202,10 @@ module JedNative
     def delete_statement
       expect('delete')
       expect('from')
+      target = @index
       table, database = qualified_name
       table_alias = target_alias
-      result = { kind: :delete, table: table, database: database, alias: table_alias }
+      result = placed({ kind: :delete, table: table, database: database, alias: table_alias }, target)
       return joined_write(result) if accept('using')
       result[:where] = expression if accept('where')
       parse_returning(result)

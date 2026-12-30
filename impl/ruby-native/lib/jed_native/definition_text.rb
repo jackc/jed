@@ -10,12 +10,13 @@ module JedNative
     def initialize(node, text)
       super()
       update(node)
+      SourcePosition.keep(node, self)
       @text = text.freeze
     end
 
     # The same expression with its names bound: it keeps its text.
     def self.bind(node, &)
-      bound = node.transform_values(&)
+      bound = SourcePosition.rebuild(node, &)
       node.is_a?(self) ? new(bound, node.text) : bound
     end
   end

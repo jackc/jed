@@ -26,7 +26,7 @@ module JedNative
       view = plain_view(statement[:table])
       stored = view ? { name: statement[:table], columns: view_schema(view) } : table(statement[:table])
       targets = statement[:columns] || stored[:columns].map { |column| column[:name] }
-      indices = mutation_target_indices(stored, targets)
+      indices = mutation_target_indices(stored, targets, SourcePosition.part(targets, :names))
       metadata = query_metadata(query)[:columns]
       raise Error.new('42601', 'INSERT column count mismatch') unless metadata.length == indices.length
       projections = query[:kind] == :select ? query[:columns] : nil
@@ -49,12 +49,16 @@ module JedNative
         metadata[index] = metadata[index].merge(type: target)
         changed = true
         projection.merge(expr: { kind: :literal, type: target, value: value })
+      rescue Error => error
+        raise place_value_error(error, node)
       end
-      metadata.zip(indices).each do |column, ordinal|
+      metadata.zip(indices).each_with_index do |(column, ordinal), position|
         expression = Expression.new(kind: :source, type: column[:type])
         unless %w[unknown null].include?(expression.type) || context_assignable?(expression, stored[:columns][ordinal][:type])
           target = stored[:columns][ordinal]
-          raise Error.new('42804', "column #{target[:name]} is of type #{target[:type]} but expression is of type #{expression.type}")
+          written = output_expression(query, position)
+          raise Error.new('42804', "column #{target[:name]} is of type #{target[:type]} but expression is of type #{expression.type}",
+                          hint: ErrorDetails::ASSIGNMENT_HINT, position: written && expression_location(written, output_scope(query)))
         end
       end
       statement = statement.merge(query: query.merge(columns: projections)) if changed

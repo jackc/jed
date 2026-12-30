@@ -85,7 +85,7 @@ module JedNative
         types = node[:args].map { |arg| expression(arg, scope) }
         targets = FunctionResolution.targets(node, types)
         node = node.merge(args: node[:args].each_with_index.map do |arg, index|
-          targets[index] ? { kind: :cast, expr: arg, type: targets[index] } : arg
+          targets[index] ? SourcePosition.keep(arg, { kind: :cast, expr: arg, type: targets[index] }) : arg
         end)
       end
       super(node, scope, wanted)

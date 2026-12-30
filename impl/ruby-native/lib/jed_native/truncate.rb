@@ -59,8 +59,11 @@ module JedNative
 
     def reject_truncate_reference(names, emptied)
       names.each do |parent|
-        next if (referencing_tables(parent) - emptied).empty?
-        raise Error.new('0A000', 'cannot truncate a table referenced in a foreign key constraint')
+        child = (referencing_tables(parent) - emptied).first or next
+        child, parent = [child, parent].map { |name| table_fields(@tables[name])[:table_name] }
+        raise Error.new('0A000', 'cannot truncate a table referenced in a foreign key constraint',
+                        detail: "Table \"#{child}\" references \"#{parent}\".",
+                        hint: "Truncate table \"#{child}\" at the same time, or use TRUNCATE ... CASCADE.")
       end
     end
 

@@ -55,7 +55,7 @@ module JedNative
         if node[:kind] == :body_output_slot && columns[node[:ordinal]][:collation_label]&.none
           { kind: :collate, expr: node, name: name }
         else
-          node.transform_values { |child| preserve_body_collation(child, columns, name) }
+          SourcePosition.rebuild(node) { |child| preserve_body_collation(child, columns, name) }
         end
       else node
       end
@@ -70,7 +70,7 @@ module JedNative
           return nil unless index
           { kind: :body_output_slot, ordinal: index }
         else
-          node.transform_values { |value| value.is_a?(Hash) || value.is_a?(Array) ? body_output_slots(value, columns) : value }
+          SourcePosition.rebuild(node) { |value| value.is_a?(Hash) || value.is_a?(Array) ? body_output_slots(value, columns) : value }
         end
       else node
       end
@@ -88,7 +88,7 @@ module JedNative
       case node
       when Array then node.map { |child| replace_body_slots(child, replacements) }
       when Hash
-        node[:kind] == :body_output_slot ? replacements.fetch(node[:ordinal]) : node.transform_values { |child| replace_body_slots(child, replacements) }
+        node[:kind] == :body_output_slot ? replacements.fetch(node[:ordinal]) : SourcePosition.rebuild(node) { |child| replace_body_slots(child, replacements) }
       else node
       end
     end

@@ -11,6 +11,7 @@ module JedNative
     UNMETERED_SCALARS = %w[i16 i32 i64 boolean text bytea uuid decimal f32 f64].freeze
     METADATA_STACK_SLICE = 24
     attr_reader :types, :count, :correlated, :external_columns
+    attr_accessor :ctes
 
     def initialize(engine, statement)
       @engine, @statement = engine, statement
@@ -116,6 +117,11 @@ module JedNative
       @expression_types = {}.compare_by_identity
       statement(node, outer.map { |column| column.merge(binding_external: true, binding_scope: -1) })
     end
+
+    # The scope of a query's expressions, the type of one in a scope, and a query's output.
+    def scope_columns(node, outer) = input_columns(node, outer).map { |column| column.merge(binding_scope: @scope_depth) } + outer
+    def expression_type(node, scope) = expression(node, scope)
+    def statement_columns(node) = statement(node)
 
     def relation_columns(node, outer = [])
       relation(node, outer)
@@ -317,13 +323,17 @@ module JedNative
         raise Error.new('42601', 'VALUES lists must all be the same length') if rows.any? { |row| row.length != width }
         Array.new(width) do |i|
           nodes = rows.map { |row| row[i] }
-          { name: "column#{i + 1}", type: unify(nodes, outer, targets&.[](i)&.dig(:type)), record_fields: common_record_fields(nodes.map { |item| record_fields(item, outer) }) }
+          { name: "column#{i + 1}", type: values_type(nodes, outer, targets&.[](i)&.dig(:type)), record_fields: common_record_fields(nodes.map { |item| record_fields(item, outer) }) }
         end
       when :set_operation, :setop
         expression(node[:limit], outer, 'i64') if node[:limit].is_a?(Hash)
         expression(node[:offset], outer, 'i64') if node[:offset].is_a?(Hash)
         left, right = statement(node[:left], outer, targets), statement(node[:right], outer, targets)
-        left.each_with_index.map { |column, i| column.merge(type: (right[i] && @engine.set_literal_column(node[:left], node[:right], i, column[:type], right[i][:type])&.first) || common(column[:type], right[i]&.dig(:type)), record_fields: common_record_fields([column[:record_fields], right[i]&.dig(:record_fields)])) }
+        left.each_with_index.map do |column, i|
+          column.merge(type: (right[i] && @engine.set_literal_column(node[:left], node[:right], i, column[:type], right[i][:type])&.first) || common(column[:type], right[i]&.dig(:type)), record_fields: common_record_fields([column[:record_fields], right[i]&.dig(:record_fields)]))
+        rescue Error => error
+          raise @engine.place_set_error(error, node, i)
+        end
       when :insert, :update, :delete
         view = @engine.send(:plain_view, node[:table])
         table = view ? { name: node[:table], columns: @engine.send(:view_schema, view) } : @engine.table(node[:table])
@@ -392,9 +402,8 @@ module JedNative
         component = relation(source, visible)
         (node[:joins] || []).select { |join| (join[:from_index] || 0) == index }.each do |join|
           joined = join[:relation]
-          @engine.send(:validate_query_lateral_join, joined, component, join[:kind], scope)
           visible = joined[:lateral] || %i[function join_group].include?(joined[:kind]) ? sibling.call(component + scope) + outer : outer
-          right = relation(joined, visible)
+          right = @engine.send(:query_joined_columns, joined, component, join[:kind], scope) { relation(joined, visible) }
           expression(join[:on], component + right + outer, 'boolean') if join[:on]
           component = @engine.send(:query_join_columns, component, right, join)
         end
@@ -485,8 +494,9 @@ module JedNative
           end
         end
         if matches.empty? && @validate_names
-          code = node[:table] && scope.none? { |column| column[:table] == node[:table] } ? '42P01' : '42703'
-          raise Error.new(code, "unknown column #{node[:name]}")
+          named = node[:table] ? scope.select { |column| column[:table] == node[:table] } : []
+          outside = node[:table] if !named.empty? && named.all? { |column| column[:binding_external] }
+          raise Error.new(node[:table] && named.empty? ? '42P01' : '42703', "unknown column #{node[:name]}", subject: outside)
         end
         @correlated = true if matches.first&.dig(:binding_external)
         @external_columns << matches.first if matches.first&.dig(:binding_external)
@@ -638,6 +648,12 @@ module JedNative
       return 'text' if %w[->> #>>].include?(op)
       return lt if %w[-> #> #-].include?(op)
       @engine.respond_to?(:binary_type) ? @engine.binary_type(op, lt, rt) : common(lt, rt)
+    end
+
+    def values_type(nodes, scope, wanted)
+      unify(nodes, scope, wanted)
+    rescue Error => error
+      raise @engine.place_column_error(error, nodes, scope)
     end
 
     def unify(nodes, scope, wanted = nil)

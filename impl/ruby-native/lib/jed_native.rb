@@ -141,7 +141,7 @@ module JedNative
   class Statement
     attr_reader :ast
     def initialize(sql)
-      statements = Parser.new(sql).parse
+      statements = Parser.new(sql, places: :own).parse
       raise Error.new('42601', 'expected one SQL statement') unless statements.length == 1
       @ast = statements.first
     end
@@ -175,7 +175,7 @@ module JedNative
 
     def execute_script(sql)
       raise Error.new('54000', 'SQL input exceeds max_sql_length') if @max_sql_length.positive? && sql.bytesize > @max_sql_length
-      statements = Parser.new(sql).parse
+      statements = Parser.new(sql, places: :own).parse
       if statements.any? { |s| %i[begin commit rollback savepoint release rollback_to].include?(s[:kind]) }
         raise Error.new('0A000', 'transaction control in execute_script')
       end
@@ -470,4 +470,8 @@ require_relative 'jed_native/query_planner'
 require_relative 'jed_native/execution_stats'
 require_relative 'jed_native/relation_fields'
 require_relative 'jed_native/dependent_objects'
+require_relative 'jed_native/statement_walk'
+require_relative 'jed_native/name_hints'
+require_relative 'jed_native/key_location'
+require_relative 'jed_native/error_positions'
 require_relative 'jed_native/deep_stack'

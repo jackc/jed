@@ -185,7 +185,7 @@ module JedNative
 
     def plan_copy_query(node)
       case node
-      when Hash then node.transform_values { |child| plan_copy_query(child) }
+      when Hash then SourcePosition.rebuild(node) { |child| plan_copy_query(child) }
       when Array then node.map { |child| plan_copy_query(child) }
       else node
       end

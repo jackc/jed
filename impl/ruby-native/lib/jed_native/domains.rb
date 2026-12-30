@@ -263,19 +263,19 @@ module JedNative
 
     def validate_domain_qualification(database, name, relation)
       unless %w[main temp].include?(database) || @attachments.key?(database)
-        raise Error.new('42P01', "database #{database} is not attached")
+        raise Error.new('42P01', "database #{database} is not attached", subject: database)
       end
       return unless relation
       return if database == 'main' && @tables.key?(Domains.main_slot(name))
       object = @tables[name] || @views[name]
       if object && !!object[:temporary] != (database == 'temp')
-        raise Error.new('42P01', "relation #{database}.#{name} does not exist")
+        raise Error.new('42P01', "relation #{database}.#{name} does not exist", subject: name)
       end
     end
 
     def route_domain_node(node, checks)
       case node
-      when Array then node.map { |item| route_domain_node(item, checks) }
+      when Array then SourcePosition.keep(node, node.map { |item| route_domain_node(item, checks) })
       when Hash
         return node if node[:native_routed]
         routed = WrittenExpression.bind(node) { |value| route_domain_node(value, checks) }
@@ -383,6 +383,7 @@ module JedNative
     end
 
     def local_domain_name(name) = name&.start_with?("\u0001") ? name.split("\0", 2).last : name
+    public :local_domain_name
 
     def introspection_scope(database)
       return database if @attachments.key?(database)

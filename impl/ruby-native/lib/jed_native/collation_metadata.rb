@@ -20,9 +20,12 @@ module JedNative
           additions = cte_search_cycle_columns(cte, seed)
           ctes[cte[:name]] = seed + additions.map { |column| column.merge(star_hidden: true) }
           recursive = view_query_columns(body[:right], ctes, outer)
-          seed.zip(recursive).each do |left, right|
+          seed.zip(recursive).each_with_index do |(left, right), index|
             a, b = left[:collation_label], right && right[:collation_label]
-            raise Error.new('42P21', 'recursive term changes the anchor collation') if a&.name != b&.name || a&.conflict != b&.conflict
+            next if a&.name == b&.name && a&.conflict == b&.conflict
+            column = output_expression(body[:left], index)
+            raise Error.new('42P21', 'recursive term changes the anchor collation', position: column && expression_location(column, []),
+                            hint: 'Use the COLLATE clause to set the collation of the non-recursive term.')
           end
           ctes[cte[:name]] = seed + additions
         else
@@ -40,7 +43,7 @@ module JedNative
           a, b = left[index][:collation_label], right[index][:collation_label]
           label = merge_query_collation(a, b)
           if label&.none && !(body[:op].to_s == 'union' && body[:all])
-            raise Error.new('42P21', 'set operation has incompatible collations')
+            raise CollationRules.undetermined(CollationLabel.new(conflict: true, location: label.location), 'set operation has incompatible collations')
           end
           label
         end
@@ -79,19 +82,24 @@ module JedNative
           else
             query_expression_collation(expression, scope + result, ctes, analyzer)
           end
-          raise Error.new(label.conflict ? '42P21' : '42P22', 'indeterminate collation in ORDER BY') if label&.conflict || label&.none
+          raise CollationRules.undetermined(label, 'indeterminate collation in ORDER BY') if label&.conflict || label&.none
         end
       end
       if body[:kind] == :select
-        raise Error.new('42P21', 'indeterminate collation in DISTINCT') if body[:distinct] && labels.any? { |label| label&.conflict }
+        conflict = body[:distinct] && labels.find { |label| label&.conflict }
+        raise CollationRules.undetermined(conflict, 'indeterminate collation in DISTINCT') if conflict
         scope ||= query_input_columns(body, ctes, outer, analyzer)
         query_expression_collation(body[:where], scope, ctes, analyzer)
         query_expression_collation(body[:having], scope, ctes, analyzer)
         (body[:joins] || []).each { |join| query_expression_collation(join[:on], scope, ctes, analyzer) }
         validate_window_collations(body, scope, ctes, analyzer)
         (body[:group_by] || []).each do |key|
-          label = query_expression_collation(key, scope, ctes, analyzer)
-          raise Error.new(label.conflict ? '42P21' : '42P22', 'indeterminate grouping collation') if label&.conflict || label&.none
+          label = if key[:kind] == :literal && key[:value].is_a?(Integer)
+            result[key[:value] - 1]&.dig(:collation_label) if key[:value].positive?
+          else
+            query_expression_collation(key, scope, ctes, analyzer)
+          end
+          raise CollationRules.undetermined(label, 'indeterminate grouping collation') if label&.conflict || label&.none
         end
       end
       result
@@ -103,7 +111,7 @@ module JedNative
 
     def merge_query_collation(left, right)
       label = CollationRules.combine([left, right])
-      label&.conflict ? CollationLabel.new(none: true).freeze : label
+      label&.conflict ? CollationLabel.new(none: true, location: label.location).freeze : label
     end
 
     def query_expression_collation(node, scope, ctes, analyzer)
@@ -113,8 +121,8 @@ module JedNative
         collation_label(default_collation, default: true) if node[:value].is_a?(String)
       when :column
         column = scope.find { |entry| entry[:name] == node[:name] && (node[:table] ? entry[:table] == node[:table] : !entry[:qualified_only]) }
-        column && column_collation(column)
-      when :collate then collation_label(node[:name], explicit: true)
+        column && column_collation(column)&.at(SourcePosition.of(node))
+      when :collate then collation_label(node[:name], explicit: true).at(SourcePosition.of(node))
       when :cast
         erased = domain_erase(node[:type])
         return nil unless collatable_type?(erased ? erased[0] : Types.normalize(node[:type]))
@@ -123,7 +131,9 @@ module JedNative
         label = nil if label&.none && node[:type_mod]
         label || collation_label(default_collation, default: true)
       when :subquery, :array_query
-        view_query_columns(node[:query], ctes, scope).first&.dig(:collation_label)
+        label = view_query_columns(node[:query], ctes, scope).first&.dig(:collation_label)
+        column = label && output_expression(node[:query], 0)
+        column ? label.at(expression_location(column, [])) : label
       when :field
         type = analyzer.send(:expression, node[:expr], scope)
         column = @types[type]&.find { |field| field[:name] == node[:name] }
@@ -136,7 +146,7 @@ module JedNative
         labels = children.compact.map { |child| query_expression_collation(child, scope, ctes, analyzer) }
         labels << view_query_columns(node[:query], ctes, scope).first&.dig(:collation_label) if node[:query]
         label = CollationRules.combine(labels)
-        raise Error.new('42P22', 'indeterminate collation') if label&.conflict || label&.none
+        raise CollationRules.indeterminate if label&.conflict || label&.none
         nil
       when :case, :call, :binary, :array, :subscript
         children = case node[:kind]
@@ -150,12 +160,12 @@ module JedNative
         label = CollationRules.combine(labels)
         type = analyzer.send(:expression, node, scope)
         if node[:kind] == :call && %w[width_bucket min max greatest least nullif].include?(node[:name]) && (label&.conflict || label&.none)
-          raise Error.new('42P22', 'indeterminate collation')
+          raise CollationRules.indeterminate
         end
         if collatable_type?(type)
           return label
         end
-        raise Error.new('42P22', 'indeterminate collation') if label&.conflict && (node[:kind] == :binary || %w[width_bucket min max].include?(node[:name]))
+        raise CollationRules.indeterminate if label&.conflict && (node[:kind] == :binary || %w[width_bucket min max].include?(node[:name]))
         nil
       end
     end
@@ -167,7 +177,7 @@ module JedNative
         if node.key?(:partition_by)
           (node[:partition_by] + (node[:order_by] || []).map { |item| item[:expr] }).each do |key|
             label = query_expression_collation(key, scope, ctes, analyzer)
-            raise Error.new(label.conflict ? '42P21' : '42P22', 'indeterminate window collation') if label&.conflict || label&.none
+            raise CollationRules.undetermined(label, 'indeterminate window collation') if label&.conflict || label&.none
           end
         end
         node.each_value { |item| validate_window_collations(item, scope, ctes, analyzer) if item.is_a?(Hash) || item.is_a?(Array) }

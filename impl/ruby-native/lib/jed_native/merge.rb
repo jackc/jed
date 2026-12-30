@@ -84,6 +84,7 @@ module JedNative
       clause[:assignments] = write[:assignments] if write[:kind] == :update
       result = { kind: :merge, origin: write[:kind], table: write[:table], database: write[:database], alias: write[:alias],
                  source: { from: from, joins: joins }, on: condition, clauses: [clause] }
+      SourcePosition.mark(result, SourcePosition.of(write))
       parse_returning(result)
       result
     end
@@ -375,7 +376,7 @@ module JedNative
         return { provided: Array.new(columns.length), defaults: merge_insert_defaults(t, Array.new(columns.length)), generation: generation_plan(t) }
       end
       values = clause[:values]
-      targets = clause[:columns] ? mutation_target_indices(t, clause[:columns]) : (0...columns.length).to_a
+      targets = clause[:columns] ? mutation_target_indices(t, clause[:columns], SourcePosition.part(clause[:columns], :names)) : (0...columns.length).to_a
       raise Error.new('42601', 'INSERT has more expressions than target columns') if values.length > targets.length
       raise Error.new('42601', 'INSERT has more target columns than expressions') if clause[:columns] && values.length < targets.length
       provided = Array.new(columns.length)
@@ -387,10 +388,10 @@ module JedNative
         raise Error.new('428C9', "cannot insert a non-DEFAULT value into column \"#{column[:name]}\"") if column[:generated]
         next if column[:identity] && clause[:overriding] == 'user'
         if column[:identity] == :always && clause[:overriding] != 'system'
-          raise Error.new('428C9', "cannot insert a non-DEFAULT value into column #{column[:name]}")
+          raise identity_write_error(column, 'Use OVERRIDING SYSTEM VALUE to override.')
         end
         provided[ordinal] = fold_constants(compile(node, scope))
-        require_assignable(provided[ordinal], column)
+        require_written(provided[ordinal], column, node, scope)
         provided[ordinal] = assignment_conversion(provided[ordinal], column)
       end
       { provided: provided, defaults: merge_insert_defaults(t, provided), generation: generation_plan(t) }

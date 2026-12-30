@@ -141,7 +141,7 @@ module JedNative
           raise Error.new('42703', "column \"#{node[:name]}\" does not exist")
         end
         return node if %i[subquery exists array_query].include?(node[:kind])
-        node.transform_values { |child| virtual_rebind(child, names, bind) }
+        SourcePosition.rebuild(node) { |child| virtual_rebind(child, names, bind) }
       else node
       end
     end

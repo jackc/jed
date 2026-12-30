@@ -17,7 +17,7 @@ module JedNative
             if arg[:value].is_a?(Numeric) || arg[:type] == 'decimal' || arg[:value].nil?
               { kind: :literal, value: cast_value(arg[:value], target), type: target }
             else
-              { kind: :cast, type: target, expr: arg }
+              SourcePosition.keep(arg, { kind: :cast, type: target, expr: arg })
             end
           else index < 2 && element == 'decimal' ? { kind: :range_bound, expr: arg } : arg
           end

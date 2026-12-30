@@ -8,6 +8,10 @@ module JedNative
 
     attr_reader :sqlstate
     attr_accessor(*FIELDS)
+    # What the statement boundary needs to find the place of the error, never a field: the text that
+    # could not be read or the relation that is missing, and that a node has settled the position.
+    # `reference` marks the error of a column reference.
+    attr_accessor :subject, :placed, :reference, :completed
 
     def initialize(sqlstate, message, **fields)
       @sqlstate = sqlstate

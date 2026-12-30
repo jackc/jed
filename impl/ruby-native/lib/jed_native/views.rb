@@ -33,7 +33,8 @@ module JedNative
       raise Error.new('42P07', 'persistent view cannot become temporary') if old && !old[:temporary] && statement[:temporary]
       return Result.new if statement[:if_not_exists] && relation_name_taken?(name)
       definition = statement[:definition]
-      query = parse_definition(definition)
+      places = SourcePosition.part(definition, :tokens)
+      query = parse_definition(definition, places: places)
       if old && !statement[:recursive] && view_reaches?(view_references(query).map { |source| source[:name] }, name)
         raise Error.new('42P17', 'infinite recursion in view definition')
       end
@@ -43,13 +44,14 @@ module JedNative
         label = SQLRender.identifier(name)
         columns = statement[:columns].map { |column| SQLRender.identifier(column) }.join(' , ')
         definition = "with recursive #{label} ( #{columns} ) as ( #{definition} ) select #{columns} from #{label}"
-        query = parse_definition(definition)
+        query, places = parse_definition(definition), nil
       end
       visit_view_nodes(query) do |node|
         raise Error.new('42P02', 'views cannot contain parameters') if node[:kind] == :param
         raise Error.new('0A000', 'views cannot contain data-modifying CTEs') if %i[insert update delete merge].include?(node[:kind])
       end
-      frozen_query, definition, dependencies = freeze_view_definition(definition)
+      frozen_query, definition, dependencies = freeze_view_definition(definition, places)
+      resolve_view_body(frozen_query)
       temporary = statement[:temporary] || old&.dig(:temporary) || dependencies.keys.any? { |dependency| (@tables[dependency] || @views[dependency])&.dig(:temporary) }
       schema = view_query_columns(frozen_query)
       options = validated_view_options(statement[:options] || {})
@@ -774,7 +776,7 @@ module JedNative
           name = sequence_name(value[:args].first[:value])
           raise Error.new('42P01', 'sequence does not exist') unless @sequences.key?(name)
         end
-        value.transform_values { |child| freeze_view_expression(child, ctes, scope, dependencies) }
+        SourcePosition.rebuild(value) { |child| freeze_view_expression(child, ctes, scope, dependencies) }
       else value
       end
     end
@@ -884,17 +886,22 @@ module JedNative
       relation_references(parse_definition(definition, positions: true)).select { |source| source[:name] == relation }
     end
 
-    def parse_definition(text, positions: false) = Parser.new(text, positions: positions).parse.first
+    def parse_definition(text, positions: false, places: nil) = Parser.new(text, positions: positions, places: places).parse.first
 
     # The bound query of a new view, its text with each `*` written out, and the
     # relations it reads.
-    def freeze_view_definition(text)
+    def freeze_view_definition(text, places = nil)
       @view_stars = {}
       dependencies = {}
-      query = freeze_view_query(parse_definition(text, positions: true), {}, [], dependencies)
+      query = freeze_view_query(parse_definition(text, positions: true, places: places), {}, [], dependencies)
       [query, DefinitionText.expand_stars(text, @view_stars), dependencies]
     ensure
       @view_stars = nil
+    end
+
+    # A view that no query could read is refused as it is created.
+    def resolve_view_body(query)
+      uncharged { QueryPlanner.new(self, []).plan(query) }
     end
 
     # The query of the text a view stores, which must give the columns the

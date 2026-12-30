@@ -489,12 +489,16 @@ module JedNative
       self.begin if owns
       summary = ScriptSummary.new(statements_run: 0, rows_affected_total: 0, cost: 0)
       JedNative.split_statements(sql).each do |span|
-        statement = prepare(span.text)
+        statement = prepare_span(sql, span)
         if %i[begin commit rollback rollback_to savepoint release].include?(statement.ast[:kind])
           @engine.instance_variable_set(:@failed, true)
           raise Error.new('0A000', 'transaction control in execute_script')
         end
-        result = execute_prepared(statement)
+        result = begin
+          execute_prepared(statement)
+        rescue Error => error
+          raise SourcePosition.shift(error, sql, span.offset)
+        end
         summary.statements_run += 1
         summary.rows_affected_total += result.rows_affected.to_i
         summary.cost += result.cost
@@ -506,6 +510,13 @@ module JedNative
       rollback if owns && @engine.transaction_open?
       raise
     end
+    def prepare_span(sql, span)
+      prepare(span.text)
+    rescue Error => error
+      raise SourcePosition.shift(error, sql, span.offset)
+    end
+    private :prepare_span
+
     def transaction(writable = nil)
       self.begin(writable)
       owns = true

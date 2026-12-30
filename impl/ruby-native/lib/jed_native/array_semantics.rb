@@ -28,7 +28,7 @@ module JedNative
         # A bare ARRAY[...] of string literals reads them as x's type
         # (array-functions.md §11.5 item 15, a ledgered divergence).
         if right.kind == :array && !right.args.empty? && right.args.all? { |arg| site_bare_literal?(arg) } &&
-            !left.type.end_with?('[]') && site_literal_target?(left.type)
+            !left.type.end_with?('[]') && !@enums.key?(left.type) && site_literal_target?(left.type)
           right.args.each { |arg| adapt_site_literal(arg, left.type) }
           right.type = "#{Types.normalize(left.type)}[]"
         end

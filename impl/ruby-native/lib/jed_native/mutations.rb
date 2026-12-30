@@ -10,13 +10,13 @@ module JedNative
         raise Error.new('42601', 'DEFAULT VALUES does not accept a column list or OVERRIDING')
       end
       names = stmt[:columns] || t[:columns].map { |c| c[:name] }
-      indices = mutation_target_indices(t, names)
+      indices = mutation_target_indices(t, names, SourcePosition.part(names, :names))
       validate_generated_insert(t, stmt, indices)
       indices.each_with_index do |ordinal, position|
         next unless t[:columns][ordinal][:identity] == :always
         next if %w[system user].include?(stmt[:overriding])
         if stmt[:query] || (stmt[:rows] || []).any? { |row| row[position] && row[position][:kind] != :default }
-          raise Error.new('428C9', 'GENERATED ALWAYS requires DEFAULT or OVERRIDING')
+          raise identity_write_error(t[:columns][ordinal], 'Use OVERRIDING SYSTEM VALUE to override.')
         end
       end
       defaults = t[:columns].each_with_index.map do |column, ordinal|
@@ -48,7 +48,7 @@ module JedNative
               nil
             else
               expression = fold_constants(compile(node, []))
-              require_assignable(expression, column)
+              require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
               next composite_literal_rows(expression, column[:type]) unless literal_container?(expression)
               expression.extra = expression.extra.merge(values_slot: true) if site_bare_literal?(expression)
               expression
@@ -96,7 +96,8 @@ module JedNative
           next default_value(t, defaults[ordinal], column) unless position
           expression = source ? prepared[position] : prepared[row_index][position]
           next assign_default(t, values[position], defaults[ordinal], column) unless expression
-          assign_stored(t, values[position], column, expression)
+          next assign_stored(t, values[position], column, expression) if source
+          assign_slot(t, values[position], column, expression, inputs[row_index][position])
         end
         compute_generated(t, candidate, generation)
         validate_candidate(t, candidate, checks)
@@ -218,36 +219,63 @@ module JedNative
 
     private
 
-    def mutation_target_indices(t, names)
+    # The ordinals of the written columns, whose names are at `places` in the statement.
+    def mutation_target_indices(t, names, places = nil)
       raise Error.new('42701', 'duplicate target column') unless names.uniq.length == names.length
-      names.map { |name| t[:columns].index { |c| c[:name] == name } || raise(Error.new('42703', "unknown column #{name}")) }
+      names.each_with_index.map do |name, index|
+        t[:columns].index { |c| c[:name] == name } || raise(Error.new('42703', "unknown column #{name}", position: places&.[](index)))
+      end
+    end
+
+    def assignment_ordinal(t, assignment)
+      mutation_target_indices(t, [assignment[:column]], [SourcePosition.of(assignment)]).first
+    end
+
+    def identity_write_error(column, hint = nil)
+      Error.new('428C9', "cannot write a non-DEFAULT value to column #{column[:name]}", hint: hint,
+                detail: "Column \"#{column[:name]}\" is an identity column defined as GENERATED ALWAYS.")
+    end
+
+    # An INSERT ... VALUES slot of the wrong type. A bare literal is read as it is stored.
+    def require_slot(t, expression, column, node, start)
+      require_assignable(expression, column)
+    rescue Error => error
+      bare = node[:kind] == :literal && SourcePosition.of(node) == start
+      store_error(error, t) if bare && !column[:type].end_with?('[]')
+      raise place_value_error(error, node)
+    end
+
+    def assign_slot(t, value, column, expression, node)
+      assign_stored(t, value, column, expression)
+    rescue Error => error
+      raise place_value_error(error, node)
     end
 
     def reject_field_assignment(t, assignment)
-      column = t[:columns][mutation_target_indices(t, [assignment[:column]]).first]
+      column = t[:columns][assignment_ordinal(t, assignment)]
       if @types.key?(column[:type])
-        raise Error.new('0A000', "assigning to a field of column #{column[:name]} is not supported")
+        raise Error.new('0A000', "assigning to a field of column #{column[:name]} is not supported", position: SourcePosition.of(assignment))
       end
       raise Error.new('42804', "cannot assign to field \"#{assignment[:field]}\" of column \"#{column[:name]}\" " \
-                               "because its type #{column[:type]} is not a composite type")
+                               "because its type #{column[:type]} is not a composite type", position: SourcePosition.of(assignment))
     end
 
     def resolve_assignments(t, assignments, scope)
       names = assignments.map { |assignment| assignment[:column] }
       assignments.each { |assignment| reject_field_assignment(t, assignment) if assignment[:field] }
-      mutation_target_indices(t, names)
+      mutation_target_indices(t, names, assignments.map { |assignment| SourcePosition.of(assignment) })
       assignments.map do |assignment|
-        target = mutation_target_indices(t, [assignment[:column]]).first
+        target = assignment_ordinal(t, assignment)
         node = assignment[:expr]
         if node[:kind] != :default && t[:columns][target][:identity] == :always
-          raise Error.new('428C9', 'GENERATED ALWAYS requires DEFAULT')
+          raise identity_write_error(t[:columns][target])
         end
         if node[:kind] == :default
           node = column_default_node(t[:columns][target]) || { kind: :literal, type: 'unknown', value: nil }
           expr = composite_literal_rows(fold_constants(compile(node, [])), t[:columns][target][:type])
         else
           expr = fold_constants(compile(node, scope))
-          require_assignable(expr, t[:columns][target])
+          require_written(expr, t[:columns][target], node, scope)
           expr = assignment_conversion(expr, t[:columns][target])
         end
         if expr.kind == :literal && expr.value.is_a?(String)
@@ -260,6 +288,12 @@ module JedNative
         end
         [target, expr]
       end
+    end
+
+    def require_written(expression, column, node, scope)
+      require_assignable(expression, column)
+    rescue Error => error
+      raise place_value_error(error, node, scope)
     end
 
     # Assignment admission is static: it holds for a statement that writes no row.

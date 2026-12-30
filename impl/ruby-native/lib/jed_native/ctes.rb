@@ -366,6 +366,12 @@ module JedNative
     end
     public :cte_planning_order
 
+    def recursive_type_error(body, index)
+      column = output_expression(body[:left], index)
+      Error.new('42804', 'recursive term widens the anchor column type', hint: ErrorPositions::RECURSIVE_TYPE_HINT,
+                position: column && expression_location(column, []), placed: true)
+    end
+
     # What a recursive CTE resolves to over its anchor's columns, checked against
     # the recursive term. The CTE's name reads as an empty working table after.
     def resolve_recursive_cte(cte, anchor_columns)
@@ -385,9 +391,11 @@ module JedNative
         literal = set_literal_column(body[:left], body[:right], index, anchor[:type], recursive[:type])
         literal_columns[index] = true if literal&.last == :right
         if recursive_column_type(body[:left], body[:right], index, anchor[:type], recursive[:type]) != anchor[:type] || anchor[:type_mod] && anchor[:type_mod] != recursive[:type_mod]
-          raise Error.new('42804', 'recursive term widens the anchor column type')
+          raise recursive_type_error(body, index)
         end
         require_set_equality(anchor[:type]) unless body[:all]
+      rescue Error => error
+        raise place_set_error(error, body, index)
       end
       anchor_expressions, step_expressions, cycle_filter = cte_generated_expressions(cte, columns, added)
       { columns: columns, added: added, scope: recursive_scope, literals: literal_columns,

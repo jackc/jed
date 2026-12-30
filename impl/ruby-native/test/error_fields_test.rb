@@ -82,11 +82,13 @@ module RubyErrorFieldsTest
     options = entry.unicode ? { environment: unicode_environment } : {}
     JedNative.memory(**options) do |database|
       entry.attach.each { |name| database.attach(name) }
-      entry.setup.each { |sql| database.execute(sql) }
+      session = database.session
+      entry.setup.each { |sql| session.execute(sql) }
       database.default_privileges = entry.default_privileges if entry.default_privileges
       entry.privileges.each { |change, privilege, object| database.public_send(change, privilege.downcase.to_sym, object) }
+      session = database.session if entry.default_privileges || !entry.privileges.empty?
       begin
-        entry.script ? database.execute_script(entry.script) : database.execute(entry.run)
+        entry.script ? session.execute_script(entry.script) : session.execute(entry.run)
       rescue JedNative::Error => error
         got = fields.to_h { |field| [field, error.public_send(field)] }.compact
         wrong = error.sqlstate != entry.code || got != entry.fields
@@ -112,7 +114,7 @@ module RubyErrorFieldsTest
   def run
     failures = named
     failures += cases('detail_cases.txt').map { |entry| failure(entry, [:detail]) }
-    failures += cases('position_cases.txt').map { |entry| failure(entry, %i[position hint detail database_name]) } if ENV['POS']
+    failures += cases('position_cases.txt').map { |entry| failure(entry, %i[position hint detail database_name]) }
     failures.compact!
     raise "#{failures.length} error field cases failed:\n#{failures.join("\n")}" unless failures.empty?
     puts 'ruby-native error fields: names, details, hints and positions'

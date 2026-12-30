@@ -7,7 +7,7 @@ module JedNative
     def compile_boolean_value(node, columns)
       return unless node
       expression = compile(node, columns)
-      raise Error.new('42804', 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
+      raise boolean_argument_error(node, columns, 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
       expression
     end
 

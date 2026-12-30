@@ -33,13 +33,13 @@ module JedNative
       visit_view_nodes(query) do |node|
         raise Error.new('42P02', 'materialized views cannot contain parameters') if node[:kind] == :param
       end
-      frozen_query, definition, dependencies = freeze_view_definition(statement[:definition])
+      frozen_query, definition, dependencies = freeze_view_definition(statement[:definition], SourcePosition.part(statement[:definition], :tokens))
       if dependencies.keys.any? { |dependency| (@tables[dependency] || @views[dependency])&.dig(:temporary) }
         raise Error.new('0A000', 'a materialized view cannot read a temporary relation')
       end
       columns = view_query_columns(frozen_query)
       if columns.any? { |column| (label = column[:collation_label]) && (label.none || label.conflict) }
-        raise Error.new('42P22', 'materialized view column needs a determinate collation')
+        raise CollationRules.indeterminate('materialized view column needs a determinate collation')
       end
       return Result.new if statement[:if_not_exists] && relation_name_taken?(name)
       raise Error.new('42P07', 'relation already exists') if relation_name_taken?(name)

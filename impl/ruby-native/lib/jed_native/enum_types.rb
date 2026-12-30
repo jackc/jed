@@ -326,18 +326,14 @@ module JedNative
       enum.parse(value)
     end
 
+    def site_literal_target?(type) = @enums.key?(type) || super
+
     def common_type(a, b)
       a_enum = @enums.key?(a.to_s.delete_suffix('[]'))
       b_enum = @enums.key?(b.to_s.delete_suffix('[]'))
       if a_enum || b_enum
         return b if a == 'unknown' || a == 'null'
         return a if b == 'unknown' || b == 'null' || a == b
-        # An untyped string literal reads as the enum; a typed text operand is rejected after
-        # compilation (enum_adapt_literals).
-        return a if a_enum && b == 'text'
-        return b if b_enum && a == 'text'
-        return a if a_enum && b == 'text[]' && a.end_with?('[]')
-        return b if b_enum && a == 'text[]' && b.end_with?('[]')
         raise Error.new('42804', "types #{a} and #{b} cannot be matched")
       end
       super

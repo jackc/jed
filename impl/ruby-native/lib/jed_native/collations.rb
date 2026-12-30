@@ -3,23 +3,41 @@
 require_relative 'unicode_data'
 
 module JedNative
-  CollationLabel = Struct.new(:name, :explicit, :conflict, :table, :default, :none, keyword_init: true)
+  CollationLabel = Struct.new(:name, :explicit, :conflict, :table, :default, :none, :location, keyword_init: true) do
+    # The same collation, brought by the expression at this position of the statement.
+    def at(position) = self.class.new(**to_h, location: position).freeze
+  end
 
   module CollationRules
+    IMPLICIT_HINT = 'You can choose the collation by applying the COLLATE clause to one or both expressions.'
+    INDETERMINATE_HINT = 'Use the COLLATE clause to set the collation explicitly.'
+
     module_function
+
+    def indeterminate(message = 'indeterminate collation') = Error.new('42P22', message, hint: INDETERMINATE_HINT)
+
+    # Two implicit collations that conflict where one is needed, or a value that has none.
+    def undetermined(label, message)
+      return indeterminate(message) unless label.conflict
+      Error.new('42P21', message, hint: IMPLICIT_HINT, position: label.location, placed: true)
+    end
+
     def combine(labels)
       labels = labels.compact
       return nil if labels.empty?
       explicit = labels.select(&:explicit)
       if !explicit.empty?
-        raise Error.new('42P21', 'explicit collation mismatch') if explicit.map(&:name).uniq.length > 1
+        other = explicit.find { |label| label.name != explicit.first.name }
+        raise Error.new('42P21', 'explicit collation mismatch', position: other.location, placed: true) if other
         return explicit.first
       end
       present = labels.reject(&:none)
       return labels.first if present.empty?
       labels = present
       labels = labels.reject(&:default) if labels.any? { |label| !label.default }
-      return CollationLabel.new(conflict: true).freeze if labels.any?(&:conflict) || labels.map(&:name).uniq.length > 1
+      # The conflict is where the second collation came from.
+      second = labels.find { |label| label.conflict || label.name != labels.first.name }
+      return CollationLabel.new(conflict: true, location: second.location).freeze if second
       labels.first
     end
     def label(value)
@@ -57,7 +75,7 @@ module JedNative
       if left.is_a?(String) && right.is_a?(String)
         label = CollationRules.combine([CollationRules.label(left), CollationRules.label(right)])
         if label
-          raise Error.new('42P22', 'indeterminate collation') if label.conflict || label.none
+          raise CollationRules.indeterminate if label.conflict || label.none
           return label.table.sort_key(left) <=> label.table.sort_key(right) if label.table
         end
       end
@@ -168,10 +186,10 @@ module JedNative
       label = collation_label(default_collation, default: true) if expression.kind == :cast && expression.extra&.dig(:type_mod) && label&.none
       expression.instance_variable_set(:@native_collation, label) if label
       if expression.kind == :binary && expression.value != '||' && label&.conflict
-        raise Error.new('42P22', 'indeterminate collation')
+        raise CollationRules.indeterminate
       end
       if expression.kind == :call && %w[greatest least nullif min max width_bucket].include?(expression.value) && (label&.conflict || label&.none)
-        raise Error.new('42P22', 'indeterminate collation')
+        raise CollationRules.indeterminate
       end
       expression
     end
@@ -198,7 +216,7 @@ module JedNative
           answer = left == right
           return expression.value == '=' ? answer : !answer
         end
-        raise Error.new('42P22', 'indeterminate collation') if label&.conflict || label&.none
+        raise CollationRules.indeterminate if label&.conflict || label&.none
         if label&.table
           charge_checked(collation_comparison_points(left, right))
           left, right = CollationRules.wrap(left, label), CollationRules.wrap(right, label)
@@ -237,7 +255,7 @@ module JedNative
         left_label, right_label = CollationRules.label(left), CollationRules.label(right)
         if left_label || right_label
           label = CollationRules.combine([left_label, right_label])
-          raise Error.new(label.conflict ? '42P21' : '42P22', 'indeterminate collation') if label.conflict || label.none
+          raise CollationRules.undetermined(label, 'indeterminate collation') if label.conflict || label.none
         end
       end
       super

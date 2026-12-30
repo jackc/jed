@@ -95,7 +95,7 @@ module JedNative
       Types.untyped_string?(node)
     end
 
-    def bpchar_literal_cast(node) = { kind: :cast, expr: node, type: 'bpchar', type_mod: nil }
+    def bpchar_literal_cast(node) = SourcePosition.keep(node, { kind: :cast, expr: node, type: 'bpchar', type_mod: nil })
 
     def bpchar_set_literals(stmt)
       left, right = stmt[:left], stmt[:right]

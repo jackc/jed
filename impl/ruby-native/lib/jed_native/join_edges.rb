@@ -129,10 +129,10 @@ module JedNative
       when Hash
         if node[:kind] == :column && !node[:table] && !node[:native_ordinal]
           matches = layout.select { |column| column[:name] == node[:name] && !column[:qualified_only] }
-          return using_origin_node(matches.first) if matches.length == 1
+          return SourcePosition.keep(node, using_origin_node(matches.first)) if matches.length == 1
         end
         return node if %i[subquery exists array_query].include?(node[:kind])
-        node.transform_values { |value| rewrite_using_references(value, layout) }
+        SourcePosition.rebuild(node) { |value| rewrite_using_references(value, layout) }
       when Array then node.map { |value| rewrite_using_references(value, layout) }
       else node
       end

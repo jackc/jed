@@ -19,7 +19,13 @@ module JedNative
       raise Error.new('42712', 'table name specified more than once') unless labels.uniq.length == labels.length
       analyzer = ParameterBindings.new(self, nil)
       scopes = []
-      inputs.each { |source| scopes << query_source_columns(source, @ctes.transform_values(&:columns), @outer.flat_map(&:first) + scopes.flatten, analyzer) }
+      ctes, outer = @ctes.transform_values(&:columns), @outer.flat_map(&:first)
+      inputs.each_with_index do |source, index|
+        # Only a lateral item reads the ones before it.
+        visible = source[:lateral] || source[:kind] == :function ? outer + scopes.flatten : outer
+        kind = joins[index - sources.length][:kind] if index >= sources.length
+        scopes << query_joined_columns(source, scopes.flatten, kind, []) { query_source_columns(source, ctes, visible, analyzer) }
+      end
       scope = scopes.flatten
       offsets, offset = [], 0
       scopes.each { |columns| offsets << offset; offset += columns.length }

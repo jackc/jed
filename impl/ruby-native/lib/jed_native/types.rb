@@ -461,7 +461,7 @@ module JedNative
       open = text[index]
       index += 1
       read_bound = lambda do
-        next nil if index >= length || [',', ')', ']'].include?(text[index])
+        next nil if [',', ')', ']'].include?(text[index])
         value, quoted = +'', false
         loop do
           malformed.call('Unexpected end of input.') if index >= length

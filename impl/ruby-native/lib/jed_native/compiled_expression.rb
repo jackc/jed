@@ -49,7 +49,7 @@ module JedNative
           equal = left == right
           return operator == '=' ? equal : !equal
         end
-        raise Error.new('42P22', 'indeterminate collation') if label&.conflict || label&.none
+        raise CollationRules.indeterminate if label&.conflict || label&.none
         if label&.table
           engine.charge_checked(engine.collation_comparison_points(left, right))
           left, right = CollationRules.wrap(left, label), CollationRules.wrap(right, label)

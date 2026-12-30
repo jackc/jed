@@ -16,8 +16,10 @@ module JedNative
           recursive = view_query_columns(body[:right], ctes, outer)
           seed.zip(recursive).each_with_index do |(left, right), index|
             if right && (left[:type] != recursive_column_type(body[:left], body[:right], index, left[:type], right[:type]) || left[:type_mod] != right[:type_mod])
-              raise Error.new('42804', 'recursive term widens the anchor column type')
+              raise recursive_type_error(body, index)
             end
+          rescue Error => error
+            raise place_set_error(error, body, index)
           end
           ctes[cte[:name]] = seed + additions
         else
@@ -93,14 +95,25 @@ module JedNative
         component = query_source_columns(source, ctes, visible, analyzer)
         (query[:joins] || []).select { |join| (join[:from_index] || 0) == index }.each do |join|
           joined = join[:relation]
-          validate_query_lateral_join(joined, component, join[:kind], scope)
           visible = joined[:lateral] || %i[function join_group].include?(joined[:kind]) ? component + scope + outer : outer
-          right = query_source_columns(joined, ctes, visible, analyzer)
+          right = query_joined_columns(joined, component, join[:kind], scope) { query_source_columns(joined, ctes, visible, analyzer) }
           component = query_join_columns(component, right, join)
         end
         scope.concat(component)
       end
       scope + outer
+    end
+
+    # The columns the block resolves for a join's right side, which reads its left side only
+    # under INNER and LEFT.
+    def query_joined_columns(source, left, kind, prefix)
+      validate_query_lateral_join(source, left, kind, prefix)
+      yield
+    rescue Error => error
+      # A column that the left side lacks is a reference to that side all the same.
+      refused = %i[right full right_outer full_outer].include?(kind) && error.sqlstate == '42703' && error.subject
+      raise unless refused && left.any? { |column| column[:table] == error.subject }
+      raise lateral_join_error
     end
 
     def validate_query_lateral_join(source, left, kind, prefix)
@@ -109,9 +122,7 @@ module JedNative
       # Earlier comma items participate in ambiguity checks but are outside
       # this join's nullable left input, just as in materialize_from.
       @join_group_outer = (previous || []) + [[prefix, []]] unless prefix.empty?
-      if lateral_source_dependency?(source, left)
-        raise lateral_join_error
-      end
+      raise lateral_join_error if lateral_source_dependency?(source, left)
     ensure
       @join_group_outer = previous if %i[right full right_outer full_outer].include?(kind)
     end

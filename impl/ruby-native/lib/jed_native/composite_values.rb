@@ -16,14 +16,14 @@ module JedNative
         # A length or padding applies to the text a user-defined value renders as.
         rendered = source_type && (@types[source_type] || @enums&.key?(source_type) || target == 'bpchar' && source_type.end_with?('[]'))
         if rendered && (target == 'bpchar' || target == 'text' && node[:type_mod])
-          return compile(node.merge(expr: { kind: :cast, expr: child, type: 'text', type_mod: nil }), columns)
+          return compile(node.merge(expr: SourcePosition.keep(child, { kind: :cast, expr: child, type: 'text', type_mod: nil })), columns)
         end
         if @types[target] && child[:kind] == :row
           fields = @types[target]
           children = child[:args] || child[:values] || child[:elements]
           raise Error.new('42846', 'record field count differs') unless fields.length == children.length
           args = fields.each_with_index.map do |field, index|
-            cast = compile({ kind: :cast, expr: children[index], type: field[:type], type_mod: field[:type_mod] }, columns)
+            cast = compile(SourcePosition.keep(children[index], { kind: :cast, expr: children[index], type: field[:type], type_mod: field[:type_mod] }), columns)
             # A text, array, or range field value already of the field's type takes no cast
             # (composite.md §4: the resolver elides it, so it charges nothing).
             inner = cast.kind == :cast ? cast.args&.first : nil

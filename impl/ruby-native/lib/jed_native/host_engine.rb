@@ -1491,6 +1491,9 @@ module JedNative
         return converted unless converted.equal?(NOT_CONVERTED)
       end
       super
+    rescue Error => error
+      error.subject = value if value.is_a?(String)
+      raise
     end
 
     NOT_CONVERTED = Object.new.freeze
@@ -1556,9 +1559,10 @@ module JedNative
     # CASE x WHEN 'lit': a bare string literal compared with a host operand reads as the operand's type.
     # `CASE x WHEN v` tests `x = v`, each tested branch evaluating x again (cost.md §3).
     def search_case(node)
-      branches = node[:branches].map do |branch|
+      whens = SourcePosition.part(node, :whens)
+      branches = node[:branches].each_with_index.map do |branch, index|
         condition, value = branch.is_a?(Array) ? branch : [branch[:when], branch[:then]]
-        [{ kind: :binary, op: '=', left: node[:operand], right: condition }, value]
+        [SourcePosition.mark({ kind: :binary, op: '=', left: node[:operand], right: condition }, whens&.[](index)), value]
       end
       node.merge(operand: nil, branches: branches)
     end
@@ -1573,7 +1577,7 @@ module JedNative
       type = compile(node[:left], columns).type
       return nil unless literal_adopting?(type) && !type.end_with?('[]')
       adopted = elements.map do |element|
-        untyped_string_node?(element) ? { kind: :cast, expr: element, type: type, type_mod: nil, adopted_literal: true } : element
+        untyped_string_node?(element) ? SourcePosition.keep(element, { kind: :cast, expr: element, type: type, type_mod: nil, adopted_literal: true }) : element
       end
       node.merge(right: array.merge(args: adopted))
     end
@@ -1609,7 +1613,7 @@ module JedNative
       stmt.merge(rows: rows.map do |row|
         row.each_with_index.map do |cell, index|
           next cell unless adopted[index] && untyped_string_node?(cell)
-          { kind: :cast, expr: cell, type: adopted[index], type_mod: nil, adopted_literal: true }
+          SourcePosition.keep(cell, { kind: :cast, expr: cell, type: adopted[index], type_mod: nil, adopted_literal: true })
         end
       end)
     end
@@ -1649,7 +1653,9 @@ module JedNative
         type = types[index]
         next item unless untyped_string_node?(item[:expr]) && literal_adopting?(type)
         cast_value(item[:expr][:value], type, source_type: 'text')
-        item.merge(expr: { kind: :cast, expr: item[:expr], type: type, type_mod: nil, adopted_literal: true })
+        item.merge(expr: SourcePosition.keep(item[:expr], { kind: :cast, expr: item[:expr], type: type, type_mod: nil, adopted_literal: true }))
+      rescue Error => error
+        raise place_value_error(error, item[:expr])
       end
       arm.merge(columns: columns)
     end
@@ -2244,7 +2250,7 @@ module JedNative
         adopted = types.compact.find { |type| @engine.literal_adopting?(type) }
         if adopted
           args = node[:args].map do |arg|
-            @engine.untyped_string_node?(arg) ? { kind: :cast, expr: arg, type: adopted, type_mod: nil, adopted_literal: true } : arg
+            @engine.untyped_string_node?(arg) ? SourcePosition.keep(arg, { kind: :cast, expr: arg, type: adopted, type_mod: nil, adopted_literal: true }) : arg
           end
           return super(node.merge(args: args), scope, wanted)
         end
@@ -2277,7 +2283,7 @@ module JedNative
         if adopted
           nodes = nodes.map do |node|
             next node unless @engine.untyped_string_node?(node)
-            { kind: :cast, expr: node, type: adopted, type_mod: nil, adopted_literal: true }
+            SourcePosition.keep(node, { kind: :cast, expr: node, type: adopted, type_mod: nil, adopted_literal: true })
           end
         end
       end

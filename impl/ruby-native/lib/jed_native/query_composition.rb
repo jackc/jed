@@ -29,12 +29,16 @@ module JedNative
       raise Error.new('42601', 'VALUES lists must all be the same length') unless stmt[:rows].all? { |row| row.length == width }
       compiled = stmt[:rows].map do |row|
         row.map do |node|
-          raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot') if node[:kind] == :default
+          raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot', position: SourcePosition.of(node)) if node[:kind] == :default
           compile(node, [])
         end
       end
       # A VALUES column is a common-type site: bare literals read as its type.
-      width.times { |index| adapt_site_literals(compiled.map { |row| row[index] }) }
+      width.times do |index|
+        adapt_site_literals(compiled.map { |row| row[index] })
+      rescue Error => error
+        raise place_column_error(error, stmt[:rows].map { |row| row[index] })
+      end
       types = Array.new(width, 'unknown')
       memory_owner = query_memory_owner if @query_memory
       rows = compiled.map do |row|
@@ -43,6 +47,8 @@ module JedNative
           type, value = values_cell(expr)
           types[index] = common_type(types[index], type)
           value
+        rescue Error => error
+          raise place_column_error(error, stmt[:rows].map { |nodes| nodes[index] })
         end
         query_memory_add_row(memory_owner, values) if @query_memory
         values
@@ -155,11 +161,9 @@ module JedNative
           literal_sides[index] = literal.last
           next column.merge(type: literal.first, table: nil)
         end
-        types = [column[:type], right[index][:type]]
-        if types.include?('text') && types.any? { |type| @enums.key?(type) } && [stmt[:left], stmt[:right]].none? { |arm| set_arm_bare_literal?(arm, index) }
-          raise Error.new('42804', "#{stmt[:op].to_s.upcase} types #{types.join(' and ')} cannot be matched")
-        end
-        column.merge(type: common_type(*types), table: nil)
+        column.merge(type: common_type(column[:type], right[index][:type]), table: nil)
+      rescue Error => error
+        raise place_set_error(error, stmt, index)
       end
       unless stmt[:op].to_s == 'union' && stmt[:all]
         columns.each { |column| require_set_equality(column[:type]) }
@@ -232,7 +236,7 @@ module JedNative
     def require_set_equality(type)
       element = type.delete_suffix('[]')
       if %w[json jsonpath].include?(element)
-        raise Error.new('42883', "could not identify an equality operator for type #{type}")
+        raise Error.new('42883', "could not identify an equality operator for type #{type}", subject: type)
       end
       (@types[element] || []).each { |field| require_set_equality(field[:type]) }
     end

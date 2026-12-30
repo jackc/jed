@@ -64,7 +64,7 @@ module JedNative
         Expression.new(kind: :is_json, type: 'boolean', args: [compile(node[:expr], columns)], extra: node)
       when :binary
         if node[:escape] && %w[like ilike not\ like not\ ilike].include?(node[:op])
-          node = node.merge(right: { kind: :call, name: 'like_escape', args: [node[:right], node[:escape]] }).reject { |key, _| key == :escape }
+          node = node.merge(right: SourcePosition.keep(node, { kind: :call, name: 'like_escape', args: [node[:right], node[:escape]] })).reject { |key, _| key == :escape }
         end
         expression = super
         return expression if expression.type != 'boolean' && Bitwise::OPERATORS.include?(expression.value)

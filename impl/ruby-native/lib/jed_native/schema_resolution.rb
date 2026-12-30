@@ -117,7 +117,7 @@ module JedNative
       raise Error.new('0A000', 'column reference in DEFAULT') unless schema_column_names(node).empty?
       expression = compile(node, [])
       target = Types.normalize(Sequences::SERIAL_TYPES[column[:type]] || column[:type])
-      raise Error.new('42804', 'DEFAULT has incompatible type') unless context_assignable?(expression, target) || %w[unknown null].include?(expression.type)
+      raise Error.new('42804', 'DEFAULT has incompatible type', hint: ErrorDetails::ASSIGNMENT_HINT, placed: true) unless context_assignable?(expression, target) || %w[unknown null].include?(expression.type)
     end
 
     def validate_definition(table)

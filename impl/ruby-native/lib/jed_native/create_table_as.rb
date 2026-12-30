@@ -34,7 +34,7 @@ module JedNative
       columns = view_query_columns(query)
       names = statement[:column_names] || []
       if columns.any? { |column| (label = column[:collation_label]) && (label.none || label.conflict) }
-        raise Error.new('42P22', 'table column needs a determinate collation')
+        raise CollationRules.indeterminate('table column needs a determinate collation')
       end
       raise Error.new('42601', 'too many table column names') if names.length > columns.length
       name = statement[:name]

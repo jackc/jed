@@ -343,12 +343,13 @@ module JedNative
     end
 
     def ensure_comparable_type(type, seen = {})
-      raise Error.new('42883', "type #{type} has no comparison operator") if %w[json jsonpath].include?(type)
+      raise Error.new('42883', "type #{type} has no comparison operator", subject: type) if %w[json jsonpath].include?(type)
       return ensure_comparable_type(type[0...-2], seen) if type.end_with?('[]')
       return if seen[type]
       seen[type] = true
       (@types[type] || []).each { |field| ensure_comparable_type(field[:type], seen) }
     end
+    public :ensure_comparable_type
 
     def compare_sql_rows(operator, left, right)
       distinct = operator.include?('distinct')

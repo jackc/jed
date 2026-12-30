@@ -28,19 +28,23 @@ module JedNative
       @offset = 0
     end
 
+    # Where the lexeme that failed begins, or the escape in it that is wrong.
+    attr_reader :error_offset
+
     def tokens
       result = []
       while @offset < @length
         skip_space
         break if @offset >= @length
-        start = @offset
+        start = @error_offset = @offset
         byte = @sql.getbyte(@offset)
         if (byte == 85 || byte == 117) && @sql.getbyte(@offset + 1) == 38 && [34, 39].include?(@sql.getbyte(@offset + 2))
           @offset += 2
           quote = @sql.getbyte(@offset)
           value = quoted(quote)
           escape = unicode_escape_character
-          value = decode_unicode(value, escape)
+          value = decode_unicode(value, escape, start + 3)
+          @error_offset = start
           kind = quote == 34 ? :identifier : :string
           identifier_length(value) if kind == :identifier
           result << Token.new(kind, value, start)
@@ -129,6 +133,7 @@ module JedNative
           @offset += 1 while @offset < @length && @sql.getbyte(@offset) != 10
         elsif byte == 47 && @sql.getbyte(@offset + 1) == 42
           @offset += 2
+          @error_offset = @offset - 2
           depth = 1
           until depth.zero?
             fail_syntax('unterminated block comment') if @offset >= @length
@@ -188,6 +193,7 @@ module JedNative
         byte = @sql.getbyte(@offset)
         following = @sql.getbyte(@offset + 1)
         if high_surrogate && !(byte == 92 && (following == 117 || following == 85))
+          @error_offset = @offset
           fail_syntax('invalid Unicode surrogate pair')
         end
         fail_syntax('unterminated string literal') if byte.nil? || byte == 92 && following.nil?
@@ -222,11 +228,13 @@ module JedNative
           @offset += width
           byte_escape = true
         elsif following == 117 || following == 85
+          @error_offset, lexeme = @offset - 2, @error_offset
           point = escaped_code_point(following == 85 ? 8 : 4)
           low = point.between?(0xdc00, 0xdfff)
           fail_syntax('invalid Unicode surrogate pair') if high_surrogate ? !low : low
           if point.between?(0xd800, 0xdbff)
             high_surrogate = point
+            @error_offset = lexeme
             next
           end
           if high_surrogate
@@ -235,6 +243,7 @@ module JedNative
           end
           fail_syntax('invalid Unicode escape value') if point.zero? || point > 0x10ffff
           body << [point].pack('U').b
+          @error_offset = lexeme
         else
           body << following
         end
@@ -249,7 +258,7 @@ module JedNative
     def escaped_code_point(width)
       digits = @sql.byteslice(@offset, width).to_s
       unless digits.bytesize == width && digits.each_byte.all? { |byte| radix_digit?(byte, 16) }
-        raise Error.new('22025', 'invalid Unicode escape')
+        raise Error.new('22025', 'invalid Unicode escape', hint: 'Unicode escapes must be \\uXXXX or \\UXXXXXXXX.')
       end
       @offset += width
       digits.to_i(16)
@@ -261,6 +270,7 @@ module JedNative
       if @sql.byteslice(@offset, 7)&.downcase == 'uescape' && !alpha?(@sql.getbyte(@offset + 7)) && !digit?(@sql.getbyte(@offset + 7))
         @offset += 7
         skip_space
+        @error_offset = @offset
         fail_syntax('UESCAPE must be followed by a simple string literal') unless @sql.getbyte(@offset) == 39
         char = quoted(39)
         fail_syntax('invalid Unicode escape character') unless char.bytesize == 1 && !char.match?(/[0-9a-fA-F+'"\s]/)
@@ -271,29 +281,37 @@ module JedNative
       end
     end
 
-    def decode_unicode(value, escape)
+    # `body` is the byte offset of the body's first character. Like PostgreSQL's, an error's offset
+    # counts the bytes of the body with its doubled quotes read as one.
+    def decode_unicode(value, escape, body)
       output = +''
       chars = value.each_char.to_a
       index = 0
       pending = nil
+      @error_offset = body
       while index < chars.length
         char = chars[index]
+        read = index
         if char != escape
           fail_syntax('invalid Unicode surrogate pair') if pending
           output << char
           index += 1
+          @error_offset += char.bytesize
           next
         end
         if chars[index + 1] == escape
           fail_syntax('invalid Unicode surrogate pair') if pending
           output << escape
           index += 2
+          @error_offset += 2
           next
         end
         width = chars[index + 1] == '+' ? 6 : 4
         index += width == 6 ? 2 : 1
         digits = chars[index, width]&.join
-        fail_syntax('invalid Unicode escape') unless digits && digits.length == width && digits.match?(/\A[0-9A-Fa-f]+\z/)
+        unless digits && digits.length == width && digits.match?(/\A[0-9A-Fa-f]+\z/)
+          raise Error.new('42601', 'invalid Unicode escape', hint: 'Unicode escapes must be \\XXXX or \\+XXXXXX.')
+        end
         point = digits.to_i(16)
         index += width
         fail_syntax('invalid Unicode escape value') if point.zero? || point > 0x10ffff
@@ -308,6 +326,7 @@ module JedNative
         else
           output << [point].pack('U')
         end
+        @error_offset += index - read
       end
       fail_syntax('invalid Unicode surrogate pair') if pending
       output

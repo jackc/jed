@@ -17,6 +17,7 @@ module JedNative
       access = scan_access_plan(stored, predicate, statement)
       return super unless access[:order] == :blocking
       orders = statement[:order_by]
+      view_query_columns(statement, nil, @outer.flat_map(&:first)) if @environment && !@environment.collations.empty?
       keys = sorted_order_keys(orders, expressions, columns, projections, scope)
       keys.each { |expression| ensure_comparable_type(expression.type) }
       kernels = native_compiled_kernels(resolved, predicate, expressions, keys, orders: orders)

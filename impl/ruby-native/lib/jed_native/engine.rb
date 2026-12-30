@@ -221,7 +221,7 @@ module JedNative
       stored = @tables[name] || @tables[name.to_s.sub(/\Amain\./, '')]
       return stored if stored
       raise Error.new('42809', "relation #{name} is not a table") if @views.key?(name) || @sequences.key?(name)
-      raise Error.new('42P01', "relation #{name} does not exist")
+      raise Error.new('42P01', "relation #{name} does not exist", subject: name)
     end
 
     def table_columns(table, name = table[:name])
@@ -247,7 +247,7 @@ module JedNative
         cols = stmt.fetch(:columns).map do |column|
           c = column.dup
           c[:type] = Types.normalize(c[:type])
-          validate_type(c[:type], c[:type_mod])
+          validate_column_type(c)
           raise Error.new('0A000', 'identity columns are not implemented') if c[:identity]
           c[:nullable] = false if c[:primary_key]
           c
@@ -373,6 +373,13 @@ module JedNative
         result = result[0, max]
       end
       result
+    end
+
+    def validate_column_type(column)
+      validate_type(column[:type], column[:type_mod])
+    rescue Error => error
+      error.position ||= SourcePosition.of(column) if error.sqlstate == '42704'
+      raise
     end
 
     def validate_type(type, modifier = nil)
@@ -1289,7 +1296,7 @@ module JedNative
     def compile_filter(node, columns)
       return nil unless node
       expression = compile(node, columns)
-      raise Error.new('42804', 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
+      raise boolean_argument_error(node, columns, 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
       fold_constants(expression)
     end
 
@@ -1333,7 +1340,7 @@ module JedNative
         type = Types.normalize(node[:type])
         # ARRAY[]::T[] is the empty array: the cast supplies the element type (array.md §1).
         node = node.merge(expr: { kind: :literal, type: 'text', value: '{}', untyped: true }) if type.end_with?('[]') && empty_array_constructor?(node[:expr])
-        validate_type(type, node[:type_mod]) unless type.delete_suffix('[]') == 'record'
+        validate_type(type, node[:type_mod]) unless type.delete_suffix('[]') == 'record' && node[:expr][:kind] != :row
         operand = compile(node[:expr], columns)
         return operand if operand.type == type && !node[:type_mod] && bare_identity_cast?(operand)
         # json '…' is a constant, where '…'::json converts at run time (types.md §5).

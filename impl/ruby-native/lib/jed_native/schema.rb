@@ -93,7 +93,7 @@ module JedNative
             serial = Sequences::SERIAL_TYPES[column[:type]]
             identity = column[:identity]
             column[:type] = Types.normalize(serial || column[:type])
-            validate_type(column[:type], column[:type_mod])
+            validate_column_type(column)
             if serial || identity
               options = identity ? identity[:options] : {}
               name = create_owned_sequence(t, column, t[:columns].length, options, reserved: [column[:unique_name]].compact)

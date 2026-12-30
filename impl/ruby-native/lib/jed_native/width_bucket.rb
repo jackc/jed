@@ -28,7 +28,7 @@ module JedNative
         raise Error.new('42883', error.message)
       end
       label = CollationRules.combine([left, right].map { |arg| arg.instance_variable_get(:@native_collation) })
-      raise Error.new('42P22', 'indeterminate collation') if label&.conflict || label&.none
+      raise CollationRules.indeterminate if label&.conflict || label&.none
       Expression.new(kind: :width_bucket_array, type: 'i32', args: [left, right], value: label)
     end
 
