@@ -82,6 +82,15 @@ module JedNative
       @ctes, @outer, @native_nested_with = saved_ctes, saved_outer, saved_nested
     end
 
+    # A write marks its WHERE's uncorrelated subqueries before it chooses the
+    # access path of its target, so one is a constant operand there.
+    def planning_target
+      previous, @native_dml_scan = @native_dml_scan, true
+      yield
+    ensure
+      @native_dml_scan = previous
+    end
+
     # Expressions compile with their subqueries planned, not run, and charge
     # nothing.
     def with_planner(planner)

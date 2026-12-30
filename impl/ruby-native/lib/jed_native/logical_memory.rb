@@ -40,7 +40,7 @@ module JedNative
       when Expression
         # An uncorrelated subquery is one value per statement: constant for the
         # growth rule (cost.md), never for planning, which sees it before it runs.
-        return @native_growth_mode && value.kind == :literal if value.extra.is_a?(Hash) && value.extra[:subquery_origin]
+        return @native_growth_mode && %i[literal initplan].include?(value.kind) if value.kind == :initplan || value.extra.is_a?(Hash) && value.extra[:subquery_origin]
         memo = @native_growth_mode ? :@native_growth_constant : :@native_constant
         return value.instance_variable_get(memo) if value.instance_variable_defined?(memo)
         constant = case value.kind

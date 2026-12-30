@@ -33,8 +33,6 @@ module JedNative
       previous = [@native_stream_scan, @native_scan_columns]
       @native_stream_scan = true
       @native_scan_columns = scan_column_inventory(statement)
-      nearest = gist_nearest_path(stored, access, orders, keys, predicate, limit, offset)
-      return gist_nearest_select(stored, nearest, resolved, limit, offset) if nearest
       # A computed key is appended to its buffered row before any row is dropped
       # (memory.md §5.1), so a resident host sorts it in the buffering executor.
       return super if @query_memory && !spill_available? && keys.any? { |expression| computed_sort_key?(expression) }

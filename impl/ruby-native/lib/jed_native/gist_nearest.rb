@@ -39,72 +39,52 @@ module JedNative
       nil
     end
 
-    def estimate_gist_nearest(node, nearest, stored, predicate, target)
-      rows = node.rows
-      cap = [required_scan_input(predicate, target, rows, rows), rows].min
-      pages = node.cost - rows
-      if cap < rows
-        pages = cap.zero? ? 0 : [pages, [cap, stored[:native_primary_metadata][:height]].max].min
-      end
-      node.rows = cap
-      node.cost = [pages + cap * (1 + CostSchedule::INDEX_FETCH + expression_work(nearest[:exact])), QueryPlans::MAX_ESTIMATE].min
-      node.detail = node.detail.sub('Full scan') { "GiST nearest: using #{nearest[:name]}" }
-    end
-
-    def gist_nearest_select(stored, nearest, resolved, limit, offset)
-      scope, columns, predicate = resolved.scope, resolved.columns, resolved.predicate
-      output = cursor_output(columns)
-      output_owner = query_memory_owner if @query_memory && query_memory_collect_result?
-      start = @cost
-      filter_cost = produced_cost = emitted = 0
-      probe = evaluate(nearest[:probe], [])
+    # The first rows by distance, then the rows whose distance is NULL in
+    # storage order, as far as LIMIT reaches.
+    def stream_nearest(plan, output)
+      nearest, filter = plan.physical.nearest, plan.residual_filter
+      stored = plan.relations.first.stored
+      columns = touched_ordinals(plan, 0)
+      profile = @plan_run.profile
+      profile&.at(:scan)
+      read = kept = 0
+      rows = input_buffer(plan)
+      skip, limit = plan.offset || 0, plan.limit
       qualifies = lambda do |row|
-        next true unless predicate
-        before = @cost
-        accepted = evaluate(predicate, row) == true
-        filter_cost += @cost - before
+        read += 1
+        profile&.at(:filter) if filter
+        accepted = filter.nil? || evaluate(filter, row) == true
+        profile&.at(:scan)
+        kept += 1 if accepted
         accepted
       end
-      emit = lambda do |row|
-        if offset.positive?
-          offset -= 1
-          next
-        end
-        before = @cost
-        values = resolved.expressions.map { |expression| evaluate(expression, row) }
-        query_memory_add_row(output_owner, values, columns) if output_owner
-        charge_checked
-        produced_cost += @cost - before
-        emitted += 1
-        output << values
-      end
+      emit = ->(row) { skip.positive? ? skip -= 1 : rows << row }
+      probe = evaluate(nearest[:probe], [])
       unless probe.nil? || !nearest[:index][:tree]
-        gist_nearest_winners(stored, nearest, probe, scope, limit + offset, qualifies, &emit)
+        fetch = lambda do |key|
+          row = stored_point(stored, key) || raise(Error.new('XX001', 'index entry references absent row'))
+          charge(point_fetch_units(stored, row, columns) + CostSchedule::STORAGE_ROW_READ)
+          row
+        end
+        gist_nearest_winners(nearest, probe, limit + skip, block_facts(plan).mask, fetch, qualifies, &emit)
       end
-      if emitted < limit
-        # Omitted NULL keys and exact NULL distances share one storage-order pass.
-        debit(full_scan_pages(stored))
-        charge_scan_payload(stored)
-        ordinals = stored[:native_primary_entries]&.lazy&.map(&:last) || stored[:rows].each_index
-        scan_rows(stored, ordinals).each do |row|
+      if rows.length < limit
+        charge_primary_range(stored, ScanBounds::KeyBound.new, columns)
+        each_primary_row(stored, ScanBounds::KeyBound.new, false) do |row|
           charge
           next unless qualifies.call(row)
           next unless probe.nil? || evaluate(nearest[:exact], row).nil?
           emit.call(row)
-          break if emitted == limit
+          break if rows.length == limit
         end
       end
-      if @explain_profile_frames
-        profile_accumulate(:scan, @cost - start - filter_cost - produced_cost)
-        profile_accumulate(:filter, @cost - start - produced_cost) if predicate
-        profile_checkpoint(:root)
-      end
-      result = Relation.new(columns: columns, rows: output)
-      query_memory_attach(result, output_owner) if output_owner
-      result
+      stream_counts(plan, read, kept, 0) if profile
+      profile&.at_root
+      host_batch_rows(rows.rows, plan.projections).each { |row| output.project(row) }
+      true
     end
 
-    def gist_nearest_winners(stored, nearest, probe, scope, capacity, qualifies)
+    def gist_nearest_winners(nearest, probe, capacity, mask, fetch, qualifies)
       index = nearest[:index]
       # Reversing the comparison makes the sort heap a min-heap. Nodes
       # precede keys, with FIFO order for nodes at the same lower bound.
@@ -119,7 +99,6 @@ module JedNative
       end
       if @query_memory
         pending, held = query_memory_owner, query_memory_owner
-        mask = query_memory_mask(scope)
         query_memory_add(pending, MemorySchedule::ENTRY)
       end
       frontier = [[-Float::INFINITY, 0, 0, index[:tree]]]
@@ -154,8 +133,7 @@ module JedNative
           end
           next
         end
-        row = scan_storage_keys(stored, [key]).first
-        debit
+        row = fetch.call(key)
         next unless qualifies.call(row)
         distance = evaluate(nearest[:exact], row)
         next if distance.nil?
@@ -164,7 +142,7 @@ module JedNative
         next if full && !compare.call(entry, winners.first).negative?
         if held
           query_memory_release(held, winners.first[3]) if full
-          entry << size + query_memory_row_bytes(row, scope, mask)
+          entry << size + query_memory_row_bytes(row, nil, mask)
           query_memory_add(held, entry[3])
         end
         if full
@@ -175,8 +153,6 @@ module JedNative
           sort_heap_up(winners, winners.length - 1, compare)
         end
       end
-      frontier.clear
-      seen.clear
       query_memory_release(pending)
       winners.sort!(&compare).reverse!
       until winners.empty?

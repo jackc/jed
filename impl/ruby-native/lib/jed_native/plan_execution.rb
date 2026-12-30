@@ -383,7 +383,8 @@ module JedNative
     # The first lane that takes the block runs it.
     def execute_lane(plan, output)
       return if plan.contradiction?
-      if streaming_block?(plan) then stream_block(plan, output)
+      if plan.physical.nearest then stream_nearest(plan, output)
+      elsif streaming_block?(plan) then stream_block(plan, output)
       elsif streaming_sort?(plan) then stream_sort(plan, output)
       elsif plan.physical.join_primary_order then stream_join(plan, output)
       elsif streaming_windows?(plan) then stream_windows(plan, output)
@@ -627,7 +628,7 @@ module JedNative
     end
 
     def executable_select?(plan)
-      return false if plan.physical.nearest || spill_available? && !streaming_block?(plan)
+      return false if spill_available? && !plan.physical.nearest && !streaming_block?(plan)
       return false unless plan.relations.all? { |relation| executable_relation?(relation) }
       expressions = [plan.filter, plan.having, *plan.joins.map(&:on), *plan.group_expressions, *plan.projections, *plan.order_expressions,
                      *plan.window_keys, *plan.windows.flat_map { |window| [*window.arguments, window.filter] }, *plan.aggregates]

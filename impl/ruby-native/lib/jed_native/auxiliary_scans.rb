@@ -350,13 +350,12 @@ module JedNative
       scan_constant_tree?(expression)
     end
 
-    # An uncorrelated subquery is a constant operand (an initplan read when
-    # the scan opens, cost.md "Subqueries").
     def scan_constant_tree?(value)
       case value
       when Array then value.all? { |child| scan_constant_tree?(child) }
       when Expression
-        return true if value.kind == :initplan || value.kind == :outer
+        return @native_dml_scan if value.kind == :initplan
+        return true if value.kind == :outer
         if %i[host_cast host_call].include?(value.kind)
           return value.value.volatility != :volatile && scan_constant_tree?(value.args)
         end
