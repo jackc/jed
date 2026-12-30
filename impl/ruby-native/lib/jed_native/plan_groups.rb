@@ -179,11 +179,11 @@ module JedNative
     def folded_columns(plan)
       whole = plan.group_keys.empty?
       filter = plan.residual_filter
-      free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
-      return streamed_groups(plan, filter) if cost_limited? && !free
+      return streamed_groups(plan, filter) if cost_limited?
       return scanned_groups(plan) if @spilling
+      free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
       # A group can be refused once the scan is under way: the rows after it are never read.
-      return free ? gathered_groups(plan, filter) : streamed_groups(plan, filter) if @query_memory && !whole && !cost_limited?
+      return free ? gathered_groups(plan, filter) : streamed_groups(plan, filter) if @query_memory && !whole
       if whole && @query_memory
         # The one group is open before the scan reads a row, or a subquery of the filter runs.
         group = query_memory_owner

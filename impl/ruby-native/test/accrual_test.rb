@@ -98,12 +98,29 @@ module NativeAccrualTests
     end
   end
 
+  # A columnar scan owes for its rows when it ends, so one that keeps none may finish past its
+  # ceiling (cost.md §6).
+  def ceilings
+    JedNative.memory do |db|
+      session = db.session
+      session.execute('CREATE TABLE t (id i32 PRIMARY KEY, n i32)')
+      session.execute('INSERT INTO t SELECT g, g FROM generate_series(1, 9) g')
+      full = session.execute('SELECT id FROM t WHERE n > 99').cost
+      session.max_cost = full - 1
+      check(session, 'SELECT id FROM t WHERE n > 99' => [nil, full - 1],
+                     'SELECT id FROM t WHERE n > 0' => ['54P01', full - 1])
+      session.max_cost = 5
+      check(session, 'SELECT id FROM t WHERE n > 99' => ['54P01', 5])
+    end
+  end
+
   def run
+    ceilings
     failing_folds
     overflowing_moments
     long_moments
     index_keys
-    puts 'ruby-native accrual: failed folds, overflowing and long moments, and index key reservations passed'
+    puts 'ruby-native accrual: ceilings, failed folds, overflowing and long moments, and index key reservations passed'
   end
 end
 

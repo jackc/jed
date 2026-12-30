@@ -184,6 +184,7 @@ module JedNative
     end
 
     def project_columns(plan, output)
+      return project_checked_columns(plan, output) if cost_limited?
       if output.code.pipeline
         rows = []
         PlanKernels::UnpaidRows.new(self, plan, path: 'scan/row').each { |row| rows << row }
@@ -193,18 +194,76 @@ module JedNative
         charge_checked(output.rows.length) unless output.rows.empty?
         return true
       end
-      rows, gathered = cost_limited? && @query_memory ? lane_attempt(plan) { gathered_rows(plan, output) } : gathered_rows(plan, output)
-      return false unless rows
+      emit_gathered_rows(output, *gathered_rows(plan, scanned_rows(plan, output.code.filter)))
+    end
+
+    def emit_gathered_rows(output, rows, gathered)
       @plan_run.profile&.at_root
       rows.each { |row| output.project(row) }
       query_memory_release(gathered) if gathered
       true
     end
 
+    # Columnar projection under a ceiling (cost.md §6.1). What the scan owes is settled at the end,
+    # and what its rows owe is tested before every 256th. Only charges made live can stop it between.
+    # An error leaves the block to the stages, whose own checks decide it.
+    def project_checked_columns(plan, output)
+      if output.code.pipeline
+        done = lane_attempt(plan) do
+          each_unsettled_slice(plan) { |rows| output.code.pipeline.call(self, rows, @params, output.rows) }
+          true
+        end
+        output.rows.clear unless done
+        charge_checked(output.rows.length) unless output.rows.empty?
+        return !!done
+      end
+      rows, gathered = lane_attempt(plan) { gathered_rows(plan, unsettled_rows(plan, output.code.filter)) }
+      rows ? emit_gathered_rows(output, rows, gathered) : false
+    end
+
+    def unsettled_rows(plan, test)
+      profile = @plan_run.profile
+      profile&.at(:scan)
+      kept = []
+      read = each_unsettled_slice(plan) do |rows|
+        next kept.concat(rows) unless test
+        profile&.at(:filter)
+        rows.each { |row| kept << row if test.call(self, row, @params) == true }
+        profile&.at(:scan)
+      end
+      stream_counts(plan, read, kept.length, 0) if profile
+      kept
+    end
+
+    # The rows of a scan, as many at a time as run between two checkpoints. Answers how many it read.
+    def each_unsettled_slice(plan, &block)
+      stored, columns = plan.relations.first.stored, touched_ordinals(plan, 0)
+      units = read = owed = 0
+      slice = []
+      take = lambda do
+        guard
+        charge_checked(owed) if owed.positive? && owed >= cost_headroom
+        block.call(slice)
+        read += slice.length
+        owed += slice.length + primary_scan_units(stored, slice, columns).sum
+        slice = []
+      end
+      primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|
+        units += primary_range_units(stored, range, columns)
+        each_primary_row(stored, range, false) do |row|
+          slice << row
+          take.call if slice.length == FoldOrder::CHECKPOINT_ROWS
+        end
+      end
+      take.call unless slice.empty?
+      debit(units + read)
+      @paths&.filter(read) if plan.residual_filter
+      read
+    end
+
     # The rows that columnar projection reads, reserved once all are gathered
     # (memory.md §6.5).
-    def gathered_rows(plan, output)
-      rows = scanned_rows(plan, output.code.filter)
+    def gathered_rows(plan, rows)
       return [rows, nil] unless @query_memory
       gathered = query_memory_owner
       columns = plan.projections.map { |expression| uncollated(expression).value }.uniq
