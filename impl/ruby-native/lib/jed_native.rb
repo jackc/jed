@@ -432,6 +432,7 @@ require_relative 'jed_native/transition_aggregates'
 JedNative::Engine.prepend(JedNative::TransitionAggregates)
 require_relative 'jed_native/host_aggregate_calls'
 JedNative::Engine.prepend(JedNative::HostAggregateCalls)
+JedNative::Engine.prepend(JedNative::CallClauses)
 JedNative::ParameterBindings.prepend(JedNative::HostAggregateBindings)
 
 # Host resolution can compile operands before delegating to the built-in

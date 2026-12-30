@@ -667,7 +667,7 @@ module JedNative
         name, database = qualified_name
         relation = if at?('(')
                      syntax('table function names cannot be qualified') if database
-                     { kind: :function, expr: placed(function_call(name, false), start) }
+                     { kind: :function, expr: placed(function_call(name, false, table: true), start) }
                    else
                      syntax('LATERAL requires a subquery or a function call') if lateral
                      placed({ kind: :table, name: name, database: database }, start)
@@ -1328,7 +1328,8 @@ module JedNative
       { kind: :call, name: name, args: args, distinct: false }
     end
 
-    def function_call(name, quoted)
+    # A call in FROM takes its arguments alone: no DISTINCT, ORDER BY, FILTER or OVER.
+    def function_call(name, quoted, table: false)
       expect('(')
       return trim_call if !quoted && name == 'trim'
       return json_special(name) if !quoted && %w[json json_value json_query json_exists json_table].include?(name)
@@ -1342,7 +1343,7 @@ module JedNative
       return keyword_call(name) if !quoted && %w[coalesce greatest least nullif].include?(name)
       record = !quoted && name == 'row'
       syntax('expected expression') if record && at?('distinct')
-      distinct = accept('distinct')
+      distinct = !table && accept('distinct')
       syntax('DISTINCT requires an argument') if distinct && (at?(')') || at?('*'))
       args = []
       names = []
@@ -1397,7 +1398,7 @@ module JedNative
           break unless accept(',')
           reject('42601', 'VARIADIC argument must be last') if variadic
         end
-        if !record && accept('order')
+        if !record && !table && accept('order')
           syntax('ORDER BY cannot follow aggregate *') if args.any? { |arg| arg[:kind] == :star }
           expect('by')
           order = separated { order_term }
@@ -1411,6 +1412,7 @@ module JedNative
       result[:arg_names] = names if names.any?
       result[:variadic] = true if variadic
       result[:order_by] = order unless order.empty?
+      return result if table
       if at?('within')
         syntax('WITHIN GROUP cannot combine with argument ORDER BY') unless order.empty?
         semantic('42601', 'WITHIN GROUP cannot combine with DISTINCT') if distinct
@@ -2438,7 +2440,7 @@ module JedNative
       end
       expect(',')
       path = expression
-      path_name = accept('as') ? identifier : nil
+      path_name = name == 'json_table' && accept('as') ? identifier : nil
       passing = json_passing
       result = { kind: name.to_sym, context: context, path: path, path_name: path_name,
                  format_json: format, passing: passing }
@@ -2446,7 +2448,7 @@ module JedNative
         expect('columns')
         result[:columns] = json_table_columns
       else
-        if accept('returning')
+        if name != 'json_exists' && accept('returning')
           result[:returning], result[:type_mod] = type_name
           syntax('RETURNING takes no array type') if result[:returning].end_with?('[]')
           json_format

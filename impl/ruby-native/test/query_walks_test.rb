@@ -57,7 +57,7 @@ module NativeQueryWalkTests
       assert(shape(enabled.engine, [[aggregate]])[0, 2] == [true, true], 'an aggregate helper missed a nested list')
       assert(shape(enabled.engine, { parts: [[aggregate]] })[0, 2] == [true, true], 'contains_aggregate missed a nested list')
       assert(shape(enabled.engine, { kind: :subquery, query: aggregate })[0, 2] == [false, true], 'local aggregate crossed its subquery boundary')
-      assert(shape(enabled.engine, { kind: :other, query: aggregate, with: [window] }) == [true, true, []], 'query/with exclusions were unified incorrectly')
+      assert(shape(enabled.engine, { kind: :other, query: aggregate, with: [window] }) == [false, true, []], 'a subquery beside an operand was read as part of the expression')
 
       [window, [window, window], { left: window, right: [window] }].each do |node|
         sentinel = { existing: true }

@@ -70,6 +70,9 @@ module JedNative
     # unbounded type and is assigned to the length (alter.md §3.3).
     def column_conversion(column, old, action, columns)
       checked = !action[:using] && character_length?(column)
+      if action[:using] && local_aggregate?(action[:using])
+        raise misplaced_aggregate(action[:using], 'aggregate functions are not allowed in transform expressions')
+      end
       source = action[:using] || { kind: :column, name: old[:name] }
       type, modifier = checked ? [column[:type], nil] : [action[:type], action[:type_mod]]
       [compile(default_cast(source, type, modifier, nil), columns), checked]

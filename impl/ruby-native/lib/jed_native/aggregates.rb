@@ -101,7 +101,8 @@ module JedNative
         next pending.unshift(*node) if node.is_a?(Array)
         next if !node.is_a?(Hash) || %i[subquery exists array_query].include?(node[:kind])
         break if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
-        pending.unshift(*node.values)
+        # An IN or a quantified comparison holds its subquery beside its operand.
+        pending.unshift(*node.except(:query).values)
       end
       return Error.new('42803', message) if !node || node[:within_group]
       name = node[:name]
@@ -135,7 +136,8 @@ module JedNative
         next if !node.is_a?(Hash) || %i[subquery exists array_query].include?(node[:kind])
         break if node[:kind] == :call && yield(node)
         compile(node, columns) if node[:kind] == :column || node[:kind] == :call && !known_function_name?(node[:name])
-        pending.unshift(*node.values)
+        # An IN or a quantified comparison holds its subquery beside its operand.
+        pending.unshift(*node.except(:query).values)
       end
     end
 
@@ -188,13 +190,12 @@ module JedNative
           value.each { |child| validator.call(child) }
         elsif value.is_a?(Hash)
           next if keys.include?(value)
-          if %i[subquery exists array_query].include?(value[:kind])
-            metadata = query_metadata(value[:query], columns)
+          if value[:query]
+            metadata = query_metadata(value[:query], @outer.flat_map(&:first) + columns)
             metadata[:external_columns].each do |column|
               slot = columns.index { |candidate| candidate[:table] == column[:table] && candidate[:name] == column[:name] }
               raise Error.new('42803', 'subquery uses an ungrouped outer column') unless slot.nil? || allowed.include?(slot)
             end
-            next
           end
           if value[:kind] == :call && value[:name] == 'grouping'
             value[:args].each { |arg| compile(arg, columns) }
@@ -267,7 +268,7 @@ module JedNative
       return false unless value.is_a?(Hash)
       return false if %i[subquery exists array_query].include?(value[:kind])
       return true if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]
-      value.values.any? { |child| local_aggregate?(child) }
+      value.any? { |key, child| key != :query && local_aggregate?(child) }
     end
 
     def grouping_call?(value)
@@ -277,7 +278,7 @@ module JedNative
           node.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
         elsif node.is_a?(Hash) && !%i[subquery exists array_query].include?(node[:kind])
           return true if node[:kind] == :call && node[:name] == 'grouping'
-          node.each_value { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+          node.each { |key, child| pending << child if key != :query && (child.is_a?(Hash) || child.is_a?(Array)) }
         end
       end
       false
@@ -293,13 +294,6 @@ module JedNative
         return Expression.new(kind: :grouping, type: 'i32', args: arguments)
       end
       is_aggregate = Functions.aggregate_call?(node)
-      raise Error.new('42809', 'DISTINCT is only valid for aggregate functions') if node[:distinct] && !is_aggregate
-      if node[:order_by] && !node[:order_by].empty? && !is_aggregate
-        raise Error.new('42809', 'ORDER BY is only valid for aggregate functions')
-      end
-      if node[:filter] && !is_aggregate && !node[:over]
-        raise Error.new('42809', 'FILTER is only valid for aggregate functions')
-      end
       if node[:within_group]
         unless (ORDERED + HYPOTHETICAL).include?(name)
           lookup = node[:args] + node[:within_group].map { |order| order[:expr] }
@@ -398,6 +392,7 @@ module JedNative
     def compile_ordered_aggregate(node, columns)
       name = node[:name]
       raise Error.new('42803', 'aggregate function calls cannot contain window function calls') unless window_nodes(node[:args]).empty?
+      refuse_aggregate(node[:args], columns, 'aggregate function calls cannot be nested')
       args = (node[:args] || []).map { |arg| compile(arg, columns) }
       keys = node[:within_group].map { |order| order[:expr] }
       refuse_aggregate(keys, columns, 'ordered-set ordering key cannot contain aggregates')
@@ -743,6 +738,42 @@ module JedNative
 
   # Resolve f(*) as a zero-argument call before the function-specific
   # resolvers inspect modifiers or compile arguments (aggregates.md §5).
+  # The clauses only an aggregate or a window function takes (aggregates.md §5),
+  # refused before any resolver of the function's own sees the call.
+  module CallClauses
+    def compile(node, columns)
+      refuse_call_clauses(node, columns) if node.is_a?(Hash) && node[:kind] == :call && node[:name] != 'grouping'
+      super
+    end
+
+    private
+
+    def refuse_call_clauses(node, columns)
+      name = node[:name]
+      clause = if node[:distinct] then 'DISTINCT'
+               elsif node[:order_by] && !node[:order_by].empty? then 'ORDER BY'
+               elsif node[:filter] then 'FILTER'
+               end
+      return unless clause || node[:over] || node[:within_group]
+      window = WindowExecution::WINDOW_ARITIES.key?(name) || window_candidates(node)
+      if node[:over] && window
+        raise Error.new('0A000', "#{clause} is not implemented for window functions") if clause && !node[:within_group]
+        return
+      end
+      return if Functions.aggregate_call?(node)
+      raise Error.new('42809', "#{clause} specified, but #{name} is not an aggregate function") if clause
+      return if host_function_name?(name)
+      if node[:within_group]
+        # Lookup counts the keys after the arguments.
+        keys = node[:within_group].map { |order| order[:expr] }
+        compile(node.except(:within_group, :over).merge(args: node[:args] + keys), columns)
+        raise Error.new('42809', "WITHIN GROUP specified, but #{name} is not an aggregate function")
+      end
+      compile(node.except(:over), columns)
+      raise Error.new('42809', "OVER specified, but #{name} is not a window function nor an aggregate function")
+    end
+  end
+
   module StarArguments
     def compile(node, columns)
       return super unless node.is_a?(Hash) && node[:kind] == :call && node[:args]&.first&.dig(:kind) == :star
