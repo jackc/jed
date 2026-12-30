@@ -26,11 +26,24 @@ module JedNative
       return plan_insert(statement, table, name) if statement[:kind] == :insert
 
       scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name])
-      filter = statement[:where] && compile_filter(statement[:where], scope)
-      read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
+      target = mutation_target(statement, table, scope)
       assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
-      QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
+      QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target,
                                   detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
+    end
+
+    # Where an UPDATE or DELETE of `stored` finds its rows, without the rest of
+    # the statement's plan.
+    def plan_target(statement, stored)
+      @engine.with_planner(self) do
+        mutation_target(statement, PlanTable.new(@engine, stored, 0), @engine.send(:table_columns, stored, statement[:alias] || stored[:name]))
+      end
+    end
+
+    def mutation_target(statement, table, scope)
+      filter = statement[:where] && compile_filter(statement[:where], scope)
+      read = @engine.send(:scan_column_inventory, statement, mutation: true)[table.name] || []
+      target_scan(table, filter, read)
     end
 
     def plan_assignments(stored, assignments, scope) = @engine.send(:resolve_assignments, stored, assignments, scope)
@@ -41,10 +54,30 @@ module JedNative
     end
 
     # How a write reads its target. A partial index may serve an unbounded scan.
+    # Execution has run the filter's key-bound sources by now: the choice reads
+    # their values, and the proof of a contradiction does not (estimator.md §9.3).
     def target_scan(table, filter, read)
-      access = cheapest(scan_inventory(access_paths(filter, table, partial_scans: true), table, filter).estimates).access
+      known = filter && with_source_values(filter)
+      access = cheapest(scan_inventory(access_paths(known, table, partial_scans: true), table, known).estimates).access
       touched = Array.new(table.columns.length) { |column| read.include?(column) }
       QueryPlan::TargetScan.new(table: table, filter: filter, access: access, touched: touched, contradiction: contradiction?(conjuncts(filter)))
+    end
+
+    # The filter with each source that has run as `= ANY` over its values.
+    def with_source_values(node)
+      case shape(node).kind
+      when :and, :or, :in_list
+        args = node.args.map { |part| with_source_values(part) }
+        same_items?(args, node.args) ? node : node.dup.tap { |copy| copy.args = args }
+      when :initplan
+        rows = @engine.source_rows(node) or return node
+        type = node.extra[:element_type] == 'unknown' ? 'text' : node.extra[:element_type]
+        values = literal("#{type}[]", ArrayValue.new(rows.map(&:first), element_type: type))
+        copy = Expression.new(kind: :quantified, type: 'boolean', args: [node.args.first, values], extra: { op: '=', quantifier: 'any' })
+        copy.instance_variable_set(:@native_collation, node.instance_variable_get(:@native_collation))
+        copy
+      else node
+      end
     end
 
     def plan_insert(statement, table, name)

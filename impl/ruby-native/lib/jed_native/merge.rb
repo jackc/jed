@@ -420,15 +420,6 @@ module JedNative
       candidate
     end
 
-    def merge_target_rows(t, predicate)
-      candidates = primary_scan(t, predicate)
-      unless candidates
-        debit(full_scan_pages(t))
-        charge_scan_payload(t)
-      end
-      candidates || t[:rows]
-    end
-
     # Resolve everything the matching pass and EXPLAIN share (merge.md §2,
     # §3): scopes, the source query, the join condition in its two forms,
     # the clauses, RETURNING, the touched set and the matching loop's form.
@@ -451,7 +442,6 @@ module JedNative
       both = target_scope + source_scope
       merge_expression_check(statement[:on])
       on = compile_filter(statement[:on], both)
-      probe = correlated(source_scope, nil) { compile_filter(statement[:on], target_scope) }
       clauses = statement[:clauses].map do |clause|
         scope = case clause[:match]
                 when :matched then both
@@ -474,18 +464,10 @@ module JedNative
       view_filter = view_context && view_context[:filter]
       filter = view_filter && compile_filter(view_filter, target_scope)
       { t: t, label: label, condition: statement[:on], view_filter: view_filter, source_scope: source_scope, query: query, width: width,
-        source_width: source_width, on: on, probe: probe, clauses: clauses, filter: filter,
+        source_width: source_width, on: on, clauses: clauses, filter: filter,
         touched: merge_touched(width, on, clauses, return_exprs, source_width, statement[:origin]), origin: statement[:origin],
         return_scope: return_scope, return_exprs: return_exprs, return_columns: return_columns,
         by_source: clauses.any? { |clause| clause[:match] == :by_source } }
-    end
-
-    # The matching loop's hash keys as [target column, source column, type],
-    # or nil to probe the target once per source row.
-    def merge_hash_choice(prepared)
-      planner = QueryPlanner.new(self, @params)
-      keys = with_planner(planner) { planner.plan_merge_loop(prepared).hash_keys }
-      keys&.map { |key| [key.right, key.left, key.type] }
     end
 
     def merge_hash_build(t, rows, keys)
@@ -509,7 +491,7 @@ module JedNative
       previous_columns, previous_statement = @native_scan_columns, @native_scan_statement
       prepared = merge_prepare(statement, view_context)
       profile = @native_merge_profile
-      t, on, probe, clauses, filter = prepared.values_at(:t, :on, :probe, :clauses, :filter)
+      t, on, clauses, filter = prepared.values_at(:t, :on, :clauses, :filter)
       source_scope = prepared[:source_scope]
       checks = mutation_checks(t)
       @native_scan_columns = (@native_scan_columns || {}).merge(t[:name] => prepared[:touched])
@@ -548,23 +530,25 @@ module JedNative
         plan_action.call(choose.call(:matched, context), row, context, source_row)
         true
       end
-      if (keys = merge_hash_choice(prepared))
+      loop_plan = plan_merge_targets(prepared)
+      # [target column, source column, type], or nil to probe per source row.
+      if (keys = loop_plan.hash_keys&.map { |key| [key.right, key.left, key.type] })
         mark = @cost
-        target_rows = merge_target_rows(t, nil).map { |row| charge; row }
+        scanned = target_rows(loop_plan.target).map { |row| charge; row }
         probe_cost = @cost - mark
-        table = merge_hash_build(t, target_rows, keys)
+        table = merge_hash_build(t, scanned, keys)
         loop_cost += @cost - mark
       end
       source_rows.each do |source_row|
         found = false
         if keys
           mark = @cost
-          candidates = hash_join_candidates(table, source_row).map { |index| target_rows[index] }
+          candidates = hash_join_candidates(table, source_row).map { |index| scanned[index] }
           loop_cost += @cost - mark
           candidates.each { |row| found = true if pair.call(row, source_row) }
         else
           mark = @cost
-          candidates = correlated(source_scope, source_row) { merge_target_rows(t, probe) }
+          candidates = correlated(source_scope, source_row) { target_rows(loop_plan.target) }
           probe_cost += @cost - mark
           loop_cost += @cost - mark
           candidates.each do |row|
@@ -586,18 +570,18 @@ module JedNative
       end
       if by_source
         mark = @cost
-        target_rows = merge_target_rows(t, filter)
+        unmatched = target_rows(loop_plan.unmatched)
         scan_cost, filter_cost = @cost - mark, 0
-        target_rows.each do |row|
+        unmatched.each do |row|
           filter ? charge_checked : charge
           scan_cost += 1
+          next if matched[merge_identity(row)]
           if filter
             mark = @cost
             accepted = evaluate(filter, row) == true
             filter_cost += @cost - mark
             next unless accepted
           end
-          next if matched[merge_identity(row)]
           plan_action.call(choose.call(:by_source, row), row, row, nil)
         end
         if profile

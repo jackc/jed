@@ -144,14 +144,10 @@ module JedNative
       return_scope, return_exprs, return_columns = mutation_returning(stmt, t, :update)
       checks = mutation_checks(t)
       changes = []
-      candidates = dml_target_scan(t, predicate)
-      unless candidates
-        debit(full_scan_pages(t))
-        charge_scan_payload(t)
-      end
+      candidates = target_rows(plan_write_target(stmt, t))
       profile_checkpoint(:scan) if @explain_profile_frames
       rows = pending_rows(t)
-      (candidates || t[:rows]).each do |row|
+      candidates.each do |row|
         predicate ? charge_checked : charge
         profile_accumulate(:scan, 1) if @explain_profile_frames
         filter_start = @cost if @explain_profile_frames
@@ -176,26 +172,15 @@ module JedNative
       result
     end
 
-    def dml_target_scan(stored, predicate)
-      previous, @native_dml_scan = @native_dml_scan, true
-      primary_scan(stored, predicate)
-    ensure
-      @native_dml_scan = previous
-    end
-
     def delete(stmt)
       t = table(stmt[:table])
       scope = table_columns(t, stmt[:alias] || t[:name])
       predicate = compile_filter(stmt[:where], scope)
       return_scope, return_exprs, return_columns = mutation_returning(stmt, t, :delete)
       changes = []
-      candidates = dml_target_scan(t, predicate)
-      unless candidates
-        debit(full_scan_pages(t))
-        charge_scan_payload(t)
-      end
+      candidates = target_rows(plan_write_target(stmt, t))
       profile_checkpoint(:scan) if @explain_profile_frames
-      (candidates || t[:rows]).each do |row|
+      candidates.each do |row|
         predicate ? charge_checked : charge
         profile_accumulate(:scan, 1) if @explain_profile_frames
         filter_start = @cost if @explain_profile_frames
