@@ -26,6 +26,7 @@ module JedNative
       end
       retype = false
       retyped = []
+      unproven = [] # virtual columns whose NOT NULL this statement must prove
       rekey = rewrite == :keys
       case stmt[:action]
       when :rename
@@ -117,7 +118,6 @@ module JedNative
               t[:rows].each { |row| row << assign_stored(t, expression && evaluate(expression, []), column, expression) }
             end
             t[:columns] << column
-            check_virtual_not_null(t, t[:columns].length - 1) if column[:virtual]
             if column[:primary_key]
               raise Error.new('42P16', 'multiple primary keys') if t[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
               column[:nullable] = false
@@ -197,7 +197,8 @@ module JedNative
             column[:generated_deps] = host_dependencies(compile(action[:expr], table_columns(t)), check: true) unless column[:virtual]
             if column[:virtual]
               # Catalog-only; a NOT NULL column checks every row (§6.3).
-              check_virtual_not_null(t, index)
+              scan.call if column[:nullable] == false
+              unproven << column
             else
               # A stored column rewrites every row; its keys, indexes and
               # CHECKs are re-validated with the end state (§6.3).
@@ -229,8 +230,7 @@ module JedNative
             when :set_not_null
               if column[:virtual]
                 scan.call
-                column[:nullable] = false
-                check_virtual_not_null(t, index)
+                unproven << column
               else
                 if t[:rows].any? { |r| r[index].nil? }
                   charge_alter_scan(original, [sources[column]])
@@ -292,6 +292,8 @@ module JedNative
         source if source && !column[:virtual] && column[:nullable] == false && original[:columns][source][:nullable] != false
       end
       charge_alter_scan(original, narrowed) unless narrowed.empty?
+      # Every rewrite proves the NOT NULL of each virtual column again (generated-columns.md §4.1).
+      t[:columns].each_with_index { |column, index| check_virtual_not_null(t, index) if rewrite || unproven.any? { |entry| entry.equal?(column) } }
       scan.call if validated
       number_unkeyed_rows(original, t) if primary_ordinals(t).empty? && !primary_ordinals(original).empty?
       rebind_retyped_expressions(original, t, retyped) if retype

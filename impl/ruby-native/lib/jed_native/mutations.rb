@@ -288,8 +288,18 @@ module JedNative
 
     def require_written(expression, column, node, scope)
       require_assignable(expression, column)
+      type = Types.normalize(column[:type])
+      # A literal its column cannot hold is an error when the statement resolves (types.md §4).
+      if numeric_literal_node?(node) && expression.kind == :literal && %w[i16 i32 i64 f32 f64].include?(type)
+        cast_value(expression.value, type, source_type: expression.type)
+      end
     rescue Error => error
       raise place_value_error(error, node, scope)
+    end
+
+    def numeric_literal_node?(node)
+      node = node[:expr] if node[:kind] == :unary && node[:op] == '-'
+      node[:kind] == :literal && %w[i32 i64 decimal].include?(node[:type])
     end
 
     # Assignment admission is static: it holds for a statement that writes no row.
