@@ -447,6 +447,7 @@ module JedNative
         raise Error.new('25006', 'cannot set transaction read-write mode on a read-only database') if ast[:mode] == :read_write
         ast = ast.merge(mode: :read_only, read_only: true)
       end
+      @engine.refuse_in_aborted_transaction(ast)
       writing = statement_writes?(ast)
       if @session_read_only && writing && !@engine.temporary_statement?(ast)
         raise StatementTags.read_only_error(ast)

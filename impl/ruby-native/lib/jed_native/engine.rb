@@ -49,7 +49,8 @@ module JedNative
       before = snapshot
       previous_dirty = @dirty
       begin
-        if @read_only && !(statement[:kind] == :explain && !statement[:analyze]) && !temporary_statement?(statement) && !%i[select values set_operation setop with commit rollback rollback_to savepoint release].include?(statement[:kind])
+        executed = statement[:kind] == :explain && statement[:analyze] ? statement[:statement] : statement
+        if @read_only && !temporary_statement?(statement) && !%i[explain select values set_operation setop with commit rollback rollback_to savepoint release].include?(executed[:kind])
           raise StatementTags.read_only_error(statement)
         end
         result = dispatch(statement)

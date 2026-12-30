@@ -153,6 +153,13 @@ module NativeHostSettingsTests
         assert(session.execute('SELECT min(id) FROM gauge_test').rows == [[1]], 'read-only transaction cannot read')
         session.rollback
         error('25006') { session.execute('INSERT INTO gauge_test VALUES(2)') }
+        session.execute('EXPLAIN ANALYZE SELECT id FROM gauge_test WHERE id = 1')
+        session.execute('EXPLAIN DELETE FROM gauge_test')
+        error('25006') { session.execute('EXPLAIN ANALYZE DELETE FROM gauge_test') }
+        session.begin
+        error('25006') { session.execute('DELETE FROM gauge_test') }
+        error('25P02') { session.execute('DELETE FROM gauge_test') }
+        session.rollback
         session.close
       end
     end
