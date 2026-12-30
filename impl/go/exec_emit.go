@@ -596,7 +596,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		}
 	}
 	if fast && db.boundedBlockingEligible(plan) {
-		return db.execBoundedBlocking(plan, env, meter)
+		return db.execBoundedBlocking(plan, env, meter, dest != nil && joinProjection(plan))
 	}
 
 	// Columnar projection fast path (batch.go, packed-leaf.md §11 Track A2/A3): a bare-column projection
@@ -741,9 +741,22 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// holds its slot and the join loop re-materializes it per left row.
 	var nativeScanCost int64
 	var native *typedReader
-	if len(plan.rels) == 1 && (plan.distinct || plan.rels[0].cte != nil || plan.rels[0].derived != nil || directCountDistinct(plan) || len(plan.groupKeys) > 0 || plan.aggregateRange() != nil) {
+	projectMembership := fast && dest != nil && joinProjection(plan) && len(plan.rels) == 1
+	if len(plan.rels) == 1 && (projectMembership || plan.distinct || plan.rels[0].cte != nil || plan.rels[0].derived != nil || directCountDistinct(plan) || len(plan.groupKeys) > 0 || plan.aggregateRange() != nil) {
 		var err error
-		native, err = db.readTyped(plan, env, meter)
+		if projectMembership {
+			// The eager relation buffer has no work_mem spool. Its
+			// reader owns the row charge until projection finishes.
+			s := newRowSpool(db)
+			s.spill = nil
+			if input, e := db.scanBlockingBase(plan, 0, env, meter, s, true); e != nil {
+				return emitter{}, e
+			} else if input != nil {
+				native = input.native
+			}
+		} else {
+			native, err = db.readTyped(plan, env, meter)
+		}
 		if err != nil {
 			return emitter{}, err
 		}
@@ -780,6 +793,11 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	materialized := make([][]storedRow, len(plan.rels))
 	relWork := make([]int64, len(plan.rels))
 	buffered := bufferedColumns(plan)
+	var loop *typedLoop
+	var inputs [2]*rowSpool
+	if dest != nil && len(plan.rels) == 2 && joinProjection(plan) {
+		loop = db.bindLoop(plan, env, meter, &rowSpool{}, true, true)
+	}
 	for ri, rel := range plan.rels {
 		if native != nil {
 			relWork[ri] = nativeScanCost
@@ -789,6 +807,17 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			continue
 		}
 		before := meter.Accrued
+		if loop != nil {
+			input := newRowSpool(db)
+			input.spill = nil
+			s, err := db.scanBlockingBase(plan, ri, env, meter, input, true)
+			if err != nil {
+				return emitter{}, err
+			}
+			inputs[ri] = s
+			relWork[ri] = meter.Accrued - before
+			continue
+		}
 		rows, err := db.materializeRelBuffering(plan, ri, params, outer, nil, env.rng, env.ctes, meter, buffered[ri])
 		if err != nil {
 			return emitter{}, err
@@ -809,7 +838,11 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// A FROM-less SELECT has no relations: seed `running` with ONE virtual zero-column row
 	// instead of a table's rows (grammar.md §34). No scan ran, so no scan cost accrued.
 	var running []storedRow
-	if len(plan.rels) >= 3 && len(plan.phys.relationOrder) == len(plan.rels) && len(plan.phys.joinSteps)+1 == len(plan.rels) {
+	if loop != nil {
+		if err := loop.run(inputs[:], relWork, meter); err != nil {
+			return emitter{}, err
+		}
+	} else if len(plan.rels) >= 3 && len(plan.phys.relationOrder) == len(plan.rels) && len(plan.phys.joinSteps)+1 == len(plan.rels) {
 		var err error
 		running, err = db.execCostedNWayJoin(plan, env, meter, params, outer, materialized, relWork, len(plan.phys.joinSteps))
 		if err != nil {
@@ -1108,6 +1141,12 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		}
 	}
 
+	if loop != nil {
+		if err := loop.out.native.selectRows(meter); err != nil {
+			return emitter{}, err
+		}
+		return loop.out.native.project(), nil
+	}
 	// WHERE over the combined rows. A WHERE arithmetic can trap (22003/22012); each surviving
 	// combined row's filter accrues operator_eval. After a pushdown only the residual remains
 	// (planner.md §3.2); the pushed conjuncts already ran as each relation was read.

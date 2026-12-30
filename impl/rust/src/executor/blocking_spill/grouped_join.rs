@@ -170,6 +170,10 @@ impl Engine {
         self.conditional_sums(p, r, &cols, size).is_some()
     }
 
+    pub(in crate::executor) fn streams_grouped_join(&self, p: &SelectPlan) -> bool {
+        self.blocking_spill_eligible(p) && self.group_probes(p).is_some()
+    }
+
     fn group_probes<'a>(&self, p: &'a SelectPlan) -> Option<Vec<GroupProbe<'a>>> {
         let n = p.rels.len();
         if !(2..=3).contains(&n)

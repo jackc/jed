@@ -839,6 +839,13 @@ impl Engine {
         }
         if fast
             && plan.is_agg
+            && (plan.rels.len() == 2 || matches!(plan.rels.as_slice(), [r] if r.derived.is_some()))
+            && let Some(em) = outline(|| pipeline::resident::aggregate_join(plan, env, meter))?
+        {
+            return Ok(Some(em));
+        }
+        if fast
+            && plan.is_agg
             && let Some(em) = outline(|| self.integer_cte_aggregate(plan, env, meter))?
         {
             return Ok(Some(em));
@@ -924,6 +931,15 @@ impl Engine {
             self.explain_actual.replace(profile);
         }
 
+        // A direct EXISTS filter can already stream a plain reduction in
+        // the scan lane above. Keep its constant-space input when eligible.
+        if fast
+            && plan.is_agg
+            && !plan.phys.existence_filters.is_empty()
+            && let Some(em) = outline(|| pipeline::resident::aggregate_join(plan, env, meter))?
+        {
+            return Ok(Some(em));
+        }
         // Bounded streaming scan (spec/design/cost.md §3): a single-table query whose chosen access
         // path supplies its observable order stops row fetch/filter/project work at the LIMIT window.
         // This covers PK and compatible ordered-index intervals plus GIN/GiST candidate sets (whose

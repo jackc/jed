@@ -214,6 +214,75 @@ fn computed_lane_inputs() {
     }
 }
 
+/// Duplicate matches must reach the strict callback independently.
+/// A rejected ON candidate, missing inner, NULL argument or rejected
+/// FILTER position must not enter its input window.
+#[test]
+fn joined_lane_inputs() {
+    let calls = new_calls();
+    let environment = Environment::builder()
+        .register_function(twice_lane(calls.clone(), None))
+        .unwrap()
+        .build();
+    let mut s = jed::Database::create_memory(MemoryOptions {
+        environment,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions {
+        max_cost: crate::Limit::At(1_000_000),
+        lifetime_max_cost: crate::Limit::At(2_000_000),
+        ..Default::default()
+    })
+    .unwrap();
+    for sql in [
+        "CREATE TABLE a(id i32 PRIMARY KEY, k i32, v i64)",
+        "CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64)",
+        "INSERT INTO a SELECT g, nullif(g%8,0), CASE WHEN g%7<>0 THEN (250-g)::i64 END FROM generate_series(1,512) g",
+        "INSERT INTO d SELECT g, (g-1)%5+1, CASE WHEN g%3<>0 THEN g::i64 END FROM generate_series(1,10) g",
+        "ANALYZE a",
+        "ANALYZE d",
+    ] {
+        s.execute(sql, &[]).unwrap();
+    }
+    let expected = (1..250)
+        .filter(|i| i % 7 != 0)
+        .map(|i| {
+            (1..=10)
+                .filter(|j| j % 3 != 0 && (j - 1) % 5 + 1 == i % 8 && *j != i)
+                .count()
+        })
+        .sum::<usize>();
+    let source = "a LEFT JOIN d ON d.k=a.k AND a.id<>d.id";
+    let alias = format!("SELECT d.w AS z, a.id AS b, a.v AS x FROM {source}");
+    let fold = "SELECT b%4, sum(host_twice(x+z)) FILTER (WHERE x>0), count(z) FILTER (WHERE b<200), count(*) FROM";
+    let direct = format!(
+        "SELECT a.id%4, sum(host_twice(a.v+d.w)) FILTER (WHERE a.v>0), count(d.w) FILTER (WHERE a.id<200), count(*) FROM {source} GROUP BY a.id%4"
+    );
+    let mut reference = None;
+    for sql in [
+        direct,
+        format!("{fold} ({alias}) p GROUP BY b%4"),
+        format!("WITH p AS NOT MATERIALIZED ({alias}) {fold} p GROUP BY b%4"),
+        format!("WITH p AS MATERIALIZED ({alias}) {fold} p GROUP BY b%4"),
+    ] {
+        calls.lock().unwrap().clear();
+        let rows = rows_of(&mut s, &sql);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            &rows,
+            reference.get_or_insert_with(|| rows.clone()),
+            "{sql}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().iter().sum::<usize>(),
+            expected,
+            "{sql}"
+        );
+        assert!(largest(&calls) > 1, "{sql}");
+    }
+}
+
 /// Statements with `host_twice` at the in-hand sites (the buffered projection, aggregate operands,
 /// the WHERE over rows in hand, the mutation sites) and the pulled ones (the streaming key scan's
 /// projection and WHERE, the streaming sort), each with a follow-up reading the table.

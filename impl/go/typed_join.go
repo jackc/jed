@@ -21,16 +21,21 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 	}
 	if s.spill != nil && s.budget > 0 && (size > int64(s.budget-s.bytes) || s.charge.active() && !s.charge.tryReserveDirect(size)) {
 		// Replay owns the prefix and the triggering row's admission.
-		s.release()
-		s.native = nil
-		s.bytes, s.count = 0, 0
-		return false, r.each(s.push)
+		return false, s.expandTyped()
 	}
 	s.bytes += int(size)
 	s.count++
 	r.count++
 	r.retained += size
 	return true, nil
+}
+
+func (s *rowSpool) expandTyped() error {
+	r := s.native
+	s.release()
+	s.native = nil
+	s.bytes, s.count = 0, 0
+	return r.each(s.push)
 }
 
 // A single touched text column can fill a typed spool straight from the
@@ -160,17 +165,34 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	if len(store.colTypes) > maxTypedSlots {
 		return nil
 	}
-	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, env, m)) &&
+	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, env, m) || membershipInput(p) != nil) &&
 		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
-	if !single && !db.typedJoinEligible(p, m) {
+	loop := len(p.rels) == 2 && p.phys.hashJoin == nil && (p.isAgg || joinProjection(p)) && !db.laneTools().relationsOff &&
+		(m.canBatchCosts() || !db.laneTools().ceilingOff)
+	if !single && !loop && !db.typedJoinEligible(p, m) {
 		return nil
+	}
+	types := store.colTypes
+	if (!single || membershipInput(p) != nil) && len(mask) == len(types) && slices.Contains(mask, false) {
+		types = slices.Clone(types)
+		for j, used := range mask {
+			if !used {
+				types[j] = colType{Scalar: scalarNone}
+			}
+		}
 	}
 	var inputs typedExpressions
 	// Only these slots contribute variable bytes to spool admission.
 	var payload []int
 	binary := false
-	for j := range store.colTypes {
+	for j := range types {
+		if types[j].Scalar == scalarNone && types[j].Host == nil && j < len(mask) && !mask[j] {
+			continue
+		}
 		class, ok := typedLayout(&store.colTypes[j])
+		if !ok && leafIntegerLayout(&store.colTypes[j]) {
+			class, ok = typedValueLayout(&store.colTypes[j])
+		}
 		if !ok {
 			if !single && p.isAgg && len(p.groupKeys) == 0 && retainedBinary(&store.colTypes[j]) {
 				binary = true
@@ -190,12 +212,12 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	}
 	reader := &typedReader{}
 	if single {
-		reader = bindTypedReader(p, env, store.colTypes)
+		reader = bindTypedReader(p, env, types)
 		if reader == nil {
 			return nil
 		}
 	}
-	out.startTyped(reader, store.colTypes)
+	out.startTyped(reader, types)
 	if pushed || binary {
 		// Leave the typed spool active, but skip the packed leaf copy.
 		// scanBlockingBase evaluates the filter in order and appends survivors.
@@ -330,7 +352,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			if !fixedDecimalColumn(&left.types[probe[i]]) || !fixedDecimalColumn(&right.types[build[i]]) {
 				return nil, nil
 			}
-		} else if !t.IsInteger() && !t.IsFloat() && !t.IsText() && !t.IsBool() &&
+		} else if !(leafIntegerLayout(&left.types[probe[i]]) && leafIntegerLayout(&right.types[build[i]])) && !t.IsFloat() && !t.IsText() && !t.IsBool() &&
 			!(retainedBinary(&left.types[probe[i]]) && retainedBinary(&right.types[build[i]])) {
 			return nil, nil
 		}
@@ -396,9 +418,9 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	}
 	out := own.spool()
 	combinedTypes := append(append([]colType(nil), inputs[0].native.source.types...), inputs[1].native.source.types...)
-	if p.isAgg && typedConsumerShape(p, env, m) && len(combinedTypes) <= maxTypedSlots {
+	if (p.isAgg || own.projectJoin) && typedConsumerShape(p, env, m) && len(combinedTypes) <= maxTypedSlots {
 		if reader := bindTypedReader(p, env, combinedTypes); reader != nil {
-			if reader.aggregatePositions(combinedTypes) {
+			if p.isAgg && reader.aggregatePositions(combinedTypes) {
 				reader.source = &typedRelation{types: combinedTypes}
 				out.pairs = newJoinPositions(inputs, driver, combinedTypes, nil, out.budget)
 				out.pairs.aggregate = reader
@@ -420,6 +442,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	var spare storedRow
 	var hits []int
 	var key []byte
+	columnsOnly := matches != nil
 	for i := range left.n {
 		if !probes.selectedAt(i) {
 			continue
@@ -445,6 +468,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 				size += right.sizeAt(j, nil)
 			}
 			if !candidates.tryReserveDirect(size) {
+				columnsOnly = false
 				matched, err = db.spilledProbe(p, env, m, left, i, right, hits, driver, out, err)
 				hits = hits[:0]
 			}
@@ -493,6 +517,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 				}
 			}
 		}
+		columnsOnly = false
 		left.readInto(i, row[p.rels[driver].offset:])
 		for _, j := range hits {
 			if err := m.PollStep(); err != nil {
@@ -524,6 +549,13 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	}
 	inputs[0].close()
 	inputs[1].close()
+	if columnsOnly {
+		if out.native != nil {
+			db.paths.add("join/typed", out.count, 0, -1)
+		} else if out.pairs != nil && out.pairs.aggregate != nil {
+			db.paths.add("join/typed", int64(len(out.pairs.pairs)), 0, -1)
+		}
+	}
 	db.laneTools().typed.joined++
 	return out, nil
 }
@@ -659,6 +691,7 @@ type typedMatches struct {
 	input             typedBlock
 	payload           []int
 	on                *leafPredicate
+	bound             int64
 	onInputs, touched [maxTypedSlots]bool
 }
 
@@ -666,12 +699,12 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typed
 	x := &typedMatches{}
 	x.nativeInputs = true
 	mask := append(append([]bool(nil), p.relMasks[0]...), p.relMasks[1]...)
-	var bound int64
-	x.on = x.predicate(on, types, mask, env, true, &bound)
+	x.on = x.predicate(on, types, mask, env, true, &x.bound)
 	if x.on == nil {
 		return nil
 	}
-	x.input, _ = newTypedBlock(types)
+	x.bound += x.branchBound
+	x.input.columns = make([]batchColumn, len(types))
 	for i, t := range types {
 		// Unused slots are NULL in every input row. Keep that width
 		// for output and spill without gathering the same NULLs again.
@@ -681,6 +714,9 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typed
 				c.nulls[j] = 0xff
 			}
 			continue
+		}
+		if !initTypedColumns(x.input.columns[i:i+1], types[i:i+1]) {
+			return nil
 		}
 		x.touched[i] = true
 		if t.DecSlot != 0 || t.Scalar.IsText() {
@@ -723,15 +759,10 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 	b := &x.input
 	b.rows = len(hits)
 	x.gather(left, pos, right, hits, lo, ro, out.pairs != nil)
-	x.loadBlock(b)
-	pb := predicateBatch{native: &x.batch, rows: b.rows}
-	var active [4]uint64
-	selectionWords(&active, nil, b.rows, false)
-	keep := x.on.eval(&pb, &active, b.rows).yes
+	keep, units, ok := x.selection()
 	// Nothing has been published for these candidates. At a crossing
 	// evaluate them in order so partial output, traps and spills agree.
-	units := pb.charge + x.batch.extra
-	if pb.failed || m.pendingTrips(units) {
+	if !ok || m.pendingTrips(units) {
 		return false, false, nil
 	}
 	m.Charge(units)
@@ -753,21 +784,43 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 			}
 			continue
 		}
-		size := memoryRow + int64(len(b.columns))*memoryValue
-		for _, j := range x.payload {
-			size += b.columns[j].payloadBytes(i)
-		}
-		if ok, err := out.admitTyped(size); err != nil {
-			return false, false, err
-		} else if ok {
-			// Both source relations already own immutable payloads.
-			dst, at := out.native.source.appendSlot()
-			for j := range dst {
-				dst[j].copySlot(at, &b.columns[j], i)
-			}
-		} else if err := out.push(b.row(i)); err != nil {
+		if err := x.retain(out, i, m, false); err != nil {
 			return false, false, err
 		}
 	}
 	return selectedCount(&keep) > 0, true, nil
+}
+
+// Match windows and their downstream columns have the same logical
+// layout whether candidates came from a hash bucket or an inner probe.
+func (x *typedMatches) selection() ([4]uint64, int64, bool) {
+	x.loadBlock(&x.input)
+	pb := predicateBatch{native: &x.batch, rows: x.input.rows}
+	var active [4]uint64
+	selectionWords(&active, nil, pb.rows, false)
+	keep := x.on.eval(&pb, &active, pb.rows).yes
+	return keep, pb.charge + x.batch.extra, !pb.failed
+}
+
+func (x *typedMatches) retain(out *rowSpool, i int, m *costMeter, eager bool) error {
+	b := &x.input
+	size := memoryRow + int64(len(b.columns))*memoryValue
+	for _, j := range x.payload {
+		size += b.columns[j].payloadBytes(i)
+	}
+	if eager {
+		if err := m.reserveQuery(size); err != nil {
+			return err
+		}
+	}
+	if ok, err := out.admitTyped(size); err != nil {
+		return err
+	} else if !ok {
+		return out.push(b.row(i))
+	}
+	dst, at := out.native.source.appendSlot()
+	for j := range dst {
+		dst[j].copySlot(at, &b.columns[j], i)
+	}
+	return nil
 }

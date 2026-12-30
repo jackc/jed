@@ -302,7 +302,7 @@ func (db *engine) relationSchema(q *queryPlan, ctes *cteCtx) []colType {
 	}
 	p := q.sel
 	if p == nil ||
-		len(p.rels) != 1 || p.rels[0].srf != nil || p.hasWindow || p.distinctOn != 0 ||
+		len(p.rels) != 1 && !joinProjection(p) || p.rels[0].srf != nil || p.hasWindow || p.distinctOn != 0 ||
 		p.isAgg && len(p.groupKeys) == 0 || p.distinct && !directDistinct(p) {
 		return nil
 	}
@@ -330,6 +330,11 @@ func (db *engine) relationSchema(q *queryPlan, ctes *cteCtx) []colType {
 		}
 		if inputs == nil {
 			rel := &p.rels[0]
+			if len(p.rels) > 1 {
+				// A join column's ordinal spans both inputs. Keep the
+				// declared scale above or decline an unknown layout.
+				return 0, 0
+			}
 			if rel.derived != nil || rel.cte != nil {
 				inputs, _, _ = db.typedSource(rel, ctes)
 			} else if store := db.lkpStoreScoped(rel.db, rel.tableName); store != nil {
@@ -396,6 +401,9 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 			em.typed.release(m)
 		}
 		err = em.typed.drain(dest, m, em.end, reader)
+		if err == nil && joinProjection(p) {
+			db.paths.add("project/typed", em.end, 0, -1)
+		}
 	case emitColumnar:
 		// The gather filled arm directly. Hold its distinct-column charge
 		// until the output rows have been admitted in order.
@@ -406,6 +414,9 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 		// native drive can still feed a typed parent through this bridge.
 		var rows [][]Value
 		rows, err = em.drainEager(db, p, outer, params, ctes, rng, m)
+		if len(rows) > 0 && joinProjection(p) {
+			db.paths.add("project/row", int64(len(rows)), int64(len(rows)), -1)
+		}
 		for _, row := range rows {
 			dest.appendRow(row)
 		}
@@ -702,9 +713,9 @@ func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader 
 func bindStageReader(p *selectPlan, env *evalEnv, types []colType, demand projectionDemand) *typedReader {
 	r := &typedReader{plan: p, env: env}
 	r.nativeInputs = true
-	// A single-source reader points directly into an owned or upstream
-	// block. Reserve writable lanes only for a gather or a computed slot.
-	r.borrowInputs = len(p.rels) == 1 && !p.hasWindow
+	// A match block is as immutable as a table or CTE block. The
+	// producer has already gathered its slots in logical input order.
+	r.borrowInputs = !p.hasWindow
 	if f := p.postJoinFilter(); f != nil {
 		mask := p.relMasks[0]
 		if len(p.relMasks) > 1 {
@@ -750,6 +761,9 @@ func bindStageReader(p *selectPlan, env *evalEnv, types []colType, demand projec
 // Preserve the separate WHERE pass. A speculative trap is replayed on
 // just its block to find the first error and the exact accrued cost.
 func (r *typedReader) selectRows(m *costMeter) error {
+	if j := membershipInput(r.plan); j != nil {
+		return r.selectMembership(j, m)
+	}
 	return r.filterBlocks(m, r.plan.postJoinFilter(), true)
 }
 

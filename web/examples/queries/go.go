@@ -95,6 +95,7 @@ func main() {
 
 	stats := byName.Stats()
 	if stats.Complete {
+		// For joins, compare strategy probes with matches delivered by join/typed.
 		for _, p := range stats.Paths {
 			fmt.Println(p.Path, p.Calls, p.Rows, p.MaterializedRows, p.DecodedBytes)
 		}

@@ -41,10 +41,11 @@ func (db *engine) boundedBlockingEligible(p *selectPlan) bool {
 // query-memory charge: whatever is still open when the lane returns is closed, except the output
 // spool that escapes into the emitter.
 type blockingOwner struct {
-	db     *engine
-	spools []*rowSpool
-	maps   []*stateMap
-	tables []*hashRows
+	db          *engine
+	projectJoin bool // output goes to another typed reader or CTE
+	spools      []*rowSpool
+	maps        []*stateMap
+	tables      []*hashRows
 }
 
 func (o *blockingOwner) spool() *rowSpool {
@@ -124,13 +125,26 @@ func blockingFilter(rows *rowSpool, p *selectPlan, env *evalEnv, m *costMeter, o
 	filtered := own.spool()
 	var err error
 	if r := rows.native; r != nil {
-		if !m.queryMemoryActive() {
+		if membershipInput(p) != nil {
+			// A membership hash is built only once. On spill transfer
+			// selected positions, never rerun the probes.
+			if err := r.selectRows(m); err != nil {
+				return nil, err
+			}
+			r.retained = r.source.measure(nil, r.selected)
+			if !filtered.keepTyped(r) {
+				own.db.paths.add("fallback/filter", int64(r.count), 0, 0)
+				err = r.each(filtered.push)
+			}
+			rows.close()
+			return filtered, err
+		} else if !m.queryMemoryActive() {
 			if err := r.selectRows(m); err != nil {
 				return nil, err
 			}
 			r.releaseRejected(m)
 			filtered.keepTyped(r)
-		} else if directDistinct(p) || r.countKey != nil || p.isAgg && meteredAggregateInput(p, &env.ctes) {
+		} else if own.projectJoin || directDistinct(p) || r.countKey != nil || p.isAgg && meteredAggregateInput(p, &env.ctes) {
 			if err := r.filterSpool(filtered, m); err != nil {
 				return nil, err
 			}
@@ -399,8 +413,8 @@ func (t *spillHashTable) probe(left storedRow, m *costMeter) (*rowSpool, error) 
 
 // execBoundedBlocking is the bounded-spill lane. Its spill structures reserve without the meter in
 // reach, so a rejected reservation is passed through costFirst here (memory.md §6.7).
-func (db *engine) execBoundedBlocking(p *selectPlan, env *evalEnv, m *costMeter) (emitter, error) {
-	em, err := db.execBoundedBlockingLane(p, env, m)
+func (db *engine) execBoundedBlocking(p *selectPlan, env *evalEnv, m *costMeter, projectJoin bool) (emitter, error) {
+	em, err := db.execBoundedBlockingLane(p, env, m, projectJoin)
 	if err != nil {
 		return emitter{}, m.costFirst(err)
 	}
@@ -432,7 +446,7 @@ func (db *engine) blockingHaving(p *selectPlan, rows *rowSpool, env *evalEnv, m 
 	return kept, nil
 }
 
-func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMeter) (emitter, error) {
+func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMeter, projectJoin bool) (emitter, error) {
 	if len(p.rels) >= 3 && (len(p.phys.relationOrder) != len(p.rels) || len(p.phys.joinSteps)+1 != len(p.rels)) {
 		copyPlan := *p
 		p = &copyPlan
@@ -448,7 +462,7 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 			}
 		}
 	}
-	own := &blockingOwner{db: db}
+	own := &blockingOwner{db: db, projectJoin: projectJoin}
 	var escaped *rowSpool
 	defer func() { own.closeAll(escaped) }()
 
@@ -530,6 +544,7 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		if rows.pairs != nil {
 			switch {
 			case !rows.pairsFit(p.postJoinFilter(), m):
+				db.paths.add("fallback/join", int64(len(rows.pairs.pairs)), 0, 0)
 				if err := rows.expandPairs(); err != nil {
 					return emitter{}, err
 				}
@@ -551,6 +566,12 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		}
 		if p.postJoinFilter() != nil && root != "Filter" {
 			db.explainActual.recordMeter("Filter", m.Accrued)
+		}
+		if own.projectJoin && rows.native != nil {
+			// The projection retains the input spool's charge until the
+			// last output has been admitted, just like the sorted stream.
+			rows.charge = nil
+			return rows.native.project(), nil
 		}
 		if p.hasWindow && !p.isAgg {
 			if rows, err = db.blockingWindow(p, rows, env, m, own); err != nil {
@@ -976,6 +997,24 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 		}
 	}
 	driver := order[0]
+	// The static scan compacts pushed predicates. A sparse reader needs
+	// the ordinary selection-aware iterator instead of the dense loop.
+	if n == 2 && count == 1 && p.phys.hashJoin == nil && inputs[driver].native != nil && inputs[driver].native.selected == nil &&
+		(p.phys.relINLBounds[order[1]] != nil || inputs[order[1]].native != nil && inputs[order[1]].native.selected == nil) {
+		out := own.spool()
+		if loop := db.bindLoop(p, env, m, out, own.projectJoin, false); loop != nil {
+			// Keep the driver's full-width, NULL-padded spool debit until
+			// the last probe. The physical columns need no padding.
+			placed := inputs[driver].count * out.native.source.rowBytes()
+			hold := m.stateCharge()
+			if placed <= int64(out.budget) && hold.tryReserveDirect(placed) {
+				defer hold.releaseAll()
+				inputs[driver].release()
+				return out, loop.run(inputs, work, m)
+			}
+			db.paths.add("fallback/join", inputs[driver].count, inputs[driver].count, -1)
+		}
+	}
 	rows := own.spool()
 	if err := inputs[driver].each(func(row storedRow) error {
 		return rows.push(placePhysicalRelationRow(p, driver, row))

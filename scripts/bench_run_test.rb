@@ -4,6 +4,7 @@ require "tmpdir"
 require "stringio"
 require_relative "lib/bench_cost_report"
 require_relative "lib/bench_paths"
+require_relative "lib/bench_join_inputs"
 
 def check(condition, message)
   raise message unless condition
@@ -21,6 +22,25 @@ ensure
 end
 
 check(BenchRun.time_ms("100") == 100, "time budget")
+
+# A typed final fold alone can conceal row reconstruction earlier.
+# Count index hits before the residual, then surviving pairs and
+# extensions, and finally the positions accepted by the group stage.
+inputs = BenchJoinInputs.cases
+test = inputs.fetch("join_cover_residual_group_filtered_direct_lane")
+plan = [[0, 4, 0, 0, "Aggregate", "", [4, 176]], [1, 176, 0, 0, "Nested Loop", "", [176, 320]]]
+events = [["scan/covering", 126, 192, 0, -1], ["scan/column", 1, 128, 0, -1], ["join/index", 1, 128, -1, -1],
+          ["join/typed", 1, 176, 0, -1], ["group/typed", 1, 176, 0, -1]]
+failure = ->(paths) { BenchJoinInputs.failure(test, {test.pair => plan}, plan, paths) }
+check(!failure.call(events), "complete typed join")
+check(failure.call(events.drop(1)), "accepted missing inner access")
+check(failure.call(events + [["project/row", 1, 176, 176, -1]]), "accepted row handover")
+check(failure.call(events + [["fallback/join", 1, 0, 0, -1]]), "accepted fallback")
+check(failure.call(events + [["scan/row", 1, 128, 128, -1]]), "accepted rebuilt scan input")
+check(failure.call(events[0...-1] + [["group/typed", 1, 175, 0, -1]]), "accepted partial fold")
+check(failure.call(events.reject { |e| e.first == "join/typed" }), "accepted missing match counts")
+check(test.checksum == inputs.fetch("join_hash_residual_group_filtered_materialized_sql").checksum,
+      "equivalent joins disagree")
 %w[0 -1 0.5 3600001 junk].each { |s| rejected("--time-ms") { BenchRun.time_ms(s) } }
 corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")
 cases = corpus.fetch("bench")

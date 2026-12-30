@@ -266,6 +266,38 @@ that the calls together receive just the selected positions. Path labels
 alone cannot establish callback batch size. Exercise errors, limits and
 spill separately in the conformance suite.
 
+#### Join output and aggregate inputs
+
+`mise run bench:join_pairs` checks the same consumers over 23 inputs
+defined in `scripts/lib/bench_join_inputs.rb`. Define the combinations
+and their failure conditions before extending a producer. Run with both
+cost limits, the standard query memory account and native profiles.
+Each of the following sources uses nullable keys or values.
+
+- Hash joins with 128 and 4,096 probes each supply inner, left, left
+  with a residual ON predicate, semi and anti results. Repeat inner
+  and left with a registered narrow signed key (12 inputs total).
+- Primary key lookups supply inner and left results. Covering and
+  fetched secondary probes each supply inner, left and residual left
+  results. Exercise index-only semi and anti probes too (10 inputs).
+- A nested loop checks a nullable cross-input residual on a left join.
+
+Each input supplies a computed value to ordinary multiplication and a
+strict lane callback, grouped by a computed key and ungrouped. Run the
+plain list directly. Run the independently filtered list directly and
+through aliases in a derived table, inline CTE and materialized CTE.
+These 20 consumers per input make 460 cases per core. Derive expected
+multisets independently from the generated keys, NULLs and duplicate
+matches. Check the logical profiles across cores and SQL spellings,
+including the chosen strategy, matches, owned cardinality and aggregate
+input and output. Verify actual probe counts and the complete
+`join/typed` handover through to a typed or packed reduction with zero
+joined tuples reconstructed. Reject row projections, row filters and
+fallback. Require separate scan coverage and zero reconstructed rows
+in the reported input scans too. Require all 192 secondary
+hits to use the expected covering or fetched access before ON filtering.
+Host tests also check the selected positions actually received in batches.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

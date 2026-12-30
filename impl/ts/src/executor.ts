@@ -319,6 +319,7 @@ import {
 import { type Collation, serializeTable, sortKey as collationSortKey } from "./collation.ts";
 import { Environment } from "./environment.ts";
 import { residentSteps } from "./resident.ts";
+import { bindJoinedColumns, sealJoinSteps, type JoinedColumns } from "./joined_input.ts";
 import { ownedWindow, unionPositions } from "./typed_positions.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerListSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
@@ -25792,6 +25793,25 @@ export class Engine {
   }
 
   private *integerCteSteps(plan: SelectPlan, outer: Row[], params: Value[], ctx: CteCtx) {
+    if (!plan.isAgg && (plan.rels.length === 2 || plan.phys.existenceJoins?.length)) {
+      const meter = this.session.newMeter();
+      const mark = meter.mark();
+      const env = { params, outer, ctes: ctx, existenceSets: [] as SpillSet[] };
+      const work = this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
+      try {
+        const joined = bindJoinedColumns(
+          plan, env, (rel) => this.relationSnap(rel.db, rel.tableName), work, meter,
+        );
+        if (joined && (yield* joined.open())) {
+          const data = yield* sealJoinSteps(joined);
+          return { data, cost: joined.cost, record: () => this.recordJoinedColumns(joined) };
+        }
+      } finally {
+        for (const set of env.existenceSets) set?.close();
+      }
+      meter.rewind(mark);
+      return null;
+    }
     if (plan.isAgg || !pipelineBlock(plan) || plan.projections.length === 0 ||
         (plan.order.length && !plan.phys.pkOrdered) || plan.limit === 0n) return null;
     let scan = plan;
@@ -39362,6 +39382,154 @@ export class Engine {
     return groups && (yield* this.emitGroupColumnsSteps(plan, groups, work, env, meter));
   }
 
+  // The projection completing a derived relation is charged at the
+  // producer's root. A direct consumer leaves that charge to its own
+  // output. Both publish the physical scans in the selected join order.
+  private recordJoinedColumns(source: JoinedColumns): void {
+    const { plan, stats, length, cost: total } = source;
+    const projected = !plan.isAgg;
+    const paths = stats.meter.paths;
+    if (projected) this.beginExplainActualFrame();
+    for (let i = 0; i < plan.rels.length; i++) {
+      const r = physicalRelOrdinal(plan, i);
+      const dynamic = plan.phys.relINLBounds[r] != null;
+      const rows = stats.emitted[r]!;
+      const input = stats.examined[r]!;
+      paths?.record(dynamic ? stats.access : "scan/column", input, 0);
+      if (this.explainActualProfile)
+        this.recordExplainActual(
+          selectActualRelNode(plan.rels[r]!),
+          r ? stats.second : stats.first,
+          scanRows(rows, input, dynamic ? stats.probes : 1),
+        );
+    }
+    if (plan.rels.length === 1) {
+      paths?.record(
+        stats.method === "join/hash" ? "scan/column" : "scan/covering",
+        stats.buildRows,
+        0,
+      );
+      this.recordExplainActualParent("Filter", total, length);
+    } else {
+      this.recordExplainActualParent(
+        plan.phys.hashJoin ? "Hash Join" : "Nested Loop",
+        total,
+        length,
+      );
+    }
+    paths?.record(stats.method, stats.probes, 0);
+    paths?.record("join/typed", length, 0);
+    if (projected) {
+      paths?.record("project/typed", length, 0);
+      this.endExplainActualFrame();
+    }
+  }
+
+  private *joinedAggregateSteps(
+    plan: SelectPlan,
+    env: EvalEnv,
+    meter: Meter,
+  ): Steps<Emitter | null> {
+    const set = plan.groupSets[0];
+    if (
+      !set ||
+      plan.groupSets.length !== 1 ||
+      plan.groupingSpecs.length ||
+      plan.distinct ||
+      plan.distinctOn ||
+      plan.hasWindow ||
+      !plan.aggSpecs.length ||
+      set.keyCols.length !== plan.groupKeys.length ||
+      set.slotSrc.length !== plan.groupKeys.length ||
+      plan.groupKeys.some((c, i) => set.keyCols[i] !== c || set.slotSrc[i] !== i) ||
+      !plan.aggSpecs.every(vectorizedSpecEligible) ||
+      plan.groupExprs.some((e) => !discardSafe(e) || callsHostKernel(e))
+    )
+      return null;
+    const edge = plan.rels[0]!;
+    const child = plan.rels.length === 1 ? edge.derived : undefined;
+    if (
+      child &&
+      (child.kind !== "select" ||
+        child.isAgg ||
+        edge.lateral ||
+        (edge.cte !== undefined && env.ctes.modes[edge.cte] !== "inline") ||
+        !pipelineBlock(plan) ||
+        postJoinFilter(plan) ||
+        pushedFilter(plan, 0).local)
+    )
+      return null;
+    const input = child ?? plan;
+    if (input.rels.length !== 2 && !input.phys.existenceJoins?.length) return null;
+    // Keep the single-scan fold when execSelectFastSteps can reduce
+    // membership probes directly without retaining outer positions.
+    if (
+      !child &&
+      plan.phys.existenceJoins?.length &&
+      !laneEvaluatesExpressions(plan) &&
+      meter.isUnmetered() &&
+      this.vectorizedAggEligible(plan)
+    )
+      return null;
+    // Leave dedicated dimension reductions and complete ungrouped
+    // reductions on their existing physical shortcuts.
+    if (
+      !child &&
+      plan.phys.hashJoin &&
+      (this.groupProbes(plan) ||
+        (!plan.groupKeys.length &&
+          plan.aggSpecs.every((s) => !s.filter && (!s.operand || s.operand.kind === "column"))))
+    )
+      return null;
+    const work = this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
+    const sourceWork = child
+      ? this.boundedBlockingEligible(child)
+        ? this.session.workMem
+        : 0
+      : work;
+    const ctx = {
+      params: env.params,
+      ctes: env.ctes,
+      existenceSets: [] as SpillSet[],
+      outer: child && edge.cte !== undefined ? env.ctes.outers[edge.cte]! : env.outer,
+    };
+    let accepted = false;
+    try {
+      const joined = bindJoinedColumns(
+        input,
+        ctx,
+        (rel) => this.relationSnap(rel.db, rel.tableName),
+        sourceWork,
+        meter,
+      );
+      if (!joined) return null;
+      let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
+      if (work)
+        entry += packedStateBytes(
+          plan.aggSpecs.map((s) => newAccFromSpec(s, this.session.timeZone)),
+        );
+      const groups = yield* typedChainSteps(
+        plan,
+        [],
+        { joined },
+        entry,
+        work,
+        meter,
+        env,
+        undefined,
+        true,
+      );
+      if (!groups) return null;
+      accepted = true;
+      this.recordJoinedColumns(joined);
+      if (child) this.recordExplainActual(selectActualRelNode(edge), joined.cost, joined.length);
+      if (ctx.existenceSets.length) env.existenceSets = ctx.existenceSets;
+      return yield* this.emitGroupColumnsSteps(plan, groups, work, env, meter);
+    } finally {
+      if (!accepted) for (const set of ctx.existenceSets) set?.close();
+    }
+  }
+
   private *typedChainAggregateSteps(
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
@@ -39552,6 +39720,14 @@ export class Engine {
     if (fast && plan.isAgg && plan.rels.length === 2) {
       const col = this.unnestAggregateColumn(plan);
       if (col !== null) return yield* this.aggregateUnnestSteps(plan, col, env, meter);
+    }
+    if (fast && plan.isAgg && (plan.rels.length === 2 || plan.phys.existenceJoins?.length ||
+        plan.rels[0]?.derived?.kind === "select" && (plan.rels[0].derived.rels.length === 2 ||
+        plan.rels[0].derived.phys.existenceJoins?.length))) {
+      const mark = meter.mark();
+      const joined = yield* this.joinedAggregateSteps(plan, env, meter);
+      if (joined) return joined;
+      meter.rewind(mark);
     }
     const sb = plan.phys.relBounds[0];
     if (
@@ -42297,7 +42473,7 @@ function streamingIndexFetch(store: TableStore, mask: boolean[], meter: Meter, a
 }
 
 // Borrow the fixed-width PK suffix without visiting variable-width slots.
-function gatherKey(entry: Uint8Array, prefix: number, suffix: KeySlot[], width: number) {
+export function gatherKey(entry: Uint8Array, prefix: number, suffix: KeySlot[], width: number) {
   return width > 0 && entry.length >= prefix + suffix.length + width
     ? entry.subarray(entry.length - width)
     : indexEntryRowKey(entry, prefix, suffix);
@@ -42457,7 +42633,7 @@ function exactEndpoints(b: IndexBound, params: Value[], outer: Row[]): boolean {
 
 type IntegerPart = { col: number; ty: ScalarType; order: KeyOrder | null };
 
-function integerCover(table: Table, name: string, mask: boolean[]): IntegerPart[] | null {
+export function integerCover(table: Table, name: string, mask: boolean[]): IntegerPart[] | null {
   if (mask.length !== table.columns.length || !table.pk.length) return null;
   const idx = table.indexes.find((i) => i.name === name);
   if (!idx) return null;
@@ -42478,7 +42654,7 @@ function integerCover(table: Table, name: string, mask: boolean[]): IntegerPart[
 // The equality prefix and range imply present slots. Only trailing
 // nullable slots need a tag walk. Prefer the bare PK occurrence of a
 // repeated column, whose position is fixed relative to the entry end.
-function bindCoveredInteger(parts: IntegerPart[], ib: IndexBound) {
+export function bindCoveredInteger(parts: IntegerPart[], ib: IndexBound) {
   const target = parts.findLastIndex((p) => p.col === ib.foldColumn);
   const { ty, order } = parts[target]!;
   const width = widthBytes(ty);

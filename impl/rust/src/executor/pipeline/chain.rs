@@ -4,7 +4,7 @@ mod index;
 mod integer_groups;
 mod integer_windows;
 pub(in crate::executor) use index::indexed;
-pub(super) use integer_windows::Writer;
+pub(super) use integer_windows::{Joined, Writer};
 use integer_windows::{Projected, Reduction, SourceWindow};
 mod mixed;
 mod output;
@@ -908,6 +908,41 @@ struct Budget {
     held: i64,
 }
 impl Budget {
+    fn new(
+        plan: &SelectPlan,
+        db: &Engine,
+        columns: usize,
+        row: i64,
+        n: usize,
+        payload: Option<Box<mixed::ReaderPayload>>,
+    ) -> Self {
+        let width = plan.group_keys.len();
+        let work = ((width != 0 || row != 0) && db.blocking_spill_eligible(plan))
+            .then_some(db.session.work_mem as i64);
+        let state = if work.is_some() {
+            blocking_spill::lane_group_base_bytes(&plan.agg_specs, &db.session.time_zone, width)
+        } else {
+            MEMORY_ENTRY + width as i64 * MEMORY_VALUE
+        };
+        Self {
+            work,
+            state,
+            variable: 0,
+            key_payload: 0,
+            key_row: MEMORY_ROW + width as i64 * MEMORY_VALUE,
+            held: 0,
+            eager: false,
+            reference: row,
+            original: row * n as i64 + payload.as_ref().map_or(0, |p| p.original),
+            payload,
+            input_width: MEMORY_ROW + columns as i64 * MEMORY_VALUE,
+            decoration_width: plan.group_exprs.len() as i64 * MEMORY_VALUE,
+            decoration_payload: 0,
+            peak_state: 0,
+            peak_map_and_keys: 0,
+        }
+    }
+
     fn admit(&mut self, meter: &Meter, bytes: i64) -> bool {
         if bytes <= self.held {
             return true;
@@ -1358,31 +1393,15 @@ impl Chain {
                 text_keys.rendered,
             )),
         };
-        let work = ((width != 0 || data.is_some()) && db.blocking_spill_eligible(plan))
-            .then_some(db.session.work_mem as i64);
-        let state = if work.is_some() {
-            blocking_spill::lane_group_base_bytes(&plan.agg_specs, &db.session.time_zone, width)
-        } else {
-            MEMORY_ENTRY + width as i64 * MEMORY_VALUE
-        };
-        let budget = Budget {
-            work,
-            state,
-            variable: 0,
-            key_payload: 0,
-            key_row: MEMORY_ROW + width as i64 * MEMORY_VALUE,
-            held: 0,
-            eager: false,
-            reference: data.map_or(0, |d| d.row_bytes),
-            original: data.map_or(0, |d| d.row_bytes * d.len as i64)
-                + payload.as_ref().map_or(0, |p| p.original),
+        let row = data.map_or(0, |d| d.row_bytes);
+        let budget = Budget::new(
+            plan,
+            db,
+            schema.len(),
+            row,
+            data.map_or(0, |d| d.len),
             payload,
-            input_width: MEMORY_ROW + schema.len() as i64 * MEMORY_VALUE,
-            decoration_width: plan.group_exprs.len() as i64 * MEMORY_VALUE,
-            decoration_payload: 0,
-            peak_state: 0,
-            peak_map_and_keys: 0,
-        };
+        );
         Some(Self {
             scanned: 0,
             scan_cost: 0,

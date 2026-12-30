@@ -7,9 +7,14 @@ use crate::layout_gen::LayoutClass;
 use crate::spill_buffer::SpoolReader;
 use std::collections::{HashMap, HashSet};
 
+mod joined;
+pub(in crate::executor) use joined::{aggregate_join, project_join};
+
 struct Budget {
     work: i64,
     held: i64,
+    bounded: bool,
+    typed: bool,
 }
 impl Budget {
     fn phase(&mut self, m: &Meter, parts: &[i64]) -> bool {
@@ -55,6 +60,7 @@ fn width(n: usize) -> i64 {
     MEMORY_ROW + n as i64 * MEMORY_VALUE
 }
 type Cell = Option<i64>;
+#[derive(Default)]
 struct Input {
     scanned: usize,
     // The single non-integer key keeps its source value for output and
@@ -160,13 +166,14 @@ fn read(
             }
             continue;
         }
-        let ColType::Scalar(t) = t else {
+        let Some(carrier) = integer_slot(t) else {
             return Ok(None);
         };
-        if !t.is_integer() {
+        // The ordinary output buffer would erase the host value's tag.
+        if !budget.typed && matches!(t, ColType::Host(_)) {
             return Ok(None);
         }
-        needed.push((c, *t));
+        needed.push((c, carrier));
     }
     let bound = KeyBound::unbounded();
     let (pages, slabs) = store.overlap_scan_units(&bound, mask)?;
@@ -228,6 +235,8 @@ pub(crate) fn attempt(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter) -> Result
     let b = Budget {
         held: 0,
         work: env.exec.session.work_mem as i64,
+        bounded: true,
+        typed: false,
     };
     let result = match plan.rels.len() {
         1 if !plan.has_post_join_filter() => distinct(plan, env, m, b),
@@ -398,6 +407,19 @@ fn comparison(e: &RExpr) -> bool {
     }
 }
 impl Matches {
+    fn filter(&mut self, f: &FilterChain, m: &mut Meter) -> Result<()> {
+        let mut n = 0;
+        for i in 0..self.positions.len() {
+            m.poll()?;
+            if self.passes(self.positions[i], &f.conjuncts, m)? {
+                self.positions[n] = self.positions[i];
+                n += 1;
+            }
+        }
+        self.positions.truncate(n);
+        Ok(())
+    }
+
     fn passes(&self, p: Pair, tests: &[&RExpr], m: &mut Meter) -> Result<bool> {
         for _ in 1..tests.len() {
             m.guard()?;
@@ -433,8 +455,24 @@ impl Matches {
     }
 }
 
-fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Result<Option<Emitter>> {
-    let [key] = plan.phys.hash_join.as_ref().unwrap().keys.as_slice() else {
+struct Produced {
+    pairs: Matches,
+    scans: [i64; 2],
+    cost: i64,
+    joined: i64,
+    dynamic: Option<&'static str>,
+}
+
+fn hash_matches(
+    plan: &SelectPlan,
+    env: &EvalEnv,
+    m: &mut Meter,
+    b: &mut Budget,
+) -> Result<Option<Produced>> {
+    let Some(hash) = &plan.phys.hash_join else {
+        return Ok(None);
+    };
+    let [key] = hash.keys.as_slice() else {
         return Ok(None);
     };
     let [edge] = plan.joins.as_slice() else {
@@ -443,28 +481,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     let driver = plan.phys.relation_order.first().copied().unwrap_or(0);
     let inner = 1 - driver;
     let emit_left = matches!(edge.kind, JoinKind::Left | JoinKind::Full);
-    // A hash build that must itself emit unmatched rows also owns a
-    // right-match table. Leave that schedule to the spill implementation.
-    if matches!(edge.kind, JoinKind::Right | JoinKind::Full)
-        || plan.is_agg
-            && (plan.group_sets.len() != 1
-                || !plan.order.is_empty()
-                || !plan.agg_specs.iter().all(|s| {
-                    vectorized_spec_eligible(s)
-                        && matches!(
-                            (&s.plan, &s.operand),
-                            (AggPlan::CountStar, None)
-                                | (
-                                    AggPlan::SumInt
-                                        | AggPlan::SumDecimal
-                                        | AggPlan::Count
-                                        | AggPlan::Min
-                                        | AggPlan::Max,
-                                    Some(RExpr::Column(_))
-                                )
-                        )
-                }))
-    {
+    if matches!(edge.kind, JoinKind::Right | JoinKind::Full) {
         return Ok(None);
     }
     let on = plan.join_on(0);
@@ -478,6 +495,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     }
     let integer = match &key.ty {
         Type::Scalar(t) if t.is_integer() => Some(*t),
+        Type::Host(h) if b.typed && h.layout.is_int() => Some(h.layout.carrier()),
         Type::Scalar(t) if t.is_decimal() => None,
         Type::Host(h)
             if !h.layout.custom_key()
@@ -520,11 +538,11 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         columns[driver] = Some(key.left - plan.rels[driver].offset);
         columns[inner] = Some(key.right - plan.rels[inner].offset);
     }
-    let Some(a) = read(plan, 0, env, m, &mut b, 0, columns[0])? else {
+    let Some(a) = read(plan, 0, env, m, b, 0, columns[0])? else {
         return Ok(None);
     };
     let first = m.accrued;
-    let Some(z) = read(plan, 1, env, m, &mut b, a.bytes(), columns[1])? else {
+    let Some(z) = read(plan, 1, env, m, b, a.bytes(), columns[1])? else {
         return Ok(None);
     };
     let scans = [first, m.accrued - first];
@@ -537,8 +555,13 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     let build = &pairs.inputs[inner];
     let row = width(plan.rels[1].offset + plan.rels[1].col_count);
     let build_row = width(build.cols.len());
-    let running = row * probe.n as i64 + probe.payload;
-    if !b.phase(m, &[probe.bytes(), build.bytes(), running]) {
+    let running = if b.bounded {
+        row * probe.n as i64 + probe.payload
+    } else {
+        probe.bytes()
+    };
+    let prior = if b.bounded { 0 } else { build.bytes() };
+    if b.bounded && !b.phase(m, &[probe.bytes(), build.bytes(), running]) {
         return Ok(None);
     }
     let mut table: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -578,10 +601,10 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         m.charge(cost * hash_join_work(len as i64));
         // A single framed integer. Preserve the same collision buckets
         // and comparison charges as the spill-capable table.
-        let mut frame = [0u8; 12];
-        frame[3] = len as u8;
-        frame[4..4 + len].copy_from_slice(&crate::encoding::encode_int(ty, x));
-        Ok(Some((hash_join_fnv1a(&frame[..4 + len]), 4 + len)))
+        buffer.clear();
+        buffer.extend_from_slice(&(len as u32).to_be_bytes());
+        crate::encoding::append_int(buffer, ty, x);
+        Ok(Some((hash_join_fnv1a(buffer), 4 + len)))
     };
     let build_key = key.right - plan.rels[inner].offset;
     for i in 0..build.n {
@@ -589,7 +612,11 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         let Some((k, size)) = encoded(build, i, v, &mut frame, COSTS.hash_build, m)? else {
             continue;
         };
-        bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + build_row + build.extra(i) + size as i64;
+        bytes += if b.bounded {
+            MEMORY_ENTRY + 2 * MEMORY_VALUE + build_row + build.extra(i) + size as i64
+        } else {
+            MEMORY_ENTRY + MEMORY_VALUE
+        };
         if !b.phase(m, &[running, build.bytes(), bytes]) {
             return Ok(None);
         }
@@ -599,7 +626,6 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         table.entry(k).or_default().push(i);
     }
     let pair = |p, q| if driver == 0 { (p, q) } else { (q, p) };
-    let total_width = plan.rels[1].offset + plan.rels[1].col_count;
     let mut joined = 0;
     for i in 0..probe.n {
         let v = probe.get(key.left - plan.rels[driver].offset, i);
@@ -623,11 +649,11 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
                     size
                 };
                 m.charge(COSTS.hash_probe * hash_join_work(work as i64));
-                if equal(j) {
+                if b.bounded && equal(j) {
                     candidates += build_row + build.extra(j);
                 }
             }
-            if !b.phase(m, &[running, bytes, candidates, joined]) {
+            if !b.phase(m, &[running, prior, bytes, candidates, joined]) {
                 return Ok(None);
             }
             for &j in bucket {
@@ -652,7 +678,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
                     continue;
                 }
                 joined += row + probe.extra(i) + build.extra(j);
-                if !b.phase(m, &[running, bytes, candidates, joined]) {
+                if !b.phase(m, &[running, prior, bytes, candidates, joined]) {
                     return Ok(None);
                 }
                 pairs.positions.push(p)
@@ -660,27 +686,62 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         }
         if emit_left && pairs.positions.len() == before {
             joined += row + probe.extra(i);
-            if !b.phase(m, &[running, bytes, joined]) {
+            if !b.phase(m, &[running, prior, bytes, joined]) {
                 return Ok(None);
             }
             pairs.positions.push(pair(i, usize::MAX))
         }
     }
-    let joined_cost = m.accrued;
+    Ok(Some(Produced {
+        pairs,
+        scans,
+        cost: m.accrued,
+        joined,
+        dynamic: None,
+    }))
+}
+
+fn bare_reduction(plan: &SelectPlan) -> bool {
+    plan.group_sets.len() == 1
+        && plan.order.is_empty()
+        && plan.agg_specs.iter().all(|s| {
+            vectorized_spec_eligible(s)
+                && matches!(
+                    (&s.plan, &s.operand),
+                    (AggPlan::CountStar, None)
+                        | (
+                            AggPlan::SumInt
+                                | AggPlan::SumDecimal
+                                | AggPlan::Count
+                                | AggPlan::Min
+                                | AggPlan::Max,
+                            Some(RExpr::Column(_))
+                        )
+                )
+        })
+}
+
+fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Result<Option<Emitter>> {
+    if plan.is_agg && !bare_reduction(plan) {
+        return Ok(None);
+    }
+    let Some(Produced {
+        mut pairs,
+        scans,
+        cost: joined_cost,
+        joined,
+        ..
+    }) = hash_matches(plan, env, m, &mut b)?
+    else {
+        return Ok(None);
+    };
+    let driver = optimize::physical_rel_ordinal(plan, 0);
+    let inner = 1 - driver;
+    let total_width = plan.rels[1].offset + plan.rels[1].col_count;
+    let row = width(total_width);
     let joined_rows = pairs.positions.len();
-    drop(table);
-    drop(frames);
-    drop(frame);
-    if let Some(f) = filter {
-        let mut n = 0;
-        for i in 0..pairs.positions.len() {
-            m.poll()?;
-            if pairs.passes(pairs.positions[i], &f.conjuncts, m)? {
-                pairs.positions[n] = pairs.positions[i];
-                n += 1
-            }
-        }
-        pairs.positions.truncate(n)
+    if let Some(f) = plan.post_join_filter() {
+        pairs.filter(&f, m)?;
     }
     let n = pairs.positions.len();
     env.exec.observe_join(true, false, pairs.inputs[driver].n);
@@ -716,7 +777,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
             }
         }
     };
-    let filtered = if integer.is_none() {
+    let filtered = if pairs.inputs[0].key_column.is_some() {
         joined
     } else {
         n as i64 * row

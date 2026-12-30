@@ -1104,22 +1104,7 @@ impl<'a> Projected<'a> {
     }
 
     pub fn observe(&self, env: &EvalEnv, plan: &SelectPlan, scanned: usize) {
-        let grouped = !plan.group_keys.is_empty();
-        if self.consumer.ordered > 0 {
-            env.exec.observe_row_fold(grouped, self.consumer.ordered);
-        }
-        if scanned > self.consumer.ordered {
-            env.exec.observe_path(
-                if grouped {
-                    "group/typed"
-                } else {
-                    "aggregate/typed"
-                },
-                (scanned - self.consumer.ordered) as i64,
-                0,
-                -1,
-            );
-        }
+        observe_fold(env.exec, plan, scanned, self.consumer.ordered)
     }
 
     pub fn sealed(
@@ -1178,25 +1163,9 @@ impl<'a> Projected<'a> {
                         meter.charge(w.pending);
                     }
                 }
-                // The creation-order key spool already contains a new key
-                // on a failing row. Its packed state has not been put yet.
-                // A nonspilling map reserves the entry before the operand.
-                let reached = self.consumer.groups();
-                if !plan.group_keys.is_empty() {
-                    // Success settles these at finalization.
-                    meter.charge(reached * COSTS.state_entry);
-                }
-                let b = &mut fold.budget;
-                let charged = if b.work.is_some() {
-                    let map = self.committed * b.state + b.variable + b.key_payload;
-                    b.peak_map_and_keys = b
-                        .peak_map_and_keys
-                        .max(map + reached * b.key_row + self.consumer.key_payload());
-                    self.committed
-                } else {
-                    b.key_payload = self.consumer.key_payload();
-                    reached
-                };
+                let charged = fold
+                    .budget
+                    .error_groups(plan, &self.consumer, self.committed, meter);
                 fold.admit_resident_reader(meter, charged, 0)?;
                 return Err(error);
             }
@@ -1217,7 +1186,52 @@ impl<'a> Projected<'a> {
     }
 }
 
+fn observe_fold(db: &Engine, plan: &SelectPlan, scanned: usize, ordered: usize) {
+    let grouped = !plan.group_keys.is_empty();
+    if ordered > 0 {
+        db.observe_row_fold(grouped, ordered);
+    }
+    if scanned > ordered {
+        db.observe_path(
+            if grouped {
+                "group/typed"
+            } else {
+                "aggregate/typed"
+            },
+            (scanned - ordered) as i64,
+            0,
+            -1,
+        );
+    }
+}
+
 impl Budget {
+    // A failed operand already placed its key on the creation-order
+    // spool. The map commits its packed state only after the operand.
+    // A nonspilling map reserves its entry before the operand.
+    fn error_groups(
+        &mut self,
+        plan: &SelectPlan,
+        consumer: &exec_scan::ProjectedFold,
+        committed: i64,
+        meter: &mut Meter,
+    ) -> i64 {
+        let reached = consumer.groups();
+        if !plan.group_keys.is_empty() {
+            meter.charge(reached * COSTS.state_entry);
+        }
+        if self.work.is_some() {
+            let map = committed * self.state + self.variable + self.key_payload;
+            self.peak_map_and_keys = self
+                .peak_map_and_keys
+                .max(map + reached * self.key_row + consumer.key_payload());
+            committed
+        } else {
+            self.key_payload = consumer.key_payload();
+            reached
+        }
+    }
+
     // Check the worst case without reserving it. Every input could
     // introduce a group. Cover both a running exact numerator and its
     // finalized result before dispatching any callbacks.
@@ -1260,10 +1274,21 @@ impl Chain {
     // Keep the ordinary logical peak. Even after a conservative admission
     // check, a rejected reservation must never cause a callback retry.
     fn admit_resident_reader(&mut self, meter: &Meter, groups: i64, output: i64) -> Result<()> {
-        if self
-            .budget
-            .reader(meter, self.stages.first(), self.kept, groups, output)
-        {
+        self.budget
+            .admit_reader(meter, self.stages.first(), self.kept, groups, output)
+    }
+}
+
+impl Budget {
+    fn admit_reader(
+        &mut self,
+        meter: &Meter,
+        stage: Option<&Project>,
+        kept: i64,
+        groups: i64,
+        output: i64,
+    ) -> Result<()> {
+        if self.reader(meter, stage, kept, groups, output) {
             return Ok(());
         }
         meter.guard()?;
@@ -1274,5 +1299,98 @@ impl Chain {
                 meter.query.limit
             ),
         ))
+    }
+}
+
+// The producer already owns the filtered match spool. A join reader
+// charges the same group table and decorated columns as any other
+// sealed input and never duplicates the already-admitted WHERE pass.
+pub(in crate::executor::pipeline) struct Joined<'a> {
+    consumer: exec_scan::ProjectedFold<'a>,
+    budget: Budget,
+    kept: i64,
+    plan: &'a SelectPlan,
+}
+
+impl<'a> Joined<'a> {
+    pub fn bind(
+        plan: &'a SelectPlan,
+        types: &[ColType],
+        env: &EvalEnv<'a>,
+        m: &Meter,
+    ) -> Option<Self> {
+        let row = MEMORY_ROW + types.len() as i64 * MEMORY_VALUE;
+        Some(Self {
+            consumer: exec_scan::ProjectedFold::bind(plan, types, env, m, true)?,
+            budget: Budget::new(plan, env.exec, types.len(), row, 0, None),
+            kept: 0,
+            plan,
+        })
+    }
+
+    pub fn admit(&mut self, n: usize, held: i64, meter: &Meter) -> bool {
+        self.budget.held = held;
+        self.kept = n as i64;
+        let groups = if self.plan.group_keys.is_empty() {
+            1
+        } else {
+            n
+        };
+        self.budget
+            .resident_reader_fits(meter, n, groups, self.plan.agg_specs.len())
+    }
+
+    pub fn start(&mut self, meter: &mut Meter) -> Result<()> {
+        self.consumer.start(meter)
+    }
+
+    pub fn batch(&mut self, input: BoundColumns, env: &EvalEnv, meter: &mut Meter) -> Result<()> {
+        let budget = &mut self.budget;
+        let mut committed = self.consumer.groups();
+        let result = self.consumer.consume(
+            input,
+            env,
+            meter,
+            0,
+            |_, _| 0,
+            |groups, bytes, key_payload| {
+                committed = groups as i64;
+                budget.key_payload = key_payload;
+                budget.variable = bytes - committed * budget.state - key_payload;
+                budget.reader_state(committed);
+            },
+        );
+        if let Err(error) = result {
+            if !matches!(
+                error.state(),
+                SqlState::CostLimitExceeded
+                    | SqlState::SessionCostLimitExceeded
+                    | SqlState::QueryCanceled
+            ) {
+                let groups = budget.error_groups(self.plan, &self.consumer, committed, meter);
+                budget.admit_reader(meter, None, self.kept, groups, 0)?;
+            }
+            return Err(error);
+        }
+        budget.admit_reader(meter, None, self.kept, self.consumer.groups(), 0)
+    }
+
+    pub fn finish(self, env: &EvalEnv, meter: &mut Meter) -> Result<Emitter> {
+        let Self {
+            consumer,
+            mut budget,
+            kept,
+            plan,
+        } = self;
+        env.exec
+            .observe_path("join/typed", kept, consumer.ordered as i64, -1);
+        observe_fold(env.exec, plan, kept as usize, consumer.ordered);
+        let groups = consumer.groups();
+        let result = consumer.finish(meter)?;
+        if let exec_scan::LaneGroups::Columns(ref output, _) = result {
+            budget.admit_reader(meter, None, kept, groups, output.row_bytes())?;
+        }
+        meter.release_query(budget.held);
+        env.exec.emit_lane_groups(plan, result, env, meter)
     }
 }

@@ -9488,6 +9488,8 @@ def gen_host_fold(seed)
            null.three_valued resource.cost_limit resource.query_memory]
   req += %w[query.derived_table query.table_alias query.cte query.order_by_pk_scan query.order_by_keys query.limit query.offset types.i16]
   req += %w[host.type_codecs types.text ddl.secondary_index maintenance.analyze]
+  req += %w[query.join_left query.hash_join query.index_nested_loop query.qualified_column
+            query.subquery_exists query.subquery_correlated query.correlated_pushdown]
   out = header(seed, req, "host kernels over direct and projected inputs")
   out.insert(-2, "# load-extension: layouts")
   stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64, f flag, keep bool)")
@@ -9916,6 +9918,17 @@ def gen_host_fold(seed)
   fold = "SELECT k%#{step},sum(lane_scale(v*2+k,3)) FILTER (WHERE v>0)," \
          "count(v) FILTER (WHERE v<0),count(*)"
   selection = "FROM hits WHERE k>=#{cutoff} AND v>#{lower}"
+  # Probe the same duplicates before and after building the index. Some
+  # probes have no key or no candidate. Others reject the candidate with
+  # the same ID. Zero, one and many matches all contribute to the fold.
+  stmt(out, "CREATE TABLE probes(id i32 PRIMARY KEY,k i32,v i64)")
+  probes = input.take(rng.rand(38..67)).map do |id, k, v|
+    [id, id % 7 == 0 ? nil : id % 5 == 0 ? 500 : k, v]
+  end
+  stmt(out, "INSERT INTO probes VALUES " + probes.map { |i, k, v| "(#{i},#{k || 'NULL'},#{v || 'NULL'})" }.join(","))
+  stmt(out, "ANALYZE probes")
+  by_key = input.group_by { |_, k, _| k }
+  by_key.delete(nil)
   [nil, "k", "k,v"].each do |index|
     if index
       stmt(out, "CREATE INDEX #{index == 'k' ? 'hit_k' : 'hit_kv'} ON hits(#{index})")
@@ -9929,8 +9942,45 @@ def gen_host_fold(seed)
       out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
       q(out, "ITII", "#{text} GROUP BY k%#{step} ORDER BY k%#{step}", expected)
     end
+    next if index == "k,v"
+    host_join_fold(out, probes, by_key, step)
   end
   out.join("\n") + "\n"
+end
+
+def host_join_fold(out, probes, by_key, step)
+  pairs = probes.flat_map do |id, k, v|
+    matches = by_key.fetch(k, []).reject { |i, _, _| i == id }
+    matches.empty? ? [[id, v, nil]] : matches.map { |_, _, w| [id, v, w] }
+  end
+  expected = pairs.group_by { |id, _, _| id % step }.sort.flat_map do |key, group|
+    terms = group.filter_map { |_, v, w| (w - v) * 3 if v && v > 0 && w }
+    [key, terms.empty? ? "NULL" : terms.sum, group.count { |_, v, w| w && v && v < 0 }, group.size]
+  end.map(&:to_s)
+  join = "probes s LEFT JOIN hits d ON d.k=s.k AND d.id<>s.id"
+  ref = "SELECT s.id%#{step},sum(CASE WHEN s.v>0 THEN (d.v-s.v)*3 END)," \
+        "count(CASE WHEN s.v<0 THEN d.v END),count(*)#{ROW_FOLD_FILTER} FROM #{join} GROUP BY s.id%#{step}"
+  direct = "SELECT s.id%#{step},sum(lane_scale(d.v-s.v,3)) FILTER (WHERE s.v>0)," \
+           "count(d.v) FILTER (WHERE s.v<0),count(*) FROM #{join} GROUP BY s.id%#{step}"
+  owned = "WITH p AS MATERIALIZED (SELECT d.v AS w,s.id,s.v FROM #{join}) " \
+          "SELECT id%#{step},sum(lane_scale(w-v,3)) FILTER (WHERE v>0)," \
+          "count(w) FILTER (WHERE v<0),count(*) FROM p GROUP BY id%#{step}"
+  [direct, owned, ref].each do |sql|
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+    out << "query ITII rowsort" << sql << "----"
+    out.concat(expected) << ""
+  end
+  # Existence ignores multiplicity. The two selections partition the
+  # probes including NULL keys. Check each against independent arithmetic.
+  [true, false].each do |exists|
+    selected = probes.select { |_, k, _| by_key.key?(k) == exists }
+    sums = selected.filter_map { |_, _, v| (v + 2) * 3 if v }
+    tail = "FROM probes s WHERE #{'NOT ' unless exists}EXISTS (SELECT 1 FROM hits d WHERE d.k=s.k)"
+    ["sum(lane_scale(s.v+2,3)),count(*)", "sum((s.v+2)*3),count(*)#{ROW_FOLD_FILTER}"].each do |items|
+      out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+      q(out, "TI", "SELECT #{items} #{tail}", [sums.empty? ? "NULL" : sums.sum.to_s, selected.size.to_s])
+    end
+  end
 end
 
 # Compare a built-in spelling, a registered alias and a host carrier

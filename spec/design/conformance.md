@@ -797,6 +797,11 @@ always true and the row constructor is outside the direct fold's
   fetch order, range boundaries and the residual selection. Repeat
   with the conjunction inside a materialized producer that reverses
   the column order.
+  Feed duplicate matches through a left join with a residual ON test
+  into a grouped callback and independently filtered count. Compare
+  a materialized permutation and a row fold using CASE. Repeat before
+  and after indexing the inner key. Check EXISTS and NOT EXISTS over
+  the same keys against the two complementary sets of probes.
   Combine binary, text and decimal keys in one tuple, compare exact
   sums with integer cents and move a repeated alias through the reader.
   Compare exact, real and narrow host operands in the same reduction

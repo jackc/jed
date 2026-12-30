@@ -592,6 +592,22 @@ type indexColumns struct {
 	spool *rowSpool
 	eager *stateCharge
 	width int64
+	first []batchColumn // reusable first block for successive inner probes
+}
+
+func (dst *indexColumns) appendSlot() ([]batchColumn, int) {
+	r := dst.spool.native.source
+	if r.n != 0 || dst.first == nil {
+		return r.appendSlot()
+	}
+	for j := range dst.first {
+		if r.types[j].Scalar != scalarNone {
+			clear(dst.first[j].nulls[:])
+		}
+	}
+	r.blocks = append(r.blocks, typedBlock{rows: 1, columns: dst.first})
+	r.n++
+	return dst.first, 0
 }
 
 // Index hits form a sealed input in index order. Keep the eager scan's
@@ -714,7 +730,7 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 				return false, err
 			}
 			if ok {
-				cols, at = dst.spool.native.source.appendSlot()
+				cols, at = dst.appendSlot()
 			} else {
 				materialized += dst.spool.count // the prefix moved to scratch
 			}

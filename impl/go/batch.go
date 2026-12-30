@@ -237,7 +237,7 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 		// unbounded row path below.
 		db.paths.fallback(len(gset.keyCols) != 0)
 		if len(gset.keyCols) != 0 && db.boundedBlockingEligible(plan) {
-			return db.execBoundedBlocking(plan, env, meter)
+			return db.execBoundedBlocking(plan, env, meter, false)
 		}
 	}
 

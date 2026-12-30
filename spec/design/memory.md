@@ -752,6 +752,17 @@ Keep the ordinary logical reservations, NULL and collision handling,
 charge order and fallback to spill. The implementation may avoid physical
 copies of a match row or result pair when it can preserve these checks.
 
+For [typed join output](layout-classes.md#common-aggregate-consumer),
+positions or owned columns can stand in for the corresponding logical
+rows of a binary join. Retain source storage for as long as a borrowed
+position needs it. Keep the ordinary admissions and release boundaries
+for source rows, hash state, dynamic probes, joined results, projections,
+materialization and grouping. A semi or anti join retains only qualifying
+outer positions as output. A consumer can gather these columns one
+window at a time. Reserve before retaining data and use the ordinary
+spill path when the stage cannot stay resident. Do not assume a bound
+on fanout from the number of probes.
+
 For a complete blocking join of 3–64 non-lateral base tables, stream the
 physical inner chain if every step uses an index nested loop, all joins
 are INNER or CROSS and every ON and WHERE passes the safe-conjunct gate

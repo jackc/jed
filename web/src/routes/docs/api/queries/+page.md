@@ -176,6 +176,13 @@ Zero is a measured zero. Unavailable counters are `None` in Rust and −1 in Go 
 One row can pass through several stages, so use the cursor totals for the
 number of results. Decoded bytes do not measure disk I/O.
 
+For a join, compare the number of probes in `join/hash`, `join/index`
+or `join/nested` with the matches passed to a batch consumer in
+`join/typed`. A probe can produce multiple matches. A left join also
+counts the NULL-extended result for an unmatched probe. An existence
+test passes each qualifying outer position at most once. Scan counters
+describe the work of reading the inputs separately.
+
 These diagnostics can differ across implementations of the same plan.
 They do not change plan selection, cost limits or SQL results.
 

@@ -24,6 +24,7 @@ import { orderedPositions } from "./group_output.ts";
 import { layoutInClass } from "./host_type.ts";
 import {
   INTEGER_BATCH,
+  integerColumn,
   IntegerInputs,
   integerPredicate,
   NULL_INTEGER,
@@ -33,16 +34,23 @@ import { colAtNow, compareBytes, unboundedBound } from "./pmap.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { compareInteger } from "./typed_positions.ts";
-import { isBytesCarrier, isDecimal, isInteger, isVarbytesCarrier, widthBytes } from "./types.ts";
+import {
+  isBytesCarrier,
+  isDecimal,
+  isInteger,
+  isVarbytesCarrier,
+  typeScalar,
+  widthBytes,
+} from "./types.ts";
 import { type Value, intValue, nullValue } from "./value.ts";
 
-function width(n: number) {
+export function width(n: number) {
   return MEMORY_ROW + n * MEMORY_VALUE;
 }
 function value(x: number) {
   return x === NULL_INTEGER ? nullValue() : intValue(BigInt(x));
 }
-class Budget {
+export class Budget {
   readonly examined = [0, 0];
   readonly emitted = [0, 0];
   joinedRows = 0;
@@ -63,7 +71,7 @@ class Budget {
   phase(...parts: number[]) {
     let n = 0;
     for (const bytes of parts) {
-      if (bytes > this.work) return false;
+      if (this.work && bytes > this.work) return false;
       n += bytes;
     }
     if (n <= this.held) return true;
@@ -89,7 +97,7 @@ class Budget {
     };
   }
 }
-class Input {
+export class Input {
   cols: number[][];
   n = 0;
   keys: { value: Value; frame: Uint8Array; payload: number }[] = [];
@@ -115,14 +123,15 @@ class Input {
 }
 type Store = (ri: number) => TableStore;
 
-function* read(
+export function* read(
   plan: SelectPlan,
   ri: number,
-  env: EvalEnv,
+  env: Pick<EvalEnv, "ctes">,
   storeAt: Store,
   b: Budget,
   prior: number,
   framedKey?: number,
+  typed = false,
 ): Steps<Input | null> {
   const rel = plan.rels[ri]!,
     m = b.meter;
@@ -173,7 +182,7 @@ function* read(
         return null;
       continue;
     }
-    if (t.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
+    if (!integerColumn(t) || (!typed && t.kind === "scalar" && t.host)) return null;
     readers.push({ out: data.cols[c]!, get: inputs.column(c) });
   }
   const pred = test && inputs.column(test.lhs.index);
@@ -350,7 +359,7 @@ function* distinct(
 // Conditions are bound once. Short-circuit AND left to right, including
 // its own node charge. No temporary joined row is needed for a failed pair.
 type Test = (l: number, r: number) => boolean;
-function condition(expr: RExpr, a: Input, z: Input, split: number, m: Meter): Test | null {
+export function condition(expr: RExpr, a: Input, z: Input, split: number, m: Meter): Test | null {
   if (expr.kind === "and") {
     const lhs = condition(expr.lhs, a, z, split, m),
       rhs = condition(expr.rhs, a, z, split, m);
@@ -410,6 +419,58 @@ function* join(
   b: Budget,
   accs: Acc[],
 ): Steps<Emitter | null> {
+  if (
+    plan.isAgg &&
+    (plan.groupSets.length !== 1 ||
+      plan.order.length ||
+      !plan.aggSpecs.every(
+        (s) =>
+          !s.distinct &&
+          !s.filter &&
+          !s.order &&
+          (s.plan === "countStar" ||
+            (s.operand?.kind === "column" &&
+              (s.plan === "count" ||
+                s.plan === "sumInt" ||
+                s.plan === "sumDecimal" ||
+                s.plan === "min" ||
+                s.plan === "max"))),
+      ))
+  )
+    return null;
+  const matches = yield* hashPositions(plan, env, store, b, false);
+  if (!matches) return null;
+  const { n, filtered, get, fill, left, right } = matches;
+  if (plan.isAgg) return yield* foldMatches(plan, b, accs, filtered, n, get);
+  chargeOrderInput(b.meter, plan, n);
+  const out = filtered + n * plan.order.length * MEMORY_VALUE;
+  if (plan.order.length && !b.phase(out, out)) return null;
+  const end = Math.min(n, Number(plan.limit ?? BigInt(n)) + Number(plan.offset ?? 0n));
+  const positions =
+    plan.order.length && end
+      ? yield* orderedPositions(n, end, (i, j) => {
+          for (const k of plan.order) {
+            const d = compareInteger(get(i, k.idx), get(j, k.idx), k);
+            if (d) return d;
+          }
+          return i - j;
+        })
+      : null;
+  return b.emit(out, plan, n, (i) => {
+    const p = positions ? positions[i]! : i;
+    return fill([], left[p]!, right[p]!);
+  });
+}
+
+// Preserve candidate order and the existing framed hash for every
+// consumer. A typed reader can keep the carrier of a registered key.
+export function* hashPositions(
+  plan: SelectPlan,
+  env: Pick<EvalEnv, "ctes">,
+  store: Store,
+  b: Budget,
+  typed: boolean,
+) {
   const hp = plan.phys.hashJoin!,
     key = hp.keys[0]!,
     edge = plan.joins[0]!,
@@ -420,26 +481,15 @@ function* join(
     hp.keys.length !== 1 ||
     plan.joins.length !== 1 ||
     edge.kind === "right" ||
-    edge.kind === "full" ||
-    (plan.isAgg &&
-      (plan.groupSets.length !== 1 ||
-        plan.order.length ||
-        !plan.aggSpecs.every(
-          (s) =>
-            !s.distinct &&
-            !s.filter &&
-            !s.order &&
-            (s.plan === "countStar" ||
-              (s.operand?.kind === "column" &&
-                (s.plan === "count" ||
-                  s.plan === "sumInt" ||
-                  s.plan === "sumDecimal" ||
-                  s.plan === "min" ||
-                  s.plan === "max"))),
-        )))
+    edge.kind === "full"
   )
     return null;
-  const ty = key.type.kind === "scalar" ? key.type.scalar : null;
+  const ty =
+    key.type.kind === "scalar"
+      ? key.type.scalar
+      : typed && key.type.kind === "host" && key.type.entry?.isInt
+        ? typeScalar(key.type)
+        : null;
   const decimal = ty !== null && isDecimal(ty);
   const binary =
     key.type.kind === "host" &&
@@ -450,6 +500,7 @@ function* join(
     residual = postJoinFilter(plan);
   const columns: (number | undefined)[] = [];
   if (framed) {
+    if (typed) return null;
     // The canonical bucket proves exactly this one equality.
     if (
       residual ||
@@ -472,10 +523,10 @@ function* join(
     columns[driver] = key.left - plan.rels[driver]!.offset;
     columns[inner] = key.right - plan.rels[inner]!.offset;
   } else if (ty === null || !isInteger(ty)) return null;
-  const a = yield* read(plan, 0, env, store, b, 0, columns[0]);
+  const a = yield* read(plan, 0, env, store, b, 0, columns[0], typed);
   if (!a) return null;
   b.first = m.accrued;
-  const z = yield* read(plan, 1, env, store, b, a.bytes, columns[1]);
+  const z = yield* read(plan, 1, env, store, b, a.bytes, columns[1], typed);
   if (!z) return null;
   b.second = m.accrued - b.first;
   const probe = driver ? z : a,
@@ -487,8 +538,8 @@ function* join(
   if ((onExpr && !on) || (residual && !filter)) return null;
   const row = width(w),
     buildRow = width(build.cols.length),
-    running = row * probe.n + probe.payload;
-  if (!b.phase(a.bytes, z.bytes, running)) return null;
+    running = b.work ? row * probe.n + probe.payload : a.bytes + z.bytes;
+  if (b.work && !b.phase(a.bytes, z.bytes, running)) return null;
   const table = new Map<bigint, number[]>(),
     buildKey = key.right - plan.rels[inner]!.offset;
   let bytes = 0;
@@ -516,8 +567,10 @@ function* join(
     if (shouldCooperate()) yield COOPERATE;
     const k = encoded(build, i, build.get(buildKey, i), COSTS.hashBuild);
     if (!k) continue;
-    bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + (framed ? build.extra(i) : 0) + k.length;
-    if (!b.phase(running, build.bytes, bytes)) return null;
+    bytes += b.work
+      ? MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + (framed ? build.extra(i) : 0) + k.length
+      : MEMORY_ENTRY + MEMORY_VALUE;
+    if (!b.phase(running, b.work ? build.bytes : 0, bytes)) return null;
     const h = hashJoinFnv1a(k),
       list = table.get(h);
     if (list) list.push(i);
@@ -553,7 +606,7 @@ function* join(
         m.guard();
         const work = framed ? Math.min(k.length, build.keys[j]!.frame.length) : k.length;
         m.charge(COSTS.hashProbe * hashJoinWork(work));
-        if (equal(j, k, x)) candidates += framed ? buildRow + build.extra(j) : buildRow;
+        if (b.work && equal(j, k, x)) candidates += framed ? buildRow + build.extra(j) : buildRow;
       }
       if (!b.phase(running, bytes, candidates, joined)) return null;
       for (const j of bucket) {
@@ -601,26 +654,8 @@ function* join(
   b.filtered = m.accrued;
   b.filteredRows = n;
   const filtered = framed ? joined : row * n;
-  if (!b.phase(joined, filtered)) return null;
-  if (plan.isAgg) return yield* foldMatches(plan, b, accs, filtered, n, get);
-  chargeOrderInput(m, plan, n);
-  const out = filtered + n * plan.order.length * MEMORY_VALUE;
-  if (plan.order.length && !b.phase(out, out)) return null;
-  const end = Math.min(n, Number(plan.limit ?? BigInt(n)) + Number(plan.offset ?? 0n));
-  const positions =
-    plan.order.length && end
-      ? yield* orderedPositions(n, end, (i, j) => {
-          for (const k of plan.order) {
-            const d = compareInteger(get(i, k.idx), get(j, k.idx), k);
-            if (d) return d;
-          }
-          return i - j;
-        })
-      : null;
-  return b.emit(out, plan, n, (i) => {
-    const p = positions ? positions[i]! : i;
-    return fill([], left[p]!, right[p]!);
-  });
+  if (b.work && !b.phase(joined, filtered)) return null;
+  return { n, filtered, get, fill, left, right };
 }
 
 // Consume positions without constructing joined rows. Keep the hot fold

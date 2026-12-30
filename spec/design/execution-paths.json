@@ -5,7 +5,7 @@
   "project/typed", "project/column", "project/row",
   "aggregate/packed", "aggregate/typed", "aggregate/column", "aggregate/row",
   "group/packed", "group/typed", "group/column", "group/row",
-  "join/hash", "join/index", "join/nested", "join/aggregate",
+  "join/hash", "join/index", "join/nested", "join/aggregate", "join/typed",
   "sort/top-k", "sort/full", "decode/integer",
-  "fallback/filter", "fallback/project", "fallback/aggregate", "fallback/group", "fallback/scan"
+  "fallback/filter", "fallback/project", "fallback/aggregate", "fallback/group", "fallback/scan", "fallback/join"
 ]

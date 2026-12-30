@@ -83,6 +83,7 @@ ORDER BY i.id LIMIT 1`);
       }
       const { plan, planChoices, paths, complete } = rows.stats;
       if (complete) {
+        // For joins, compare strategy probes with matches delivered by join/typed.
         for (const p of paths)
           console.log(p.path, p.calls, p.rows, p.materializedRows, p.decodedBytes);
         for (const op of plan)

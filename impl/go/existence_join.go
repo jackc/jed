@@ -178,6 +178,10 @@ func (j *existenceJoin) probe(body *selectPlan, row storedRow, env *evalEnv, m *
 	if j.index != nil {
 		return j.probeIndex(body, row, env, m)
 	}
+	return j.probeHash(body, row, j.outer, env, m)
+}
+
+func (j *existenceJoin) probeHash(body *selectPlan, row storedRow, slots []int, env *evalEnv, m *costMeter) (Value, error) {
 	if j.keys == nil {
 		j.keys = newStateMapCharged(env.exec, m.stateCharge())
 		j.scratch = make([]Value, len(j.inner))
@@ -185,7 +189,7 @@ func (j *existenceJoin) probe(body *selectPlan, row storedRow, env *evalEnv, m *
 			return Value{}, err
 		}
 	}
-	present, err := j.key(row, j.outer, costs.HashProbe, m)
+	present, err := j.key(row, slots, costs.HashProbe, m)
 	if err != nil || !present {
 		return BoolValue(false), err
 	}

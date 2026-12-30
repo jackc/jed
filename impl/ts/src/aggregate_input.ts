@@ -91,6 +91,7 @@ export function bindAggregateInput(
   mask: boolean[],
   env: EvalEnv,
   selected?: (i: number, block: ProjectedColumns["columns"], rows: Uint8Array, n: number) => void,
+  selectedInput = false,
 ) {
   const leaf = producers[0] ?? plan;
   const ci = leaf.rels[0]!.cte;
@@ -183,7 +184,7 @@ export function bindAggregateInput(
   for (const [i, p] of [...producers, plan].entries()) {
     if (p !== plan && (p.limit !== null || p.offset || p.deferredBoundInits)) return null;
     const cost = new Float64Array(INTEGER_BATCH + 1);
-    const condition = i || data ? postJoinFilter(p) : p.filter;
+    const condition = !i && selectedInput ? null : i || data ? postJoinFilter(p) : p.filter;
     const filter = condition && predicate(condition, frame, env, cost);
     if (condition && !filter) return null;
     const forward: (() => void)[] = [];
@@ -196,7 +197,7 @@ export function bindAggregateInput(
     let emitCost = p === plan ? 0n : COSTS.rowProduced;
     const exprs = p === plan ? plan.groupExprs : p.projections;
     for (const [id, expr] of exprs.entries()) {
-      const c = p === plan ? plan.rels[0]!.colCount + id : id;
+      const c = p === plan ? frame.types.length + id : id;
       if (expr.kind === "column") {
         const src = expr.index;
         output[c] = frame.types[src]!;

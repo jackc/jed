@@ -616,6 +616,26 @@ pub(crate) struct IndexBound {
     pub(crate) suffix: Vec<KeySlot>,
 }
 
+impl IndexEqCol {
+    /// The same single integer prefix as build_index_bound. The caller
+    /// has already bound a single sibling or outer slot, so the prefix
+    /// needs no SQL tuple.
+    pub(super) fn integer_prefix(&self, value: i64) -> Option<KeyBound> {
+        if !self.col_type.in_range(value) {
+            return None;
+        }
+        let mut prefix = Vec::with_capacity(1 + self.col_type.width_bytes());
+        self.order
+            .push_present(&mut prefix, &encode_int(self.col_type, value));
+        Some(KeyBound {
+            hi: prefix_successor(&prefix),
+            hi_inc: false,
+            lo: Some(prefix),
+            lo_inc: true,
+        })
+    }
+}
+
 impl IndexBound {
     /// Locate a fixed-width storage key without traversing variable slots.
     pub(super) fn gather_key<'a>(&self, entry: &'a [u8], prefix: usize, width: usize) -> &'a [u8] {

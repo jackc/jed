@@ -451,10 +451,10 @@ impl ExistenceJoin {
     // DISTINCT uses the exact SQL values, so it needs neither a framed
     // copy of a key nor a recheck on a hit. Charge the ordinary hash key
     // widths, including every component after a NULL (cost.md §3).
-    fn access(
+    fn access<'a>(
         &self,
         set: &mut StateMap,
-        row: &[Value],
+        read: impl Fn(usize) -> &'a Value,
         build: bool,
         m: &mut Meter,
     ) -> Result<bool> {
@@ -467,7 +467,7 @@ impl ExistenceJoin {
         };
         for (slot, k) in key.iter_mut().zip(&self.keys) {
             m.checkpoint()?;
-            let value = &row[if build { k.inner } else { k.outer }];
+            let value = read(if build { k.inner } else { k.outer });
             present &= !matches!(value, Value::Null);
             m.charge(unit * hash_join_component_work(&k.ty, value)?);
             *slot = value;
@@ -494,6 +494,22 @@ impl ExistenceJoin {
         let bound = KeyBound::unbounded();
         let (pages, slabs) = store.overlap_scan_units(&bound, mask)?;
         m.charge_fetch_block(pages, slabs, 0);
+        if self.residual.is_none()
+            && let [key] = self.keys.as_slice()
+        {
+            let mut rows = 0;
+            let (_, _, scanned) = store.fold_scan_masked(&bound, &mut |leaf, slot| {
+                m.checkpoint()?;
+                m.charge(COSTS.storage_row_read);
+                rows += 1;
+                let value = leaf.col_at_resolved(slot, key.inner)?;
+                self.access(&mut set, |_| &value, true, m)?;
+                Ok(())
+            });
+            env.exec.observe_path("scan/column", rows, 0, -1);
+            scanned?;
+            return Ok(set);
+        }
         let local = EvalEnv {
             host_batch: None,
             outer: &[],
@@ -514,11 +530,90 @@ impl ExistenceJoin {
             {
                 return Ok(());
             }
-            self.access(&mut set, &row, true, m)?;
+            self.access(&mut set, |i| &row[i], true, m)?;
             Ok(())
         });
         scanned?;
         Ok(set)
+    }
+
+    /// Bind a single stored integer key. Residual and chained probes
+    /// still need their full inner evaluator and first-match schedule.
+    pub(super) fn integer_source(&self, inner: &SelectPlan) -> Option<usize> {
+        let [key] = self.keys.as_slice() else {
+            return None;
+        };
+        let [rel] = inner.rels.as_slice() else {
+            return None;
+        };
+        if self.residual.is_some()
+            || inner.pushed_filter(0).is_some()
+            || inner.phys.rel_inl_bounds[0].is_some()
+            || rel.lateral
+            || rel.srf.is_some()
+            || rel.derived.is_some()
+            || rel.cte.is_some()
+            || matches!(self.method, Method::Index { only: false })
+        {
+            return None;
+        }
+        match &key.ty {
+            Type::Scalar(t) if t.is_integer() => {}
+            Type::Host(h)
+                if !self.is_indexed()
+                    && h.layout.is_int()
+                    && !h.layout.custom_key()
+                    && h.entry.is_some() => {}
+            _ => return None,
+        }
+        if self.is_indexed() {
+            let Some(ScanBound::Index(b)) = &inner.phys.rel_bounds[0] else {
+                return None;
+            };
+            let [eq] = b.eq_cols.as_slice() else {
+                return None;
+            };
+            if b.range.is_some()
+                || b.endpoint.is_some()
+                || !eq.col_type.is_integer()
+                || eq.host.is_some()
+                || eq.coll.is_some()
+                || !matches!(eq.srcs.as_slice(), [BoundSrc::Outer {level: 1, index}] if *index == key.outer)
+            {
+                return None;
+            }
+        }
+        Some(key.outer)
+    }
+
+    pub(super) fn probe_integer(
+        &self,
+        inner: &SelectPlan,
+        x: Option<i64>,
+        env: &EvalEnv,
+        m: &mut Meter,
+    ) -> Result<bool> {
+        match &self.method {
+            Method::Hash { distinct, .. } => {
+                let value = x.map_or(Value::Null, |v| match &self.keys[0].ty {
+                    Type::Host(h) => {
+                        crate::host_type::host_int_value_of(h.entry.as_ref().unwrap(), v)
+                    }
+                    _ => Value::Int(v),
+                });
+                self.probe_set(inner, distinct, |_| &value, env, m)
+            }
+            Method::Index { .. } => {
+                let Some(ScanBound::Index(index)) = &inner.phys.rel_bounds[0] else {
+                    unreachable!()
+                };
+                let Some(bound) = x.and_then(|v| index.eq_cols[0].integer_prefix(v)) else {
+                    return Ok(false);
+                };
+                let prefix = 1 + index.eq_cols[0].col_type.width_bytes();
+                self.first_match(inner, (bound, prefix), true, env, m)
+            }
+        }
     }
 
     pub(super) fn probe(
@@ -547,31 +642,45 @@ impl ExistenceJoin {
             row
         };
         match &self.method {
-            Method::Index { only } => self.first_match(inner, row, *only, env, m),
-            Method::Hash { distinct, .. } => {
-                let mut distinct = distinct.borrow_mut();
-                let set = match distinct.as_mut() {
-                    Some(set) => set,
-                    None => distinct.insert(self.build_set(inner, env, m)?),
+            Method::Index { only } => {
+                let Some(ScanBound::Index(index)) = &inner.phys.rel_bounds[0] else {
+                    unreachable!("indexed existence requires a secondary bound")
                 };
-                self.access(set, row, false, m)
+                let Some(range) = build_index_bound(index, env.params, &[row], &[]) else {
+                    return Ok(false);
+                };
+                self.first_match(inner, range, *only, env, m)
             }
+            Method::Hash { distinct, .. } => self.probe_set(inner, distinct, |i| &row[i], env, m),
         }
+    }
+
+    fn probe_set<'a>(
+        &self,
+        inner: &SelectPlan,
+        distinct: &RefCell<Option<StateMap>>,
+        read: impl Fn(usize) -> &'a Value,
+        env: &EvalEnv,
+        m: &mut Meter,
+    ) -> Result<bool> {
+        let mut distinct = distinct.borrow_mut();
+        let set = match distinct.as_mut() {
+            Some(set) => set,
+            None => distinct.insert(self.build_set(inner, env, m)?),
+        };
+        self.access(set, read, false, m)
     }
 
     fn first_match(
         &self,
         inner: &SelectPlan,
-        outer: &[Value],
+        (bound, prefix): (KeyBound, usize),
         only: bool,
         env: &EvalEnv,
         m: &mut Meter,
     ) -> Result<bool> {
         let Some(ScanBound::Index(index)) = &inner.phys.rel_bounds[0] else {
             unreachable!("indexed existence requires a secondary bound")
-        };
-        let Some((bound, prefix)) = build_index_bound(index, env.params, &[outer], &[]) else {
-            return Ok(false);
         };
         let rel = &inner.rels[0];
         let snapshot = env.exec.relation_snap(rel.db.as_deref(), &rel.table_name);

@@ -113,6 +113,7 @@ ORDER BY i.id LIMIT 1";
     }
     let stats = rows.stats();
     if stats.complete {
+        // For joins, compare strategy probes with matches delivered by join/typed.
         for p in stats.paths {
             println!(
                 "{} {} {:?} {:?} {:?}",

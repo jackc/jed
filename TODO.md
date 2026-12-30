@@ -659,6 +659,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     transitions independently. The [700-case matrix](spec/design/benchmarks.md#expression-and-source-combinations) passes
     on all three cores with both cost ceilings enabled, including full
     input counts and zero row reconstruction on the new paths.
+  - [x] Feed [join positions](spec/design/layout-classes.md#common-aggregate-consumer)
+    into the same projections, materialized readers and aggregate consumers.
+    The [460-case join matrix](spec/design/benchmarks.md#join-output-and-aggregate-inputs)
+    passes on all three cores under both cost ceilings. Scans and joins
+    reconstruct zero rows on the measured paths.
   - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

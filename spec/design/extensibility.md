@@ -592,8 +592,13 @@ allocation choice, invisible to rows, cost, and errors.
 - **aggregate operands in the [common aggregate consumer](layout-classes.md#common-aggregate-consumer)**
   and computed grouping keys in a direct base-table fold
   ([memory.md §5.4](memory.md)). Prefetch eligible calls
-  within a bounded window of the current leaf or projected input,
+  within a bounded window of the current leaf, projected input or
+  [join output](layout-classes.md#common-aggregate-consumer),
   at most 256 rows and subject to the same remaining-budget cap.
+  A repeated join match contributes a separate argument position.
+  A missing side of an outer join supplies NULL. For existence joins
+  use only selected outer positions. Preserve the same selection and
+  NULL semantics through aliases and owned blocks.
   When a packed predicate can determine membership in advance, use
   the same selection for the scan and the callback arguments. Leading
   rejections can occupy input positions in that window. Only surviving

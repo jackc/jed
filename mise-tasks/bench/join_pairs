@@ -1,0 +1,53 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Check typed join output through projections and aggregation under both cost limits"
+#MISE depends=["bench:workloads:build"]
+#USAGE flag "--time-ms <ms>" help="Target per query and core (default 100)"
+#USAGE flag "--resume <dir>" help="Resume a saved join comparison"
+
+require_relative "../../scripts/lib/bench_paths"
+require_relative "../../scripts/lib/bench_join_inputs"
+require "tmpdir"
+
+tests = BenchJoinInputs.cases
+cases = tests.values.map(&:query)
+resume = ENV["usage_resume"]
+abort "resume restores the time target" if resume && ENV["usage_time_ms"]
+dir = resume || "bench/results/join-pairs-#{Tasks.stamp}"
+ms = resume ? BenchRun.saved(dir, "cost").fetch("time_ms") : BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
+ENV["JED_BENCH_KEY_EXTENSIONS"] = "1"
+BenchRun.lock do
+  Dir.mktmpdir("join-pairs-", "bench/data") do |source|
+    FileUtils.cp("bench/corpus/datasets.toml", source)
+    BenchRun.write("#{source}/benchmarks.toml", TomlRB.dump({"schema_version" => 1, "bench" => cases}))
+    BenchCost.collect(dir, source, "bench/data", ms, [], resume, paths: true)
+  end
+  profiles = nil
+  paths = BenchCost::DRIVERS.to_h do |driver|
+    file = "#{dir}/profiles/#{driver.key}.jsonl"
+    nodes = File.foreach(file).to_h { |line| JSON.parse(line).take(2) }
+    profiles ||= nodes
+    abort "join profile mismatch on #{driver.lang}" unless nodes == profiles
+    [driver.lang, BenchPaths.verify(file, "plan_paths", profiles)]
+  end
+
+  report = [%w[case core us estimate cost probes matches paths allocs_per_op bytes_per_op]]
+  failures = []
+  BenchResults.load_dir(dir).each do |row|
+    name, core = row.fetch_values("bench", "lang")
+    test = tests.fetch(name)
+    abort "#{name} wrong answer on #{core}" unless row.fetch("checksum") == test.checksum
+    _, cost, events = paths.fetch(core).fetch(name).first
+    nodes = profiles.fetch(name)
+    why = BenchJoinInputs.failure(test, profiles, nodes, events)
+    failures << "#{name} #{core} #{why}" if why
+    report << [name, core, format("%.2f", row.fetch("ns_per_op") / 1000.0), nodes.first[2],
+               cost, test.probes, test.matches, events.map(&:first).join(" "),
+               row["allocs_per_op"]&.round(2), row["bytes_per_op"]&.round]
+  end
+  lines = report.map { |row| row.join("\t") }
+  BenchRun.write("#{dir}/report.tsv", lines.join("\n") + "\n")
+  abort "incomplete join results" unless lines.size == 1 + tests.size * BenchCost::DRIVERS.size
+  abort "#{failures.size} join checks failed\n#{failures.join("\n")}" unless failures.empty?
+  puts lines
+end

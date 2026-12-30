@@ -103,9 +103,12 @@ impl MixedWindow {
         for e in &expressions {
             space = space.checked_sub(e.slots())?;
         }
+        // Joined inputs use logical ordinals across all relations.
+        let joined = (plan.rel_masks.len() > 1).then(|| plan.rel_masks.concat());
         for (si, spec) in plan.agg_specs.iter().enumerate() {
             let filter = if let Some(f) = &spec.filter {
-                let test = LaneFilter::compile(f, types, &plan.rel_masks[0], env);
+                let mask = joined.as_deref().unwrap_or(&plan.rel_masks[0]);
+                let test = LaneFilter::compile(f, types, mask, env);
                 Some(Filter {
                     test: if projected && let Some(d) = span_filter::DecimalTest::bind(f, types) {
                         Mask::Decimal(d, Box::new([0; ROWS]))

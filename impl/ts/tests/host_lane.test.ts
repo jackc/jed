@@ -173,6 +173,98 @@ test("computed lane inputs", () => {
   }
 });
 
+test("joined lane inputs preserve duplicates, independent filters and strict NULLs", () => {
+  const calls: number[] = [];
+  const inputs: bigint[] = [];
+  const b = Environment.builder();
+  const twice = twiceLane(calls, null);
+  b.registerFunction({
+    ...twice,
+    laneKernel: (ctx, args, out, n) => {
+      inputs.push(...(args[0] as BigInt64Array));
+      twice.laneKernel!(ctx, args, out, n);
+    },
+  });
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 1_000_000n, lifetimeMaxCost: 2_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64)");
+    s.execute("CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64)");
+    s.execute(
+      "INSERT INTO s SELECT g,g%4,CASE WHEN g%11<>0 THEN (g-256)::i64 END FROM generate_series(1,512) g",
+    );
+    s.execute("INSERT INTO d VALUES(1,1,5),(2,1,9),(3,1,NULL),(4,2,13),(5,3,17)");
+    const want: bigint[] = [];
+    for (let g = 257; g <= 512; g++) {
+      if (g % 11 === 0) continue;
+      const values = [[], [5, 9], [13], [17]][g % 4]!;
+      for (const w of values) want.push(BigInt(g - 256 + w));
+    }
+    const from = "s LEFT JOIN d ON s.k=d.k AND d.id<>s.id";
+    const body = "SELECT d.w AS z,s.k AS y,s.v AS x FROM " + from;
+    const fold = (v: string, w: string, k: string, source: string) =>
+      `SELECT ${k}%2,sum(host_twice(${v}+${w})) FILTER (WHERE ${v}>0),count(${w}) FILTER (WHERE ${k}<2),count(*) FROM ${source} GROUP BY ${k}%2`;
+    for (const sql of [
+      fold("s.v", "d.w", "s.k", from),
+      fold("x", "z", "y", `(${body}) p`),
+      ...["NOT MATERIALIZED", "MATERIALIZED"].map(
+        (mode) => `WITH p AS ${mode} (${body}) ${fold("x", "z", "y", "p")}`,
+      ),
+    ]) {
+      inputs.length = calls.length = 0;
+      const rows = s.query(sql, []);
+      assert.equal([...rows].length, 2, sql);
+      rows.close();
+      const path = rows.stats.paths.find((p) => p.path === "join/typed");
+      assert.equal(path?.materializedRows, 0n, sql);
+      assert.ok(largest(calls) > 1, sql);
+      assert.deepEqual(inputs, want, sql);
+    }
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
+test("joined lanes keep exact computed integers and hand off wide input before callbacks", () => {
+  const calls: number[] = [];
+  const b = Environment.builder();
+  b.registerFunction(twiceLane(calls, null));
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 1_000_000n, lifetimeMaxCost: 2_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE s(id i32 PRIMARY KEY,k i32,v i64)");
+    s.execute("CREATE TABLE d(k i32,w i64)");
+    s.execute("INSERT INTO s SELECT g,1,1 FROM generate_series(1,512) g");
+    s.execute("INSERT INTO d VALUES (1,2)");
+    let expected = 512n * 3n;
+    for (const n of [9007199254740991n, 9007199254740993n]) {
+      const compact = n <= BigInt(Number.MAX_SAFE_INTEGER);
+      s.execute(`INSERT INTO s VALUES (${compact ? 513 : 514},1,${n})`);
+      expected += n + 2n;
+      calls.length = 0;
+      const rows = s.query("SELECT sum(host_twice(s.v+d.w)) FROM s JOIN d ON s.k=d.k", []);
+      assert.deepEqual(
+        [...rows].map((r) => r.map(show)),
+        [[String(2n * expected)]],
+      );
+      rows.close();
+      assert.equal(
+        rows.stats.paths.some((p) => p.path === "join/typed"),
+        compact,
+      );
+      assert.equal(
+        calls.reduce((a, b) => a + b, 0),
+        compact ? 513 : 514,
+      );
+      if (compact) assert.ok(largest(calls) > 1);
+    }
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
 // host_twice at the in-hand sites (the buffered projection, aggregate operands, the WHERE over rows
 // in hand, the mutation sites) and the pulled ones (the streaming key scan's projection and WHERE,
 // the streaming sort), each with a follow-up reading the table.

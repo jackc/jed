@@ -84,7 +84,7 @@ export function bindProjectedFold(
   for (const c of plan.groupKeys) {
     if (payloads?.[c]) continue;
     if (!integerColumn(types[c])) return null;
-    if (streamed || (immediate && c >= plan.rels[0]!.colCount)) {
+    if (streamed || (immediate && c >= immediate.length - plan.groupExprs.length)) {
       const t = types[c]!;
       if (t.kind !== "scalar" || !Number.isSafeInteger(Number(minOf(t.scalar)))) return null;
     }

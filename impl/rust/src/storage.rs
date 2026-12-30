@@ -229,11 +229,17 @@ impl IndexSlots<'_> {
         self.descend(key, "an index entry references a stored row")
     }
 
-    fn descend(&mut self, key: &[u8], missing: &'static str) -> Result<(&Node, usize)> {
+    /// A primary key join can miss. Keep its leaf pinned like an index
+    /// lookup, but preserve a miss as an empty candidate list.
+    pub(crate) fn lookup(&mut self, key: &[u8]) -> Result<Option<(&Node, usize)>> {
         let src = self.src.as_ref().map(|s| s as &dyn LeafSource);
         let (slot, _) = self.rows.point_slot(key, src)?;
-        let (leaf, i) = slot.ok_or_else(|| crate::error::EngineError::data_corrupted(missing))?;
-        Ok((self.leaf.insert(leaf), i))
+        Ok(slot.map(|(leaf, i)| (&**self.leaf.insert(leaf), i)))
+    }
+
+    fn descend(&mut self, key: &[u8], missing: &'static str) -> Result<(&Node, usize)> {
+        self.lookup(key)?
+            .ok_or_else(|| crate::error::EngineError::data_corrupted(missing))
     }
 }
 

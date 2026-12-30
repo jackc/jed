@@ -546,6 +546,34 @@ aggregate input separately from visits, filter survivors and output
 groups. Keep effective statement and session ceilings, cancellation,
 profiling and memory limits on the same execution path.
 
+**Join output.** Treat the positions selected by a join as another
+source of the same column views. An ordinary match supplies positions
+on both sides. Preserve duplicates and the physical probe and candidate
+order. For a left join, evaluate the residual ON condition before
+deciding whether a probe matched. Supply one missing right position if
+no candidate qualified, including when the left key was NULL. All its
+right slots read as NULL. A semi or anti join supplies only the selected
+outer positions, once each, with the ordinary first-match behavior.
+
+Bind by logical slot even if the physical sides are reversed. Resolve
+aliases in the immediate projection before tracing slots to either
+input. The same matches can feed a direct consumer, projected columns,
+or the writer for an owned CTE. Use the existing expression, grouping
+and transition operations, including checked arithmetic, selection
+before strict callbacks and independent aggregate filters. The producer
+must not need to know which aggregate list will consume its output.
+Decide integer eligibility by layout, equality and key capabilities,
+including for registered types.
+
+Keep the selected physical join, candidate checks, logical accounting,
+memory reservations and spill handover. Bound temporary columns by
+the window. Admit any retained positions or owned columns under the
+[join's memory rules](memory.md#resident-hash-aggregation-and-indexed-join-chains).
+Decline or hand over before any work that cannot safely be resumed,
+including host effects. Preserve existing dedicated reductions and
+early exit. Exercise these boundaries in the
+[join matrix](benchmarks.md#join-output-and-aggregate-inputs).
+
 **Independent aggregate inputs.** Resolve each surviving row's group once,
 including when no aggregate accepts it. A whole-table fold uses its
 single accumulator set even on empty input. Within that window each

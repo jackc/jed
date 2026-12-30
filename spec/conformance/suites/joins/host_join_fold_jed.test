@@ -1,0 +1,99 @@
+# Joined positions supplied to the layouts extension's strict lane.
+# Neither the registered key class nor lane_scale has a PostgreSQL counterpart.
+# requires: host.types, host.class_lanes, host.lane_kernels, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.qualified_column, query.table_alias, query.derived_table, query.cte, query.join_inner, query.join_left, query.hash_join, query.where_eq, query.comparison_order, query.logical_connectives, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.aggregates, query.aggregate_filter, query.group_by, query.group_by_expr, expr.arithmetic, types.i16, types.i32, types.i64, cast.string_literal, null.three_valued, error.overflow_trap, resource.cost_limit, resource.cost_metering, resource.query_memory
+# load-extension: layouts
+
+statement ok
+CREATE TABLE probes(id i32 PRIMARY KEY,k ord16,v i64)
+
+statement ok
+INSERT INTO probes VALUES (1,'#1',7),(2,'#1',NULL),(3,'#2',4000000000000000000),
+ (4,'#3',9223372036854775807),(5,NULL,20),(6,'#4',10),(7,'#5',100)
+
+statement ok
+CREATE TABLE targets(id i32 PRIMARY KEY,k ord16,w i64)
+
+statement ok
+INSERT INTO targets VALUES (1,'#1',2),(8,'#1',-6),(9,'#1',NULL),
+ (10,'#2',0),(11,'#3',1),(6,'#4',12),(12,NULL,5)
+
+# Probe 6 rejects its only candidate on ON and still contributes
+# once. Neither the overflow in the callback nor that in its argument
+# may be evaluated for the filtered-out rows.
+# max_cost: 5000
+# max_query_memory_bytes: 65536
+query ITIII rowsort
+SELECT s.id%2,sum(lane_scale(s.v+d.w,3)) FILTER (WHERE s.id<3),count(d.w),count(s.v),count(*)
+FROM probes s LEFT JOIN targets d ON d.k=s.k AND s.id<>d.id GROUP BY s.id%2
+----
+0
+NULL
+3
+2
+5
+1
+3
+2
+5
+5
+
+# Swap the sides and the projected slots. Duplicate aliases share
+# values, while the filters still see different selections.
+# max_cost: 5000
+query TIII nosort
+SELECT sum(lane_scale(x+y,3)) FILTER (WHERE i<3),count(z) FILTER (WHERE i<3),count(x),count(*)
+FROM (SELECT d.w AS y,s.id AS i,d.w AS z,s.v AS x FROM targets d JOIN probes s ON s.k=d.k AND d.id<>s.id) a
+----
+3
+3
+4
+7
+
+# The outer NULL-extended rows must survive ownership transfer and spill.
+# work_mem: 1
+# max_cost: 5000
+query TIII nosort
+WITH p AS MATERIALIZED (SELECT d.w AS y,s.id AS i,s.v AS x
+ FROM probes s LEFT JOIN targets d ON d.k=s.k AND s.id<>d.id)
+SELECT sum(lane_scale(x+y,3)) FILTER (WHERE i<3),count(y),count(x),count(*) FROM p
+----
+3
+5
+7
+10
+
+# Repeated keys cause no duplicate calls for EXISTS. The NULL key
+# survives NOT EXISTS even though the target also has a NULL key.
+# max_cost: 5000
+query TI nosort
+SELECT sum(lane_scale(s.v+1,3)) FILTER (WHERE s.id<3),count(*) FROM probes s
+WHERE EXISTS (SELECT 1 FROM targets d WHERE s.k=d.k)
+----
+24
+5
+
+# max_cost: 5000
+query TI nosort
+WITH p AS MATERIALIZED (SELECT s.v AS x FROM probes s
+ WHERE NOT EXISTS (SELECT 1 FROM targets d WHERE s.k=d.k))
+SELECT sum(lane_scale(x+1,3)),count(*) FROM p
+----
+366
+2
+
+# A qualifying callback error and a qualifying checked-argument
+# error must each propagate without substituting the other.
+# max_cost: 5000
+statement error 22003 lane_scale out of range
+SELECT sum(lane_scale(s.v+d.w,3)) FILTER (WHERE s.id=3)
+FROM probes s JOIN targets d ON d.k=s.k
+
+# max_cost: 5000
+statement error 22003
+WITH p AS MATERIALIZED (SELECT s.id AS i,s.v,d.w FROM probes s LEFT JOIN targets d ON d.k=s.k)
+SELECT sum(lane_scale(v+w,3)) FILTER (WHERE i=4) FROM p
+
+# max_cost: 10
+statement error 54P01
+SELECT sum(lane_scale(s.v+d.w,3)) FILTER (WHERE s.id<3),count(*)
+FROM probes s LEFT JOIN targets d ON d.k=s.k

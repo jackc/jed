@@ -65,6 +65,7 @@ import {
 } from "./integer_groups.ts";
 import { bindColumnWindow, ProjectedColumns, type FloatView } from "./integer_window.ts";
 import { bindAggregateInput } from "./aggregate_input.ts";
+import type { JoinedColumns } from "./joined_input.ts";
 import { bindProjectedFold } from "./projected_fold.ts";
 import { fusedSpecEligible } from "./session.ts";
 import { ByteGroupSlot, GroupIndex } from "./typed_group_keys.ts";
@@ -84,6 +85,7 @@ export type IndexInput = {
 };
 export type ChainSource =
   | { store: TableStore; bound?: KeyBound; range?: IndexInput }
+  | { joined: JoinedColumns }
   | { data: Owned };
 type Slots = (Float64Array | undefined)[];
 type DecimalSlots = (DecimalSlot | undefined)[];
@@ -999,7 +1001,8 @@ export function* typedChainSteps(
   const direct = base && !views ? aggregateFields(plan, base.store, []) : null;
   if (base && !direct && !views) return null;
   const eager = base && !base.store.isFileBacked() && meter.queryMemoryActive();
-  const mask = leaf.relMasks[0]!;
+  const joined = "joined" in source ? source.joined : undefined;
+  const mask = joined?.mask ?? leaf.relMasks[0]!;
   const demand = producers.length ? projectionDemand(plan, producers) : undefined;
   if (demand && "store" in source) {
     const types = source.store.columnTypes();
@@ -1031,8 +1034,8 @@ export function* typedChainSteps(
   let text = sourceText;
   const data = "data" in source ? source.data : null;
   const range = "store" in source ? source.range : undefined;
-  const blocking = !!(data || range);
-  const scanUnit = data ? 0n : (range?.unit ?? COSTS.storageRowRead);
+  const blocking = !!(data || range || joined);
+  const scanUnit = data || joined ? 0n : (range?.unit ?? COSTS.storageRowRead);
   let visits = 0;
   const payloads = data?.payloads && bindOwnedPayloads(data.payloads, plan, producers, views);
   if (data?.payloads && !payloads) return null;
@@ -1098,12 +1101,13 @@ export function* typedChainSteps(
     ? bindAggregateInput(
         plan,
         producers,
-        "store" in source ? source.store.columnTypes() : undefined,
+        "store" in source ? source.store.columnTypes() : joined?.types,
         data,
         blocking,
         demand?.source ?? mask,
         env,
         payloads?.selected,
+        !!joined && plan === joined.plan,
       )
     : null;
   if (views && !view) return null;
@@ -1127,7 +1131,7 @@ export function* typedChainSteps(
       candidate,
       env,
       meter,
-      !data,
+      !data && !joined,
       work ? replace : undefined,
       payloads?.columns,
       view?.types,
@@ -1211,7 +1215,7 @@ export function* typedChainSteps(
   for (const [i, key] of groups.columns().entries()) {
     if (key.kind !== "integer") continue;
     const c = plan.groupKeys[i]!;
-    const column = base?.store.columnTypes()[c];
+    const column = joined?.types[c] ?? base?.store.columnTypes()[c];
     if (column?.kind === "scalar") key.host = column.host;
     else if (!producer && data?.hosts?.[c]) key.host = data.hosts[c];
     else {
@@ -1309,7 +1313,7 @@ export function* typedChainSteps(
   let original = data ? data.rowBytes * data.length + payloadBytesOf(data.payloads, mask) : 0;
   // The logical input row still owns all its slots, even if several
   // aggregates use the same projected operand or omit a source column.
-  const width = MEMORY_ROW + plan.rels[0]!.colCount * MEMORY_VALUE;
+  const width = MEMORY_ROW + (joined?.types.length ?? plan.rels[0]!.colCount) * MEMORY_VALUE;
   const output = MEMORY_ROW + (plan.groupKeys.length + plan.aggSpecs.length) * MEMORY_VALUE;
   let held = 0;
   function admit(bytes: number) {
@@ -1563,8 +1567,9 @@ export function* typedChainSteps(
         // A streamed producer has only pulled through this position.
         // A sealed reference owes its entire input and all reached
         // group entries. The caller finishes the remaining input below.
-        let units = ordered.settle(j) + inputCost(data ? counts : window!.prefix(j));
-        if (data && keys.length) units += BigInt(groups.size) * COSTS.stateEntry;
+        let units = ordered.settle(j) + inputCost(data || joined ? counts : window!.prefix(j));
+        if ((data || joined) && keys.length) units += BigInt(groups.size) * COSTS.stateEntry;
+        if (joined) units += BigInt(joined.length - visits) * view!.stages[0]!.emitCost;
         if (hashUnits) units += BigInt(hashUnits) * COSTS.hashKey;
         meter.charge(units);
       }
@@ -1837,7 +1842,21 @@ export function* typedChainSteps(
     }
     return true;
   }
-  if (range && view && "store" in source) {
+  if (joined && view && ordered) {
+    if (!(yield* joined.open())) return null;
+    joined.release();
+    original = joined.length * width;
+    if (!admit(original) || !canDispatch(joined.length)) return null;
+    if (!keys.length && create() < 0) return null;
+    if (!joined.length) meter.paths?.record(keys.length ? "group/typed" : "aggregate/typed", 0, 0);
+    while (visits < joined.length) {
+      const count = Math.min(INTEGER_BATCH, joined.length - visits);
+      if (shouldCooperate(count)) yield COOPERATE;
+      joined.gather(view.source.columns, visits, count);
+      visits += count;
+      if (!batch(null, 0, count)) return null;
+    }
+  } else if (range && view && "store" in source) {
     meter.charge(range.pageCost);
     meter.guard();
     if (costs) costs.scan = range.pageCost;

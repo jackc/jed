@@ -85,6 +85,58 @@ func TestAggregateConsumer(t *testing.T) {
 	}
 }
 
+// Exercise nullable matches and sibling FILTERs. SQL cannot tell whether
+// the callback received one compacted batch or a separate call per hit.
+func TestJoinLaneConsumer(t *testing.T) {
+	t.Parallel()
+	calls := &hostCalls{}
+	path, env := filepath.Join(t.TempDir(), "join.jed"), envWith(t, twiceLane(calls, -1))
+	createGeoFile(t, path, env,
+		"CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64, b i32, unused text)",
+		"INSERT INTO s SELECT g, nullif(g%64,0), CASE WHEN g%7<>0 THEN (g-42)::i64 END, g%8, 'a' FROM generate_series(1,512) g",
+		"CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64, unused text)",
+		"INSERT INTO d SELECT g, (g-1)%48+1, CASE WHEN g%11<>0 THEN g::i64 END, 'b' FROM generate_series(1,96) g",
+		"ANALYZE s", "ANALYZE d")
+	db := openGeoFile(t, path, env)
+	t.Cleanup(func() { db.Close() })
+	s := mustSession(db, SessionOptions{MaxCost: 1_000_000, LifetimeMaxCost: 10_000_000, CapturePaths: true})
+	s.setMaxQueryMemoryBytesRaw(1 << 24)
+	expected := 0
+	for i := 43; i <= 512; i++ {
+		k := i % 64
+		if i%7 != 0 && k != 0 && k <= 48 {
+			for _, j := range []int{k, k + 48} {
+				if j != i && j%11 != 0 {
+					expected++
+				}
+			}
+		}
+	}
+	join := " FROM s LEFT JOIN d ON d.k=s.k AND d.id<>s.id"
+	for _, sql := range []string{
+		"SELECT s.b%4,sum(host_twice(s.v+d.w)) FILTER (WHERE s.v>0),count(d.w) FILTER (WHERE s.b<4),count(*)" + join + " GROUP BY s.b%4",
+		"WITH p AS MATERIALIZED (SELECT d.w AS z,s.v AS x,s.b AS y" + join + ") SELECT y%4,sum(host_twice(x+z)) FILTER (WHERE x>0),count(z) FILTER (WHERE y<4),count(*) FROM p GROUP BY y%4",
+	} {
+		before := len(calls.get())
+		rows, err := s.Query(context.Background(), sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := drainOutcome(rows)
+		if err != nil || len(got.Rows) != 4 {
+			t.Fatalf("%s: groups %v, err %v", sql, got.Rows, err)
+		}
+		batches := calls.get()[before:]
+		total := 0
+		for _, n := range batches {
+			total += n
+		}
+		if total != expected || slices.Max(batches) <= 1 {
+			t.Fatalf("%s: got %d positions in %d calls, want %d batched, paths %+v", sql, total, len(batches), expected, rows.Stats().Paths)
+		}
+	}
+}
+
 // Ownership and presence need no ordering. A key callback can merge
 // unequal bodies, and the original representative must survive a reader.
 func TestLeafTypedHostSpanCapabilities(t *testing.T) {

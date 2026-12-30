@@ -83,6 +83,7 @@ func (s *rowSpool) gatherAggregate(m *costMeter) error {
 			j := in.column
 			col := &b.columns[j]
 			col.init(r.batch.columns[in.expr.slot].class)
+			col.host = r.source.types[j].Host
 			clear(col.nulls[:])
 			for i, pair := range rest[:n] {
 				src, pos := pairs.slot(pair, j)
