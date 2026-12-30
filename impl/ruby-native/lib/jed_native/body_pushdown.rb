@@ -22,7 +22,7 @@ module JedNative
       return [source, terms] unless query
       remaining = []
       terms.each do |term|
-        resolved = compile(term, columns)
+        resolved = fold_constants(compile(term, columns))
         equality_preserved = expression_nodes(resolved).none? do |expression|
           expression.kind == :cast && FunctionCatalog::EQUALITY_LOSSY_CASTS.include?([expression.args.first.type, expression.type]) ||
             %i[host_call host_cast].include?(expression.kind) && !expression.value.preserves_equality

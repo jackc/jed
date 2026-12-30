@@ -155,7 +155,7 @@ module JedNative
       return false if references.empty? || references.any? do |reference|
         columns.count { |column| column[:name] == reference[:name] && (reference[:table] ? column[:table] == reference[:table] : !column[:qualified_only]) } != 1
       end
-      expression = compile(node, columns)
+      expression = fold_constants(compile(node, columns))
       pushdown_safe?(expression) && expression_nodes(expression).any? { |item| item.kind == :column }
     end
 
@@ -177,7 +177,7 @@ module JedNative
 
     def pushdown_target(node, scope, offsets, scopes)
       return unless pushdown_syntax?(node)
-      expression = compile(node, scope)
+      expression = fold_constants(compile(node, scope))
       return unless pushdown_safe?(expression)
       indices = expression_nodes(expression).select { |item| item.kind == :column }.map(&:value)
       return if indices.empty?
