@@ -182,7 +182,8 @@ module JedNative
       when :cast
         type = expression.type.to_s
         source = expression.args&.first&.type.to_s
-        !type.end_with?(']') && !Types::RANGES.key?(type) && !@types.key?(type) && !source.end_with?(']') &&
+        !type.end_with?(']') && !Types::RANGES.key?(type) && !@types.key?(type) && !enum_type(type) && !enum_type(source) && !source.end_with?(']') &&
+          !(type == 'timestamptz' && %w[text bpchar].include?(source)) &&
           !(type != source && FOLD_DATETIMES.include?(type) && FOLD_DATETIMES.include?(source)) &&
           !(source == 'interval' && type == 'time' || source == 'time' && type == 'interval' || type == 'time' && %w[text bpchar].include?(source))
       when :unary then FOLD_UNARY.include?(expression.value)

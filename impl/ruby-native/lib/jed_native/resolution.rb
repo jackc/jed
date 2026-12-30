@@ -55,8 +55,8 @@ module JedNative
         # An array cast with the same element type is the identity (array.md
         # §7), including a constructor whose elements already have that type.
         return arg if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
-        if arg.kind == :literal && arg.value.nil? && !arg.type.to_s.end_with?('[]') &&
-           (expression.type.end_with?('[]') || NULL_CAST_TYPES.include?(expression.type) && %w[unknown null].include?(arg.type) || Types::RANGES.key?(expression.type) || @types.key?(expression.type))
+        if arg.kind == :literal && arg.value.nil? && %w[unknown null].include?(arg.type) &&
+           (expression.type.end_with?('[]') || NULL_CAST_TYPES.include?(expression.type) || Types::RANGES.key?(expression.type) || @types.key?(expression.type) || enum_type(expression.type))
           return Expression.new(kind: :literal, type: expression.type, value: nil)
         end
         if expression.type == 'jsonpath' && arg.kind == :cast && arg.args.first.kind == :literal && arg.args.first.value.nil?
