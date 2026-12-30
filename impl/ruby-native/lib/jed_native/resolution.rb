@@ -40,7 +40,7 @@ module JedNative
         element = expression.type.delete_suffix('[]')
         expression.args = expression.args.map do |arg|
           if arg.type.to_s.end_with?('[]') then convert_to_common(arg, expression.type)
-          else %w[f32 f64].include?(element) ? float_element(arg, element) : arg
+          else %w[f32 f64].include?(element) ? float_cast(arg, element) : arg
           end
         end
       when :cast
@@ -228,14 +228,6 @@ module JedNative
     def float_cast(arg, target)
       return arg unless FunctionCatalog::CAST_MODES[[arg.type, target]] == 'implicit'
       Expression.new(kind: :cast, type: target, args: [arg])
-    end
-
-    # An element outside the float's range is reported where execution reaches it.
-    def float_element(arg, target)
-      float_argument(arg, target)
-    rescue Error => error
-      raise if arg.value.is_a?(String) || error.sqlstate != '22003'
-      float_cast(arg, target)
     end
 
     # An input of a common-type site as that type. A float takes an ordinary
