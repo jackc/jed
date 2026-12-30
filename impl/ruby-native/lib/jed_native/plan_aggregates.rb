@@ -39,12 +39,15 @@ module JedNative
         index_counts(plan, 0, 0)
         return fold_whole(plan) { nil }
       end
-      rows = access.count_only ? counted_entries(plan, stored, access, range) : fold_entries(plan, stored, access, range)
+      access.count_only ? counted_entries(plan, stored, access, range) : fold_entries(plan, stored, access, range)
+    end
+
+    # The pages of the walk, paid once it has ended and before the group is finished.
+    def charge_index_walk(stored, access, range)
       profile = @plan_run.profile
       profile&.at(:scan)
       debit(secondary_page_count(stored, access.name, range.lower, range.upper))
       profile&.at(:aggregate)
-      rows
     end
 
     # The entries an index fold visited. One charge covers `paid` reads and the
@@ -64,6 +67,7 @@ module JedNative
           runs.each { |run| run.take.call([]) }
         end
         index_counts(plan, count, (count + INDEX_ENTRY_BLOCK - 1) / INDEX_ENTRY_BLOCK)
+        charge_index_walk(stored, access, range)
       end
     end
 
@@ -89,6 +93,7 @@ module JedNative
           profile&.at(:scan)
         end
         index_counts(plan, count, count)
+        charge_index_walk(stored, access, range)
       end
     end
 
