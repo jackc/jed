@@ -110,19 +110,28 @@ module JedNative
     def name_schema_constraints(table) = name_constraints(table)
 
     def create_table(statement)
-      unless relation_exists?(statement[:name])
-        names, keyed = {}, false
-        (statement[:columns] || []).each do |column|
-          # A second column of one name, or a second key, is refused before its type is read.
-          raise Error.new('42701', 'duplicate column') if names.key?(column[:name])
-          raise Error.new('42P16', 'multiple primary keys') if keyed && column[:primary_key]
-          names[column[:name]] = true
-          keyed ||= column[:primary_key]
-          validate_column_type(column.merge(type: Types.normalize(column[:type]))) unless Sequences::SERIAL_TYPES.key?(column[:type])
-          validate_column_default(column)
-        end
-      end
+      resolve_new_columns(statement[:columns] || []) unless relation_exists?(statement[:name])
       super
+    end
+
+    # A second column of one name, or a second key, is refused before its type is read.
+    def resolve_new_columns(columns)
+      names, keyed = {}, false
+      columns.each do |column|
+        raise Error.new('42701', 'duplicate column') if names.key?(column[:name])
+        raise Error.new('42P16', 'multiple primary keys') if keyed && column[:primary_key]
+        names[column[:name]] = true
+        keyed ||= column[:primary_key]
+        validate_column_type(column.merge(type: Types.normalize(column[:type]))) unless Sequences::SERIAL_TYPES.key?(column[:type])
+        validate_column_default(column)
+        read_column_default(column)
+      end
+    end
+
+    # A DEFAULT is read with its column, before the next column's is resolved.
+    def read_column_default(column)
+      return unless column[:default] && column[:default][:kind] != :opaque_definition && !Sequences::SERIAL_TYPES.key?(column[:type])
+      record_default(column.merge(type: Types.normalize(column[:type])), column[:default])
     end
 
     def validate_column_default(column)

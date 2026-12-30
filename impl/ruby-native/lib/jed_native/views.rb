@@ -24,9 +24,6 @@ module JedNative
       definition = statement[:definition]
       places = SourcePosition.part(definition, :tokens)
       query = parse_definition(definition, places: places)
-      if old && statement[:replace] && !statement[:recursive] && view_reaches?(view_references(query).map { |source| source[:name] }, name)
-        raise Error.new('42P17', 'infinite recursion in view definition')
-      end
       if statement[:recursive]
         seed = query[:kind] == :set_operation ? query[:left] : query
         raise Error.new('42P10', 'too many recursive view column names') if statement[:columns].length > view_query_columns(seed).length
@@ -39,7 +36,13 @@ module JedNative
         raise Error.new('42P02', 'views cannot contain parameters') if node[:kind] == :param
         raise Error.new('0A000', 'views cannot contain data-modifying CTEs') if %i[insert update delete merge].include?(node[:kind])
       end
-      frozen_query, definition, dependencies = freeze_view_definition(definition, places)
+      begin
+        frozen_query, definition, dependencies = freeze_view_definition(definition, places)
+      rescue Error
+        # Freezing finds the relations of every part first. The body's own order says which error is its own.
+        resolve_view_body(query)
+        raise
+      end
       temporary = statement[:temporary] || old&.dig(:temporary) || dependencies.keys.any? { |dependency| (@tables[dependency] || @views[dependency])&.dig(:temporary) }
       schema = view_query_columns(frozen_query)
       options = validated_view_options(statement[:options] || {})

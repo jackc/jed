@@ -2,7 +2,7 @@
 # the CREATE TABLE surface and its admission errors, and the ALTER TABLE forms (ADD COLUMN backfill,
 # DROP EXPRESSION, SET/DROP DEFAULT, RENAME / ALTER TYPE / DROP of a referenced column). Write
 # behavior is dml/generated_column.test. PostgreSQL-oracle-checked.
-# requires: ddl.generated_column, ddl.create_table, ddl.alter_table, ddl.check, ddl.not_null, ddl.primary_key, ddl.unique, ddl.foreign_key, ddl.foreign_key, dml.insert, dml.insert_column_list, dml.update, query.select, query.order_by, types.i32, types.i64, types.text, types.decimal, types.varchar_length, types.jsonb
+# requires: ddl.generated_column, ddl.serial, ddl.create_table, ddl.alter_table, ddl.check, ddl.not_null, ddl.primary_key, ddl.unique, ddl.foreign_key, ddl.foreign_key, dml.insert, dml.insert_column_list, dml.update, query.select, query.order_by, types.i32, types.i64, types.text, types.decimal, types.varchar_length, types.jsonb
 
 # --- the basic shape: computed on INSERT ----------------------------------------------------------
 
@@ -352,3 +352,27 @@ query I nosort
 SELECT a FROM nn WHERE b = 4
 ----
 4
+
+# --- a serial column --------------------------------------------------------------------------------
+
+# a generated column reads a serial column as the integer type it stands for
+statement ok
+CREATE TABLE sr (id serial PRIMARY KEY, a int GENERATED ALWAYS AS (id + 1) STORED, b int DEFAULT 7)
+
+statement ok
+INSERT INTO sr DEFAULT VALUES
+
+query III nosort
+SELECT id, a, b FROM sr
+----
+1
+2
+7
+
+# a serial column has a default, so it takes no generation expression
+statement error 42601
+CREATE TABLE sg (id int PRIMARY KEY, s serial GENERATED ALWAYS AS (id) STORED)
+
+# every column's type and default is read before any generation expression
+statement error 42704
+CREATE TABLE sg (id int PRIMARY KEY, a int GENERATED ALWAYS AS (missing) STORED, b nosuchtype)

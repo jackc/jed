@@ -13,7 +13,12 @@ module JedNative
 
     def create_table(stmt)
       if !stmt[:query] && stmt[:columns]&.any? { |column| column[:generated] }
-        columns = stmt[:columns].map { |column| column.merge(type: Types.normalize(column[:type])) }
+        written = stmt[:columns]
+        columns = written.map { |column| column.merge(type: Types.normalize(Sequences::SERIAL_TYPES[column[:type]] || column[:type])) }
+        unless relation_exists?(stmt[:name])
+          written.each { |column| refuse_generated_serial(stmt[:name], column) if column[:generated] }
+          resolve_new_columns(written)
+        end
         # §2.4: every column's type check, then the generation expressions in
         # column order, then the constraint rules.
         # A domain column arrives erased to its base, its domain kept beside it.
@@ -65,6 +70,12 @@ module JedNative
     end
 
     VIRTUAL_TYPE_DETAIL = 'Virtual generated columns that make use of user-defined types are not yet supported.'
+
+    # A serial type gives its column a default.
+    def refuse_generated_serial(table, column)
+      return unless Sequences::SERIAL_TYPES.key?(column[:type])
+      raise Error.new('42601', "both default and generation expression specified for column \"#{column[:name]}\" of table \"#{table}\"")
+    end
 
     # §2.1: a virtual column may not have a domain or a user-defined type.
     def check_virtual_column_type(name, type)
@@ -372,6 +383,8 @@ module JedNative
         added = action[:column]
         return unless added[:generated] && columns.none? { |candidate| candidate[:name] == added[:name] }
         added = added.merge(type: Types.normalize(added[:type]))
+        refuse_generated_serial(table[:name], added)
+        validate_column_type(added)
         check_virtual_column_type(added[:name], added[:type]) if added[:virtual]
         # The expression may read a column an earlier ADD COLUMN of the
         # same statement added (§6.1).

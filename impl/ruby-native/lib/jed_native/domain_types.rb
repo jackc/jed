@@ -381,13 +381,13 @@ module JedNative
         names << check_name unless check[:name]
         domain[:checks] << { name: check_name, expr: check[:expr], not_valid: false }
       end
-      domain[:checks].each { |check| check[:host_deps] = validate_domain_check(domain, check[:expr]) }
       if statement[:default]
         validate_domain_default(domain, statement[:default])
         domain[:default] = statement[:default]
       elsif inherited
         domain[:default] = inherited[:default]
       end
+      domain[:checks].each { |check| check[:host_deps] = validate_domain_check(domain, check[:expr]) }
       @domains = @domains.merge(name => domain)
       catalog_changed
       Result.new
