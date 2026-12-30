@@ -279,8 +279,7 @@ module JedNative
     end
 
     def hash_key_pair?(plan, left, right)
-      type = slot_type(plan, left)
-      type == slot_type(plan, right) && @engine.send(:hash_join_keyable?, type)
+      @engine.send(:hash_join_key_pair?, slot_type(plan, left), slot_type(plan, right))
     end
 
     # (a = 1 AND b = 2) OR (a = 3 AND b = 4) also filters each side by the

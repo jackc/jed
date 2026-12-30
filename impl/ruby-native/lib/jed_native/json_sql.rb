@@ -359,8 +359,8 @@ module JedNative
       raise Error.new('42712', 'duplicate JSON_TABLE column') unless columns.map { |column| column[:name] }.uniq.length == columns.length
       tree = compile_json_table_columns(node[:columns])
       passing = compile_json_passing(node[:passing], [])
-      context = compile(node[:context], [])
-      path = compile(node[:path], [])
+      context = source_expression(node[:context])
+      path = source_expression(node[:path])
       json_format_validate(context.type, node[:format_json])
       vars = evaluate_json_passing(passing, [])
       document = evaluate(context, [])

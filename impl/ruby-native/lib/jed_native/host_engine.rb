@@ -1069,29 +1069,35 @@ module JedNative
       if term.kind == :binary && term.value == '=' && opclass.operators.include?(['=', key.type])
         a, b = term.args
         a, b = b, a if same_key_expression?(key, b)
-        return ['=', b] if same_key_expression?(key, a) && scan_constant?(b)
+        return ['=', b] if same_key_expression?(key, a) && gist_operand?(b)
       end
       return nil unless term.kind == :host_call && term.value.strict && term.value.volatility != :volatile
       if (positions = opclass.predicates[term.value.name])
-        pos = positions.find { |i| same_key_expression?(key, term.args[i]) }
-        if pos
-          probes = term.args.each_with_index.filter_map { |e, i| e unless i == pos }
-          if probes.all? { |e| scan_constant?(e) }
-            return [term.value.name, probes.size == 1 ? probes.first : Expression.new(kind: :gist_probe, type: 'record', args: probes)]
-          end
+        positions.sort.each do |position|
+          next unless same_key_expression?(key, term.args[position])
+          probes = term.args.each_with_index.filter_map { |e, i| e unless i == position }
+          next unless probes.all? { |e| predicate_operand?(e) }
+          return [term.value.name, probes.size == 1 ? probes.first : Expression.new(kind: :gist_probe, type: 'record', args: probes)]
         end
       end
       return nil unless (symbol = term.extra&.dig(:operator))
       left, right = term.args
       return nil unless left && right
-      if same_key_expression?(key, right) && scan_constant?(left)
+      if same_key_expression?(key, right) && gist_operand?(left)
         symbol = term.extra[:commutator]
         return nil unless symbol && host_registry.operators_for(symbol).any? { |op| op.left == right.type && op.right == left.type }
         left, right = right, left
       end
-      return nil unless same_key_expression?(key, left) && scan_constant?(right)
+      return nil unless same_key_expression?(key, left) && gist_operand?(right)
       return nil unless opclass.operators.include?([symbol, right.type])
       [symbol, right]
+    end
+
+    # The other arguments of a registered predicate are literals, parameters or
+    # columns of an earlier relation (gist.md §6.1).
+    def predicate_operand?(expression)
+      expression = expression.args.first while %i[collate host_conversion].include?(expression.kind)
+      %i[literal param].include?(expression.kind) || sibling_column?(expression)
     end
 
     def host_text_concatenable?(left, right)

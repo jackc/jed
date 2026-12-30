@@ -71,7 +71,7 @@ module JedNative
     def bind_set(source, candidates)
       call = source[:expr]
       raise Error.new('42883', 'no matching set function') if call[:args].first&.dig(:kind) == :star
-      sig, result, args = resolve_set_call(call, call[:args].map { |arg| compile(arg, []) }, candidates)
+      sig, result, args = resolve_set_call(call, call[:args].map { |arg| source_expression(arg) }, candidates)
       [sig, set_columns(source, sig, result), args]
     end
 

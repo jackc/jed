@@ -78,9 +78,11 @@ module JedNative
         DISCARD_SAFE_BINARY.include?(node.value) && args.none? { |arg| container_type?(arg.type) || %w[json jsonb].include?(arg.type) }
       when :cast
         source, target = args[0].type, node.type
+        return true if %w[text bpchar].include?(target) && host_scalar_type?(source)
         DISCARD_SAFE_CASTS.include?(target) && DISCARD_SAFE_CASTS.include?(source) &&
           !(%w[text bpchar unknown].include?(source) && %w[bytea uuid].include?(target))
       when :array then args.none? { |arg| arg.type.to_s.end_with?('[]') }
+      when :host_cast then node.value.volatility != :volatile && !node.extra[:array]
       when :host_call
         function = node.value
         function.volatility != :volatile && (!function.is_a?(InternalFunction) || function.builtin.nil? || discard_safe?(kernel_expression(function)))

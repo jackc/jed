@@ -467,6 +467,13 @@ module JedNative
     end
 
     # Functions and catalog relations still read their arguments from syntax.
+    # A FROM function's call or argument, compiled once for all the rows of
+    # the relations before it.
+    def source_expression(node)
+      return compile(node, []) unless @plan_run
+      (@plan_run.source_calls ||= {}.compare_by_identity)[node] ||= compile(node, [])
+    end
+
     def function_rows(plan, index, left, mask)
       relation = plan.relations[index]
       scope = plan.relations.first(index).flat_map(&:columns)

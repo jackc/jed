@@ -82,7 +82,7 @@ module JedNative
           return nil unless inner.local(column)
 
           type = inner.column_type(column)
-          return nil unless type == outer.column_type(other) && @engine.send(:hash_join_keyable?, type)
+          return nil unless @engine.send(:hash_join_key_pair?, type, outer.column_type(other))
 
           join.inner << column
           join.outer << other

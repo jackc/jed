@@ -173,7 +173,7 @@ module JedNative
 
     def calls_host_function?(plan)
       [plan.filter, *plan.projections].compact.any? do |expression|
-        @engine.send(:expression_nodes, expression).any? { |node| %i[host_call host_cast].include?(node.kind) }
+        @engine.send(:expression_nodes, expression).any? { |node| %i[host_call host_cast].include?(node.kind) && !node.value.engine_kernel? }
       end
     end
 

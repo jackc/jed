@@ -205,6 +205,8 @@ module JedNative
       copy.freeze
     end
 
+    def engine_kernel? = FunctionCatalog::KERNELS.key?(@definition[:kernel])
+
     # The built-in expression charges its own node.
     def self_charged? = !@builtin.nil?
 

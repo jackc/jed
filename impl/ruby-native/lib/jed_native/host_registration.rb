@@ -91,8 +91,8 @@ module JedNative
         raise Error.new('22023', 'integer conversion kernel does not match cast')
       end
       target_type = @host.type(target)
-      fn = HostFunction.new(kernel, args: [source], returns: target, volatility: :immutable, cross_core: true,
-                            component_id: kernel) do |v|
+      fn = ConversionKernel.new(kernel, args: [source], returns: target, volatility: :immutable, cross_core: true,
+                                component_id: kernel) do |v|
         n = v.is_a?(HostValue) ? v.int : v
         target_type ? target_type.value(target_type.check_lane(n)) : Types.check_integer(n, target)
       end

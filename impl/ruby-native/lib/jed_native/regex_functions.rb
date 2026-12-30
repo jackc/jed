@@ -333,9 +333,7 @@ module JedNative
     def source_relation(source)
       call = source[:expr] || source[:call] || source
       return super unless %i[function call srf].include?(source[:kind]) && %w[regexp_matches regexp_split_to_table].include?(call[:name])
-      @regex_source_compile = true
-      expression = compile(call, [])
-      @regex_source_compile = false
+      expression = regex_source_call(call)
       values = evaluate(expression, []) || []
       charge_checked(values.length)
       name = source[:columns]&.first || source[:column_aliases]&.first || source[:alias] || call[:name]
@@ -347,6 +345,11 @@ module JedNative
         rows.each_with_index { |row, i| row << i + 1 }
       end
       Relation.new(columns: columns, rows: rows)
+    end
+
+    def regex_source_call(call)
+      @regex_source_compile = true
+      source_expression(call)
     ensure
       @regex_source_compile = false
     end

@@ -42,6 +42,9 @@ module JedNative
       { name: @name, arg_types: @args, result: @result, component_id: @component_id, semantic_version: @semantic_version }
     end
 
+    # Whether a call runs the built-in node of an engine kernel, not host code.
+    def engine_kernel? = false
+
     # The function as one call binds it: its own types where a family or a polymorphic slot left
     # them open, and what the kernel may read of the call.
     def for_call(host_call)
@@ -143,6 +146,11 @@ module JedNative
       raise context.failure if context.failure
       value
     end
+  end
+
+  # An integer conversion of the engine, registered as a cast.
+  class ConversionKernel < HostFunction
+    def engine_kernel? = true
   end
 
   module HostEnvironment

@@ -157,8 +157,7 @@ module JedNative
       when :host_call
         # A function over an engine kernel is the built-in node that runs it.
         function = node.value
-        function.is_a?(InternalFunction) && FunctionCatalog::KERNELS.key?(function.definition[:kernel]) &&
-          (function.builtin.nil? || comparable_shape?(kernel_expression(function)))
+        function.engine_kernel? && (function.builtin.nil? || comparable_shape?(kernel_expression(function)))
       when :cast then node.extra&.dig(:type_mod).nil? && comparable_cast?(node.args[0].type, node.type)
       else false
       end

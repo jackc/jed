@@ -136,7 +136,7 @@ module JedNative
         next unless target < width && other >= width
 
         type = plan.target.table.column_type(target)
-        keys << QueryPlan::HashKey.new(other - width, target, type) if type == source[other - width][:type] && @engine.send(:hash_join_keyable?, type)
+        keys << QueryPlan::HashKey.new(other - width, target, type) if @engine.send(:hash_join_key_pair?, type, source[other - width][:type])
       end
       return nil if keys.empty?
 

@@ -15,7 +15,7 @@ module JedNative
         columns = source[:definitions].map { |column| erase_domain_member(column.merge(type: Types.normalize(column[:type]))) }
         columns.each { |column| require_type(column[:type], column[:type_mod]) }
       elsif name.include?('_populate_record')
-        arguments ||= source[:expr][:args].map { |arg| compile(arg, []) }
+        arguments ||= source[:expr][:args].map { |arg| source_expression(arg) }
         columns = @types[arguments[0].type]
         raise Error.new('0A000', 'populate_record requires a named composite') unless columns
       elsif name.end_with?('object_keys')
@@ -43,7 +43,7 @@ module JedNative
         end
         return super
       end
-      arguments = node[:args].map { |arg| compile(arg, []) }
+      arguments = node[:args].map { |arg| source_expression(arg) }
       raise Error.new('42883', 'invalid JSON argument') if host_scalar_type?(arguments.last&.type)
       columns = json_relation_columns(source, arguments)
       values = arguments.map { |arg| evaluate(arg, []) }
@@ -121,6 +121,17 @@ module JedNative
         end
       end
       Relation.new(columns: columns, rows: rows)
+    end
+
+    # The document is a value of the function's own JSON type, or a literal or
+    # parameter that takes it.
+    def check_json_relation(name, arguments)
+      populate = name.include?('_populate_')
+      document = arguments.last
+      wanted = name.start_with?('jsonb_') ? 'jsonb' : 'json'
+      return if arguments.length == (populate ? 2 : 1) &&
+                (document.type == wanted || %w[unknown null].include?(document.type) || Types.untyped_string?(document.extra))
+      raise Error.new('42883', "function #{name} does not exist")
     end
 
     def json_require_container(document, kind)

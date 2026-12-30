@@ -48,18 +48,14 @@ module JedNative
   module GenerateSeries
     def generate_series(call)
       nodes = call[:args] || []
-      arguments = nodes.map { |node| compile(node, []) }
+      arguments = nodes.map { |node| source_expression(node) }
       types = arguments.each_with_index.map { |argument, i| argument.type unless SeriesForms.deferred?(nodes[i]) }
       if (slots = SeriesForms.temporal_slots(types))
         arguments = adopt_series_slots(arguments, slots)
         rows = method(:timestamp_series)
         type = slots.first
       else
-        types = arguments.map(&:type)
-        unless types.all? { |name| Types::INTEGER_BITS.key?(name) || %w[decimal unknown null].include?(name) }
-          raise Error.new('42883', 'function generate_series does not exist')
-        end
-        type = Functions.series_type(types)
+        type = numeric_series_type(arguments.map(&:type))
         rows = type == 'decimal' ? method(:decimal_series) : method(:integer_series)
       end
       values = arguments.map { |argument| evaluate(argument, []) }
@@ -78,6 +74,13 @@ module JedNative
     end
 
     private
+
+    def numeric_series_type(types)
+      unless types.all? { |name| Types::INTEGER_BITS.key?(name) || %w[decimal unknown null].include?(name) }
+        raise Error.new('42883', 'function generate_series does not exist')
+      end
+      Functions.series_type(types)
+    end
 
     def adopt_series_slots(arguments, slots)
       arguments.zip(slots).map do |argument, slot|

@@ -110,6 +110,7 @@ module JedNative
 
   module RecordShapes
     def record_unnest_columns(source, type, fields)
+      raise Error.new('42P18', 'could not determine the element type of an untyped NULL') if %w[unknown null].include?(type)
       raise Error.new('42883', 'unnest requires an array') unless type.end_with?('[]')
       type = type.delete_suffix('[]')
       definitions = source[:definitions]
@@ -188,7 +189,7 @@ module JedNative
       return super unless source[:kind] == :function && source.dig(:expr, :name) == 'unnest'
       args = source[:expr][:args]
       raise Error.new('42883', 'unnest requires one argument') unless args.length == 1
-      argument = compile(args.first, [])
+      argument = source_expression(args.first)
       columns = record_unnest_columns(source, argument.type, argument.instance_variable_get(:@record_fields))
       mask, @relation_mask = @relation_mask, nil
       values = evaluate(argument, [])

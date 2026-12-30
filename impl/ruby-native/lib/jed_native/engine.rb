@@ -511,7 +511,7 @@ module JedNative
       when :function, :call, :srf
         call = source[:expr] || source[:call] || source
         name = call[:name]
-        args = (call[:args] || []).map { |a| evaluate(compile(a, []), []) } if name == 'unnest'
+        args = (call[:args] || []).map { |a| evaluate(source_expression(a), []) } if name == 'unnest'
         case name
         when 'generate_series'
           rel = generate_series(call)
@@ -531,7 +531,7 @@ module JedNative
         else
           raise Error.new('42809', 'window function in FROM') if WindowExecution::WINDOW_ARITIES.key?(name)
           raise Error.new('42803', 'aggregate in FROM') if Functions.aggregate_call?(call)
-          expression = compile(call, [])
+          expression = source_expression(call)
           raise Error.new('42P10', 'too many column aliases') if (source[:columns] || source[:column_aliases] || []).length > 1
           value = evaluate(expression, [])
           charge

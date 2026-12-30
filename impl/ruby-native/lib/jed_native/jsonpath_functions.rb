@@ -85,9 +85,7 @@ module JedNative
       unless %i[function call srf].include?(source[:kind]) && %w[jsonb_path_query jsonb_path_query_tz].include?(call[:name])
         return super
       end
-      @jsonpath_source_compile = true
-      expression = compile(call, [])
-      @jsonpath_source_compile = false
+      expression = jsonpath_source_call(call)
       arguments = expression.args.map { |argument| evaluate(argument, []) }
       values = JsonPathFunctions.call(expression.value, arguments, context: self, set_returning: true) || []
       charge_checked(values.length)
@@ -99,6 +97,11 @@ module JedNative
         rows.each_with_index { |row, index| row << index + 1 }
       end
       Relation.new(columns: columns, rows: rows)
+    end
+
+    def jsonpath_source_call(call)
+      @jsonpath_source_compile = true
+      source_expression(call)
     ensure
       @jsonpath_source_compile = false
     end

@@ -48,6 +48,23 @@ module JedNative
   ParameterBindings.prepend(FunctionRelationBindings)
 
   module FunctionRelations
+    # A built-in set-returning call's arguments as its rows read them. The call
+    # must match a form of its function even when no row ever opens it.
+    def bind_set_arguments(call, arguments)
+      name = call[:name]
+      case name
+      when 'generate_series'
+        types = arguments.each_with_index.map { |argument, index| argument.type unless SeriesForms.deferred?(call[:args][index]) }
+        numeric_series_type(arguments.map(&:type)) unless SeriesForms.temporal_slots(types)
+      when 'regexp_matches', 'regexp_split_to_table' then return regex_source_call(call).args
+      when 'jsonb_path_query', 'jsonb_path_query_tz' then jsonpath_source_call(call)
+      when *JsonRelations::JSON_RELATIONS then check_json_relation(name, arguments)
+      when 'unnest' then nil
+      else compile(call, []) if FunctionCatalog::SET_RETURNING.include?(name)
+      end
+      arguments
+    end
+
     def source_relation(source)
       result = super
       aliases = source[:columns] || source[:column_aliases]

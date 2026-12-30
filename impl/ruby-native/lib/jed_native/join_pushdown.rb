@@ -7,8 +7,9 @@ module JedNative
     COMPARISONS = %w[= != <> < <= > >=].freeze
     ORDERINGS = %w[< <= > >=].freeze
     LIKES = ['like', 'ilike', 'not like', 'not ilike'].freeze
-    # Wrappers that add a label or a numeric reading, and do no work.
-    TRANSPARENT = %i[collate numeric_context].freeze
+    # Wrappers that add a label or a numeric reading, or convert a call's
+    # argument to its parameter's type, and cannot fail.
+    TRANSPARENT = %i[collate numeric_context host_conversion].freeze
 
     private
 
@@ -40,6 +41,7 @@ module JedNative
       args = expression.args || []
       case expression.kind
       when :column, :literal, :param then return true
+      when :outer then return sibling_column?(expression)
       when *TRANSPARENT then nil
       when :cast then return false unless non_trapping_cast?(expression)
       when :host_cast, :host_call

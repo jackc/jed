@@ -313,7 +313,10 @@ module JedNative
         compiled = nodes.map { |node| resolve(node, []) }
         candidates = @engine.send(:set_candidates, call) if call[:name]
         signature, _, compiled = @engine.resolve_set_call(call, compiled, candidates) if candidates
-        check_value_function(call) if call[:name] && !signature
+        if call[:name] && !signature && !source[:definitions]
+          check_value_function(call)
+          compiled = @engine.send(:bind_set_arguments, call, compiled)
+        end
         [compiled, signature]
       end
       lateral &&= arguments.any? { |argument| expression_reads_outer?(argument, 0, false) }

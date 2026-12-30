@@ -14,6 +14,16 @@ module JedNative
       !element || hash_join_keyable?(element)
     end
 
+    # Both sides of a hash key encode alike. Uses of one host type can have
+    # different storage classes.
+    def hash_join_key_pair?(left, right)
+      left == right && hash_join_keyable?(left) && key_storage(left) == key_storage(right)
+    end
+
+    def key_storage(type)
+      type.is_a?(HostTypmodName) ? host_registry.stand_in(String.new(type), type.typmod) : type
+    end
+
     def hash_join_release(table)
       query_memory_release(table[3]) if @query_memory
     end

@@ -10,7 +10,7 @@ module JedNative
     # EXISTS probes of the blocks being run, by expression; and the profile
     # EXPLAIN ANALYZE reads. `pending` is the plan of the statement about to be
     # dispatched, `write` that of the write being run.
-    PlanRun = Struct.new(:common, :frames, :existence, :profile, :pending, :write)
+    PlanRun = Struct.new(:common, :frames, :existence, :profile, :pending, :write, :source_calls)
 
     # What execution derives from a SelectPlan once.
     BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, keyword_init: true)

@@ -256,7 +256,7 @@ module JedNative
       end
       if kind == 'gist' && Types::RANGES.key?(key.type) && %w[&& <@].include?(operator)
         left, right = term.args
-        if same_key_expression?(key, right) && Types::RANGES.key?(left.type) && scan_constant?(left)
+        if same_key_expression?(key, right) && Types::RANGES.key?(left.type) && gist_operand?(left)
           return [operator == '<@' ? '@>' : '&&', left]
         end
       end
@@ -268,7 +268,7 @@ module JedNative
       return nil unless allowed.include?(operator)
       left, right = term.args
       left, right = right, left if (operator == '=' || kind == 'gin' && operator == '&&') && same_key_expression?(key, right)
-      return nil unless same_key_expression?(key, left) && scan_constant?(right)
+      return nil unless same_key_expression?(key, left) && (kind == 'gist' ? gist_operand?(right) : scan_constant?(right))
       # The element overload `range @> e` stays a full scan (gist.md §5).
       return nil if kind == 'gist' && operator == '@>' && Types::RANGES.key?(key.type) && !Types::RANGES.key?(right.type) && !%w[unknown text null].include?(right.type)
       [operator, right]
@@ -283,6 +283,17 @@ module JedNative
     # index-nested-loop's earlier siblings), fixed for one scan opening.
     def scan_constant?(expression)
       scan_constant_tree?(expression)
+    end
+
+    # A GiST query operand is a constant, or a bare column of an earlier
+    # relation (gist.md §6.1).
+    def gist_operand?(expression)
+      sibling_operand?(expression) || scan_constant?(expression) && expression_nodes(expression).none? { |node| node.kind == :outer }
+    end
+
+    def sibling_operand?(expression)
+      expression = expression.args.first while %i[collate host_conversion].include?(expression.kind)
+      sibling_column?(expression)
     end
 
     def scan_constant_tree?(value)
