@@ -676,7 +676,8 @@ module JedNative
       relation[:lateral] = lateral
       relation[:native_ref_depth] = ParseDepth.new(@depth + 1) if relation[:kind] == :table
       relation[:name_at] = @index - 1 if @positions && relation[:kind] == :table
-      if relation[:kind] == :function && accept('with')
+      if relation[:kind] == :function && at?('with') && at?('ordinality', 1)
+        advance
         syntax('WITH ORDINALITY is not supported')
       end
       explicit = accept('as')
@@ -697,6 +698,7 @@ module JedNative
           end
         end
       end
+      relation[:alias] ||= 'json_table' if relation[:kind] == :function && relation[:expr][:kind] == :json_table
       relation
     end
 
@@ -1021,6 +1023,10 @@ module JedNative
       # NOT is looser than a comparison, so in an operand of one it is a name (grammar.ebnf not_expr).
       if (at?('-') || at?('not') && minimum <= 25) && !at?('.', 1)
         op = advance.value
+        if op == '-' && %i[integer decimal].include?(current.kind) && at?('[', 1)
+          advance
+          syntax('a signed number has no elements')
+        end
         value = expression(op == 'not' ? 25 : 70)
         if op == '-' && value[:kind] == :literal && %w[i32 i64 decimal].include?(value[:type])
           if value[:type] == 'decimal' && !value[:integer_magnitude]
@@ -1332,7 +1338,7 @@ module JedNative
     def function_call(name, quoted, table: false)
       expect('(')
       return trim_call if !quoted && name == 'trim'
-      return json_special(name) if !quoted && %w[json json_value json_query json_exists json_table].include?(name)
+      return json_special(name) if !quoted && (table ? name == 'json_table' : %w[json json_value json_query json_exists json_table].include?(name))
       if !quoted && name == 'position'
         substring = expression(31)
         expect('in')
@@ -2053,7 +2059,7 @@ module JedNative
       until options.length == limit
         break if at?('restart') && !restart
         key = { 'as' => :type, 'sequence' => :name }[current.value]
-        key ||= token(1).value.to_sym if at?('no') && token(1).value
+        key ||= token(1).value.to_sym if at?('no') && token(1).kind == :word
         key ||= current.value.to_sym if %w[increment minvalue maxvalue start restart cache cycle].include?(current.value)
         syntax('duplicate sequence option') if key && options.key?(key)
         if accept('as')
@@ -2075,6 +2081,7 @@ module JedNative
         elsif accept('cycle')
           options[:cycle] = true
         elsif accept('no')
+          syntax('expected MINVALUE, MAXVALUE or CYCLE') unless current.kind == :word
           key = identifier
           reject('42601', 'expected MINVALUE, MAXVALUE or CYCLE') unless %w[minvalue maxvalue cycle].include?(key)
           options[key.to_sym] = key == 'cycle' ? false : nil

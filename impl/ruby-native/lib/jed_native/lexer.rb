@@ -334,8 +334,8 @@ module JedNative
 
     def number
       start = @offset
-      prefix = @sql.byteslice(@offset, 2)&.downcase
-      if (base = RADIX_BASES[prefix])
+      prefix = @sql.byteslice(@offset, 2)
+      if (base = prefix.ascii_only? && RADIX_BASES[prefix.downcase])
         @offset += 2
         digits_start = @offset
         @offset += 1 if @sql.getbyte(@offset) == 95 && radix_digit?(@sql.getbyte(@offset + 1), base)
