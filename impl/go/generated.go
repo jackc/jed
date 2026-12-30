@@ -183,7 +183,7 @@ func rexprCallsFuncDef(node *rExpr) bool {
 	if node.fileDefCall() {
 		return true
 	}
-	for _, c := range rexprChildren(node) {
+	for c := range node.children {
 		if rexprCallsFuncDef(c) {
 			return true
 		}

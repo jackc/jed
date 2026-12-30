@@ -458,7 +458,7 @@ func bodyConjunct(c *rExpr, offset int, body *queryPlan) (*rExpr, bool) {
 			ok = j >= 0 && j < len(types) && bodyOutputPushable(body, j, types[j])
 			return
 		}
-		for _, child := range rexprChildren(e) {
+		for child := range e.children {
 			walk(child)
 		}
 	}
@@ -668,7 +668,7 @@ func conjunctSingleRelation(plan *selectPlan, c *rExpr) (int, bool) {
 			owner = ri
 			return
 		}
-		for _, child := range rexprChildren(e) {
+		for child := range e.children {
 			walk(child)
 		}
 	}

@@ -210,6 +210,35 @@ func TestLeafGroupIndexGrowth(t *testing.T) {
 	check([]uint64{9, 17, 4113, 0, 265, 17, 4113}, []int{3, 5, 6, 0, 4, 5, 6}, denseKeySlots, true)
 }
 
+// A reader can keep a committed key block after its group scratch has
+// gone away. Include a declined window with incomplete provisional state.
+func TestLeafGroupScratchOwnership(t *testing.T) {
+	p := groupFold{wordKey: true, wordClass: layoutInt64}
+	p.initDense()
+	p.appendDense(laneGroup{key: IntValue(42)})
+	result := p.dense.blocks[0].key
+	p.releaseDense()
+	for pass := range 4 {
+		d := p.initDense()
+		if d.n != 0 || d.null != -1 || d.blocks != nil || d.ids[0] != 0 || d.pending[0].ref != nil {
+			t.Fatal("fold inherited scratch from a previous input")
+		}
+		*d.insertSlot(1) = denseSlot{word: 1, id: 1}
+		collision := d.insertSlot(257)
+		if collision.id != 0 || len(d.slots) != denseKeySlots {
+			t.Fatal("stale ordinal after index growth")
+		}
+		*collision = denseSlot{word: 257, id: 2}
+		p.appendDense(laneGroup{key: IntValue(int64(pass))})
+		d.pending[0] = TextValue("not admitted")
+		d.ids[0] = 1
+		p.releaseDense()
+		if p.dense != nil || result.value(0).num != 42 {
+			t.Fatal("retiring the fold invalidated the published key")
+		}
+	}
+}
+
 // Fill every direct slot from different leaf bases, in first-seen order
 // across zero. NULL gets a separate ordinal even when all slots are full.
 func TestLeafGroupDenseOrdinals(t *testing.T) {

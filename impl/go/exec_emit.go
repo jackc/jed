@@ -3358,7 +3358,7 @@ func markNestedReads(sp *selectPlan, key []bool) {
 			collectTouchedPlan(e.subPlan, 1, key)
 			return
 		}
-		for _, c := range rexprChildren(e) {
+		for c := range e.children {
 			walk(c)
 		}
 	}

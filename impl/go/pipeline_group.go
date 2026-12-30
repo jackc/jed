@@ -44,6 +44,7 @@ func (p *inlinePipeline) grouped() (emitter, error) {
 	var escaped *rowSpool
 	defer func() { g.own.closeAll(escaped) }()
 	defer g.charge.releaseAll()
+	defer func() { g.fold.releaseDense() }()
 	if err := p.runBatches(nil, &g, nil); err != nil {
 		return emitter{}, err
 	}
@@ -87,6 +88,7 @@ func (g *pipelineGroups) resumeRows() error {
 		if err := g.fold.materializeDense(&g.table, register, m); err != nil {
 			return err
 		}
+		g.fold.releaseDense()
 		g.fold = nil
 	}
 	for {
@@ -206,7 +208,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	var d *denseGroups
 	if len(g.keys) == 0 {
 		// A materialized whole-table fold has just ordinal zero.
-		d = &denseGroups{}
+		d = denseGroupPool.Get().(*denseGroups)
 		f.dense = d
 	} else {
 		f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys)
@@ -478,6 +480,7 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 		tools.declinedExpression++
 		return groupOutput{}, false, nil
 	}
+	defer g.fold.releaseDense()
 	mark := m.mark()
 	if m.queryMemoryActive() {
 		g.buffered = &bufferedGroupMemory{

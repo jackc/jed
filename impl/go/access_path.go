@@ -4918,7 +4918,7 @@ func rexprCallsHostDef(node *rExpr) bool {
 	if node.kind == reHostFunc && node.hostFn != nil && node.hostFn.def != nil {
 		return true
 	}
-	for _, c := range rexprChildren(node) {
+	for c := range node.children {
 		if rexprCallsHostDef(c) {
 			return true
 		}

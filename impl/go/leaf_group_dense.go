@@ -5,6 +5,7 @@ import (
 	"math/bits"
 	"simd"
 	"slices"
+	"sync"
 )
 
 // Start with one window of slots. Any interval of denseKeySlots consecutive
@@ -98,6 +99,31 @@ type denseGroups struct {
 	stars       []groupCount
 	counts      denseVector[int64]
 	columns     []denseColumn
+	initial     [typedBatchRows]denseSlot
+}
+
+// The fold owns the provisional keys and ordinals until it hands over
+// to rows or finishes producing its output. Committed blocks and result
+// columns have separate backing and can survive beyond that point.
+var (
+	denseGroupPool = sync.Pool{New: func() any { return new(denseGroups) }}
+	denseSlotPool  = sync.Pool{New: func() any { return new([denseKeySlots]denseSlot) }}
+)
+
+func (p *groupFold) releaseDense() {
+	if p == nil || p.dense == nil {
+		return
+	}
+	d := p.dense
+	p.dense = nil
+	if len(d.slots) == denseKeySlots {
+		clear(d.slots)
+		denseSlotPool.Put((*[denseKeySlots]denseSlot)(d.slots))
+	}
+	// Drop every reference, including provisional values left by a
+	// rejected probe. A subsequent whole-table fold needs all ids zero.
+	*d = denseGroups{}
+	denseGroupPool.Put(d)
 }
 
 // Float32 and float64 use the same normalized 64-bit lookup words.
@@ -108,12 +134,13 @@ func (p *groupFold) wordWidth(r *paxRegion) int {
 	return r.width
 }
 
-// Text and composite groups already have an index. Allocate the direct
+// Text and composite groups already have an index. Use the direct
 // word table only for a single fixed-width key.
 func (p *groupFold) initDense() *denseGroups {
-	d := &denseGroups{null: -1}
+	d := denseGroupPool.Get().(*denseGroups)
+	d.null = -1
 	if p.text == nil && p.tuple == nil {
-		d.slots = make([]denseSlot, typedBatchRows)
+		d.slots = d.initial[:]
 	}
 	p.dense = d
 	return d
@@ -128,13 +155,13 @@ func (d *denseGroups) insertSlot(word uint64) *denseSlot {
 	if slot.id == 0 || slot.word == word || len(d.slots) == denseKeySlots {
 		return slot
 	}
-	full := make([]denseSlot, denseKeySlots)
+	full := denseSlotPool.Get().(*[denseKeySlots]denseSlot)
 	for _, old := range d.slots {
 		if old.id != 0 {
 			full[old.word&(denseKeySlots-1)] = old
 		}
 	}
-	d.slots = full
+	d.slots = full[:]
 	return &full[word&(denseKeySlots-1)]
 }
 

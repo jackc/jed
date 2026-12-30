@@ -36,7 +36,7 @@ func (g *projectionLanes) initOwned(dest *typedRelation, projection []int, width
 		return
 	}
 	o.target = dest
-	o.dest = &typedRelation{types: make([]colType, len(g.gather))}
+	o.dest = &typedRelation{types: make([]colType, len(g.gather)), storage: dest.storage}
 	o.projection = make([]int, len(projection))
 	for j, c := range g.gather {
 		o.output[c] = j

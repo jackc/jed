@@ -75,6 +75,8 @@ cases = families.flat_map do |family, aggregates|
   elsif family == "whole"
     variants["shared"] = "WITH p AS MATERIALIZED (SELECT k,v FROM s WHERE k>=16) " \
       "SELECT (SELECT sum(v)::i64 FROM p WHERE k>31),(SELECT count(v) FROM p WHERE k>31),(SELECT count(*) FROM p WHERE k>31)"
+    variants["pair"] = "WITH p AS MATERIALIZED (SELECT k,v FROM s WHERE k>=16),q AS MATERIALIZED (SELECT v FROM s WHERE k>31) " \
+      "SELECT (SELECT sum(v)::i64 FROM p WHERE k>31),(SELECT count(v) FROM q),(SELECT count(*) FROM p WHERE k>31)"
   end
   variants.map do |variant, query|
     {"name" => "projection_#{family}_#{variant}", "kind" => "query", "dataset" => "scratch",
@@ -104,7 +106,7 @@ BenchRun.lock do
     [driver.lang, BenchPaths.verify(file, "plan_paths", profiles)]
   end
   checksums = {}
-  report = [%w[case core us estimate cost paths]]
+  report = [%w[case core us estimate cost paths allocs_per_op bytes_per_op]]
   BenchResults.load_dir(dir).each do |row|
     name = row.fetch("bench")
     _, family, variant = name.split("_")
@@ -117,10 +119,11 @@ BenchRun.lock do
     # Fused producer + consumer windows count all positions entering
     # the window. A separate consumer sees just the selected positions.
     scanned, buffered, kept = family == "sparse" ? [4157, 3118, 258] : [4096, 3072, 2048]
-    # Require exactly one complete producer, even in the three-reader case.
+    # Require exactly one complete result per materialized producer.
     expected_ctes = case variant
     when "materialized", "sealed" then [kept]
     when "reader", "producer", "consumer", "shared" then [buffered]
+    when "pair" then [buffered, kept]
     else []
     end
     ctes = profiles.fetch(name).filter_map do |node|
@@ -132,6 +135,7 @@ BenchRun.lock do
     when "materialized", "sealed" then [kept]
     when "reader", "producer", "consumer" then [kept, buffered]
     when "shared" then [3 * kept, 3 * buffered]
+    when "pair" then [3 * kept, 2 * buffered + kept]
     else [kept, scanned]
     end
     allowed = ["#{kind}/typed"]
@@ -140,7 +144,7 @@ BenchRun.lock do
       folds.all? { |event| allowed.include?(event.first) && event[3] == 0 } &&
       inputs.include?(folds.sum { |event| event[2] }) && events.none? { |event| event.first == "fallback/#{kind}" }
     report << [name, core, format("%.2f", row.fetch("ns_per_op") / 1000.0), profiles.fetch(name).first[2],
-               cost, events.map(&:first).join(" ")]
+               cost, events.map(&:first).join(" "), row["allocs_per_op"]&.round(2), row["bytes_per_op"]&.round]
   end
   lines = report.map { |r| r.join("\t") }
   BenchRun.write("#{dir}/report.tsv", lines.join("\n") + "\n")

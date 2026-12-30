@@ -32,10 +32,10 @@ func newTypedBlock(schema []colType) (typedBlock, bool) {
 }
 
 func initTypedColumns(cols []batchColumn, schema []colType) bool {
-	return initBlockColumns(cols, schema, false)
+	return initBlockColumns(cols, schema, false, nil)
 }
 
-func initBlockColumns(cols []batchColumn, schema []colType, retained bool) bool {
+func initBlockColumns(cols []batchColumn, schema []colType, retained bool, storage *ctePayloads) bool {
 	for j := range schema {
 		if retained && retainedBinary(&schema[j]) {
 			// Retain the original carrier, including the host type. A join
@@ -59,7 +59,7 @@ func initBlockColumns(cols []batchColumn, schema []colType, retained bool) bool 
 			cols[j].class = layoutVarbytes
 			continue
 		}
-		if !ok || !cols[j].init(layout.class) {
+		if !ok || !cols[j].initPayload(layout.class, storage) {
 			return false
 		}
 		if layoutClasses[layout.class].integer {
@@ -100,6 +100,10 @@ func (c *batchColumn) resetText(rows int) {
 }
 
 func (c *batchColumn) init(class layoutClass) bool {
+	return c.initPayload(class, nil)
+}
+
+func (c *batchColumn) initPayload(class layoutClass, storage *ctePayloads) bool {
 	c.class = class
 	switch class {
 	case layoutBool:
@@ -107,15 +111,15 @@ func (c *batchColumn) init(class layoutClass) bool {
 	case layoutVarbytes:
 		c.resetText(0)
 	case layoutInt16:
-		c.i16 = make([]int16, typedBatchRows)
+		c.i16 = cteColumn[int16](storage)
 	case layoutInt32:
-		c.i32 = make([]int32, typedBatchRows)
+		c.i32 = cteColumn[int32](storage)
 	case layoutInt64:
-		c.i64 = make([]int64, typedBatchRows)
+		c.i64 = cteColumn[int64](storage)
 	case layoutFloat32:
-		c.f32 = make([]float32, typedBatchRows)
+		c.f32 = cteColumn[float32](storage)
 	case layoutFloat64:
-		c.f64 = make([]float64, typedBatchRows)
+		c.f64 = cteColumn[float64](storage)
 	default:
 		return false
 	}

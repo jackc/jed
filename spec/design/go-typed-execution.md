@@ -13,6 +13,15 @@ The [operator attribution contract](explain.md#3-analyze-and-actual-attribution)
 also supersedes the historical exclusions for EXPLAIN ANALYZE below. Collect
 charges in the selected kernel with all active limits.
 
+## Temporary planning storage
+
+The [deferred cursor](streaming.md) can carry one fresh plan from open to
+first pull. Walk resolved children and syntax in place for read-only checks
+such as CTE reference counting, preserving traversal order, shadowing and
+all repetitions. Avoid allocating a list of children or copying whole
+expressions to inspect them. Keep plans private when execution can change
+an expression, including uncorrelated subqueries and regex compile charges.
+
 ## What held up
 
 At the first review (integer hash grouping, 1369fd11c) the hypothesis was
@@ -2821,6 +2830,14 @@ fit in one block, the scatter loop addresses that block directly.
 This avoids a second index lookup for every selected row. The extra
 block pointers and allocations replace repeated copying of growing
 arrays. The logical memory charge and the spill boundary are unchanged.
+
+Each packed or projected fold can borrow its own reusable scratch for
+the 256 provisional keys and input ordinals. The direct index starts at
+256 slots and may borrow a separate 4,096-slot array on collision.
+Neither pool retains the hash index, committed key blocks, accumulators
+or variable-sized inputs. Clear all scratch, including provisional keys
+from a rejected batch, before reuse. Result columns can outlive the
+fold and must own their storage independently of this scratch.
 
 #### Measurements for compact dense state
 
@@ -5730,3 +5747,16 @@ The first resident readers use the following eligibility boundaries.
   for each distinct partition including NULL and rank before slicing so an
   OFFSET inside a partition preserves the correct row number. Incompatible
   orders and set conversions use the general executor.
+
+## Reusing fixed-width materialized CTE payloads in Go
+
+A materialized producer can borrow up to 32 integer or floating-point
+column arrays of 256 positions each, at most 64 KiB in total. Allocate
+on demand and use ordinary storage for additional blocks. Keep headers,
+NULL maps, host metadata and pointer-bearing values private to the query.
+The producer owns each array exactly once, including when several output
+slots, readers or later CTEs share it. Return cleared arrays only after
+the enclosing WITH finishes consuming and accounting for all local
+buffers. An abandoned producer can leave its storage to the collector.
+Keep at most eight idle sets across the process. Reuse must have no
+effect on logical reservations, costs, cancellation or plan selection.

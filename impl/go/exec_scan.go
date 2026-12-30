@@ -1308,18 +1308,10 @@ func (c *bufferedScanCursor) close() {
 	}
 }
 
-// tryDeferredQuery tries to serve stmt as a lazy DEFERRED query (spec/design/streaming.md §4/§7) — the
-// Query path for a top-level set operation (UNION/INTERSECT/EXCEPT) or pure-query WITH. These are
-// blocking shapes whose output is already projected AND charged (no per-row top-level projection to
-// defer), so the only streaming win is lazy-yield (streaming.md §7): the cursor defers the whole
-// runSetOp / runWith to its FIRST pull — so a 54P01 cost abort, a 54P02 lifetime abort, a canceled
-// context, or an arithmetic trap surfaces during iteration, not at Query (§6) — then yields the
-// buffered result one row at a time over a frozen snapshot (§5). Returns (nil,false,nil) for any
-// non-set-op/WITH statement, or a write-classified one (a data-modifying WITH, a nextval/setval call —
-// stmtIsWrite), which falls back to the materialized dispatch path. Under full drain the rows + total
-// cost are byte-identical to the materialized drive (it drives the SAME runSetOp / runWith, §6), so the
-// corpus — which drives the total queryValues seam — stays green by construction; per-core unit tests
-// pin the lazy drive == the materialized drive.
+// tryDeferredQuery handles blocking set operations and read-only WITH
+// queries. The cursor exposes column metadata at open, runs the query
+// on first pull and yields the buffered rows over its frozen snapshot
+// (streaming.md §5–7). Full drain must match eager rows and cost.
 func (db *engine) tryDeferredQuery(stmt statement, params []Value, sc *stmtCache) (*Rows, bool, error) {
 	// A write-classified statement (a data-modifying WITH, a sequence mutator) must take the write gate
 	// and never streams (streaming.md §7 / sequences.md §4).
@@ -1335,40 +1327,52 @@ func (db *engine) tryDeferredQuery(stmt statement, params []Value, sc *stmtCache
 	default:
 		return nil, false, nil
 	}
-	// Resolve the output column metadata up front (the Rows cursor exposes it before the first pull).
-	// Planning is unmetered + deterministic, so the names/types read here are IDENTICAL to what the
-	// deferred run produces (the run reuses runSetOp/runWith verbatim, so there is no rows/cost drift).
-	// A planning error (42P01/42804/…) surfaces at Query, matching the eager path.
-	c := &deferredCursor{query: q, params: params}
+	// Rows exposes metadata before the first pull. Plan a parameterless
+	// WITH on the cursor's own snapshot so the same plan can serve both.
+	c := &deferredCursor{query: q, params: params, eng: db.snapshotEngine()}
 	var names, types []string
 	if q.with != nil && sc != nil && len(params) == 0 && db.core != nil {
 		if hit := sc.with.Load(); hit != nil && hit.core == db.core && db.estimatorInputsMatch(hit.inputs) {
 			c.cached = hit
-			names, types = hit.body.columnNames(), typeNames(hit.body.columnTypes())
+			names, types = slices.Clone(hit.body.columnNames()), typeNames(hit.body.columnTypes())
 		} else if db.readSnap() == db.committed {
 			c.fill = sc
 			c.core = db.core
 		}
 	}
-	if c.cached == nil {
+	if c.cached == nil && q.with != nil && len(params) == 0 {
+		planning := c.eng.beginPlanning()
+		ptypes := &paramTypes{}
+		wp, err := c.eng.planTopWith(q.with, ptypes)
+		planning.end()
+		// Supplying no arguments does not rule out a missing binding.
+		// On failure, let metadata resolution determine whether the
+		// error belongs at open or on first pull, just as before.
+		if err == nil && len(ptypes.types) == 0 {
+			c.pending = wp
+			// Keep caller-visible metadata separate from a plan that
+			// can outlive this cursor in the prepared statement.
+			names, types = slices.Clone(wp.body.columnNames()), typeNames(wp.body.columnTypes())
+			if ptypes.uncacheable {
+				c.fill = nil
+			}
+		}
+	}
+	if c.cached == nil && c.pending == nil {
 		var err error
 		names, types, err = db.deferredColumnMeta(stmt)
 		if err != nil {
 			return nil, false, err
 		}
 	}
-	c.eng = db.snapshotEngine()
 	if db.session.capturePlan {
 		c.eng.explainActual = newActualCostProfile()
 	}
 	return &Rows{paths: c.eng.paths, profile: c.eng.explainActual, columnNames: names, columnTypes: types, cursor: c}, true, nil
 }
 
-// deferredColumnMeta resolves the output column names + type names of a top-level set operation /
-// pure-query WITH by planning only (no execution) — fills a deferredCursor's Rows metadata before its
-// first pull (tryDeferredQuery). Mirrors the planning prefix of runSetOp / runWith exactly so the
-// metadata matches the deferred run's. Bound params are not needed: column names/types never depend on
-// bound values.
+// deferredColumnMeta supplies metadata when the cursor has no executable
+// plan yet. Names and types are independent of parameter values.
 func (db *engine) deferredColumnMeta(stmt statement) ([]string, []string, error) {
 	ptypes := &paramTypes{metadataOnly: true}
 	var plan queryPlan
@@ -1394,45 +1398,34 @@ func (db *engine) deferredColumnMeta(stmt statement) ([]string, []string, error)
 	return plan.columnNames(), typeNames(plan.columnTypes()), nil
 }
 
-// deferredQuery is the deferred query payload for a top-level set operation / pure-query WITH (exactly
-// one field is set). Run via the eager runSetOp / runWith verbatim so the rows + cost match Execute
-// exactly (streaming.md §6).
+// deferredQuery holds exactly one top-level read-only query.
 type deferredQuery struct {
 	setop *setOp
 	with  *withQuery
 }
 
-// deferredCursor is the lazy DEFERRED pull pipeline behind a Query Rows cursor for a top-level set
-// operation / pure-query WITH (spec/design/streaming.md §7). It owns a frozen snapshot engine (§5), the
-// query AST, and the bound params; on its FIRST nextRow it runs the whole runSetOp / runWith to
-// completion (so a cost abort / cancellation / trap surfaces during iteration, not at Query — §6),
-// records the accrued cost, and yields the materialized result ONE row at a time. The input is still
-// buffered (a set op dedups / a WITH materializes — it must), so the win here is only lazy-yield: the
-// work is deferred to the first pull and the result rows are handed out incrementally rather than
-// wrapped in an eager outcome. Under full drain the rows + total cost are byte-identical to the eager
-// path (it drives the SAME runSetOp / runWith, §6).
+// deferredCursor owns the snapshot and any private plan until first
+// pull. Cost aborts, cancellation and traps surface during iteration.
 type deferredCursor struct {
-	plan   []PlanNode
-	cached *cachedWith
-	fill   *stmtCache
-	core   *sharedCore
-	eng    *engine
-	query  deferredQuery
-	params []Value
-	ran    bool      // has the query run? (it runs on the first nextRow)
-	rows   [][]Value // the materialized result, valid once ran
-	idx    int
-	cost   int64 // 0 until the first pull runs the query, then selectResult.cost (final)
-	done   bool  // exhausted or closed — then nextRow is a no-op
+	plan    []PlanNode
+	cached  *cachedWith
+	pending *withPlan // private until first pull, may contain mutable folds
+	fill    *stmtCache
+	core    *sharedCore
+	eng     *engine
+	query   deferredQuery
+	params  []Value
+	ran     bool      // has the query run? (it runs on the first nextRow)
+	rows    [][]Value // the materialized result, valid once ran
+	idx     int
+	cost    int64 // 0 until the first pull runs the query, then selectResult.cost (final)
+	done    bool  // exhausted or closed — then nextRow is a no-op
 }
 
 func (c *deferredCursor) nextRow() ([]Value, bool, error) {
 	if c.done {
 		return nil, false, nil
 	}
-	// Run the whole set op / WITH on the FIRST pull (streaming.md §7), reusing the eager runSetOp /
-	// runWith verbatim so the rows + cost match Execute exactly. A mid-run cost abort / cancellation /
-	// arithmetic trap surfaces HERE (during iteration), not at Query (streaming.md §6).
 	if !c.ran {
 		var r selectResult
 		var err error
@@ -1440,17 +1433,23 @@ func (c *deferredCursor) nextRow() ([]Value, bool, error) {
 		if c.eng.session.capturePlan {
 			capture = &c.plan
 		}
-		if c.query.setop != nil {
+		switch {
+		case c.query.setop != nil:
 			r, err = c.eng.runQueryExpr(queryExpr{SetOp: c.query.setop}, c.params, capture)
-		} else {
-			if c.cached != nil {
-				if capture != nil {
-					*capture = c.eng.capturePlan(queryPlan{with: &c.cached.withPlan})
-				}
-				r, err = c.eng.execWithPlan(&c.cached.withPlan, nil, nil, cteCtx{})
-			} else {
-				r, err = c.eng.runWithDeferred(c.query.with, c.params, c.fill, c.core, capture)
+		case c.cached != nil:
+			if capture != nil {
+				*capture = c.eng.capturePlan(queryPlan{with: &c.cached.withPlan})
 			}
+			r, err = c.eng.execWithPlan(&c.cached.withPlan, nil, nil, cteCtx{})
+		case c.pending != nil:
+			wp := c.pending
+			c.pending = nil
+			r, err = c.eng.execTopWith(wp, nil, capture)
+			if err == nil && c.fill != nil {
+				c.eng.cacheWith(wp, c.fill, c.core)
+			}
+		default:
+			r, err = c.eng.runWithDeferred(c.query.with, c.params, capture)
 		}
 		if err != nil {
 			return nil, false, err
@@ -1476,6 +1475,7 @@ func (c *deferredCursor) costAccrued() int64 { return c.cost }
 // (GC-reclaimed) and the watermark deregister lives on the Rows (streaming.md §5). Idempotent.
 func (c *deferredCursor) close() {
 	c.done = true
+	c.pending = nil
 	c.rows = nil
 }
 

@@ -180,7 +180,7 @@ func nonTrapping(e *rExpr) bool {
 	if nodeTrapClass(e) == trapMay {
 		return false
 	}
-	for _, c := range rexprChildren(e) {
+	for c := range e.children {
 		if !nonTrapping(c) {
 			return false
 		}
@@ -195,7 +195,7 @@ func conjunctLossy(e *rExpr) bool {
 	if (e.kind == reCast || e.kind == reScalarFunc || e.kind == reCasing || e.kind == reHostFunc) && nodeTrapClass(e) == trapNoneLossy {
 		return true
 	}
-	for _, c := range rexprChildren(e) {
+	for c := range e.children {
 		if conjunctLossy(c) {
 			return true
 		}

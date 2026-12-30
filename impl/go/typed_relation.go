@@ -16,10 +16,11 @@ type relationBuffer struct {
 }
 
 type typedRelation struct {
-	types  []colType
-	blocks []typedBlock
-	text   retainedText
-	n      int
+	types   []colType
+	blocks  []typedBlock
+	text    retainedText
+	n       int
+	storage *ctePayloads // optional, private to one materialized producer
 }
 
 // Borrowed and owned results use the same resolved layouts.
@@ -124,7 +125,7 @@ func (r *typedRelation) measureBlock(k int, mask []bool, active *[4]uint64) int6
 func (r *typedRelation) writableBlock() *typedBlock {
 	if r.n%typedBatchRows == 0 {
 		b := typedBlock{columns: make([]batchColumn, len(r.types))}
-		initBlockColumns(b.columns, r.types, true)
+		initBlockColumns(b.columns, r.types, true, r.storage)
 		r.blocks = append(r.blocks, b)
 	}
 	return &r.blocks[len(r.blocks)-1]
@@ -325,7 +326,7 @@ func (db *engine) relationSchema(q *queryPlan, ctes *cteCtx) []colType {
 	return types
 }
 
-func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, ctes cteCtx) (relationBuffer, int64, error) {
+func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, ctes cteCtx, materialized bool) (relationBuffer, int64, error) {
 	types := db.relationSchema(q, &ctes)
 	if types == nil {
 		r, err := db.execQueryPlan(q, outer, params, ctes)
@@ -333,13 +334,16 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 		db.paths.add("project/row", int64(len(r.rows)), int64(len(r.rows)), -1)
 		return relationBuffer{rows: rowsFromValues(r.rows)}, r.cost, err
 	}
-	return db.execTypedRelation(q, types, outer, params, ctes, nil)
+	dest := &typedRelation{types: types}
+	if materialized {
+		dest.storage = takeCTEPayloads()
+	}
+	return db.execTypedRelation(q, dest, outer, params, ctes, nil)
 }
 
 // A single aggregate reader may own a selection over a sealed input.
 // Other callers need a dense result that supports random row access.
-func (db *engine) execTypedRelation(q *queryPlan, types []colType, outer []storedRow, params []Value, ctes cteCtx, reader *typedReader) (relationBuffer, int64, error) {
-	dest := &typedRelation{types: types}
+func (db *engine) execTypedRelation(q *queryPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx, reader *typedReader) (relationBuffer, int64, error) {
 	cost, err := db.appendQuery(q, dest, outer, params, ctes, reader)
 	if err != nil {
 		return relationBuffer{}, 0, err
@@ -594,7 +598,7 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		if len(p.rels) == 1 && p.isAgg && r.countKey == nil {
 			consumer = r
 		}
-		result, cost, err := db.execTypedRelation(body, types, outer, env.params, env.ctes, consumer)
+		result, cost, err := db.execTypedRelation(body, &typedRelation{types: types}, outer, env.params, env.ctes, consumer)
 		if err != nil {
 			return nil, err
 		}
@@ -1203,6 +1207,7 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 	if int64(r.count) > math.MaxUint32 || !g.bind(r, r.source.types) {
 		return false, nil
 	}
+	defer g.fold.releaseDense()
 	d, t := g.fold.dense, r.extrema
 	mark := m.mark()
 	free := min(int64(groups.budget)-groups.bytes, m.query.limit-mark.queryUsed)

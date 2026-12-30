@@ -2002,7 +2002,7 @@ func hasCorrelatedSubquery(e *rExpr) bool {
 		}
 		return hasCorrelatedSubquery(node)
 	}
-	for _, child := range rexprChildren(e) {
+	for child := range e.children {
 		if hasCorrelatedSubquery(child) {
 			return true
 		}

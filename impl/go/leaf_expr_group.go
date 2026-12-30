@@ -28,7 +28,7 @@ func packedExpression(e *rExpr) bool {
 	case reColumn, reParam, reConstInt, reConstFloat32, reConstFloat64, reConstText, reConstBool, reConstNull:
 		return true
 	case reArith, reNeg, reCasing, reIsNull, reCompare, reDistinct, reAnd, reOr, reNot, reCase, reCoalesce, reNullIf, reGreatestLeast:
-		for _, child := range rexprChildren(e) {
+		for child := range e.children {
 			if !packedExpression(child) {
 				return false
 			}

@@ -58,7 +58,7 @@ func rejectOuterLevelAggregate(ag *aggCtx, before int) error {
 		case reOuterColumn:
 			outer = true
 		}
-		for _, c := range rexprChildren(e) {
+		for c := range e.children {
 			push(c)
 		}
 	}

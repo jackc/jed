@@ -437,7 +437,7 @@ func (db *engine) planDmCte(lname string, body *cteBody, bindings []*cteBinding,
 // in list order (a later body sees the earlier buffers); (5) fold + EXECUTE the main body with the
 // CTE context. Cost composes like set operations — a sum of the parts.
 func (db *engine) runWith(wq *withQuery, params []Value) (selectResult, error) {
-	return db.runWithDeferred(wq, params, nil, nil, nil)
+	return db.runWithDeferred(wq, params, nil)
 }
 
 // The sole expanded input accounts for every persistent relation in this WITH.
@@ -449,33 +449,37 @@ type cachedWith struct {
 	producer *selectPlan
 }
 
-func (db *engine) runWithDeferred(wq *withQuery, params []Value, fill *stmtCache, core *sharedCore, capture *[]PlanNode) (selectResult, error) {
+// planTopWith constructs a fresh plan without executing any part of it.
+// A deferred cursor can also use this plan for the output metadata.
+func (db *engine) planTopWith(wq *withQuery, ptypes *paramTypes) (*withPlan, error) {
 	bodyQ := wq.Body.AsQuery()
 	primary := ctePrimary{body: &wq.Body}
 	// A single direct reference plans this producer at the reference. Its
 	// definition needs only output metadata, so don't run join search twice.
 	direct := false
-	if len(wq.Ctes) == 1 && !wq.Recursive && bodyQ.Select != nil {
+	if len(wq.Ctes) == 1 && !wq.Recursive && bodyQ.Select != nil && (wq.Ctes[0].Materialized == nil || !*wq.Ctes[0].Materialized) {
 		t := bodyQ.Select.From
 		direct = t != nil && !t.IsFunc && t.DB == nil && t.Name == wq.Ctes[0].Name &&
 			cteInlineCandidates(wq.Ctes, []int{0}, primary)[0]
 	}
-	planAll := func(ptypes *paramTypes) ([]*cteBinding, queryPlan, error) {
-		ptypes.metadataOnly = direct
-		bindings, err := db.planCteBindings(wq.Ctes, wq.Recursive, nil, nil, ptypes, primary)
-		ptypes.metadataOnly = false
-		if err != nil {
-			return nil, queryPlan{}, err
-		}
-		// (2) Plan the main body with all bindings visible (the pure-query path always has a query
-		//     primary — a data-modifying primary routes to executeWithDml).
-		plan, err := db.planQuery(*bodyQ, nil, bindings, ptypes)
-		return bindings, plan, err
+	ptypes.metadataOnly = direct
+	bindings, err := db.planCteBindings(wq.Ctes, wq.Recursive, nil, nil, ptypes, primary)
+	ptypes.metadataOnly = false
+	if err != nil {
+		return nil, err
 	}
+	plan, err := db.planQuery(*bodyQ, nil, bindings, ptypes)
+	if err != nil {
+		return nil, err
+	}
+	return &withPlan{bindings: bindings, body: plan}, nil
+}
+
+func (db *engine) runWithDeferred(wq *withQuery, params []Value, capture *[]PlanNode) (selectResult, error) {
 	planning := db.beginPlanning()
 	defer planning.end()
 	ptypes := &paramTypes{}
-	bindings, plan, err := planAll(ptypes)
+	wp, err := db.planTopWith(wq, ptypes)
 	if err != nil {
 		return selectResult{}, err
 	}
@@ -488,29 +492,36 @@ func (db *engine) runWithDeferred(wq *withQuery, params []Value, fill *stmtCache
 		return selectResult{}, err
 	}
 	if planning.bind(bound) {
-		if bindings, plan, err = planAll(&paramTypes{}); err != nil {
+		if wp, err = db.planTopWith(wq, &paramTypes{}); err != nil {
 			return selectResult{}, err
 		}
 	}
+	return db.execTopWith(wp, bound, capture)
+}
+
+// execTopWith consumes a private plan. Unlike a prepared cache hit, the
+// bindings and the main body may still need execution-local folds.
+func (db *engine) execTopWith(wp *withPlan, bound []Value, capture *[]PlanNode) (selectResult, error) {
+	bindings := wp.bindings
 	if err := db.foldUncorrelatedInBindings(bindings, bound); err != nil {
 		return selectResult{}, err
 	}
-	modes := cteModes(bindings)
+	wp.modes = cteModes(bindings)
 	if capture != nil {
-		*capture = db.capturePlan(queryPlan{with: &withPlan{bindings: bindings, modes: modes, body: plan}})
+		*capture = db.capturePlan(queryPlan{with: wp})
 	}
-	buffers, totalCost, err := db.materializeCtes(bindings, modes, bound, cteCtx{}, nil)
+	buffers, totalCost, err := db.materializeCtes(bindings, wp.modes, bound, cteCtx{}, nil)
 	if err != nil {
 		return selectResult{}, err
 	}
 
 	// (5) Fold + execute the main body against the full CTE context.
-	ctx := topLevelCteCtx(modes, bindings, buffers)
+	ctx := topLevelCteCtx(wp.modes, bindings, buffers)
 	var subqueryCost int64
-	if err := db.foldUncorrelatedInPlan(&plan, bound, ctx, &subqueryCost); err != nil {
+	if err := db.foldUncorrelatedInPlan(&wp.body, bound, ctx, &subqueryCost); err != nil {
 		return selectResult{}, err
 	}
-	r, err := db.execQueryPlan(&plan, nil, bound, ctx)
+	r, err := db.execQueryPlan(&wp.body, nil, bound, ctx)
 	if err != nil {
 		return selectResult{}, err
 	}
@@ -520,19 +531,22 @@ func (db *engine) runWithDeferred(wq *withQuery, params []Value, fill *stmtCache
 		return selectResult{}, err
 	}
 	db.explainActual.recordParent("WITH", r.cost)
-	if fill != nil && !ptypes.uncacheable && len(bindings) == 1 && bindings[0].expanded &&
-		plan.sel != nil && len(plan.sel.rels) == 1 {
-		rel := plan.sel.rels[0]
-		if rel.cte != nil && *rel.cte == 0 && rel.derived != nil && rel.derived.sel != nil && db.planCacheable(rel.derived.sel) {
-			if inputs, ok := db.estimatorInputs(rel.derived.sel); ok {
-				fill.with.Store(&cachedWith{
-					withPlan: withPlan{bindings: bindings, modes: modes, body: plan},
-					core:     core, producer: rel.derived.sel, inputs: inputs,
-				})
-			}
-		}
-	}
 	return r, nil
+}
+
+// Only the sole expanded base-table producer is eligible for reuse by
+// another cursor. Publish after the first successful execution.
+func (db *engine) cacheWith(wp *withPlan, fill *stmtCache, core *sharedCore) {
+	if len(wp.bindings) != 1 || !wp.bindings[0].expanded || wp.body.sel == nil || len(wp.body.sel.rels) != 1 {
+		return
+	}
+	rel := wp.body.sel.rels[0]
+	if rel.cte == nil || *rel.cte != 0 || rel.derived == nil || rel.derived.sel == nil || !db.planCacheable(rel.derived.sel) {
+		return
+	}
+	if inputs, ok := db.estimatorInputs(rel.derived.sel); ok {
+		fill.with.Store(&cachedWith{withPlan: *wp, core: core, producer: rel.derived.sel, inputs: inputs})
+	}
 }
 
 // Check combined WITH costs without charging the session a second time.
@@ -576,7 +590,7 @@ func (db *engine) materializeCtes(bindings []*cteBinding, modes []cteMode, bound
 		case modes[i] == cteMaterialize:
 			ctx := inherited.extend(outer, modes[:i], bindings[:i], buffers)
 			cplan := bindings[i].plan
-			r, cost, err := db.execRelation(&cplan, outer, bound, ctx)
+			r, cost, err := db.execRelation(&cplan, outer, bound, ctx, true)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -793,11 +807,18 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 // releaseCteBuffers releases a WITH's CTE buffers, which die with the statement part that
 // materialized them (memory.md §5.3) — essential for a nested WITH re-run per outer row.
 func releaseCteBuffers(acct queryAccount, buffers []relationBuffer) {
-	if !acct.active() {
-		return
+	if acct.active() {
+		for _, buf := range buffers {
+			acct.release(buf.bytes(acct))
+		}
 	}
+	// Later buffers may share earlier columns. Finish accounting for
+	// every reference before returning any producer's private arrays.
 	for _, buf := range buffers {
-		acct.release(buf.bytes(acct))
+		if r := buf.native; r != nil && r.storage != nil {
+			r.storage.release()
+			r.storage = nil
+		}
 	}
 }
 
@@ -1602,11 +1623,32 @@ func cteRefsQuery(qe queryExpr, visit cteRefVisitor) int {
 // expressions' sublinks.
 func cteRefsSelect(s *selectStmt, visit cteRefVisitor) int {
 	n := 0
-	for _, tref := range fromRelations(s) {
-		n += cteRefsTableref(tref, visit)
+	if s.From != nil {
+		n += cteRefsTableref(s.From, visit)
 	}
-	for _, e := range selectExprs(s) {
-		n += cteRefsExpr(e, visit)
+	for i := range s.Joins {
+		n += cteRefsTableref(&s.Joins[i].Table, visit)
+	}
+	// Walk in place. Even the common column-only case used to copy
+	// every syntax node into a temporary slice for each reference count.
+	for i := range s.Items.Items {
+		n += cteRefsExpr(s.Items.Items[i].Expr, visit)
+	}
+	if s.Filter != nil {
+		n += cteRefsExpr(*s.Filter, visit)
+	}
+	for i := range s.GroupBy {
+		s.GroupBy[i].forEachExpr(func(e *exprNode) {
+			n += cteRefsExpr(*e, visit)
+		})
+	}
+	if s.Having != nil {
+		n += cteRefsExpr(*s.Having, visit)
+	}
+	for i := range s.Joins {
+		if on := s.Joins[i].On; on != nil {
+			n += cteRefsExpr(*on, visit)
+		}
 	}
 	n += cteRefsOrderKeys(s.DistinctOn, visit) + cteRefsOrderKeys(s.OrderBy, visit)
 	for i := range s.Windows {
@@ -1954,32 +1996,6 @@ func fromRelations(s *selectStmt) []*tableRef {
 		rels = append(rels, &s.Joins[i].Table)
 	}
 	return rels
-}
-
-// selectExprs collects items, WHERE, GROUP BY, HAVING and JOIN conditions. The reference
-// walker handles DISTINCT ON, ORDER BY and named windows separately.
-func selectExprs(s *selectStmt) []exprNode {
-	var v []exprNode
-	for _, it := range s.Items.Items {
-		v = append(v, it.Expr)
-	}
-	if s.Filter != nil {
-		v = append(v, *s.Filter)
-	}
-	for i := range s.GroupBy {
-		s.GroupBy[i].forEachExpr(func(e *exprNode) {
-			v = append(v, *e)
-		})
-	}
-	if s.Having != nil {
-		v = append(v, *s.Having)
-	}
-	for i := range s.Joins {
-		if s.Joins[i].On != nil {
-			v = append(v, *s.Joins[i].On)
-		}
-	}
-	return v
 }
 
 // checkRecursiveColumnTypes checks a recursive CTE's column types (recursive-cte.md §2): the output
@@ -2362,7 +2378,7 @@ func (db *engine) execQueryPlan(plan *queryPlan, outer []storedRow, params []Val
 func (db *engine) execHiddenQueryPlan(plan *queryPlan, outer []storedRow, params []Value, ctes cteCtx) (relationBuffer, int64, error) {
 	db.explainActual.beginFrame()
 	defer db.explainActual.discardFrame()
-	return db.execRelation(plan, outer, params, ctes)
+	return db.execRelation(plan, outer, params, ctes, false)
 }
 
 // execWithPlan executes a nested WITH plan (spec/design/cte.md §7): retain the exact inherited

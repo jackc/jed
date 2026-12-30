@@ -757,7 +757,8 @@ always true and the row constructor is outside the direct fold's
   **leaf_relation** compares independent selections of repeated columns
   in a materialized result against inline evaluation. Test an empty
   reader, a selection across a block boundary and a full scan on results
-  ending just before, at and just after a full block.
+  ending just before, at and just after a full block. Alternate this with
+  simultaneous producers of different widths and NULL patterns.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

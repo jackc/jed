@@ -49,7 +49,7 @@ func walkScalarCalls(node *rExpr, includeSQL bool, visit func(n *rExpr, fn int) 
 			return err
 		}
 	}
-	for _, child := range rexprChildren(node) {
+	for child := range node.children {
 		if err := walkScalarCalls(child, includeSQL, visit); err != nil {
 			return err
 		}

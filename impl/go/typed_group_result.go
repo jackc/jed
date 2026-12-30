@@ -106,7 +106,7 @@ func observesGroupAccount(e *rExpr) bool {
 	if e.kind == reInitPlan || e.kind == reSubquery || e.kind == reHostFunc {
 		return true
 	}
-	for _, child := range rexprChildren(e) {
+	for child := range e.children {
 		if observesGroupAccount(child) {
 			return true
 		}

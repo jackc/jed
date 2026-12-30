@@ -996,6 +996,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			if ok && grouped {
 				path = "group/packed"
 				groupedFold = &groupFold{decimalGrowth: fold.decimalGrowth, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
+				// Do not pin a retired fold across the remaining scan or spill.
+				defer func() { groupedFold.releaseDense() }()
 				groupedFold.reuse = sharedAggregates(fold.specs, nil, meter, true)
 				// An independent mask per group would widen the same float
 				// slots and build their order words once for every key.
@@ -1316,6 +1318,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				if err := p.materializeDense(&groups, registerGroup, meter); err != nil {
 					return err
 				}
+				p.releaseDense()
 			}
 			if visited&255 == 0 {
 				if err := checkpoint(); err != nil {
@@ -2347,7 +2350,7 @@ func callsHost(e *rExpr) bool {
 	if e.kind == reHostFunc {
 		return true
 	}
-	for _, c := range rexprChildren(e) {
+	for c := range e.children {
 		if callsHost(c) {
 			return true
 		}

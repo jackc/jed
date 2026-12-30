@@ -968,7 +968,7 @@ func (k *integrityChecker) readsUnavailableCollation(table *catTable, node *rExp
 	if node.kind == reColumn && node.index < len(table.Columns) && k.collationUnavailable(table.Columns[node.index].Collation) {
 		return true
 	}
-	for _, child := range rexprChildren(node) {
+	for child := range node.children {
 		if k.readsUnavailableCollation(table, child) {
 			return true
 		}

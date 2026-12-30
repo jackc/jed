@@ -408,6 +408,14 @@ independently — the P6.4 precedent):
   Verified per core by unit tests (`query()` == `execute()` rows + cost across every set-op kind +
   recursive/aggregate/join `WITH`, the run-fully-on-first-pull cost, the snapshot pin + watermark, the
   mid-drain abort, the data-modifying-`WITH` fallback).
+  A cursor may use one complete, private plan for both metadata and
+  execution. Go does this for parameterless read-only `WITH` on a cache
+  miss. Resolve against the pinned snapshot at open, retaining no result
+  or group state. Preserve the distinction between metadata errors and
+  failures that can occur only at execution. Binding, execution-time
+  folding, observations and materialization still belong to first pull.
+  Drop the private plan after use or early close. This does not extend
+  [prepared plan cache eligibility](api.md#24-prepare--execute--query).
 - **S7 — lazy `exec_streaming_sort` output.** ✅ **Landed (all three cores).** The streaming external
   sort (`spec/design/spill.md` §5) buffered its **input** through the `Sorter` already, but its
   **output** was an `Emitter::Final` — the full windowed result `Vec` was built (and `row_produced` +

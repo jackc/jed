@@ -1,7 +1,5 @@
 package jed
 
-import "slices"
-
 // Resolved-expression and plan-node type definitions (mirrors impl/rust executor.rs). This file is
 // the type vocabulary the resolver produces and the executor consumes: the resolved-type lattice
 // (rtKind/resolvedType/compositeRType and promote/assignableTo/rtName), the resolved-expression node
@@ -1578,9 +1576,6 @@ func (e *rExpr) children(yield func(*rExpr) bool) {
 		}
 	}
 }
-
-// rexprChildren collects children into a slice.
-func rexprChildren(e *rExpr) []*rExpr { return slices.Collect(e.children) }
 
 // initPlan is an uncorrelated subquery's once-per-statement state (grammar.md §26, cost.md §3
 // "Subqueries"): it runs the first time an evaluation reaches its reInitPlan node, or when its query

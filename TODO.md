@@ -897,6 +897,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Share immutable storage and avoid intermediate copies when
     [reading materialized CTEs](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs).
     Keep each reader's positions, window and reductions independent.
+  - [x] [Reduce temporary Go allocations](spec/design/go-typed-execution.md#temporary-planning-storage)
+    in deferred planning, grouping and materialized CTEs under both ceilings.
   - [x] [Computed grouping keys on typed inputs](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
     through buffered CTEs and derived projections with independent readers,
     cost limits and bounded-spill fallback.

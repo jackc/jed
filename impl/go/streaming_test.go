@@ -765,7 +765,7 @@ func TestSortedSpillMergeStreamsLazily(t *testing.T) {
 
 // Every top-level set operation / pure-query WITH: Query (the lazy deferredCursor) must equal Execute
 // (eager) on rows AND total cost under full drain (§6). These route through tryDeferredQuery, which
-// reuses the eager runSetOp / runWith verbatim, so the rows + cost are identical by construction (the
+// shares execution with the eager path, so the rows + cost are identical by construction (the
 // unordered shapes are deterministic here — same snapshot, same code path).
 func TestDeferredMatchesEager(t *testing.T) {
 	t.Parallel()
@@ -782,6 +782,8 @@ func TestDeferredMatchesEager(t *testing.T) {
 		// Pure-query WITH: a CTE feeding a scan, an aggregate, and a join.
 		"WITH x AS (SELECT id, v FROM t WHERE v > 100) SELECT id, v FROM x ORDER BY id",
 		"WITH x AS (SELECT id FROM t) SELECT count(*) FROM x",
+		"WITH x AS MATERIALIZED (SELECT id,v FROM t) SELECT (SELECT sum(v) FROM x),(SELECT count(*) FROM x WHERE id>4)",
+		"WITH x AS MATERIALIZED (SELECT id,v FROM t) SELECT v FROM x WHERE id>5 LIMIT 2",
 		"WITH a AS (SELECT id, v FROM t WHERE id <= 5) SELECT a.id, a.v FROM a JOIN t USING (id) ORDER BY a.id",
 		// A recursive WITH (the working-table fixpoint runs entirely on the first pull).
 		"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 8) SELECT n FROM c ORDER BY n",
@@ -796,6 +798,94 @@ func TestDeferredMatchesEager(t *testing.T) {
 		if sc != ec {
 			t.Fatalf("cost mismatch %q: eager=%d stream=%d", sql, ec, sc)
 		}
+	}
+}
+
+// The corpus cannot keep a prepared cursor open across a write or
+// observe whether two executions share mutable execution-time folds.
+func TestDeferredPrivateWithPlan(t *testing.T) {
+	t.Parallel()
+	db := seededKV(t, 3)
+	s := mustSession(db, SessionOptions{MaxCost: 10000, LifetimeMaxCost: 100000, CapturePlan: true, CapturePaths: true})
+	defer s.Close()
+	stmt, err := s.Prepare("WITH x AS MATERIALIZED (SELECT v FROM t) SELECT (SELECT sum(v) FROM x) AS total")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() (*Rows, *deferredCursor) {
+		r, err := s.queryStmt(stmt.ast, nil, &stmt.sc, &stmt.ic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := r.cursor.(*deferredCursor)
+		if c.pending == nil || r.Cost() != 0 || r.ColumnNames()[0] != "total" {
+			t.Fatal("private plan should supply metadata without executing")
+		}
+		return r, c
+	}
+	unread, c := open()
+	if err := unread.Close(); err != nil || c.pending != nil || unread.Cost() != 0 {
+		t.Fatal("closing unread cursor kept a plan or charged work")
+	}
+	first, a := open()
+	defer first.Close()
+	writer := mustSession(db, SessionOptions{})
+	defer writer.Close()
+	mustExec(t, writer, "INSERT INTO t VALUES (4,40)")
+	second, b := open()
+	defer second.Close()
+	if a.pending == b.pending {
+		t.Fatal("two cursors share mutable bindings")
+	}
+	check := func(r *Rows, c *deferredCursor, want int64) {
+		t.Helper()
+		if !r.Next() || r.Row()[0].num != want || c.pending != nil || r.Next() || r.Err() != nil {
+			t.Fatalf("expected one row with %d, err=%v", want, r.Err())
+		}
+		if r.Cost() == 0 || len(r.Stats().Plan) == 0 || stmt.sc.with.Load() != nil {
+			t.Fatal("lost observations or cached a materialized plan")
+		}
+	}
+	check(second, b, 100)
+	check(first, a, 60)
+}
+
+func TestDeferredWithMetadataIsolation(t *testing.T) {
+	t.Parallel()
+	s := mustSession(seededKV(t, 3), SessionOptions{MaxCost: 10000, LifetimeMaxCost: 100000})
+	defer s.Close()
+	stmt, err := s.Prepare("WITH x AS (SELECT v FROM t) SELECT sum(v) AS total FROM x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First cursor publishes, second consumes, third checks the cache hit.
+	for range 3 {
+		rows, err := s.QueryPrepared(t.Context(), stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows.ColumnNames()[0] != "total" {
+			t.Fatal("cursor metadata leaked into the prepared plan")
+		}
+		rows.ColumnNames()[0] = "changed"
+		if !rows.Next() || rows.Next() || rows.Err() != nil || stmt.sc.with.Load() == nil {
+			t.Fatalf("expected one row and a cached plan, err=%v", rows.Err())
+		}
+		rows.Close()
+	}
+}
+
+func TestDeferredWithMissingBinding(t *testing.T) {
+	t.Parallel()
+	s := mustSession(seededKV(t, 3), SessionOptions{MaxCost: 10000, LifetimeMaxCost: 100000})
+	defer s.Close()
+	rows, err := s.queryValues("WITH p AS MATERIALIZED (SELECT v FROM t WHERE id=$1) SELECT v FROM p", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if rows.Next() || rows.Err() == nil || !strings.Contains(rows.Err().Error(), "bind parameter count mismatch") {
+		t.Fatalf("missing argument should fail on first pull, got %v", rows.Err())
 	}
 }
 

@@ -9216,6 +9216,14 @@ def gen_leaf_relation(seed)
   out << "# max_query_memory_bytes: 1000000"
   q(out, "III", "WITH c AS MATERIALIZED (SELECT k,v*5 AS z FROM t) SELECT (SELECT sum(z) FROM c WHERE k>0),(SELECT count(z) FROM c WHERE k<0),(SELECT count(z) FROM c)", expected)
   q(out, "III", "SELECT sum(CASE WHEN k>0 THEN v*5 END),count(CASE WHEN k<0 THEN v END),count(v) FROM t", expected)
+  # Keep both producers live. Reuse the first reader after the second
+  # has filled its own columns, then repeat in the opposite allocation order.
+  pair = ["p AS MATERIALIZED (SELECT k,v*5 AS z FROM t)", "q AS MATERIALIZED (SELECT v FROM t WHERE k<0)"]
+  [pair, pair.reverse].each do |bindings|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1000000"
+    q(out, "III", "WITH #{bindings.join(',')} SELECT (SELECT sum(z) FROM p WHERE k>0),(SELECT count(v) FROM q),(SELECT count(z) FROM p)", expected)
+  end
   # An empty reader, a computed suffix, an overlapping prefix and the
   # complete input each need their own positions over the same slots.
   size = 767 + seed % 3
