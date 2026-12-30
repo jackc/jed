@@ -2,21 +2,25 @@
 
 module JedNative
   module ServiceDatabase
+    NO_ROLES = {}.freeze
+    NO_STORAGES = [].freeze
+
     def service_storages(writable: false)
       main = @engine.instance_variable_get(:@storage)
       attachments = @engine.instance_variable_get(:@attachments)
-      return main ? [main] : [] if attachments.empty?
+      return main ? [main] : NO_STORAGES if attachments.empty?
       attached = attachments.values.filter_map { |attachment| attachment[:storage] unless writable && attachment[:read_only] }
       ([main].compact + attached).sort_by { |storage| storage.path.b }
     end
 
     def shared_capture(child, pin: false, read: false)
+      storages = service_storages
       if pin || read
-        service_storages.each { |storage| storage.service_begin_read(child) unless child.instance_variable_get(:@service_gates)&.include?(storage) }
+        storages.each { |storage| storage.service_begin_read(child) unless child.instance_variable_get(:@service_gates)&.include?(storage) }
       end
       service_adopt_foreign
       super
-      child.engine.instance_variable_set(:@service_roles, service_storages.to_h { |storage| [storage, storage.service_generation] })
+      child.engine.instance_variable_set(:@service_roles, storages.empty? ? NO_ROLES : storages.to_h { |storage| [storage, storage.service_generation] })
     rescue Exception
       service_storages.each { |storage| storage.service_end_read(child) } unless child.pinned?
       raise

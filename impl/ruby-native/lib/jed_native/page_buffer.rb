@@ -49,7 +49,8 @@ module JedNative
         @latest = nil
         if indices
           selected = indices.to_set
-          @entries.delete_if { |key, _| selected.include?(key & (1 << PAGE_BITS) - 1) }
+          # A GiST node has its own key, whose second part is the page.
+          @entries.delete_if { |key, _| selected.include?(key.is_a?(Array) ? key[1] : key & (1 << PAGE_BITS) - 1) }
         else
           @entries.clear
         end

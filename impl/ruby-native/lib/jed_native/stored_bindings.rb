@@ -31,7 +31,12 @@ module JedNative
       @stored_binding_scope = previous
     end
 
-    def host_registry = @stored_binding_scope ? @stored_binding_scope.first : super
+    # Read for every name and value, so the usual case answers without the definitions' own readers.
+    def host_registry
+      return @stored_binding_scope.first if @stored_binding_scope
+      return super if @stored_definitions && !@stored_definitions.empty?
+      @environment ? @environment.host : HostRegistry::EMPTY
+    end
 
     def host_functions_named(name)
       functions = super

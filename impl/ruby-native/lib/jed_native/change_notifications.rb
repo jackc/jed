@@ -98,7 +98,8 @@ module JedNative
     # Events queued by this thread while the block runs are released together, sorted main first,
     # then attachments by name (§2).
     def commit_hold
-      return yield if Thread.current[:jed_commit_hold]
+      # Without a hook nothing is queued, so nothing need be held.
+      return yield if @commit_hook.nil? || Thread.current[:jed_commit_hold]
       Thread.current[:jed_commit_hold] = [self, []]
       begin
         yield
@@ -115,6 +116,7 @@ module JedNative
     # Deliver the queue one event at a time. A second deliverer (another thread, or a hook's own
     # commit) leaves its events to the first (§2.3).
     def deliver_commit_events
+      return unless @commit_hook
       @notify_mutex.synchronize do
         return if @commit_delivering || @commit_queue.empty? || !@commit_hook
         @commit_delivering = true

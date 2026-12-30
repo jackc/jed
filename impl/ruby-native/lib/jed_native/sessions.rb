@@ -235,7 +235,7 @@ module JedNative
         destination.instance_variable_set(:@dirty, false)
         child.instance_variable_set(:@captured_generation, @publication_generation)
         @pins[child.object_id] = [@logical_version, shared_file_txid] if pin
-        versions = (@domain_versions || {}).dup
+        versions = @domain_versions ? @domain_versions.dup : {}
         versions['main'] = @engine.instance_variable_get(:@storage) ? shared_file_txid : @logical_version
         destination.instance_variable_get(:@attachments).each do |name, attachment|
           versions[name] = attachment[:storage].meta[:txid] if attachment[:storage]
@@ -488,22 +488,23 @@ module JedNative
 
     def statement_writes?(node) = Session.statement_writes?(node)
 
-    WRITING_KINDS = %i[insert update delete merge truncate create_table drop_table alter_table create_view alter_view drop_view create_matview refresh_matview drop_matview alter_matview create_type drop_type alter_type create_enum create_domain alter_domain drop_domain create_function alter_function drop_function create_cast drop_cast create_operator drop_operator create_aggregate drop_aggregate create_index drop_index reindex analyze create_sequence drop_sequence alter_sequence].freeze
+    WRITING_KINDS = %i[insert update delete merge truncate create_table drop_table alter_table create_view alter_view drop_view create_matview refresh_matview drop_matview alter_matview create_type drop_type alter_type create_enum create_domain alter_domain drop_domain create_function alter_function drop_function create_cast drop_cast create_operator drop_operator create_aggregate drop_aggregate create_index drop_index reindex analyze create_sequence drop_sequence alter_sequence].to_h { |kind| [kind, true] }.freeze
 
+    # Whether running the statement can write. A host can change the tree of a prepared statement,
+    # so the answer is read from the tree each time.
     # A nested query is as deep as the parser allows, and a cursor's Fiber has a small stack.
     def self.statement_writes?(statement)
       pending = [statement]
       while (node = pending.pop)
+        if node.is_a?(Array)
+          node.each { |item| pending << item if item.is_a?(Hash) || item.is_a?(Array) }
+          next
+        end
         next unless node.is_a?(Hash)
         kind = node[:kind]
         next if kind == :explain && !node[:analyze]
-        return true if WRITING_KINDS.include?(kind) || kind == :call && %w[nextval setval].include?(node[:name])
-        node.each_value do |value|
-          case value
-          when Hash then pending << value
-          when Array then pending.concat(value.flatten.grep(Hash))
-          end
-        end
+        return true if WRITING_KINDS.key?(kind) || kind == :call && (node[:name] == 'nextval' || node[:name] == 'setval')
+        node.each_value { |value| pending << value if value.is_a?(Hash) || value.is_a?(Array) }
       end
       false
     end
