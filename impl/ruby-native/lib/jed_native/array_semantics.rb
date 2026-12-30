@@ -148,8 +148,9 @@ module JedNative
       end
       if %w[|| @> <@ &&].include?(operator)
         # Beside a float array, a decimal or integer constant reads as a float;
-        # any other pair keeps its own types.
-        [[left, right], [right, left]].each do |value, sibling|
+        # any other pair keeps its own types. The left array of a containment
+        # operator is typed by itself.
+        [[left, right], [right, left]].first(operator == '||' ? 2 : 1).each do |sibling, value|
           target = sibling.type.delete_suffix('[]')
           next unless sibling.type.end_with?('[]') && %w[f32 f64].include?(target)
           elements = value.kind == :array ? value.args : [value]

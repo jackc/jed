@@ -255,7 +255,7 @@ module JedNative
 
     def validate_explicit_cast(arg, target)
       source = arg.type
-      return if source == target || %w[unknown null record].include?(source) || arg.kind == :param
+      return if source == target || %w[unknown null record].include?(source)
       return if source == 'text' && arg.kind == :literal && arg.extra&.dig(:untyped)
 
       from, to = source.delete_suffix('[]'), target.delete_suffix('[]')

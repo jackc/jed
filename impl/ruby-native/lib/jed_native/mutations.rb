@@ -273,6 +273,10 @@ module JedNative
     # An INSERT ... VALUES slot of the wrong type. A bare literal is read as it is stored.
     def require_slot(t, expression, column, node, start)
       require_assignable(expression, column)
+      # An array of rows is a literal over ROW, and otherwise a record[].
+      if expression.kind == :array && expression.args.any? { |arg| arg.kind == :row && arg.extra&.dig(:parenthesized) }
+        raise Error.new('42804', "column #{column[:name]} is of type #{column[:type]} but expression is of type record[]")
+      end
     rescue Error => error
       bare = node[:kind] == :literal && SourcePosition.of(node) == start
       store_error(error, t) if bare && stored_literal?(node, column[:type])

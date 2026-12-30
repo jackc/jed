@@ -116,6 +116,8 @@ module JedNative
     def literal_container?(expression)
       return true if %i[literal param].include?(expression.kind)
       return false unless %i[array row].include?(expression.kind)
+      # Only a row written with ROW is a literal (grammar.ebnf literal_value).
+      return false if expression.extra&.dig(:parenthesized)
       # Free only over elements written as literals. A typed literal outside the
       # fold domain kept its constructor from folding, so it was never a bare one.
       return false if expression.args.any? do |arg|
