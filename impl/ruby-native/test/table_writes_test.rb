@@ -101,6 +101,33 @@ module RubyTableWritesTest
     end
   end
 
+  # Counts the tables an engine describes for a commit.
+  module CountExports
+    attr_accessor :exported
+    def export_table_state(table) = (self.exported = exported.to_a << table[:name]) && super
+  end
+
+  # A commit describes the tables it changed, and one whose definition refers to a changed table.
+  def self.changed_table_exports(directory)
+    [JedNative::Database.new, JedNative.create(File.join(directory, 'exports'), locking: :none)].each do |database|
+      5.times { |i| database.execute("CREATE TABLE t#{i} (id i32 PRIMARY KEY, v text)") }
+      database.execute('CREATE TABLE c (id i32 PRIMARY KEY, p i32 REFERENCES t1)')
+      database.execute('CREATE INDEX t2_v ON t2 (v)')
+      session = database.session
+      session.engine.singleton_class.prepend(CountExports)
+      { "INSERT INTO t2 VALUES (1, 'x')" => %w[t2], "UPDATE t2 SET v = 'y'" => %w[t2], 'INSERT INTO t1 (id) VALUES (1)' => %w[t1],
+        'INSERT INTO c VALUES (1, 1)' => %w[c], 'ALTER TABLE t1 RENAME TO parent' => %w[c parent] }.each do |sql, names|
+        session.engine.exported = []
+        session.execute(sql)
+        raise "#{sql} described #{session.engine.exported.uniq.sort}" unless session.engine.exported.uniq.sort == names
+      end
+      session.close
+      raise 'a kept export lost a change' unless database.execute('SELECT p FROM c').rows == [[1]] && database.integrity_check.findings.empty?
+    ensure
+      database.close
+    end
+  end
+
   # An ALTER TABLE that stores no row again reads no row and keeps every tree (alter.md §2).
   def self.catalog_only_alters(directory)
     alters = ['ALTER TABLE t RENAME COLUMN v TO w', 'ALTER TABLE t ALTER COLUMN w SET DEFAULT 3', 'ALTER TABLE t RENAME CONSTRAINT t_v_key TO unique_w',
@@ -237,9 +264,10 @@ module RubyTableWritesTest
       catalog_only_alters(directory)
       unchanged_values(directory)
       reindex(directory)
+      changed_table_exports(directory)
     end
     puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, emptied indexes stay empty after reopen, ' \
-         'catalog-only ALTERs and REINDEX keep every table tree, and mutations commit whatever values they leave'
+         'catalog-only ALTERs and REINDEX keep every table tree, mutations commit whatever values they leave, and a commit describes the tables it changed'
   end
 end
 
