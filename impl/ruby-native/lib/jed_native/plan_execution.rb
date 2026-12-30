@@ -6,16 +6,20 @@ module JedNative
   # holds the lanes that pull rows through one at a time instead.
   module PlanExecution
     # What one statement's plans share while they run: the rows of common
-    # tables, and the enclosing rows their WITH was run under, by CommonTable; the EXISTS probes of the blocks being run, by
-    # expression; and the profile EXPLAIN ANALYZE reads.
+    # tables and the enclosing rows their WITH ran under, by CommonTable; the
+    # EXISTS probes of the blocks being run, by expression; and the profile
+    # EXPLAIN ANALYZE reads.
     PlanRun = Struct.new(:common, :frames, :existence, :profile)
 
     # What execution derives from a SelectPlan once.
     BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, keyword_init: true)
 
-    # A plan is good while everything it was resolved against is unchanged.
-    CachedPlan = Struct.new(:plan, :params, :types, :context, :tables, :views)
+    # A statement's plans, good while everything they were resolved against is
+    # unchanged. Each serves the parameters its planner would read alike.
+    CachedPlans = Struct.new(:types, :context, :tables, :views, :plans)
+    CustomPlan = Struct.new(:planner, :plan)
     PLAN_CACHE_ENTRIES = 64
+    CUSTOM_PLANS = 8
 
     def accounts_memory? = !@query_memory.nil?
 
@@ -39,7 +43,13 @@ module JedNative
     def plan_driven?(statement)
       return false if @query_planner || @explain_runtime_plans || @explain_profile_frames || @native_plans_disabled
       return false unless @outer.empty? && @ctes.empty? && @cte_read_tables.nil?
-      !(statement[:kind] == :select && cacheable_select?(statement))
+      !(statement[:kind] == :select && cacheable_select?(statement) && !indexed_source?(statement))
+    end
+
+    def indexed_source?(statement)
+      source = statement[:from]&.first
+      stored = source && @tables[source[:name]]
+      !stored.nil? && %i[native_secondary_metadata native_auxiliary_indexes].any? { |indexes| !(stored[indexes] || {}).empty? }
     end
 
     def execution_plan(statement)
@@ -47,15 +57,19 @@ module JedNative
       types = @native_binding_types
       cached = @native_execution_plans[statement]
       context = read_plan_context
-      if cached && cached.params.eql?(@params) && cached.types == types && cached.context == context &&
-         same_objects?(cached.tables, @tables) && same_objects?(cached.views, @views)
-        return cached.plan
+      unless cached && cached.types == types && cached.context == context &&
+             same_objects?(cached.tables, @tables) && same_objects?(cached.views, @views)
+        @native_execution_plans.shift if @native_execution_plans.length >= PLAN_CACHE_ENTRIES
+        cached = @native_execution_plans[statement] = CachedPlans.new(types, context, @tables.dup, @views.dup, [])
       end
-      plan = QueryPlanner.new(self, @params).plan(statement)
+      known = cached.plans.find { |custom| custom.planner.same_reads?(@params) }
+      return known.plan if known
+      planner = QueryPlanner.new(self, @params)
+      plan = planner.plan(statement)
       # Deriving the output's collations finds the ones that conflict.
       query_metadata(statement) if labeled_collations?
-      @native_execution_plans.shift if @native_execution_plans.length >= PLAN_CACHE_ENTRIES
-      @native_execution_plans[statement] = CachedPlan.new(plan, @params.dup, types, context, @tables.dup, @views.dup)
+      cached.plans.shift if cached.plans.length >= CUSTOM_PLANS
+      cached.plans << CustomPlan.new(planner, plan)
       plan
     end
 

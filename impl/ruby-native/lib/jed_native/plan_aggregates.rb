@@ -26,7 +26,7 @@ module JedNative
       return false unless plan.relations.length == 1 && access&.kind == :secondary && (access.count_only || access.fold_column)
       # An end no key can equal widens the range, which then needs the filter.
       slot = index_key_slots(plan.relations.first.stored, access.name)[access.equalities.length]
-      (access.range&.terms || []).none? { |term| bound_key(slot, term.op, term.source, nil).nil? }
+      (access.range&.terms || []).none? { |term| bound_key(slot, term.op, term.source, nil).nil? && !every_key?(slot, term) }
     end
 
     def index_groups(plan)

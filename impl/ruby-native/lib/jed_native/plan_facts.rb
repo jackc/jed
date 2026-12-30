@@ -25,11 +25,18 @@ module JedNative
         index = expression.value
         return nil unless @params && index < @params.length
 
+        @values_read[index] = @params[index]
         @bound_literals[expression] ||= literal(expression.type, @params[index])
       end
     end
 
     def null_constant?(expression)
+      if expression && shape(expression).kind == :param
+        index = expression.value
+        return false unless @params && index < @params.length
+
+        return @nulls_read[index] = @params[index].nil?
+      end
       known = constant(expression)
       !known.nil? && known.value.nil?
     end

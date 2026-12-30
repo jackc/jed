@@ -29,6 +29,7 @@ module JedNative
     def initialize(engine, params = [])
       @engine = engine
       @params = params
+      @values_read, @nulls_read = {}, {}
       @shapes = {}.compare_by_identity
       @bound_literals = {}.compare_by_identity
       @localized = {}
@@ -44,6 +45,12 @@ module JedNative
     def plan(statement)
       @requested_statement = statement if statement[:plan_request]
       @engine.with_planner(self) { plan_statement(statement) }
+    end
+
+    # Whether planning with `params` would read what this planner read of its
+    # own (estimator.md §6.1).
+    def same_reads?(params)
+      @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null }
     end
 
     def explain(statement, verbose: false)

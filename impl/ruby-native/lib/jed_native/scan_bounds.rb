@@ -132,6 +132,14 @@ module JedNative
       bound_value_key(slot, operator, bound_value(source, left))
     end
 
+    # Whether every key of the slot's type satisfies a term.
+    def every_key?(slot, term)
+      value = bound_value(term.source, nil)
+      return false if value == :unknown || value.nil?
+      value = normalize_scan_bound(slot.type, value)
+      value != :unmatchable && scan_term_bound(slot.type, term.op, value) == :drop
+    end
+
     def bound_value_key(slot, operator, value)
       return if value == :unknown
       return :empty if value.nil?
