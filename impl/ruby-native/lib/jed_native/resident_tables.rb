@@ -108,7 +108,7 @@ module JedNative
                               native_primary_tree: staged.primary)
       publish_resident_keys(published, base, edits)
       published[:native_primary_metadata] = base[:native_primary_metadata].merge(
-        tree_profile(staged.primary), scan_units: published_scan_units(base, edits, staged.primary)
+        tree_profile(staged.primary), scan_units: published_scan_units(base, edits, staged)
       ).freeze
       publish_resident_indexes(published, base, edits, staged) unless staged_index_metadata(base).empty?
       signatures = resident_signatures(published, page_size)
@@ -134,13 +134,14 @@ module JedNative
       table[:native_primary_index] = IntegerLookup.new(rows, table[:native_primary_ordinal]) if table[:native_primary_ordinal]
     end
 
-    def published_scan_units(base, edits, tree)
+    def published_scan_units(base, edits, staged)
       units = base[:native_primary_metadata][:scan_units]
+      return units if units.empty? && !staged.spilled
       codec, capacity = statistics_codec, storage_capacity(base)
       changed = nil
       edits.each do |key, row|
         before = stored_point(base, key)
-        added = row && record_scan_units(tree_record(codec, tree, key), capacity)
+        added = row && record_scan_units(tree_record(codec, staged.primary, key), capacity)
         next unless added || before && units.key?(before)
         changed ||= units.dup
         changed.delete(before) if before

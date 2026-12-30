@@ -63,6 +63,10 @@ module JedNative
       refuse_always_columns(t, stmt, indices) unless source
       assignment_columns = t[:columns].map { |column| column.merge(nullable: true) }
       positions = Array.new(t[:columns].length) { |ordinal| indices.index(ordinal) unless stmt[:default_values] }
+      # The columns a source fills with integers of their own type, which need no conversion or check.
+      exact = source && t[:columns].each_with_index.map do |column, ordinal|
+        (position = positions[ordinal]) && Types::INTEGER_BITS.key?(column[:type]) && column[:domain].nil? && prepared[position].type == column[:type]
+      end
       # Every VALUES slot is evaluated before a row is coerced to its columns.
       candidates = source ? inputs : inputs.each_with_index.map do |input, row_index|
         values = Array.new(input.length)
@@ -104,6 +108,7 @@ module JedNative
           raise error if error
           expression = source ? prepared[position] : prepared[row_index][position]
           next assign_default(t, values[position], defaults[ordinal], column) unless expression
+          next values[position] if source && exact[ordinal]
           next assign_stored(t, values[position], column, expression) if source
           assign_slot(t, values[position], column, expression, inputs[row_index][position])
         end

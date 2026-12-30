@@ -13,9 +13,10 @@ module JedNative
       def moved? = old_key != new_key
     end
 
-    # The private trees of a table this statement has written.
+    # The private trees of a table this statement has written. `spilled`: some record it placed holds a
+    # value that is not plain inline.
     class StagedTable
-      attr_accessor :primary
+      attr_accessor :primary, :spilled
       attr_reader :base, :indexes
       # `current`: the base's trees hold its rows. Otherwise a TRUNCATE or REFRESH emptied the table
       # earlier in the statement.
@@ -195,7 +196,10 @@ module JedNative
           next unless write.before
           writer.remove(write.old_key) if write.after.nil? || (operation == :merge ? write.moved? : moved)
         end
-        placed_writes(writes, operation).each { |write| writer.put(write.new_key, write.record, write.stored_bytes) }
+        placed_writes(writes, operation).each do |write|
+          writer.put(write.new_key, write.record, write.stored_bytes)
+          staged.spilled ||= !write.record[:forms].all?(:inline)
+        end
       end
       staged.primary = writer.root
     end
