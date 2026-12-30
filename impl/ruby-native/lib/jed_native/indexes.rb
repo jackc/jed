@@ -452,6 +452,7 @@ module JedNative
         if details[:kind] == 'gin'
           prior = table[:native_auxiliary_indexes]&.[](definition[:name]) unless fresh
           staged = @staged_tables&.[](table[:name]) if prior
+          prior ||= held_index_metadata(definition) unless fresh
           postings = staged ? {} : gin_table_postings(table, codec, definition[:name], details, rows)
           if staged || prior && gin_tree_holds?(codec, prior[:physical_tree], postings)
             tree = staged ? staged.index_root(definition[:name], prior) : prior[:physical_tree]
@@ -471,6 +472,7 @@ module JedNative
           end
           prior = table.dig(:native_auxiliary_indexes, definition[:name]) unless fresh
           staged = @staged_tables&.[](table[:name]) if prior
+          prior ||= definition[:storage_gist_profile]&.merge(definition: definition) unless fresh
           tree = if staged
             staged.index_root(definition[:name], prior)
           elsif prior && prior[:definition] == definition && gist_tree_holds?(codec, ops, prior[:tree], entries)
@@ -488,6 +490,12 @@ module JedNative
     ensure
       @cost, @session_cost.total = cost, lifetime
       @max_cost, @lifetime_max_cost = maximum, lifetime_maximum
+    end
+
+    # The tree that an index kept while it was stale.
+    def held_index_metadata(definition)
+      tree = definition.dig(:storage_tree_profile, :tree)
+      { physical_tree: tree } if tree&.key?(:recs)
     end
 
     # Every term of a table's rows with its storage keys, both ascending.
@@ -623,7 +631,7 @@ module JedNative
         profile = if !fresh && (tree = staged_index_tree(table, index[:name]))
           tree_profile(tree).merge(physical_tree: tree)
         else
-          previous = table[:native_secondary_metadata]&.dig(index[:name], :physical_tree) unless fresh
+          previous = (table[:native_secondary_metadata]&.[](index[:name]) || held_index_metadata(index))&.fetch(:physical_tree) unless fresh
           secondary_tree_profile(codec, indexes[index[:name]], table, previous: previous, imported: imported)
         end
         details.merge!(profile)

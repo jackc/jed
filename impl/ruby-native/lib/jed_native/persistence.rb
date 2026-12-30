@@ -380,7 +380,7 @@ module JedNative
         elsif metadata && metadata.key?(:physical_tree)
           index[:physical_tree] = metadata[:physical_tree]
         elsif index[:tree_profile]
-          index[:physical_tree] = index[:tree_profile][:paged_rows] ? index[:tree_profile][:tree] : statistics_codec.tree_from_profile(index[:tree_profile], [], gin: index[:kind] == 'gin')
+          index[:physical_tree] = held_tree(index[:tree_profile]) { |profile| statistics_codec.tree_from_profile(profile, [], gin: index[:kind] == 'gin') }
         end
       end
       result[:rebuild_generation] = table[:index_rebuild_generation] if table[:index_rebuild_generation]
@@ -417,9 +417,9 @@ module JedNative
     end
 
     def export_index(table, index)
-      if index[:storage_index] && (index[:unparsed] || respond_to?(:host_index_usable?, true) && !host_index_usable?(index))
-        return index[:storage_index].dup
-      end
+      stale = index[:unparsed] || respond_to?(:host_index_usable?, true) && !host_index_usable?(index)
+      trees = { tree_profile: index[:storage_tree_profile], gist_profile: index[:storage_gist_profile] }.compact if stale
+      return index[:storage_index].merge(trees) if stale && index[:storage_index]
       elements = index[:elements] || (index[:columns] || []).map { |name| { expr: { kind: :column, name: name } } }
       scope = table_columns(table)
       cols = elements.map do |element|
@@ -439,6 +439,7 @@ module JedNative
         FileFormat::ORDER_SYMBOLS.key([desc, first])
       end
       result = { name: index[:name], cols: cols, unique: !!index[:unique], kind: index[:method] || 'btree', orders: orders }
+      result.merge!(trees) if stale
       result[:host_deps] = index[:host_deps] if index[:host_deps]
       result[:opclass_deps] = index[:opclass_deps] if index[:opclass_deps]
       result[:timezone_deps] = index[:timezone_deps] if index[:timezone_deps]
@@ -449,6 +450,12 @@ module JedNative
         result[:where] = ->(row) { unmetered_storage_evaluate(predicate, table, row, 'boolean') == true }
       end
       result
+    end
+
+    # The tree of a stale index, whose records a tree of keys alone has yet to get from the block.
+    def held_tree(profile)
+      tree = profile[:tree]
+      profile[:paged_rows] || tree.nil? || tree.key?(:recs) ? tree : yield(profile)
     end
 
     def reject_stateful_index(node)

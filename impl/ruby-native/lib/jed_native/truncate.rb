@@ -11,7 +11,9 @@ module JedNative
       emptied.sort_by(&:b).each do |name|
         stored = @tables[name]
         unless stored[:rows].empty?
-          @tables[name] = stored.merge(rows: [], rowids: [])
+          # A stale index has no other source of entries than these trees.
+          indexes = stored[:indexes].map { |index| index.except(:storage_tree_profile, :storage_gist_profile, :storage_index) }
+          @tables[name] = stored.merge(rows: [], rowids: [], indexes: indexes)
           mark_statistics_stale(name)
           rows_changed(stored)
         end

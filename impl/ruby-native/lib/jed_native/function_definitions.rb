@@ -205,6 +205,15 @@ module JedNative
       copy.freeze
     end
 
+    # Each session binds the definitions again, so an index that one of them planned is matched to a
+    # call of another by the definition. A call over its own types matches no other.
+    def ==(other)
+      equal?(other) || other.instance_of?(self.class) && !@registration && !other.registration &&
+        [name, component_id, definition] == [other.name, other.component_id, other.definition]
+    end
+
+    protected attr_reader :registration
+
     def engine_kernel? = FunctionCatalog::KERNELS.key?(@definition[:kernel])
 
     # The built-in expression charges its own node.

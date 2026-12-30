@@ -541,13 +541,22 @@ module JedNative
       raise unless %w[42883 XX002].include?(error.sqlstate)
       false
     end
+    # A stale index keeps its entries: they are of the function it recorded, which its rebuild or the
+    # function's return makes current again.
+    def hold_index_tree(table, index)
+      metadata = table[:native_secondary_metadata]&.[](index[:name]) || table[:native_auxiliary_indexes]&.[](index[:name])
+      return index if !metadata || table[:rows].is_a?(PagedRows)
+      return index.merge(storage_gist_profile: metadata.slice(:tree, :opclasses)) if metadata[:kind] == 'gist'
+      index.merge(storage_tree_profile: tree_profile(metadata[:physical_tree]))
+    end
+
     def refresh_primary_indexes
       skipped = {}
       @tables = @tables.transform_values do |table|
         indexes = table[:indexes]
-        usable = indexes.select { |index| host_index_usable?(index) }
-        next table if usable.length == indexes.length
-        skipped[table[:name]] = indexes
+        usable, stale = indexes.partition { |index| host_index_usable?(index) }
+        next table if stale.empty?
+        skipped[table[:name]] = indexes.map { |index| stale.include?(index) ? hold_index_tree(table, index) : index }
         table.merge(indexes: usable)
       end
       super
