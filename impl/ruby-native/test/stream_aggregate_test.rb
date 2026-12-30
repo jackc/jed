@@ -24,7 +24,36 @@ module NativeStreamAggregateTests
     [result, counts.values.max || 0]
   end
 
+  # A direct argument is read once per group from the grouped row, uncharged; the
+  # subquery inside it charges its own work, up to the ceiling.
+  def direct_arguments
+    JedNative.memory do |database|
+      db = database.session
+      db.execute('CREATE TABLE d (id i32 PRIMARY KEY, k i32, v i32)')
+      db.execute('INSERT INTO d VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30), (4, 1, 40), (5, 2, NULL), (6, 3, 60)')
+      from = 'WITHIN GROUP (ORDER BY v) FROM d GROUP BY k'
+      read = lambda do |sql|
+        result = db.query(sql)
+        [result.rows, result.cost]
+      end
+      constant = read.call("SELECT k, percentile_disc(1.0) #{from}").last
+      rows, cost = read.call("SELECT k, percentile_disc((SELECT 1.0 / k) * 1.0) #{from}")
+      assert(rows == [[1, 40], [2, 20], [3, 30]], "the grouping key a direct argument's subquery reads: #{rows}")
+      assert(cost == 73 && constant < 73, "a direct argument's cost: #{cost}, #{constant}")
+      db.max_cost = 60
+      begin
+        db.query("SELECT k, percentile_disc((SELECT 1.0 / k) * 1.0) #{from}").rows
+        raise 'expected the ceiling'
+      rescue JedNative::Error => error
+        assert(error.sqlstate == '54P01', "a direct argument passed the ceiling: #{error.sqlstate}")
+      end
+      db.max_cost = 0
+      assert(read.call("SELECT k, percentile_disc(1.0) #{from}").last == constant, 'the meter after a ceiling')
+    end
+  end
+
   def run
+    direct_arguments
     Dir.mktmpdir('jed-ruby-stream-aggregate') do |directory|
       JedNative.create(File.join(directory, 'db'), locking: :exclusive) do |database|
         session = database.session

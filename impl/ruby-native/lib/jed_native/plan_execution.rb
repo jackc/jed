@@ -350,7 +350,7 @@ module JedNative
       return super(query) unless body && @plan_run
       entries = (@subquery_hoists[query] ||= {})
       scope = plan_scope(body)
-      entries[scope] ||= retain_for_statement(nested_execution { unprofiled { execute_plan(body) } })
+      entries[scope] ||= retain_for_statement(nested_execution { metered_body { unprofiled { execute_plan(body) } } })
     end
 
     # The materialized common tables a plan reads from around it.
@@ -366,7 +366,7 @@ module JedNative
     # Runs the body of a subquery that reads the row around it.
     def correlated_query(expression)
       body = expression.extra[:native_subplan]
-      body && @plan_run ? unprofiled { execute_plan(body) } : super
+      body && @plan_run ? metered_body { unprofiled { execute_plan(body) } } : super
     end
 
     # The rows of a membership source that has already run, or nil.

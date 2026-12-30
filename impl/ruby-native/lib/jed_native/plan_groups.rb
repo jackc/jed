@@ -92,7 +92,8 @@ module JedNative
       return unless plan.aggregate
       mapping = Array.new(plan.input_width) { |slot| plan.group_keys.index(slot) }
       expressions = [*plan.projections, plan.having, *plan.order_expressions, *plan.window_keys,
-                     *plan.windows.flat_map { |window| [*window.arguments, window.filter] }].compact
+                     *plan.windows.flat_map { |window| [*window.arguments, window.filter] },
+                     *plan.aggregates.flat_map { |call| call.extra.is_a?(Hash) && call.extra[:native_group_arguments] || [] }].compact
       expressions.each do |expression|
         expression_nodes(expression).each do |node|
           next unless node.extra.is_a?(Hash) && node.extra[:scope] && node.extra[:native_subplan]

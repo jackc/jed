@@ -358,10 +358,11 @@ module JedNative
           registered_cast(arg.type, 'text')&.context == :implicit ? host_unify_conversion(arg, 'text') : arg
         end
         types = expression.args.map { |arg| Types.base(arg.type) }
-        if types.first == 'bytea' && expression.args[1].extra.is_a?(Hash) && expression.args[1].extra[:untyped]
-          expression.args[1].type = 'bytea'
-          expression.args[1].value = cast_value(expression.args[1].value, 'bytea')
-          types[1] = 'bytea'
+        types.each_index do |i|
+          next unless types[1 - i] == 'bytea' && expression.args[i].extra.is_a?(Hash) && expression.args[i].extra[:untyped]
+          expression.args[i].type = 'bytea'
+          expression.args[i].value = cast_value(expression.args[i].value, 'bytea')
+          types[i] = 'bytea'
         end
         unless types.all? { |type| %w[text varchar char unknown null].include?(type) } || types.all? { |type| %w[bytea unknown null].include?(type) }
           raise Error.new('42883', 'string_agg arguments must both be text or bytea')
@@ -694,9 +695,32 @@ module JedNative
     # An ordered-set aggregate's direct argument is evaluated once per group
     # without charge; a subquery inside it still adds its own cost.
     def direct_argument(expression, row, group = nil)
-      return evaluate(expression, row, group) if expression_nodes(expression).any? { |node| node.extra.is_a?(Hash) && (node.extra[:native_subplan] || node.extra[:scope] || node.extra[:query]) || node.kind == :initplan }
+      enclosing, @direct_argument_meter = @direct_argument_meter, meter_reading
+      @max_cost = @lifetime_max_cost = 0
+      evaluate(expression, row, group)
+    ensure
+      restore_meter(@direct_argument_meter)
+      @direct_argument_meter = enclosing
+    end
 
-      unmetered_storage_scope { evaluate(expression, row, group) }
+    # Runs a subquery's body on the statement's meter, also inside a direct argument.
+    def metered_body
+      return yield unless @direct_argument_meter
+      suspended, metered = meter_reading, @direct_argument_meter
+      begin
+        @direct_argument_meter = nil
+        restore_meter(metered)
+        yield
+      ensure
+        @direct_argument_meter = meter_reading
+        restore_meter(suspended)
+      end
+    end
+
+    def meter_reading = [@cost, @session_cost.total, @max_cost, @lifetime_max_cost]
+
+    def restore_meter(reading)
+      @cost, @session_cost.total, @max_cost, @lifetime_max_cost = reading
     end
 
     def aggregate_percentile(name, fraction, values)
