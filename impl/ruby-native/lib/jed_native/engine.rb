@@ -240,7 +240,7 @@ module JedNative
     def table(name)
       stored = @tables[name] || @tables[name.to_s.sub(/\Amain\./, '')]
       return stored if stored
-      raise Error.new('42809', "relation #{name} is not a table") if @views.key?(name) || @sequences.key?(name)
+      raise Error.new('42809', "relation #{name} is not a table") if @views.key?(name)
       raise Error.new('42P01', "relation #{name} does not exist", subject: name)
     end
 
