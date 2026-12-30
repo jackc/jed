@@ -312,6 +312,8 @@ module JedNative
       outer = lateral ? @engine.planning_outer + [[scope, []]] : @engine.planning_outer
       arguments, signature = @engine.planning_scope(outer: outer) do
         nodes = call[:kind] == :json_table ? [call[:context], *(call[:passing] || []).map { |binding| binding[:expr] }] : call[:args] || []
+        @engine.send(:refuse_aggregate, nodes, [], 'aggregate functions are not allowed in functions in FROM')
+        @engine.send(:refuse_window, nodes, [], 'window functions are not allowed in functions in FROM')
         compiled = nodes.map { |node| resolve(node, []) }
         candidates = @engine.send(:set_candidates, call) if call[:name]
         signature, _, compiled = @engine.resolve_set_call(call, compiled, candidates) if candidates

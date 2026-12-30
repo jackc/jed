@@ -340,17 +340,9 @@ module JedNative
       end
     end
 
-    def merge_window?(value)
-      return value.any? { |child| merge_window?(child) } if value.is_a?(Array)
-      return false unless value.is_a?(Hash)
-      return false if %i[subquery exists array_query].include?(value[:kind])
-      return true if value[:kind] == :call && value[:over]
-      value.values.any? { |child| merge_window?(child) }
-    end
-
-    def merge_expression_check(node)
-      raise Error.new('42803', 'aggregate functions are not allowed in MERGE') if local_aggregate?(node)
-      raise Error.new('42P20', 'window functions are not allowed in MERGE') if merge_window?(node)
+    def merge_expression_check(node, columns)
+      refuse_aggregate(node, columns, 'aggregate functions are not allowed in MERGE')
+      refuse_window(node, columns, 'window functions are not allowed in MERGE')
     end
 
     def merge_identity(row) = row.is_a?(PagedRow) ? row.storage_key : row.object_id
@@ -366,7 +358,7 @@ module JedNative
       raise Error.new('42601', 'INSERT has more target columns than expressions') if clause[:columns] && values.length < targets.length
       provided = Array.new(columns.length)
       values.each_with_index do |node, position|
-        merge_expression_check(node)
+        merge_expression_check(node, scope)
         ordinal = targets[position]
         column = columns[ordinal]
         next if node[:kind] == :default
@@ -431,7 +423,7 @@ module JedNative
       target_scope = table_columns(t, label)
       width, source_width = target_scope.length, source_scope.length
       both = target_scope + source_scope
-      merge_expression_check(statement[:on])
+      merge_expression_check(statement[:on], both)
       on = @query_planner.compile_filter(statement[:on], both)
       probe = correlated(source_scope, nil) { @query_planner.compile_filter(statement[:on], target_scope) }
       clauses = statement[:clauses].map do |clause|
@@ -440,12 +432,12 @@ module JedNative
                 when :by_source then target_scope
                 else source_scope
                 end
-        merge_expression_check(clause[:condition])
+        merge_expression_check(clause[:condition], scope)
         condition = compile_source_order_filter(clause[:condition], scope)
         plan = { match: clause[:match], action: clause[:action], condition: condition }
         case clause[:action]
         when :update
-          (clause[:assignments] || []).each { |assignment| merge_expression_check(assignment[:expr]) }
+          (clause[:assignments] || []).each { |assignment| merge_expression_check(assignment[:expr], scope) }
           plan[:assignments] = resolve_assignments(t, clause[:assignments], scope)
         when :insert
           plan[:insert] = merge_resolve_insert(t, clause, scope)
@@ -642,7 +634,7 @@ module JedNative
         end
       end
       projections = expand_stars(items, scope)
-      expressions = projections.map { |projection| merge_expression_check(projection[:expr]) || fold_constants(compile(projection[:expr], scope)) }
+      expressions = projections.map { |projection| merge_expression_check(projection[:expr], scope) || fold_constants(compile(projection[:expr], scope)) }
       columns = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       [scope, expressions, columns]
     end

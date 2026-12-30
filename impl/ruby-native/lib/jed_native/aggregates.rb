@@ -93,19 +93,32 @@ module JedNative
       item[:name] == key[:name] && distinct_key_match?(item[:expr], key[:expr], columns)
     end
 
-    # Raises for an aggregate call where none may stand. A call around it that no
-    # function matches is reported first.
+    # Raises for an aggregate call where none may stand.
     def refuse_aggregate(value, columns, message)
       return unless local_aggregate?(value)
+      resolve_names_before(value, columns) { |node| Functions.aggregate_call?(node) && !node[:over] }
+      raise Error.new('42803', message)
+    end
+
+    # The same for a window call.
+    def refuse_window(value, columns, message)
+      return if window_nodes(value).empty?
+      resolve_names_before(value, columns) { |node| node[:over] }
+      raise Error.new('42P20', message)
+    end
+
+    # An expression resolves from its outside in and from left to right, so a
+    # column or function that does not exist is reported before a misplaced call
+    # after it.
+    def resolve_names_before(value, columns)
       pending = [value]
       while (node = pending.shift)
         next pending.unshift(*node) if node.is_a?(Array)
         next if !node.is_a?(Hash) || %i[subquery exists array_query].include?(node[:kind])
-        break if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
-        compile(node, columns) if node[:kind] == :call && !known_function_name?(node[:name])
+        break if node[:kind] == :call && yield(node)
+        compile(node, columns) if node[:kind] == :column || node[:kind] == :call && !known_function_name?(node[:name])
         pending.unshift(*node.values)
       end
-      raise Error.new('42803', message)
     end
 
     # Holds a query to the grouping rules, and yields each key, each output and
@@ -126,8 +139,11 @@ module JedNative
         end
       end
       unless grouped
-        raise Error.new('42803', 'GROUPING requires a grouped query') if grouping_call?([projections, statement[:order_by]])
-        raise Error.new('42803', 'an aggregate in ORDER BY requires a grouped query') if local_aggregate?(statement[:order_by])
+        if grouping_call?([projections, statement[:order_by]])
+          resolve_names_before([projections.map { |item| item[:expr] }, statement[:order_by]], columns) { |node| node[:name] == 'grouping' }
+          raise Error.new('42803', 'GROUPING requires a grouped query')
+        end
+        refuse_aggregate(statement[:order_by], columns, 'an aggregate in ORDER BY requires a grouped query')
         return
       end
       nodes = resolve_group_nodes(statement, columns)
@@ -163,6 +179,7 @@ module JedNative
           end
           next if keys.include?(value)
           if value[:kind] == :call && value[:name] == 'grouping'
+            value[:args].each { |arg| compile(arg, columns) }
             raise Error.new('42803', 'GROUPING arguments must be grouping expressions') unless value[:args].all? { |arg| keys.include?(arg) }
             next
           end
@@ -278,7 +295,7 @@ module JedNative
       raise Error.new('42883', "#{name} requires WITHIN GROUP") if ORDERED.include?(name)
       return super unless is_aggregate && !HYPOTHETICAL.include?(name)
       args = node[:args] || []
-      raise Error.new('42803', 'aggregate FILTER cannot contain aggregate functions') if local_aggregate?(node[:filter])
+      refuse_aggregate(node[:filter], columns, 'aggregate FILTER cannot contain aggregate functions')
       if args.length == 1 && OVERLOADED_UNARY.include?(name) &&
          (args.first[:kind] == :param || args.first[:kind] == :literal && args.first[:value].nil?)
         raise Error.new('42725', "function #{name}(unknown) is not unique")
@@ -289,9 +306,7 @@ module JedNative
       if args.any? { |arg| arg[:kind] == :star } && name != 'count'
         raise Error.new('42883', "#{name} does not accept *")
       end
-      if !node[:over] && args.any? { |arg| local_aggregate?(arg) }
-        raise Error.new('42803', 'aggregate function calls cannot be nested')
-      end
+      refuse_aggregate(args, columns, 'aggregate function calls cannot be nested') unless node[:over]
       expression = super
       types = expression.args.map { |arg| Types.base(arg.type) }
       if types.length == 1 && OVERLOADED_UNARY.include?(name) && types.first == 'unknown' && expression.args.first.kind != :param
@@ -336,9 +351,8 @@ module JedNative
       end
       if node[:order_by]
         node[:order_by].each do |order|
-          if local_aggregate?(order[:expr]) || (respond_to?(:window_nodes, true) && !window_nodes(order[:expr]).empty?)
-            raise Error.new('42803', 'aggregate ORDER BY cannot contain aggregates or window functions')
-          end
+          raise Error.new('42803', 'aggregate ORDER BY cannot contain window functions') unless window_nodes(order[:expr]).empty?
+          refuse_aggregate(order[:expr], columns, 'aggregate ORDER BY cannot contain aggregates')
           if node[:distinct] && args.none? { |arg| arg == order[:expr] }
             raise Error.new('42P10', 'DISTINCT aggregate ORDER BY expressions must be arguments')
           end
@@ -363,7 +377,7 @@ module JedNative
     def compile_ordered_aggregate(node, columns)
       name = node[:name]
       args = (node[:args] || []).map { |arg| compile(arg, columns) }
-      raise Error.new('42803', 'ordered-set ordering key cannot contain aggregates') if node[:within_group].any? { |order| local_aggregate?(order[:expr]) }
+      node[:within_group].each { |order| refuse_aggregate(order[:expr], columns, 'ordered-set ordering key cannot contain aggregates') }
       orders = node[:within_group].map { |order| [compile(order[:expr], columns), order] }
       if HYPOTHETICAL.include?(name)
         raise Error.new('42883', 'hypothetical row and ordering keys must have equal widths') unless args.length == orders.length

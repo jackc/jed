@@ -72,6 +72,7 @@ module JedNative
         end
       end
       if name == 'ntile'
+        guard
         buckets = evaluate(args.first, partition.first[:row], partition.first[:group])
         raise Error.new('22014', 'argument of ntile must be greater than zero') if buckets && buckets <= 0
       end

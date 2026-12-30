@@ -223,7 +223,7 @@ module JedNative
     def compile_host_ordered_set(node, columns)
       direct = host_star_call?(node) ? [] : node[:args]
       nodes = direct + node[:within_group].map { |order| order[:expr] }
-      raise Error.new('42803', 'aggregate function calls cannot be nested') if nodes.any? { |arg| local_aggregate?(arg) }
+      refuse_aggregate(nodes, columns, 'aggregate function calls cannot be nested')
       if nodes.any? { |arg| window_nodes(arg).any? }
         raise Error.new('42803', 'aggregate function calls cannot contain window function calls')
       end

@@ -44,9 +44,7 @@ module JedNative
       if node[:filter] && !Functions.aggregate_call?(node)
         raise Error.new('0A000', 'FILTER is only valid for aggregate window functions')
       end
-      node[:args].each do |arg|
-        raise Error.new('42P20', 'window function calls cannot be nested') unless window_nodes(arg).empty?
-      end
+      refuse_window(node[:args], columns, 'window function calls cannot be nested')
       result = super
       validate_window_arguments(name, node[:args], result.args) if WINDOW_ARITIES.key?(name)
       result.extra = result.extra.merge(window_id: node.object_id)
@@ -92,21 +90,17 @@ module JedNative
       end
       definitions.each_value do |spec|
         (spec[:partition_by] + spec[:order_by].map { |item| item[:expr] }).each do |key|
-          raise Error.new('42P20', 'window functions are not allowed in window definitions') unless window_nodes(key).empty?
+          refuse_window(key, columns, 'window functions are not allowed in window definitions')
           validate_window_key(compile(key, columns))
         end
       end
       forbidden = [statement[:where], statement[:having], statement[:group_by]]
       forbidden.concat((statement[:joins] || []).map { |join| join[:on] })
-      unless forbidden.all? { |value| window_nodes(value).empty? }
-        raise Error.new('42P20', 'window functions are not allowed in this clause')
-      end
+      refuse_window(forbidden, columns, 'window functions are not allowed in this clause')
       nodes = window_nodes(statement[:columns]) + window_nodes(statement[:order_by])
       nodes.uniq(&:object_id).map do |node|
         spec = resolve_window_spec(node[:over], definitions)
-        (spec[:partition_by] + spec[:order_by].map { |item| item[:expr] }).each do |key|
-          raise Error.new('42P20', 'window functions are not allowed in window definitions') unless window_nodes(key).empty?
-        end
+        refuse_window(spec[:partition_by] + spec[:order_by].map { |item| item[:expr] }, columns, 'window functions are not allowed in window definitions')
         expression = compile(node, columns)
         partition_exprs = spec[:partition_by].map { |key| fold_constants(compile(key, columns)) }
         order_exprs = spec[:order_by].map { |key| fold_constants(compile(key[:expr], columns)) }
