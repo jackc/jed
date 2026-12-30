@@ -31,19 +31,35 @@ module JedNative
     end
   end
 
+  # A result row. Its class holds its column names: an instance variable of an
+  # Array is kept outside the object, which costs several times what the row does.
   class Row < Array
-    def initialize(values, names)
-      super(values)
-      @names = names
+    MAXIMUM_CLASSES = 256
+    @classes = {}
+    @classes_lock = Mutex.new
+
+    class << self
+      attr_reader :column_names
+
+      # The class of the rows with these column names; `Row.of(names)[*values]` is one of them.
+      def of(names)
+        @classes_lock.synchronize do
+          @classes[names] || begin
+            @classes.shift if @classes.length >= MAXIMUM_CLASSES
+            names = names.map { |name| name.dup.freeze }.freeze
+            @classes[names] = Class.new(self) { @column_names = names }
+          end
+        end
+      end
     end
 
     def [](key, *rest)
       return super if key.is_a?(Integer) || key.is_a?(Range)
-      index = @names.index(key.to_s)
+      index = self.class.column_names.index(key.to_s)
       index ? super(index) : nil
     end
 
-    def to_h = @names.zip(self).to_h
+    def to_h = self.class.column_names.zip(self).to_h
   end
 
   class Result
@@ -58,7 +74,8 @@ module JedNative
 
     def each
       return enum_for(:each) unless block_given?
-      @rows.each { |values| yield Row.new(values, @columns) }
+      type = Row.of(@columns)
+      @rows.each { |values| yield type[*values] }
       self
     end
 

@@ -205,7 +205,7 @@ module JedNative
         column = @plan.ordinals[index]
         HostValues.copy(CollationRules.wrap(row[column], @plan.labels[index]))
       end
-      Row.new(values, @plan.names)
+      Row.of(@plan.names)[*values]
     rescue Exception
       finish
       raise

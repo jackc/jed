@@ -218,7 +218,7 @@ closure that swallows a statement error still returns `25P02` unless it recovers
 through a savepoint. `db.close` refuses an open writer with `55006`.
 
 `#query` and `#query_prepared` return a lazy `Rows` enumerable for reads. Rows have
-numeric and name access. Exhausting enumeration or calling `#close` releases the
+numeric and name access; `row.to_a` and `row.to_h` are what Marshal can take. Exhausting enumeration or calling `#close` releases the
 snapshot; `#rows` drains and collects the result. `columns` and `column_types` are
 available before iteration, while `cost` advances as the cursor runs. `#execute`
 and `#execute_prepared` eagerly collect the result and expose its final cost and

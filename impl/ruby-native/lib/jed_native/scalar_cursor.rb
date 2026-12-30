@@ -222,7 +222,7 @@ module JedNative
       values = @engine.with_host_registry { @engine.scalar_cursor_values(@plan) }
       return finish unless values
       @columns, @column_types = @plan.names.map(&:dup), @plan.types.map { |type| Types.result_name(type) }
-      Row.new(values.map { |value| HostValues.copy(value) }, @plan.names)
+      Row.of(@plan.names)[*values.map { |value| HostValues.copy(value) }]
     rescue Exception
       finish
       raise

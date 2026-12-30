@@ -144,6 +144,11 @@ module JedNative
       owner = relation.instance_variable_get(:@native_memory_owner)
       mask = relation.instance_variable_get(:@native_memory_mask)
       output = CursorOutput.new(self, relation.columns)
+      unless @query_memory && owner
+        relation.rows = output
+        output.append(rows)
+        return relation
+      end
       index = 0
       while index < rows.length
         row = rows[index]
@@ -152,7 +157,7 @@ module JedNative
         # A buffered row transfers out of the engine before a materializing
         # host collector admits its copy. Keep the statement account alive
         # across suspension, instead of yielding after Engine#run unwinds it.
-        query_memory_release(owner, query_memory_row_bytes(row, relation.columns, mask)) if @query_memory && owner
+        query_memory_release(owner, query_memory_row_bytes(row, relation.columns, mask))
         output << row
       end
       relation.rows = output
@@ -267,18 +272,22 @@ module JedNative
     def cost = @engine ? @engine.cost : @final_cost
     def rows_affected = nil
     def accept_row(row, columns)
-      if @collecting && @engine.instance_variable_get(:@query_memory)
-        @collection_owner ||= @engine.query_memory_owner
-        @engine.query_memory_add_row(@collection_owner, row, columns)
-      end
-      describe(columns) unless @row_names
+      collect(row, columns) if @collecting
+      describe(columns) unless @row_type
       delivered = detach(row)
       @captured_plan ? @captured_plan.profile.suspend { Fiber.yield(delivered) } : Fiber.yield(delivered)
     end
 
+    # A host that drains the cursor at once holds its rows within the statement's memory limit.
+    def collect(row, columns)
+      return unless @engine.instance_variable_get(:@query_memory)
+      @collection_owner ||= @engine.query_memory_owner
+      @engine.query_memory_add_row(@collection_owner, row, columns)
+    end
+
     # Rows that are ready together wait here while the host takes them one by one, so the executor is not
     # resumed for each. What `prices` says is paid for a row as it is taken.
-    ReadyRows = Struct.new(:rows, :prices, :position)
+    ReadyRows = Struct.new(:rows, :columns, :prices, :position)
 
     def accept_rows(rows, columns, prices)
       if @captured_plan || @collecting && @engine.instance_variable_get(:@query_memory)
@@ -287,20 +296,20 @@ module JedNative
           accept_row(row, columns)
         end
       end
-      describe(columns) unless @row_names
-      Fiber.yield(ReadyRows.new(rows, prices || nil, 0))
+      describe(columns) unless @row_type
+      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, 0))
     end
 
     def describe(columns)
-      @row_names = columns.map { |column| column[:name].dup.freeze }.freeze
-      @columns = @row_names.map(&:dup)
+      @columns = columns.map { |column| column[:name].dup }
+      @row_type = Row.of(@columns)
       @column_types = columns.map { |column| Types.result_name(column[:type]) }
       @plain_row = columns.all? { |column| HostValues::PLAIN_TYPES.include?(column[:type]) }
     end
 
     # The host's own copy of a row.
     def detach(row)
-      Row.new(@plain_row ? row : row.map { |value| HostValues.copy(value) }, @row_names)
+      @plain_row ? @row_type[*row] : @row_type[*row.map { |value| HostValues.copy(value) }]
     end
 
     def take_ready
@@ -313,12 +322,14 @@ module JedNative
         # Another statement of the session may have spent what was left.
         @engine.guard if @engine.cost_limited? && @engine.cost_headroom < 1
       end
-      detach(ready.rows[position])
+      row = ready.rows[position]
+      collect(row, ready.columns) if @collecting
+      detach(row)
     rescue Error
       close
       raise
     end
-    private :describe, :detach, :take_ready
+    private :collect, :describe, :detach, :take_ready
     def next
       row = deliver
       raise StopIteration unless row
@@ -344,6 +355,11 @@ module JedNative
       begin
         while (row = deliver)
           yield row
+          while @ready
+            row = take_ready
+            @delivered += 1
+            yield row
+          end
         end
       ensure
         close

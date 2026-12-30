@@ -290,7 +290,10 @@ not projected.
 
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
 so the executor's Fiber resumes once per run. A row that is priced by delivery is paid for when the host
-takes it. A cursor whose types are all immutable hands out the engine's values without copying them.
+takes it. A finished result without a query-memory limit is handed over in the same runs. A cursor whose
+types are all immutable hands out the engine's values without copying them. The class of a `Row` holds its
+column names, since Ruby keeps an instance variable of an Array outside the object at several times the cost
+of the row; at most 256 such classes are kept.
 
 The tier follows the second-use policy below, and its generated classes share the process-wide cache.
 A statement planned again for other parameters keeps its programs while its expression trees stay the same.
