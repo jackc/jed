@@ -1603,12 +1603,6 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 		}
 		return out, nil
-	case reConstArray:
-		// A folded array constant (shape preserved) — return it directly.
-		return arrayValueOf(e.cArray), nil
-	case reConstRange:
-		// A folded range constant (already canonical) — return it directly.
-		return RangeValue(e.cRange), nil
 	case reField:
 		// Field selection `(composite).field` — one operator_eval, then return the `index`-th field
 		// of the evaluated composite base (spec/design/composite.md §S4, cost.md §9). A whole-value
@@ -1640,12 +1634,9 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return TextValue(e.cText), nil
 	case reConstBpchar:
 		return bpcharValue(e.cText), nil
-	case reConstDecimal:
-		return DecimalValue(e.cDec), nil
-	case reConstEnum:
-		return enumValue(e.cEnum), nil
-	case reConstHost:
-		return e.cHost, nil
+	case reConstDecimal, reConstEnum, reConstHost, reConstInterval, reConstArray, reConstRange, reConstJsonb:
+		// Resolution or folding already built the immutable value.
+		return e.literal, nil
 	case reEnumFunc:
 		// The enum support functions (spec/design/enum.md §6): one operator_eval, over the label table
 		// captured at resolve. Arguments are evaluated (left to right) for their bounds only; the
@@ -1668,8 +1659,6 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return DateValue(int32(e.cInt)), nil
 	case reConstTime:
 		return TimeValue(e.cInt), nil
-	case reConstInterval:
-		return IntervalValue(e.cIv), nil
 	case reConstFloat32:
 		return Float32Value(float32(e.cFloat)), nil
 	case reConstFloat64:
@@ -1680,9 +1669,6 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 	case reConstJsonPath:
 		// A jsonpath constant — its canonical normalized text (compiled + rendered at resolve).
 		return JSONPathValue(e.cText), nil
-	case reConstJsonb:
-		// A jsonb constant — its canonical node tree (parsed + canonicalized at resolve).
-		return JSONBValue(*e.cJsonb), nil
 	case reConstNull:
 		return NullValue(), nil
 	case reCast:
@@ -1774,7 +1760,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if v.kind == ValNull {
 			return v, nil
 		}
-		return coerceForStore(v, *e.assignTy, e.assignTm, false, e.assignCol, env.exec.meteredInputZone(m))
+		return coerceForStore(v, *e.coerce.target, e.coerce.tm, false, e.coerce.column, env.exec.meteredInputZone(m))
 	case reHostTypmod:
 		v, err := e.operand.eval(row, env, m)
 		if err != nil {
@@ -1801,17 +1787,17 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		if e.domLabeled {
+		if e.coerce.labeled {
 			m.Charge(costs.OperatorEval)
 		}
-		if e.assignTy != nil && v.kind != ValNull {
+		if e.coerce.target != nil && v.kind != ValNull {
 			// A function argument coerced to a domain parameter (coerceDomainArgs): first to the
 			// domain's base, with its typmod.
-			if v, err = coerceForStore(v, *e.assignTy, e.assignTm, false, "", env.exec.meteredInputZone(m)); err != nil {
+			if v, err = coerceForStore(v, *e.coerce.target, e.coerce.tm, false, "", env.exec.meteredInputZone(m)); err != nil {
 				return Value{}, err
 			}
 		}
-		if err := env.exec.applyDomainPlan(e.domPlan, v, env.rng, m); err != nil {
+		if err := env.exec.applyDomainPlan(e.coerce.domain, v, env.rng, m); err != nil {
 			return Value{}, err
 		}
 		return v, nil
@@ -4788,25 +4774,25 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		}
 		// The PASSING values, evaluated after the context and path (as in PostgreSQL) and outside ON
 		// ERROR: each is a base object for .keyvalue() ids (jsonpath.md §3.1).
-		passing := e.sargs[2 : 2+len(e.jsPassingNames)]
+		passing := e.sargs[2 : 2+len(e.jsonSQL.passing)]
 		defaults := jsonDefaults{row: row}
-		if e.jsOnEmptyDefault >= 0 {
-			defaults.onEmpty = e.sargs[e.jsOnEmptyDefault]
+		if e.jsonSQL.onEmptyDefault >= 0 {
+			defaults.onEmpty = e.sargs[e.jsonSQL.onEmptyDefault]
 		}
-		if e.jsOnErrorDefault >= 0 {
-			defaults.onError = e.sargs[e.jsOnErrorDefault]
+		if e.jsonSQL.onErrorDefault >= 0 {
+			defaults.onError = e.sargs[e.jsonSQL.onErrorDefault]
 		}
-		bindings, err := passingBindings(passing, e.jsPassingNames, row, env, m)
+		bindings, err := passingBindings(passing, e.jsonSQL.passing, row, env, m)
 		if err != nil {
 			return Value{}, err
 		}
-		opts := jpEvalOpts{exists: e.jsKind == jsExists, vars: jpPassingVarsOf(bindings, int64(len(passing)))}
+		opts := jpEvalOpts{exists: e.jsonSQL.kind == jsExists, vars: jpPassingVarsOf(bindings, int64(len(passing)))}
 		seq, err := compiled.Eval(node, opts, m)
 		if err != nil {
 			// A SQL/JSON (data-exception) error from path navigation is caught by ON ERROR; anything
 			// else (a cost abort, a missing variable, etc.) propagates.
 			if isSQLJSONError(err) {
-				return applyJSONBehavior(e.jsOnError, jsonClauseError, defaults, err, jsonSqlReturning(e), env, m)
+				return applyJSONBehavior(e.jsonSQL.onError, jsonClauseError, defaults, err, jsonSqlReturning(e), env, m)
 			}
 			return Value{}, err
 		}
@@ -4816,10 +4802,10 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return Value{}, err
 		}
 		constant := true
-		for _, a := range e.sargs[:2+len(e.jsPassingNames)] {
+		for _, a := range e.sargs[:2+len(e.jsonSQL.passing)] {
 			constant = constant && rexprIsConstant(a)
 		}
-		return evalJSONSqlResult(e.jsKind, seq, jsonSqlReturning(e), e.jsWrapper, e.jsOnEmpty, e.jsOnError, defaults, constant, env, m)
+		return evalJSONSqlResult(e.jsonSQL.kind, seq, jsonSqlReturning(e), e.jsonSQL.wrapper, e.jsonSQL.onEmpty, e.jsonSQL.onError, defaults, constant, env, m)
 	case reSubquery:
 		m.Charge(costs.OperatorEval)
 		if join := e.existence; join != nil {
@@ -5971,7 +5957,13 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 	// every argument is trivially evaluable (free, cannot raise) and non-NULL on this row, so
 	// evaluating them again here would charge nothing, raise nothing, and not short-circuit — the
 	// replay skips it.
-	out, ok, size, err := env.hostBatch.take(e)
+	var out Value
+	var err error
+	var size int64
+	var ok bool
+	if env.hostBatch != nil {
+		out, ok, size, err = env.hostBatch.take(e)
+	}
 	if ok {
 		if settle := e.settleHostCall(hf, size, m); settle != nil {
 			return Value{}, settle
@@ -6022,7 +6014,11 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 		}
 		sc := env.callScratch()
 		sc.ctx.bindFunc(hf, env.exec, env.rng, m, e.hostColl, e.hostInfo, false)
-		out, err = hf.callOneIn(&sc.ctx, sc, args, e.hostArgs)
+		sigs := hf.argTypes
+		if e.signature != nil {
+			sigs = e.signature.args
+		}
+		out, err = hf.callOneIn(&sc.ctx, sc, args, sigs)
 	}
 	if err != nil {
 		return Value{}, err

@@ -651,6 +651,10 @@ always true and the row constructor is outside the direct fold's
 [allowlist](cost.md#61-the-columnar-lanes-under-a-ceiling). A plain
 `FILTER (WHERE TRUE)` is eligible for direct execution.
 
+- **Resolved projections.** `execution_specialization` checks a wide
+  projection over nullable columns. Repeating a `COALESCE` with distinct
+  integer offsets must match adding the same offsets inside `CASE`
+  branches. Check every position against values computed by the generator.
 - **Integer grouping.** `leaf_expr_group` pairs a remainder and a quotient
   from the same or different columns, and sums the original nullable
   dividend. Compare direct grouping with an always-true aggregate filter

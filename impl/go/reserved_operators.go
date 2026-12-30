@@ -550,8 +550,10 @@ func operandCoercion(t resolvedType, to hostSigType) (cost, exact int, ok bool) 
 // the session zone at eval (interval.md §5).
 func zonelessIntervalShift(rl, rr *rExpr) bool {
 	for _, e := range []*rExpr{rl, rr} {
-		if e.kind == reConstInterval && e.cIv.Months == 0 && e.cIv.Days == 0 {
-			return true
+		if e.kind == reConstInterval {
+			if iv := e.literal.interval(); iv.Months == 0 && iv.Days == 0 {
+				return true
+			}
 		}
 	}
 	return false

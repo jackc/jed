@@ -22,6 +22,31 @@ all repetitions. Avoid allocating a list of children or copying whole
 expressions to inspect them. Keep plans private when execution can change
 an expression, including uncorrelated subqueries and regex compile charges.
 
+## Resolved expressions and plans
+
+Keep the common node small. Store directly traversed children, the
+operator tag, column or parameter slot and execution-local state on
+the node. Separate immutable details specific to uncommon expressions,
+such as domain checks, assignment coercions, SQL/JSON options and host
+call signatures. A shallow copy during rewrite or rebinding must leave
+independent mutable fields. Keep the zero value valid for generic
+walkers. Constants can retain their immutable typed value through
+folding and evaluation, preserving exact values and type identity.
+
+During SELECT planning, borrow immutable syntax and names for the
+duration of resolution. Keep the original references needed for view
+expansion, and avoid parallel copies of the same per-relation state.
+Retained plans must own any writable data. These choices must preserve
+scope and shadowing, expression traversal, error order, plan-cache
+eligibility and all costs, including on custom plans.
+
+For a single-row callback, use the bound signature or the registration
+already selected for the call. Copy arguments into the evaluation's
+private scratch and perform any required conversion in the same pass.
+Finish evaluating nested arguments first. The callback must never see
+the source row or scratch belonging to another execution. Keep cost,
+size and preparation checks in their normal order.
+
 ## What held up
 
 At the first review (integer hash grouping, 1369fd11c) the hypothesis was

@@ -79,9 +79,9 @@ func prepareHostCall(s *scope, params *paramTypes, r *rExpr) {
 		if !ok {
 			continue
 		}
-		if i < len(r.hostArgs) {
+		if i < len(r.hostArgs()) {
 			// The value as the kernel receives it: converted to its slot's type.
-			v, _ = coerceSigArg(r.hostArgs[i], v)
+			v, _ = coerceSigArg(r.hostArgs()[i], v)
 		}
 		call.consts[i], call.isConst[i] = v, true
 	}

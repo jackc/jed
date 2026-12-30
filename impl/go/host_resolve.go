@@ -55,7 +55,7 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 		return genericHostCallNode(reg, id, label, rargs, fn.argTypes, args, result, op)
 	}
 	node := &rExpr{
-		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
+		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op,
 		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost, hostInfo: fn.static, hostFn: fn,
 	}
 	if op {
@@ -82,7 +82,7 @@ func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr
 	}
 	res := result
 	node := &rExpr{
-		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: scalar, hostOp: op, hostArgs: argSigs, hostRes: &res,
+		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: scalar, hostOp: op, signature: &callSignature{args: argSigs}, hostRes: &res,
 		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,
 		hostInfo: callInfoOf(argTypes, result), hostFn: fn,
 	}
@@ -167,9 +167,9 @@ func noteHostInputCollation(s *scope, r *rExpr, args []*exprNode) error {
 	if r == nil || r.kind != reHostFunc {
 		return nil
 	}
-	sigs := r.hostArgs
-	if r.hostCallSigs != nil {
-		sigs = r.hostCallSigs
+	sigs := r.writtenArgs()
+	if sigs == nil {
+		sigs = r.hostArgs()
 	}
 	if len(args) != len(sigs) {
 		return nil
@@ -254,7 +254,7 @@ func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode, params *paramTyp
 	if v.kind != ValHost {
 		return valueToRExpr(v), nil
 	}
-	return &rExpr{kind: reConstHost, cHost: v}, nil
+	return &rExpr{kind: reConstHost, literal: v}, nil
 }
 
 // hostConstNode is the constant node of a typed literal, a sibling's literal or a composite
@@ -267,7 +267,7 @@ func hostConstNode(v Value) *rExpr {
 		v.kind == ValTimestamptz {
 		return valueToRExpr(v)
 	}
-	return &rExpr{kind: reConstHost, cHost: v}
+	return &rExpr{kind: reConstHost, literal: v}
 }
 
 // hostClockLiteral is the node of a literal of e that names the transaction clock (its codec's
@@ -1047,7 +1047,7 @@ func resolveTypmodInputCast(s *scope, h *hostTypeEntry, tm int32, in exprNode, a
 			return nil, resolvedType{}, true, positionError(err, exprLocation(in))
 		}
 		noteSessionZone(params, iz)
-		return &rExpr{kind: reConstHost, cHost: v}, target, true, nil
+		return &rExpr{kind: reConstHost, literal: v}, target, true, nil
 	}
 	if in.Kind == exprLiteral || in.Kind == exprParam || isAdaptableOperand(in) {
 		return nil, resolvedType{}, false, nil
@@ -1676,7 +1676,7 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings colum
 		if k.op || k.castKernel || k.def {
 			return nil, hostGistProbe{}, false
 		}
-		filter = &rExpr{kind: reHostFunc, index: k.fn, sargs: kernelArgs(filter), hostArgs: filter.hostArgs}
+		filter = &rExpr{kind: reHostFunc, index: k.fn, sargs: kernelArgs(filter), hostFn: filter.hostFn, signature: filter.signature}
 	}
 	if filter.kind == reAnd {
 		// Either sibling can run on a row omitted by the probe, including a NULL key.
@@ -1693,7 +1693,7 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings colum
 	isSibling := func(q *rExpr) bool {
 		return q.kind == reColumn && siblings.contains(q.index)
 	}
-	if filter.kind == reHostFunc && !filter.hostOp && len(filter.sargs) == len(filter.hostArgs) {
+	if filter.kind == reHostFunc && !filter.hostOp && len(filter.sargs) == len(filter.hostArgs()) {
 		for i, arg := range filter.sargs {
 			p := g.predicates[hostGistPredicateKey{function: filter.index, indexedArg: i}]
 			if p == nil || !key.matches(arg) {
@@ -1715,8 +1715,8 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings colum
 				inputs = append(inputs, q)
 			}
 			if len(inputs) == len(filter.sargs)-1 && (siblings == nil || hasSibling) {
-				slots := slices.Delete(slices.Clone(filter.hostArgs), i, i+1)
-				return &rExpr{kind: reRow, sargs: inputs, hostArgs: slots}, hostGistProbe{predicate: p}, true
+				slots := slices.Delete(slices.Clone(filter.hostArgs()), i, i+1)
+				return &rExpr{kind: reRow, sargs: inputs, signature: &callSignature{args: slots}}, hostGistProbe{predicate: p}, true
 			}
 		}
 		return nil, hostGistProbe{}, false

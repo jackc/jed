@@ -26,7 +26,15 @@ func (items *selectItems) itemList() []selectItem {
 // hasStar reports whether the list has a `*`, `t.*` or `(c).*` item, so its output columns are not
 // its items one for one.
 func (items *selectItems) hasStar() bool {
-	return items.All || slices.ContainsFunc(items.Items, func(it selectItem) bool { return it.Expr.isStarItem() })
+	if items.All {
+		return true
+	}
+	for i := range items.Items {
+		if items.Items[i].Expr.isStarItem() {
+			return true
+		}
+	}
+	return false
 }
 
 // isStarItem reports whether the select item expands to a list of columns.
@@ -156,9 +164,9 @@ func fieldAccessItem(base *exprNode, field string) selectItem {
 // relation t, or an item (a field access for a column of a `(c).*` over a composite value).
 type outputColumn struct {
 	star bool
-	ref  resolved // star
-	name string   // star
-	item selectItem
+	ref  resolved    // star
+	name string      // star
+	item *selectItem // immutable written or generated item, nil for a star column
 	// itemIndex is the written item the column came from.
 	itemIndex int
 }
@@ -188,8 +196,10 @@ func (o *outputColumns) columns() ([]outputColumn, error) {
 }
 
 func (o *outputColumns) expand() ([]outputColumn, error) {
-	var cols []outputColumn
-	for i, it := range o.items.itemList() {
+	items := o.items.itemList()
+	cols := make([]outputColumn, 0, len(items))
+	for i := range items {
+		it := &items[i]
 		switch it.Expr.Kind {
 		case exprStar, exprQualifiedStar:
 			star, err := expandStar(o.s, &it.Expr)
@@ -215,8 +225,9 @@ func (o *outputColumns) expand() ([]outputColumn, error) {
 			if err != nil {
 				return nil, err
 			}
-			for _, f := range fieldStarColumns(it.Expr.Base, fields) {
-				cols = append(cols, outputColumn{item: f, itemIndex: i})
+			generated := fieldStarColumns(it.Expr.Base, fields)
+			for j := range generated {
+				cols = append(cols, outputColumn{item: &generated[j], itemIndex: i})
 			}
 		default:
 			cols = append(cols, outputColumn{item: it, itemIndex: i})

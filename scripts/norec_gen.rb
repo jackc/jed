@@ -12422,6 +12422,14 @@ def gen_execution_specialization(seed)
    "CASE WHEN a > 0 THEN a+b WHEN a IS NULL THEN b ELSE b END"].each do |expr|
     q(out, "I", "SELECT #{expr} FROM t ORDER BY id", values)
   end
+  # A wide target list repeats the same column in different nullable
+  # subtrees. Every projected slot must keep its own literal and position.
+  offsets = (1..8)
+  expected = rows.flat_map { |_id, a, b| offsets.map { |i| ((a || b) + i).to_s } }
+  [offsets.map { |i| "coalesce(a,b)+#{i}" },
+   offsets.map { |i| "CASE WHEN a IS NULL THEN b+#{i} ELSE a+#{i} END" }].each do |items|
+    q(out, "I" * items.size, "SELECT #{items.join(',')} FROM t ORDER BY id", expected)
+  end
   out.join("\n") + "\n"
 end
 

@@ -70,7 +70,7 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) []*hostPackedCol
 			id -= 2 * (slot.operand + 1)
 		}
 		for j, arg := range call.sargs {
-			key := source{prefix: id, kind: arg.kind, sig: call.hostArgs[j], form: hf.laneArgs[j]}
+			key := source{prefix: id, kind: arg.kind, sig: call.hostArgs()[j], form: hf.laneArgs[j]}
 			switch arg.kind {
 			case reColumn, reParam, reOuterColumn:
 				key.index, key.level = arg.index, arg.level
@@ -99,7 +99,7 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) []*hostPackedCol
 		// their input copies. On a miss they gather for themselves.
 		if slot.typed != nil && (hf.laneResult.class == layoutFloat32 || hf.laneResult.class == layoutFloat64) &&
 			hf.volatility == VolatilityImmutable && hf.perByte == 0 && hf.prepare == nil &&
-			call.hostInfo == hf.static && call.hostCallSigs == nil && call.hostRes == nil {
+			call.hostInfo == hf.static && call.writtenArgs() == nil && call.hostRes == nil {
 			key := result{input: id, fn: hf, typ: call.result, cast: call.hostCast, op: call.hostOp, operator: call.hostOperator}
 			if call.hostColl != nil {
 				key.collatable, key.coll = true, *call.hostColl
@@ -119,7 +119,7 @@ func linkPackedInputs(slots []hostBatchSlot, ext *hostRegistry) []*hostPackedCol
 				if arg.kind != reColumn || !(layoutClasses[form.class].integer || form.class == layoutFloat32 || form.class == layoutFloat64) {
 					continue
 				}
-				key := column{arg.index, call.hostArgs[j], form}
+				key := column{arg.index, call.hostArgs()[j], form}
 				prev, found := columns[key]
 				if !found {
 					columns[key] = use{slot, j}
@@ -334,7 +334,7 @@ func (s *hostBatchSlot) gatherPacked(p *packedLeaf, hf *hostFuncEntry, strict bo
 				s.sizes[i] = saturatingCostAdd(s.sizes[i], size)
 			}
 		}
-		v, _ = coerceSigArg(s.node.hostArgs[j], v)
+		v, _ = coerceSigArg(s.node.hostArgs()[j], v)
 		for range rows {
 			l.appendNullable(form, v)
 		}

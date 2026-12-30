@@ -76,7 +76,7 @@ func (db *engine) ruleGistNearest(p *selectPlan, rels []scopeRel) {
 		}
 	}
 	expr := p.orderExprs[0]
-	if expr.kind != reHostFunc || !expr.hostOp || len(expr.sargs) != 2 || len(expr.hostArgs) != 2 || expr.hostOperator == nil ||
+	if expr.kind != reHostFunc || !expr.hostOp || len(expr.sargs) != 2 || len(expr.hostArgs()) != 2 || expr.hostOperator == nil ||
 		expr.hostFn == nil || !expr.hostFn.strict || expr.hostFn.volatility != VolatilityImmutable ||
 		!expr.hostFn.result.equal(scalarSig(scalarFloat64)) {
 		return
@@ -243,7 +243,7 @@ func (db *engine) execGistNearest(p *selectPlan, env *evalEnv, m *costMeter) (em
 	}
 	var bound func([]byte) float64
 	if probe.kind != ValNull {
-		probe, _ = coerceSigArg(expr.hostArgs[n.probeArg], probe)
+		probe, _ = coerceSigArg(expr.hostArgs()[n.probeArg], probe)
 		bound = n.order.Prepare(probe)
 	}
 	if probe.kind != ValNull && tree != nil && !tree.isEmpty() {

@@ -944,7 +944,7 @@ func engineKernelCallNode(reg *hostRegistry, id int, label string, rargs []*rExp
 	node := engineKernelNode(fn, id, label, rargs, tys, fn.result, op)
 	// A GiST predicate needs the declared argument types even when its call
 	// lowers to a built-in comparison or another specialized node.
-	node.hostArgs = fn.argTypes
+	node.hostFn = fn
 	return node, fn.result.resolved()
 }
 

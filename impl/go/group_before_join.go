@@ -9,7 +9,7 @@ const (
 
 // Group before the joins only when it wins as a complete physical plan.
 // The candidate has a derived input, so it cannot re-enter this search.
-func (db *engine) groupBeforeJoin(sel *selectStmt, plan *selectPlan, rels []scopeRel, refs []tableRef) *selectPlan {
+func (db *engine) groupBeforeJoin(sel *selectStmt, plan *selectPlan, rels []scopeRel, refs []*tableRef) *selectPlan {
 	if len(rels) < 2 || len(rels) > 3 || len(refs) != len(rels) || len(sel.Joins)+1 != len(rels) ||
 		len(sel.GroupBy) == 0 || sel.Having != nil || sel.Distinct || len(sel.DistinctOn) != 0 || len(sel.Windows) != 0 ||
 		sel.JoinGroup || sel.ParenJoin || len(sel.Tail) > 0 ||
@@ -25,7 +25,7 @@ func (db *engine) groupBeforeJoin(sel *selectStmt, plan *selectPlan, rels []scop
 	// one-to-one edge could otherwise be the fact table.
 	fact, largest := -1, int64(0)
 	for i, r := range rels {
-		t := &refs[i]
+		t := refs[i]
 		if r.base == nil || r.view != "" || t.Lateral || len(t.ColumnAliases) != 0 {
 			return plan
 		}
@@ -58,7 +58,7 @@ func (db *engine) groupBeforeJoin(sel *selectStmt, plan *selectPlan, rels []scop
 	if len(keys) == 0 {
 		return plan
 	}
-	alternative := groupedFactQuery(sel, &refs[fact], rels, fact, keys, kind)
+	alternative := groupedFactQuery(sel, refs[fact], rels, fact, keys, kind)
 	if alternative == nil {
 		return plan
 	}

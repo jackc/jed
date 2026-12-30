@@ -38,7 +38,8 @@ families = {
   "nullable" => "sum(v)::i64,avg(v)::i64,count(v),count(*)",
   "scattered" => "sum(v)::i64,count(v)",
   "strided" => "sum(v)::i64,count(v)",
-  "sparse" => "sum(v)::i64,count(v)"
+  "sparse" => "sum(v)::i64,count(v)",
+  "wide" => (1..8).map { |i| "(sum(v)::i64+#{i})*2" }.join(",")
 }
 cases = families.flat_map do |family, aggregates|
   grouped = family != "whole"

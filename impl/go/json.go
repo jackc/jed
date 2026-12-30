@@ -1938,7 +1938,7 @@ func (op pathOp) addsMissing() bool {
 // new element (`jsonb_insert`). For Insert, the flag is `insert_after` (place after the array index,
 // not before); for Set, the flag is `create_if_missing` (add a missing final key / out-of-range
 // index).
-type pathSetMode int
+type pathSetMode uint8
 
 const (
 	psSet pathSetMode = iota

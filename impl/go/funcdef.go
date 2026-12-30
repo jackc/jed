@@ -769,7 +769,7 @@ func coerceDomainArgs(s *scope, fn *hostFuncEntry, out []*rExpr, params *paramTy
 			ty = arrayT(d.Type)
 		}
 		ct := resolveColType(ty, snap.types, snap.enums)
-		out[p] = &rExpr{kind: reDomainCoerce, operand: a, domPlan: plan, assignTy: &ct, assignTm: tm, result: a.result}
+		out[p] = &rExpr{kind: reDomainCoerce, operand: a, coerce: &coercion{domain: plan, target: &ct, tm: tm}, result: a.result}
 	}
 	return nil
 }

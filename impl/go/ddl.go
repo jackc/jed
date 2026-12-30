@@ -3598,7 +3598,7 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 				}
 				if assignLength {
 					ct := resolveColType(target.Type, snap.types, snap.enums)
-					value = &rExpr{kind: reAssignCoerce, operand: value, assignTy: &ct, assignTm: columnTypmod(&target), assignCol: target.Name}
+					value = &rExpr{kind: reAssignCoerce, operand: value, coerce: &coercion{target: &ct, tm: columnTypmod(&target), column: target.Name}}
 					if erased != nil {
 						if value, err = domainCoerce(db, value, erased.Domain, params); err != nil {
 							return outcome{}, err

@@ -1492,7 +1492,7 @@ func arrayPointKeys(keyType scalarType, hu *hostKeyUse, src *rExpr, params []Val
 	case reOuterColumn:
 		v = outer[len(outer)-src.level][src.index]
 	case reConstArray:
-		v = arrayValueOf(src.cArray)
+		v = src.literal
 	case reColumn:
 		// Index-nested-loop: the sibling column of the current combined left-hand row.
 		if src.index < len(left) {
@@ -3902,7 +3902,7 @@ func (db *engine) gistBoundRows(scope *string, tableName string, gb *gistBoundPl
 						return nil, 0, 0, 0, nil
 					}
 				}
-				test := p.prepare(p.indexedArg, coerceSigRow(queries[i].hostArgs, inputs))
+				test := p.prepare(p.indexedArg, coerceSigRow(queries[i].hostArgs(), inputs))
 				gq[i] = gistQuery{hostTest: test, any: test == nil}
 			} else {
 				query, _ := coerceSigArg(c.probe.right.sig, qv)
@@ -4223,7 +4223,7 @@ func (m exprComparison) equal(a, b *rExpr) bool {
 		// across copies of a snapshot's registry (a cast is always strict).
 		// Generic and rewritten calls carry additional per-call types.
 		if !m.indexKey || a.hostFn == nil || b.hostFn == nil || a.index != b.index ||
-			a.hostRes != nil || b.hostRes != nil || a.hostCallSigs != nil || b.hostCallSigs != nil ||
+			a.hostRes != nil || b.hostRes != nil || a.writtenArgs() != nil || b.writtenArgs() != nil ||
 			a.hostVolatile || b.hostVolatile ||
 			(a.hostColl == nil) != (b.hostColl == nil) || a.hostColl != nil && *a.hostColl != *b.hostColl {
 			return false
@@ -4595,16 +4595,16 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 		return encodeTextBound(bpcharTrim(src.cText), coll)
 	case reConstHost:
 		// A host value keys as the built-in value of its class (host-types.md §8).
-		k, err := encodeKeyValue(scalarNone, src.cHost, coll)
+		k, err := encodeKeyValue(scalarNone, src.literal, coll)
 		return k, false, err == nil
 	case reConstDecimal:
-		return src.cDec.encodeKey(), false, true
+		return src.literal.decimal().encodeKey(), false, true
 	case reConstFloat32:
 		return encodeValueKey(pkType, Float32Value(float32(src.cFloat)), coll)
 	case reConstFloat64:
 		return encodeValueKey(pkType, Float64Value(src.cFloat), coll)
 	case reConstInterval:
-		return src.cIv.encodeKey(), false, true
+		return src.literal.interval().encodeKey(), false, true
 	case reParam:
 		return encodeValueKey(pkType, params[src.index], coll)
 	case reOuterColumn:
@@ -4685,7 +4685,7 @@ func termProbeKey(pkType scalarType, hu *hostKeyUse, op binaryOp, src *rExpr, pa
 	case reConstNull:
 		return nil, inc, true, false
 	case reConstHost:
-		v = src.cHost
+		v = src.literal
 	case reParam:
 		v = params[src.index]
 	case reOuterColumn:

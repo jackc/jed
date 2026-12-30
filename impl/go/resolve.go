@@ -1686,12 +1686,24 @@ func resolvedTypeOfCol(ty dataType, snap *snapshot) resolvedType {
 // typmod (spec/design/create-table-as.md §2).
 // `*` expands across ALL relations in FROM order, each relation's columns in catalog order (§15).
 func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTypes) ([]*rExpr, []string, []resolvedType, []deriv, []outputDecl, error) {
-	ps := make([]*rExpr, 0, len(items.Items))
-	names := make([]string, 0, len(items.Items))
-	types := make([]resolvedType, 0, len(items.Items))
-	derivs := make([]deriv, 0, len(items.Items))
-	typmods := make([]outputDecl, 0, len(items.Items))
-	for _, it := range items.itemList() {
+	// For a sole star the written list is empty. Reserve the visible
+	// width once instead of growing five parallel slices per expansion.
+	n := len(items.Items)
+	if items.All {
+		if s.star != nil {
+			n = len(s.star)
+		} else if len(s.rels) == 1 {
+			n = s.width()
+		}
+	}
+	ps := make([]*rExpr, 0, n)
+	names := make([]string, 0, n)
+	types := make([]resolvedType, 0, n)
+	derivs := make([]deriv, 0, n)
+	typmods := make([]outputDecl, 0, n)
+	list := items.itemList()
+	for j := range list {
+		it := &list[j]
 		// `*` and `t.*` expand to one output column per column (grammar.md §15).
 		if it.Expr.Kind == exprStar || it.Expr.Kind == exprQualifiedStar {
 			star, err := expandStar(s, &it.Expr)
@@ -2565,7 +2577,7 @@ func arrayCtorNode(s *scope, items []exprNode, nodes []*rExpr, elemTypes []resol
 			st, _ := floatCommonType(common)
 			nodes[i], elemTypes[i] = castToFloat(nodes[i], t, st), common
 		case common.kind == rtDecimal && t.kind == rtInt && nodes[i].kind == reConstInt:
-			nodes[i], elemTypes[i] = &rExpr{kind: reConstDecimal, cDec: decimalFromInt64(nodes[i].cInt)}, common
+			nodes[i], elemTypes[i] = &rExpr{kind: reConstDecimal, literal: DecimalValue(decimalFromInt64(nodes[i].cInt))}, common
 		case common.kind == rtDecimal && t.kind == rtInt:
 			widenInts = true
 		}
@@ -3014,7 +3026,7 @@ func adaptStringLiteralToContainer(s *scope, str string, pos srcPos, other resol
 		if err != nil {
 			return nil, resolvedType{}, true, positionError(err, pos)
 		}
-		return &rExpr{kind: reConstEnum, cEnum: l}, other, true, nil
+		return &rExpr{kind: reConstEnum, literal: enumValue(l)}, other, true, nil
 	case rtHost:
 		// A host type reads the literal by its input (host-types.md §3); a literal naming the
 		// transaction clock (date's 'today') is its STABLE clock node (date.md §6).
@@ -3443,7 +3455,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				if err != nil {
 					return nil, resolvedType{}, err
 				}
-				return &rExpr{kind: reConstInterval, cIv: iv}, intervalRT, nil
+				return &rExpr{kind: reConstInterval, literal: IntervalValue(iv)}, intervalRT, nil
 			case ctx != nil && ctx.IsBpchar():
 				// A string literal adapts to a bpchar context (a bpchar sibling — bpchar.md §5): the
 				// unbounded bpchar of the string, as PostgreSQL's unknown literal becomes bpchar.
@@ -3462,7 +3474,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			return &rExpr{kind: reConstDecimal, cDec: d}, resolvedType{kind: rtDecimal}, nil
+			return &rExpr{kind: reConstDecimal, literal: DecimalValue(d)}, resolvedType{kind: rtDecimal}, nil
 		default: // LiteralInt
 			// An integer literal is PostgreSQL-typed (types.md §6): i32 when it fits, else i64. It
 			// takes a WIDER integer context (PostgreSQL's implicit int4 → int8 cast of a constant,
@@ -3523,7 +3535,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if err != nil {
 				return nil, resolvedType{}, positionError(err, e.Pos)
 			}
-			return &rExpr{kind: reConstEnum, cEnum: l}, resolvedType{kind: rtEnum, enum: et}, nil
+			return &rExpr{kind: reConstEnum, literal: enumValue(l)}, resolvedType{kind: rtEnum, enum: et}, nil
 		}
 		// A range type name (`i32range '[1,5)'`, `int4range '…'`) coerces the string via range_in
 		// against the element type (spec/design/ranges.md §5) — the same primitive as the cast.
@@ -3923,7 +3935,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				if err != nil {
 					return nil, resolvedType{}, positionError(err, in.Pos)
 				}
-				return &rExpr{kind: reConstEnum, cEnum: l}, targetRT, nil
+				return &rExpr{kind: reConstEnum, literal: enumValue(l)}, targetRT, nil
 			}
 			if in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull {
 				return &rExpr{kind: reConstNull}, targetRT, nil
@@ -4693,7 +4705,7 @@ const (
 // conflict, a synthesized node).
 type deriv struct {
 	name string
-	kind int
+	kind uint8
 	pos  srcPos
 }
 
@@ -5319,7 +5331,7 @@ func resolveDomainHook(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params
 		if err != nil {
 			return nil, resolvedType{}, true, err
 		}
-		return &rExpr{kind: reDomainCoerce, operand: r, domPlan: plan}, rt, true, nil
+		return &rExpr{kind: reDomainCoerce, operand: r, coerce: &coercion{domain: plan}}, rt, true, nil
 	case exprTypedLiteral:
 		ct := s.catalog.readSnap().compositeType(e.TypeLitName)
 		hasDomainField := ct != nil && slices.ContainsFunc(ct.Fields, func(f compositeField) bool { return f.Domain != nil })
@@ -5371,7 +5383,7 @@ func domainCoerce(db *engine, node *rExpr, du domainUse, params *paramTypes) (*r
 	if err != nil {
 		return nil, err
 	}
-	return &rExpr{kind: reDomainCoerce, operand: node, domPlan: plan, domLabel: du.typeText(), domLabeled: true}, nil
+	return &rExpr{kind: reDomainCoerce, operand: node, coerce: &coercion{domain: plan, label: du.typeText(), labeled: true}}, nil
 }
 
 // compositeCastDomainPlan is the domain plan a cast to a composite type with domain-typed fields —

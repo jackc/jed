@@ -1857,7 +1857,7 @@ const (
 )
 
 // BinaryOp is a binary operator (arithmetic, comparison, or logical).
-type binaryOp int
+type binaryOp uint8
 
 const (
 	// OpAdd is +.
@@ -2112,7 +2112,7 @@ type isNullExpr struct {
 
 // JsonPredicateKind is the optional kind word of an IS JSON predicate
 // (spec/design/json-sql-functions.md §5).
-type jsonPredicateKind int
+type jsonPredicateKind uint8
 
 const (
 	// JPKValue is `IS JSON` / `IS JSON VALUE` — any well-formed JSON.
@@ -2137,7 +2137,7 @@ type isJsonExpr struct {
 }
 
 // boolTest is the truth value an IS [NOT] {TRUE | FALSE | UNKNOWN} test looks for.
-type boolTest int
+type boolTest uint8
 
 const (
 	boolTestTrue boolTest = iota
@@ -2185,7 +2185,7 @@ type jsonBehavior struct {
 
 // JsonOnBehavior is an `ON EMPTY` / `ON ERROR` behavior for the SQL/JSON query functions
 // (json-sql-functions.md §5.2). jOBDefault marks `DEFAULT expr`, whose expression is carried beside it.
-type jsonOnBehavior int
+type jsonOnBehavior uint8
 
 const (
 	// JOBNull is `NULL` — substitute SQL NULL.
@@ -2204,7 +2204,7 @@ const (
 )
 
 // JsonWrapper is JSON_QUERY's array-wrapper mode (json-sql-functions.md §5.2).
-type jsonWrapper int
+type jsonWrapper uint8
 
 const (
 	// JWWithout is `WITHOUT [ARRAY] WRAPPER` (default) — the sequence must be a singleton.

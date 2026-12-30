@@ -2208,17 +2208,11 @@ func resolveJSONSqlFn(s *scope, kind jsonSqlKind, ctx, path exprNode, passing []
 		sargs = append(sargs, onErrorDefault)
 	}
 	node := &rExpr{
-		kind:             reJsonSqlFn,
-		jsKind:           kind,
-		sargs:            sargs,
-		jsPassingNames:   passingNames,
-		result:           scalarNone,
-		jsWrapper:        wrapper,
-		jsKeepQuotes:     keepQuotes,
-		jsOnEmpty:        onEmptyB,
-		jsOnError:        onErrorB,
-		jsOnEmptyDefault: onEmptyAt,
-		jsOnErrorDefault: onErrorAt,
+		kind: reJsonSqlFn, sargs: sargs, result: scalarNone,
+		jsonSQL: &sqlJSONOptions{
+			kind: kind, passing: passingNames, wrapper: wrapper, keepQuotes: keepQuotes,
+			onEmpty: onEmptyB, onError: onErrorB, onEmptyDefault: onEmptyAt, onErrorDefault: onErrorAt,
+		},
 	}
 	if st, ok := returningT.AsScalar(); ok {
 		node.result = st

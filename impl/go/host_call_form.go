@@ -594,6 +594,8 @@ func buildHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExp
 		callSigs = form.argTypes
 	}
 	// The call's input collation is derived over its arguments as written (noteHostInputCollation).
-	r.hostCallSigs = callSigs
+	if callSigs != nil {
+		r.signature = &callSignature{args: r.hostArgs(), written: callSigs}
+	}
 	return r, t, nil
 }

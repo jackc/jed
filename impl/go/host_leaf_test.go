@@ -59,7 +59,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 	}
 	db := &engine{session: sessionState{env: &Environment{}}}
 	env := &evalEnv{exec: db, params: []Value{TextValue("parameter")}}
-	call := &rExpr{kind: reHostFunc, hostFn: hf, hostArgs: types, sargs: args}
+	call := &rExpr{kind: reHostFunc, hostFn: hf, signature: &callSignature{args: types}, sargs: args}
 	probe := func(leaf *pnode) string {
 		slot := hostBatchSlot{node: call}
 		var observed string
@@ -108,7 +108,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 			for i, a := range args {
 				inputs[i] = &rExpr{kind: a.kind, index: a.index}
 			}
-			return &rExpr{kind: reHostFunc, hostFn: f, hostArgs: types, sargs: inputs, result: scalarInt32}
+			return &rExpr{kind: reHostFunc, hostFn: f, signature: &callSignature{args: types}, sargs: inputs, result: scalarInt32}
 		}
 		specs := []aggSpec{
 			{plan: planSumInt, operand: operand(&first)},
@@ -202,7 +202,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 				}
 				return nil
 			}
-			e := &rExpr{kind: reHostFunc, hostFn: f, hostArgs: sig, result: scalarFloat32, sargs: []*rExpr{args[3], args[col]}}
+			e := &rExpr{kind: reHostFunc, hostFn: f, signature: &callSignature{args: sig}, result: scalarFloat32, sargs: []*rExpr{args[3], args[col]}}
 			plans = append(plans, aggSpec{plan: planCount, operand: e})
 		}
 		b := newFoldBatch(nil, plans, nil, cols, env)
@@ -240,7 +240,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 			return nil
 		}
 		operand := func(c int) *rExpr {
-			return &rExpr{kind: reHostFunc, hostFn: f, hostArgs: types[4:5], result: scalarFloat64, sargs: args[c : c+1]}
+			return &rExpr{kind: reHostFunc, hostFn: f, signature: &callSignature{args: types[4:5]}, result: scalarFloat64, sargs: args[c : c+1]}
 		}
 		specs := []aggSpec{
 			{plan: planCount, operand: operand(3)},
@@ -460,7 +460,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 		}}
 		identity.laneArgs, identity.laneResult, _ = resolveLaneForms("identity", types[1:2], identity.result)
 		operand := func(c int) *rExpr {
-			return &rExpr{kind: reHostFunc, hostFn: identity, result: scalarInt32, hostArgs: types[1:2], sargs: args[c : c+1]}
+			return &rExpr{kind: reHostFunc, hostFn: identity, result: scalarInt32, signature: &callSignature{args: types[1:2]}, sargs: args[c : c+1]}
 		}
 		specs := []aggSpec{{plan: planSumInt, operand: operand(1)}, {plan: planCount, operand: operand(0)}}
 		b := newFoldBatch(nil, specs, nil, cols, env)
@@ -517,7 +517,7 @@ func TestHostFoldComposedInteger(t *testing.T) {
 		return append(out, args[0]...), nil
 	}}
 	call := func(f *hostFuncEntry, col int) *rExpr {
-		return &rExpr{kind: reHostFunc, hostFn: f, result: scalarInt32, hostArgs: []hostSigType{sig}, sargs: []*rExpr{{kind: reColumn, index: col}}}
+		return &rExpr{kind: reHostFunc, hostFn: f, result: scalarInt32, signature: &callSignature{args: []hostSigType{sig}}, sargs: []*rExpr{{kind: reColumn, index: col}}}
 	}
 	l, r := call(typed, 0), call(boxed, 1)
 	sum := &rExpr{kind: reArith, op: opAdd, result: scalarInt32, lhs: l, rhs: r}
@@ -613,7 +613,7 @@ func TestHostFoldRun(t *testing.T) {
 		return &LaneError{Row: 2, Err: newError(DataException, "prefix")}
 	}}
 	hf.laneArgs, hf.laneResult, _ = resolveLaneForms("identity", []hostSigType{sig}, sig)
-	call := &rExpr{kind: reHostFunc, hostFn: hf, result: scalarInt64, hostArgs: []hostSigType{sig}, sargs: []*rExpr{{kind: reColumn}}}
+	call := &rExpr{kind: reHostFunc, hostFn: hf, result: scalarInt64, signature: &callSignature{args: []hostSigType{sig}}, sargs: []*rExpr{{kind: reColumn}}}
 	specs := []aggSpec{{plan: planSumDecimal, operand: call}}
 	cols := []colType{sig.colType()}
 	env := &evalEnv{exec: &engine{session: sessionState{env: &Environment{}}}}

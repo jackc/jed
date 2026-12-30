@@ -133,7 +133,7 @@ func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
 	case reConstText:
 		return proverConst{kind: pcText, s: e.cText}, true
 	case reConstDecimal:
-		return proverConst{kind: pcDecimal, dec: e.cDec}, true
+		return proverConst{kind: pcDecimal, dec: *e.literal.decimal()}, true
 	case reConstDate:
 		return proverConst{kind: pcDate, i: int64(int32(e.cInt))}, true
 	case reConstTime:
@@ -145,7 +145,7 @@ func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
 	case reConstBool:
 		return proverBool(e.cBool), true
 	case reConstHost:
-		return proverHostConst(e.cHost)
+		return proverHostConst(e.literal)
 	}
 	return proverConst{}, false
 }
@@ -717,7 +717,7 @@ func (p *implicationProver) anyArrayPremise(w, pred *rExpr) (operand *rExpr, ele
 	arr := w.rhs
 	switch {
 	case arr.kind == reConstArray:
-		if elems, ok = implicationArrayElems(arr.cArray.Elements); !ok {
+		if elems, ok = implicationArrayElems(arr.literal.arrayVal().Elements); !ok {
 			return nil, nil, false, false
 		}
 	case arr.kind == reParam:

@@ -650,7 +650,7 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 		return nil, resolvedType{}, err
 	}
 	if !resolvedTypeEqual(rt, colRT) || tm != (typmod{}) {
-		node = &rExpr{kind: reAssignCoerce, operand: node, assignTy: &ct, assignTm: tm, assignCol: col.Name}
+		node = &rExpr{kind: reAssignCoerce, operand: node, coerce: &coercion{target: &ct, tm: tm, column: col.Name}}
 	}
 	if test != nil {
 		node = nullUnlessPresent(test, node, colRT)

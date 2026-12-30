@@ -428,7 +428,7 @@ func (db *engine) openHostSet(sp *srfPlan, env *evalEnv, m *costMeter) (*hostSet
 		}
 	}
 	run.ctx.bindFunc(fn, env.exec, env.rng, m, e.hostColl, e.hostInfo, false)
-	rows, err := fn.set.kernel(&run.ctx, coerceSigRow(e.hostArgs, args))
+	rows, err := fn.set.kernel(&run.ctx, coerceSigRow(e.hostArgs(), args))
 	if err == nil {
 		err = run.ctx.unreported()
 	}

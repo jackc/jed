@@ -124,6 +124,10 @@ fixture to 4,157 rows. Seal 3,118 positions, then select 258 rows in
 four groups. The final partial block contributes to the answer.
 Also compare a shared producer with two simultaneously live producers
 of different widths. Count each producer's rows and each reader's input.
+The wide family projects eight arithmetic expressions over the same
+grouped sum. It exercises resolution and planning of repeated expressions
+as well as plan reuse, with the same source and selection as the narrow
+projections. Report it separately when comparing against earlier runs.
 Run with `JED_BENCH_ALLOCS=1` to include Go's allocated bytes and
 allocation counts per operation. The driver reads counters outside the
 timed loop. The counts include the driver and are separate from the

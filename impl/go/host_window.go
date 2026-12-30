@@ -223,7 +223,7 @@ func runHostWindow(spec *windowSpec, rows []storedRow, ordered []int, collKeys [
 	call := spec.host
 	fn := call.hostEntry(env.exec.session.env.hosts)
 	w := &HostWindow{
-		fn: fn, rows: rows, ordered: ordered, args: spec.args, sigs: call.hostArgs, env: env, m: m,
+		fn: fn, rows: rows, ordered: ordered, args: spec.args, sigs: call.hostArgs(), env: env, m: m,
 		peers: newFrameCtx(ordered, rows, spec.order, collKeys), frame: spec.frame, exclude: newFrameExclusion(spec.frame),
 		vals: make([][]Value, len(spec.args)), have: make([][]bool, len(spec.args)), cache: m.stateCharge(),
 	}

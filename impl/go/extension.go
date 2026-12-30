@@ -598,8 +598,15 @@ func (env *evalEnv) callScratch() *hostCallScratch {
 // one-row lanes, held to the same shape rules as callBatch. A context method's failure the kernel
 // did not return fails the call.
 func (f *hostFuncEntry) callOneIn(ctx *HostContext, sc *hostCallScratch, vals []Value, argTypes []hostSigType) (Value, error) {
-	sc.args = append(sc.args[:0], vals...)
-	args := coerceSigRow(argTypes, sc.args)
+	// Unlike coerceSigRow, we always need a private copy. Convert into
+	// its final slots directly, including any widened or retagged values.
+	if cap(sc.args) < len(vals) {
+		sc.args = make([]Value, len(vals))
+	}
+	args := sc.args[:len(vals):len(vals)]
+	for i, v := range vals {
+		args[i], _ = coerceSigArg(argTypes[i], v)
+	}
 	if f.ekernel != nil {
 		return f.callEngineKernel(ctx, args)
 	}

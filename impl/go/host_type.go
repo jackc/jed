@@ -1845,7 +1845,7 @@ func (v Value) hostVarbytes() bool {
 }
 
 // byteaConst is a bytea constant node (the preloaded type's reConstHost).
-func byteaConst(b []byte) *rExpr { return &rExpr{kind: reConstHost, cHost: ByteaValue(b)} }
+func byteaConst(b []byte) *rExpr { return &rExpr{kind: reConstHost, literal: ByteaValue(b)} }
 
 // isPreloadedBody reports a value of a preloaded type held as a body (uuid, bytea): neither a
 // host value at the API nor a type with a custom key.

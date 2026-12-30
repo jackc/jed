@@ -762,14 +762,14 @@ func estimatorLiteralCmp(a, b *rExpr) (int, bool) {
 		return strings.Compare(a.cText, b.cText), true
 	case reConstHost:
 		// A host constant orders by its class within its own type (layout-classes.md §13.1).
-		if a.cHost.hostType().name != b.cHost.hostType().name {
+		if a.literal.hostType().name != b.literal.hostType().name {
 			return 0, false
 		}
-		return hostCmp(a.cHost, b.cHost), true
+		return hostCmp(a.literal, b.literal), true
 	case reConstDecimal:
-		return a.cDec.Cmp(b.cDec), true
+		return a.literal.decimal().Cmp(*b.literal.decimal()), true
 	case reConstInterval:
-		return a.cIv.spanCmp(b.cIv), true
+		return a.literal.interval().spanCmp(b.literal.interval()), true
 	case reConstFloat32, reConstFloat64:
 		return floatTotalCmp(a.cFloat, b.cFloat), true
 	default:
@@ -1026,8 +1026,9 @@ func estimatorArrayElements(array *rExpr) []*rExpr {
 		case reConstNull:
 			return nil
 		case reConstArray:
-			elems := make([]*rExpr, len(c.cArray.Elements))
-			for i, elem := range c.cArray.Elements {
+			values := c.literal.arrayVal().Elements
+			elems := make([]*rExpr, len(values))
+			for i, elem := range values {
 				elems[i] = valueToRExpr(elem)
 			}
 			return elems
@@ -1116,7 +1117,7 @@ func estimatorKnownArrayLen(array *rExpr) (int64, bool) {
 		case reConstNull:
 			return 0, true
 		case reConstArray:
-			return int64(len(c.cArray.Elements)), true
+			return int64(len(c.literal.arrayVal().Elements)), true
 		}
 	}
 	return 0, false
@@ -3047,7 +3048,7 @@ func estimateNumericSeriesRows(args []*rExpr) int64 {
 	vals := make([]Decimal, 0, 3)
 	for _, a := range args {
 		if a.kind == reConstDecimal {
-			vals = append(vals, a.cDec)
+			vals = append(vals, *a.literal.decimal())
 		} else {
 			vals = append(vals, decimalFromInt64(a.cInt))
 		}
@@ -3802,7 +3803,7 @@ func ginEmptyArrayOperand(q *rExpr) bool {
 	}
 	switch q.kind {
 	case reConstArray:
-		return len(q.cArray.Elements) == 0
+		return len(q.literal.arrayVal().Elements) == 0
 	case reArray:
 		return !q.nested && len(q.sargs) == 0
 	case reParam:

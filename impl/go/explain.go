@@ -1594,7 +1594,7 @@ func renderBoundLit(e *rExpr) string {
 		}
 		return "false"
 	case reConstDecimal:
-		return e.cDec.String()
+		return e.literal.String()
 	case reConstText:
 		return quoteExplainText(e.cText)
 	case reConstBpchar:
@@ -1696,12 +1696,12 @@ func renderRExpr(e *rExpr) string {
 	case reConstBpchar:
 		return quoteExplainText(e.cText) + "::bpchar"
 	case reConstDecimal:
-		return e.cDec.String()
-	case reConstEnum:
-		return quoteExplainText(e.cEnum.Label)
-	case reConstHost:
-		// A host constant renders as its quoted output, as a built-in constant does (host-types.md §3).
-		return quoteExplainText(e.cHost.String())
+		return e.literal.String()
+	case reConstEnum, reConstHost, reConstInterval, reConstJsonb, reConstArray, reConstRange:
+		if e.literal.kind == ValNull {
+			return "NULL"
+		}
+		return quoteExplainText(e.literal.String())
 	case reEnumFunc:
 		return explainExprCall(e.efunc.name(), e.sargs)
 	case reConstTimestamp:
@@ -1712,30 +1712,13 @@ func renderRExpr(e *rExpr) string {
 		return quoteExplainText(DateValue(int32(e.cInt)).String())
 	case reConstTime:
 		return quoteExplainText(TimeValue(e.cInt).String())
-	case reConstInterval:
-		return quoteExplainText(IntervalValue(e.cIv).String())
 	case reConstFloat32:
 		return Float32Value(float32(e.cFloat)).String()
 	case reConstFloat64:
 		return Float64Value(e.cFloat).String()
 	case reConstJson, reConstJsonPath:
 		return quoteExplainText(e.cText)
-	case reConstJsonb:
-		if e.cJsonb != nil {
-			return quoteExplainText(JSONBValue(*e.cJsonb).String())
-		}
-		return "NULL"
 	case reConstNull:
-		return "NULL"
-	case reConstArray:
-		if e.cArray != nil {
-			return quoteExplainText(Value{kind: ValArray, ref: e.cArray}.String())
-		}
-		return "NULL"
-	case reConstRange:
-		if e.cRange != nil {
-			return quoteExplainText(RangeValue(e.cRange).String())
-		}
 		return "NULL"
 	case reRow:
 		return explainExprCall("row", e.sargs)
@@ -1771,7 +1754,7 @@ func renderRExpr(e *rExpr) string {
 	case reArrayCast:
 		return "array_cast(" + renderRExpr(e.operand) + ")"
 	case reAssignCoerce:
-		return "assign(" + renderRExpr(e.operand) + " as " + e.assignCol + ")"
+		return "assign(" + renderRExpr(e.operand) + " as " + e.coerce.column + ")"
 	case reHostTypmod:
 		tm := int32(e.cInt)
 		target := hostTypmodName(e.hostTypmodEntry(), &tm)
@@ -1783,8 +1766,8 @@ func renderRExpr(e *rExpr) string {
 		// A conversion inside the comparison, shown as its operand.
 		return renderRExpr(e.operand)
 	case reDomainCoerce:
-		if e.domLabeled {
-			return "cast(" + renderRExpr(e.operand) + " as " + e.domLabel + ")"
+		if e.coerce.labeled {
+			return "cast(" + renderRExpr(e.operand) + " as " + e.coerce.label + ")"
 		}
 		return renderRExpr(e.operand)
 	case reCompositeCast:
@@ -2289,12 +2272,12 @@ func explainJSONSQLFunc(k jsonSqlKind) string {
 
 func renderExplainJSONSQL(e *rExpr) string {
 	var b strings.Builder
-	b.WriteString(explainJSONSQLFunc(e.jsKind))
+	b.WriteString(explainJSONSQLFunc(e.jsonSQL.kind))
 	b.WriteByte('(')
 	b.WriteString(renderRExpr(e.sargs[0]))
 	b.WriteString(", ")
 	b.WriteString(renderRExpr(e.sargs[1]))
-	for i, value := range e.sargs[2 : 2+len(e.jsPassingNames)] {
+	for i, value := range e.sargs[2 : 2+len(e.jsonSQL.passing)] {
 		if i == 0 {
 			b.WriteString(" passing ")
 		} else {
@@ -2302,35 +2285,35 @@ func renderExplainJSONSQL(e *rExpr) string {
 		}
 		b.WriteString(renderRExpr(value))
 		b.WriteString(" as ")
-		b.WriteString(quoteIdentifier(e.jsPassingNames[i]))
+		b.WriteString(quoteIdentifier(e.jsonSQL.passing[i]))
 	}
-	switch e.jsKind {
+	switch e.jsonSQL.kind {
 	case jsExists:
 		b.WriteByte(' ')
-		b.WriteString(explainJSONBehavior(e.jsOnError, e, e.jsOnErrorDefault))
+		b.WriteString(explainJSONBehavior(e.jsonSQL.onError, e, e.jsonSQL.onErrorDefault))
 		b.WriteString(" on error")
 	case jsValue:
 		b.WriteString(" returning ")
 		b.WriteString(jsonSqlReturning(e).CanonicalName())
 		b.WriteByte(' ')
-		b.WriteString(explainJSONBehavior(e.jsOnEmpty, e, e.jsOnEmptyDefault))
+		b.WriteString(explainJSONBehavior(e.jsonSQL.onEmpty, e, e.jsonSQL.onEmptyDefault))
 		b.WriteString(" on empty ")
-		b.WriteString(explainJSONBehavior(e.jsOnError, e, e.jsOnErrorDefault))
+		b.WriteString(explainJSONBehavior(e.jsonSQL.onError, e, e.jsonSQL.onErrorDefault))
 		b.WriteString(" on error")
 	case jsQuery:
 		b.WriteString(" returning ")
 		b.WriteString(jsonSqlReturning(e).CanonicalName())
 		b.WriteByte(' ')
-		b.WriteString(explainJSONWrapper(e.jsWrapper))
-		if e.jsKeepQuotes {
+		b.WriteString(explainJSONWrapper(e.jsonSQL.wrapper))
+		if e.jsonSQL.keepQuotes {
 			b.WriteString(" keep quotes on scalar string")
 		} else {
 			b.WriteString(" omit quotes on scalar string")
 		}
 		b.WriteByte(' ')
-		b.WriteString(explainJSONBehavior(e.jsOnEmpty, e, e.jsOnEmptyDefault))
+		b.WriteString(explainJSONBehavior(e.jsonSQL.onEmpty, e, e.jsonSQL.onEmptyDefault))
 		b.WriteString(" on empty ")
-		b.WriteString(explainJSONBehavior(e.jsOnError, e, e.jsOnErrorDefault))
+		b.WriteString(explainJSONBehavior(e.jsonSQL.onError, e, e.jsonSQL.onErrorDefault))
 		b.WriteString(" on error")
 	}
 	b.WriteByte(')')

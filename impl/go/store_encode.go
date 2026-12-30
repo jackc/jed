@@ -1089,8 +1089,8 @@ func rExprConstToValue(e *rExpr) (Value, error) {
 		return TextValue(e.cText), nil
 	case reConstBpchar:
 		return bpcharValue(e.cText), nil
-	case reConstDecimal:
-		return DecimalValue(e.cDec), nil
+	case reConstDecimal, reConstEnum, reConstHost, reConstInterval, reConstRange, reConstJsonb:
+		return e.literal, nil
 	case reConstTimestamp:
 		return TimestampValue(e.cInt), nil
 	case reConstTimestamptz:
@@ -1099,24 +1099,14 @@ func rExprConstToValue(e *rExpr) (Value, error) {
 		return DateValue(int32(e.cInt)), nil
 	case reConstTime:
 		return TimeValue(e.cInt), nil
-	case reConstInterval:
-		return IntervalValue(e.cIv), nil
 	case reConstFloat32:
 		return Float32Value(float32(e.cFloat)), nil
 	case reConstFloat64:
 		return Float64Value(e.cFloat), nil
-	case reConstRange:
-		return RangeValue(e.cRange), nil
 	case reConstJson:
 		return JSONValue(e.cText), nil
 	case reConstJsonPath:
 		return JSONPathValue(e.cText), nil
-	case reConstJsonb:
-		return JSONBValue(*e.cJsonb), nil
-	case reConstHost:
-		return e.cHost, nil
-	case reConstEnum:
-		return enumValue(e.cEnum), nil
 	default:
 		return Value{}, typeError("non-constant array element literal")
 	}

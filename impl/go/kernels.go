@@ -1489,7 +1489,7 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			nodes[i] = &rExpr{kind: reConstEnum, cEnum: l}
+			nodes[i] = &rExpr{kind: reConstEnum, literal: enumValue(l)}
 			fields[i] = compositeRField{name: f.Name, ty: resolvedType{kind: rtEnum, enum: et}}
 		case f.Type.Array != nil:
 			// An array-typed field (spec/design/array.md §12): the token is an array text literal,
@@ -1758,7 +1758,7 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 			if err != nil {
 				return nil, positionError(err, e.Pos)
 			}
-			return &rExpr{kind: reConstEnum, cEnum: l}, nil
+			return &rExpr{kind: reConstEnum, literal: enumValue(l)}, nil
 		}
 		if colTy.IsComposite() {
 			ct := snap.compositeType(colTy.Comp.Name)
@@ -1897,7 +1897,7 @@ func coerceStringToRangeExpr(text string, desc rangeDesc, iz *inputZone) (*rExpr
 		return nil, resolvedType{}, err
 	}
 	elemRT := rangeElemOf(desc).resolved()
-	return &rExpr{kind: reConstRange, cRange: val}, resolvedType{kind: rtRange, elem: &elemRT}, nil
+	return &rExpr{kind: reConstRange, literal: RangeValue(val)}, resolvedType{kind: rtRange, elem: &elemRT}, nil
 }
 
 // coerceStringToRange parses a range text literal and coerces its bounds to the element type,
@@ -1972,7 +1972,7 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		return &rExpr{kind: reConstDecimal, cDec: d}, resolvedType{kind: rtDecimal}, nil
+		return &rExpr{kind: reConstDecimal, literal: DecimalValue(d)}, resolvedType{kind: rtDecimal}, nil
 	case scalarFloat64:
 		f, err := parseFloatLiteral(s, scalarFloat64)
 		if err != nil {

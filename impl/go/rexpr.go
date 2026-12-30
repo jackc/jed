@@ -18,7 +18,7 @@ package jed
 
 // rtKind tags the static type of a resolved expression. bytea and uuid are preloaded host types
 // (rtHost, host-types.md §2.2; isBytea).
-type rtKind int
+type rtKind uint8
 
 const (
 	rtNull rtKind = iota // an untyped NULL literal
@@ -390,7 +390,7 @@ func (t resolvedType) equatable() bool {
 }
 
 // rExprKind tags a resolved expression node.
-type rExprKind int
+type rExprKind uint16
 
 const (
 	reColumn rExprKind = iota
@@ -414,7 +414,7 @@ const (
 	// well-formed at resolve. Held in cText (the verbatim text).
 	reConstJson
 	// reConstJsonb is a jsonb constant — the canonical tagged-node tree (spec/design/json.md §2),
-	// parsed + canonicalized at resolve. Held in cJsonb.
+	// parsed + canonicalized at resolve. Held in literal.
 	reConstJsonb
 	// reConstJsonPath is a jsonpath constant — the canonical normalized source text
 	// (spec/design/jsonpath.md, P1a), compiled + rendered at resolve. Held in cText.
@@ -433,16 +433,16 @@ const (
 	// Composite). A ROW(…)::type cast needs no node — its fields are cast individually.
 	reCompositeCast
 	// reDomainCoerce is a value assigned to a domain-typed target by a cast (spec/design/domain.md
-	// §4): operand is the conversion to the domain's erased base, then the check plan domPlan runs on
-	// its value. domLabel (when domLabeled) is the domain's declared type text for a domain cast — one
+	// §4): operand is the conversion to the domain's erased base, then coerce.domain checks
+	// its value. coerce.label (when labeled) is the domain's declared type text for a domain cast — one
 	// operator_eval, rendered cast(operand as label) — else the plan a cast to a composite type with
 	// domain-typed fields runs, which renders and charges as its operand alone.
 	reDomainCoerce
 	// reAssignCoerce is a virtual generated column's assignment coercion
 	// (spec/design/generated-columns.md §5.2): operand's value converted to the column's type and
 	// typmod exactly as a stored generated value is (coerceForStore — numeric(4,1) rounds,
-	// varchar(2) raises 22001). A NULL passes through. One operator_eval per node. assignTy /
-	// assignTm / assignCol are the column's type, typmod and name.
+	// varchar(2) raises 22001). A NULL passes through. One operator_eval per node.
+	// coerce carries the column's type, typmod and name.
 	reAssignCoerce
 	// reHostTypmod is an explicit cast or typed literal naming a host type with a type modifier
 	// (`x::bounded(3)`, spec/design/host-types.md §2.5): operand's value coerced to the typmod by the
@@ -615,8 +615,8 @@ const (
 	// reJsonSqlFn is a SQL/JSON query function JSON_EXISTS / JSON_VALUE / JSON_QUERY (json-sql-functions.md
 	// §5, S2). `sargs` = [ctx, path, PASSING values…]: ctx produces the context jsonb (or json/text,
 	// coerced), path the jsonpath, and each PASSING value a jsonpath variable named by
-	// `jsPassingNames`; a NULL ctx/path → SQL NULL. `jsKind` selects which function; `result`/`typmod` the
-	// RETURNING type; `jsWrapper`/`jsKeepQuotes`/`jsOnEmpty`/`jsOnError` drive the result. A SQL/JSON
+	// jsonSQL.passing. A NULL ctx/path yields SQL NULL. jsonSQL holds the function and result
+	// options, and result/typmod specify the RETURNING type. A SQL/JSON
 	// (class-22) error honors ON ERROR; anything else propagates.
 	reJsonSqlFn
 	// reOuterColumn is a correlated column reference (spec/design/grammar.md §26): the column
@@ -651,10 +651,10 @@ const (
 	// ValArray; one operator_eval per node. `nested` stacks sub-arrays into a higher dimension (§4).
 	reArray
 	// reConstArray is a folded array constant (the value_to_rexpr equivalent), preserving its shape;
-	// it evaluates to its ValArray directly (cArray).
+	// it evaluates to its ValArray directly.
 	reConstArray
 	// reConstRange is a folded range constant ('[1,5)'::i32range, already canonicalized at resolve);
-	// it evaluates to its ValRange directly (cRange).
+	// it evaluates to its ValRange directly.
 	reConstRange
 	// reField is field selection `(composite).field` (spec/design/composite.md §S4): evaluate
 	// `operand` (the base) to a composite value and return its `index`-th field (the field ordinal,
@@ -696,10 +696,10 @@ const (
 	// constant-array reQuantified it stands for.
 	reInitPlan
 	// reConstEnum is an enum constant (spec/design/enum.md): the shared label entry of its type, held
-	// in cEnum. Outside the fold value domain (planner.md §3.7).
+	// in literal. Outside the fold value domain (planner.md §3.7).
 	reConstEnum
 	// reConstHost is a host-type constant (spec/design/host-types.md §3): a literal read by the
-	// type's input at resolve, held in cHost.
+	// type's input at resolve, held in literal.
 	reConstHost
 	// reConstBpchar is a bpchar constant — the value with its padding, held in cText
 	// (spec/design/bpchar.md §2): a string literal adapted to bpchar, or a folded `'x'::char(n)`.
@@ -716,7 +716,7 @@ const (
 )
 
 // enumFunc selects the enum support function of a reEnumFunc node (spec/design/enum.md §6).
-type enumFunc int
+type enumFunc uint8
 
 const (
 	efFirst enumFunc = iota
@@ -741,7 +741,7 @@ func (f enumFunc) name() string {
 
 // jsonGetOp selects which jsonb accessor operator an reJsonGet node applies
 // (spec/design/json-sql-functions.md §1).
-type jsonGetOp int
+type jsonGetOp uint8
 
 const (
 	jgArrow         jsonGetOp = iota // `->` — field by key (text arg) or element by index (integer arg); result jsonb.
@@ -752,7 +752,7 @@ const (
 
 // hasKeyKind selects which jsonb key-existence operator an reJsonHasKey node applies
 // (spec/design/json-sql-functions.md §1, J5).
-type hasKeyKind int
+type hasKeyKind uint8
 
 const (
 	hkOne hasKeyKind = iota // `?` — a single key (text) exists.
@@ -762,7 +762,7 @@ const (
 
 // deleteKind selects which jsonb delete form an reJsonDelete node applies
 // (spec/design/json-sql-functions.md §1, J6).
-type deleteKind int
+type deleteKind uint8
 
 const (
 	dkKey   deleteKind = iota // `jsonb - text` — delete a key (object) or matching string elements (array).
@@ -772,7 +772,7 @@ const (
 )
 
 // subqueryKind selects which subquery form an reSubquery node is (spec/design/grammar.md §26).
-type subqueryKind int
+type subqueryKind uint8
 
 const (
 	sqScalar subqueryKind = iota
@@ -788,7 +788,7 @@ const (
 
 // scalarFunc selects a scalar function (kind = "function"). The overload (integer vs decimal)
 // is recovered at eval from the argument's runtime value.
-type scalarFunc int
+type scalarFunc uint16
 
 const (
 	sfAbs scalarFunc = iota
@@ -1086,7 +1086,7 @@ const (
 // arrayFunc selects a polymorphic array function (spec/design/array-functions.md §3). Each name is
 // single-arity, so the name alone picks the kernel; the eval recovers everything else from the
 // operand values (the array's own shape header).
-type arrayFunc int
+type arrayFunc uint8
 
 const (
 	afNdims         arrayFunc = iota // array_ndims(anyarray) → i32; NULL for the empty array
@@ -1112,7 +1112,7 @@ const (
 // rangeFunc selects a polymorphic range accessor (spec/design/range-functions.md §1, RF1). Like
 // arrayFunc each is single-arity, so the name alone picks the kernel; the eval recovers everything
 // else from the operand range value (self-describing). All are STRICT (a NULL range → NULL).
-type rangeFunc int
+type rangeFunc uint8
 
 const (
 	rfLower    rangeFunc = iota // lower(anyrange) → anyelement; NULL if empty / unbounded below
@@ -1125,7 +1125,7 @@ const (
 )
 
 // regexFunc selects a regex scalar function kernel (spec/design/regex.md §8). Kernels in regex.go.
-type regexFunc int
+type regexFunc uint8
 
 const (
 	rxReplace      regexFunc = iota // regexp_replace(source, pattern, replacement [, flags]) → text
@@ -1158,7 +1158,7 @@ const (
 // array containment operators). roContainsElem/roElemContainedBy are the element overloads of @>/<@
 // (the other operand is a bare element coerced to the range's element type); the rest are
 // range-against-range. The kernels live in range.go.
-type rangeOp int
+type rangeOp uint8
 
 const (
 	roContains        rangeOp = iota // a @> b — range a contains range b
@@ -1176,7 +1176,7 @@ const (
 // rangeSetOp selects a range SET operator (spec/design/range-functions.md §4, RF4). Each combines two
 // ranges over a common element type into a new range. rsoUnion/rsoDifference raise 22000 on a
 // non-contiguous result; rsoIntersect/rsoMerge never error. The kernels live in range.go.
-type rangeSetOp int
+type rangeSetOp uint8
 
 const (
 	rsoUnion      rangeSetOp = iota // a + b — union: the smallest single range covering both (22000 on a gap)
@@ -1187,7 +1187,7 @@ const (
 
 // variadicFunc selects a VARIADIC argument-counting function (spec/design/array-functions.md §12).
 // Both return i32; the call form (spread vs VARIADIC-array) lives on the rExpr node.
-type variadicFunc int
+type variadicFunc uint8
 
 const (
 	vfNumNulls    variadicFunc = iota // num_nulls(VARIADIC "any") → i32 — count of NULL args/elements
@@ -1199,7 +1199,7 @@ const (
 
 // jsonBuildKind selects which VARIADIC json/jsonb builder an reJsonBuild node is
 // (json-sql-functions.md §2). The `json` flag (on the node) selects the json vs jsonb render.
-type jsonBuildKind int
+type jsonBuildKind uint8
 
 const (
 	jbArray  jsonBuildKind = iota // json[b]_build_array — every argument is one array element (NULL → JSON null)
@@ -1207,7 +1207,7 @@ const (
 )
 
 // jsonImageFunc selects which JSON-image function an reJsonImage node is (json-sql-functions.md §2.2).
-type jsonImageFunc int
+type jsonImageFunc uint8
 
 const (
 	jiToJson      jsonImageFunc = iota // to_json(anyelement) → the value's json image
@@ -1218,7 +1218,7 @@ const (
 )
 
 // jsonSqlKind selects which SQL/JSON query function an reJsonSqlFn node is (json-sql-functions.md §5).
-type jsonSqlKind int
+type jsonSqlKind uint8
 
 const (
 	// jsExists is JSON_EXISTS → boolean (non-empty sequence); errors honor ON ERROR (default FALSE).
@@ -1230,7 +1230,7 @@ const (
 )
 
 // jsonPathFnKind selects which scalar jsonpath query function an reJsonPathFn node is (jsonpath.md §5).
-type jsonPathFnKind int
+type jsonPathFnKind uint8
 
 const (
 	// jpfExists is jsonb_path_exists → boolean (the sequence is non-empty).
@@ -1249,302 +1249,175 @@ const (
 	jpfExistsSilent
 )
 
-// rExpr is a resolved expression over fixed column indices, ready to evaluate against a
-// row. Arithmetic/neg nodes carry their (promotion-tower) result type in `result` so the
-// computed value can be range-checked against it.
+// coercion describes the target of a domain or assignment check. A
+// domain argument can require both the storage conversion and the check.
+type coercion struct {
+	domain  *domainPlan
+	label   string
+	labeled bool
+	target  *colType
+	tm      typmod
+	column  string
+}
+
+// sqlJSONOptions is the immutable part of JSON_EXISTS, JSON_VALUE or
+// JSON_QUERY. The expressions remain in rExpr.sargs: context, path,
+// PASSING values, then any DEFAULT expressions (index -1 when absent).
+type sqlJSONOptions struct {
+	passing        []string
+	onEmptyDefault int
+	onErrorDefault int
+	kind           jsonSqlKind
+	wrapper        jsonWrapper
+	keepQuotes     bool
+	onEmpty        jsonOnBehavior
+	onError        jsonOnBehavior
+}
+
+// A concrete host call borrows its function's declared argument types,
+// including after lowering to an engine kernel. A generic call, named or
+// variadic form, or GiST probe can carry its own binding. written preserves
+// input order for collation.
+type callSignature struct {
+	args    []hostSigType
+	written []hostSigType
+}
+
+// rExpr is a resolved expression over fixed column indices. Keep the
+// common fields and children directly accessible. Rewrite and rebind
+// make shallow copies, so keep execution flags on the node itself and
+// treat the optional descriptors as immutable after resolution.
 type rExpr struct {
-	kind  rExprKind
-	index int // reColumn, reParam
-	// plan is a reParam's planning frame (plan_params.go): what the estimator may know of its value.
-	plan     *planFrame
-	cInt     int64           // reConstInt
-	cBool    bool            // reConstBool
-	cText    string          // reConstText / reConstBpchar
-	cDec     Decimal         // reConstDecimal
-	cIv      Interval        // reConstInterval
-	cFloat   float64         // reConstFloat32 / reConstFloat64 (a f32 const is held as the f64 of its value)
-	op       binaryOp        // reArith, reCompare
-	result   scalarType      // reCast target; reNeg / reArith result type; reConstInt type (scalarNone when unknown)
-	typmod   *decimalTypmod  // reCast: a decimal target's numeric(p,s) typmod; reArrayCast: the target's element typmod (array.md §13)
-	varchar  *uint32         // reCast: a varchar(n) text target's max length — truncate (types.md §15); reArrayCast: the element's
-	temporal *temporalTypmod // reCast: a timestamp(p) / timestamptz(p) / qualified-interval target's typmod (timestamp.md §8, interval.md §6.1); reArrayCast: the element's
-	castElem *colType        // reArrayCast: the target element ColType (nil ⇒ array → text); reCompositeCast: the target composite ColType (nil ⇒ composite → text)
-	// trap is a reCast's trap classification (functions.md §15), recorded at resolve from the
-	// cast's source and target types (casts.toml), or a reHostFunc's from its function's declared
-	// traps / preserves_equality (hostTrapClass); the zero value may trap. Read only by the
-	// planner's safe-conjunct gate and body pushdown (planner.md §3.2, §3.5).
-	trap    trapClass
-	lhs     *rExpr // reArith, reCompare, reAnd, reOr, reDistinct
-	rhs     *rExpr // reArith, reCompare, reAnd, reOr, reDistinct
-	operand *rExpr // reCast, reNeg, reNot, reIsNull, reCasing
-	// domPlan / domLabel / domLabeled are a reDomainCoerce's check plan and label.
-	domPlan    *domainPlan
-	domLabel   string
-	domLabeled bool
-	// assignTy / assignTm / assignCol are a reAssignCoerce's target column type, typmod and name.
-	assignTy  *colType
-	assignTm  typmod
-	assignCol string
-	negated   bool     // reIsNull, reDistinct, reIsBool
-	boolTest  boolTest // reIsBool
-	// insensitive carries ILIKE (reLike) / ~* (reRegex); casingUpper selects upper vs lower
-	// (reCasing) — both collation.md §16.
-	insensitive bool
-	casingUpper bool
-	// atTzToTimestamptz selects the AT TIME ZONE direction (reAtTimeZone): false is timestamptz→
-	// timestamp, true is timestamp→timestamptz (timezones.md §6).
-	atTzToTimestamptz bool
-	// reRegex / reRegexFunc: rxProgram is the precompiled NFA for a CONSTANT pattern (compiled once at
-	// resolve, the `col ~ 'literal'` case — regex.md §5); nil means the pattern is non-constant
-	// (compiled per row at eval). rxCompileCharged is the one-shot flag charging a precompiled
-	// program's regex_compile cost once per statement execution (on first eval), not per row. rxFunc
-	// selects the reRegexFunc kernel (regexp_replace / regexp_match); its arg nodes reuse `sargs`.
-	rxProgram        *regexProgram
-	rxCompileCharged bool
-	rxFunc           regexFunc
-	// rxSimilar marks a reRegex from SIMILAR TO, compiled in the dot-all mode (regex.md §8f.2);
-	// rxSimilarMatcher is the precompiled matcher of an rxSimilarSubstring with a constant pattern
-	// and escape (§8f.3).
-	rxSimilar        bool
+	kind     rExprKind
+	result   scalarType // cast target, constant type or arithmetic result width
+	op       binaryOp
+	trap     trapClass // zero may trap (planner.md §3.2, §3.5)
+	negated  bool
+	cBool    bool
+	boolTest boolTest
+
+	index     int // column, parameter or function slot
+	lhs, rhs  *rExpr
+	operand   *rExpr
+	sargs     []*rExpr           // function arguments or reInList comparison operands
+	plan      *planFrame         // reParam's estimator binding
+	collation *compiledCollation // nil for byte order, also used by quantifiers
+
+	// Keep the scalar payloads used directly by bounds and kernels.
+	// Other literals retain their immutable Value, including array shape,
+	// canonical range/JSONB data, enum identity and host type.
+	cInt    int64
+	cFloat  float64
+	cText   string
+	literal Value
+
+	// Cast typmods and target element or composite type. A nil castElem
+	// indicates conversion to text. SQL/JSON also uses the RETURNING type.
+	typmod   *decimalTypmod
+	varchar  *uint32
+	temporal *temporalTypmod
+	castElem *colType
+	coerce   *coercion
+
+	caseArms         []rCaseArm
+	caseEls          *rExpr
+	subs             []rSubscript
+	rxProgram        *regexProgram // compiled once for a constant pattern
 	rxSimilarMatcher *similarMatcher
-	// collation is the derived collation of a reCompare (spec/design/collation.md §7). nil is the
-	// C / default byte order (the unchanged fast path); non-nil is a loaded collation that orders the
-	// ORDERING comparisons (< <= > >=) by its UCA sort key. =/<> stay byte-equality regardless
-	// (deterministic-collation equality IS byte-identity), but it is derived + conflict-checked
-	// (42P21) for every comparison op. A reQuantified / sqQuantified reSubquery carries its text
-	// comparison collation here too (spec/design/collation.md §1 "IN / ANY / ALL"): the left
-	// operand's derivation for the array form (an array carries none), combined with the body
-	// column's implicit collation for the subquery form; an ordering quantifier sorts by it.
-	collation *compiledCollation
+	jsonSQL          *sqlJSONOptions
+	jiType           *resolvedType  // static type for JSON-image functions
+	jbTypes          []resolvedType // argument types for JSON builders
+	enumTy           *enumType
 
-	// reCase: (condition, result) arms, the ELSE result (constNull for an implicit ELSE), and
-	// whether the unified result type is decimal (so integer results widen to decimal at eval).
-	// reCoalesce and reGreatestLeast reuse caseDecimal (their arguments live in `sargs`), as does a
-	// flat reArray whose element type is decimal (its integer elements widen at eval).
-	caseArms    []rCaseArm
-	caseEls     *rExpr
-	caseDecimal bool
-	// reGreatestLeast: true for GREATEST (max), false for LEAST (min).
-	greatest bool
-	// reNullIf: compare a mixed-width float pair at f64 (the implicit f32 -> f64 cast).
-	nullifWidenFloat bool
-
-	// reScalarFunc: the scalar function (abs/round) and its argument nodes. `result` holds the
-	// static result type — for abs over an integer it is the operand's integer type, so the
-	// magnitude is range-checked at that boundary; otherwise decimal.
-	sfunc scalarFunc
-	sargs []*rExpr // also reInList: its per-element `x = vi` operands, in list order
-	// reArrayFunc: the polymorphic array function; its argument nodes reuse `sargs`. The result
-	// type lives in the surrounding resolvedType (carried out of resolve), not on the node — the
-	// kernel produces the result value from the operands (an array value is self-describing).
-	afunc arrayFunc
-	// reRangeFunc: the polymorphic range accessor; its single range argument reuses `sargs`. Like
-	// reArrayFunc the result type lives in the surrounding resolvedType (carried out of resolve), not
-	// on the node — the kernel produces the result value from the operand (a range is self-describing).
-	rfunc rangeFunc
-	// reRangeCtor: the element scalar of the range being built (i32range → i32). The result range type
-	// is recovered from it (a bijection); the bound/flags argument nodes reuse `sargs`. reRangeOp also
-	// uses `relem` — the range's element scalar, for the element-overload coercion at eval.
-	relem rangeElem
-	// reRangeOp: the range boolean operator kernel. Its two operand nodes reuse `sargs`.
-	rop rangeOp
-	// reRangeSetOp: the range set operator kernel (+ union, - difference, * intersection, range_merge).
-	// Its two range operand nodes reuse `sargs`; no element scalar is carried (the kernels work off the
-	// self-describing operand values).
-	rsop rangeSetOp
-	// reVariadic: the VARIADIC counting function and its call shape. Argument nodes reuse `sargs`;
-	// `variadicArray` true ⇒ the VARIADIC-array form (one array operand), false ⇒ the spread form.
-	vfunc         variadicFunc
-	variadicArray bool
-	// reJsonBuild: which json/jsonb builder + render. `jbKind` selects array vs object; `jbJson` true ⇒
-	// the `json` (compact / builder-spacing) render, false ⇒ the `jsonb` (canonical) render. Argument
-	// nodes reuse `sargs`; `variadicArray` (above) records the VARIADIC-array call shape.
-	jbKind jsonBuildKind
-	jbJson bool
-
-	// reJsonPathFn: which scalar jsonpath query function (jsonb_path_exists / _query_first /
-	// _query_array / _match, or the @? / @@ operator). Argument nodes are in `sargs` (jsonpath.md §5).
-	// jpTz marks a _tz form (rendered with its name).
-	jpFnKind jsonPathFnKind
-	jpTz     bool
-
-	// reJsonSqlFn: a SQL/JSON query function JSON_EXISTS / JSON_VALUE / JSON_QUERY (json-sql-functions.md
-	// §5, S2). `sargs` = [ctx, path, PASSING values…]; `result`/`typmod` hold the RETURNING scalar type
-	// + decimal typmod. jsKind selects the function; jsWrapper/jsKeepQuotes/jsOnEmpty/jsOnError drive
-	// the result; jsPassingNames are the PASSING variable names, in clause order (parallel to
-	// sargs[2:2+len(jsPassingNames)]). jsOnEmptyDefault / jsOnErrorDefault are the sargs index of a
-	// `DEFAULT expr` behavior's expression (json-sql-functions.md §5.3), after the PASSING values;
-	// -1 when that behavior is not DEFAULT.
-	jsPassingNames   []string
-	jsKind           jsonSqlKind
-	jsWrapper        jsonWrapper
-	jsKeepQuotes     bool
-	jsOnEmpty        jsonOnBehavior
-	jsOnError        jsonOnBehavior
-	jsOnEmptyDefault int
-	jsOnErrorDefault int
-
-	// reJsonSetInsert: which path mutation (jsonb_set vs jsonb_insert), and whether it is
-	// jsonb_set_lax. Argument nodes are in `sargs` = [target, path, value, flag (, treatment)]
-	// (json-sql-functions.md §2).
-	psMode pathSetMode
-	psLax  bool
-
-	// reJsonImage: which JSON-image function, and the value argument's static type (its field names
-	// key a composite's members).
-	jiFunc jsonImageFunc
-	jiType *resolvedType
-	// reJsonBuild: each argument's static type (the VARIADIC-array form: the lone array's type).
-	jbTypes []resolvedType
-
-	// reArray: `nested` marks a multidim-stacking constructor (its element nodes evaluate to
-	// arrays, stacked into one higher dimension — spec/design/array.md §4).
-	nested bool
-	// reSubscript: the subscript specs applied to `operand`, and whether any is a slice (so the
-	// whole access is a slice — spec/design/array.md §6).
-	subs    []rSubscript
-	isSlice bool
-	// reConstArray: a folded array constant (its full shape preserved).
-	cArray *ArrayVal
-	// reConstRange: a folded range constant (already canonicalized).
-	cRange *RangeVal
-	// reConstJsonb: a folded jsonb constant — the canonical node tree (parsed + canonicalized at
-	// resolve). A reConstJson holds its verbatim text in cText (no extra field).
-	cJsonb *JSONNode
-
-	// reIsJson: the optional kind word (json-sql-functions.md §5) and the WITH UNIQUE KEYS flag. The
-	// operand reuses `operand`; `negated` carries IS NOT JSON.
-	jpKind   jsonPredicateKind
-	jpUnique bool
-
-	// reJsonGet: the jsonb accessor operator (`-> ->> #> #>>`). `lhs` is the jsonb base, `rhs` the
-	// key/index/path argument (spec/design/json-sql-functions.md §1).
-	jgop jsonGetOp
-
-	// reJsonHasKey: which key-existence operator (`?`/`?|`/`?&`) — one-key / any-key / all-keys.
-	// `lhs` is the jsonb base, `rhs` the text key (`?`) or text[] of keys (`?|`/`?&`).
-	hasKey hasKeyKind
-
-	// reJsonDelete: which delete form (`-` key/index/keys, `#-` path). `lhs` is the jsonb base,
-	// `rhs` the key (text) / index (int) / keys-or-path (text[]) argument.
-	delKind deleteKind
-
-	// reQuantified: `lhs` is the scalar, `rhs` the array node, `op` the comparison, `quantAll`
-	// selects ALL (true) vs ANY/SOME (false) (spec/design/array-functions.md §11).
-	quantAll bool
-	// reQuantified: the array's element type is exactly the scalar type of `lhs` (no promotion), so
-	// each element is a point in `lhs`'s key space — what lets `key = ANY(array)` bound a key scan
-	// (cost.md §3 "OR / IN-list").
-	elemExact bool
-	// reQuantified: the element type is not the scalar type of `lhs` but every element value either
-	// converts exactly to it or provably equals none of its values — an integer or float of another
-	// width, or an integer against a decimal in either direction — so a value-readable array yields
-	// points in `lhs`'s key space after conversion (pointValue; cost.md §3 "OR / IN-list").
-	elemPromoted bool
-	// reQuantified: the folded form of a ROW-VALUED quantified subquery (grammar.md §26) — each
-	// element is compared by the row-constructor 3VL (Eq3/Lt3/Gt3, like reCompare), not the
-	// composite total order the array form uses for composite elements (array-functions.md §13).
-	rowWise bool
-
-	// reOuterColumn: the number of frames out (`index` reuses the column index field).
-	level int
-	// reSubquery: the resolved inner plan, which form, and (for sqIn) the resolved lhs (`lhs`)
-	// + the NOT flag (`negated`). reInValues: `lhs` + the constant `list` + `negated`.
-	subPlan *queryPlan
-	subKind subqueryKind
-	// A directly tested correlated EXISTS selected by planner.md §3.3.2–3.3.3.
+	// Subqueries, constant lists and membership tests. An init plan
+	// evaluates once in its own statement. A quantified comparison can
+	// convert a scalar or selected row fields to float (float.md §6).
+	level     int // reOuterColumn frame depth
+	subPlan   *queryPlan
 	existence *existenceJoin
+	init      *initPlan
 	list      []Value
-	// reSubquery: a ROW-VALUED subquery (grammar.md §26 "Row-valued subqueries") — the left operand
-	// is a row constructor, so each body row packages its N columns as one anonymous composite value
-	// instead of yielding its single column. Never set for sqExists.
-	rowValued bool
-	// reSubquery / reInitPlan: nothing in the body leaves an effect a discarded lane attempt cannot
-	// take back — no volatile built-in, host function or precompiled regex (paramTypes.attemptUnsafe;
-	// cost.md §6.1).
-	attemptSafe bool
-	// reInitPlan: the shared slot that runs the subquery on first use and keeps its result.
-	init *initPlan
-	// reConstEnum: the enum constant's shared label entry.
-	cEnum *enumLabel
-	// reConstHost: the host value.
-	cHost Value
-	// reHostFunc: the call is a host OPERATOR (cText its symbol), rendered infix (extensibility.md
-	// §4.2.2).
-	hostOp bool
-	// immutableCall marks a built-in function call whose registration is immutable — its catalog
-	// row's volatility, or PostgreSQL's for a hand-resolved name with no row (div, gcd, lcm,
-	// width_bucket, date_trunc over a timestamp or interval) and the text and bytea || — on a
-	// reScalarFunc, reArrayFunc (a function spelling: an array operator never sets it), reVariadic,
-	// reWidthBucketArray or reDateTrunc. Such a call folds over constants (planner.md §3.7,
-	// builtin-registration.md D7); the zero value never folds.
-	immutableCall bool
-	// volatileCall marks a built-in reScalarFunc call whose resolved overload the catalog marks
-	// volatile (entropy, the per-call clock, the sequence functions). Such a call is never a
-	// plan-time constant (rexprAvailable) and never safe to discard (discardSafe, cost.md §6.1).
-	volatileCall bool
-	// reHostFunc: the function is declared volatile, so the call is never a plan-time constant
-	// (rexprAvailable) nor safe to discard (discardSafe), as a volatile built-in is not.
-	hostVolatile bool
-	// reHostFunc: the function's declared per-call cost (HostFunction.WithCost), which the
-	// estimator counts in place of one operator_eval (estimator.md §8.2).
-	hostCost int64
-	// reHostFunc with hostOp: the registered operator, whose declared commutator, negator and
-	// selectivity class the planner and estimator read (builtin-registration.md §3.3 items 5, 6).
-	hostOperator *hostOperatorEntry
-	// reHostFunc: the call's argument types — the function's declared ones (shared with the registry
-	// entry), or for a generic function the per-call types its binding decided (noSig where a value is
-	// not converted) — to which the arguments are converted before the kernel runs; a GiST match reads
-	// an operator's operand types here without the registry.
-	hostArgs []hostSigType
-	// reHostFunc of a generic function (extensibility.md §4.2.6): the result type the call's binding
-	// decided, against which the kernel's result is checked; nil for a concrete function.
-	hostRes *resolvedType
-	// reHostFunc: the call is a registered cast's, which is strict whatever its function declares
-	// (a NULL casts to NULL without a call).
-	hostCast bool
-	// reHostFunc: the call's input collation (HostContext.Collation), derived at resolve from its
-	// collatable arguments; nil when none is collatable or the call was not spelled as a call.
-	hostColl *hostInputColl
-	// reHostFunc: what the kernel's context reads beyond the registration (host_typeinfo.go) — the
-	// call's argument and result types, its VARIADIC-keyword flag and its prepared state. The
-	// function's shared static description for a concrete call with none of its own; nil for an
-	// engine-kernel call, which has no context.
-	hostInfo *hostCallInfo
-	// hostFn is reHostFunc's function entry (index's in the registry the call was resolved against,
-	// which for a database with function definitions is its own view, snapshot.funcRegistry).
-	hostFn *hostFuncEntry
-	// reHostFunc reached through named notation, a default or a variadic spread (extensibility.md
-	// §4.2.7): the type of each argument as the call spells them, in the call's order, from which its
-	// input collation is derived; nil when the call's arguments are the parameters as declared.
-	hostCallSigs []hostSigType
-	// reArray collecting a host call's spread variadic arguments (extensibility.md §4.2.7): the
-	// element type each value converts to inside the constructor, as an argument converts inside a
-	// call (an integer to decimal, an f32 to f64); nil for any other constructor.
-	arrayElemSig *hostSigType
-	// reArrayCast with a host element on either side (host-types.md §5): hostElemMode is
-	// hostElemCall (each element through registered cast function hostElemFn), hostElemInput (text
-	// elements through castElem.Host's input) or hostElemOutput (host elements to text by output).
-	hostElemMode uint8
-	hostElemFn   int
-	// reSubquery IN / quantified membership: a float left operand beside an integer or decimal body
-	// column (or a row's float field beside one), each value the body produces converted to f64 by
-	// the implicit cast (floatMembershipOperands, rowFloatConvs) — inside the node, charged nothing.
-	// reRowFloat: the operand's conversion.
 	floatConv *floatConv
-	// reArrayCast: an array converted to a common type (host-types.md §5.3 "Arrays of host types"),
-	// charged only its non-NULL elements' calls — no operator_eval of its own, nothing for a NULL
-	// array.
-	unifyCast bool
-	// reEnumFunc: the support function and the enum type's label table captured at resolve.
-	efunc  enumFunc
-	enumTy *enumType
-	// kreg marks a built-in node kind (reArith, reNeg, reScalarFunc, reCasing) bound from a host
-	// registration that names an engine kernel (engine_kernel.go; builtin-registration.md D3): the
-	// node evaluates exactly as the built-in's, and kreg carries what the registration adds — its
-	// identity (dependencies, EXPLAIN) and a host result type; its facts are the built-in's. nil on
-	// every built-in call.
-	kreg *kernelBinding
+
+	// Host calls and kernel bindings. Resolved registrations belong to
+	// the snapshot, which may include database-defined functions.
+	hostFn       *hostFuncEntry
+	hostOperator *hostOperatorEntry // planner facts, including commutator and selectivity
+	hostCost     int64
+	signature    *callSignature
+	hostRes      *resolvedType // checked generic result, nil for a concrete call
+	hostColl     *hostInputColl
+	hostInfo     *hostCallInfo  // declared or bound types, VARIADIC and prepared state
+	kreg         *kernelBinding // registration identity for a lowered engine kernel
+	arrayElemSig *hostSigType   // element conversion for a packed variadic call
+	hostElemFn   int            // registered element cast when hostElemMode == hostElemCall
+
+	// These selectors are local enums, never column or argument indices.
+	// Keep narrow tags and flags together, away from pointer fields.
+	sfunc        scalarFunc
+	afunc        arrayFunc
+	rfunc        rangeFunc
+	relem        rangeElem
+	rop          rangeOp
+	rsop         rangeSetOp
+	vfunc        variadicFunc
+	efunc        enumFunc
+	rxFunc       regexFunc
+	jbKind       jsonBuildKind
+	jpFnKind     jsonPathFnKind
+	psMode       pathSetMode
+	jiFunc       jsonImageFunc
+	jpKind       jsonPredicateKind
+	jgop         jsonGetOp
+	hasKey       hasKeyKind
+	delKind      deleteKind
+	subKind      subqueryKind
+	hostElemMode uint8
+
+	insensitive       bool // ILIKE or ~*
+	casingUpper       bool
+	atTzToTimestamptz bool
+	rxCompileCharged  bool // charge a constant pattern once at first evaluation
+	rxSimilar         bool // SIMILAR TO uses dot-all
+	caseDecimal       bool // widen unified integer results to decimal
+	greatest          bool
+	nullifWidenFloat  bool
+	variadicArray     bool
+	jbJson            bool // JSON instead of JSONB rendering
+	jpTz              bool
+	psLax             bool
+	nested            bool // multidimensional array constructor
+	isSlice           bool
+	jpUnique          bool
+	quantAll          bool
+	elemExact         bool // key-compatible element, no conversion
+	elemPromoted      bool // points convertible into the key's numeric domain
+	rowWise           bool // quantified row comparison uses three-valued equality
+	rowValued         bool // package a subquery row as one anonymous composite
+	attemptSafe       bool // a speculative lane may discard this subquery
+	hostOp            bool // infix or prefix operator, cText holds its symbol
+	immutableCall     bool // eligible for constant folding (planner.md §3.7)
+	volatileCall      bool
+	hostVolatile      bool
+	hostCast          bool // a registered cast is strict regardless of its function
+	unifyCast         bool // charge only non-NULL element conversions
+}
+
+func (e *rExpr) hostArgs() []hostSigType {
+	if e.signature != nil {
+		return e.signature.args
+	}
+	if e.hostFn != nil {
+		return e.hostFn.argTypes
+	}
+	return nil
+}
+
+func (e *rExpr) writtenArgs() []hostSigType {
+	if e.signature != nil {
+		return e.signature.written
+	}
+	return nil
 }
 
 // children yields the direct subexpressions of e in evaluation-tree order, the Go counterpart of
@@ -2163,7 +2036,6 @@ type selectPlan struct {
 	rels      []planRel
 	joins     []planJoin
 	filter    *rExpr
-	isAgg     bool
 	groupKeys []int
 	// groupExprs is the materialized general-expression GROUP BY keys (`GROUP BY a + b`,
 	// aggregates.md §15), in synthetic-slot order. Before bucketing, each post-WHERE row evaluates
@@ -2182,10 +2054,6 @@ type selectPlan struct {
 	// computed from the row's grouping-set mask and appended after the aggregate results.
 	groupingSpecs [][]int
 	aggSpecs      []aggSpec
-	// hasWindow is true when the select list has a window function — the query runs the blocking
-	// WINDOW stage (after WHERE, before ORDER BY/LIMIT) and takes the eager path (never streaming).
-	// Mutually exclusive with isAgg in S0 (spec/design/window.md §5.2).
-	hasWindow bool
 	// windowSpecs is one resolved window function per select-list OVER call (empty unless hasWindow).
 	// The window stage appends each spec's per-row result after the input columns and the materialized
 	// window keys, so the projection references result i as flat slot input_width+len(windowKeys)+i
@@ -2215,7 +2083,6 @@ type selectPlan struct {
 	// outputItems maps each output column to its written select item, -1 for a column of a star; nil
 	// when the two lists are the same or the list is a sole `*` (withOutputItems).
 	outputItems []int
-	distinct    bool
 	// distinctOn is the number of leading order keys that form a DISTINCT ON dedup key (0 = none).
 	// The sorted rows keep the first of each run of equal keys, before LIMIT/OFFSET and projection
 	// (spec/design/grammar.md §11.1). distinct is false when this is set.
@@ -2245,7 +2112,13 @@ type selectPlan struct {
 	joinInner []unseenRel
 	// phys is the plan's physical / access-path decisions — set ONLY by the optimizeSelect pass
 	// (optimize.go); zero-valued when resolve hands the plan over (spec/design/planner.md §4).
-	phys physicalPlan
+	phys     physicalPlan
+	isAgg    bool
+	distinct bool
+	// hasWindow is true when the select list has a window function — the query runs the blocking
+	// WINDOW stage (after WHERE, before ORDER BY/LIMIT) and takes the eager path (never streaming).
+	// Mutually exclusive with isAgg in S0 (spec/design/window.md §5.2).
+	hasWindow bool
 	// deferredBoundInits is set by the uncorrelated pass when this SELECT is a derived-table, view,
 	// or CTE body whose ON / WHERE holds a key-bound uncorrelated subquery (cost.md §3
 	// "Subqueries"): the body runs it when its block is set up (runBlockBoundInits), not at the
@@ -2281,16 +2154,16 @@ type physicalPlan struct {
 	// pkReverse is the PK scan direction when pkOrdered: true ⇒ the order is all-DESC over the full
 	// PK, served by a REVERSE scan; false ⇒ all-ASC (forward). Always false when !pkOrdered.
 	pkReverse bool
-	// indexOrder marks an ordered B-tree walk, including forward PK order
-	// within a fully fixed secondary key. Mutually exclusive with pkOrdered.
-	indexOrder *indexOrderPlan
-	// A distance order with a LIMIT can use best-first GiST traversal instead of topK.
-	nearest *gistNearestPlan
 	// joinPkOrdered reports that ORDER BY is satisfied by the OUTER relation's PK scan order in a
 	// two-table INNER/CROSS join (cost.md §3 "JOIN"): the join drives/probes the outer in PK order, so
 	// its output is already in order — the sort is elided and a LIMIT short-circuits the loop. Set only
 	// for exactly two non-lateral base relations, a LIMIT, and a forward outer-PK ORDER BY.
 	joinPkOrdered bool
+	// indexOrder marks an ordered B-tree walk, including forward PK order
+	// within a fully fixed secondary key. Mutually exclusive with pkOrdered.
+	indexOrder *indexOrderPlan
+	// A distance order with a LIMIT can use best-first GiST traversal instead of topK.
+	nearest *gistNearestPlan
 	// topK is K = OFFSET + LIMIT for a blocking plain SELECT sort. The executor retains only the
 	// best K rows with the exact stable ORDER BY comparator. nil means the rule did not fire (or K
 	// overflowed), so the ordinary full sort remains authoritative.

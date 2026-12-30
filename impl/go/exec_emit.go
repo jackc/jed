@@ -3241,7 +3241,7 @@ func valueToRExpr(v Value) *rExpr {
 	case ValBpchar:
 		return &rExpr{kind: reConstBpchar, cText: v.str()}
 	case ValDecimal:
-		return &rExpr{kind: reConstDecimal, cDec: *v.decimal()}
+		return &rExpr{kind: reConstDecimal, literal: v}
 	case ValTimestamp:
 		return &rExpr{kind: reConstTimestamp, cInt: v.num}
 	case ValTimestamptz:
@@ -3251,7 +3251,7 @@ func valueToRExpr(v Value) *rExpr {
 	case ValTime:
 		return &rExpr{kind: reConstTime, cInt: v.num}
 	case ValInterval:
-		return &rExpr{kind: reConstInterval, cIv: v.interval()}
+		return &rExpr{kind: reConstInterval, literal: v}
 	case ValComposite:
 		// A folded composite value rebuilds as a ROW(...) of its per-field constant nodes
 		// (spec/design/composite.md), so the recursive structure round-trips.
@@ -3262,20 +3262,20 @@ func valueToRExpr(v Value) *rExpr {
 		return &rExpr{kind: reRow, sargs: nodes}
 	case ValArray:
 		// A folded array constant — preserve its full shape (dims/lbounds) in a const node.
-		return &rExpr{kind: reConstArray, cArray: v.arrayVal()}
+		return &rExpr{kind: reConstArray, literal: v}
 	case ValRange:
 		// A folded range constant (already canonical).
-		return &rExpr{kind: reConstRange, cRange: v.rangeVal()}
+		return &rExpr{kind: reConstRange, literal: v}
 	case ValJSON:
 		return &rExpr{kind: reConstJson, cText: v.str()}
 	case ValJSONPath:
 		return &rExpr{kind: reConstJsonPath, cText: v.str()}
 	case ValJSONB:
-		return &rExpr{kind: reConstJsonb, cJsonb: v.jsonb()}
+		return &rExpr{kind: reConstJsonb, literal: v}
 	case ValEnum:
-		return &rExpr{kind: reConstEnum, cEnum: v.enumLabel()}
+		return &rExpr{kind: reConstEnum, literal: v}
 	case ValHost:
-		return &rExpr{kind: reConstHost, cHost: v}
+		return &rExpr{kind: reConstHost, literal: v}
 	default: // ValNull
 		return &rExpr{kind: reConstNull}
 	}

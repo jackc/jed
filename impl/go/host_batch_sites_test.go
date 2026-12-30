@@ -425,6 +425,28 @@ func TestHostCallPathAllocatesNothingPerCall(t *testing.T) {
 	}
 }
 
+func TestHostCallWidensDirectlyIntoPrivateScratch(t *testing.T) {
+	// A narrower call can reuse a wider call's storage without exposing spare slots.
+	sc := hostCallScratch{args: make([]Value, 3)}
+	input := []Value{Float32Value(1.25)}
+	sig := []hostSigType{scalarSig(scalarFloat64)}
+	f := hostFuncEntry{kernel: func(_ *HostContext, args []Value) (Value, error) {
+		if len(args) != 1 || cap(args) != 1 || args[0].kind != ValFloat64 || args[0].f64() != 1.25 {
+			t.Fatalf("unexpected widened arguments %v (capacity %d)", args, cap(args))
+		}
+		args[0] = NullValue()
+		return IntValue(1), nil
+	}}
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, err := f.callOneIn(&sc.ctx, &sc, input, sig); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 || input[0].kind != ValFloat32 || input[0].f32() != 1.25 {
+		t.Fatalf("got %.1f allocations per call, caller input %v", allocs, input)
+	}
+}
+
 func TestHostCallNestedInArgumentsSharesStorageSafely(t *testing.T) {
 	t.Parallel()
 	// A host call nested in another's arguments (and a wide call past the inline arity) evaluates

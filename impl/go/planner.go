@@ -27,6 +27,15 @@ func (db *engine) planSelect(sel *selectStmt, parent *scope, ctes []*cteBinding,
 	return db.planSelectPushed(sel, parent, ctes, ptypes, nil)
 }
 
+// A derived source needs this information only while planning. A view
+// keeps the original token positions for tracing alongside its expansion.
+type derivedSource struct {
+	written *tableRef
+	site    *viewSite
+	view    string
+	shaped  bool // the body still needs physical planning after pushdown
+}
+
 // planSelectPushed is planSelect with stage-2 body-pushed conjuncts (spec/design/planner.md §3.2)
 // appended to the resolved WHERE, in order, before the plan is rewritten and optimized: a derived
 // body planned again by its enclosing SELECT. The conjuncts are already resolved against this
@@ -39,44 +48,31 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	// through to `parent` (the correlated-subquery rule) or 42703 at top level
 	// (spec/design/grammar.md §34). The scope links to `parent` (correlation) + the catalog
 	// (so a subquery resolves its own FROM); allowSubquery is true.
-	tableRefs := make([]tableRef, 0, 1+len(sel.Joins))
-	if sel.From != nil {
-		tableRefs = append(tableRefs, *sel.From)
-	}
-	for _, j := range sel.Joins {
-		tableRefs = append(tableRefs, j.Table)
-	}
+	tableRefs := fromRelations(sel)
 	// A base name that resolves to a VIEW (after a CTE, a catalog relation, and a table —
 	// spec/design/views.md §4) is the equivalent derived table `(<definition>) AS <label>
-	// (<columns>)`, planned in the isolated view scope below. writtenRefs keeps the written items (their
-	// token positions are what a traced view body records).
-	writtenRefs := append([]tableRef(nil), tableRefs...)
-	viewNames := make([]string, len(tableRefs))
-	isolated := make([]*viewSite, len(tableRefs))
-	for i := range tableRefs {
-		derived, name, site, err := db.viewReference(&tableRefs[i], ctes)
+	// (<columns>)`, planned in an isolated scope. Replace only the slot
+	// in our private list of references. The syntax may be shared.
+	sources := make([]derivedSource, len(tableRefs))
+	for i, written := range tableRefs {
+		derived, name, site, err := db.viewReference(written, ctes)
 		if err != nil {
 			return nil, err
 		}
 		if site != nil {
-			tableRefs[i] = derived
-			viewNames[i] = name
-			isolated[i] = site
+			sources[i] = derivedSource{written: written, site: site, view: name}
+			expansion := derived
+			tableRefs[i] = &expansion
 		}
 	}
 	// A FROM item is a base table, a set-returning function (grammar.md §35), or a derived table
 	// (§42). For a LATERAL item (§44) the body / SRF args resolve against the PREFIX of relations to
 	// its left (a dependent join), so the build runs in FROM order and a prefix scope over the
 	// already-resolved rels is handed to the body.
-	var rels []scopeRel
-	srfPlans := make([]*srfPlan, len(tableRefs))       // aligned with rels; nil = a base table
-	derivedPlans := make([]*queryPlan, len(tableRefs)) // aligned with rels; non-nil = a derived table
-	// lateralFlags[i] is true when FROM item i is a CORRELATED lateral relation (§44) — its body /
-	// SRF args reference an earlier sibling (or an enclosing query), so the executor re-materializes
-	// it per combined left-hand row. A non-correlated item (or the first item) is materialized once.
-	lateralFlags := make([]bool, len(tableRefs))
-	// shaped[i] is true when derivedPlans[i] holds only the body's SHAPE (planner.md §3.2), which
-	// stage 2 reads and planDerivedBodies then replaces with the body's real plan. Only a SELECT with
+	rels := make([]scopeRel, 0, len(tableRefs))
+	planRels := make([]planRel, len(tableRefs))
+	// Stage 2 reads the body's shape (planner.md §3.2) before
+	// planDerivedBodies replaces it with the real plan. Only a SELECT with
 	// a WHERE, an ON, or pushed conjuncts can push into a body, so only its bodies are shaped. Inside
 	// a shape (db.planShape set) bodies are planned once and kept.
 	shaping := db.planShape
@@ -85,13 +81,6 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		mayPush = mayPush || j.On != nil
 	}
 	shapeBodies := !shaping && mayPush
-	shaped := make([]bool, len(tableRefs))
-	// cteBodies[i] is ci when FROM item i is a reference to CTE ci whose body it plans in place
-	// (planner.md §3.4), else -1.
-	cteBodies := make([]int, len(tableRefs))
-	for i := range cteBodies {
-		cteBodies[i] = -1
-	}
 	seenLabels := make(map[string]bool)
 	offset := 0
 	// The inner labels and hidden USING copies of each unaliased parenthesized join (§15).
@@ -113,6 +102,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	// PostgreSQL FROM namespace (§15).
 	sharesParentLevel := parent != nil && parent.lateralView != nil
 	for i, tref := range tableRefs {
+		source, pr := &sources[i], &planRels[i]
 		var t *catTable
 		var cteIdx *int
 		var base *catTable
@@ -165,24 +155,24 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			// into it. A correlated LATERAL body uses the same prefix scope on both passes.
 			var plan queryPlan
 			standIn, isStandIn := queryPlan{}, false
-			if isolated[i] != nil && shaping {
-				if _, err := db.viewSiteBase(*isolated[i]); err != nil {
+			if source.site != nil && shaping {
+				if _, err := db.viewSiteBase(*source.site); err != nil {
 					return nil, err
 				}
-				standIn, isStandIn = db.viewStandIn(viewNames[i])
+				standIn, isStandIn = db.viewStandIn(source.view)
 			}
 			if isStandIn {
 				plan = standIn
-			} else if isolated[i] != nil {
+			} else if source.site != nil {
 				err := db.planBodyFirst(shapeBodies, func() error {
-					p, perr := db.planViewReference(viewNames[i], tref.Subquery, &writtenRefs[i], *isolated[i], ptypes)
+					p, perr := db.planViewReference(source.view, tref.Subquery, source.written, *source.site, ptypes)
 					plan = p
 					return perr
 				})
 				if err != nil {
 					return nil, err
 				}
-			} else if i > 0 && parenJoinReachesLeft(&tref) {
+			} else if i > 0 && parenJoinReachesLeft(tref) {
 				// A parenthesized join whose LATERAL items may reach the relations to its left (§15):
 				// plan its body against a lateral fence — the left relations hidden from its ON clauses
 				// and non-LATERAL items, visible to its LATERAL items. A first planning, as a shape,
@@ -266,16 +256,16 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 					}
 				}
 			}
-			lateralFlags[i] = joinLateral || (lateralEligible && !detached && queryPlanReferencesOuter(&plan, 0))
-			shaped[i] = shapeBodies && tref.Subquery != nil
+			pr.lateral = joinLateral || (lateralEligible && !detached && queryPlanReferencesOuter(&plan, 0))
+			source.shaped = shapeBodies && tref.Subquery != nil
 			label := ""
 			if tref.Alias != nil {
 				label = *tref.Alias
 			}
 			// A view keeps its own column names as its whole-row field names: its definition's, under a
 			// column alias list on the reference too.
-			if viewNames[i] != "" {
-				if v := db.relationView(writtenRefs[i].DB, viewNames[i]); v != nil {
+			if source.view != "" {
+				if v := db.relationView(source.written.DB, source.view); v != nil {
 					rowNames = append([]string(nil), v.Columns...)
 				}
 			}
@@ -288,7 +278,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				tbl = &catTable{Name: label, Columns: group.columns}
 			}
 			t = tbl
-			derivedPlans[i] = &plan
+			pr.derived = &plan
 		} else if tref.IsFunc {
 			// A table function (SRF) — implicitly lateral. At i>0 its args resolve against the prefix
 			// scope (a sibling column then correlates); at i==0 against `parent` (the enclosing query
@@ -332,11 +322,11 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				return nil, err
 			}
 			t = tbl
-			srfPlans[i] = sp
+			pr.srf = sp
 			if lateralEligible && !detached {
 				for _, a := range sp.args {
 					if rexprReferencesOuter(a, 0) {
-						lateralFlags[i] = true
+						pr.lateral = true
 						break
 					}
 				}
@@ -363,11 +353,11 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				return nil, jerr
 			}
 			t = tbl
-			srfPlans[i] = sp
+			pr.srf = sp
 			if lateralEligible && !detached {
 				for _, a := range sp.args {
 					if rexprReferencesOuter(a, 0) {
-						lateralFlags[i] = true
+						pr.lateral = true
 						break
 					}
 				}
@@ -385,13 +375,13 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 					return nil, serr
 				}
 				t = catalogRelTable(kind)
-				if err := applySRFColumnAliases(t, tableRefLabel(&tref), tref.ColumnAliases); err != nil {
+				if err := applySRFColumnAliases(t, tableRefLabel(tref), tref.ColumnAliases); err != nil {
 					return nil, err
 				}
-				if err := db.traceCatalogItem(&tref); err != nil {
+				if err := db.traceCatalogItem(tref); err != nil {
 					return nil, err
 				}
-				srfPlans[i] = &srfPlan{kind: kind, introspectScope: scope}
+				pr.srf = &srfPlan{kind: kind, introspectScope: scope}
 			} else {
 				// A view reached through an attachment qualifier is a follow-on (views.md §10).
 				if err := db.rejectAttachedView(tref.DB, tref.Name); err != nil {
@@ -415,7 +405,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 					return nil, newError(UndefinedTable, "table does not exist: "+*tref.DB+"."+tref.Name).
 						withPosition(int32(tref.Src))
 				}
-				if err := db.traceTableItem(&tref, tbl); err != nil {
+				if err := db.traceTableItem(tref, tbl); err != nil {
 					return nil, err
 				}
 				base = tbl
@@ -459,9 +449,8 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 					if err != nil {
 						return nil, err
 					}
-					derivedPlans[i] = &body
-					shaped[i] = shapeBodies
-					cteBodies[i] = ci
+					pr.derived = &body
+					source.shaped = shapeBodies
 				}
 				idx := ci
 				cteIdx = &idx
@@ -471,20 +460,20 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				// shadows it — PG-matching) and BEFORE the user catalog. Unqualified = the implicit
 				// scope (main).
 				t = catalogRelTable(kind)
-				if err := applySRFColumnAliases(t, tableRefLabel(&tref), tref.ColumnAliases); err != nil {
+				if err := applySRFColumnAliases(t, tableRefLabel(tref), tref.ColumnAliases); err != nil {
 					return nil, err
 				}
-				if err := db.traceCatalogItem(&tref); err != nil {
+				if err := db.traceCatalogItem(tref); err != nil {
 					return nil, err
 				}
-				srfPlans[i] = &srfPlan{kind: kind, introspectScope: "main"}
+				pr.srf = &srfPlan{kind: kind, introspectScope: "main"}
 			} else {
 				tbl, ok := db.lkpTable(tref.Name) // temp-first (temp-tables.md §3)
 				if !ok {
 					return nil, newError(UndefinedTable, "table does not exist: "+tref.Name).
 						withPosition(int32(tref.Src))
 				}
-				if err := db.traceTableItem(&tref, tbl); err != nil {
+				if err := db.traceTableItem(tref, tbl); err != nil {
 					return nil, err
 				}
 				base = tbl
@@ -495,13 +484,13 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		}
 		if (base != nil || cteIdx != nil) && tref.ColumnAliases != nil {
 			var err error
-			if t, err = renamedBaseTable(t, &tref, tref.ColumnAliases); err != nil {
+			if t, err = renamedBaseTable(t, tref, tref.ColumnAliases); err != nil {
 				return nil, err
 			}
 		}
 		// The right side of a RIGHT/FULL join is never correlated to its left: a reference there was
 		// refused at resolution (42P10), and one outside this FROM detached the item.
-		if rightSide && lateralFlags[i] {
+		if rightSide && pr.lateral {
 			panic("BUG: a RIGHT/FULL join's right side correlated to its left")
 		}
 		label := t.Name
@@ -515,7 +504,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		labels := []string{label}
 		// An unaliased parenthesized join (§15) is one relation with no label of its own, whose inner
 		// labels stay visible — and so take part in the duplicate-label check.
-		if group := derivedJoinGroup(derivedPlans[i]); group != nil {
+		if group := derivedJoinGroup(pr.derived); group != nil {
 			for _, sr := range group.subRels {
 				slots := make([]int, len(sr.slots))
 				for c, slot := range sr.slots {
@@ -537,10 +526,10 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			}
 			seenLabels[label] = true
 		}
-		rels = append(rels, scopeRel{label: label, table: t, offset: offset, cte: cteIdx, db: tref.DB, base: base, view: viewNames[i], rowNames: rowNames})
-		if isParenJoin(&tref) && tref.Alias != nil {
+		rels = append(rels, scopeRel{label: label, table: t, offset: offset, cte: cteIdx, db: tref.DB, base: base, view: source.view, rowNames: rowNames})
+		if isParenJoin(tref) && tref.Alias != nil {
 			rels[i].aliasedJoin = true
-			if p := derivedPlans[i]; p != nil && p.sel != nil {
+			if p := pr.derived; p != nil && p.sel != nil {
 				rels[i].joinInner = p.sel.joinInner
 			}
 		}
@@ -585,7 +574,9 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		return out
 	}
 	var star, segStar []int
-	if len(rels) > 0 {
+	// A lone input already has its columns in star order. expandStar
+	// handles it directly, including hidden SEARCH/CYCLE columns.
+	if len(rels) > 1 || len(groupHidden) != 0 {
 		segStar = relStar(0)
 	}
 	joinPreds := make([]*rExpr, len(sel.Joins))
@@ -713,7 +704,11 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			segStar = append(segStar, rightStar...)
 		}
 	}
-	star = append(star, segStar...)
+	if len(star) == 0 {
+		star = segStar
+	} else {
+		star = append(star, segStar...)
+	}
 
 	s := &scope{rels: rels, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, merges: merges, hidden: hidden, subRels: subRels, star: star}
 	if t := ptypes.insertTargets; t != nil && t.sel == sel {
@@ -1434,16 +1429,17 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			foldConstants(s, p)
 		}
 	}
-	planRels := make([]planRel, len(s.rels))
 	for i, rel := range s.rels {
-		planRels[i] = planRel{tableName: rel.table.Name, db: rel.db, offset: rel.offset, colCount: len(rel.table.Columns), srf: srfPlans[i], cte: rel.cte, derived: derivedPlans[i], lateral: lateralFlags[i]}
-		if !shaping && !ptypes.metadataOnly && rel.cte != nil && derivedPlans[i] == nil {
+		pr := &planRels[i]
+		pr.tableName, pr.db, pr.cte = rel.table.Name, rel.db, rel.cte
+		pr.offset, pr.colCount = rel.offset, len(rel.table.Columns)
+		if !shaping && !ptypes.metadataOnly && rel.cte != nil && pr.derived == nil {
 			if b := ctes[*rel.cte]; !b.isDml() {
 				if b.selectionRows == nil {
 					rows := db.estimateQueryPlan(b.plan, nil).root.rows
 					b.selectionRows = &rows
 				}
-				planRels[i].cteRows = *b.selectionRows
+				pr.cteRows = *b.selectionRows
 			}
 		}
 	}
@@ -1464,7 +1460,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		return nil, err
 	}
 	if sel.ParenJoin {
-		plan.joinInner = parenJoinInner(tableRefs, rels, derivedPlans)
+		plan.joinInner = parenJoinInner(tableRefs, rels, planRels)
 	}
 	pruneDependentGroupKeys(plan, explicitKeys)
 	plan.relMasks = db.computeRelMasks(plan)
@@ -1493,7 +1489,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	if shaping {
 		return plan, nil
 	}
-	if err := db.planDerivedBodies(plan, tableRefs, isolated, shaped, cteBodies, s, lateralParentScope, ctes, ptypes); err != nil {
+	if err := db.planDerivedBodies(plan, tableRefs, sources, s, lateralParentScope, ctes, ptypes); err != nil {
 		return nil, err
 	}
 	if ptypes.metadataOnly {
@@ -1592,9 +1588,9 @@ func (db *engine) withoutCteExpansion(f func() error) error {
 // planDerivedBodies plans each derived body whose shape stage 2 read for real, from its syntax
 // (spec/design/planner.md §3.2). A body that stage 2 moved conjuncts into gets them appended to its
 // WHERE, so its own rewrite and access-path selection see them; any other body is planned as written.
-// A CTE reference that plans its CTE's body (cteBodies, planner.md §3.4) plans it from the CTE's
+// A CTE reference that plans its CTE's body (planner.md §3.4) plans it from the CTE's
 // syntax against the earlier bindings and no parent scope.
-func (db *engine) planDerivedBodies(plan *selectPlan, tableRefs []tableRef, isolated []*viewSite, shaped []bool, cteBodies []int, outer, lateralParent *scope, ctes []*cteBinding, ptypes *paramTypes) error {
+func (db *engine) planDerivedBodies(plan *selectPlan, tableRefs []*tableRef, sources []derivedSource, outer, lateralParent *scope, ctes []*cteBinding, ptypes *paramTypes) error {
 	parent := outer.parent
 	var pushes [][]*rExpr
 	if plan.pushdown != nil {
@@ -1608,8 +1604,8 @@ func (db *engine) planDerivedBodies(plan *selectPlan, tableRefs []tableRef, isol
 			lastRight = k
 		}
 	}
-	for i := range shaped {
-		if !shaped[i] {
+	for i, source := range sources {
+		if !source.shaped {
 			continue
 		}
 		var pushed []*rExpr
@@ -1617,8 +1613,9 @@ func (db *engine) planDerivedBodies(plan *selectPlan, tableRefs []tableRef, isol
 			pushed = pushes[i]
 		}
 		bodyExpr := tableRefs[i].Subquery
-		if ci := cteBodies[i]; ci >= 0 {
-			bodyExpr = ctes[ci].bodyAst
+		cte := plan.rels[i].cte
+		if cte != nil {
+			bodyExpr = ctes[*cte].bodyAst
 		}
 		shape := plan.rels[i].derived
 		replan := func(parent *scope, ctes []*cteBinding) (queryPlan, error) {
@@ -1630,15 +1627,16 @@ func (db *engine) planDerivedBodies(plan *selectPlan, tableRefs []tableRef, isol
 		var body queryPlan
 		err := db.planAgain(ctes, func() error {
 			var rerr error
-			if isolated[i] != nil {
+			if source.site != nil {
 				// A view body is planned in its isolated scope (views.md §4.1).
-				return db.inViewBody(*isolated[i], func() error {
+				return db.inViewBody(*source.site, func() error {
 					body, rerr = replan(nil, nil)
 					return rerr
 				})
 			}
-			if ci := cteBodies[i]; ci >= 0 {
+			if cte != nil {
 				// An inlined CTE's body is planned against the bindings before it (planner.md §3.4).
+				ci := *cte
 				body, rerr = replan(nil, ctes[:ci:ci])
 				return rerr
 			}
@@ -2046,11 +2044,11 @@ func joinTransform(s *scope, e *rExpr) joinImage {
 // nested parenthesized joins (aliased or not), the joins themselves skipped — the relations
 // PostgreSQL's range table holds for the join and its hint search walks (spec/design/error-fields.md
 // §11.8).
-func parenJoinInner(tableRefs []tableRef, rels []scopeRel, derivedPlans []*queryPlan) []unseenRel {
+func parenJoinInner(tableRefs []*tableRef, rels []scopeRel, planRels []planRel) []unseenRel {
 	var out []unseenRel
 	for k := range rels {
-		if isParenJoin(&tableRefs[k]) {
-			if p := derivedPlans[k]; p != nil && p.sel != nil {
+		if isParenJoin(tableRefs[k]) {
+			if p := planRels[k].derived; p != nil && p.sel != nil {
 				out = append(out, p.sel.joinInner...)
 			}
 			continue
@@ -2082,7 +2080,7 @@ func hiddenJoinInner(inner []unseenRel) []unseenRel {
 // is reachable only by its qualifier. An aliased parenthesized join is itself a join, which the walk
 // skips, and adds its inner relations, which no reference here reaches; an unaliased one adds its
 // inner relations.
-func buildUnseenFrame(tableRefs []tableRef, joins []joinClause, rels []scopeRel, subRels []subRel, i int, bodyParent *scope) *unseenFrame {
+func buildUnseenFrame(tableRefs []*tableRef, joins []joinClause, rels []scopeRel, subRels []subRel, i int, bodyParent *scope) *unseenFrame {
 	seg := i
 	if !joins[i-1].Comma {
 		seg = i - 1
@@ -2094,7 +2092,7 @@ func buildUnseenFrame(tableRefs []tableRef, joins []joinClause, rels []scopeRel,
 	var out []unseenRel
 	for k := 0; k < i; k++ {
 		lateralOK := k < seg || segLateralOK
-		if isParenJoin(&tableRefs[k]) {
+		if isParenJoin(tableRefs[k]) {
 			if tableRefs[k].Alias != nil {
 				out = append(out, hiddenJoinInner(rels[k].joinInner)...)
 				continue
@@ -2120,15 +2118,15 @@ func buildUnseenFrame(tableRefs []tableRef, joins []joinClause, rels []scopeRel,
 			qualifiedOnly: !lateralOK && i-seg >= 2,
 		})
 	}
-	return &unseenFrame{depth: scopeDepth(bodyParent), parenJoin: isParenJoin(&tableRefs[i]), rels: out}
+	return &unseenFrame{depth: scopeDepth(bodyParent), parenJoin: isParenJoin(tableRefs[i]), rels: out}
 }
 
 // onClauseUnseen is the comma items to the left of an ON clause's join segment starting at FROM item
 // seg, which the clause cannot see (spec/design/error-fields.md §11.8). LATERAL cannot reach them.
-func onClauseUnseen(tableRefs []tableRef, rels []scopeRel, subRels []subRel, seg int) []unseenRel {
+func onClauseUnseen(tableRefs []*tableRef, rels []scopeRel, subRels []subRel, seg int) []unseenRel {
 	var out []unseenRel
 	for k := 0; k < seg; k++ {
-		if isParenJoin(&tableRefs[k]) {
+		if isParenJoin(tableRefs[k]) {
 			if tableRefs[k].Alias != nil {
 				out = append(out, hiddenJoinInner(rels[k].joinInner)...)
 				continue

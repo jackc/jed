@@ -317,9 +317,9 @@ func foldConstant(e *rExpr) bool {
 		return true
 	case reConstHost:
 		// A constant of a host type naming timestamptz_io is out, as a timestamptz constant is.
-		return !e.cHost.zoneRendered()
+		return !e.literal.zoneRendered()
 	case reConstArray:
-		return foldArrayInDomain(e.cArray)
+		return foldArrayInDomain(e.literal.arrayVal())
 	}
 	return false
 }

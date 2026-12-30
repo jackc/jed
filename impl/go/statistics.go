@@ -563,7 +563,7 @@ func statisticsGinConstant(expr *rExpr) (Value, bool) {
 		return Value{}, false
 	}
 	if c.kind == reConstArray {
-		return arrayValueOf(c.cArray), true
+		return c.literal, true
 	}
 	value, err := rExprConstToValue(c)
 	return value, err == nil

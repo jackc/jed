@@ -38,9 +38,10 @@ func coefficientBound(e *rExpr, inputs []colType) (u128, int16, bool) {
 		_, mag := signedWords(e.cInt).signedMagnitude()
 		return mag, 0, true
 	case reConstDecimal:
-		if e.cDec.scale <= maxScale {
-			_, mag, ok := e.cDec.unscaledWide(int32(e.cDec.scale))
-			return mag, int16(e.cDec.scale), ok && mag.hi < 1<<63
+		d := e.literal.decimal()
+		if d.scale <= maxScale {
+			_, mag, ok := d.unscaledWide(int32(d.scale))
+			return mag, int16(d.scale), ok && mag.hi < 1<<63
 		}
 	case reNeg, reArith:
 		if e.result.IsInteger() {

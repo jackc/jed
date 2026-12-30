@@ -437,7 +437,7 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 		slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.hostColl, call.hostInfo, true)
 		if slot.typed != nil {
 			if !direct {
-				hf.fillLanes(&slot.lanes, coerceSigBatch(call.hostArgs, slot.cols))
+				hf.fillLanes(&slot.lanes, coerceSigBatch(call.hostArgs(), slot.cols))
 			}
 			slot.answered, slot.err = hf.runTypedLanes(&slot.ctx, batchRows, &slot.lanes)
 		} else {
@@ -447,7 +447,7 @@ func (slot *hostBatchSlot) prefetch(start int, rows []storedRow, leaf *pnode, en
 			if direct {
 				slot.results, slot.err = hf.callLanes(&slot.ctx, batchRows, slot.out[:0], &slot.lanes)
 			} else {
-				slot.results, slot.err = hf.callBatch(&slot.ctx, slot.cols, batchRows, slot.out[:0], &slot.lanes, call.hostArgs)
+				slot.results, slot.err = hf.callBatch(&slot.ctx, slot.cols, batchRows, slot.out[:0], &slot.lanes, call.hostArgs())
 			}
 			slot.answered = len(slot.results)
 		}

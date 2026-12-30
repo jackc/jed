@@ -180,7 +180,7 @@ const (
 
 // aggPlan is the runtime plan for one aggregate, fixed at resolve from the function + operand
 // type (the PG widening — spec/design/aggregates.md §3).
-type aggPlan int
+type aggPlan uint8
 
 const (
 	planCountStar  aggPlan = iota // COUNT(*) — count every row
@@ -268,11 +268,12 @@ const (
 // per-group value-canonical set and skips a value already seen. Only set in the aggregation
 // stage; a window aggregate is never DISTINCT (0A000, rejected at resolve).
 type aggSpec struct {
-	plan    aggPlan
-	operand *rExpr
+	plan     aggPlan
+	distinct bool
+	osaDesc  bool
+	operand  *rExpr
 	// Resolved input to a typed expression aggregate, before any SUM/AVG widening.
 	operandScalar *scalarType
-	distinct      bool
 	// filter is the resolved FILTER (WHERE cond) boolean predicate (SUM(x) FILTER (WHERE cond) —
 	// aggregates.md §11); nil for an unfiltered aggregate. The fold loop evaluates it per input row
 	// and folds only the rows for which it is TRUE (so the filter applies before the DISTINCT dedup).
@@ -284,7 +285,6 @@ type aggSpec struct {
 	// synthetic key slots (a non-grouped column is 42803, matching PG's "direct arguments … must
 	// use only grouped columns") and is evaluated **per group** at finalize against the synthetic
 	// row. nil for mode (no direct argument).
-	osaDesc bool
 	osaFrac *rExpr
 	// osaCollation is the WITHIN GROUP key's collation (aggregates.md §13) — non-nil for an explicit
 	// COLLATE on the key or a column's frozen non-C collation, nil for the default byte (C) order. The

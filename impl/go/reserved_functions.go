@@ -293,7 +293,7 @@ func settleReservedPoly(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*r
 			if err != nil {
 				return nil, positionError(err, a.Pos)
 			}
-			rargs[i], tys[i] = &rExpr{kind: reConstEnum, cEnum: l}, *elem
+			rargs[i], tys[i] = &rExpr{kind: reConstEnum, literal: enumValue(l)}, *elem
 			continue
 		}
 		var bound resolvedType
