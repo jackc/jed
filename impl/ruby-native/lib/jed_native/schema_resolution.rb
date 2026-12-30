@@ -74,7 +74,12 @@ module JedNative
       end
       used = @tables.values.reject { |other| other[:name] == table[:name] || !!other[:temporary] != !!table[:temporary] }.flat_map { |other| other[:constraints].filter_map { |constraint| constraint[:name] } }
       named = []
-      table[:constraints].sort_by { |constraint| constraint[:definition_order] || -1 }.each do |constraint|
+      # A statement's constraints are named in the order it writes them, after those the table has.
+      kept = existing.filter_map { |constraint| constraint[:name] }
+      ordered = table[:constraints].each_with_index.sort_by do |constraint, index|
+        [constraint[:name] && kept.include?(constraint[:name]) ? 0 : 1, constraint[:definition_order] || -1, index]
+      end
+      ordered.each do |constraint, _|
         if constraint[:name]
           next if constraint[:kind] == :primary_key
           raise Error.new('42710', 'duplicate constraint name') if named.include?(constraint[:name])

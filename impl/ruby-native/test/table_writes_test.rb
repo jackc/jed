@@ -128,6 +128,21 @@ module RubyTableWritesTest
     end
   end
 
+  # A constraint that ALTER TABLE adds is named after those the table has (constraints.md §4.3).
+  def self.added_constraint_names
+    JedNative.memory do |database|
+      database.execute('CREATE TABLE t (id i32 PRIMARY KEY, CHECK (id > 0))')
+      2.times { |i| database.execute("ALTER TABLE t ADD CHECK (id < #{i + 9})") }
+      begin
+        database.execute('INSERT INTO t VALUES (9)')
+        raise 'an added check does not hold'
+      rescue JedNative::Error => error
+        raise "the second added check is #{error.constraint_name}" unless error.constraint_name == 't_id_check1'
+      end
+      %w[t_id_check t_id_check1 t_id_check2].each { |name| database.execute("ALTER TABLE t DROP CONSTRAINT #{name}") }
+    end
+  end
+
   # An ALTER TABLE that stores no row again reads no row and keeps every tree (alter.md §2).
   def self.catalog_only_alters(directory)
     alters = ['ALTER TABLE t RENAME COLUMN v TO w', 'ALTER TABLE t ALTER COLUMN w SET DEFAULT 3', 'ALTER TABLE t RENAME CONSTRAINT t_v_key TO unique_w',
@@ -258,6 +273,7 @@ module RubyTableWritesTest
   def self.run
     one_row_keys
     appended_leaves
+    added_constraint_names
     Dir.mktmpdir('jed-ruby-table-writes') do |directory|
       one_row_pages(directory)
       emptied_indexes(directory)
@@ -267,7 +283,8 @@ module RubyTableWritesTest
       changed_table_exports(directory)
     end
     puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, emptied indexes stay empty after reopen, ' \
-         'catalog-only ALTERs and REINDEX keep every table tree, mutations commit whatever values they leave, and a commit describes the tables it changed'
+         'catalog-only ALTERs and REINDEX keep every table tree, mutations commit whatever values they leave, a commit describes the tables it changed, ' \
+         'and added constraints get free names'
   end
 end
 
