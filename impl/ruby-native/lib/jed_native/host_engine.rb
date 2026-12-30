@@ -24,6 +24,8 @@ module JedNative
         raise Error.new('42846', "cannot cast type #{value.type_name} to #{host.name}")
       when String
         return host.parse(value) unless value.is_a?(Bytea) || value.is_a?(UUID)
+      when Bpchar
+        return host.parse(value.text)
       end
       raise Error.new('42846', "cannot cast #{Types.infer(value)} to #{host.name}")
     end
@@ -224,18 +226,37 @@ module JedNative
 
     INT_KEY_WIDTHS = { 'i16' => 2, 'i32' => 4 }.freeze
 
+    # A custom key's bytes (host-types.md §2.3), which key a value instead of its body, or nil.
+    def host_custom_key(type, value)
+      return value.key_type&.custom_key? && value.lane.is_a?(String) ? value.sort_key : nil if value.is_a?(HostValue)
+      return unless value.is_a?(String) && type.is_a?(String)
+      # Integrity and from-scratch rebuilds receive raw lane bytes and
+      # the file's descriptor, while ordinary probes carry the SQL name.
+      registered = HostRegistry.current.type(type.is_a?(HostStandIn) ? type.host[:name] : type)
+      return unless registered&.custom_key?
+      registered.key_of(value.b) if !type.is_a?(HostStandIn) || HostStorageValues.same_identity?(registered, type.host)
+    end
+
+    # A host element has GIN terms whatever its class; a host value only through an operator class.
+    def gin_element_admitted?(elem) = host_codec_type(elem).is_a?(HostStandIn) || super
+
+    def term_eligible?(type)
+      stand_in = host_codec_type(type)
+      stand_in.is_a?(HostStandIn) ? stand_in.end_with?('[]') : super
+    end
+
+    # A host element's term is its class's term (layout-classes.md §13.1).
+    def gin_element_term(elem_type, element)
+      type = host_codec_type(elem_type)
+      return super unless type.is_a?(HostStandIn)
+      key = host_custom_key(type, element)
+      return enc_terminated(key.b.byteslice(0, FileFormat::GIN_JSONB_MAX_TERM_BYTES)) if key
+      super(type, host_codec_value(type, element))
+    end
+
     def key_body(type, value, collation = nil)
-      # A custom key (host-types.md §2.3) keys the host's key bytes, not the body.
-      if value.is_a?(HostValue) && value.key_type&.custom_key? && value.lane.is_a?(String)
-        return super(host_codec_type(type), Bytea.new(value.sort_key), collation)
-      end
-      if value.is_a?(String) && type.is_a?(String)
-        # Integrity and from-scratch rebuilds receive raw lane bytes and
-        # the file's descriptor, while ordinary probes carry the SQL name.
-        registered = HostRegistry.current.type(type.is_a?(HostStandIn) ? type.host[:name] : type)
-        if registered&.custom_key? && (!type.is_a?(HostStandIn) || HostStorageValues.same_identity?(registered, type.host))
-          return super(host_codec_type(type), Bytea.new(registered.key_of(value.b)), collation)
-        end
+      if (key = host_custom_key(type, value))
+        return super(host_codec_type(type), Bytea.new(key), collation)
       end
       type = host_codec_type(type)
       value = host_codec_value(type, value)
@@ -657,7 +678,9 @@ module JedNative
       target = target_array ? "#{target_name}[]" : target_name
       text_target = !target_array && %w[text bpchar varchar].include?(target_name)
       if source_array != target_array && !%w[unknown null].include?(operand.type)
-        if target_host && !source_array && STRING_TYPES.include?(source_name)
+        if target_host && !source_array && source_name == 'bpchar'
+          raise Error.new('0A000', "casting type bpchar to #{target} is not supported")
+        elsif target_host && !source_array && STRING_TYPES.include?(source_name)
           # text → H[]: the array input
         elsif source_array && text_target
           return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [operand], extra: node)
@@ -1040,7 +1063,8 @@ module JedNative
       begin
         return [yield(host_text_concatenation(*converted)), cost] if symbol == '||' && host_text_concatenable?(*converted)
         [yield(converted), cost + builtin_operator_cost(symbol, *converted)]
-      rescue Error
+      rescue Error => error
+        raise unless OPERATOR_DECLINES.include?(error.sqlstate)
         raise declined
       end
     end
@@ -1055,9 +1079,12 @@ module JedNative
       [left, right]
     end
 
+    # The key side of the JSON operators, whose rows the catalog does not hold.
+    JSON_KEY_SLOTS = { '?' => [%w[jsonb text]], '->' => [%w[jsonb text], %w[jsonb integer]], '->>' => [%w[jsonb text], %w[jsonb integer]] }.freeze
+
     def builtin_family_cast(type, symbol, index)
       return unless host_type?(type)
-      rows = (FunctionCatalog::OPERATOR_SLOTS[symbol] || []).select { |slots| slots.length == 2 }
+      rows = (FunctionCatalog::OPERATOR_SLOTS[symbol] || JSON_KEY_SLOTS[symbol] || []).select { |slots| slots.length == 2 }
       families = rows.empty? && host_text_operator?(symbol) ? ['text'] : rows.map { |slots| slots[index] }
       casts = host_registry.casts.values.select do |cast|
         cast.context == :implicit && cast.source == type && !host_type?(cast.target) && families.include?(Functions.family(cast.target))
@@ -1112,7 +1139,7 @@ module JedNative
     end
 
     def host_text_concatenable?(left, right)
-      text = ->(operand) { operand.type == 'text' || unknown_operand?(operand) }
+      text = ->(operand) { %w[text bpchar].include?(operand.type) || unknown_operand?(operand) }
       scalar_host = ->(operand) { !operand.type.end_with?('[]') && host_type?(operand.type) }
       scalar_host.call(left) && text.call(right) || scalar_host.call(right) && text.call(left)
     end
@@ -1793,6 +1820,7 @@ module JedNative
       Array(statement[:columns]).each do |name|
         column = stored[:columns].find { |candidate| candidate[:name] == name }
         next unless column && host_incomparable?(column[:type])
+        next if statement[:method] && statement[:method].to_s != 'btree' && host_type(column[:type].to_s.sub(/(\[\])+\z/, '')).comparable?
         if statement[:method].to_s == 'gin' && column[:type].to_s.end_with?('[]')
           raise Error.new('42883', "type #{column[:type]} has no equality for a GIN index")
         end
@@ -1807,7 +1835,7 @@ module JedNative
       host = host_type(base)
       return super unless host
       raise Error.new('42883', "could not identify an equality operator for type #{host.name}") unless host.comparable?
-      raise Error.new('0A000', "unsupported index on #{type}") if host.form == :jsonb || (method == 'gist' && host.form == :decimal)
+      raise Error.new('0A000', "unsupported index on #{type}") if method == 'gin' ? host.form == :jsonb && !type.to_s.end_with?('[]') : host.form == :decimal
       if method == 'gin'
         return if host_registry.gin.key?(type)
         raise Error.new('42704', "#{type} has no GIN operator class") unless type.to_s.end_with?('[]')
@@ -1818,7 +1846,7 @@ module JedNative
       if type.is_a?(HostTypmodName) && (stand_in = host_registry.stand_in(String.new(type), type.typmod))
         cls = stand_in.host[:cls] # a class rule: the class of the use's typmod (§13.7 7i)
       end
-      raise Error.new('42704', "#{type} has no supported GiST operator class") if type.to_s.end_with?('[]') || cls == TypeDirectory::CLASS_VARBYTES
+      raise Error.new('42704', "#{type} has no supported GiST operator class") if type.to_s.end_with?('[]') || [TypeDirectory::CLASS_VARBYTES, TypeDirectory::CLASS_JSONB].include?(cls)
     end
     private :auxiliary_type_gate
 

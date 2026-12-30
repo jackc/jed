@@ -201,7 +201,7 @@ module JedNative
     def collect_statistics(stored, ordinal, rows, codec)
       column = stored[:columns][ordinal]
       type = column[:type]
-      eligible = !@types.key?(type) && !type.end_with?('[]') && !%w[json jsonb jsonpath record].include?(type)
+      eligible = !@types.key?(type) && !type.end_with?('[]') && !%w[json jsonb jsonpath record].include?(codec.host_codec_type(type))
       term_eligible = codec.term_eligible?(type)
       sample, hashes, seen = RetainedHeap.new(SAMPLE_ROWS), RetainedHeap.new(KMV_HASHES), {}
       overflow = false

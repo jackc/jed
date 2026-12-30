@@ -96,9 +96,46 @@ module NativeHostTypeTests
     end
   end
 
+  # Host elements have term statistics (statistics.md §4.5), which the file holds and a reopen checks;
+  # a value of a jsonb class has no distribution.
+  def element_statistics_in_a_file
+    env = JedNative::HostExt.load('layouts', JedNative::Environment.new)
+    Dir.mktmpdir('ruby-native-host') do |directory|
+      path = File.join(directory, 'elements.jed')
+      JedNative.create(path, environment: env) do |database|
+        db = database.session
+        db.execute('CREATE TABLE e (id i32 PRIMARY KEY, os ord64[], ls label[], ds doc[], d doc)')
+        db.execute('CREATE INDEX e_ds ON e USING gin (ds)')
+        db.execute("INSERT INTO e VALUES (1, '{#1,#2}', ARRAY[repeat('a', 200)::label], ARRAY['{\"a\":1}'::doc], '{\"a\":1}')")
+        assert(db.execute('ANALYZE e').cost == 450, 'the terms ANALYZE counted')
+      end
+      JedNative.open(path, environment: env) do |database|
+        db = database.session
+        assert(db.query("SELECT id FROM e WHERE ds @> ARRAY['{\"a\":1}'::doc]").rows == [[1]], 'a GIN index over a jsonb class')
+        assert(db.query("SELECT id FROM e WHERE os @> ARRAY['#2'::ord64]").rows == [[1]], 'rows of an analyzed table')
+      end
+    end
+  end
+
+  # A function's default is a cast to its parameter's type, and reads as an assignment.
+  def parameter_defaults
+    JedNative.memory(environment: JedNative::HostExt.load('layouts', JedNative::Environment.new)) do |database|
+      db = database.session
+      db.execute('CREATE TABLE t (id i32 PRIMARY KEY, n i64)')
+      db.execute('INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)')
+      db.execute("CREATE FUNCTION before(v anyelement, k i64 DEFAULT 1) RETURNS anyelement WINDOW LANGUAGE internal AS 'jed.example/layouts.lag'")
+      costs = ['before(n)', 'before(n, 1)'].map { |call| db.query("SELECT #{call} OVER (ORDER BY id) FROM t").tap(&:rows).cost }
+      assert(costs == [21, 18], "the cast of a window argument's default: #{costs}")
+      error('42804') { db.execute("CREATE FUNCTION d1(x i64 DEFAULT '1') RETURNS i64 LANGUAGE internal AS 'int64_abs'") }
+      error('42723') { db.execute("CREATE AGGREGATE sign(i64) (KERNEL = 'int64_sum')") }
+    end
+  end
+
   def run
     registration_errors
     retyped_exclusion_in_a_file
+    element_statistics_in_a_file
+    parameter_defaults
     aggregate_registration_errors
     host_values_through_api
     puts 'ruby-native host types: registration errors, aggregates, host values through the API passed'

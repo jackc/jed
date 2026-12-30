@@ -393,7 +393,7 @@ module JedNative
         carrier = codec_array_element(stored[:native_auxiliary_codec], type)
         value.each do |item|
           next if item.nil?
-          normalized = exact_gin_element(item, element) if host_class_holds?(carrier, item)
+          normalized = exact_key_value(item, element) if host_class_holds?(carrier, item)
           return [[], :all] if normalized.nil? && mode == :all
           converted << normalized unless normalized.nil?
         end
@@ -455,7 +455,7 @@ module JedNative
       end
     end
 
-    def exact_gin_element(value, type)
+    def exact_key_value(value, type)
       if Types::INTEGER_BITS.key?(type)
         if value.is_a?(Decimal)
           return nil unless value == value.trunc
