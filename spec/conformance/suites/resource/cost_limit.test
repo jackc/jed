@@ -70,6 +70,34 @@ SELECT v FROM t
 40
 50
 
+# DISTINCT projected its rows before it compared them, so nothing is evaluated for a row that leaves:
+# the last charge may land on the ceiling. One unit less aborts.
+# max_cost: 71
+# cost: 71
+query I rowsort
+SELECT DISTINCT v FROM t
+----
+10
+20
+30
+40
+50
+
+# max_cost: 70
+statement error 54P01
+SELECT DISTINCT v FROM t
+
+# max_cost: 111
+# cost: 111
+query I nosort
+SELECT DISTINCT v FROM t ORDER BY v
+----
+10
+20
+30
+40
+50
+
 # The bound is on ACTUAL accrued cost, not table size: a primary-key point lookup costs only
 # 1 page + 1 scanned + 1 filter (`id = 3`) + 1 produced = 4, so it runs under a ceiling of 8...
 # max_cost: 8

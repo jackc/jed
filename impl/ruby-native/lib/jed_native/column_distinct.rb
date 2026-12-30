@@ -154,7 +154,7 @@ module JedNative
       elsif columnar.positions && !columnar.first then rows = sort_projected(plan, rows, columnar.positions)
       end
       # Rows that could have moved to scratch are paid for as they would leave it.
-      @spilling ? output.pass_all(row_window(plan, rows)) : output.identity(rows, plan.offset || 0, plan.limit)
+      @spilling ? output.pass_distinct(row_window(plan, rows)) : output.identity(rows, plan.offset || 0, plan.limit)
       true
     end
 

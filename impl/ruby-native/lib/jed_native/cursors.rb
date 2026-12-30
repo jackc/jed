@@ -15,17 +15,18 @@ module JedNative
       self
     end
     # Takes rows that are already projected. Each is paid for as it is delivered: one unit when `priced`,
-    # which stops before the row a ceiling refuses, or what `prices` says, which are known to fit.
-    def append(rows, priced: false, prices: nil)
+    # which stops before the row a ceiling refuses, or what `prices` says, which are known to fit. A row
+    # leaves only while `spare` units are left after it.
+    def append(rows, priced: false, prices: nil, spare: 1)
       index = 0
       while index < rows.length
         taken = [rows.length - index, BATCH].min
         if priced
-          taken = [taken, @engine.cost_headroom - 1].min
+          taken = [taken, @engine.cost_headroom - spare].min
           next @engine.charge_checked if taken < 1
         end
         @count += taken
-        @engine.cursor_yield_all(rows[index, taken], @columns, prices ? prices[index, taken] : priced && ONE_EACH)
+        @engine.cursor_yield_all(rows[index, taken], @columns, prices ? prices[index, taken] : priced && ONE_EACH, spare)
         index += taken
       end
     end
@@ -135,9 +136,9 @@ module JedNative
       @native_cursor_emitted = true
       @native_cursor.accept_row(row, columns)
     end
-    def cursor_yield_all(rows, columns, prices)
+    def cursor_yield_all(rows, columns, prices, spare)
       @native_cursor_emitted = true
-      @native_cursor.accept_rows(rows, columns, prices)
+      @native_cursor.accept_rows(rows, columns, prices, spare)
     end
     def cursor_buffered_result(relation)
       rows = relation.rows
@@ -287,9 +288,9 @@ module JedNative
 
     # Rows that are ready together wait here while the host takes them one by one, so the executor is not
     # resumed for each. What `prices` says is paid for a row as it is taken.
-    ReadyRows = Struct.new(:rows, :columns, :prices, :position)
+    ReadyRows = Struct.new(:rows, :columns, :prices, :spare, :position)
 
-    def accept_rows(rows, columns, prices)
+    def accept_rows(rows, columns, prices, spare)
       if @captured_plan || @collecting && @engine.instance_variable_get(:@query_memory)
         return rows.each_with_index do |row, index|
           @engine.debit(prices[index]) if prices
@@ -297,7 +298,7 @@ module JedNative
         end
       end
       describe(columns) unless @row_type
-      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, 0))
+      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0))
     end
 
     def describe(columns)
@@ -318,9 +319,11 @@ module JedNative
       ready.position = position + 1
       @ready = nil if ready.position == ready.rows.length
       if ready.prices
-        @engine.debit(ready.prices[position])
         # Another statement of the session may have spent what was left.
-        @engine.guard if @engine.cost_limited? && @engine.cost_headroom < 1
+        limited = @engine.cost_limited?
+        @engine.guard if limited && @engine.cost_headroom < 1
+        @engine.debit(ready.prices[position])
+        @engine.guard if limited && @engine.cost_headroom < ready.spare
       end
       row = ready.rows[position]
       collect(row, ready.columns) if @collecting

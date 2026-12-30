@@ -698,7 +698,7 @@ module JedNative
       rows.close
       kept = sort_projected(plan, kept, projected_order) if projected_order
       profile&.at_root
-      return row_window(plan, kept).each { |row| output.pass(row) } if kept.is_a?(SpooledRows)
+      return output.pass_distinct(row_window(plan, kept)) if kept.is_a?(SpooledRows)
       output.identity(kept, plan.offset || 0, plan.limit)
     end
 
@@ -856,6 +856,20 @@ module JedNative
       return @rows.append(rows, priced: true) if @rows.is_a?(CursorOutput)
       @engine.charge_checked(rows.length) unless rows.empty?
       @rows.concat(rows)
+    end
+
+    # The same for the rows DISTINCT leaves. Nothing is evaluated for them, so the last may end on the ceiling.
+    def pass_distinct(rows)
+      if @spool || @owner || !rows.is_a?(Array)
+        rows.each do |values|
+          @engine.charge
+          emit(values)
+        end
+      elsif @rows.is_a?(CursorOutput) then @rows.append(rows, priced: true, spare: 0)
+      else
+        @engine.charge_each(rows.length)
+        @rows.concat(rows)
+      end
     end
 
     def reserve(values)
