@@ -541,9 +541,11 @@ module JedNative
     # The first way of grouping that takes the block's shape (cost.md §3).
     def aggregate_rows(plan)
       return grouped_rows(plan, filtered_rows(plan)) if plan.contradiction?
-      groups = fused_groups(plan) and return groups
-      pipeline = open_pipeline(plan)
-      return pipeline_groups(plan, pipeline) if pipeline
+      unless @query_memory && holds_byte_keys?(plan)
+        groups = fused_groups(plan) and return groups
+        pipeline = open_pipeline(plan)
+        return pipeline_groups(plan, pipeline) if pipeline
+      end
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
         staged_groups(plan) || value_set_groups(plan) || joined_groups(plan) || grouped_join(plan) || buffered_groups(plan) ||
         grouped_rows(plan, filtered_rows(plan))

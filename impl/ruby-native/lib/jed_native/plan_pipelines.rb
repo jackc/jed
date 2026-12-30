@@ -127,6 +127,17 @@ module JedNative
         plan.group_keys.all? { |slot| lane_key_type?(input_slot_type(plan, slot)) } && plan.group_expressions.all? { |key| discard_safe?(key) }
     end
 
+    # Whether a group key is of bytes. Groups of a computed relation by such a key hold its rows, which
+    # an account charges (memory.md §5.4).
+    def holds_byte_keys?(plan)
+      return false if plan.group_keys.empty? || plan.relations.length != 1 || plan.relations.first.base?
+      plan.group_keys.any? do |slot|
+        type = Types.normalize(input_slot_type(plan, slot).to_s)
+        host = host_type(type)
+        host ? !TypeDirectory::HOST_INT_CLASSES.key?(host.cls) : %w[bytea uuid].include?(type)
+      end
+    end
+
     def host_expression?(expression)
       expression_nodes(expression).any? { |node| %i[host_call host_cast].include?(node.kind) }
     end

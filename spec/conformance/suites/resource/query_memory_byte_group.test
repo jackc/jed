@@ -1,5 +1,5 @@
 # skip: disk — pin in-memory group reservations without a spill directory
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.group_by, query.aggregates, types.i32, types.uuid, types.bytea, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.group_by, query.aggregates, query.derived_table, types.i32, types.uuid, types.bytea, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE byte_budget (id integer PRIMARY KEY, k bytea, u uuid)
@@ -30,3 +30,15 @@ SELECT k,u,count(*) FROM byte_budget GROUP BY k,u
 # max_cost: 1
 statement error 54P01
 SELECT k,u,count(*) FROM byte_budget GROUP BY k,u
+
+# Groups of a computed relation by a byte key hold its rows: six rows, then the group.
+# max_query_memory_bytes: 576
+query TI
+SELECT q.u, count(*) FROM (SELECT u FROM byte_budget) q GROUP BY q.u
+----
+00000000-0000-0000-0000-000000000001
+6
+
+# max_query_memory_bytes: 575
+statement error 54P05
+SELECT q.u, count(*) FROM (SELECT u FROM byte_budget) q GROUP BY q.u
