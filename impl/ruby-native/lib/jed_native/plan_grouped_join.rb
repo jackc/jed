@@ -125,6 +125,7 @@ module JedNative
       relation = plan.relations[driver]
       capacity, held = partial_capacity(plan, relation, probes, sums)
       state = GroupedJoinRun.new(scratch(SpilledGroups, plan.aggregates), probes, sums, Array.new(plan.input_width), Array.new(probes.length, 0))
+      state.lookups = JoinLookups.new(self, probes.length) if capacity.zero?
       partials = {}
       flush = lambda do
         partials.each do |keys, partial|
@@ -165,6 +166,7 @@ module JedNative
       guard
       @paths&.add('join/aggregate', read)
       query_memory_release(held) if held
+      state.lookups&.close
       if profile
         profile.scan(driver, read, read)
         state.joined.each_with_index { |rows, step| profile.output(:join, rows, step) }
@@ -177,7 +179,34 @@ module JedNative
       finish_spilled_groups(plan, plan.group_sets.first, groups, output)
     end
 
-    GroupedJoinRun = Struct.new(:groups, :probes, :sums, :row, :joined)
+    GroupedJoinRun = Struct.new(:groups, :probes, :sums, :row, :joined, :lookups)
+
+    # The matches of keys already probed, each with what its probe and join
+    # condition cost, which a repeated key pays again (memory.md §6.6).
+    class JoinLookups
+      ENTRY = 128
+      LIMIT = 1 << 20
+
+      def initialize(engine, steps)
+        @engine = engine
+        @entries = Array.new(steps) { {} }
+        @free = [LIMIT, engine.work_mem].min
+        @owner = engine.query_memory_owner if engine.accounts_memory?
+      end
+
+      def [](step, key) = @entries[step][key]
+
+      def keep(step, key, right, cost)
+        bytes = ENTRY + LogicalMemory.row_bytes(right)
+        return if @free < ENTRY || bytes > @free || !@engine.query_memory_try(@owner, bytes)
+        @entries[step][key] = [right, cost]
+        @free -= bytes
+      end
+
+      def close
+        @engine.query_memory_release(@owner) if @owner
+      end
+    end
 
     def build_grouped_tables(plan, probes)
       profile = @plan_run.profile
@@ -233,6 +262,13 @@ module JedNative
         profile&.at(:join, step)
         before = @cost
         relation = plan.relations[probe.index]
+        value = state.row[probe.key.left]
+        if value && (known = state.lookups && state.lookups[step, value])
+          place_row(state.row, relation.offset, known.first)
+          debit(known.last)
+          state.joined[step] += weight
+          next
+        end
         found = probe.table.probe(state.row)
         hit = false
         found.each do |right|
@@ -240,6 +276,7 @@ module JedNative
           hit = evaluate(plan.join_on(probe.on), state.row) == true
         end
         found.close if found.is_a?(RowSpool)
+        state.lookups.keep(step, value, state.row[relation.range], @cost - before) if hit && state.lookups
         debit((@cost - before) * (weight - 1))
         return unless hit
         state.joined[step] += weight

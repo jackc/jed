@@ -388,10 +388,15 @@ module JedNative
     # Several arguments are one row value.
     def retain_sorted(keys, values)
       @many = values.length != 1
-      @groups.retain(@index, [*@engine.sort_key_images(keys), @many ? values : values.first])
+      @groups.retain(@index, [*images(keys), @many ? values : values.first])
     end
 
     def orders = @orders ||= @call.extra[:aggregate_order].map(&:last)
+
+    def images(keys)
+      @labels ||= @engine.expression_labels(@call.extra[:aggregate_order].map(&:first))
+      @engine.sort_key_images(keys, @labels)
+    end
 
     def sorted(state)
       sorter = ExternalSorter.new(@engine) { |left, right| @engine.compare_order_keys(left, right, orders) }
@@ -412,7 +417,7 @@ module JedNative
     def add((_, keys)) = retain_sorted(keys, keys)
 
     def add_keys(keys)
-      return @groups.retain(@index, @engine.sort_key_images(keys)) if hypothetical?
+      return @groups.retain(@index, images(keys)) if hypothetical?
       return if keys.first.nil?
       keys = [keys.first.to_f] if @call.value == 'percentile_cont' && !keys.first.is_a?(IntervalValue)
       @groups.retain(@index, keys)
@@ -425,7 +430,7 @@ module JedNative
       fraction = @engine.direct_arguments(@call, @call.args, []).first unless @call.value == 'mode'
       sorter = ExternalSorter.new(@engine) { |left, right| @engine.order_compare(left.last, right.last, orders.first) }
       retained(state) do |values|
-        image = @engine.sort_key_images(values)
+        image = images(values)
         sorter.push(image.first.equal?(values.first) ? values : values + image)
       end
       @call.value == 'mode' ? mode(sorter) : percentiles(sorter, fraction)
@@ -443,7 +448,7 @@ module JedNative
       wrapped = @engine.direct_arguments(@call, @call.args, []).zip(@call.extra[:aggregate_order]).map do |value, (key, _)|
         CollationRules.label(value) ? value : CollationRules.wrap(value, key.instance_variable_get(:@native_collation))
       end
-      direct = @engine.sort_key_images(wrapped)
+      direct = images(wrapped)
       count = before = equal = 0
       distinct = SpillStateMap.new(@engine) if @call.value == 'dense_rank'
       retained(state) do |keys|

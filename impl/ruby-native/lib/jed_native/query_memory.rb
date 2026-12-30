@@ -345,6 +345,12 @@ module JedNative
 
     def expression_labels(expressions) = expressions.map { |expression| expression.instance_variable_get(:@native_collation) }
 
+    # Reserves bytes that may be refused without ending the statement.
+    def query_memory_try(owner, bytes)
+      return true unless owner
+      @query_memory.reserve(bytes) && (owner.bytes += bytes)
+    end
+
     def query_memory_release(owner, bytes = nil)
       owner = owner.instance_variable_get(:@native_memory_owner) if owner.is_a?(Relation)
       return unless owner && owner.bytes.positive?

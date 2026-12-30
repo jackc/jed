@@ -138,13 +138,10 @@ module JedNative
     # Sorting -------------------------------------------------------------
 
     # Sort keys as scratch holds them: a collated value as the bytes it sorts by.
-    def sort_key_images(keys)
-      keys.map do |key|
-        label = CollationRules.label(key)
-        next key unless key && label&.table
-        next Bytea.new(label.table.sort_key(key)) unless key.is_a?(ArrayValue)
-        ArrayValue.new(key.map { |item| item && Bytea.new(label.table.sort_key(item)) }, element_type: 'bytea',
-                                                                                        dimensions: key.dimensions, lower_bounds: key.lower_bounds)
+    def sort_key_images(keys, labels)
+      keys.each_with_index.map do |key, index|
+        table = collation_table(key, labels[index])
+        table ? Bytea.new(collated_key_bytes(table, key)) : key
       end
     end
 
@@ -159,7 +156,7 @@ module JedNative
       rows.each do |row|
         keys = sort_keys(plan, facts, row)
         charge_sort_keys(keys, facts.labels)
-        sorter.push(row + sort_key_images(keys))
+        sorter.push(row + sort_key_images(keys, facts.labels))
       end
       sorted_spool(rows, sorter)
     end
