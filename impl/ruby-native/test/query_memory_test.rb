@@ -9,7 +9,7 @@ module NativeQueryMemoryTests
 
   def rejected(db, bytes, sql)
     db.max_query_memory_bytes = bytes
-    db.query(sql)
+    db.execute(sql)
     raise "expected memory rejection at #{bytes} bytes"
   rescue JedNative::Error => error
     raise unless error.sqlstate == '54P05'
@@ -36,6 +36,19 @@ module NativeQueryMemoryTests
       db.query('CREATE INDEX c_p ON c (p)')
       db.max_query_memory_bytes = 0
       raise 'DDL memory error leaked its schema change' unless db.query('SELECT * FROM p').rows == [[2, 4]]
+    end
+    # What a refused grouping had charged stays on the session (cost.md §6.2).
+    JedNative.memory do |db|
+      session = db.session
+      session.query('CREATE TABLE g (id i32 PRIMARY KEY, a i32, b text)')
+      session.query("INSERT INTO g VALUES (1, 1, repeat('a', 40)), (2, 2, 'b'), (3, 3, repeat('c', 40)), (4, 0, 'd'), (5, 1, 'e')")
+      { ['SELECT b, sum(a) FROM g GROUP BY b', 60] => 12, ['SELECT a, sum(10 / a) FROM g GROUP BY a', 60] => 2,
+        ['SELECT b, count(*), sum(a) FROM g GROUP BY b', 400] => 27, ['SELECT a, count(DISTINCT b) FROM g GROUP BY a', 400] => 4 }.each do |(sql, bytes), cost|
+        before = session.lifetime_cost
+        rejected(session, bytes, sql)
+        charged = session.lifetime_cost - before
+        raise "#{sql} at #{bytes} bytes had charged #{charged}, not #{cost}" unless charged == cost
+      end
     end
     puts 'ruby-native query memory: host budgets, FK staging, DDL staging, rollback and retry passed'
   end

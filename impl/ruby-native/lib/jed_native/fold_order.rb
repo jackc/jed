@@ -65,7 +65,7 @@ module JedNative
       # Groups hold what their aggregates retain at the same time.
       ordered = !inputs.all? { |input| trap_free?(input) } || aggregates.any? { |aggregate| refuses_values?(aggregate) } ||
                 @query_memory && aggregates.any? { |aggregate| holds_inputs?(aggregate) }
-      return [collect_groups(rows, keys, whole: whole, owners: owners), nil] unless ordered
+      return [collect_groups(rows, keys, whole: whole, owners: owners) { |groups| charge_folds(groups, aggregates) }, nil] unless ordered
       if cost_limited? || @query_memory || inputs.any? { |input| volatile_expression?(input) }
         return fold_groups_in_order(rows, keys, aggregates, whole: whole, owners: owners)
       end
@@ -81,6 +81,7 @@ module JedNative
       end
     end
 
+    # Yields the groups admitted so far when the memory budget refuses the next one.
     def collect_groups(rows, keys, whole:, owners:)
       groups = {}
       rows.each_with_index do |row, index|
@@ -96,6 +97,23 @@ module JedNative
         groups[[]] = []
       end
       groups
+    rescue Error => error
+      raise unless error.sqlstate == '54P05' && block_given?
+      charge_state_entry(groups.length) unless whole
+      yield groups
+      raise
+    end
+
+    # A row is folded before the next one is read (cost.md §6.2), so a statement that fails
+    # owes the folds of every row it had reached, less the +settled+ aggregates it has computed.
+    def charge_folds(groups, aggregates, settled: 0, charged: true)
+      groups.each_value do |group|
+        aggregates.each do |aggregate|
+          next settled -= 1 if settled.positive?
+          run = aggregate_run(aggregate, group, charged: charged)
+          group.each { |row| run.take.call(row) }
+        end
+      end
     end
 
     def fold_groups_in_order(rows, keys, aggregates, whole:, owners:)
@@ -130,14 +148,17 @@ module JedNative
       def initialize(engine, aggregates, whole:, charged:)
         @engine, @aggregates, @whole, @charged = engine, aggregates, whole, charged
         @owners = {} if engine.accounts_memory?
+        @holding = @owners && aggregates.any? { |aggregate| engine.holds_inputs?(aggregate) }
         @runs = {}
         open([]) if whole
       end
 
+      def length = @runs.length
+
       def fold(key, row)
         key = @engine.grouping_key(key)
         runs = @runs[key] || open(key)
-        return runs.each { |run| run.take.call(row) } unless @owners
+        return runs.each { |run| run.take.call(row) } unless @holding
         @engine.with_fold_owner(@owners[key]) { runs.each { |run| run.take.call(row) } }
       end
 
@@ -145,7 +166,7 @@ module JedNative
 
       def open(key)
         @engine.open_fold_entry(key, @owners) if @owners
-        @engine.charge_state_entry unless @whole
+        @engine.charge_state_entry unless @whole || !@charged
         @runs[key] = @engine.with_fold_owner(@owners && @owners[key]) do
           @aggregates.map { |aggregate| @engine.aggregate_run(aggregate, [], charged: @charged) }
         end
@@ -165,14 +186,15 @@ module JedNative
       folded_groups(plan, groups.runs, groups.owners)
     end
 
-    # The columnar aggregate lane under a cost ceiling (cost.md §6.1): scan,
-    # filter and fold one row at a time, testing the work still owed before every
-    # 256th row. A reached ceiling ends the statement there. Answers how many
-    # rows it read and folded.
-    def fold_lane(rows, predicate, keys, groups, width:, scan_units:)
+    # The columnar aggregate lane, one row at a time (cost.md §6.1). What a scan and
+    # its folds owe by the row is settled at the end, and tested before every 256th
+    # row: a reached ceiling ends the statement there, and a refused reservation
+    # leaves only what was charged live. Answers how many rows it read and folded.
+    def fold_lane(rows, test, keys, groups, width:, scan_units:)
       profile = @plan_run&.profile
       profile&.at(:aggregate)
-      visited = folded = 0
+      visited = folded = live = 0
+      failure = nil
       rows.each do |row|
         if (visited % CHECKPOINT_ROWS).zero?
           guard
@@ -180,24 +202,38 @@ module JedNative
           charge_checked(owed) if owed >= cost_headroom
         end
         visited += 1
-        if predicate
+        next if failure
+        if test
           profile&.at(:filter)
-          kept = evaluate(predicate, row) == true
-          profile&.at(:aggregate)
+          begin
+            kept = test.call(self, row, @params) == true
+          rescue Error => error
+            raise if cost_limited?
+            next failure = scan_failure(error)
+          ensure
+            profile&.at(:aggregate)
+          end
           next unless kept
         end
         folded += 1
+        paid = @cost
         key = keys.call(row, nil)
         charge_hash_keys(key)
         groups.fold(key, row)
+        live += @cost - paid
       end
       profile&.at(:scan)
       debit(scan_units + visited)
       profile&.at(:aggregate)
+      if failure
+        # Nothing is folded until every row has passed the filter (cost.md §6.2).
+        debit(-live)
+        raise failure
+      end
       debit(folded * width)
       if profile
         profile.scan(0, visited, visited)
-        profile.output(:filter, folded) if predicate
+        profile.output(:filter, folded) if test
       end
       [visited, folded]
     end

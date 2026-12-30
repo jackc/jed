@@ -57,11 +57,16 @@ module JedNative
     # its groups reserved until the last one is finished.
     def finish_plan_groups(plan, set, groups, runs, owners, output, held: nil)
       positions, masks = group_set_shape(plan, set)
+      settled = 0
       groups.each do |values, group|
         keys = positions.map { |position| position && values[position] }
         results = with_group_row(keys) do
           with_fold_owner(owners && owners[values]) do
-            runs ? runs.fetch(values).map { |run| run.finish.call } : plan.aggregates.map { |call| compute_aggregate(call, group) }
+            next runs.fetch(values).map { |run| run.finish.call } if runs
+            plan.aggregates.map do |call|
+              settled += 1
+              compute_aggregate(call, group)
+            end
           end
         end
         row = keys + results + masks
@@ -72,6 +77,9 @@ module JedNative
           output << row
         end
       end
+    rescue Error => error
+      charge_folds(groups, plan.aggregates, settled: settled) unless runs || FoldLane::ENDING_STATES.include?(error.sqlstate)
+      raise
     end
 
     def release_folded(folded, output)
@@ -170,39 +178,90 @@ module JedNative
 
     def folded_columns(plan)
       whole = plan.group_keys.empty?
+      filter = plan.residual_filter
+      free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
+      return streamed_groups(plan, filter) if cost_limited? && !free
+      return scanned_groups(plan) if @spilling
+      # A group can be refused once the scan is under way: the rows after it are never read.
+      return free ? gathered_groups(plan, filter) : streamed_groups(plan, filter) if @query_memory && !whole && !cost_limited?
       if whole && @query_memory
         # The one group is open before the scan reads a row, or a subquery of the filter runs.
         group = query_memory_owner
         query_memory_add(group, MemorySchedule::ENTRY)
-      end
-      filter = plan.residual_filter
-      free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
-      if cost_limited? && !free || @spilling
-        query_memory_release(group)
-        return cost_limited? && !free ? limited_columnar_groups(plan, whole) : scanned_groups(plan)
       end
       rows = scanned_rows(plan, filter && row_test(filter))
       query_memory_release(group)
       grouped_rows(plan, RowBuffer.adopt(self, rows, nil), columnar: true)
     end
 
-    def limited_columnar_groups(plan, whole)
-      filter = plan.residual_filter
+    # The rows of a lane's scan and what they owe beside the rows themselves.
+    def lane_rows(plan)
       stored = plan.relations.first.stored
-      width = plan.input_width
-      keys = whole ? AggregateExecution::EMPTY_GROUP_KEYS : lambda do |row, _|
-        plan.group_keys.map { |slot| slot < width ? row[slot] : evaluate(plan.group_expressions[slot - width], row) }
-      end
       ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
       units = ranges.sum { |range| primary_range_units(stored, range, touched_ordinals(plan, 0)) }
-      rows = Enumerator.new { |output| ranges.each { |range| each_primary_row(stored, range, false, path: 'scan/stream') { |row| output << row } } }
+      [Enumerator.new { |output| ranges.each { |range| each_primary_row(stored, range, false, path: 'scan/stream') { |row| output << row } } }, units]
+    end
+
+    def lane_keys(plan)
+      return AggregateExecution::EMPTY_GROUP_KEYS if plan.group_keys.empty?
+      width = plan.input_width
+      ->(row, _) { plan.group_keys.map { |slot| slot < width ? row[slot] : evaluate(plan.group_expressions[slot - width], row) } }
+    end
+
+    # Each row is folded before the next is read.
+    def streamed_groups(plan, filter)
+      rows, units = lane_rows(plan)
       groups = lane_groups(plan, charged: false)
-      read, folded = with_fold_owner(nil) { fold_lane(rows, filter, keys, groups, width: plan.aggregates.length, scan_units: units) }
+      read, folded = with_fold_owner(nil) do
+        fold_lane(rows, filter && row_test(filter), lane_keys(plan), groups, width: plan.aggregates.length, scan_units: units)
+      end
+      charge_state_entry(groups.length) unless plan.group_keys.empty?
       if @paths
         @paths.filter(read) if filter
         @paths.aggregate(plan, folded)
       end
       finish_lane_groups(plan, groups)
+    end
+
+    # The same fold where no expression can fail: a group keeps its rows, and its
+    # aggregates reduce them when the scan is over.
+    def gathered_groups(plan, filter)
+      profile = @plan_run.profile
+      rows, units = lane_rows(plan)
+      test, keys = filter && row_test(filter), lane_keys(plan)
+      groups, owners = {}, {}
+      read = kept = 0
+      begin
+        rows.each do |row|
+          read += 1
+          if test
+            profile&.at(:filter)
+            next unless test.call(self, row, @params) == true
+          end
+          kept += 1
+          profile&.at(:aggregate)
+          key = keys.call(row, nil)
+          charge_hash_keys(key)
+          key = grouping_key(key)
+          open_fold_entry(key, owners) unless groups.key?(key)
+          (groups[key] ||= []) << row
+        end
+      rescue Error => error
+        # What the scan and the folds owe by the row is settled only when the scan completes (cost.md §6.1).
+        charge_folds(groups, plan.aggregates, charged: false) if error.sqlstate == '54P05'
+        raise
+      end
+      profile&.at(:scan)
+      debit(units + read)
+      stream_counts(plan, read, kept, 0) if profile
+      @paths&.filter(read) if filter
+      @paths&.aggregate(plan, kept)
+      profile&.at(:aggregate)
+      charge_state_entry(groups.length)
+      output, folded = RowBuffer.new(self), []
+      finish_plan_groups(plan, plan.group_keys, groups, nil, owners, output, held: folded)
+      release_folded(folded, output)
+      output
     end
 
     # Windows -------------------------------------------------------------
