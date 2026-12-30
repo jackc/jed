@@ -376,6 +376,10 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **Rust, Go: `lock_timeout_ms` now bounds the wait for the writer gate inside one process.** A writer
+  waiting behind another session of the same handle waited without limit, whatever the setting; it
+  now fails `55P03` at the timeout, as it already did when waiting on another process
+  ([locking.md §7.1](spec/design/locking.md)).
 - **A text, `bytea` or `json` value over 65535 bytes inside an array or a composite was stored with
   the wrong length**, and read back short with no error (a 70,000-byte element came back as 4,464
   bytes). A constant column default that long made the file unopenable. Format 94 stores these lengths

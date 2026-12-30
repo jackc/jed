@@ -206,3 +206,37 @@ fn close_attach_detach_never_wait_for_an_open_write_block() {
     drop(s);
     db.close().unwrap();
 }
+
+/// `lock_timeout_ms` bounds the wait for the in-process writer gate, not only the page-service
+/// owner's (locking.md §7.1): a writer in the same process times out `55P03` while another holds
+/// the gate, and writes once it is free.
+#[test]
+fn lock_timeout_bounds_the_in_process_writer_gate() {
+    let db = mem();
+    let mut holder = db.session(SessionOptions::default());
+    holder
+        .query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
+        .unwrap();
+    holder.query_outcome("BEGIN", &[]).unwrap();
+    holder
+        .query_outcome("INSERT INTO t VALUES (1)", &[])
+        .unwrap();
+
+    let mut waiter = db.session(SessionOptions {
+        lock_timeout_ms: 50,
+        ..SessionOptions::default()
+    });
+    let started = std::time::Instant::now();
+    assert_eq!(
+        code(waiter.query_outcome("INSERT INTO t VALUES (2)", &[])),
+        "55P03"
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+    assert!(!waiter.in_transaction());
+
+    holder.query_outcome("COMMIT", &[]).unwrap();
+    waiter
+        .query_outcome("INSERT INTO t VALUES (2)", &[])
+        .unwrap();
+    assert_eq!(count(&mut waiter, "t"), 2);
+}

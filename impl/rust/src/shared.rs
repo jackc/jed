@@ -2046,16 +2046,35 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Block until no writer is active, then claim the writer gate.
-    fn acquire_local_writer(&self) {
+    /// Wait until no writer is active, then claim the in-process writer gate. The wait lasts at
+    /// most `timeout_ms` (0: no deadline) and fails `55P03` on expiry (locking.md §7.1).
+    fn acquire_local_writer(&self, timeout_ms: u64) -> Result<()> {
+        let deadline = (timeout_ms > 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
         let mut active = self.writer_active.lock().expect("writer lock not poisoned");
         while *active {
+            let Some(deadline) = deadline else {
+                active = self
+                    .writer_free
+                    .wait(active)
+                    .expect("writer lock not poisoned");
+                continue;
+            };
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(EngineError::new(
+                    SqlState::LockNotAvailable,
+                    "could not obtain the database writer lock",
+                ));
+            }
             active = self
                 .writer_free
-                .wait(active)
-                .expect("writer lock not poisoned");
+                .wait_timeout(active, deadline - now)
+                .expect("writer lock not poisoned")
+                .0;
         }
         *active = true;
+        Ok(())
     }
 
     /// Claim the in-process writer gate. Under the page service a writer also takes the owner's gate.
@@ -2068,7 +2087,7 @@ impl Shared {
     /// the in-process gate: they change only this handle's registry and never wait for another
     /// process's writer (README.md §6.6).
     fn acquire_writer_scoped(&self, timeout_ms: u64, gates: bool) -> Result<()> {
-        self.acquire_local_writer();
+        self.acquire_local_writer(timeout_ms)?;
         if !self.under_page_service()
             && let Err(error) = self.check_coordinator_pids()
         {

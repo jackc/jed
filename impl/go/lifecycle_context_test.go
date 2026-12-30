@@ -278,3 +278,37 @@ func TestCancellationAfterPublicationPreservesSuccess(t *testing.T) {
 		})
 	}
 }
+
+// LockTimeout bounds the wait for the in-process writer gate, not only the
+// page-service owner's (locking.md §7.1).
+func TestLockTimeoutBoundsLocalWriterWait(t *testing.T) {
+	db := memDB()
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE t (id i64 PRIMARY KEY)")
+	blocker := mustSession(db, SessionOptions{})
+	defer blocker.Close()
+	if err := blocker.beginBlockCtx(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	s := mustSession(db, SessionOptions{LockTimeout: 50 * time.Millisecond})
+	defer s.Close()
+	started := time.Now()
+	_, err := s.Exec(t.Context(), "INSERT INTO t VALUES (1)")
+	var ee *EngineError
+	if !errors.As(err, &ee) || ee.Code() != "55P03" {
+		t.Fatalf("want lock_not_available (55P03), got %v", err)
+	}
+	if waited := time.Since(started); waited < 50*time.Millisecond {
+		t.Fatalf("gave up after %v, before the timeout", waited)
+	}
+	if s.InTransaction() {
+		t.Fatal("timed-out acquisition opened a transaction")
+	}
+	if err := blocker.rollbackBlock(); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, s, "INSERT INTO t VALUES (2)")
+	if n := txCount(t, db, "t"); n != 1 {
+		t.Fatalf("timed-out write ran: %d", n)
+	}
+}

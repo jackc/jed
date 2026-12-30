@@ -176,7 +176,7 @@ func (c *sharedCore) acquireWriterScoped(timeoutMs uint64, gates bool) error {
 }
 
 func (c *sharedCore) acquireWriterScopedCancel(timeoutMs uint64, gates bool, done <-chan struct{}) error {
-	if err := c.writeMu.lock(done); err != nil {
+	if err := c.writeMu.lock(done, timeoutMs); err != nil {
 		return err
 	}
 	if c.handoff == nil {
