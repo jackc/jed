@@ -131,9 +131,7 @@ module JedNative
   class Statement
     attr_reader :ast
     def initialize(sql)
-      statements = Parser.new(sql, places: :own).parse
-      raise Error.new('42601', 'expected one SQL statement') unless statements.length == 1
-      @ast = statements.first
+      @ast = Parser.new(sql, places: :own).parse_statement
     end
 
     # The same statement held to a plan request (plan-replay.md).

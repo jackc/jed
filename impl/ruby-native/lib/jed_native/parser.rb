@@ -19,7 +19,7 @@ module JedNative
   class Parser
     MAX_EXPR_DEPTH = 256
     LABEL_STOPS = %w[array as char character create day except fetch filter for from grant group having hour intersect into isnull limit minute month notnull offset on order over overlaps precision returning second to union varying where window with within without year].to_h { |word| [word, true] }.freeze
-    RELATION_STOPS = (LABEL_STOPS.keys + %w[join inner left right full outer cross natural using set values do]).to_h { |word| [word, true] }.freeze
+    RELATION_STOPS = %w[as cross except fetch full group having inner intersect join left limit natural offset on order outer returning right union using where window].to_h { |word| [word, true] }.freeze
     PRECEDENCE = {
       'or' => 10, 'and' => 20,
       '=' => 30, '<>' => 30, '<' => 30, '>' => 30, '<=' => 30, '>=' => 30,
@@ -75,18 +75,41 @@ module JedNative
 
     def tokens = @tokens[0...-1]
 
+    # The statements of a script, which ';' separates.
     def parse
       statements = []
-      until current.kind == :eof
-        next if accept(';')
-        statements << normalize_select_into(statement)
-        syntax('unexpected trailing token') unless current.kind == :eof || accept(';')
+      placing do
+        until current.kind == :eof
+          next if accept(';')
+          statements << normalize_select_into(statement)
+          syntax('unexpected trailing token') unless current.kind == :eof || accept(';')
+        end
       end
       statements
+    end
+
+    # A single statement has no terminator (grammar.ebnf).
+    def parse_statement
+      placing do
+        parsed = normalize_select_into(statement)
+        syntax('unexpected trailing token') unless current.kind == :eof
+        parsed
+      end
+    end
+
+    def placing
+      yield
     rescue Error => error
       # The parser never goes back, so the current token is the furthest one it has read.
       error.position ||= @places[@index] if @places && !error.placed && !error.sqlstate.start_with?('54')
       raise
+    end
+
+    # A collation is named by a quoted identifier alone (grammar.ebnf).
+    def collation_name
+      name = advance
+      reject('42601', 'expected a quoted collation name after COLLATE') unless name.kind == :identifier
+      name.value
     end
 
     # Useful for stored expressions whose grammar is independent of a statement.
@@ -609,7 +632,7 @@ module JedNative
     end
 
     def alias_available?(stops)
-      current.kind == :identifier || (current.kind == :word && !stops[current.value])
+      current.kind == :identifier || (current.kind == :word && !stops[current.value] && @index != @ending_clause)
     end
 
     def from_clause
@@ -1013,7 +1036,7 @@ module JedNative
           type, modifier = cast_type
           value = placed({ kind: :cast, expr: value, type: type, type_mod: modifier }, at, type: at + 1)
         elsif accept('collate')
-          value = placed({ kind: :collate, expr: value, name: identifier }, at)
+          value = placed({ kind: :collate, expr: value, name: collation_name }, at)
         elsif accept('[')
           specs = []
           loop do
@@ -1091,9 +1114,9 @@ module JedNative
       name = advance.value
       unless quoted
         case name
-        when 'null' then return literal(nil, 'null') unless at?('(')
-        when 'true' then return literal(true, 'boolean') unless at?('(')
-        when 'false' then return literal(false, 'boolean') unless at?('(')
+        when 'null' then return literal(nil, 'null')
+        when 'true' then return literal(true, 'boolean')
+        when 'false' then return literal(false, 'boolean')
         when 'default' then return { kind: :default } unless at?('(')
         when 'current_timestamp', 'localtimestamp', 'localtime'
           call = { kind: :call, name: name == 'current_timestamp' ? 'now' : name, args: [] }
@@ -1127,14 +1150,13 @@ module JedNative
             return { kind: :array_query, query: body }
           end
         when 'cast'
-          if accept('(')
-            expr = expression
-            expect('as')
-            type_start = @index
-            type, modifier = cast_type
-            expect(')')
-            return placed({ kind: :cast, expr: expr, type: type, type_mod: modifier }, start, type: type_start, keyword: true)
-          end
+          expect('(')
+          expr = expression
+          expect('as')
+          type_start = @index
+          type, modifier = cast_type
+          expect(')')
+          return placed({ kind: :cast, expr: expr, type: type, type_mod: modifier }, start, type: type_start, keyword: true)
         when 'extract'
           if accept('(')
             field = current.kind == :string ? advance.value : identifier
@@ -1618,9 +1640,9 @@ module JedNative
         options = accept('with') ? option_list : {}
         expect('as')
         start = @index
-        body = at?('with') ? with_statement : query
+        body = definition_query(%w[check option], [%w[local], %w[cascaded]])
         definition = DefinitionText.render(@tokens[start...@index])
-      definition_places = @places[start..@index] if @places
+        definition_places = @places[start..@index] if @places
         check = nil
         if accept('with')
           check = accept('local') ? :local : (accept('cascaded'); :cascaded)
@@ -1645,7 +1667,7 @@ module JedNative
       syntax('storage parameters are not supported') if at?('with') || at?('using') || at?('tablespace')
       expect('as')
       start = @index
-      body = at?('with') ? with_statement : query
+      body = definition_query(%w[data], [%w[no]])
       definition = DefinitionText.render(@tokens[start...@index])
       definition_places = @places[start..@index] if @places
       with_data = true
@@ -1655,6 +1677,19 @@ module JedNative
       end
       { kind: :create_matview, name: name, database: database, columns: columns, query: body, definition: SourcePosition.mark(definition, nil, tokens: definition_places),
         if_not_exists: skip, with_no_data: !with_data }
+    end
+
+    # The query of a statement that may end with a clause WITH [option] words. That WITH is no alias
+    # of the query's last relation.
+    def definition_query(words, options)
+      finish = (@index...@tokens.length).find { |index| @tokens[index].kind == :eof || @tokens[index].kind == :symbol && @tokens[index].value == ';' }
+      @ending_clause = [[], *options].map { |option| ['with', *option, *words] }.filter_map do |clause|
+        start = finish - clause.length
+        start if start > @index && clause.each_with_index.all? { |word, offset| @tokens[start + offset].kind == :word && @tokens[start + offset].value == word }
+      end.first
+      at?('with') ? with_statement : query
+    ensure
+      @ending_clause = nil
     end
 
     # REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]
@@ -1696,7 +1731,7 @@ module JedNative
       end
       result[:on_commit] = on_commit if at?('on')
       if accept('as')
-        result[:query] = at?('with') ? with_statement : query
+        result[:query] = definition_query(%w[data], [%w[no]])
         result[:with_data] = true
         if accept('with')
           result[:with_data] = !accept('no')
@@ -1804,7 +1839,7 @@ module JedNative
         elsif at?('references')
           column[:references] = references.merge(name: constraint_name)
         elsif accept('collate')
-          column[:collation] = identifier
+          column[:collation] = collation_name
         elsif at?('generated') && generation_clause?
           generation_definition(column)
         elsif accept('generated')
@@ -2234,7 +2269,7 @@ module JedNative
           expect('(')
           conflict[:elements] = separated do
             expr = index_expression
-            expr = { kind: :collate, expr: expr, name: identifier } if accept('collate')
+            expr = { kind: :collate, expr: expr, name: collation_name } if accept('collate')
             expr = expr.merge(opclass: identifier) if identifier_token? && !%w[asc desc nulls].include?(current.value)
             expr = expr.merge(direction: advance.value) if at?('asc') || at?('desc')
             if accept('nulls')

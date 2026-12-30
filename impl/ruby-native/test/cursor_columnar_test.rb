@@ -62,7 +62,7 @@ module NativeCursorColumnarTests
 
   def text_metadata(database)
     setup = database.session
-    setup.execute('CREATE TABLE labels (id i32 PRIMARY KEY, c text COLLATE "C", u text COLLATE unicode, a text[] COLLATE unicode)')
+    setup.execute('CREATE TABLE labels (id i32 PRIMARY KEY, c text COLLATE "C", u text COLLATE "unicode", a text[] COLLATE "unicode")')
     setup.execute("INSERT INTO labels VALUES (1, 'z', 'ä', ARRAY['z', NULL]), (2, NULL, NULL, NULL)")
     setup.close
     sql = 'SELECT u, c, a, u FROM labels'

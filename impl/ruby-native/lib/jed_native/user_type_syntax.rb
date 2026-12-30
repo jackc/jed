@@ -86,7 +86,7 @@ module JedNative
         if at?('collate')
           syntax('multiple COLLATE clauses') if result[:collation]
           advance
-          result[:collation] = identifier
+          result[:collation] = collation_name
           next
         end
         if at?('default')

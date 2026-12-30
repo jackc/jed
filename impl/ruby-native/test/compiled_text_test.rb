@@ -156,7 +156,7 @@ module NativeCompiledTextTests
       assert(result.collation_label.name == 'C' && result.collation_label.frozen?, 'text kernel retained mutable resolution label')
       assert(kernel.pool.none? { |item| item.equal?(label) }, 'text pool retained external label')
     end
-    ["SELECT 'a' COLLATE \"C\"", "SELECT 'a' COLLATE unicode", "SELECT upper('a')", "SELECT 'a' || 'b'",
+    ["SELECT 'a' COLLATE \"C\"", "SELECT 'a' COLLATE \"unicode\"", "SELECT upper('a')", "SELECT 'a' || 'b'",
      "SELECT CASE WHEN TRUE THEN 'a' ELSE 'b' END", "SELECT coalesce(NULL::text, 'a')", "SELECT 'a' LIKE '%a_b%'"].each do |sql|
       node, registry = resolve(sql, environment: unicode_environment)
       assert(JedNative::CompiledExpression.build(node, types: registry).nil?, "unsupported text shape compiled: #{sql}")
@@ -404,7 +404,7 @@ module NativeCompiledTextTests
       assert(before.rows == [[true]], 'unpulled text cursor adopted a later default collation')
       database.engine.default_collation = 'C'
       assert(current.query_prepared(prepared, 'z').rows == [[true]], 'returning to C retained loaded collation ordering')
-      ["SELECT 'a' COLLATE \"C\" < 'b' COLLATE unicode", "SELECT a < b FROM (SELECT 'a' COLLATE \"C\" AS a, 'b' COLLATE unicode AS b) t"].each do |conflict|
+      ["SELECT 'a' COLLATE \"C\" < 'b' COLLATE \"unicode\"", "SELECT a < b FROM (SELECT 'a' COLLATE \"C\" AS a, 'b' COLLATE \"unicode\" AS b) t"].each do |conflict|
         compare(database, conflict)
       end
       current.close

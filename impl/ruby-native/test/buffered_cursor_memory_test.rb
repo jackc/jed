@@ -51,10 +51,10 @@ module NativeBufferedCursorMemoryTests
     JedNative.memory(environment: environment) do |database|
       decorated_owner_identity(database.engine)
       session = database.session
-      session.execute('CREATE TABLE labeled_t(id i32 PRIMARY KEY, v text COLLATE unicode, pad text)')
+      session.execute('CREATE TABLE labeled_t(id i32 PRIMARY KEY, v text COLLATE "unicode", pad text)')
       session.execute("INSERT INTO labeled_t VALUES (1, 'a', 'xxxxxxxxxx'), (2, 'bb', 'yyyyyyyyyy'), (3, NULL, 'zzzzzzzzzz')")
       cases = [
-        ["VALUES ('ä' COLLATE unicode), ('z' COLLATE unicode)", 131, [['ä'], ['z']], [131, 131], 0],
+        ["VALUES ('ä' COLLATE \"unicode\"), ('z' COLLATE \"unicode\")", 131, [['ä'], ['z']], [131, 131], 0],
         ['WITH c AS MATERIALIZED (SELECT id, v FROM labeled_t) SELECT * FROM c', 873, [[1, 'a'], [2, 'bb'], [3, nil]], [194, 96, 0], 1]
       ]
       cases.each do |sql, allowance, expected, remaining, text_index|
