@@ -69,8 +69,8 @@ module JedNative
         validate_explicit_cast(value, type)
         raise Error.new('42846', "cannot cast type #{value.type} to #{type}") if Types::RANGES.key?(value.type)
         value = Expression.new(kind: :cast, type: type, args: [value])
-      elsif value.type == 'boolean' && !['boolean', 'i32'].include?(type)
-        value = json_converted(value)
+      elsif value.type == 'boolean' && type != 'boolean'
+        value = type == 'i32' ? Expression.new(kind: :cast, type: type, args: [value]) : json_converted(value)
       end
       behavior.merge(expression: value)
     end
@@ -102,8 +102,8 @@ module JedNative
       (passing || []).map do |binding|
         expr = compile(binding[:expr], columns)
         json_format_validate(expr.type, binding[:format_json])
-        if !binding[:format_json] && %w[date timestamp timestamptz].include?(expr.type)
-          raise Error.new('0A000', 'JSON path datetime items are not supported')
+        if !binding[:format_json] && %w[date time timestamp timestamptz].include?(expr.type)
+          raise Error.new('0A000', 'a date/time PASSING value is not supported yet')
         end
         if expr.type == 'json' || binding[:format_json] && expr.type == 'text'
           expr = Expression.new(kind: :cast, type: 'jsonb', args: [expr])

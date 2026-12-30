@@ -51,6 +51,8 @@ module JedNative
       @engine.with_planner(self) { super }
     end
 
+    def join_group_columns(query) = plan(query).group_columns
+
     # The plan of a subquery in an expression over `columns`.
     def plan_subquery(query, columns)
       @subqueries[[query.object_id, @planning_shape, @expansion_off]] ||=

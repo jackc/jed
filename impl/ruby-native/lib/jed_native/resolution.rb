@@ -51,9 +51,7 @@ module JedNative
         return arg if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
         if arg.kind == :literal && arg.value.nil? && !arg.type.to_s.end_with?('[]') &&
            (expression.type.end_with?('[]') || NULL_CAST_TYPES.include?(expression.type) && %w[unknown null].include?(arg.type) || Types::RANGES.key?(expression.type) || @types.key?(expression.type))
-          typed = Expression.new(kind: :literal, type: expression.type, value: nil)
-          return typed unless temporal_precision_cast?(expression)
-          expression.args = [arg = typed]
+          return Expression.new(kind: :literal, type: expression.type, value: nil)
         end
         if expression.type == 'jsonpath' && arg.kind == :cast && arg.args.first.kind == :literal && arg.args.first.value.nil?
           expression.args = [arg.args.first]

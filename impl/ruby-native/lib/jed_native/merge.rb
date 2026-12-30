@@ -334,6 +334,15 @@ module JedNative
       query_input_columns(query, @ctes.transform_values(&:columns), [], ParameterBindings.new(self, query))
     end
 
+    # A joined source has a parenthesized join's columns: its star, then the
+    # merged keys the star hides. nil without a merged key.
+    def merge_joined_source_columns(statement)
+      source = statement[:source]
+      return nil unless (source[:joins] || []).any? { |join| join[:using] || join[:natural] }
+
+      QueryPlanner.new(self, @params).join_group_columns(merge_source_query(statement).merge(native_join_group: true))
+    end
+
     def merge_source_label(statement)
       source = statement[:source]
       return nil unless (source[:joins] || []).empty? && source[:from].length == 1
@@ -427,7 +436,7 @@ module JedNative
       label = statement[:alias] || statement[:table]
       source_label = merge_source_label(statement)
       raise Error.new('42712', "name \"#{local_domain_name(label)}\" specified more than once") if !statement[:origin] && source_label == label
-      raw_source = merge_source_columns(statement)
+      raw_source = merge_joined_source_columns(statement) || merge_source_columns(statement)
       if raw_source.any? { |column| column[:table] == label }
         raise Error.new('42712', "table name #{local_domain_name(label)} specified more than once") if statement[:origin]
         raise Error.new('42P09', 'ambiguous target alias')

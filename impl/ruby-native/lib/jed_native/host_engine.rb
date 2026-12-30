@@ -1821,6 +1821,7 @@ module JedNative
 
     # A host type's name belongs to the environment (host-types.md §2.2).
     def dispatch(statement)
+      require_index_opclasses(statement) if statement.is_a?(Hash) && statement[:kind] == :create_index
       if statement.is_a?(Hash) && !host_registry.types.empty?
         name = statement[:name]
         case statement[:kind]
@@ -1874,13 +1875,17 @@ module JedNative
       end
     end
 
-    def host_refuse_incomparable_index(statement)
+    # An index key names only operator classes a host registered for its type.
+    def require_index_opclasses(statement)
       stored = @tables[statement[:table]] || @tables[statement[:table].to_s.sub(/\Amain\./, '')]
+      return unless stored.is_a?(Hash) && stored[:columns]
       Array(statement[:elements]).each do |element|
         next unless (name = element[:opclass])
-        method = statement[:method].to_s
-        column = stored.is_a?(Hash) && element[:expr][:kind] == :column && stored[:columns]&.find { |candidate| candidate[:name] == element[:expr][:name] }
-        if stored && method == 'gist'
+        method = (statement[:method] || 'btree').to_s
+        raise Error.new('42704', "access method does not exist: #{method}") unless %w[btree gin gist].include?(method)
+        column = element[:expr][:kind] == :column && stored[:columns].find { |candidate| candidate[:name] == element[:expr][:name] }
+        raise Error.new('42703', "column does not exist: #{element[:expr][:name]}") if element[:expr][:kind] == :column && !column
+        if method == 'gist'
           type = column ? column[:type] : compile(element[:expr], table_columns(stored)).type
           opclass = host_registry.gist_class(type, name)
         elsif column && method == 'gin'
@@ -1889,6 +1894,10 @@ module JedNative
         next if opclass && opclass.name == name
         raise Error.new('42704', "operator class \"#{name}\" does not exist for access method \"#{method}\"")
       end
+    end
+
+    def host_refuse_incomparable_index(statement)
+      stored = @tables[statement[:table]] || @tables[statement[:table].to_s.sub(/\Amain\./, '')]
       return unless stored.is_a?(Hash) && stored[:columns]
       Array(statement[:columns]).each do |name|
         column = stored[:columns].find { |candidate| candidate[:name] == name }

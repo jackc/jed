@@ -648,14 +648,12 @@ module JedNative
         expect('join')
         relation = table_reference
         join = { kind: kind, relation: relation, natural: natural }
-        if accept('on')
-          syntax('CROSS and NATURAL joins do not accept ON') if kind == :cross || natural
-          join[:on] = expression
-        elsif accept('using')
-          syntax('CROSS and NATURAL joins do not accept USING') if kind == :cross || natural
-          join[:using] = name_list
-        elsif kind != :cross && !natural
-          syntax('JOIN requires ON or USING')
+        # An ON after a CROSS or NATURAL join is the enclosing join's or MERGE's.
+        unless kind == :cross || natural
+          if accept('on') then join[:on] = expression
+          elsif accept('using') then join[:using] = name_list
+          else syntax('JOIN requires ON or USING')
+          end
         end
         joins << join
       end
