@@ -18,6 +18,8 @@ require 'rbconfig'
 require 'tmpdir'
 
 ROOT = File.expand_path('..', __dir__)
+# What each shard writes beside its report, for comparison with the supported cores.
+SIDE_FILES = %w[JED_CONFORMANCE_TRANSCRIPT JED_CONFORMANCE_QUERY_MEMORY_PEAKS].freeze
 jobs = Integer(ENV.fetch('JED_JOBS', [Etc.nprocessors, 8].min.to_s))
 abort 'JED_JOBS must be positive' unless jobs.positive?
 kind = ARGV.shift
@@ -54,9 +56,7 @@ Dir.mktmpdir('jed-ruby-parallel') do |directory|
     shards = [jobs * 8, count].min
     results = run_queue(shards, jobs) do |index|
       environment = { 'JED_NATIVE_SHARD' => "#{index}/#{shards}", 'JED_NATIVE_REPORT' => File.join(directory, "#{index}.json") }
-      if (transcript = ENV['JED_CONFORMANCE_TRANSCRIPT'])
-        environment['JED_CONFORMANCE_TRANSCRIPT'] = "#{transcript}.#{index}"
-      end
+      SIDE_FILES.each { |name| environment[name] = "#{ENV[name]}.#{index}" if ENV[name] }
       Process.spawn(environment, RbConfig.ruby, File.join(ROOT, 'bin/conformance.rb'), filter,
                     %i[out err] => File.join(directory, "#{index}.log"))
     end
@@ -76,11 +76,11 @@ Dir.mktmpdir('jed-ruby-parallel') do |directory|
                       end
       end
     end
-    if (transcript = ENV['JED_CONFORMANCE_TRANSCRIPT'])
-      parts = Array.new(shards) { |index| "#{transcript}.#{index}" }
+    ENV.values_at(*SIDE_FILES).compact.each do |target|
+      parts = Array.new(shards) { |index| "#{target}.#{index}" }
       lines = parts.flat_map { |path| File.exist?(path) ? File.readlines(path) : [] }
       # A file's lines stay in order; files return to the unsharded runner's path order.
-      File.write(transcript, lines.group_by { |line| line[/\A[^\t]*/] }.sort_by(&:first).flat_map(&:last).join)
+      File.write(target, lines.group_by { |line| line[/\A[^\t]*/] }.sort_by(&:first).flat_map(&:last).join)
       FileUtils.rm_f(parts)
     end
     merged['shards'] = shards

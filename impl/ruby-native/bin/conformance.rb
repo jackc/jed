@@ -104,6 +104,33 @@ JedNative::CompiledOrdering::Program.prepend(NativeCorpusCompilation::OrderingCo
 JedNative::CompiledAggregate::Program.prepend(NativeCorpusCompilation::AggregateCompiler) if defined?(JedNative::CompiledAggregate::Program)
 JedNative::CompiledRelation::Program.prepend(NativeCorpusCompilation::RelationCompiler) if defined?(JedNative::CompiledRelation::Program)
 
+# The highest balance any account reached while a record ran, and the releases
+# that exceeded what was reserved (memory.md §5).
+module NativeCorpusMemory
+  class << self
+    attr_accessor :peak, :underflows
+  end
+  self.peak = self.underflows = 0
+
+  module Account
+    def reserve(bytes)
+      reserved = super
+      NativeCorpusMemory.peak = used if used > NativeCorpusMemory.peak
+      reserved
+    end
+
+    def release(bytes)
+      NativeCorpusMemory.underflows += 1 if bytes > used - @pending
+      super
+    end
+
+    def pending=(bytes)
+      super
+      NativeCorpusMemory.peak = used if used > NativeCorpusMemory.peak
+    end
+  end
+end
+
 # The environment keeps these source identities for its entire lifetime. Only
 # the harness changes their controlled state between corpus records.
 class NativeCorpusClock
@@ -134,6 +161,12 @@ class NativeCorpus
   # follow the variant's page capacity, so they go to a transcript (JED_CONFORMANCE_TRANSCRIPT) that
   # must agree with the supported cores' instead.
   ENCRYPTED = ENV['JED_CONFORMANCE_ENCRYPTED'] == '1' || ENV['JED_NATIVE_ENCRYPTED'] == '1'
+  # The corpus's accounting mode (spec/design/memory.md §9): a budget for every record without its own.
+  # With a target file each record's peak, committed storage and stopped cost go there, to compare with
+  # the supported cores' files. Their rows belong to the runner, so compare the query API.
+  QUERY_MEMORY = Integer(ENV.fetch('JED_CONFORMANCE_QUERY_MEMORY', '0'))
+  PEAKS = ENV['JED_CONFORMANCE_QUERY_MEMORY_PEAKS']
+  JedNative::QueryMemoryAccount.prepend(NativeCorpusMemory::Account) if QUERY_MEMORY.positive?
   CREDENTIAL = ENCRYPTED ? JedNative::Credential.key("\x4A".b * 32) : nil
 
   def initialize(filter: '', mode: 'memory', output: nil)
@@ -160,6 +193,7 @@ class NativeCorpus
     @summary[:materialized_memory_records] = 0
     @summary[:encrypted] = true if @encrypted
     @summary[:transcript] = [] if @encrypted
+    @summary[:peaks] = [] if PEAKS
   end
 
   def credential_options = @encrypted ? { credential: CREDENTIAL } : {}
@@ -241,7 +275,8 @@ class NativeCorpus
     if @encrypted && (target = ENV['JED_CONFORMANCE_TRANSCRIPT'])
       File.write(target, @summary[:transcript].map { |line| "#{line}\n" }.join)
     end
-    puts JSON.generate(@summary.reject { |key, _| %i[failures transcript].include?(key) })
+    File.write(PEAKS, @summary[:peaks].map { |line| "#{line}\n" }.join) if PEAKS
+    puts JSON.generate(@summary.reject { |key, _| %i[failures transcript peaks].include?(key) })
     @summary[:failed].zero? && @summary[:unsupported_files].zero?
   end
 
@@ -352,7 +387,7 @@ class NativeCorpus
         db.max_sql_length = pending.fetch('max_sql_length', '1048576').to_i
         db.engine.lifetime_max_cost = pending['lifetime_max_cost'].to_i if pending['lifetime_max_cost']
         db.engine.max_scalar_bytes = pending.fetch('max_scalar_bytes', '67108864').to_i
-        db.max_query_memory_bytes = pending.fetch('max_query_memory_bytes', '0').to_i
+        db.max_query_memory_bytes = pending.fetch('max_query_memory_bytes', QUERY_MEMORY).to_i
         db.max_temp_storage_bytes = pending.fetch('max_temp_storage_bytes', '0').to_i
         db.work_mem = pending.fetch('work_mem', ENV.fetch('JED_NATIVE_WORK_MEM', JedNative::WorkMemory::DEFAULT_WORK_MEM.to_s)).to_i
         db.engine.allow_host_kernels = pending.fetch('allow_host_kernels', 'on') == 'on'
@@ -371,6 +406,9 @@ class NativeCorpus
         error = nil
         result = nil
         spent = db.engine.lifetime_cost
+        stopped = -1
+        NativeCorpusMemory.peak = 0
+        underflows = NativeCorpusMemory.underflows
         api = @query_api
         @summary[api == 'query' ? :query_api_records : :execute_api_records] += 1
         result = begin
@@ -383,6 +421,7 @@ class NativeCorpus
         if line.start_with?('statement error')
           want = line.split[2]
           raise "expected #{want}, got #{error ? error.sqlstate : 'success'}" unless error && error.sqlstate == want
+          stopped = db.engine.lifetime_cost - spent if %w[54P01 54P02].include?(want)
         else
           raise error if error
           # Each statement adds exactly its own cost to the session (session.md §5.4).
@@ -420,6 +459,8 @@ class NativeCorpus
             raise "cost expected #{pending['cost']}, got #{result.cost}"
           end
         end
+        @summary[:peaks] << [relative(path).delete_prefix('spec/conformance/suites/'), @summary[:records], NativeCorpusMemory.peak, db.storage_bytes('main'), stopped].join("\t") if PEAKS
+        raise 'query-memory accounting released more than it reserved' if NativeCorpusMemory.underflows != underflows
         @summary[:passed] += 1
       rescue StandardError => error
         fail_record(path, start, "#{error.class}: #{error.message}", sql.join("\n"))
@@ -471,8 +512,8 @@ class NativeCorpus
       name = key.to_sym
       if name == :failures
         count.each { |record| append_failure(record.transform_keys(&:to_sym)) }
-      elsif name == :transcript
-        @summary[:transcript].concat(count)
+      elsif %i[transcript peaks].include?(name)
+        @summary[name].concat(count)
       elsif @summary[name].is_a?(Numeric)
         @summary[name] += count
       end
@@ -481,7 +522,7 @@ class NativeCorpus
   def write_report
     return unless @output
     temporary = "#{@output}.tmp.#{Process.pid}"
-    File.write(temporary, JSON.pretty_generate(@summary.reject { |key, _| key == :transcript }) + "\n")
+    File.write(temporary, JSON.pretty_generate(@summary.reject { |key, _| %i[transcript peaks].include?(key) }) + "\n")
     File.rename(temporary, @output)
   end
   def source_digest
