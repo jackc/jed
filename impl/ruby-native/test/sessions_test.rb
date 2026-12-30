@@ -12,7 +12,29 @@ module NativeSessionTests
   rescue JedNative::Error => caught
     assert(caught.sqlstate == code, "expected #{code}, got #{caught.sqlstate}")
   end
+  # A read-write block holds the writer slot from its BEGIN, and a query that advances a sequence
+  # through a view is a write (transactions.md §4.3, views.md §4.1).
+  def writes_take_the_writer_slot
+    JedNative.memory do |core|
+      one, two = core.session(lock_timeout_ms: 5), core.session(lock_timeout_ms: 5)
+      one.execute('CREATE SEQUENCE s')
+      one.execute("CREATE VIEW v AS SELECT nextval('s') AS n")
+      one.execute('CREATE VIEW w AS SELECT * FROM v')
+      values = [one, two, one].map { |session| session.query('SELECT * FROM w').to_a.flatten }
+      assert(values == [[1], [2], [3]], "a sequence read through a view was not committed: #{values}")
+      two.execute('BEGIN')
+      error('55P03') { one.query('SELECT * FROM w').to_a }
+      error('55P03') { one.execute('EXPLAIN ANALYZE SELECT * FROM w') }
+      error('55P03') { one.execute('BEGIN') }
+      assert(one.query('SELECT 1').to_a == [[1]], 'a read waited for the writer')
+      two.execute('ROLLBACK')
+      assert(one.execute('SELECT * FROM w').rows == [[4]], 'the slot was not released')
+      assert(!core.writer_held?, 'an autocommit write kept the slot')
+    end
+  end
+
   def run
+    writes_take_the_writer_slot
     JedNative.memory do |core|
       s = core.session
       core.execute('create table t(id i32 primary key)')

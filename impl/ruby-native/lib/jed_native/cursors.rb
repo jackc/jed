@@ -36,11 +36,16 @@ module JedNative
       @native_root_read = previous
     end
 
-    # Whether a query changes nothing. The body of a view it reads may still
-    # advance a sequence (views.md §4.1).
     def read_statement?(statement)
-      return false if !statement.is_a?(Hash) || !CURSOR_KINDS.include?(statement[:kind]) || Session.statement_writes?(statement)
-      return true if @views.empty?
+      statement.is_a?(Hash) && CURSOR_KINDS.include?(statement[:kind]) &&
+        !Session.statement_writes?(statement) && !writes_through_view?(statement)
+    end
+
+    # The body of a view a query reads may advance a sequence (views.md §4.1).
+    def writes_through_view?(statement)
+      return false if @views.empty?
+      statement = statement[:statement] if statement[:kind] == :explain && statement[:analyze]
+      return false unless CURSOR_KINDS.include?(statement[:kind])
       pending, seen = [statement], {}
       while (query = pending.pop)
         view_references(query).each do |source|
@@ -347,6 +352,7 @@ module JedNative
       @database.shared_open!
       transient_pin = !@engine.transaction_open? && !@pinned
       @database.shared_capture(self, pin: true, read: true) if transient_pin
+      return execute_prepared(statement, *params) if @engine.writes_through_view?(ast)
       params = params.map { |value| HostValues.copy(value) }
       captured = @engine.cursor_plan(ast, params) if @engine.capture_plan || ast[:plan_request]
       rows = ScalarRows.build(self, statement, params) || PointRows.build(self, statement, params) unless ast[:plan_request]

@@ -444,18 +444,17 @@ module JedNative
         raise StatementTags.read_only_error(ast)
       end
       if !was_open && !@pinned
-        if writing || kind == :begin && ast[:mode] == :read_write
+        # A read-write block holds the gate from its BEGIN (transactions.md §4.3).
+        if writing || kind == :begin && ast[:mode] != :read_only
           @database.shared_acquire(self)
           @gate = true
         end
         @database.shared_capture(self, pin: !@gate)
-      elsif writing && !@gate
-        @database.shared_acquire(self)
-        @gate = true
-        if @captured_generation != @database.instance_variable_get(:@publication_generation)
-          # A pinned block may not overwrite a root published since it began.
-          @engine.instance_variable_set(:@failed, true)
-          raise Error.new('40001', 'transaction snapshot is no longer current')
+        # The views to look in are known only once the snapshot is captured.
+        if !@gate && @engine.writes_through_view?(ast)
+          @database.shared_acquire(self)
+          @gate = true
+          @database.shared_capture(self)
         end
       end
       @engine.instance_variable_set(:@read_only, true) if @session_read_only
