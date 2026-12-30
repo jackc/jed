@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
 module JedNative
-  # All generations on a byte device share one decoded-leaf budget. Entries
-  # contain only raw PAX regions and keys; typed/decompressed values belong to
-  # the caller's row or operator, never this cache.
+  # All generations on a byte device share one decoded-leaf budget. An entry
+  # holds raw PAX regions and keys, and the typed columns decoded from them
+  # (column_batch.rb), whose bytes have a limit of their own: past it the columns
+  # decoded first go, before any leaf does. A decompressed or external value
+  # belongs to the caller's row or operator, never to this cache.
   class DecodedLeafCache
     PAGE_BITS = 32
 
@@ -12,10 +14,31 @@ module JedNative
     # leaf retains that exact object, so its identity is not reused meanwhile.
     def self.key(page, columns) = columns.object_id << PAGE_BITS | page
 
-    def initialize(limit)
+    PAGE_BYTES = 8192
+
+    # `column_bytes` is what the typed columns may hold.
+    def initialize(limit, column_bytes: limit * PAGE_BYTES)
       @limit, @entries, @generation = [limit, 1].max, {}, 0
+      @column_bytes, @held_bytes, @held = column_bytes, 0, {}
       @mutex = Mutex.new
     end
+
+    # Accounts for typed columns added to `leaf`, the entry of `key`.
+    def hold(key, leaf, bytes)
+      @mutex.synchronize do
+        next unless @entries[key].equal?(leaf)
+        @held[key] = (@held[key] || 0) + bytes
+        @held_bytes += bytes
+        while @held_bytes > @column_bytes && @held.length > 1
+          oldest = @held.first[0]
+          oldest = @held.keys[1] if oldest == key
+          @entries[oldest].delete(:decoded)
+          forget(oldest)
+        end
+      end
+    end
+
+    def held_bytes = @mutex.synchronize { @held_bytes }
 
     def fetch(key)
       generation = nil
@@ -35,8 +58,8 @@ module JedNative
         # being decoded. Its old bytes remain valid for the pinned caller, but
         # must not be inserted into the new generation's shared cache.
         if generation == @generation
-          @entries.delete(key)
-          @entries.shift while @entries.length >= @limit
+          forget(key) if @entries.delete(key)
+          forget(@entries.shift[0]) while @entries.length >= @limit
           @entries[@latest = key] = value
         end
       end
@@ -49,15 +72,28 @@ module JedNative
         @latest = nil
         if indices
           selected = indices.to_set
-          # A GiST node has its own key, whose second part is the page.
-          @entries.delete_if { |key, _| selected.include?(key.is_a?(Array) ? key[1] : key & (1 << PAGE_BITS) - 1) }
+          @entries.delete_if do |key, _|
+            # A GiST node has its own key, whose second part is the page.
+            next false unless selected.include?(key.is_a?(Array) ? key[1] : key & (1 << PAGE_BITS) - 1)
+            forget(key)
+            true
+          end
         else
           @entries.clear
+          @held.clear
+          @held_bytes = 0
         end
       end
     end
 
     def size = @mutex.synchronize { @entries.length }
+
+    private
+
+    def forget(key)
+      bytes = @held.delete(key)
+      @held_bytes -= bytes if bytes
+    end
   end
 
   # Pending pages retain their written prefix. Zero padding is reconstructed at
@@ -196,7 +232,7 @@ module JedNative
       @bytesize = file.size
       @cache_pages = [1, cache_bytes / page_size].max
       @cache = {}
-      @decoded_leaf_cache = DecodedLeafCache.new(@cache_pages)
+      @decoded_leaf_cache = DecodedLeafCache.new(@cache_pages, column_bytes: @cache_pages * page_size)
     end
 
     def invalidate(pages = nil)
@@ -259,7 +295,7 @@ module JedNative
     def initialize(image, pages)
       @image, @pages = image, pages
       @page_size, @cache_pages = pages.page_size, image.cache_pages
-      @private_leaf_cache = DecodedLeafCache.new(@cache_pages)
+      @private_leaf_cache = DecodedLeafCache.new(@cache_pages, column_bytes: @cache_pages * @page_size)
     end
     def bytesize = @pages ? @pages.bytesize : @image.bytesize
     def cached_pages = @image.cached_pages

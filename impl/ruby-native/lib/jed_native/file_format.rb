@@ -4143,6 +4143,7 @@ module JedNative
         raise "dictionary code out of range" if (codes.max || 0) >= d
 
         body, ends = joined_spans(codes.map { |code| entries[code] })
+        dictionary = { codes: codes.freeze, entries: entries }
       when REGION_PACKED
         body, ends = joined_spans(packed_spans(region, n, c))
       else
@@ -4163,7 +4164,8 @@ module JedNative
 
         low = finish
       end
-      { ends: ends, body: body }
+      region = { ends: ends, body: body }
+      dictionary ? region.merge(dictionary) : region
     end
 
     def joined_spans(spans)

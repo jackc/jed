@@ -13,6 +13,8 @@ module JedNative
     # Parallel arrays: `rows[i]` stands under `keys[i]`.
     class Run
       attr_reader :keys, :rows
+      # The typed columns of its rows (column_batch.rb).
+      attr_accessor :batch
 
       def initialize(keys, rows)
         @keys, @rows = keys.freeze, rows.freeze
@@ -72,6 +74,9 @@ module JedNative
         reverse ? rows.reverse_each(&block) : rows.each(&block)
       end
     end
+
+    # Yields each run that holds a part of [lower, upper) with the part's first slot and its end.
+    def each_run(lower = nil, upper = nil, &) = each_window(lower, upper, false, &)
 
     # The row stored under a key, or nil.
     def point(key)

@@ -1,0 +1,395 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Typed columns of a base table's rows, one batch at a time: a B+tree leaf of a paged table, or a slice
+  # of a resident one. Compiled window programs and the operators above them read columns; a row object
+  # is made only for a value no typed column holds (ruby-runtime-compilation.md "Column batches").
+  #
+  # The typed values of a column are immediate wherever Ruby allows: an integer, date, time or timestamp
+  # is its stored Integer, a decimal of a fixed scale its unscaled Integer, a Boolean true or false.
+  # NULL is nil. Every value is in storage-key order, and everything a batch answers is shared and frozen.
+  class BatchColumn
+    # `form` is one of :integer, :decimal, :boolean, :float and :text. `dense` says that no value is NULL
+    # or left in storage. `codes` and `entries`, if set, are the dictionary the values came from.
+    # `widest` is the most bytes a value of a text column has.
+    attr_reader :form, :scale, :dense, :codes, :entries, :widest, :bytes
+
+    def initialize(form, values, dense:, scale: nil, codes: nil, entries: nil, widest: 0)
+      @form, @values, @dense, @scale, @codes, @entries, @widest = form, values, dense, scale, codes, entries, widest
+      @bytes = 8 * (values || codes).length * (codes ? 2 : 1) + (form == :text ? (entries || values).sum { |value| value.is_a?(String) ? 40 + value.bytesize : 40 } : 0)
+    end
+
+    # A dictionary's values are spelled out when something asks for them.
+    def values = @values ||= @codes.map { |code| @entries[code] }.freeze
+
+    # How many values are present, and their sum, least and greatest, of an :integer or :decimal column.
+    def summary = @summary ||= BatchColumn.summarize(present)
+    def present = @dense ? values : values.compact
+    def self.summarize(present) = [present.length, present.sum, *present.minmax].freeze
+  end
+
+  # How the engine's values and the typed ones become each other.
+  module ColumnForms
+    INTEGER_TYPES = %w[i16 i32 i64 date time timestamp timestamptz].freeze
+
+    module_function
+
+    # The form of a stored column, or nil when only the engine's own values will do.
+    def of(column)
+      case type = column[:type]
+      when *INTEGER_TYPES then :integer
+      when 'boolean' then :boolean
+      when 'f32', 'f64' then :float
+      when 'text' then :text
+      when 'decimal' then :decimal if fixed_scale(column)
+      end
+    end
+
+    # The scale every value of a decimal column has, or nil.
+    def fixed_scale(column)
+      precision, scale = modifier(column)
+      scale if column[:type] == 'decimal' && precision&.between?(1, 38) && scale >= 0
+    end
+
+    # The most digits a value of a decimal column has.
+    def precision(column) = modifier(column)[0]
+
+    def modifier(column)
+      precision, scale = column[:precision], column[:scale]
+      if precision.nil? && (modifier = column[:type_mod])
+        precision, scale = modifier.is_a?(Array) ? modifier : modifier.values_at(:precision, :scale)
+      end
+      [precision, scale || 0]
+    end
+
+    # The typed value of one of the engine's, whose scale a decimal loses.
+    def raw(type, value)
+      case type
+      when 'decimal' then value&.coefficient
+      when 'date', 'time', 'timestamp', 'timestamptz' then Types.storage_value(type, value)
+      when 'text' then value.nil? || value.instance_of?(String) ? value : String.new(value)
+      else value
+      end
+    end
+
+    # The engine's value of a typed one.
+    def engine_value(type, value, scale = nil)
+      case type
+      when 'decimal' then value && Decimal.new(value, scale, check: false)
+      when 'date', 'time', 'timestamp', 'timestamptz' then Types.from_storage_value(type, value)
+      else value
+      end
+    end
+
+    # A column of the engine's values, or nil when one of them has no typed form.
+    def typed(column, values)
+      form, dense, scale = of(column), true, nil
+      case form
+      when nil then return
+      when :decimal
+        scale = fixed_scale(column)
+        values = values.map do |value|
+          next dense = nil if value.nil?
+          return nil unless value.is_a?(Decimal) && value.scale == scale
+          value.coefficient
+        end
+      when :text
+        return typed_text(values)
+      else
+        case column[:type]
+        when 'date', 'time', 'timestamp', 'timestamptz'
+          values = values.map { |value| value.nil? ? dense = nil : Types.storage_value(column[:type], value) }
+        when 'f32', 'f64'
+          return unless values.all? { |value| value.nil? || value.instance_of?(Float) }
+        end
+        dense &&= !values.include?(nil)
+      end
+      BatchColumn.new(form, values.freeze, dense: !!dense, scale: scale)
+    end
+
+    def typed_text(values)
+      widest, dense = 0, true
+      values = values.map do |value|
+        next dense = nil if value.nil?
+        if value.is_a?(StoredReference)
+          dense = false
+          widest = value.bytes if value.bytes > widest
+          next value
+        end
+        unless value.instance_of?(String)
+          # A label of a loaded collation is part of how the value compares.
+          return nil if CollationRules.label(value)&.table
+          value = String.new(value)
+        end
+        widest = value.bytesize if value.bytesize > widest
+        value
+      end
+      BatchColumn.new(:text, values.freeze, dense: !!dense, widest: widest)
+    end
+  end
+
+  # The typed columns of a parsed leaf, decoded in bulk. The leaf's directory was validated when it was
+  # parsed; what is checked here is what one value's decoding checks.
+  module LeafColumns
+    NULL_SLOTS = Array.new(256) { |bits| (0..7).select { |slot| bits.anybits?(0x80 >> slot) }.freeze }.freeze
+    BIAS32, BIAS64 = 1 << 31, 1 << 63
+
+    module_function
+
+    # Column `region` of a leaf of `count` rows, or nil when it has no typed form. `large` answers the
+    # reference that stands for a compressed or external value of a slot.
+    def decode(column, region, count, &large)
+      form = ColumnForms.of(column) or return
+      return decode_text(region, count, &large) if form == :text
+      values = decode_fixed(column[:type], form, region, count)
+      dense = nulls(region[:bitmap], count, values)
+      if column[:type] == 'time' && !values.all? { |value| value.nil? || value.between?(0, 86_400_000_000) }
+        raise Error.new('XX001', 'time value out of range')
+      end
+      BatchColumn.new(form, values.freeze, dense: dense, scale: (ColumnForms.fixed_scale(column) if form == :decimal))
+    end
+
+    def decode_fixed(type, form, region, count)
+      body, width = region[:body], region[:width]
+      raise Error.new('XX001', 'unexpected end of page data') if body.bytesize < count * width
+      if form == :float
+        return body.unpack("#{type == 'f32' ? 'g' : 'G'}#{count}")
+      elsif form == :boolean
+        return body.unpack("C#{count}").map! do |byte|
+          raise Error.new('XX001', 'invalid boolean value') if byte > 1
+          byte == 1
+        end
+      end
+      case width
+      when 2 then body.unpack("n#{count}").map! { |value| value - 32_768 }
+      when 4 then body.unpack("N#{count}").map! { |value| value - BIAS32 }
+      when 8 then halves(body.unpack("N#{2 * count}"), count)
+      else
+        # Two words of a 16-byte decimal.
+        high = body.unpack("Q>#{2 * count}")
+        Array.new(count) { |slot| ((high[2 * slot] - BIAS64) << 64) + high[2 * slot + 1] }
+      end
+    end
+
+    # A 64-bit value from its halves stays an immediate Integer all the way.
+    def halves(words, count)
+      values = Array.new(count)
+      slot = word = 0
+      while slot < count
+        values[slot] = ((words[word] - BIAS32) << 32) + words[word + 1]
+        slot += 1
+        word += 2
+      end
+      values
+    end
+
+    # Puts the NULLs of a bitmap into its values; answers whether there were none.
+    def nulls(bitmap, count, values)
+      return true if bitmap.count("\0") == bitmap.bytesize
+      bitmap.each_byte.with_index do |bits, index|
+        next if bits.zero?
+        NULL_SLOTS[bits].each { |slot| values[8 * index + slot] = nil if 8 * index + slot < count }
+      end
+      false
+    end
+
+    def decode_text(region, count, &large)
+      if (codes = region[:codes])
+        used = codes.uniq
+        entries = Array.new(region[:entries].length)
+        used.each { |code| entries[code] = text_value(region[:entries][code], code) { large.call(codes.index(code)) } }
+        present = used.map { |code| entries[code] }
+        return BatchColumn.new(:text, nil, dense: present.all?(String), codes: codes, entries: entries.freeze, widest: widest(present))
+      end
+      body, low = region[:body], 0
+      slot = -1
+      values = region[:ends].map do |high|
+        slot += 1
+        span = body.byteslice(low, high - low)
+        low = high
+        text_value(span, slot, &large)
+      end
+      BatchColumn.new(:text, values.freeze, dense: values.all?(String), widest: widest(values))
+    end
+
+    def text_value(span, slot)
+      return if span.empty?
+      return yield(slot) unless span.getbyte(0) == FileFormat::TAG_INLINE_BARE
+      value = span.byteslice(1, span.bytesize - 1).force_encoding(Encoding::UTF_8)
+      raise Error.new('XX001', 'stored text is not valid UTF-8') unless value.valid_encoding?
+      value.freeze
+    end
+
+    def widest(values)
+      values.reduce(0) do |most, value|
+        length = value.is_a?(String) ? value.bytesize : value ? value.bytes : 0
+        length > most ? length : most
+      end
+    end
+  end
+
+  # The rows of one leaf of a paged table.
+  class LeafBatch
+    attr_reader :leaf
+
+    def initialize(rows, leaf)
+      @rows, @leaf = rows, leaf
+    end
+
+    def length = @leaf.data[:count]
+
+    # The typed column `ordinal`, or nil.
+    def column(ordinal) = @leaf.column(ordinal)
+
+    # The row at `slot` as the evaluator reads it.
+    def row(slot) = @rows.row_at(@leaf, slot)
+
+    # The engine's values of a column at `slots`.
+    def values(ordinal, slots)
+      typed = @leaf.column(ordinal)
+      return slots.map { |slot| row(slot)[ordinal] } unless typed
+      values = typed.values.values_at(*slots)
+      case typed.form
+      when :text then typed.dense ? values : values.map { |value| value.is_a?(StoredReference) ? value.value : value }
+      when :integer, :decimal
+        type = @rows.columns[ordinal][:type]
+        %w[i16 i32 i64].include?(type) ? values : values.map { |value| ColumnForms.engine_value(type, value, typed.scale) }
+      else values
+      end
+    end
+  end
+
+  # Rows of a resident table: a run of its entry list, or a slice of a row Array. The typed columns stay
+  # with the run, which the versions of a table share until a write touches it. A run holds at most
+  # COLUMNS of them, so they take at most that many references for each row.
+  class RowBatch
+    COLUMNS = 16
+
+    # The batch of a run, whose columns `definitions` describes.
+    def self.of(run, definitions)
+      held = run.batch
+      return held if held&.describes?(definitions)
+      run.batch = new(definitions, run.rows)
+    end
+
+    def initialize(definitions, rows)
+      @definitions, @rows = definitions, rows
+      @columns = {}
+    end
+
+    def describes?(definitions) = @definitions.equal?(definitions)
+    def length = @rows.length
+
+    def column(ordinal)
+      return @columns[ordinal] if @columns.key?(ordinal)
+      typed = ColumnForms.typed(@definitions[ordinal], @rows.map { |row| row[ordinal] })
+      @columns = @columns.drop(1).to_h if @columns.length >= COLUMNS
+      @columns[ordinal] = typed
+    end
+
+    def row(slot) = @rows[slot]
+    def values(ordinal, slots) = slots.map { |slot| @rows[slot][ordinal] }
+  end
+
+  # A leaf's typed columns are held with the leaf in the page cache.
+  class PagedLeaf
+    # nil also for a column with a value that does not decode: reading that value reports it.
+    def column(ordinal)
+      leaf = data
+      decoded = leaf[:decoded] ||= {}
+      return decoded[ordinal] if decoded.key?(ordinal)
+      typed = begin
+        LeafColumns.decode(@columns[ordinal], leaf[:regions].fetch(ordinal), leaf[:count]) do |slot|
+          StoredReference.new(StoredSlot.new(self, slot), ordinal)
+        end
+      rescue Error
+        nil
+      end
+      decoded[ordinal] = typed
+      @pool.decoded_cache.hold(@cache_key, leaf, typed.bytes) if typed
+      typed
+    end
+  end
+
+  # The columns of a leaf not written yet, or of a one-leaf table, from its records.
+  module RecordColumns
+    def column(ordinal)
+      @typed ||= {}
+      return @typed[ordinal] if @typed.key?(ordinal)
+      definition = @columns[ordinal]
+      typed = if ColumnForms.of(definition)
+                values = Array.new(count) do |slot|
+                  stored = self[:recs][slot].row[ordinal]
+                  next StoredReference.new(StoredSlot.new(self, slot), ordinal) if definition[:type] == 'text' && stored.is_a?(StoredValue)
+                  Types.from_storage_value(definition[:type], value(slot, ordinal))
+                end
+                ColumnForms.typed(definition, values)
+              end
+      @typed[ordinal] = typed
+    end
+  end
+  RecordLeaf.include(RecordColumns)
+  ResidentLeaf.include(RecordColumns)
+
+  # The batches of a base table's rows within the ranges of a scan, in the order the scan reads them.
+  class ColumnSource
+    # nil when the rows have no columns to offer, or the scan is of single rows.
+    def self.open(stored, ranges)
+      rows = stored[:rows]
+      return unless rows.instance_of?(Array) && stored[:native_primary_entries].nil? || rows.is_a?(ResidentRows) || rows.is_a?(PagedRows)
+      return if ranges.any?(&:point?)
+      return if rows.instance_of?(Array) && ranges.any? { |range| range.low || range.high }
+      new(stored, ranges)
+    end
+
+    def initialize(stored, ranges)
+      @rows, @definitions, @ranges = stored[:rows], stored[:columns], ranges
+    end
+
+    # Yields [batch, first, last]: the slots of the batch from `first` up to `last` are in a range.
+    def each(&)
+      @ranges.each { |range| each_in(range, &) }
+    end
+
+    # How many rows each range has.
+    def lengths
+      @lengths ||= @ranges.map do |range|
+        next @rows.length if range.low.nil? && range.high.nil?
+        length = 0
+        each_in(range) { |_, first, last| length += last - first }
+        length
+      end
+    end
+
+    def each_range(&) = @ranges.zip(lengths).each(&)
+
+    # The rows after the first `skip` as the evaluator reads them.
+    def rows(skip)
+      Enumerator.new do |output|
+        each do |batch, first, last|
+          skipped = [skip, last - first].min
+          skip -= skipped
+          (first + skipped...last).each { |slot| output << batch.row(slot) }
+        end
+      end
+    end
+
+    private
+
+    def each_in(range)
+      case @rows
+      when PagedRows then @rows.each_leaf_range(lower: range.lower, upper: range.upper) { |leaf, first, last| yield LeafBatch.new(@rows, leaf), first, last }
+      when ResidentRows then @rows.entries.each_run(range.lower, range.upper) { |run, first, last| yield RowBatch.of(run, @definitions), first, last }
+      else
+        @slices ||= @rows.each_slice(EntryList::RUN_ENTRIES).map { |rows| RowBatch.new(@definitions, rows) }
+        @slices.each { |batch| yield batch, 0, batch.length }
+      end
+    end
+  end
+
+  # The slot of a leaf that a typed column's reference reads.
+  StoredSlot = Struct.new(:leaf, :slot) do
+    def [](ordinal) = leaf.value(slot, ordinal)
+    def payload_length(ordinal) = leaf.payload_length(slot, ordinal)
+  end
+end

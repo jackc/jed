@@ -573,6 +573,24 @@ module JedNative
       walk.call(@tree)
     end
 
+    # Yields [leaf, first, last] for the slots whose keys are in [lower, upper), in key order.
+    def each_leaf_range(lower: nil, upper: nil)
+      return leaves.each { |leaf| yield leaf, 0, leaf.data[:count] } unless lower || upper
+      walk = lambda do |node|
+        keys = node[:keys]
+        if node[:children].empty?
+          first = lower ? keys.bsearch_index { |key| key >= lower } || keys.length : 0
+          last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length
+          yield node, first, last if first < last
+        else
+          first = lower ? keys.bsearch_index { |key| key > lower } || keys.length : 0
+          last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : node[:children].length - 1
+          (first..last).each { |slot| walk.call(node[:children][slot]) }
+        end
+      end
+      walk.call(@tree) if @tree
+    end
+
     def dup_view
       # Reuse the resident routing skeleton and bounded pool across raw and
       # typed views. Rebuilding the closures binds them to the correct view.

@@ -106,7 +106,7 @@ module JedNative
       @client, @page_size = client, page_size
       @cache_pages, @cache = [1, cache_bytes / page_size].max, {}
       @mutex = Mutex.new
-      @decoded_leaf_cache = DecodedLeafCache.new(@cache_pages)
+      @decoded_leaf_cache = DecodedLeafCache.new(@cache_pages, column_bytes: @cache_pages * page_size)
     end
     def adopt(meta, page_count, invalidation)
       @decoded_leaf_cache.invalidate(invalidation)
