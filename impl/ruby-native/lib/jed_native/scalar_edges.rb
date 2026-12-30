@@ -101,6 +101,8 @@ module JedNative
     def function(node, scope, wanted)
       if node[:name] == 'nullif'
         left, right = node[:args]
+        # A parameter operand is typed as beside `=`.
+        binary({ kind: :binary, op: '=', left: left, right: right }, scope, nil) if [left, right].any? { |arg| arg[:kind] == :param }
         types = [expression(left, scope), expression(right, scope)]
         [0, 1].each do |index|
           argument = node[:args][index]
@@ -110,11 +112,6 @@ module JedNative
           end
         end
         common(*types)
-        node[:args].each_with_index do |argument, index|
-          if argument[:kind] == :param && known?(types[1 - index])
-            types[index] = expression(argument, scope, types[1 - index])
-          end
-        end
         type = known?(types[0]) ? types[0] : types[1]
         type = 'decimal' if Types::INTEGER_BITS.key?(type) && types[1] == 'decimal'
         return known?(type) ? type : 'text'

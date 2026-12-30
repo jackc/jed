@@ -89,8 +89,20 @@ module JedNative
       @final = true
       @expression_types = {}.compare_by_identity
       statement(@statement)
-      raise Error.new('42P18', 'could not determine parameter type') if @types.include?(UNKNOWN)
+      if @types.include?(UNKNOWN)
+        error = Error.new('42P18', 'could not determine parameter type')
+        raise statement_error || error
+      end
       self
+    end
+
+    # The values of one execution. A statement that does not resolve reports
+    # that before anything about its values.
+    def admit(values)
+      raise Error.new('42601', 'bind parameter count mismatch') unless values.length == @count
+      @count.zero? ? values : bind(values)
+    rescue Error => error
+      raise statement_error || error
     end
 
     def validate_schema_parameters
@@ -141,6 +153,23 @@ module JedNative
         result
       end
     end
+
+    # The error of a statement that names, types or literals do not let resolve.
+    def statement_error
+      return unless Engine::PLANNED_KINDS.include?(@statement[:kind])
+      state = %i[@params @native_binding_types @native_binding_active @cost].to_h { |name| [name, @engine.instance_variable_get(name)] }
+      @engine.instance_variable_set(:@native_binding_types, @types)
+      @engine.instance_variable_set(:@native_binding_active, true)
+      # The values are unknown here: only what the statement says counts.
+      @engine.instance_variable_set(:@params, Array.new(@count))
+      QueryPlanner.new(@engine, @engine.instance_variable_get(:@params)).plan(@statement)
+      nil
+    rescue Error => error
+      error if error.sqlstate.start_with?('42') || %w[22P02 22007].include?(error.sqlstate)
+    ensure
+      state&.each { |name, value| @engine.instance_variable_set(name, value) }
+    end
+    private :statement_error
 
     # Cursor construction validates bindings immediately. Primitive host
     # coercions can be retained for its later pull; temporal and container
@@ -198,7 +227,7 @@ module JedNative
         return Types.check_integer(value, type) if value.is_a?(Integer)
         false
       when 'decimal' then value.is_a?(Integer) || value.is_a?(Decimal)
-      when 'f32', 'f64' then value.is_a?(Integer) || value.is_a?(Decimal) || value.is_a?(Float)
+      when 'f32', 'f64' then value.is_a?(Integer) || value.is_a?(Decimal) || value.is_a?(Float) || value.instance_of?(String)
       when 'boolean' then value == true || value == false
       when 'text' then value.instance_of?(String)
       when 'bytea', 'uuid' then value.is_a?(String)
@@ -479,7 +508,7 @@ module JedNative
         constrain(node, wanted)
         # Bind once at the widest inferred integer width, while each use keeps
         # its own context (for example i16 arithmetic beside an i64 cast).
-        inferred = @types[node[:index] - 1]
+        inferred = @types[node[:index] - 1] || UNKNOWN
         local = Types.normalize(wanted || UNKNOWN)
         Types::INTEGER_BITS.key?(local) && Types::INTEGER_BITS.key?(inferred) ? local : inferred
       when :literal then Types.normalize(node[:type] || Types.infer(node[:value]))
@@ -524,18 +553,22 @@ module JedNative
       when :case
         operand = expression(node[:operand], scope) if node[:operand]
         values = node[:branches].map do |condition, value|
-          expression(condition, scope, operand || 'boolean')
+          if node[:operand] && @count.positive?
+            binary({ kind: :binary, op: '=', left: node[:operand], right: condition }, scope, nil)
+          else
+            expression(condition, scope, operand || 'boolean')
+          end
           value
         end
         values.unshift(node[:else]) if node[:else] # CASE considers ELSE first (bpchar.md §5)
-        null_text(unify(values, scope, wanted), values)
+        null_text(unify(values, scope, wanted, untyped: 'text'), values)
       when :in
         nodes = [node[:expr] || node[:left]] + (node[:values] || node[:list] || [])
-        unify(nodes, scope, comparison: true)
+        unify(nodes, scope, comparison: true, untyped: 'i64')
         statement(node[:query], scope) if node[:query]
         'boolean'
       when :between
-        unify([node[:expr], node[:low] || node[:lower], node[:high] || node[:upper]], scope, comparison: true)
+        unify([node[:expr], node[:low] || node[:lower], node[:high] || node[:upper]], scope, comparison: true, untyped: 'i64')
         'boolean'
       when :quantified
         left = expression(node[:left], scope)
@@ -619,8 +652,9 @@ module JedNative
       end
       if op == '||'
         anchor = [lt, rt].find { |type| type.end_with?('[]') }
-        anchor ||= 'jsonb' if lt == 'jsonb' && rt == 'jsonb'
-        anchor ||= 'bytea' if [lt, rt].include?('bytea') && [[left, lt], [right, rt]].all? { |arg, type| %w[bytea unknown].include?(type) || arg[:kind] == :literal && arg[:untyped] }
+        anchor ||= %w[jsonb bytea].find do |wanted_type|
+          [lt, rt].include?(wanted_type) && [[left, lt], [right, rt]].all? { |arg, type| [wanted_type, UNKNOWN].include?(type) || arg[:kind] == :literal && arg[:untyped] }
+        end
         anchor ||= 'text'
         expression(left, scope, anchor) if left[:kind] == :param
         expression(right, scope, anchor) if right[:kind] == :param
@@ -638,6 +672,11 @@ module JedNative
         # narrower constraint at another occurrence does not replace i64 here.
         lt = expression(left, scope, 'i64')
         rt = expression(right, scope, 'i64')
+      end
+      if %w[= <> != < <= > >=].include?(op)
+        # Without an operand to type it, a parameter is an i64 (api.md §5).
+        lt = rt = expression(left, scope, 'i64') if left[:kind] == :param && !known?(lt) && Types.untyped_string?(right)
+        lt = rt = expression(right, scope, 'i64') if right[:kind] == :param && !known?(rt) && Types.untyped_string?(left)
       end
       lt = expression(left, scope, rt) if @count.positive? && known?(rt) && rt != 'record' && %i[param array].include?(left[:kind])
       rt = expression(right, scope, lt) if @count.positive? && known?(lt) && lt != 'record' && %i[param array].include?(right[:kind])
@@ -664,7 +703,8 @@ module JedNative
     end
 
     # Inputs that are compared, not unified, have no operator when their types do not match.
-    def unify(nodes, scope, wanted = nil, comparison: false)
+    # Parameters that nothing beside them types take the `untyped` type.
+    def unify(nodes, scope, wanted = nil, comparison: false, untyped: nil)
       # Only parameters can absorb a new type hint in this metadata pass. A
       # parameterized subtree may still be revisited by several enclosing
       # constructors, so reuse its type for the same scope/hint/binding revision.
@@ -688,6 +728,7 @@ module JedNative
         first = nodes.each_index.find { |i| %w[bpchar text].include?(types[i]) && !(nodes[i][:kind] == :literal && nodes[i][:untyped]) }
         type = first ? types[first] : 'bpchar'
       end
+      type = untyped if untyped && !known?(type) && nodes.any? { |node| node[:kind] == :param }
       nodes.each { |node| expression(node, scope, type) } if @count.positive? && known?(type)
       type
     end
@@ -714,8 +755,8 @@ module JedNative
         type += '[]' if args.first && expression(args.first, scope).end_with?('[]')
         return type
       end
-      if %w[coalesce greatest least nullif].include?(name)
-        return unify(args, scope, wanted)
+      if %w[coalesce greatest least].include?(name)
+        return unify(args, scope, wanted, untyped: 'text')
       end
       return expression(ScalarEdges.modulo(node), scope, wanted) if name == 'mod' && args.length == 2 && !node[:arg_names]
       window_parameters(name, args, scope) if node[:over] && Functions::WINDOWS.include?(name)
@@ -889,13 +930,11 @@ module JedNative
         binding = ParameterBindings.new(self, statement)
         binding.validate_schema_parameters
         binding.resolve
-        raise Error.new('42601', 'bind parameter count mismatch') unless @params.length == binding.count
         @native_binding_plans.shift if @native_binding_plans.length >= 64
         schema = parameter_binding_schema unless binding.count.zero?
         @native_binding_plans[statement] = [schema, binding]
       end
-      raise Error.new('42601', 'bind parameter count mismatch') unless @params.length == binding.count
-      @params = binding.bind(@params) unless binding.count.zero?
+      @params = binding.admit(@params)
       @native_binding_types = binding.types
       @native_binding_active = true
       super

@@ -49,10 +49,9 @@ module JedNative
 
     def plan_cursor(statement, params)
       ast, binding, = cursor_metadata(statement)
-      raise Error.new('42601', 'bind parameter count mismatch') unless params.length == binding.count
       authorize_node(ast, {}, true, []) unless unrestricted_capabilities?
       saved = [@params, @native_binding_types, @native_binding_active]
-      @params = binding.count.zero? ? params : binding.bind(params)
+      @params = binding.admit(params)
       @native_binding_types, @native_binding_active = binding.types, true
       planner = QueryPlanner.new(self, @params)
       plan, lines = planner.explain(ast)

@@ -126,8 +126,7 @@ module JedNative
       old_types, old_active = @native_binding_types, @native_binding_active
       binding = ParameterBindings.new(self, inner).resolve
       if statement[:analyze] || !@params.empty?
-        raise Error.new('42601', 'bind parameter count mismatch') unless @params.length == binding.count
-        @params = binding.bind(@params)
+        @params = binding.admit(@params)
       end
       @native_binding_types, @native_binding_active = binding.types, true
       planner = QueryPlanner.new(self, @params)

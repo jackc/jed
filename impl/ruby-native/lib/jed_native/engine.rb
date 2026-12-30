@@ -100,7 +100,6 @@ module JedNative
       found unless found.sqlstate.start_with?('0A', '23')
     end
     PLANNED_KINDS = %i[select values set_operation setop with insert update delete merge].freeze
-    private_constant :PLANNED_KINDS
 
     def consume_scalar_bytes(amount)
       @scalar_bytes += amount

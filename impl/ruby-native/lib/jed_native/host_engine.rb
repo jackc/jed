@@ -2295,7 +2295,7 @@ module JedNative
       end
     end
 
-    def unify(nodes, scope, wanted = nil, comparison: false)
+    def unify(nodes, scope, wanted = nil, comparison: false, untyped: nil)
       if nodes.any? { |node| @engine.untyped_string_node?(node) }
         types = nodes.map { |node| @engine.untyped_string_node?(node) || @engine.null_node?(node) ? nil : expression(node, scope) }
         adopted = types.compact.find { |type| @engine.literal_adopting?(type) }
@@ -2311,7 +2311,7 @@ module JedNative
          nodes.any? { |node| !@engine.untyped_string_node?(node) && !@engine.null_node?(node) && @engine.host_involved?(expression(node, scope).to_s) }
         wanted = nil
       end
-      super(nodes, scope, wanted, comparison: comparison)
+      super(nodes, scope, wanted, comparison: comparison, untyped: untyped)
     end
 
     def statement(node, outer = [], targets = nil)

@@ -161,8 +161,7 @@ module JedNative
       plan = engine.scalar_cursor_plan(statement.ast)
       return unless plan
       binding = plan.binding
-      raise Error.new('42601', 'bind parameter count mismatch') unless params.length == binding.count
-      bound = binding.count.zero? ? params : binding.bind(params)
+      bound = binding.admit(params)
       engine.send(:authorize_node, statement.ast, {}, true, []) unless engine.unrestricted_capabilities?
       new(session, plan, bound)
     end

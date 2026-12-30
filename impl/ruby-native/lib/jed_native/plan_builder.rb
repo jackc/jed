@@ -711,18 +711,22 @@ module JedNative
       if node[:kind] == :literal && node[:value].is_a?(Integer) && collation.nil?
         raise Error.new('42P10', 'ORDER BY position is not in select list') unless node[:value].between?(1, frame[:aliases].length)
 
-        node = frame[:aliases][node[:value] - 1][:expr]
+        node = output_occurrence(frame[:aliases][node[:value] - 1][:expr])
       elsif node[:kind] == :column && !node[:table] && !node.key?(:native_ordinal) && collation.nil?
         named = frame[:aliases].select { |item| item[:name] == node[:name] }
         targets = named.map { |item| compile(item[:expr], frame[:scope]) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }
         raise Error.new('42702', 'ORDER BY name is ambiguous') if targets.length > 1
 
-        node = named.first[:expr] unless named.empty?
+        node = output_occurrence(named.first[:expr]) unless named.empty?
       end
       return [node, collation] unless node[:kind] == :collate
 
       [node[:expr], collation || node[:name]]
     end
+
+    # A key that names an output is that expression written again (cost.md §3): its
+    # subqueries are other subqueries, which run and are charged by themselves.
+    def output_occurrence(node) = @engine.send(:host_subquery?, node) ? Marshal.load(Marshal.dump(node)) : node
 
     def plan_order(plan, frame)
       plan.order, plan.order_expressions = [], []

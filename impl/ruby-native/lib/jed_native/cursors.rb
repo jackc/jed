@@ -147,8 +147,7 @@ module JedNative
       # (a clock literal an arm adopts) is the statement's read, carried into the copy.
       session.engine.native_statement_clock
       ast, binding, metadata = session.engine.cursor_metadata(statement.ast)
-      raise Error.new('42601', 'bind parameter count mismatch') unless params.length == binding.count
-      bound = binding.bind(params) unless binding.count.zero?
+      bound = binding.admit(params)
       prebound_types = binding.types if binding.reusable_bound_values?
       params = bound if prebound_types && bound
       SHARED_CACHES.each do |name|
