@@ -101,7 +101,7 @@ fn open_source(source: &str, credential: Option<jed::Credential>) -> Result<Data
         )
     };
     opened.map_err(|e| {
-        let mut message = format!("ERROR {}: {}", e.code(), e.message);
+        let mut message = format!("ERROR {}: {}", e.code(), e.message());
         if e.code() == "28P02" {
             message.push_str("\nhint: pass --key-file, --passphrase-file or --passphrase");
         }
@@ -162,11 +162,11 @@ pub fn run(argv: &[String]) -> u8 {
         eprintln!(
             "jed backup: closing {source}: ERROR {}: {}",
             e.code(),
-            e.message
+            e.message()
         );
     }
     if let Err(e) = result {
-        eprintln!("jed backup: ERROR {}: {}", e.code(), e.message);
+        eprintln!("jed backup: ERROR {}: {}", e.code(), e.message());
         return 1;
     }
     let bytes = match std::fs::metadata(&destination) {

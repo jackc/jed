@@ -222,10 +222,12 @@ fn lock_timeout_bounds_the_in_process_writer_gate() {
         .query_outcome("INSERT INTO t VALUES (1)", &[])
         .unwrap();
 
-    let mut waiter = db.session(SessionOptions {
-        lock_timeout: Some(std::time::Duration::from_millis(50)),
-        ..SessionOptions::default()
-    }).unwrap();
+    let mut waiter = db
+        .session(SessionOptions {
+            lock_timeout: Some(std::time::Duration::from_millis(50)),
+            ..SessionOptions::default()
+        })
+        .unwrap();
     let started = std::time::Instant::now();
     assert_eq!(
         code(waiter.query_outcome("INSERT INTO t VALUES (2)", &[])),

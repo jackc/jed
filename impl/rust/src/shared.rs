@@ -1094,7 +1094,7 @@ impl Storage {
                 SqlState::IoError,
                 format!(
                     "a deferred durability flush failed; reopen the database: {}",
-                    e.message
+                    e.message()
                 ),
             ));
         }
@@ -6079,10 +6079,10 @@ impl Session {
         for (database, txid) in waits {
             if let Err(e) = self.shared.wait_commit_floor(&database, txid) {
                 return Err(EngineError::new(
-                    e.state,
+                    e.state(),
                     format!(
                         "the commit was published, but it may not be durable: {}",
-                        e.message
+                        e.message()
                     ),
                 ));
             }

@@ -552,13 +552,13 @@ impl Engine for JedEngine {
                         if local {
                             options.commit_durability = CommitDurability::Local;
                         }
-                        let mut sess = db.session(options);
+                        let mut sess = db.session(options).map_err(|e| e.to_string())?;
                         let stmt = sess.prepare(&sql).map_err(|e| e.to_string())?;
                         let mut elapsed = Vec::with_capacity(block.len());
                         for args in &block {
                             let params = bind_args(args);
                             let t0 = Instant::now();
-                            sess.execute_prepared(&stmt, &params)
+                            sess.execute(&stmt, &params)
                                 .map_err(|e| e.to_string())?;
                             elapsed.push(t0.elapsed().as_nanos() as i64);
                         }

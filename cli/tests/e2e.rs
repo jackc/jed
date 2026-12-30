@@ -1618,8 +1618,7 @@ fn backup_copies_a_database_another_process_has_open() {
     let db = tmp("backup_live.jed");
     backup_source(&db);
     let app = jed::Database::open_with_options(&db, jed::OpenOptions::default()).unwrap();
-    let mut writer = app.session(jed::SessionOptions::default());
-    writer.begin(true).unwrap();
+    let mut writer = app.begin(jed::AccessMode::ReadWrite).unwrap();
     writer
         .execute("INSERT INTO t VALUES (9000, 'pending')", &[])
         .unwrap();
@@ -1633,7 +1632,6 @@ fn backup_copies_a_database_another_process_has_open() {
     assert_eq!(row_count(&copy), "n\n100\n");
 
     writer.commit().unwrap();
-    drop(writer);
     app.close().unwrap();
     assert_eq!(row_count(&db), "n\n101\n");
     remove_db(&db);

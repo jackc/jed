@@ -927,11 +927,8 @@ fn a_local_commit_returns_durable() {
         db.data_version("main").unwrap()
     );
     assert_eq!(syncs(&ops), 2);
-    s.update(|tx| {
-        tx.execute("INSERT INTO t VALUES (3)", &[])
-            .map(|_| ())
-    })
-    .unwrap();
+    s.update(|tx| tx.execute("INSERT INTO t VALUES (3)", &[]).map(|_| ()))
+        .unwrap();
     assert_eq!(
         db.durable_version("main").unwrap(),
         db.data_version("main").unwrap()
@@ -1097,9 +1094,7 @@ fn a_failed_waiter_flush_reports_the_commit_as_published() {
     db.flush("main").unwrap();
     let _ops = record(&db, true);
     let mut s = local_session(&db);
-    let err = s
-        .execute("INSERT INTO t VALUES (1)", &[])
-        .unwrap_err();
+    let err = s.execute("INSERT INTO t VALUES (1)", &[]).unwrap_err();
     assert_eq!(err.code(), "58030");
     assert!(err.message().contains("was published"), "{}", err.message());
     // The storage is revoked: reads, probes and waits fail until the database is reopened.
