@@ -155,10 +155,10 @@ module JedNative
       end
       known = cached.plans.find { |custom| custom.planner.same_reads?(@params) }
       return known.plan if known
+      # Deriving the output's collations finds the ones that conflict, and where.
+      query_metadata(statement) if labeled_collations?
       planner = QueryPlanner.new(self, @params)
       plan = planner.plan(statement)
-      # Deriving the output's collations finds the ones that conflict.
-      query_metadata(statement) if labeled_collations?
       cached.plans.shift if cached.plans.length >= CUSTOM_PLANS
       cached.plans << CustomPlan.new(planner, plan)
       plan
