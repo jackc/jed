@@ -12,6 +12,20 @@ module JedNative
     end
     def sql_type = 'jsonpath'
     def to_s = @source
+
+    # The length of every like_regex program, which each compile of the path pays (jsonpath.md §7).
+    def regex_instructions
+      total = 0
+      pending = [@root]
+      until pending.empty?
+        current = pending.pop
+        total += current[:program].code.length if current.is_a?(Hash) && current[:kind] == :regex
+        children = current.is_a?(Hash) ? current.each_value : current
+        children.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+      end
+      total
+    end
+
     def self.parse(value)
       return value if value.is_a?(self)
       raise Error.new('42804', 'jsonpath input must be text') unless value.is_a?(String)

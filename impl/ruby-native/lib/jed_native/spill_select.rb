@@ -34,6 +34,7 @@ module JedNative
       aggregate_nodes = spill_query_shape(statement)[1]
       grouped = !nodes.empty? || !aggregate_nodes.empty?
       validate_aggregate_scope(statement, scope, grouped)
+      nodes = physical_group_nodes(statement, nodes, scope)
       predicate = compile_filter(where, scope)
       having = compile_filter(statement[:having], scope)
       orderings = spill_order_expressions(statement.merge(columns: projections), expressions, columns, scope)

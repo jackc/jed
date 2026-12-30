@@ -128,7 +128,7 @@ module JedNative
         unless mutation || (statement[:group_by] || []).empty?
           analyzer = ParameterBindings.new(self, statement)
           scope = query_input_columns(statement, @ctes.transform_values(&:columns), [], analyzer)
-          visit.call(resolve_group_nodes(statement, scope))
+          visit.call(physical_group_nodes(statement, resolve_group_nodes(statement, scope), scope))
         end
         result[stored[:name]] = ordinals.uniq.sort
       end
@@ -269,16 +269,10 @@ module JedNative
         upper = prefix.empty? ? nil : prefix_successor(prefix)
         if range
           ordinal, comparisons = range
-          encodable = comparisons.reject { |_, source| details[:types][ordinal] == 'decimal' && source.extra&.dig(:native_integer_bound) }
-          unless encodable.empty?
-            present, = stored[:native_secondary_codec].ordered_slot_tags(*details[:orders][ordinal])
-            lower = prefix + [present].pack('C')
-            upper = prefix_successor(lower)
-          end
+          present, = stored[:native_secondary_codec].ordered_slot_tags(*details[:orders][ordinal])
+          lower = prefix + [present].pack('C')
+          upper = prefix_successor(lower)
           comparisons.each do |operator, value_expression|
-            # The shared bound encoder widens an integer-literal endpoint
-            # whose comparison adapted to decimal; the residual checks it.
-            next if details[:types][ordinal] == 'decimal' && value_expression.extra&.dig(:native_integer_bound)
             value = evaluate(value_expression, [])
             return [] if value.nil?
             value = normalize_scan_bound(details[:types][ordinal], value)
@@ -385,6 +379,8 @@ module JedNative
           operator = { '=' => '=', '<' => '>', '<=' => '>=', '>' => '<', '>=' => '<=' }.fetch(operator)
         end
         next unless same_key_expression?(key, left) && %i[literal param outer].include?(right.kind)
+        # An integer literal against a decimal key never bounds it (cost.md §3).
+        next if key.type == 'decimal' && right.extra&.dig(:native_integer_bound)
         compatible = key.type == right.type || %w[null unknown].include?(right.type) || Types::INTEGER_BITS.key?(key.type) && Types::INTEGER_BITS.key?(right.type)
         compatible ||= [key.type, right.type].sort == %w[f32 f64]
         compatible ||= right.kind == :outer && (Types::INTEGER_BITS.key?(key.type) && right.type == 'decimal' || key.type == 'decimal' && Types::INTEGER_BITS.key?(right.type))

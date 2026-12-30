@@ -188,7 +188,7 @@ module JedNative
     def limited_fold(statement, stored, scope, predicate)
       return unless cost_limited? && !spill_query_shape(statement).last.empty? && fold_lane?(statement)
       attempt = meter_mark
-      nodes = resolve_group_nodes(statement, scope)
+      nodes = physical_group_nodes(statement, resolve_group_nodes(statement, scope), scope)
       plan = aggregate_plan(statement, scope, nodes)
       return if [predicate, *plan.compiled, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
       set = plan.sets.first

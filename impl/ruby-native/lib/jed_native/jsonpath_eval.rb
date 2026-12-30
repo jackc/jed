@@ -35,7 +35,7 @@ module JedNative
 
     def charge_compile
       charge_checked((@source_text || @path.to_s).bytesize)
-      charge_regex(@path.root)
+      charge_checked(@path.regex_instructions)
     end
 
     private
@@ -44,21 +44,6 @@ module JedNative
     def keys(object) = object.keys.sort_by { |key| [key.bytesize, key.b] }
     def unwrap(items) = @strict ? items : items.flat_map { |item| item.is_a?(Array) ? item : [item] }
     def numeric?(value) = value.is_a?(Integer) || value.is_a?(Decimal)
-    def charge_regex(node)
-      pending = [node]
-      until pending.empty?
-        current = pending.pop
-        case current
-        when Hash
-          charge_checked(current[:program].code.length) if current[:kind] == :regex
-          # Reverse the push order to keep the original preorder checkpoints.
-          current.values.reverse_each { |value| pending << value if value.is_a?(Array) || value.is_a?(Hash) }
-        when Array
-          current.reverse_each { |value| pending << value if value.is_a?(Array) || value.is_a?(Hash) }
-        end
-      end
-    end
-
     def evaluate(node, current, last, suppressed, &output)
       case node[:kind]
       when :root then with_base(0) { output.call(@root) }

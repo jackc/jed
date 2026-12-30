@@ -136,11 +136,13 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       if expression.kind == :cast && expression.type == 'jsonpath'
-        value = evaluate(expression.args.first, row, group)
         charge_checked
+        value = evaluate(expression.args.first, row, group)
         return nil if value.nil?
         charge_checked(value.bytesize)
-        return cast_value(value, 'jsonpath')
+        path = cast_value(value, 'jsonpath')
+        charge_checked(path.regex_instructions)
+        return path
       end
       if expression.kind == :cast && expression.extra&.dig(:type_mod)
         charge_checked

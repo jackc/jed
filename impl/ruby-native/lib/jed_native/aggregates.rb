@@ -85,11 +85,36 @@ module JedNative
 
         columns.each_with_index do |column, slot|
           next unless column[:table] == label && !slots.include?(slot)
-          nodes << { kind: :column, name: column[:name], table: label, native_ordinal: slot }
+          nodes << { kind: :column, name: column[:name], table: label, native_ordinal: slot, implied: true }
           slots << slot
         end
       end
       nodes
+    end
+
+    # The grouping keys a plain GROUP BY works over: a key its primary key implies is kept only
+    # when an output reads it, and all of them when an output computes (aggregates.md §16).
+    def physical_group_nodes(statement, nodes, columns)
+      return nodes unless nodes.any? { |node| node[:implied] } && nodes.all? { |node| node[:kind] == :column }
+      return nodes if statement[:having] || statement[:distinct_on] || grouping_call?([statement[:columns], statement[:order_by]])
+
+      projections = expand_stars(statement[:columns], columns)
+      names = projections.map { |item| { name: item[:alias] || expression_name(item[:expr]) } }
+      sorted = (statement[:order_by] || []).map { |order| order[:expr] }.reject { |node| order_names_output?(node, names) }
+      outputs = projections.map { |item| item[:expr] } + sorted
+      read = []
+      outputs.each do |node|
+        next if plain_aggregate_call?(node)
+        return nodes unless node[:kind] == :column && (slot = compile(node, columns)).kind == :column
+
+        read << slot.value
+      end
+      nodes.reject { |node| node[:implied] && !read.include?(node[:native_ordinal]) }
+    end
+
+    def plain_aggregate_call?(node)
+      node[:kind] == :call && !node[:over] && !node[:within_group] && node[:name] != 'mode' &&
+        Functions.aggregate_call?(node) && !host_aggregate_name?(node[:name])
     end
 
     # Whether two references name one column, however either is written.
