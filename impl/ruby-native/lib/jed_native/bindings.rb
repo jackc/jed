@@ -418,6 +418,7 @@ module JedNative
     def assignment(node, column, scope)
       return unless column
       constrain(node, column[:type], nil, column[:nullable] == false)
+      @assigned = node
       expression(node, scope, column[:type])
     end
 
@@ -566,6 +567,12 @@ module JedNative
       when :binary then binary(node, scope, wanted)
       when :unary
         op = node[:op].to_s
+        # A sign chooses its operator by its operand alone, so only a column it is assigned to gives a parameter its type.
+        if signed_param?(node)
+          assigned = node.equal?(@assigned) && op == '-'
+          @assigned = node[:expr] || node[:operand] if assigned
+          wanted = nil unless assigned
+        end
         arg = expression(node[:expr] || node[:operand], scope, op == 'not' || Engine::BOOLEAN_TESTS.include?(op) ? 'boolean' : op.start_with?('is ') ? nil : wanted)
         raise Error.new('42725', "operator is not unique: #{op} unknown") if @final && %w[- ~].include?(op) && !known?(arg)
         op == 'not' || op.start_with?('is ') ? 'boolean' : arg
@@ -780,6 +787,12 @@ module JedNative
       nodes = nodes.reject { |node| node[:kind] == :param } if untyped == 'text' && container?(type)
       nodes.each { |node| expression(node, scope, type) } if @count.positive? && known?(type)
       type
+    end
+
+    def signed_param?(node)
+      operand = node
+      operand = operand[:expr] || operand[:operand] while operand[:kind] == :unary && %w[- ~].include?(operand[:op].to_s)
+      !operand.equal?(node) && operand[:kind] == :param
     end
 
     # An operand of a conversion to `type`. Inputs that choose their own common

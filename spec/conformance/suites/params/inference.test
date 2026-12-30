@@ -302,6 +302,15 @@ SELECT date_part('year', $1)
 statement error 42P18
 SELECT to_jsonb($1)
 
+# A sign chooses its operator by its operand alone: the values beside it give the parameter no type.
+# params: 1
+statement error 42725
+SELECT - $1 IN (1::i32, 2::i32)
+
+# params: 1
+statement error 42725
+SELECT - $1 BETWEEN 1::i32 AND 2::i32
+
 # No candidate at all stays undefined.
 # params: 'abc'
 statement error 42883
