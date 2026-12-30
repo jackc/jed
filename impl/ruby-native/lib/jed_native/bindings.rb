@@ -341,7 +341,12 @@ module JedNative
         in_clause(3) { expression(node[:having], scope + group_output, 'boolean') } if node[:having]
         in_clause(4) { select_expression(node[:where], scope, 'boolean') } if node[:where]
         @clause_rank = 5
-        (node[:order_by] || []).each { |order| expression(order[:expr], order_output + scope) }
+        (node[:order_by] || []).each do |order|
+          key = order[:expr]
+          key = key[:expr] if key[:kind] == :collate
+          # Only a bare name reads the output columns (grammar.md §10).
+          expression(order[:expr], key[:kind] == :column && !key[:table] ? order_output + scope : scope)
+        end
         expression(node[:limit], scope, 'i64') if node[:limit].is_a?(Hash)
         expression(node[:offset], scope, 'i64') if node[:offset].is_a?(Hash)
         (node[:windows] || {}).each_value { |window| window_expressions(window, scope) }

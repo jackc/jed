@@ -208,8 +208,9 @@ module JedNative
           end
           if value[:kind] == :column
             expression = compile(value, columns)
-            next if expression.kind == :outer
-            slots = expression.kind == :row ? expression.args.map(&:value) : [expression.value]
+            # A virtual column of an outer row is its expression over that row.
+            next if expression.kind == :outer || expression_nodes(expression).none? { |node| node.kind == :column }
+            slots = expression.kind == :row ? expression.args.reject { |field| field.kind == :outer }.map(&:value) : [expression.value]
             raise Error.new('42803', "column #{value[:name]} must appear in GROUP BY") unless slots.all? { |slot| allowed.include?(slot) }
           end
           compile(value, columns) if value[:kind] == :call && !known_function_name?(value[:name])
@@ -657,8 +658,8 @@ module JedNative
       end
       fraction = direct.first
       if fraction.is_a?(Array)
-        return nil if values.empty?
         items = fraction.map { |value| aggregate_percentile(name, value, values) }
+        return nil if values.empty?
         return ArrayValue.new(items, element_type: expression.type.delete_suffix('[]'), dimensions: fraction.respond_to?(:dimensions) ? fraction.dimensions : nil, lower_bounds: fraction.respond_to?(:lower_bounds) ? fraction.lower_bounds : nil)
       end
       aggregate_percentile(name, fraction, values)

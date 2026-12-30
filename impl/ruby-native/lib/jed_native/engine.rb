@@ -607,7 +607,7 @@ module JedNative
         if expr[:kind] == :star
           selected = columns.each_index.select { |i| !columns[i][:star_hidden] && (expr[:table] ? columns[i][:table] == expr[:table] : !columns[i][:qualified_only]) }
           selected = selected.sort_by { |i| columns[i][:source_ordinal] || 0 } if expr[:table]
-          raise Error.new('42P01', 'unknown relation in qualified star') if expr[:table] && selected.empty?
+          next outer_star(expr) if expr[:table] && selected.empty?
           selected.map do |i|
             c = columns[i]
             { expr: { kind: :column, table: c[:table], name: c[:name], native_ordinal: i }, alias: c[:name] }
@@ -616,6 +616,19 @@ module JedNative
           [projection]
         end
       end
+    end
+
+    # The star of a relation an enclosing query reads.
+    def outer_star(star)
+      @outer.reverse_each do |scope, _|
+        found = scope.select { |column| column[:table] == star[:table] && !column[:star_hidden] }
+        next if found.empty?
+
+        return found.sort_by { |column| column[:source_ordinal] || 0 }.map do |column|
+          { expr: { kind: :column, table: column[:table], name: column[:name] }, alias: column[:name] }
+        end
+      end
+      raise Error.new('42P01', 'unknown relation in qualified star')
     end
 
     BARE_IDENTITY_TYPES = %w[text bpchar bytea uuid date time timestamp timestamptz interval].freeze
@@ -896,7 +909,7 @@ module JedNative
         element = site_common_type(args) if kind == :array
         element = 'text' if %w[unknown null].include?(element)
         type = kind == :row ? 'record' : "#{element}[]"
-        Expression.new(kind: kind, type: type, args: args)
+        Expression.new(kind: kind, type: type, args: args, extra: node[:group_row] ? { parenthesized: true } : {})
       when :subquery, :exists
         Expression.new(kind: kind, type: kind == :exists ? 'boolean' : 'unknown', value: node[:query], extra: { scope: columns, negated: node[:negated] })
       else raise Error.new('0A000', "expression #{kind} is not implemented")
@@ -1013,7 +1026,12 @@ module JedNative
         answer = value.nil? || low.nil? || high.nil? ? nil : Types.compare(value, low) >= 0 && Types.compare(value, high) <= 0
         expr.extra[:negated] && !answer.nil? ? !answer : answer
       when :array
-        cast_value(expr.args.map { |a| evaluate(a, row, group) }, expr.type)
+        values = expr.args.map { |a| evaluate(a, row, group) }
+        # Sub-arrays that are all NULL are known only by their type (array.md §11).
+        if values.any?(&:nil?) && expr.args.any? { |arg| arg.type.to_s.end_with?('[]') }
+          raise Error.new('2202E', 'multidimensional arrays must have matching dimensions')
+        end
+        cast_value(values, expr.type)
       when :row then expr.args.map { |a| evaluate(a, row, group) }
       when :subquery, :exists
         rel = correlated(expr.extra[:scope], row) { select(expr.value) }
