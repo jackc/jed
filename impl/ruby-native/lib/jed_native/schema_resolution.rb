@@ -210,7 +210,7 @@ module JedNative
         scope = table_columns(table)
         (statement[:elements] || []).each do |element|
           validate_index_expression(element[:expr], scope)
-          key_type_gate(compile(element[:expr], scope).type)
+          index_key_gate(element[:expr], compile(element[:expr], scope).type)
         end
         if statement[:where]
           validate_index_expression(statement[:where], scope)
@@ -293,8 +293,8 @@ module JedNative
                 raise Error.new('0A000', 'cannot change the result type of an index expression')
               end
               auxiliary_type_gate(index[:method], type)
-            elsif %w[json jsonpath].include?(type)
-              raise Error.new('0A000', 'type has no ordered keys')
+            else
+              index_key_gate(node, type)
             end
           end
         end

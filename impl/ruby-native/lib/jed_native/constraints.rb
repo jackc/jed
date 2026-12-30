@@ -33,6 +33,17 @@ module JedNative
       raise Error.new('0A000', "type #{type} is not keyable") unless keyable_type?(type)
     end
 
+    # An index expression's result has a key where a column of its type would. A record or a composite
+    # value, NULL alone and an array of ranges have none.
+    def index_key_gate(node, type)
+      key_type_gate(type)
+      return if node[:kind] == :column
+      element = type.to_s.sub(/(\[\])+\z/, '')
+      return unless %w[record unknown null].include?(element) || @types[element].is_a?(Array) ||
+                    element != type && Types::RANGES.key?(element)
+      raise Error.new('0A000', "an index on an expression of type #{type} is not supported")
+    end
+
     def keyable_type?(type, depth = 0)
       return true unless type.is_a?(String) && depth < 64
       return false if NON_KEYABLE_SCALARS.include?(type)
