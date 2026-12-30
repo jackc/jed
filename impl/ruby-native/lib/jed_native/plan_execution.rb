@@ -549,7 +549,7 @@ module JedNative
     def row_window(plan, rows)
       return rows unless plan.offset&.positive? || plan.limit
       skip, last = plan.offset || 0, plan.limit && (plan.offset || 0) + plan.limit
-      return rows[skip...last] || [] if rows.is_a?(Array)
+      return skip < rows.length ? rows[skip...(last && [last, rows.length].min)] : [] if rows.is_a?(Array)
       Enumerator.new do |window|
         next if last == skip
         rows.each_with_index do |row, index|
