@@ -193,7 +193,7 @@ module JedNative
                 raise Error.new('0A000', 'type is not keyable')
               end
               validate_schema_foreign_types(t)
-              retype_identity_sequence(column, old_type) if column[:identity]
+              retype_identity_sequence([t[:name], index], column, old_type) if column[:identity]
               retype_column_default(column, declared, action)
               # The slot of a virtual column stays NULL; reads evaluate under the new type (§6.4).
               unless column[:virtual]
@@ -486,6 +486,9 @@ module JedNative
       name
     end
 
+    # The default's shape does not name it: ALTER TYPE wraps the nextval in a cast.
+    def owned_sequence(owner) = @sequences.find { |_, sequence| sequence[:owned_by] == owner }
+
     def apply_identity_action(table, action)
       index = table[:columns].index { |column| column[:name] == action[:column] }
       raise Error.new('42703', 'column does not exist') unless index
@@ -503,7 +506,7 @@ module JedNative
           return if action[:if_exists]
           raise Error.new('55000', 'column is not an identity column')
         end
-        name = column[:default][:args].first[:value]
+        name, = owned_sequence([table[:name], index])
         @sequences.delete(name)
         @sequence_session&.delete(name)
         column.delete(:default)
@@ -522,8 +525,8 @@ module JedNative
           end
         end
         unless options.empty?
-          name = column[:default][:args].first[:value]
-          @sequences[name] = sequence_definition(options.merge(type: column[:type]), @sequences.fetch(name))
+          name, sequence = owned_sequence([table[:name], index])
+          @sequences[name] = sequence_definition(options.merge(type: column[:type]), sequence)
         end
       end
     end
@@ -539,12 +542,11 @@ module JedNative
       end
     end
 
-    def retype_identity_sequence(column, old_type)
+    def retype_identity_sequence(owner, column, old_type)
       bits = Types::INTEGER_BITS[column[:type]]
       raise Error.new('22023', 'identity requires an integer column') unless bits
       old_bits = Types::INTEGER_BITS[old_type]
-      name = column[:default][:args].first[:value]
-      sequence = @sequences.fetch(name)
+      name, sequence = owned_sequence(owner)
       options = { type: column[:type] }
       options[:maxvalue] = (1 << (bits - 1)) - 1 if sequence[:max_value] == (1 << (old_bits - 1)) - 1
       options[:minvalue] = -(1 << (bits - 1)) if sequence[:min_value] == -(1 << (old_bits - 1))

@@ -123,7 +123,11 @@ module JedNative
     def drop_sequence(stmt)
       names = drop_sequence_preflight(stmt)
       names.each do |name|
-        sequence = @sequences[name]
+        unless (sequence = @sequences[name])
+          # A name listed twice is gone the second time.
+          next if stmt[:if_exists]
+          raise Error.new('42P01', "sequence #{name} does not exist")
+        end
         raise Error.new(stmt[:cascade] ? '0A000' : '2BP01', 'owned sequence depends on its column') if sequence[:owned_by]
         # A column DEFAULT naming the sequence in a constant nextval / currval / setval argument depends
         # on it (sequences.md §1): 2BP01, as in PostgreSQL; its CASCADE is not supported.
