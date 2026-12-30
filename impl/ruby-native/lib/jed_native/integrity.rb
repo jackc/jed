@@ -1031,7 +1031,11 @@ module JedNative
           if r[:width]
             (0...keys.size).map { |i| (r[:bitmap].getbyte(i / 8) & (0x80 >> (i % 8))).zero? ? r[:body].byteslice(i * r[:width], r[:width]) : nil }
           else
-            r[:spans].map { |span| span.empty? ? nil : span }
+            low = 0
+            r[:ends].map do |finish|
+              start, low = low, finish
+              r[:body].byteslice(start, finish - start) unless finish == start
+            end
           end
         end
         want = begin

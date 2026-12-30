@@ -68,9 +68,8 @@ module JedNative
         next WrittenRow.new(before, nil, rowid, old_key, nil, nil, 0, 0) unless after
         new_key = written_key(table, codec, primary, after, rowid)
         values, forms, comps, size, units = storage_record_plan(table, new_key, after, codec, capacity)
-        record = { key: new_key, row: values, table: shape, forms: forms, comps: comps, size: size, pointer_tag: codec.cap_tag(capacity) }
-        carried = carried_chains(after, forms)
-        record[:carried] = carried if carried
+        record = LeafRecord.new(new_key, values, shape, forms, comps, size, codec.cap_tag(capacity))
+        record.carried = carried_chains(after, forms)
         WrittenRow.new(before, after, rowid, old_key, new_key, record, stored_record_bytes(table, record, codec), units)
       end
     end
@@ -97,13 +96,14 @@ module JedNative
 
     # A record's bytes with its out-of-line values (memory.md §7).
     def stored_record_bytes(table, record, codec)
-      bytes = record[:size]
-      record[:forms].each_with_index do |form, index|
+      bytes = record.size
+      return bytes if record.inline?
+      record.forms.each_with_index do |form, index|
         if form == :external
-          value = record[:row][index]
+          value = record.row[index]
           bytes += value.is_a?(StoredValue) ? value.payload_length : codec.value_payload(table[:columns][index][:type], value).bytesize
         elsif form == :external_comp
-          bytes += record[:comps][index].bytesize
+          bytes += record.comps[index].bytesize
         end
       end
       bytes
@@ -208,7 +208,7 @@ module JedNative
         end
         placed_writes(writes, operation).each do |write|
           writer.put(write.new_key, write.record, write.stored_bytes)
-          staged.spilled ||= !write.record[:forms].all?(:inline)
+          staged.spilled ||= !write.record.inline?
         end
       end
       staged.primary = writer.root

@@ -25,7 +25,7 @@ module JedNative
     def checkpoint = @checkpoint&.call
 
     # Store `record` under `key`, over any record already there.
-    def put(key, record, bytes = record[:size])
+    def put(key, record, bytes = record.size)
       return @staged&.call(key, bytes) if append(key, record)
       singleton = { keys: [key], recs: [record], children: [] }
       raise Error.new('0A000', 'record exceeds page capacity after spilling') unless @codec.leaf_fits?(singleton, @capacity)
@@ -35,7 +35,7 @@ module JedNative
     end
 
     # Store a record whose key must be new; false when it is taken.
-    def insert(key, record, bytes = record[:size])
+    def insert(key, record, bytes = record.size)
       return false if include?(key)
       put(key, record, bytes)
       true

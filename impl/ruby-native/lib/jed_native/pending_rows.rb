@@ -185,33 +185,33 @@ module JedNative
     def count = @node[:keys].length
     def data = { count: count }
     def value(slot, column)
-      value = @node[:recs][slot][:row][column]
+      value = @node[:recs][slot].row[column]
       value.is_a?(StoredValue) ? value.resolve : value
     end
     # A value written here has its chain from its record.
     def storage_reference(slot, column)
       record = @node[:recs][slot]
-      value = record[:row][column]
+      value = record.row[column]
       return value if value.is_a?(StoredValue)
-      record.dig(:carried, column) || [record, column] if %i[external external_comp].include?(record[:forms][column])
+      record.carried&.[](column) || [record, column] if %i[external external_comp].include?(record.forms[column])
     end
     # A pending version holds its own values.
     def long_value(_row, _column) = nil
     def keep_long_value(_row, _column, value) = value
     def large?(_slot, _column) = false
-    def null_at?(slot, column) = @node[:recs][slot][:row][column].nil?
+    def null_at?(slot, column) = @node[:recs][slot].row[column].nil?
     def payload_length(slot, column)
-      value = @node[:recs][slot][:row][column]
+      value = @node[:recs][slot].row[column]
       value.is_a?(StoredValue) ? value.payload_length : value.is_a?(String) ? value.bytesize : nil
     end
     def units(slot, selected = nil)
       record = @node[:recs][slot]
       pages = slabs = 0
-      record[:forms].each_with_index do |form, column|
+      record.forms.each_with_index do |form, column|
         next if form == :inline || selected && !selected.include?(column)
-        value = record[:row][column]
+        value = record.row[column]
         length = value.is_a?(StoredValue) ? value.payload_length : @codec.value_payload(@columns[column][:type], value).bytesize
-        stored = form == :external_comp ? record[:comps][column].bytesize : length
+        stored = form == :external_comp ? record.comps[column].bytesize : length
         slab = @codec.chain_capacity(@capacity)
         pages += (stored + slab - 1) / slab if %i[external external_comp].include?(form)
         slabs += (length + @capacity - 1) / @capacity if %i[inline_comp external_comp].include?(form)
@@ -220,7 +220,7 @@ module JedNative
     end
     def large_units
       @large_units ||= @columns.each_index.with_object({}) do |column, found|
-        next if @node[:recs].all? { |record| record[:forms][column] == :inline }
+        next if @node[:recs].all? { |record| record.forms[column] == :inline }
         sums = @node[:recs].each_index.map { |slot| units(slot, [column]) }
         found[column] = [sums.sum(&:first), sums.sum(&:last)].freeze
       end.freeze
@@ -233,7 +233,7 @@ module JedNative
     def initialize(pool, page, columns, records)
       super(pool, page, columns)
       @records = records
-      @resident = RecordLeaf.new({ keys: records.map { |record| record[:key] }, recs: records, children: [] }, columns, pool.codec, pool.codec.payload_capacity(pool.page_size))
+      @resident = RecordLeaf.new({ keys: records.map { |record| record.key }, recs: records, children: [] }, columns, pool.codec, pool.codec.payload_capacity(pool.page_size))
     end
     def [](key) = %i[keys recs].include?(key) ? @resident[key] : super
     def records = @records

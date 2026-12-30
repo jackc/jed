@@ -111,26 +111,25 @@ module JedNative
         records = stored[:rows].each_with_index.map do |row, index|
           key = imported ? stored[:storage_keys][index] : resident_storage_key(stored, codec, row, index, ordinals)
           values, forms, comps, size = storage_record_plan(shape, key.freeze, row, codec, capacity)
-          record = { key: key, row: values, table: shape, forms: forms, comps: comps, size: size, pointer_tag: codec.cap_tag(capacity) }
-          carried = carried_chains(row, forms)
-          record[:carried] = carried if carried
+          record = LeafRecord.new(key, values, shape, forms, comps, size, codec.cap_tag(capacity))
+          record.carried = carried_chains(row, forms)
           record
         end
         order = records.each_index.to_a
-        order.sort_by! { |index| records[index][:key] } unless records.each_cons(2).all? { |left, right| left[:key] < right[:key] }
-        entries = EntryList.build(order.map { |index| records[index][:key] }, order.map { |index| stored[:rows][index] })
+        order.sort_by! { |index| records[index].key } unless records.each_cons(2).all? { |left, right| left.key < right.key }
+        entries = EntryList.build(order.map { |index| records[index].key }, order.map { |index| stored[:rows][index] })
         scan_units = {}.compare_by_identity
         records.each_with_index { |record, index| (units = record_scan_units(record, capacity)) && scan_units[stored[:rows][index]] = units }
         tree = if records.empty?
           nil
         elsif imported
-          codec.tree_from_profile(stored[:storage_tree_profile], records.map { |record| [record[:key], record] })
+          codec.tree_from_profile(stored[:storage_tree_profile], records.map { |record| [record.key, record] })
         elsif (staged = @staged_tables&.[](name))
           staged.primary
         else
           # Page splits follow the order in which the rows were written, except by row id.
           records = order.map { |index| records[index] } if ordinals.empty?
-          codec.patch_tree(stored[:native_primary_tree], records.map { |record| [record[:key], record] }, capacity)
+          codec.patch_tree(stored[:native_primary_tree], records.map { |record| [record.key, record] }, capacity)
         end
         types = ordinals.map { |ordinal| stored[:columns][ordinal][:type] }
         collations = ordinals.map { |ordinal| stored[:columns][ordinal][:collation] == 'C' ? nil : stored[:columns][ordinal][:collation] }

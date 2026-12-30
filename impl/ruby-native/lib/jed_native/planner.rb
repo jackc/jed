@@ -132,7 +132,7 @@ module JedNative
       return if forms.all?(:inline)
       carried = row.is_a?(CarriedRow) ? row.storage_references : @carried_values&.[](row)
       carried = carried&.select do |column, source|
-        source.is_a?(Array) && %i[external external_comp].include?(forms[column]) && source[0][:forms][source[1]] == forms[column]
+        source.is_a?(Array) && %i[external external_comp].include?(forms[column]) && source[0].forms[source[1]] == forms[column]
       end
       carried unless carried.nil? || carried.empty?
     end

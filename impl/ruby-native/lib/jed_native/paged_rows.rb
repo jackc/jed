@@ -122,7 +122,7 @@ module JedNative
         raw = page(index)
         raise Error.new('XX001', 'expected a B-tree leaf') unless raw[:type] == FileFormat::PAGE_LEAF
         keys, regions = @codec.parse_pax_leaf(raw[:payload], raw[:item_count], columns)
-        raise Error.new('XX001', 'leaf keys are not strictly ascending') unless keys.each_cons(2).all? { |a, b| a < b }
+        raise Error.new('XX001', 'leaf keys are not strictly ascending') unless (1...keys.length).all? { |i| keys[i - 1] < keys[i] }
         { keys: keys, regions: regions, count: raw[:item_count], schema: columns }
       end
     rescue Error
@@ -282,19 +282,35 @@ module JedNative
     end
 
     def records
-      codec = @pool.codec
-      shape = record_table
-      self[:keys].each_with_index.map do |key, slot|
-        row = @columns.each_index.map { |column| storage_reference(slot, column) || value(slot, column) }
-        forms = row.map { |value| value.is_a?(StoredValue) ? value.form : :inline }
-        comps = row.map { |value| value.is_a?(StoredValue) ? value.compressed_block : nil }
-        size = key.bytesize + row.each_with_index.sum do |value, column|
-          if @columns[column][:key_at] then 0
-          else codec.fixed_width(@columns[column]) || (value.is_a?(StoredValue) ? value.stored_bytes.bytesize : 0)
-          end
-        end
-        { key: key, row: row, table: shape, forms: forms, comps: comps, size: size, pointer_tag: (codec.encrypted? ? Crypto::TAG : 0) }
+      codec, table, stored = @pool.codec, record_table, data
+      keys, regions = stored[:keys], stored[:regions]
+      shape = codec.leaf_shape(table)
+      columns = codec.region_slots(shape, regions, keys.length)
+      slots = columns.empty? ? Array.new(keys.length, EMPTY) : columns.transpose
+      spill = columns.any? { |column| column.include?(:own) }
+      tag = codec.encrypted? ? Crypto::TAG : 0
+      fixed = shape.fixed_bytes
+      variable = shape.kinds.each_index.reject { |column| shape.fixed_width(column) }.map { |column| regions[column][:ends] }
+      Array.new(keys.length) do |slot|
+        size = keys[slot].bytesize + fixed
+        variable.each { |ends| size += ends[slot] - (slot.zero? ? 0 : ends[slot - 1]) }
+        PagedRecord.new(self, stored, slot, table, size, slots[slot], !spill || !slots[slot].include?(:own), tag)
       end
+    rescue Error
+      raise
+    rescue StandardError => error
+      raise Error.new('XX001', error.message)
+    end
+
+    # The row of a slot in storage form: a variable-width value stays as the page has it.
+    def stored_row(regions, slot)
+      @columns.each_index.map do |column|
+        StoredValue.from_region(self, regions[column], slot, column) || @pool.codec.leaf_value(regions[column], @columns[column], slot, @pool.fetch_page)
+      end
+    rescue Error
+      raise
+    rescue StandardError => error
+      raise Error.new('XX001', error.message)
     end
 
     def storage_reference(slot, column) = StoredValue.from_leaf(self, slot, column)

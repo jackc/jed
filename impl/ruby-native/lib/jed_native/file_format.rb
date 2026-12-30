@@ -1300,7 +1300,7 @@ module JedNative
     # A catalog record plan for the catalog tree.
     def catalog_record(key, body, cap)
       forms, comps, size = plan_record(CATALOG_TABLE, key, [body], cap)
-      { key: key, row: [body], table: CATALOG_TABLE, forms: forms, comps: comps, size: size, pointer_tag: cap_tag(cap) }
+      LeafRecord.new(key, [body], CATALOG_TABLE, forms, comps, size, cap_tag(cap))
     end
 
     # The catalog tree of a from-scratch image: every entry put in ascending key order into an empty
@@ -2263,37 +2263,35 @@ module JedNative
     # stored value (nil for NULL), an external pointer standing in as zero bytes of its size (a
     # pointer's bytes never decide a leaf's size — it is always its own dictionary entry).
     def rec_measure_vals(rec)
-      rec[:mvals] ||= begin
-        cols = leaf_table_cols(rec[:table])
-        vals = cols.each_with_index.map do |c, ci|
-          v = rec[:row][ci]
-          if c[:key_at] || v.nil? then nil
-          elsif fixed_width(c) then fixed_slot(c, v)
-          else
-            case rec[:forms][ci]
-            when :external then [TAG_EXTERNAL].pack("C") + "\x00".b * (EXTERNAL_PTR_LEN - 1 + rec.fetch(:pointer_tag, @crypto ? Crypto::TAG : 0))
-            when :external_comp then [TAG_EXTERNAL_COMP].pack("C") + "\x00".b * (EXTERNAL_COMP_PTR_LEN - 1 + rec.fetch(:pointer_tag, @crypto ? Crypto::TAG : 0))
-            when :inline_comp
-              [TAG_INLINE_COMP].pack("C") + u32(value_payload(c[:type], v).bytesize) + u16(rec[:comps][ci].bytesize) + rec[:comps][ci].to_s
-            else leaf_inline(c, v)
-            end
+      cols = leaf_table_cols(rec.table)
+      vals = cols.each_with_index.map do |c, ci|
+        v = rec.row[ci]
+        if c[:key_at] || v.nil? then nil
+        elsif fixed_width(c) then fixed_slot(c, v)
+        else
+          case rec.forms[ci]
+          when :external then [TAG_EXTERNAL].pack("C") + "\x00".b * (EXTERNAL_PTR_LEN - 1 + rec.pointer_tag)
+          when :external_comp then [TAG_EXTERNAL_COMP].pack("C") + "\x00".b * (EXTERNAL_COMP_PTR_LEN - 1 + rec.pointer_tag)
+          when :inline_comp
+            [TAG_INLINE_COMP].pack("C") + u32(value_payload(c[:type], v).bytesize) + u16(rec.comps[ci].bytesize) + rec.comps[ci].to_s
+          else leaf_inline(c, v)
           end
         end
-        size = rec[:key].bytesize + cols.each_with_index.sum { |c, ci| leaf_value_size(c, vals[ci]) }
-        raise "record plan size #{rec[:size]} != record_size #{size}" unless size == rec[:size]
-
-        vals
       end
+      size = rec.key.bytesize + cols.each_with_index.sum { |c, ci| leaf_value_size(c, vals[ci]) }
+      raise "record plan size #{rec.size} != record_size #{size}" unless size == rec.size
+
+      vals
     end
 
     # The payload size of a leaf holding these record plans, measured in full.
     def full_leaf_size(recs)
       return 3 if recs.empty?
-      table = recs[0][:table]
+      table = recs[0].table
       cols = leaf_table_cols(table)
       mv = recs.map { |r| rec_measure_vals(r) }
       vals = cols.each_index.map { |ci| mv.map { |m| m[ci] } }
-      leaf_payload_size(cols, recs.map { |r| r[:key] }, vals, tree_fixed_key?(table))
+      leaf_payload_size(cols, recs.map { |r| r.key }, vals, tree_fixed_key?(table))
     end
 
     # A value's content payload P(v) — the bytes stored in the overflow chain when externalized: raw
@@ -2335,12 +2333,13 @@ module JedNative
           end
         end
       end
+      size = key.bytesize + inline.sum
+      max = record_max(cap, cols.size)
+      return [LeafRecord.inline_forms(cols.size), LeafRecord.no_blocks(cols.size), size] if size <= max
+
       forms = Array.new(cols.size, :inline)
       comps = Array.new(cols.size)
       cur = inline.dup
-      size = key.bytesize + inline.sum
-      max = record_max(cap, cols.size)
-      return [forms, comps, size] if size <= max
 
       # Pass 1 — compress (lz4.md): payload >= S_COMPRESS, largest inline-plain encoded size first,
       # ties by ascending index; adopt iff the encoded compressed form is strictly smaller.
@@ -2415,9 +2414,6 @@ module JedNative
       indices[0]
     end
 
-    # Emit one record's on-disk bytes (key_len | key | values), spilling external columns to overflow
-    # pages drawn via `alloc` (large-values.md §12/§13). `rec` is a plan hash
-    # { key:, row:, table:, forms:, comps: } from plan_record.
     # One value's on-disk body given its disposition (the value codec, unchanged across row-major and PAX):
     # inline-plain is encode_value; the large-value forms carry a pointer / inline block and allocate
     # overflow chains via `alloc` (large-values.md §12/§13). `comp` is the LZ4 block for a compressed form.
@@ -2466,44 +2462,6 @@ module JedNative
       sep_keys.each { |k| off += k.bytesize; out << u32(off) }
       sep_keys.each { |k| out << k }
       out
-    end
-
-    # Emit a v24 leaf's payload COLUMN-MAJOR (format.md "Leaf node"): values are encoded in
-    # (record, column) order (so overflow chains allocate deterministically), then assembled as
-    # key dir (N end offsets) | key blob | col dir (K+1) | per region: flags byte, then null bitmap +
-    # dense untagged slots (fixed-width) or an N-entry end-offset value directory + tagged bodies
-    # (variable; NULL = a zero-length span). The node's records are record plans. `chains` knows the
-    # chains that committed records have.
-    def emit_leaf_pax(node, cap, alloc, pages, retain: nil, chains: nil)
-      recs = node[:recs]
-      shape = leaf_shape(recs[0][:table])
-      cols = shape.cols
-      vals = Array.new(cols.size) { [] }
-      recs.each do |rec|
-        cols.each_with_index do |c, ci|
-          v = rec[:row][ci]
-          vals[ci] <<
-            if c[:key_at]
-              body = v.nil? ? nil : encode_value(c[:type], v).byteslice(1..)
-              unless body && rec[:key].byteslice(c[:key_at], body.bytesize) == body
-                raise "a key column's value is not recoverable from its key"
-              end
-
-              nil
-            elsif v.nil? then nil # a zero-filled slot / a zero-length span
-            elsif shape.fixed_width(ci) then fixed_slot(c, v)
-            elsif chains && (rec[:forms][ci] == :external || rec[:forms][ci] == :external_comp)
-              chains.place(rec, ci, v, alloc) do |chain, allocate|
-                emit_value(c, v, rec[:forms][ci], rec[:comps][ci], cap, allocate, pages, chain: chain)
-              end
-            else emit_value(c, v, rec[:forms][ci], rec[:comps][ci], cap, alloc, pages, retain: retain)
-            end
-        end
-      end
-      payload, = encode_leaf(cols, recs.map { |r| r[:key] }, vals, shape.fixed_key)
-      raise "emitted leaf differs in size from its measure" unless payload.bytesize == leaf_size(node)
-
-      payload
     end
 
     def pack(sizes, cap)
@@ -2658,8 +2616,7 @@ module JedNative
 
     def node_leaf?(node) = node[:children].empty?
 
-    # A LEAF's `recs[i]` is the record PLAN for keys[i] — a hash { key:, row:, table:, forms:, comps:,
-    # size: } whose `size` is the on-disk (post-spill) record size (large-values.md §12). The tree
+    # A LEAF's `recs[i]` is the LeafRecord for keys[i], whose `size` is the on-disk (post-spill) record size (large-values.md §12). The tree
     # splits on `size`; the actual pointer bytes (with allocated overflow pages) are emitted later by
     # serialize_tree. An INTERIOR node has no recs (v24) — its payload is the separators themselves.
     def node_payload(node, cap = nil)
@@ -2872,7 +2829,7 @@ module JedNative
       sorted.each_with_index do |t, ti|
         pairs = table_entries(t).map do |key, row|
           forms, comps, size = plan_record(t, key, row, cap)
-          [key, { key: key, row: row, table: t, forms: forms, comps: comps, size: size, pointer_tag: (cap_tag(cap)) }]
+          [key, LeafRecord.new(key, row, t, forms, comps, size, cap_tag(cap))]
         end
         tree = t.key?(:physical_tree) ? t[:physical_tree] : build_tree(pairs, cap)
         root_data[ti], next_index = serialize_tree(tree, next_index, cap, data_pages)
@@ -4001,10 +3958,11 @@ module JedNative
     # (ends the N end offsets, body the tagged value blob). `cols` are the table's column defs.
     def parse_pax_leaf(payload, n, cols)
       size = payload.bytesize
-      rd16 = lambda do |at|
-        raise "PAX leaf directory overruns page" if at + 2 > size
+      # `count` big-endian u16s from `at`.
+      directory = lambda do |at, count|
+        raise "PAX leaf directory overruns page" if at + 2 * count > size
 
-        payload.byteslice(at, 2).unpack1("n")
+        payload.unpack("n#{count}", offset: at)
       end
       raise "PAX leaf has no flags byte" if size.zero?
 
@@ -4014,13 +3972,13 @@ module JedNative
       pos = 1
       key_len = nil
       if (flags & LEAF_FIXED_KEY) != 0
-        key_len = rd16.call(pos)
+        key_len = directory.call(pos, 1)[0]
         pos += 2
         raise "PAX leaf fixed key length is zero" if key_len.zero?
       end
       prefix = "".b
       if (flags & LEAF_KEY_PREFIX) != 0
-        p = rd16.call(pos)
+        p = directory.call(pos, 1)[0]
         pos += 2
         raise "PAX leaf key prefix is empty" if p.zero?
         raise "PAX leaf key prefix overruns page" if pos + p > size
@@ -4033,26 +3991,28 @@ module JedNative
         stride = key_len - prefix.bytesize
         raise "PAX leaf key blob overruns page" if pos + n * stride > size
 
-        keys = (0...n).map { |i| prefix + payload.byteslice(pos + i * stride, stride) }
+        keys = Array.new(n) { |i| payload.byteslice(pos + i * stride, stride) }
         pos += n * stride
       else
-        key_end = (0...n).map { |i| rd16.call(pos + 2 * i) }
+        key_end = directory.call(pos, n)
         pos += 2 * n
-        raise "PAX leaf key directory not ascending" unless key_end.each_cons(2).all? { |a, b| a <= b }
+        raise "PAX leaf key directory not ascending" unless ascending?(key_end)
         raise "PAX leaf key blob overruns page" if pos + (key_end.last || 0) > size
 
-        keys = (0...n).map do |i|
-          lo = i.zero? ? 0 : key_end[i - 1]
-          prefix + payload.byteslice(pos + lo, key_end[i] - lo)
+        low = 0
+        keys = key_end.map do |finish|
+          start, low = low, finish
+          payload.byteslice(pos + start, finish - start)
         end
-        pos += key_end.last || 0
+        pos += low
       end
+      keys.map! { |key| prefix + key } unless prefix.empty?
       k = cols.size
       col_dir = pos
-      col_start = (0..k).map { |c| rd16.call(pos + 2 * c) }
+      col_start = directory.call(pos, k + 1)
       pos += 2 * (k + 1)
       raise "PAX leaf column directory start mismatch" unless col_start[0] == pos
-      raise "PAX leaf column directory not ascending" unless col_start.each_cons(2).all? { |a, b| a <= b }
+      raise "PAX leaf column directory not ascending" unless ascending?(col_start)
       raise "PAX leaf column regions overrun page" if col_start[k] > size
 
       regions = cols.each_with_index.map do |c, ci|
@@ -4067,166 +4027,179 @@ module JedNative
         end
         raise "PAX leaf region has no kind byte" if region.empty?
 
-        kind = region.getbyte(0)
-        if w
-          bm = (n + 7) / 8
-          raise "fixed region extent mismatch" if region.bytesize < 1 + bm
-
-          bitmap = region.byteslice(1, bm)
-          rest = region.byteslice((1 + bm)..)
-          null = ->(i) { (bitmap.getbyte(i / 8) & (0x80 >> (i % 8))) != 0 }
-          case kind
-          when REGION_PLAIN
-            raise "fixed region extent mismatch" unless rest.bytesize == n * w
-
-            { width: w, bitmap: bitmap, body: rest }
-          when REGION_BITS
-            raise "bit region on a column it does not apply to" unless bits_col?(c)
-            raise "bit region extent mismatch" unless rest.bytesize == bm
-
-            body = (0...n).map do |i|
-              bit = (rest.getbyte(i / 8) >> (7 - i % 8)) & 1
-              raise "bit region sets a NULL's value bit" if bit == 1 && null.call(i)
-
-              bit == 1 ? "\x01".b : "\x00".b
-            end.join.b
-            raise "bit region sets a padding bit" if (n % 8).positive? && (rest.getbyte(bm - 1) & (0xFF >> (n % 8))) != 0
-
-            { width: w, bitmap: bitmap, body: body }
-          when REGION_OFFSETS
-            raise "base-plus-offsets region on a column it does not apply to" unless offset_col?(c)
-            raise "base-plus-offsets region extent mismatch" if rest.bytesize < w + 1
-
-            base = be_uint(rest.byteslice(0, w))
-            bw = rest.getbyte(w)
-            raise "base-plus-offsets offset width is invalid" unless [0, 1, 2, 4].include?(bw) && bw < w
-            raise "base-plus-offsets region extent mismatch" unless rest.bytesize == w + 1 + n * bw
-
-            body = (0...n).map do |i|
-              next "\x00".b * w if null.call(i)
-
-              v = base + be_uint(rest.byteslice(w + 1 + i * bw, bw))
-              raise "base-plus-offsets value overflows its width" if v >= (1 << (8 * w))
-
-              be_bytes(v, w)
-            end.join.b
-            { width: w, bitmap: bitmap, body: body }
-          when REGION_OFFSETS_EXC
-            raise "base-plus-offsets region on a column it does not apply to" unless offset_col?(c)
-            raise "exception region extent mismatch" if rest.bytesize < w + 2
-
-            base = be_uint(rest.byteslice(0, w))
-            bw = rest.getbyte(w)
-            e = rest.getbyte(w + 1)
-            raise "exception region offset width is invalid" unless [0, 1, 2, 4].include?(bw) && bw < w
-            raise "exception region count is invalid" unless e.between?(1, PFOR_MAX_EXC)
-
-            offs = w + 2 + e * (w + 2)
-            raise "exception region extent mismatch" unless rest.bytesize == offs + n * bw
-
-            rows = (0...e).map { |k| rest.byteslice(w + 2 + 2 * k, 2).unpack1("n") }
-            raise "exception rows are not strictly ascending" unless rows.each_cons(2).all? { |a, b| a < b }
-
-            exc = {}
-            rows.each_with_index do |row, k|
-              raise "exception row is out of range or NULL" if row >= n || null.call(row)
-              raise "exception row's offset is not zero" unless be_uint(rest.byteslice(offs + row * bw, bw)).zero?
-
-              exc[row] = rest.byteslice(w + 2 + 2 * e + k * w, w)
-            end
-            body = (0...n).map do |i|
-              next "\x00".b * w if null.call(i)
-              next exc[i] if exc.key?(i)
-
-              v = base + be_uint(rest.byteslice(offs + i * bw, bw))
-              raise "base-plus-offsets value overflows its width" if v >= (1 << (8 * w))
-
-              be_bytes(v, w)
-            end.join.b
-            { width: w, bitmap: bitmap, body: body }
-          else
-            raise "invalid region kind #{kind} for a fixed-width column"
-          end
-        else
-          spans =
-            case kind
-            when REGION_PLAIN
-              raise "variable region extent mismatch" if region.bytesize < 1 + 2 * n
-
-              ends = (0...n).map { |i| region.byteslice(1 + 2 * i, 2).unpack1("n") }
-              raise "variable region value directory not ascending" unless ends.each_cons(2).all? { |a, b| a <= b }
-              raise "variable region extent mismatch" unless 1 + 2 * n + (ends.last || 0) == region.bytesize
-
-              (0...n).map { |i| region.byteslice(1 + 2 * n + (i.zero? ? 0 : ends[i - 1]), ends[i] - (i.zero? ? 0 : ends[i - 1])) }
-            when REGION_DICT
-              raise "dictionary region on a column it does not apply to" unless string_col?(c)
-              raise "dictionary region extent mismatch" if region.bytesize < 3
-
-              d = region.byteslice(1, 2).unpack1("n")
-              raise "dictionary entry count out of range" unless d.between?(1, 256)
-              raise "dictionary region extent mismatch" if region.bytesize < 3 + 2 * d
-
-              ends = (0...d).map { |i| region.byteslice(3 + 2 * i, 2).unpack1("n") }
-              raise "dictionary directory not ascending" unless ends.each_cons(2).all? { |a, b| a <= b }
-              raise "dictionary region extent mismatch" unless 3 + 2 * d + ends.last + n == region.bytesize
-
-              entries = (0...d).map { |i| region.byteslice(3 + 2 * d + (i.zero? ? 0 : ends[i - 1]), ends[i] - (i.zero? ? 0 : ends[i - 1])) }
-              region.byteslice(3 + 2 * d + ends.last, n).each_byte.map do |code|
-                raise "dictionary code out of range" unless code < d
-
-                entries[code]
-              end
-            when REGION_PACKED
-              aw = packed_width(c)
-              raise "packed-array region on a column it does not apply to" unless aw
-              raise "packed-array region extent mismatch" if region.bytesize < 1 + n + aw + 1
-
-              counts = region.byteslice(1, n).unpack("C*")
-              base = be_uint(region.byteslice(1 + n, aw))
-              b = region.getbyte(1 + n + aw)
-              total = counts.sum { |m| m == 255 ? 0 : m }
-              raise "packed-array bit width is invalid" if b > 8 * aw
-              raise "packed-array region extent mismatch" unless region.bytesize == 1 + n + aw + 1 + (total * b + 7) / 8
-
-              bits = be_uint(region.byteslice((1 + n + aw + 1)..))
-              nbits = 8 * ((total * b + 7) / 8)
-              taken = 0
-              counts.map do |m|
-                next "".b if m == 255
-                next "\x00\x00\x00".b if m.zero?
-
-                out = "\x00\x01\x00".b + u32(m) + u32(1)
-                m.times do
-                  taken += b
-                  v = base + ((bits >> (nbits - taken)) & ((1 << b) - 1))
-                  raise "packed-array element overflows its width" if v >= (1 << (8 * aw))
-
-                  out << be_bytes(v, aw)
-                end
-                out
-              end
-            else
-              raise "invalid region kind #{kind} for a variable-width column"
-            end
-          body = +"".b
-          ends = spans.map do |s|
-            unless s.empty?
-              tag = s.getbyte(0)
-              if string_col?(c)
-                raise "a string column holds the tag 0x00" if tag.zero?
-              elsif tag == TAG_INLINE_BARE
-                raise "the tag 0x05 outside a string column"
-              end
-              raise "the tag 0x01 inside a leaf region" if tag == 0x01
-
-              body << s
-            end
-            body.bytesize
-          end
-          { ends: ends, body: body, spans: spans }
-        end
+        w ? parse_fixed_region(region, n, c, w) : parse_variable_region(region, n, c)
       end
       [keys, regions, { flags: flags, key_len: key_len, prefix: prefix, col_dir: col_dir }]
+    end
+
+    def ascending?(offsets)
+      low = 0
+      offsets.all? { |offset| offset >= low && (low = offset) }
+    end
+
+    def parse_fixed_region(region, n, c, w)
+      kind = region.getbyte(0)
+      bm = (n + 7) / 8
+      raise "fixed region extent mismatch" if region.bytesize < 1 + bm
+
+      bitmap = region.byteslice(1, bm)
+      rest = region.byteslice((1 + bm)..)
+      case kind
+      when REGION_PLAIN
+        raise "fixed region extent mismatch" unless rest.bytesize == n * w
+
+        body = rest
+      when REGION_BITS
+        raise "bit region on a column it does not apply to" unless bits_col?(c)
+        raise "bit region extent mismatch" unless rest.bytesize == bm
+        raise "bit region sets a padding bit" if (n % 8).positive? && (rest.getbyte(bm - 1) & (0xFF >> (n % 8))) != 0
+
+        bits = rest.unpack1("B#{n}")
+        nulls = bitmap.unpack1("B#{n}")
+        raise "bit region sets a NULL's value bit" if nulls.include?("1") && (0...n).any? { |i| nulls.getbyte(i) == 49 && bits.getbyte(i) == 49 }
+
+        body = bits.tr("01", "\x00\x01").b
+      when REGION_OFFSETS
+        raise "base-plus-offsets region on a column it does not apply to" unless offset_col?(c)
+        raise "base-plus-offsets region extent mismatch" if rest.bytesize < w + 1
+
+        bw = rest.getbyte(w)
+        raise "base-plus-offsets offset width is invalid" unless [0, 1, 2, 4].include?(bw) && bw < w
+        raise "base-plus-offsets region extent mismatch" unless rest.bytesize == w + 1 + n * bw
+
+        body = expand_offsets(region_offsets(rest, w + 1, n, bw), bitmap, be_uint(rest.byteslice(0, w)), w)
+      when REGION_OFFSETS_EXC
+        raise "base-plus-offsets region on a column it does not apply to" unless offset_col?(c)
+        raise "exception region extent mismatch" if rest.bytesize < w + 2
+
+        bw = rest.getbyte(w)
+        e = rest.getbyte(w + 1)
+        raise "exception region offset width is invalid" unless [0, 1, 2, 4].include?(bw) && bw < w
+        raise "exception region count is invalid" unless e.between?(1, PFOR_MAX_EXC)
+
+        offs = w + 2 + e * (w + 2)
+        raise "exception region extent mismatch" unless rest.bytesize == offs + n * bw
+
+        rows = rest.unpack("n#{e}", offset: w + 2)
+        raise "exception rows are not strictly ascending" unless rows.each_cons(2).all? { |a, b| a < b }
+
+        offsets = region_offsets(rest, offs, n, bw)
+        rows.each do |row|
+          raise "exception row is out of range or NULL" if row >= n || (bitmap.getbyte(row / 8) & (0x80 >> (row % 8))) != 0
+          raise "exception row's offset is not zero" unless offsets[row].zero?
+        end
+        body = expand_offsets(offsets, bitmap, be_uint(rest.byteslice(0, w)), w)
+        rows.each_with_index { |row, k| body[row * w, w] = rest.byteslice(w + 2 + 2 * e + k * w, w) }
+      else
+        raise "invalid region kind #{kind} for a fixed-width column"
+      end
+      { width: w, bitmap: bitmap, body: body }
+    end
+
+    def region_offsets(bytes, at, n, width)
+      return Array.new(n, 0) if width.zero?
+
+      bytes.unpack("#{ { 1 => 'C', 2 => 'n', 4 => 'N' }.fetch(width)}#{n}", offset: at)
+    end
+
+    # The slots that `offsets` from `base` stand for; a NULL's is zero whatever its offset.
+    def expand_offsets(offsets, bitmap, base, w)
+      present = clear_nulls(offsets, bitmap)
+      raise "base-plus-offsets value overflows its width" if base + (present.compact.max || 0) >= (1 << (8 * w))
+
+      base -= LeafEncoder::STORED_SHIFT[w]
+      pack_integers(present.map { |offset| offset && offset + base }, w)
+    end
+
+    def parse_variable_region(region, n, c)
+      kind = region.getbyte(0)
+      case kind
+      when REGION_PLAIN
+        raise "variable region extent mismatch" if region.bytesize < 1 + 2 * n
+
+        ends = region.unpack("n#{n}", offset: 1)
+        raise "variable region value directory not ascending" unless ascending?(ends)
+        raise "variable region extent mismatch" unless 1 + 2 * n + (ends.last || 0) == region.bytesize
+
+        body = region.byteslice((1 + 2 * n)..)
+      when REGION_DICT
+        raise "dictionary region on a column it does not apply to" unless string_col?(c)
+        raise "dictionary region extent mismatch" if region.bytesize < 3
+
+        d = region.unpack1("n", offset: 1)
+        raise "dictionary entry count out of range" unless d.between?(1, 256)
+        raise "dictionary region extent mismatch" if region.bytesize < 3 + 2 * d
+
+        entry_ends = region.unpack("n#{d}", offset: 3)
+        raise "dictionary directory not ascending" unless ascending?(entry_ends)
+        raise "dictionary region extent mismatch" unless 3 + 2 * d + entry_ends.last + n == region.bytesize
+
+        low = 0
+        entries = entry_ends.map do |finish|
+          start, low = low, finish
+          region.byteslice(3 + 2 * d + start, finish - start)
+        end
+        codes = region.unpack("C#{n}", offset: 3 + 2 * d + low)
+        raise "dictionary code out of range" if (codes.max || 0) >= d
+
+        body, ends = joined_spans(codes.map { |code| entries[code] })
+      when REGION_PACKED
+        body, ends = joined_spans(packed_spans(region, n, c))
+      else
+        raise "invalid region kind #{kind} for a variable-width column"
+      end
+      string = string_col?(c)
+      low = 0
+      ends.each do |finish|
+        next if finish == low
+
+        tag = body.getbyte(low)
+        if string
+          raise "a string column holds the tag 0x00" if tag.zero?
+        elsif tag == TAG_INLINE_BARE
+          raise "the tag 0x05 outside a string column"
+        end
+        raise "the tag 0x01 inside a leaf region" if tag == 0x01
+
+        low = finish
+      end
+      { ends: ends, body: body }
+    end
+
+    def joined_spans(spans)
+      at = 0
+      [spans.join.b, spans.map { |span| at += span.bytesize }]
+    end
+
+    def packed_spans(region, n, c)
+      aw = packed_width(c)
+      raise "packed-array region on a column it does not apply to" unless aw
+      raise "packed-array region extent mismatch" if region.bytesize < 1 + n + aw + 1
+
+      counts = region.byteslice(1, n).unpack("C*")
+      base = be_uint(region.byteslice(1 + n, aw))
+      b = region.getbyte(1 + n + aw)
+      total = counts.sum { |m| m == 255 ? 0 : m }
+      raise "packed-array bit width is invalid" if b > 8 * aw
+      raise "packed-array region extent mismatch" unless region.bytesize == 1 + n + aw + 1 + (total * b + 7) / 8
+
+      bits = be_uint(region.byteslice((1 + n + aw + 1)..))
+      nbits = 8 * ((total * b + 7) / 8)
+      taken = 0
+      counts.map do |m|
+        next "".b if m == 255
+        next "\x00\x00\x00".b if m.zero?
+
+        out = "\x00\x01\x00".b + u32(m) + u32(1)
+        m.times do
+          taken += b
+          v = base + ((bits >> (nbits - taken)) & ((1 << b) - 1))
+          raise "packed-array element overflows its width" if v >= (1 << (8 * aw))
+
+          out << be_bytes(v, aw)
+        end
+        out
+      end
     end
 
     # Decode value (record i, column c) from a parsed v24 leaf region: nil from the bitmap (fixed) or
@@ -4858,4 +4831,6 @@ end
 require_relative "checksum_kernels"
 require_relative "user_type_codec"
 require_relative "definition_codec"
+require_relative "leaf_records"
 require_relative "leaf_measure"
+require_relative "leaf_encoder"

@@ -457,7 +457,7 @@ module JedNative
         entry = entry.merge(columns: old[:columns]) if known
         rows = if known && in_place.call(old[:rows].tree, tree)
                  old[:rows]
-               elsif tree && tree[:children].empty? && !tree[:recs].any? { |record| record[:forms]&.any? { |form| form == :external || form == :external_comp } }
+               elsif tree && tree[:children].empty? && !tree[:recs].any? { |record| !record.inline? && record.forms.any? { |form| form == :external || form == :external_comp } }
                  # large-values.md §15.2: a root leaf is re-read from the page the commit just wrote,
                  # so a value that went to an overflow chain keeps that chain at the next rewrite. A
                  # leaf with no chain is byte-identical either way and stays resident.

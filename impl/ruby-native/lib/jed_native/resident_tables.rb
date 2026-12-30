@@ -68,9 +68,9 @@ module JedNative
       return @carried_values[row] if @carried_values.key?(row)
       return unless table.dig(:native_primary_metadata, :scan_units)&.key?(row)
       record = tree_record(statistics_codec, table[:native_primary_tree], stored_row_key(table, row))
-      record[:forms].each_index.filter_map do |column|
-        next unless %i[external external_comp].include?(record[:forms][column])
-        [column, record.dig(:carried, column) || [record, column]]
+      record.forms.each_index.filter_map do |column|
+        next unless %i[external external_comp].include?(record.forms[column])
+        [column, record.carried&.[](column) || [record, column]]
       end.to_h
     end
 
@@ -151,17 +151,17 @@ module JedNative
 
     # The overflow pages and decompression slabs that reading each spilled column of a record costs.
     def record_scan_units(record, capacity)
-      return if record[:forms].all?(:inline)
+      return if record.inline?
       codec = statistics_codec
       units = {}
-      record[:forms].each_with_index do |form, index|
+      record.forms.each_with_index do |form, index|
         next if form == :inline
-        value = record[:row][index]
-        length = value.is_a?(StoredValue) ? value.payload_length : codec.value_payload(record[:table][:columns][index][:type], value).bytesize
+        value = record.row[index]
+        length = value.is_a?(StoredValue) ? value.payload_length : codec.value_payload(record.table[:columns][index][:type], value).bytesize
         slab = codec.chain_capacity(capacity)
         pages = case form
                 when :external then (length + slab - 1) / slab
-                when :external_comp then (record[:comps][index].bytesize + slab - 1) / slab
+                when :external_comp then (record.comps[index].bytesize + slab - 1) / slab
                 else 0
                 end
         slabs = %i[inline_comp external_comp].include?(form) ? (length + capacity - 1) / capacity : 0

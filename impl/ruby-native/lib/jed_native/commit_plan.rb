@@ -35,10 +35,10 @@ module JedNative
 
     # Yields the first page of the chain the value keeps, or nil and what allocates its fresh one.
     def place(record, column, value, alloc)
-      source, position = record.dig(:carried, column) || [record, column]
+      source, position = record.carried&.[](column) || [record, column]
       pages = @committed.dig(source, position)
       # A value read from a compacted image names its chain.
-      pages ||= value.each_overflow_page.to_a if value.is_a?(StoredValue) && value.form == record[:forms][column]
+      pages ||= value.each_overflow_page.to_a if value.is_a?(StoredValue) && value.form == record.forms[column]
       if pages
         @kept_pages.concat(pages)
         bytes = yield pages.first, alloc
@@ -53,7 +53,7 @@ module JedNative
     # The leaves of `replaced` left the tree, and this commit's records are committed.
     def adopt(replaced)
       replaced.each { |node| node[:recs].each { |record| @committed.delete(record) } if node[:children]&.empty? && node[:recs] }
-      @written.each_key { |record| record.delete(:carried) }
+      @written.each_key { |record| record.carried = nil }
       @committed.merge!(@written)
     end
   end
@@ -214,13 +214,13 @@ module JedNative
     # the same values.
     def held_record?(node, record)
       return false unless node
-      node = node[:children][@codec.child_slot(node, record[:key])] until node[:children].empty?
-      slot = node[:keys].bsearch_index { |key| key >= record[:key] }
-      return false unless slot && node[:keys][slot] == record[:key]
+      node = node[:children][@codec.child_slot(node, record.key)] until node[:children].empty?
+      slot = node[:keys].bsearch_index { |key| key >= record.key }
+      return false unless slot && node[:keys][slot] == record.key
       old = node[:recs][slot]
       return old.equal?(record) if node.is_a?(Hash)
       stored = ->(value) { value.is_a?(StoredValue) ? value.stored_bytes : value }
-      old[:row].map(&stored) == record[:row].map(&stored)
+      old.row.map(&stored) == record.row.map(&stored)
     end
 
     # A table's entry as a reader of the committed file has it.
@@ -426,7 +426,7 @@ module JedNative
     def fresh_table_tree(table)
       pairs = @codec.table_entries(table).map do |key, row|
         forms, comps, size = @codec.plan_record(table, key, row, @capacity)
-        [key, { key: key, row: row, table: table, forms: forms, comps: comps, size: size, pointer_tag: (@codec.cap_tag(@capacity)) }]
+        [key, LeafRecord.new(key, row, table, forms, comps, size, @codec.cap_tag(@capacity))]
       end
       @codec.build_tree(pairs, @capacity)
     end
@@ -501,14 +501,13 @@ module JedNative
     def place_chains(node, overflow)
       slab = @codec.chain_capacity(@capacity)
       node[:recs].each do |record|
-        forms = record[:forms]
-        next if forms.all?(:inline)
-        forms.each_with_index do |form, column|
+        next if record.inline?
+        record.forms.each_with_index do |form, column|
           next unless form == :external || form == :external_comp
-          value = record[:row][column]
-          length = if form == :external_comp then record[:comps][column].bytesize
+          value = record.row[column]
+          length = if form == :external_comp then record.comps[column].bytesize
                    elsif value.is_a?(StoredValue) then value.stored_length
-                   else @codec.value_payload(record[:table][:columns][column][:type], value).bytesize
+                   else @codec.value_payload(record.table[:columns][column][:type], value).bytesize
                    end
           @chains.place(record, column, value, -> { @allocator.allocate }) do |chain, allocate|
             ((length + slab - 1) / slab).times { overflow[allocate.call] = true } unless chain

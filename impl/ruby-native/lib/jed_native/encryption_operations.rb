@@ -129,7 +129,7 @@ module JedNative
     def rebuilt_record(writer, capacity, table, key, row)
       values = row.map { |value| value.is_a?(StoredValue) ? value.resolve : value }
       forms, comps, size = writer.plan_record(table, key, values, capacity)
-      { key: key, row: values, table: table, forms: forms, comps: comps, size: size, pointer_tag: writer.cap_tag(capacity) }
+      LeafRecord.new(key, values, table, forms, comps, size, writer.cap_tag(capacity))
     end
 
     def rekey_file(target)

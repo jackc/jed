@@ -41,8 +41,8 @@ module JedNative
     end
 
     def same_tree_record?(left, right)
-      left[:row] == right[:row] && left[:forms] == right[:forms] && left[:comps] == right[:comps] &&
-        same_leaf_columns?(leaf_shape(left[:table]), leaf_shape(right[:table]))
+      left.row == right.row && left.forms == right.forms && left.comps == right.comps &&
+        same_leaf_columns?(leaf_shape(left.table), leaf_shape(right.table))
     end
 
     # A patch compares one pair of shapes for every record; the last pair's answer is kept.
@@ -78,7 +78,7 @@ module JedNative
             records.fetch(key) do
               # A skewed or unavailable index is retained verbatim and is not
               # seekable. Its stored keys need not match the loaded collation.
-              if pairs.empty? || index_columns?(pairs.first[1][:table][:columns])
+              if pairs.empty? || index_columns?(pairs.first[1].table[:columns])
                 index_record(key, gin)
               else
                 raise KeyError, 'stored primary key has no corresponding row'

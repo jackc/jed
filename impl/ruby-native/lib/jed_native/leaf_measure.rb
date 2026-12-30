@@ -17,10 +17,12 @@ module JedNative
       @per_record = (fixed_key ? 0 : 2) + 2 * @variable
       @bits = kinds.count(:bits)
       @tracked = kinds.each_index.select { |i| %i[offsets string packed].include?(kinds[i]) }.freeze
+      # What the fixed-width columns take of each record.
+      @fixed_bytes = kinds.each_index.sum { |i| kinds[i] == :elided ? 0 : fixed_width(i) || 0 }
       freeze
     end
 
-    attr_reader :tracked
+    attr_reader :tracked, :fixed_bytes
 
     def fixed_width(index) = %i[string packed plain].include?(@kinds[index]) ? nil : @widths[index]
     def same_layout?(other) = equal?(other) || @layout == other.layout
@@ -33,56 +35,70 @@ module JedNative
     end
   end
 
-  # One offsets column's present slots, as ascending unsigned integers.
+  # One offsets column's present slots, as ascending integers.
   class OffsetsMeasure
-    def initialize(width, facts)
+    NARROWER = [0, 1, 2, 4].freeze
+
+    def initialize(width, slots)
       @width = width
-      @sorted = facts.compact.sort!
+      @sorted = slots.compact.sort!
     end
 
     def add(value) = value && LeafMeasure.insert(@sorted, value)
     def remove(value) = value && LeafMeasure.delete(@sorted, value)
+    def saving(count) = layout(count)[0]
 
-    # The first term of FileFormat#offsets_plan, without choosing a base or exception rows.
-    def saving(count)
-      sorted, w, m = @sorted, @width, @sorted.length
-      bw = m.zero? ? 0 : LeafMeasure.offset_width(sorted[-1] - sorted[0])
-      bw = w if bw > w
-      saving = bw < w ? count * (w - bw) - (w + 1) : 0
-      saving = 0 if saving.negative?
-      return saving if bw.zero?
-
-      limit = FileFormat::PFOR_MAX_EXC
-      [0, 1, 2, 4].each do |xbw|
-        break if xbw >= bw
-
-        reach = (1 << (8 * xbw)) - 1
-        fewest = nil
-        below = 0
-        while below <= limit && below < m && (fewest.nil? || below < fewest)
-          top = sorted[below] + reach
-          above = 0
-          above += 1 while below + above <= limit && sorted[m - 1 - above] > top
-          exceptions = below + above
-          fewest = exceptions if exceptions <= limit && (fewest.nil? || exceptions < fewest)
-          below += 1
+    # As FileFormat#offsets_plan: [saving, base, offset width, how many values are stored whole].
+    def layout(count)
+      sorted, w = @sorted, @width
+      return [[count * w - (w + 1), 0].max, nil, 0, 0] if sorted.empty?
+      base = sorted[0]
+      bw = [LeafMeasure.offset_width(sorted[-1] - base), w].min
+      saving = bw < w ? [count * (w - bw) - (w + 1), 0].max : 0
+      whole = 0
+      unless bw.zero?
+        kind_one = bw
+        NARROWER.each do |narrow|
+          break if narrow >= kind_one
+          fewest, below = fewest_exceptions((1 << (8 * narrow)) - 1)
+          next unless fewest
+          saved = count * (w - narrow) - (fewest + 1) * (w + 2)
+          saving, base, bw, whole = saved, sorted[below], narrow, fewest if saved > saving
         end
-        next unless fewest
-
-        saved = count * (w - xbw) - (fewest + 1) * (w + 2)
-        saving = saved if saved > saving
       end
-      saving
+      [saving, base, bw, whole]
+    end
+
+    private
+
+    # The fewest values that no range of `reach` over a present value covers, and the place of the
+    # lowest value that leaves so few. nil when more than a region may store whole.
+    def fewest_exceptions(reach)
+      sorted, m, limit = @sorted, @sorted.length, FileFormat::PFOR_MAX_EXC
+      fewest = best = nil
+      below = 0
+      while below <= limit && below < m && (fewest.nil? || below < fewest)
+        top = sorted[below] + reach
+        above = 0
+        above += 1 while below + above <= limit && sorted[m - 1 - above] > top
+        exceptions = below + above
+        fewest, best = exceptions, below if exceptions <= limit && (fewest.nil? || exceptions < fewest)
+        below += 1
+      end
+      [fewest, best]
     end
   end
 
-  # One string column's dictionary: the distinct plain values with their use counts, the entries that
+  # One string column's dictionary: the distinct plain values with their use counts, how many entries
   # are never shared (:own), and the bytes of the spans that repeat an entry (a value and its tag).
   class DictionaryMeasure
-    def initialize(facts)
-      @uses = Hash.new(0)
-      @nulls = @own = @repeated = 0
-      facts.each { |fact| add(fact) }
+    def initialize(slots)
+      @uses = slots.tally
+      @nulls = @uses.delete(nil) || 0
+      @own = @uses.delete(:own) || 0
+      @repeated = 0
+      @uses.each { |string, uses| @repeated += (uses - 1) * (1 + string.bytesize) if uses > 1 }
+      @uses.default = 0
     end
 
     def add(fact)
@@ -119,15 +135,15 @@ module JedNative
 
   # One integer-array column: the counts and bounds that size its packed form.
   class PackedMeasure
-    def initialize(width, facts)
+    def initialize(width, slots)
       @width = width
       @unpackable = @empty = @arrays = @elements = 0
       @lows, @highs = [], []
-      facts.each { |fact| add(fact) }
+      slots.each { |slot| add(slot) }
     end
 
-    def add(fact) = adjust(fact, 1)
-    def remove(fact) = adjust(fact, -1)
+    def add(slot) = adjust(fact(slot), 1)
+    def remove(slot) = adjust(fact(slot), -1)
 
     def saving(count)
       return 0 if @unpackable.positive?
@@ -139,6 +155,20 @@ module JedNative
     end
 
     private
+
+    # An integer array's span as [elements, least, greatest], :empty, or :unpackable, by the admission
+    # rule of FileFormat#packed_plan.
+    def fact(span)
+      return span && :unpackable unless span.is_a?(String)
+      return :empty if span == "\x00\x00\x00".b
+      return :unpackable unless span.bytesize >= 11 && span.getbyte(0).zero? && span.getbyte(1) == 1 && span.getbyte(2).zero?
+
+      count, lower = span.unpack('NN', offset: 3)
+      return :unpackable unless count.between?(1, 254) && lower == 1 && span.bytesize == 11 + count * @width
+
+      elements = span.unpack({ 2 => 'n*', 4 => 'N*', 8 => 'Q>*' }.fetch(@width), offset: 11)
+      [count, *elements.minmax]
+    end
 
     def adjust(fact, step)
       case fact
@@ -190,10 +220,10 @@ module JedNative
       table = nil
       @weight = 0
       records.each do |record|
-        @weight += record[:size]
-        next if record[:table].equal?(table)
+        @weight += record.size
+        next if record.table.equal?(table)
 
-        table = record[:table]
+        table = record.table
         shape = codec.leaf_shape(table)
         @shape ||= shape
         @mixed = true unless @shape.same_layout?(shape)
@@ -209,16 +239,16 @@ module JedNative
       return false if @mixed
 
       if after
-        shape = codec.leaf_shape(after[:table])
+        shape = codec.leaf_shape(after.table)
         return false unless @shape.same_layout?(shape)
 
         @shape = shape
       end
-      @weight += (after ? after[:size] : 0) - (before ? before[:size] : 0)
+      @weight += (after ? after.size : 0) - (before ? before.size : 0)
       if @columns
-        old = before && codec.leaf_facts(before, @shape)
-        new = after && codec.leaf_facts(after, @shape)
-        @columns.each_with_index do |column, i|
+        old = before&.slots(codec, @shape)
+        new = after&.slots(codec, @shape)
+        @columns.each do |i, column|
           column.remove(old[i]) if old
           column.add(new[i]) if new
         end
@@ -242,6 +272,12 @@ module JedNative
       @weight + @shape.overhead(records.length) - prefix_saving(records) - column_saving(codec, records)
     end
 
+    # One tracked column's measure, nil for any other column.
+    def column(codec, records, index)
+      return unless @shape.tracked.include?(index)
+      (@columns ||= build_columns(codec, records))[index]
+    end
+
     private
 
     # The records of a leaf ascend by key, so its first and last key bound the shared prefix.
@@ -249,7 +285,7 @@ module JedNative
       count = records.length
       return 0 if count < 2
 
-      low, high = records[0][:key], records[-1][:key]
+      low, high = records[0].key, records[-1].key
       limit = [low.bytesize, high.bytesize, 0xFFFF].min
       length = 0
       length += 1 while length < limit && low.getbyte(length) == high.getbyte(length)
@@ -261,23 +297,25 @@ module JedNative
 
       @columns ||= build_columns(codec, records)
       count = records.length
-      @columns.sum { |column| column.saving(count) }
+      @columns.sum { |_, column| column.saving(count) }
     end
 
+    # Each tracked column's measure, by column.
     def build_columns(codec, records)
-      facts = records.map { |record| codec.leaf_facts(record, @shape) }
-      @shape.tracked.each_with_index.map do |column, slot|
-        values = facts.map { |fact| fact[slot] }
-        case @shape.kinds[column]
-        when :offsets then OffsetsMeasure.new(@shape.widths[column], values)
-        when :string then DictionaryMeasure.new(values)
-        else PackedMeasure.new(@shape.widths[column], values)
-        end
+      rows = records.map { |record| record.slots(codec, @shape) }
+      @shape.tracked.to_h do |column|
+        slots = rows.map { |row| row[column] }
+        measure = case @shape.kinds[column]
+                  when :offsets then OffsetsMeasure.new(@shape.widths[column], slots)
+                  when :string then DictionaryMeasure.new(slots)
+                  else PackedMeasure.new(@shape.widths[column], slots)
+                  end
+        [column, measure]
       end
     end
   end
 
-  # The codec's side of leaf sizing: a table's shape, a record's facts, and a node's measure.
+  # The codec's side of leaf sizing: a table's shape, and a node's measure.
   module LeafSizing
     # The records and pages of an index tree carry its column list, by identity: a table may have no
     # columns either, and a GIN tree's separators are cut from its run keys (gin.md §4.5). Array.new:
@@ -286,7 +324,6 @@ module JedNative
     GIN_TABLE = { columns: Array.new.freeze }.freeze
     INDEX_SHAPE = LeafShape.new([].freeze, false, [], [])
     LEAF_SHAPES = 64
-    INTEGER_SLOTS = { 'i16' => 1 << 15, 'i32' => 1 << 31, 'i64' => 1 << 63 }.freeze
 
     def index_leaf_columns(kind) = (kind == 'gin' ? GIN_TABLE : INDEX_TABLE)[:columns]
 
@@ -294,11 +331,11 @@ module JedNative
 
     EMPTY_LIST = [].freeze
     def index_record(key, gin = false)
-      { key: key, row: EMPTY_LIST, table: gin ? GIN_TABLE : INDEX_TABLE, forms: EMPTY_LIST, comps: EMPTY_LIST, size: key.bytesize }
+      LeafRecord.new(key, EMPTY_LIST, gin ? GIN_TABLE : INDEX_TABLE, EMPTY_LIST, EMPTY_LIST, key.bytesize)
     end
 
     # The separator a leaf's first record copies up.
-    def leaf_separator(key, record) = record[:table].equal?(GIN_TABLE) ? gin_separator(key) : key.dup
+    def leaf_separator(key, record) = record.table.equal?(GIN_TABLE) ? gin_separator(key) : key.dup
 
     # A table's shape, cached by the identity of what defines it.
     def leaf_shape(table)
@@ -329,43 +366,6 @@ module JedNative
       elsif (element = packed_width(col)) then [:packed, element]
       else [:plain, nil]
       end
-    end
-
-    # What each tracked column's saving needs to know of one record, cached on the record plan.
-    def leaf_facts(record, shape)
-      record[:facts] ||= shape.tracked.map do |i|
-        value = record[:row][i]
-        next if value.nil?
-
-        col = shape.cols[i]
-        case shape.kinds[i]
-        when :offsets
-          bias = INTEGER_SLOTS[col[:type]]
-          bias && value.is_a?(Integer) ? value + bias : be_uint(fixed_slot(col, value))
-        when :string
-          if record[:forms][i] != :inline then :own
-          elsif value.is_a?(StoredValue) then value.planning_payload.b.freeze
-          else value.b.freeze
-          end
-        else
-          if record[:forms][i] != :inline then :unpackable
-          else packed_fact(value.is_a?(StoredValue) ? value.stored_bytes : leaf_inline(col, value), shape.widths[i])
-          end
-        end
-      end
-    end
-
-    # A non-NULL integer array's span as [elements, least, greatest], :empty, or :unpackable, by the
-    # admission rule of FileFormat#packed_plan.
-    def packed_fact(span, width)
-      return :empty if span == "\x00\x00\x00".b
-      return :unpackable unless span.bytesize >= 11 && span.getbyte(0).zero? && span.getbyte(1) == 1 && span.getbyte(2).zero?
-
-      count, lower = span.unpack('NN', offset: 3)
-      return :unpackable unless count.between?(1, 254) && lower == 1 && span.bytesize == 11 + count * width
-
-      elements = span.unpack({ 2 => 'n*', 4 => 'N*', 8 => 'Q>*' }.fetch(width), offset: 11)
-      [count, *elements.minmax]
     end
 
     # The payload size of a leaf holding these record plans.

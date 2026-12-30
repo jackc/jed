@@ -19,8 +19,10 @@ module JedNative
       def to_s = @value.compressed_bytes
     end
 
-    def self.from_leaf(leaf, slot, column)
-      region = leaf.data[:regions].fetch(column)
+    def self.from_leaf(leaf, slot, column) = from_region(leaf, leaf.data[:regions].fetch(column), slot, column)
+
+    # `region` is the leaf's region of `column`.
+    def self.from_region(leaf, region, slot, column)
       return nil if region[:width]
 
       low = slot.zero? ? 0 : region[:ends][slot - 1]
