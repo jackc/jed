@@ -61,7 +61,10 @@ module JedNative
 
     # The inputs aggregate `index` keeps of the group being folded.
     def retain(index, values) = @inputs.push([@state[0], index], values)
-    def distinct?(index, key) = @seen.insert([@state[0], index, *key])
+
+    # Several arguments are one row value.
+    def distinct?(index, key) = @seen.insert([@state[0], index, key.length == 1 ? key.first : key])
+
     def unique?(index, key) = @unique.insert([@state[0], index, key])
 
     def close
@@ -77,6 +80,7 @@ module JedNative
   # once a row is refused its reservation (memory.md §6.6.1). In memory a group
   # keeps its aggregates' running states, measured as scratch would hold them.
   class HandoverGroups < SpilledGroups
+    # `bytes` are what the running values that can change size hold.
     Resident = Struct.new(:states, :bytes)
 
     def initialize(engine, calls, charged: true)
@@ -86,7 +90,7 @@ module JedNative
       @takes = calls.each_index.map do |index|
         engine.aggregate_intake(calls[index], ->(values) { @group.states[index].add.call(values) }, charged: charged)
       end
-      @resizing = calls.each_index.reject { |index| fixed_size?(calls[index]) }
+      @fixed = calls.map { |call| fixed_size?(call) }
     end
 
     def fold(key, row)
@@ -97,8 +101,10 @@ module JedNative
         accepted = @held.reserve(MemorySchedule::ENTRY + measure(key) + open(key))
         @engine.charge_state_entry
       end
-      @takes.each { |take| take.call(row) }
-      accepted = false unless @resizing.empty? || resize
+      @takes.each_with_index do |take, index|
+        take.call(row)
+        accepted = false unless @fixed[index] || resize(index)
+      end
       hand_over unless accepted
     end
 
@@ -127,18 +133,19 @@ module JedNative
 
     # Opens the group of `key`, and answers what its state holds.
     def open(key)
-      @group = @table[key] = Resident.new(@calls.map { |call| @engine.aggregate_state(call) })
-      packed = @group.states.map { |state| CompositeValue.new(state.pack.call) }
-      @group.bytes = resizing_bytes
-      LogicalMemory.value_bytes(0) + measure(packed)
+      states = @calls.map { |call| @engine.aggregate_state(call) }
+      bytes = states.map { |state| measure(state.pack.call) }
+      @group = @table[key] = Resident.new(states, bytes)
+      LogicalMemory.value_bytes(0) + bytes.sum { |payload| MemorySchedule::VALUE + payload }
     end
 
-    def resize
-      before, @group.bytes = @group.bytes, resizing_bytes
-      @held.reserve(@group.bytes - before)
+    # Reserves what the last fold added to aggregate `index`.
+    def resize(index)
+      bytes = @group.bytes
+      before, bytes[index] = bytes[index], measure(@group.states[index].pack.call)
+      before == bytes[index] || @held.reserve(bytes[index] - before)
     end
 
-    def resizing_bytes = @resizing.sum { |index| measure(@group.states[index].pack.call) }
     def measure(values) = values.sum { |value| LogicalMemory.value_bytes(value) }
 
     def hand_over
@@ -214,8 +221,8 @@ module JedNative
       @take ||= @engine.aggregate_intake(@call, method(:add), charged: @groups.charged, seen: DistinctInputs.new(@groups, @index))
     end
 
-    # What a new group holds, read before the first input is folded.
-    def start = @start ||= running.pack.call
+    # What a new group holds.
+    def start = @start ||= @engine.aggregate_state(@call).pack.call
 
     def add(values)
       running.load.call(@groups.packed(@index))
@@ -414,12 +421,14 @@ module JedNative
     def finish(state)
       return super if host?
       return rank(state) if hypothetical?
+      # The fraction is computed before its inputs are sorted.
+      fraction = @engine.direct_arguments(@call, @call.args, []).first unless @call.value == 'mode'
       sorter = ExternalSorter.new(@engine) { |left, right| @engine.order_compare(left.last, right.last, orders.first) }
       retained(state) do |values|
         image = @engine.sort_key_images(values)
         sorter.push(image.first.equal?(values.first) ? values : values + image)
       end
-      @call.value == 'mode' ? mode(sorter) : percentiles(sorter)
+      @call.value == 'mode' ? mode(sorter) : percentiles(sorter, fraction)
     ensure
       sorter&.close
     end
@@ -464,10 +473,9 @@ module JedNative
       winner
     end
 
-    def percentiles(rows)
+    def percentiles(rows, fraction)
       sorted = RowSpool.new(@engine)
       rows.each { |row| sorted.push(row) }
-      fraction = @engine.direct_arguments(@call, @call.args, []).first
       return if sorted.empty? || fraction.nil?
       return percentile(sorted, fraction) unless fraction.is_a?(Array)
       shape = { dimensions: fraction.dimensions, lower_bounds: fraction.lower_bounds } if fraction.is_a?(ArrayValue)

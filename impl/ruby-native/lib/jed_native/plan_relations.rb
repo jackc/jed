@@ -320,6 +320,8 @@ module JedNative
       none = plan.limit&.zero?
       profile&.at(:join, step)
       table = join_table(shape, plan.relations[last], inputs[last]) unless none && order.length == 2
+      # The table holds a spooled build side's rows by itself.
+      inputs[last].close if table && @spilling
       profile&.at(probe ? :scan : :join, probe ? driver : step)
       probes, joined, passed = none ? [0, 0, 0] : stream_matches(plan, step, last, shape, left_rows, inputs[last], table, output, probe && driver)
       trace_join(plan, last, table, probes)
@@ -396,7 +398,8 @@ module JedNative
       read = rows.length
       keep_rows(rows, filter) if filter
       @plan_run.profile&.scan(index, read, rows.length)
-      rows
+      # A computed relation is held in memory until its filter has run.
+      @spilling ? stage_rows(plan.touched[index]).take(rows) : rows
     end
 
     def base_rows(plan, index, left, filter)
@@ -435,7 +438,7 @@ module JedNative
         rows = RowBuffer.new(self, mask: mask)
         shared.rows.length.times { charge(CostSchedule::CTE_SCAN_ROW) }
         shared.rows.each { |row| rows << row }
-        @spilling ? stage_rows(mask).take(rows) : rows
+        rows
       else function_rows(plan, index, left, mask)
       end
     end
@@ -450,7 +453,6 @@ module JedNative
     # The rows of a finished query as a stage's rows.
     def stage_result(result, mask)
       rows = RowBuffer.adopt(self, result.rows, result.instance_variable_get(:@native_memory_owner), mask: mask)
-      return stage_rows(mask).take(rows) if @spilling
       rows.remeasure if @query_memory
       rows
     end
