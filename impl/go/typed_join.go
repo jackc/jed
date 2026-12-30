@@ -161,15 +161,13 @@ func (r *typedReader) selectedAt(pos int) bool {
 	return r.selected[pos/typedBatchRows][i/64]&(uint64(1)<<(63-i%64)) != 0
 }
 
-func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []bool, env *evalEnv, m *costMeter, out *rowSpool, pushed bool) leafFold {
+func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []bool, env *evalEnv, m *costMeter, out *rowSpool, pushed, chain bool) leafFold {
 	if len(store.colTypes) > maxTypedSlots {
 		return nil
 	}
 	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, env, m) || membershipInput(p) != nil) &&
 		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
-	loop := len(p.rels) == 2 && p.phys.hashJoin == nil && (p.isAgg || joinProjection(p)) && !db.laneTools().relationsOff &&
-		(m.canBatchCosts() || !db.laneTools().ceilingOff)
-	if !single && !loop && !db.typedJoinEligible(p, m) {
+	if !single && !chain && !db.typedJoinEligible(p, m) {
 		return nil
 	}
 	types := store.colTypes
@@ -329,20 +327,65 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 	return dst, present, nil
 }
 
+// A hash step has a logical interval for each input. A two-way driver
+// occupies its own interval. A multiway prefix already spans the entire
+// schema, including NULL placeholders for relations yet to be visited.
+type typedHashStep struct {
+	left, right *rowSpool
+	lo, ro      int
+	hash        *hashJoinPlan
+	onIndices   []int
+	prefix      bool
+}
+
+// Keep the dedicated binary reductions and positional orderings. A
+// prefix consumed by another join instead needs its bound columns.
+func bindHashOutput(p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwner, out *rowSpool, step typedHashStep) *typedMatches {
+	driver := physicalRelOrdinal(p, 0)
+	var inputs [2]*rowSpool
+	inputs[driver], inputs[1-driver] = step.left, step.right
+	combinedTypes := append(append([]colType(nil), inputs[0].native.source.types...), inputs[1].native.source.types...)
+	if (p.isAgg || own.projectJoin) && typedConsumerShape(p, env, m) && len(combinedTypes) <= maxTypedSlots {
+		if reader := bindTypedReader(p, env, combinedTypes); reader != nil {
+			if p.isAgg && reader.aggregatePositions(combinedTypes) {
+				reader.source = &typedRelation{types: combinedTypes}
+				out.pairs = newJoinPositions(inputs[:], driver, combinedTypes, nil, out.budget)
+				out.pairs.aggregate = reader
+			} else {
+				out.startTyped(reader, combinedTypes)
+			}
+		}
+	}
+	if !p.isAgg && !p.hasWindow && !p.distinct && p.distinctOn == 0 && len(p.order) > 0 && directOrder(p) && nativeOrderSlots(p.order, combinedTypes) {
+		out.pairs = newJoinPositions(inputs[:], driver, combinedTypes, p.order, out.budget)
+	}
+	on := p.joinOn(0)
+	var matches *typedMatches
+	if (out.native != nil || out.pairs != nil) && on != nil && len(combinedTypes) <= maxTypedSlots &&
+		!slices.ContainsFunc(combinedTypes, func(t colType) bool { return retainedBinary(&t) }) {
+		matches = bindMatches(p, env, combinedTypes, step.onIndices)
+	}
+	return matches
+}
+
 // A match is a pair of positions. Gather payloads only after the complete
 // bucket has been checked. ON still runs for every candidate, in order.
-func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
-	driver, inner := order[0], order[1]
-	probes, builds := inputs[driver].native, inputs[inner].native
+func (db *engine) joinTyped(p *selectPlan, step typedHashStep, env *evalEnv, m *costMeter, own *blockingOwner, position int) (*rowSpool, error) {
+	probes, builds := step.left.native, step.right.native
 	left, right := probes.source, builds.source
-	probe, types := joinKeyParts(p.phys.hashJoin, p.rels[driver].offset, false)
-	build, _ := joinKeyParts(p.phys.hashJoin, p.rels[inner].offset, true)
-	// The driver would be placed in a full-width spool, with the
-	// build slots NULL. Decline if that spool would need scratch.
+	probe, types := joinKeyParts(step.hash, step.lo, false)
+	build, _ := joinKeyParts(step.hash, step.ro, true)
+	emitLeft, _ := blockingStepKinds(p, step.onIndices)
+	// A physical prefix owns its placement until this step completes.
+	// Only a binary driver still needs to transfer its debit.
 	budget := int64(db.session.workMem)
-	placed := probes.retained + int64(probes.count)*int64(len(right.types))*memoryValue
-	if placed > budget {
-		return nil, nil
+	var placed, released int64
+	if !step.prefix {
+		released = probes.retained
+		placed = released + int64(probes.count)*int64(len(right.types))*memoryValue
+		if placed > budget {
+			return nil, nil
+		}
 	}
 	for i, t := range types {
 		if probe[i] < 0 || probe[i] >= len(left.types) || build[i] < 0 || build[i] >= len(right.types) {
@@ -365,7 +408,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		if placed > free {
 			return nil, nil
 		}
-		budget = min(budget, free-placed+probes.retained)
+		budget = min(budget, free-placed+released)
 	}
 	available := budget
 	var buildErr error
@@ -405,11 +448,13 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		if err := join.reserveDirect(placed); err != nil {
 			return nil, err
 		}
-		inputs[driver].release()
+		if !step.prefix {
+			step.left.release()
+		}
 		if err := join.reserveDirect(available - budget); err != nil {
 			return nil, err
 		}
-		inputs[inner].release()
+		step.right.release()
 		candidates = m.stateCharge()
 		defer candidates.releaseAll()
 	}
@@ -417,28 +462,15 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		return nil, buildErr
 	}
 	out := own.spool()
-	combinedTypes := append(append([]colType(nil), inputs[0].native.source.types...), inputs[1].native.source.types...)
-	if (p.isAgg || own.projectJoin) && typedConsumerShape(p, env, m) && len(combinedTypes) <= maxTypedSlots {
-		if reader := bindTypedReader(p, env, combinedTypes); reader != nil {
-			if p.isAgg && reader.aggregatePositions(combinedTypes) {
-				reader.source = &typedRelation{types: combinedTypes}
-				out.pairs = newJoinPositions(inputs, driver, combinedTypes, nil, out.budget)
-				out.pairs.aggregate = reader
-			} else {
-				out.startTyped(reader, combinedTypes)
-			}
-		}
-	}
-	if !p.isAgg && !p.hasWindow && !p.distinct && p.distinctOn == 0 && len(p.order) > 0 && directOrder(p) && nativeOrderSlots(p.order, combinedTypes) {
-		out.pairs = newJoinPositions(inputs, driver, combinedTypes, p.order, out.budget)
-	}
-	on := p.joinOn(0)
 	var matches *typedMatches
-	if (out.native != nil || out.pairs != nil) && on != nil && len(combinedTypes) <= maxTypedSlots &&
-		!slices.ContainsFunc(combinedTypes, func(t colType) bool { return retainedBinary(&t) }) {
-		matches = bindMatches(p, env, combinedTypes, on)
+	if step.prefix {
+		own.chain.start(position, out)
+		matches = own.chain.steps[position].typedMatches
+	} else {
+		matches = bindHashOutput(p, env, m, own, out, step)
 	}
-	row := make(storedRow, len(combinedTypes))
+	// Only a fallback needs a row to evaluate ON.
+	var row storedRow
 	var spare storedRow
 	var hits []int
 	var key []byte
@@ -469,14 +501,14 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			}
 			if !candidates.tryReserveDirect(size) {
 				columnsOnly = false
-				matched, err = db.spilledProbe(p, env, m, left, i, right, hits, driver, out, err)
+				matched, err = db.spilledProbe(p, env, m, left, i, right, hits, step, out, err)
 				hits = hits[:0]
 			}
 		}
 		if err != nil {
 			return nil, err
 		}
-		if len(hits) == 0 && p.joins[0].kind != joinLeft {
+		if len(hits) == 0 && !emitLeft {
 			continue
 		}
 		if matches != nil && len(hits) > typedBatchRows {
@@ -486,7 +518,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		// its suffix to the ordered evaluator at the first failed probe.
 		for matches != nil && len(hits) > 0 {
 			n := min(len(hits), typedBatchRows)
-			kept, ok, err := matches.emit(left, i, right, hits[:n], p.rels[driver].offset, p.rels[inner].offset, out, m)
+			kept, ok, err := matches.emit(left, i, right, hits[:n], step.lo, step.ro, out, m)
 			if err != nil {
 				return nil, err
 			}
@@ -498,7 +530,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			hits = hits[n:]
 		}
 		if len(hits) == 0 {
-			if matched || p.joins[0].kind != joinLeft {
+			if matched || !emitLeft {
 				continue
 			}
 			if out.pairs != nil {
@@ -508,7 +540,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 				continue
 			}
 			if out.native != nil {
-				ok, err := out.appendUnmatched(left, i, len(right.types))
+				ok, err := out.appendUnmatched(left, i, logicalJoinRowWidth(p)-len(left.types))
 				if err != nil {
 					return nil, err
 				}
@@ -518,37 +550,38 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			}
 		}
 		columnsOnly = false
-		left.readInto(i, row[p.rels[driver].offset:])
+		if row == nil {
+			row = make(storedRow, logicalJoinRowWidth(p))
+		}
+		left.readInto(i, row[step.lo:])
 		for _, j := range hits {
 			if err := m.PollStep(); err != nil {
 				return nil, err
 			}
-			right.readInto(j, row[p.rels[inner].offset:])
-			if on != nil {
-				ok, err := on.evalFilter(row, env, m)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					continue
-				}
+			right.readInto(j, row[step.ro:])
+			ok, err := p.testJoinStep(step.onIndices, row, env, m)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
 			}
 			if err := out.pushMatch(i, j, row, &spare); err != nil {
 				return nil, err
 			}
 			matched = true
 		}
-		if !matched && p.joins[0].kind == joinLeft {
+		if !matched && emitLeft {
 			for j := range right.types {
-				row[p.rels[inner].offset+j] = NullValue()
+				row[step.ro+j] = NullValue()
 			}
 			if err := out.pushMatch(i, -1, row, &spare); err != nil {
 				return nil, err
 			}
 		}
 	}
-	inputs[0].close()
-	inputs[1].close()
+	step.left.close()
+	step.right.close()
 	if columnsOnly {
 		if out.native != nil {
 			db.paths.add("join/typed", out.count, 0, -1)
@@ -594,7 +627,7 @@ func probeTypedBucket(entries []hashJoinEntry, key []byte, hits []int, m *costMe
 // Materialize only this probe's rejected candidate spool. Keep the
 // original ordinals for the ordered output and charge ON after the
 // entire bucket has been collected, as in blockingJoinSteps.
-func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *typedRelation, pos int, right *typedRelation, hits []int, driver int, out *rowSpool, probeErr error) (bool, error) {
+func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *typedRelation, pos int, right *typedRelation, hits []int, step typedHashStep, out *rowSpool, probeErr error) (bool, error) {
 	spool := newRowSpool(db)
 	defer spool.close()
 	for _, j := range hits {
@@ -605,8 +638,8 @@ func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *
 	if probeErr != nil {
 		return false, probeErr
 	}
-	row := make(storedRow, len(left.types)+len(right.types))
-	left.readInto(pos, row[p.rels[driver].offset:])
+	row := make(storedRow, logicalJoinRowWidth(p))
+	left.readInto(pos, row[step.lo:])
 	var spare storedRow
 	matched := false
 	err := spool.each(func(build storedRow) error {
@@ -615,12 +648,9 @@ func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *
 		if err := m.PollStep(); err != nil {
 			return err
 		}
-		copy(row[p.rels[1-driver].offset:], build)
-		if on := p.joinOn(0); on != nil {
-			ok, err := on.evalFilter(row, env, m)
-			if err != nil || !ok {
-				return err
-			}
+		copy(row[step.ro:], build)
+		if ok, err := p.testJoinStep(step.onIndices, row, env, m); err != nil || !ok {
+			return err
 		}
 		matched = true
 		return out.pushMatch(pos, j, row, &spare)
@@ -695,20 +725,32 @@ type typedMatches struct {
 	onInputs, touched [maxTypedSlots]bool
 }
 
-func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typedMatches {
+func bindMatches(p *selectPlan, env *evalEnv, types []colType, onIndices []int) *typedMatches {
 	x := &typedMatches{}
 	x.nativeInputs = true
-	mask := append(append([]bool(nil), p.relMasks[0]...), p.relMasks[1]...)
-	x.on = x.predicate(on, types, mask, env, true, &x.bound)
-	if x.on == nil {
-		return nil
+	mask := p.joinMask()
+	for _, k := range onIndices {
+		on := p.joinOn(k)
+		if on == nil {
+			continue
+		}
+		test := x.predicate(on, types, mask, env, true, &x.bound)
+		if test == nil {
+			return nil
+		}
+		// A reordered step can own several ON trees. Short-circuit
+		// between them without introducing a charge for a SQL AND.
+		if x.on != nil {
+			test = &leafPredicate{kind: reAnd, left: x.on, right: test, filterAnd: true}
+		}
+		x.on = test
 	}
 	x.bound += x.branchBound
 	x.input.columns = make([]batchColumn, len(types))
 	for i, t := range types {
 		// Unused slots are NULL in every input row. Keep that width
 		// for output and spill without gathering the same NULLs again.
-		if len(mask) == len(types) && !mask[i] {
+		if i < len(mask) && !mask[i] {
 			c := &x.input.columns[i]
 			for j := range c.nulls {
 				c.nulls[j] = 0xff
@@ -798,6 +840,9 @@ func (x *typedMatches) selection() ([4]uint64, int64, bool) {
 	pb := predicateBatch{native: &x.batch, rows: x.input.rows}
 	var active [4]uint64
 	selectionWords(&active, nil, pb.rows, false)
+	if x.on == nil {
+		return active, 0, true
+	}
 	keep := x.on.eval(&pb, &active, pb.rows).yes
 	return keep, pb.charge + x.batch.extra, !pb.failed
 }

@@ -9970,6 +9970,28 @@ def host_join_fold(out, probes, by_key, step)
     out << "query ITII rowsort" << sql << "----"
     out.concat(expected) << ""
   end
+  # A missing middle position cannot match by its own key. A later
+  # probe on the preserved ID still can. The same table occurs twice
+  # with different aliases and different uses of its nullable value.
+  by_id = probes.to_h { |id, _, v| [id, v] }
+  tuples = probes.flat_map do |id, k, v|
+    hits = by_key.fetch(k, []).reject { |i, _, _| i == id }
+    hits = [[nil, nil, nil]] if hits.empty?
+    hits.map { |_, key, w| [v, w, by_id[key], by_id[id]] }
+  end
+  terms = tuples.filter_map { |v, w, x, _| (v - w + x) * 3 if v && v > 0 && w && x }
+  totals = [terms.empty? ? "NULL" : terms.sum.to_s, tuples.count { |_, _, x, _| x }.to_s,
+            tuples.count { |_, _, _, y| y }.to_s, tuples.size.to_s]
+  chain = "#{join} LEFT JOIN probes e ON e.id=d.k LEFT JOIN probes z ON z.id=s.id"
+  direct = "SELECT sum(lane_scale(s.v-d.v+e.v,3)) FILTER (WHERE s.v>0),count(e.v),count(z.v),count(*) FROM #{chain}"
+  owned = "WITH p AS MATERIALIZED (SELECT e.v AS x,z.v AS y,s.v AS v,d.v AS w FROM #{chain}) " \
+          "SELECT sum(lane_scale(v-w+x,3)) FILTER (WHERE v>0),count(x),count(y),count(*) FROM p"
+  ref = "SELECT sum(CASE WHEN s.v>0 THEN (s.v-d.v+e.v)*3 END),count(e.v),count(z.v)," \
+        "count(*)#{ROW_FOLD_FILTER} FROM #{chain}"
+  [direct, owned, ref].each do |sql|
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "TIII", sql, totals)
+  end
   # Existence ignores multiplicity. The two selections partition the
   # probes including NULL keys. Check each against independent arithmetic.
   [true, false].each do |exists|

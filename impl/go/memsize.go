@@ -130,7 +130,14 @@ func (p *selectPlan) memoryMask(meter *costMeter) []bool {
 	if !meter.queryMemoryActive() {
 		return nil
 	}
-	var mask []bool
+	return p.joinMask()
+}
+
+func (p *selectPlan) joinMask() []bool {
+	if len(p.relMasks) == 1 {
+		return p.relMasks[0]
+	}
+	mask := make([]bool, 0, logicalJoinRowWidth(p))
 	for _, m := range p.relMasks {
 		mask = append(mask, m...)
 	}

@@ -18,10 +18,15 @@ struct Budget {
 }
 impl Budget {
     fn phase(&mut self, m: &Meter, parts: &[i64]) -> bool {
+        self.phase_with(m, 0, parts)
+    }
+    // The previously admitted spools are individually within work_mem.
+    // Only the query account limits their combined size.
+    fn phase_with(&mut self, m: &Meter, prior: i64, parts: &[i64]) -> bool {
         if parts.iter().any(|&n| n > self.work) {
             return false;
         }
-        let size = parts.iter().sum();
+        let size = prior + parts.iter().sum::<i64>();
         if size <= self.held {
             return true;
         }
@@ -203,7 +208,7 @@ fn read(
                     data.payload += crate::memsize::payload_bytes(&value);
                     data.keys.push(value);
                 }
-                if !budget.phase(m, &[prior, data.bytes() + row]) {
+                if !budget.phase_with(m, prior, &[data.bytes() + row]) {
                     failed = true;
                     return Ok(false);
                 }
@@ -421,38 +426,44 @@ impl Matches {
     }
 
     fn passes(&self, p: Pair, tests: &[&RExpr], m: &mut Meter) -> Result<bool> {
-        for _ in 1..tests.len() {
-            m.guard()?;
-            m.charge(operator_cost("and"))
-        }
-        for &expr in tests {
-            if !self.test(p, expr, m)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        passes(tests, m, |c| self.get(p, c))
     }
-    fn test(&self, p: Pair, e: &RExpr, m: &mut Meter) -> Result<bool> {
+}
+
+// Bind ON and WHERE directly to the relevant column positions. Each ON
+// owns its own left-deep AND prefix, even when a step has multiple ONs.
+fn passes(tests: &[&RExpr], m: &mut Meter, at: impl Fn(usize) -> Cell + Copy) -> Result<bool> {
+    for _ in 1..tests.len() {
         m.guard()?;
-        if let RExpr::And(l, r, _) = e {
-            m.charge(operator_cost("and"));
-            return Ok(self.test(p, l, m)? && self.test(p, r, m)?);
-        }
-        let RExpr::Compare { lhs, rhs, op, .. } = e else {
-            unreachable!()
-        };
-        let get = |x: &RExpr| match x {
-            RExpr::Column(c) => self.get(p, *c),
-            RExpr::ConstInt(n, _) => Some(*n),
-            _ => unreachable!(),
-        };
-        m.charge(operator_cost(op.op_name()));
-        m.guard()?;
-        let Some(rhs) = get(rhs) else {
+        m.charge(operator_cost("and"))
+    }
+    for &expr in tests {
+        if !test(expr, m, at)? {
             return Ok(false);
-        };
-        Ok(IntegerPredicate { op: *op, rhs }.passes(get(lhs)))
+        }
     }
+    Ok(true)
+}
+fn test(e: &RExpr, m: &mut Meter, at: impl Fn(usize) -> Cell + Copy) -> Result<bool> {
+    m.guard()?;
+    if let RExpr::And(l, r, _) = e {
+        m.charge(operator_cost("and"));
+        return Ok(test(l, m, at)? && test(r, m, at)?);
+    }
+    let RExpr::Compare { lhs, rhs, op, .. } = e else {
+        unreachable!()
+    };
+    let get = |x: &RExpr| match x {
+        RExpr::Column(c) => at(*c),
+        RExpr::ConstInt(n, _) => Some(*n),
+        _ => unreachable!(),
+    };
+    m.charge(operator_cost(op.op_name()));
+    m.guard()?;
+    let Some(rhs) = get(rhs) else {
+        return Ok(false);
+    };
+    Ok(IntegerPredicate { op: *op, rhs }.passes(get(lhs)))
 }
 
 struct Produced {

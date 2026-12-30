@@ -574,6 +574,26 @@ including host effects. Preserve existing dedicated reductions and
 early exit. Exercise these boundaries in the
 [join matrix](benchmarks.md#join-output-and-aggregate-inputs).
 
+**Multiway join output.** A prefix of the chosen physical join order
+is itself an input to the next join. Bind each demanded slot by its
+original relation and column, independently of its physical position.
+This includes keys or ON operands from any earlier relation, repeated
+aliases of one table and values used only by a later consumer. Keep a
+missing position through subsequent steps. Its columns read as NULL
+for later probes, predicates and projection. Another edge can still
+match a different, preserved relation. Retain multiplicity and the
+planner's ON ownership and candidate order at every step.
+
+For eligible resident integer layouts use positions or typed columns
+through every prefix, including mixed join strategies and registered
+keys. An accepted match can feed the next step immediately or enter a
+charged column buffer. Preserve the depth-first order and live probe
+lifetimes of indexed chains. Gather the final bindings through the
+same projection, CTE and aggregate interfaces as binary matches.
+Account separately for probes, prefix outputs and final aggregate
+inputs. An intermediate row reconstructed to evaluate an ON condition
+or a bound still counts as reconstruction.
+
 **Independent aggregate inputs.** Resolve each surviving row's group once,
 including when no aggregate accepts it. A whole-table fold uses its
 single accumulator set even on empty input. Within that window each

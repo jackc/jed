@@ -97,3 +97,50 @@ SELECT sum(lane_scale(v+w,3)) FILTER (WHERE i=4) FROM p
 statement error 54P01
 SELECT sum(lane_scale(s.v+d.w,3)) FILTER (WHERE s.id<3),count(*)
 FROM probes s LEFT JOIN targets d ON d.k=s.k
+
+# The second join rejects the very ID that supplied its key. A
+# singleton becomes a missing position. Check the two aliases with
+# different arithmetic signs, including the six pairs for probe 2.
+# max_cost: 5000
+query ITIII rowsort
+SELECT s.id%2,sum(lane_scale(s.v-d.w+e.w,3)) FILTER (WHERE s.id<3),count(d.w),count(e.w),count(*)
+FROM probes s LEFT JOIN targets d ON d.k=s.k AND d.id<>s.id
+LEFT JOIN targets e ON e.k=d.k AND e.id<>d.id GROUP BY s.id%2
+----
+0
+NULL
+5
+4
+8
+1
+45
+3
+3
+7
+
+# The last edge uses the preserved driver. Probe 6 matches there
+# even though neither of the two earlier edges supplied a position.
+# work_mem: 1
+# max_cost: 5000
+query TTIII nosort
+WITH p AS MATERIALIZED (SELECT e.w AS a,s.id AS i,d.w AS y,z.w AS u,s.v AS x
+ FROM probes s LEFT JOIN targets d ON d.k=s.k AND d.id<>s.id
+ LEFT JOIN targets e ON e.k=d.k AND e.id<>d.id
+ LEFT JOIN targets z ON z.id=s.id)
+SELECT sum(lane_scale(x-y+a,3)) FILTER (WHERE i<3),sum(lane_scale(u,1)),count(y),count(a),count(*) FROM p
+----
+45
+20
+8
+7
+15
+
+# max_cost: 5000
+statement error 22003
+SELECT sum(lane_scale(s.v+d.w+e.w,3)) FILTER (WHERE s.id=4)
+FROM probes s JOIN targets d ON d.k=s.k JOIN targets e ON e.id=d.id
+
+# max_cost: 20
+statement error 54P01
+SELECT sum(lane_scale(s.v-d.w+e.w,3)) FILTER (WHERE s.id<3),count(*)
+FROM probes s LEFT JOIN targets d ON d.k=s.k LEFT JOIN targets e ON e.k=d.k

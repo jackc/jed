@@ -298,6 +298,18 @@ in the reported input scans too. Require all 192 secondary
 hits to use the expected covering or fetched access before ON filtering.
 Host tests also check the selected positions actually received in batches.
 
+Extend each of those 20 consumers to 15 multiway joins over three to five
+base relations. Include star and chain keys, reordered and mixed plans,
+deep hash and depth-first index chains, registered keys, covering and
+fetched probes, and outer joins with residuals and missing earlier
+positions. Reference every relation in the computation. Calculate the
+expected rows from fixture data. Lock down the planned physical steps
+and their cardinalities, sum probes by strategy and require the typed
+match count to include **every** prefix. Only the last prefix supplies
+the aggregate and any intervening materialized CTE. Both cost ceilings
+and the zero-reconstruction checks apply throughout. This adds 300
+cases for a total of 760 per core.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

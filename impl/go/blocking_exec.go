@@ -43,6 +43,7 @@ func (db *engine) boundedBlockingEligible(p *selectPlan) bool {
 type blockingOwner struct {
 	db          *engine
 	projectJoin bool // output goes to another typed reader or CTE
+	chain       *typedJoinChain
 	spools      []*rowSpool
 	maps        []*stateMap
 	tables      []*hashRows
@@ -239,17 +240,17 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 		}
 		return own.adopt(spool), nil
 	}
-	return db.scanBlockingBase(p, i, env, m, own.spool(), false)
+	return db.scanBlockingBase(p, i, env, m, own.spool(), false, own.chain != nil)
 }
 
 // An eager memory scan may borrow this collector only if it can keep
 // typed blocks. Decline before opening the bound or charging the scan.
-func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMeter, out *rowSpool, requireTyped bool) (*rowSpool, error) {
+func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMeter, out *rowSpool, requireTyped, chain bool) (*rowSpool, error) {
 	r := p.rels[i]
 	store := db.lkpStoreScoped(r.db, r.tableName)
 	mask := p.relMasks[i]
 	_, pushed := p.pushedFilter(i)
-	leaf := db.typedBlockingScan(p, store, mask, env, m, out, pushed != nil)
+	leaf := db.typedBlockingScan(p, store, mask, env, m, out, pushed != nil, chain)
 	if requireTyped && out.native == nil {
 		return nil, nil
 	}
@@ -490,6 +491,7 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		own.adopt(rows)
 	} else {
 		n := len(p.rels)
+		own.chain = db.bindJoinChain(p, env, m, projectJoin, false)
 		inputs := make([]*rowSpool, n)
 		work := make([]int64, n)
 		for i := 0; i < n; i++ {
@@ -979,12 +981,19 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 		copy(order, p.phys.relationOrder)
 	}
 	if physical && count == n-1 && streamIndexedChain(p, order) {
-		db.paths.join(false, true, inputs[order[0]].count)
+		if own.chain != nil && inputs[order[0]].native != nil {
+			return own.chain.indexed(inputs[order[0]], own.spool(), work, m)
+		}
 		return db.blockingIndexedChain(p, inputs[order[0]], env, work, m, own.spool())
 	}
 	if n == 2 && count == 1 && p.phys.hashJoin != nil && inputs[0].native != nil && inputs[1].native != nil && (p.joins[0].kind == joinInner || p.joins[0].kind == joinLeft && order[0] == 0) {
 		probes := inputs[order[0]].count
-		if out, err := db.joinTyped(p, inputs, order, env, m, own); err != nil || out != nil {
+		step := typedHashStep{
+			left: inputs[order[0]], right: inputs[order[1]],
+			lo: p.rels[order[0]].offset, ro: p.rels[order[1]].offset,
+			hash: p.phys.hashJoin, onIndices: []int{0},
+		}
+		if out, err := db.joinTyped(p, step, env, m, own, 0); err != nil || out != nil {
 			db.paths.join(true, false, probes)
 			if out != nil && db.explainActual != nil {
 				count := out.count
@@ -997,34 +1006,46 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 		}
 	}
 	driver := order[0]
-	// The static scan compacts pushed predicates. A sparse reader needs
-	// the ordinary selection-aware iterator instead of the dense loop.
-	if n == 2 && count == 1 && p.phys.hashJoin == nil && inputs[driver].native != nil && inputs[driver].native.selected == nil &&
-		(p.phys.relINLBounds[order[1]] != nil || inputs[order[1]].native != nil && inputs[order[1]].native.selected == nil) {
-		out := own.spool()
-		if loop := db.bindLoop(p, env, m, out, own.projectJoin, false); loop != nil {
-			// Keep the driver's full-width, NULL-padded spool debit until
-			// the last probe. The physical columns need no padding.
+	if n == 2 && own.chain != nil {
+		x := own.chain.steps[0]
+		// Keep the driver's full-width spool debit until the last probe.
+		// Binary loops need no physical padding.
+		if inputs[driver].native != nil && (x.dst.spool != nil || inputs[x.inner].native != nil) {
+			out := own.spool()
+			own.chain.start(0, out)
 			placed := inputs[driver].count * out.native.source.rowBytes()
 			hold := m.stateCharge()
 			if placed <= int64(out.budget) && hold.tryReserveDirect(placed) {
 				defer hold.releaseAll()
 				inputs[driver].release()
-				return out, loop.run(inputs, work, m)
+				return out, x.runStep(0, inputs[driver], inputs[x.inner], work, m)
 			}
 			db.paths.add("fallback/join", inputs[driver].count, inputs[driver].count, -1)
 		}
+		own.chain = nil
 	}
 	rows := own.spool()
-	if err := inputs[driver].each(func(row storedRow) error {
-		return rows.push(placePhysicalRelationRow(p, driver, row))
-	}); err != nil {
-		return nil, err
+	if own.chain == nil || !own.chain.place(inputs[driver], rows, p.rels[driver].offset) {
+		if err := inputs[driver].each(func(row storedRow) error {
+			return rows.push(placePhysicalRelationRow(p, driver, row))
+		}); err != nil {
+			return nil, err
+		}
 	}
 	inputs[driver].close()
 	inputs[driver] = own.spool()
 	for position := 0; position < count; position++ {
 		inner := order[position+1]
+		if own.chain != nil {
+			next, err := own.chain.step(position, rows, inputs[inner], work, m, own)
+			if err != nil {
+				return nil, err
+			}
+			if next != nil {
+				rows = next
+				continue
+			}
+		}
 		var onIndices []int
 		var hash *hashJoinPlan
 		if physical && n >= 3 {
@@ -1078,16 +1099,8 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 				ordinal++
 				combined := append(storedRow(nil), left...)
 				copy(combined[offset:], right)
-				for _, onIndex := range onIndices {
-					if on := p.joinOn(onIndex); on != nil {
-						v, err := on.evalFilter(combined, env, m)
-						if err != nil {
-							return err
-						}
-						if !v {
-							return nil
-						}
-					}
+				if ok, err := p.testJoinStep(onIndices, combined, env, m); err != nil || !ok {
+					return err
 				}
 				if err := next.push(combined); err != nil {
 					return err
@@ -1135,6 +1148,17 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 		table.close()
 	}
 	return rows, nil
+}
+
+func (p *selectPlan) testJoinStep(onIndices []int, row storedRow, env *evalEnv, m *costMeter) (bool, error) {
+	for _, k := range onIndices {
+		if on := p.joinOn(k); on != nil {
+			if ok, err := on.evalFilter(row, env, m); err != nil || !ok {
+				return false, err
+			}
+		}
+	}
+	return true, nil
 }
 
 func streamIndexedChain(p *selectPlan, order []int) bool {
@@ -1206,17 +1230,9 @@ func (db *engine) blockingIndexedChain(p *selectPlan, driver *rowSpool, env *eva
 				return nil, err
 			}
 			before := m.Accrued
-			keep := true
-			for _, k := range p.phys.joinSteps[depth-1].onIndices {
-				if on := p.joinOn(k); on != nil {
-					keep, err = on.evalFilter(row, env, m)
-					if err != nil {
-						return nil, err
-					}
-					if !keep {
-						break
-					}
-				}
+			keep, err := p.testJoinStep(p.phys.joinSteps[depth-1].onIndices, row, env, m)
+			if err != nil {
+				return nil, err
 			}
 			frame.onCost += m.Accrued - before
 			if !keep {
@@ -1229,6 +1245,11 @@ func (db *engine) blockingIndexedChain(p *selectPlan, driver *rowSpool, env *eva
 		} else if err := out.pushMatch(0, 0, row, &spare); err != nil {
 			return nil, err
 		}
+	}
+	probes := driver.count
+	for _, step := range stack[1:] {
+		db.paths.join(false, true, probes)
+		probes = step.kept
 	}
 	// De-interleave join work before publishing inclusive prefix costs.
 	if profile := db.explainActual; profile != nil {

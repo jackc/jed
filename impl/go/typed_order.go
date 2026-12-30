@@ -47,7 +47,7 @@ func (rel *planRel) sealedInput(ctes *cteCtx) bool {
 // output spool fails admission under a live account.
 func meteredAggregateInput(p *selectPlan, ctes *cteCtx) bool {
 	return len(p.rels) == 1 && (p.rels[0].cte != nil || p.rels[0].sealedInput(ctes) || p.aggregateRange() != nil) ||
-		len(p.rels) == 2
+		len(p.rels) >= 2
 }
 
 func typedConsumerShape(p *selectPlan, env *evalEnv, m *costMeter) bool {

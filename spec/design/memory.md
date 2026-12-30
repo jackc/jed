@@ -754,14 +754,19 @@ copies of a match row or result pair when it can preserve these checks.
 
 For [typed join output](layout-classes.md#common-aggregate-consumer),
 positions or owned columns can stand in for the corresponding logical
-rows of a binary join. Retain source storage for as long as a borrowed
+rows of a binary join or a prefix of a multiway join. Retain source storage for as long as a borrowed
 position needs it. Keep the ordinary admissions and release boundaries
 for source rows, hash state, dynamic probes, joined results, projections,
 materialization and grouping. A semi or anti join retains only qualifying
 outer positions as output. A consumer can gather these columns one
 window at a time. Reserve before retaining data and use the ordinary
 spill path when the stage cannot stay resident. Do not assume a bound
-on fanout from the number of probes.
+on fanout from the number of probes. For a staged join, retain the
+ordinary logical widths and lifetimes for the driver, each prefix
+and the final output. Release a consumed prefix before advancing to
+the next step. For a depth-first chain the live positions can stand
+in for the transient evaluation row below. Do not retain a buffer
+of earlier matches for a streaming depth.
 
 For a complete blocking join of 3–64 non-lateral base tables, stream the
 physical inner chain if every step uses an index nested loop, all joins

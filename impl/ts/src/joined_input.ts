@@ -1,16 +1,16 @@
-// A binary join supplies selected positions in probe order. Only a
-// materialized relation copies columns into sealed blocks. Other readers
+// Joins supply selected positions in probe order. Only a materialized
+// relation copies columns into sealed blocks. Other readers
 // gather the demanded slots for one aggregate window at a time.
 import { SpillSet } from "./blocking.ts";
 import type { ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_VALUE } from "./costs.ts";
+import { encodeInt, keyOrderPresentSlot, prefixSuccessor } from "./encoding.ts";
 import { engineError } from "./errors.ts";
 import { operatorCost } from "./eval.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import {
   bindCoveredInteger,
-  buildCompletePkPoint,
   buildIndexBound,
   gatherKey,
   integerCover,
@@ -21,6 +21,7 @@ import {
 } from "./executor.ts";
 import type { IntegerBlocks } from "./integer_cte.ts";
 import { INTEGER_BATCH, integerColumn, IntegerInputs, NULL_INTEGER } from "./integer_pipeline.ts";
+import { type IndexProbe, type JoinCounts, prefixPositions } from "./join_steps.ts";
 import { hashJoinWork } from "./key_meter.ts";
 import { keyChunker, unboundedBound, type PNode } from "./pmap.ts";
 import { Budget, condition, hashPositions, Input, read, width } from "./resident.ts";
@@ -28,21 +29,15 @@ import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewr
 import { callsHostKernel } from "./session.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { Row } from "./storage.ts";
+import { inRange, isInteger } from "./types.ts";
 import { intValue } from "./value.ts";
 
 type Context = Pick<EvalEnv, "ctes" | "outer" | "params" | "existenceSets">;
 type Lookup = (rel: PlanRel) => Snapshot;
 type Positions = { n: number; get(i: number, c: number): number };
-type Counts = Budget & {
-  method: "join/hash" | "join/index" | "join/nested";
-  access: string;
-  probes: number;
-  buildRows: number;
-};
-
 export type JoinedColumns = {
   plan: SelectPlan;
-  stats: Counts;
+  stats: JoinCounts;
   mask: boolean[];
   types: ColType[];
   length: number;
@@ -52,9 +47,15 @@ export type JoinedColumns = {
   gather(columns: (Float64Array | undefined)[], first: number, count: number): void;
 };
 
-// An indexed probe only needs a bound value. Keep the existing typed
-// bound encoders and lookup costs, reading covered columns directly.
-function indexReader(plan: SelectPlan, inner: number, lookup: Lookup, ctx: Context, stats: Counts) {
+// Bind a single sibling equality by its global slot. The source may
+// be anywhere in the physical prefix. Pass just that value to the
+// integer key encoder, without assembling a logical row.
+function indexReader(
+  plan: SelectPlan,
+  inner: number,
+  lookup: Lookup,
+  stats: JoinCounts,
+): IndexProbe | null {
   const access = plan.phys.relINLBounds[inner];
   if (!access || pushedFilter(plan, inner).local) return null;
   const pk = access.kind === "pk" ? access.pk : null;
@@ -70,10 +71,8 @@ function indexReader(plan: SelectPlan, inner: number, lookup: Lookup, ctx: Conte
     return null;
   const eq = bound.eqCols[0]!;
   const src = eq.srcs[0];
-  if (eq.host || eq.srcs.length !== 1 || src?.kind !== "column") return null;
-  const probe = plan.rels[1 - inner]!;
-  const from = src.index - probe.offset;
-  if (from < 0 || from >= probe.colCount) return null;
+  if (eq.host || !isInteger(eq.colType) || eq.srcs.length !== 1 || src?.kind !== "column")
+    return null;
   const rel = plan.rels[inner]!;
   const snap = lookup(rel);
   const store = snap.store(rel.tableName);
@@ -87,22 +86,15 @@ function indexReader(plan: SelectPlan, inner: number, lookup: Lookup, ctx: Conte
   const size = store.leafKeyLen();
   const fetch = index && !cover ? store.indexSlots() : undefined;
   const key = keyChunker(false);
-  const left: Row = [];
   const m = stats.meter;
   const unit =
     COSTS.storageRowRead +
     (cover ? COSTS.indexCover : BigInt(store.height()) * COSTS.pageRead + COSTS.indexFetch);
-  stats.access = pk ? "scan/point" : cover ? "scan/covering" : "scan/index";
-  return function* probeHits(
-    driver: Input,
-    i: number,
-    hits: Input,
-    running: number,
-    joined: number,
-  ): Steps<boolean> {
-    const x = driver.get(from, i);
+  function* probeHits(x: number, hits: Input, running: number, joined: number): Steps<boolean> {
     if (x === NULL_INTEGER) return true;
-    left[src.index] = intValue(BigInt(x));
+    const value = BigInt(x);
+    if (!inRange(eq.colType, value)) return true;
+    const encoded = encodeInt(eq.colType, value);
     const start = hits.n;
     function append(leaf: PNode, j: number) {
       if (!stats.phase(running, joined, (hits.n - start + 1) * width(rel.colCount))) return false;
@@ -116,10 +108,7 @@ function indexReader(plan: SelectPlan, inner: number, lookup: Lookup, ctx: Conte
       return true;
     }
     if (pk) {
-      const point = buildCompletePkPoint(pk, ctx.params, ctx.outer, left);
-      if (point.kind === "empty") return true;
-      if (point.kind !== "key") return false;
-      const hit = yield* store.pointSlotSteps(point.key);
+      const hit = yield* store.pointSlotSteps(encoded);
       m.charge(
         BigInt(hit.nodes) * COSTS.pageRead + BigInt(store.descentFetches()) * COSTS.indexFetch,
       );
@@ -128,11 +117,11 @@ function indexReader(plan: SelectPlan, inner: number, lookup: Lookup, ctx: Conte
       m.charge(COSTS.storageRowRead);
       return append(hit.leaf, hit.index);
     }
-    const built = buildIndexBound(ib!, ctx.params, ctx.outer, left);
-    if (!built) return true;
-    m.charge(BigInt(index!.overlapNodeCount(built.bound)) * COSTS.pageRead);
-    const minimum = built.prefixLen + ib!.suffix.length + size;
-    const cursor = index!.scanRowsStepsIter(built.bound, false);
+    const prefix = keyOrderPresentSlot(ib!.eqCols[0]!.order, encoded);
+    const range = { lo: prefix, loInc: true, hi: prefixSuccessor(prefix), hiInc: false };
+    m.charge(BigInt(index!.overlapNodeCount(range)) * COSTS.pageRead);
+    const minimum = prefix.length + ib!.suffix.length + size;
+    const cursor = index!.scanRowsStepsIter(range, false);
     try {
       for (;;) {
         const span = yield* cursor.nextLeafSteps();
@@ -145,7 +134,7 @@ function indexReader(plan: SelectPlan, inner: number, lookup: Lookup, ctx: Conte
           if (fetch) {
             const suffix =
               node.packed?.indexSuffix?.(j, size, minimum) ??
-              gatherKey(key(node, j), built.prefixLen, ib!.suffix, size);
+              gatherKey(key(node, j), prefix.length, ib!.suffix, size);
             if (!suffix) throw engineError("data_corrupted", "invalid index entry");
             const found = yield* fetch(suffix);
             if (!append(found.leaf, found.index)) return false;
@@ -155,6 +144,11 @@ function indexReader(plan: SelectPlan, inner: number, lookup: Lookup, ctx: Conte
     } finally {
       yield* cursor.returnSteps();
     }
+  }
+  return {
+    from: src.index,
+    access: pk ? "scan/point" : cover ? "scan/covering" : "scan/index",
+    seek: probeHits,
   };
 }
 
@@ -162,13 +156,12 @@ function* loopPositions(
   plan: SelectPlan,
   ctx: Context,
   lookup: Lookup,
-  stats: Counts,
+  stats: JoinCounts,
+  seek: IndexProbe | null,
 ): Steps<Positions | null> {
   const driver = physicalRelOrdinal(plan, 0);
   const inner = 1 - driver;
-  const dynamic = !!plan.phys.relINLBounds[inner];
-  const seek = dynamic ? indexReader(plan, inner, lookup, ctx, stats) : null;
-  if (dynamic && !seek) return null;
+  const from = seek ? seek.from - plan.rels[driver]!.offset : 0;
   const store = (i: number) => lookup(plan.rels[i]!).store(plan.rels[i]!.tableName);
   const m = stats.meter;
   const parts: Input[] = [];
@@ -202,7 +195,7 @@ function* loopPositions(
     const base = seek ? hits.n : 0;
     if (seek) {
       const before = m.accrued;
-      if (!(yield* seek(probe, i, hits, running, row * left.length))) return null;
+      if (!(yield* seek.seek(probe.get(from, i), hits, running, row * left.length))) return null;
       if (inner) stats.second += m.accrued - before;
       else stats.first += m.accrued - before;
       stats.examined[inner] += hits.n - base;
@@ -248,7 +241,7 @@ function* existencePositions(
   plan: SelectPlan,
   ctx: Context,
   lookup: Lookup,
-  stats: Counts,
+  stats: JoinCounts,
 ): Steps<Positions | null> {
   const filter = postJoinFilter(plan);
   const term = filter?.kind === "not" ? filter.operand : filter;
@@ -384,9 +377,9 @@ export function bindJoinedColumns(
   work: number,
   m: Meter,
 ): JoinedColumns | null {
-  const two = plan.rels.length === 2 && plan.joins.length === 1;
+  const n = plan.rels.length;
   const exists = plan.phys.existenceJoins;
-  if (!two && (plan.rels.length !== 1 || exists?.length !== 1)) return null;
+  if (n !== plan.joins.length + 1 || (n === 1 && exists?.length !== 1)) return null;
   if (
     plan.phys.joinPkOrdered ||
     plan.phys.pkReverse ||
@@ -402,13 +395,15 @@ export function bindJoinedColumns(
     )
   )
     return null;
-  const edge = plan.joins[0];
   if (
-    two &&
-    (!edge ||
-      (edge.kind !== "left" && edge.kind !== "inner") ||
-      (edge.on && callsHostKernel(edge.on)) ||
-      postJoinFilter(plan))
+    n > 1 &&
+    (plan.joins.some(
+      (edge) =>
+        (edge.kind !== "left" && edge.kind !== "inner" && edge.kind !== "cross") ||
+        (edge.on && callsHostKernel(edge.on)),
+    ) ||
+      postJoinFilter(plan) ||
+      (plan.filter && callsHostKernel(plan.filter)))
   )
     return null;
   const store = (i: number) => lookup(plan.rels[i]!).store(plan.rels[i]!.tableName);
@@ -436,18 +431,17 @@ export function bindJoinedColumns(
     }
   }
   const driver = physicalRelOrdinal(plan, 0);
-  const hash = !!plan.phys.hashJoin || exists?.[0]?.kind === "hash";
-  const index = !!plan.phys.relINLBounds[1 - driver] || exists?.[0]?.kind === "index";
-  const stats: Counts = Object.assign(new Budget(work, m), {
-    method: hash
-      ? ("join/hash" as const)
-      : index
-        ? ("join/index" as const)
-        : ("join/nested" as const),
-    access: "scan/column",
-    probes: 0,
+  const stats: JoinCounts = Object.assign(new Budget(work, m, n), {
+    scans: new Array<bigint>(n).fill(0n),
+    steps: [],
     buildRows: 0,
   });
+  const probes: (IndexProbe | null)[] = new Array(n).fill(null);
+  for (let i = 0; i < n; i++) {
+    if (!plan.phys.relINLBounds[i]) continue;
+    probes[i] = indexReader(plan, i, lookup, stats);
+    if (i === driver || !probes[i]) return null;
+  }
   let positions: Positions;
   const types = plan.isAgg ? columns : slots.map((c) => columns[c]!);
   const mask = plan.isAgg ? touched : slots.map(() => true);
@@ -459,11 +453,15 @@ export function bindJoinedColumns(
     length: 0,
     cost: 0n,
     *open() {
-      const matches = !two
-        ? yield* existencePositions(plan, ctx, lookup, stats)
-        : hash
-          ? yield* hashPositions(plan, ctx, store, stats, true)
-          : yield* loopPositions(plan, ctx, lookup, stats);
+      const probe = probes[1 - driver];
+      const matches =
+        n > 2
+          ? yield* prefixPositions(plan, ctx, store, stats, probes)
+          : n === 1
+            ? yield* existencePositions(plan, ctx, lookup, stats)
+            : plan.phys.hashJoin
+              ? yield* hashPositions(plan, ctx, store, stats, true)
+              : yield* loopPositions(plan, ctx, lookup, stats, probe);
       if (!matches) return false;
       if (!plan.isAgg) {
         const raw = width(columns.length) * matches.n;
@@ -471,7 +469,19 @@ export function bindJoinedColumns(
         if (!stats.phase(raw, result)) return false;
         m.charge(BigInt(matches.n) * COSTS.rowProduced);
       }
-      stats.probes = stats.emitted[driver]!;
+      if (n <= 2) {
+        stats.scans[0] = stats.first;
+        if (n === 2) stats.scans[1] = stats.second;
+        const hash = !!plan.phys.hashJoin || exists?.[0]?.kind === "hash";
+        const indexed = !!probe || exists?.[0]?.kind === "index";
+        stats.steps.push({
+          method: hash ? "join/hash" : indexed ? "join/index" : "join/nested",
+          access: probe?.access ?? "scan/column",
+          probes: stats.emitted[driver]!,
+          rows: matches.n,
+          cost: m.accrued,
+        });
+      }
       positions = matches;
       this.length = matches.n;
       this.cost = m.accrued;

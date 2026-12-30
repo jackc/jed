@@ -41,6 +41,29 @@ check(failure.call(events[0...-1] + [["group/typed", 1, 175, 0, -1]]), "accepted
 check(failure.call(events.reject { |e| e.first == "join/typed" }), "accepted missing match counts")
 check(test.checksum == inputs.fetch("join_hash_residual_group_filtered_materialized_sql").checksum,
       "equivalent joins disagree")
+
+# The last stage receives 384 matches, the second index probes all
+# 192 matches of the first and both stages together read 576 hits.
+chain = inputs.fetch("join_multi_cover_group_filtered_direct_lane")
+nodes = [[0, 4, 0, 0, "Aggregate", "", [4, 384]],
+         [1, 384, 0, 0, "Nested Loop", "", [384, 576]],
+         [2, 192, 0, 0, "Nested Loop", "", [192, 320]],
+         [3, 128, 0, 0, "Scan s", "Full scan", [128, 128, 0, 1]],
+         [3, 192, 0, 0, "Scan d", "Index-nested-loop", [192, 192, 0, 128]],
+         [2, 384, 0, 0, "Scan d", "Index-nested-loop", [384, 384, 0, 192]]]
+paths = [["scan/column", 1, 128, 0, -1], ["scan/covering", 318, 576, 0, -1],
+         ["join/index", 2, 320, -1, -1], ["join/typed", 2, 576, 0, -1], ["group/typed", 1, 384, 0, -1]]
+reason = -> { BenchJoinInputs.failure(chain, {chain.pair => nodes}, nodes, paths) }
+check(!reason.call, "complete multiway handover")
+[[2, 2, 128], [3, 1, 1], [3, 2, 384], [3, 3, 192], [0, 2, 64], [4, 2, 576]].each do |path, field, wrong|
+  saved = paths[path][field]
+  paths[path][field] = wrong
+  check(reason.call, "accepted incomplete joined path #{path}, field #{field}")
+  paths[path][field] = saved
+end
+nodes[2][6][0] = 191
+check(reason.call, "accepted the wrong intermediate cardinality")
+check(inputs.fetch("join_multi_nullable_whole_plain_direct_sql").matches == 320, "lost NULL extensions")
 %w[0 -1 0.5 3600001 junk].each { |s| rejected("--time-ms") { BenchRun.time_ms(s) } }
 corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")
 cases = corpus.fetch("bench")

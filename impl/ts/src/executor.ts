@@ -320,6 +320,7 @@ import { type Collation, serializeTable, sortKey as collationSortKey } from "./c
 import { Environment } from "./environment.ts";
 import { residentSteps } from "./resident.ts";
 import { bindJoinedColumns, sealJoinSteps, type JoinedColumns } from "./joined_input.ts";
+import { indexedChainEligible } from "./join_steps.ts";
 import { ownedWindow, unionPositions } from "./typed_positions.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerListSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
@@ -25793,7 +25794,7 @@ export class Engine {
   }
 
   private *integerCteSteps(plan: SelectPlan, outer: Row[], params: Value[], ctx: CteCtx) {
-    if (!plan.isAgg && (plan.rels.length === 2 || plan.phys.existenceJoins?.length)) {
+    if (!plan.isAgg && (plan.rels.length >= 2 || plan.phys.existenceJoins?.length)) {
       const meter = this.session.newMeter();
       const mark = meter.mark();
       const env = { params, outer, ctes: ctx, existenceSets: [] as SpillSet[] };
@@ -38015,18 +38016,6 @@ export class Engine {
     return runSync(this.execBoundedBlockingLaneSteps(plan, env, meter, params));
   }
 
-  private indexedChainEligible(plan: SelectPlan): boolean {
-    const n = plan.rels.length;
-    return n >= 3 && n <= 64 &&
-      plan.phys.relationOrder.length === n && plan.phys.joinSteps.length === n - 1 &&
-      !plan.phys.joinPkOrdered &&
-      plan.rels.every(r => !r.lateral && !r.srf && !r.derived && r.cte === undefined) &&
-      plan.joins.every(j => (j.kind === "inner" || j.kind === "cross") &&
-        (j.on === null || pushdownSafe(j.on))) &&
-      (plan.filter === null || pushdownSafe(plan.filter)) &&
-      plan.phys.relationOrder.every((ordinal, i) => i === 0 || plan.phys.relINLBounds[ordinal] != null);
-  }
-
   // Walk each probe's rows in order, keeping only the active probe at each depth.
   // A step sees the same logical slots as the blocking path, including after a spill.
   private *indexedChainSteps(
@@ -38074,7 +38063,7 @@ export class Engine {
           }
           if (onWork) onWork[depth]! += meter.accrued - start;
           if (!pass) continue;
-          if (onWork) kept[depth]!++;
+          kept[depth]!++;
         }
         if (depth === last) out.push(row.slice());
         else {
@@ -38086,6 +38075,8 @@ export class Engine {
     } finally {
       while (active.length) active.pop()!.close();
     }
+    for (let depth = 0; depth < last; depth++)
+      meter.paths?.record("join/index", depth ? kept[depth]! : driver.length);
     // The final step is recorded by the caller along with all scan observations.
     if (onWork) {
       for (let depth = 1; depth < last; depth++) {
@@ -38099,6 +38090,7 @@ export class Engine {
     const n = plan.rels.length;
     if (
       n < 2 || n > 3 || !plan.isAgg || plan.groupSets.length !== 1 ||
+      (n > 2 && plan.phys.joinSteps.length !== n - 1) ||
       plan.groupSets[0]!.keyCols.length === 0 || plan.groupExprs.length !== 0 ||
       plan.aggSpecs.length === 0 || plan.filter !== null ||
       plan.aggSpecs.some((s) =>
@@ -38801,8 +38793,7 @@ export class Engine {
         relations[inner]!.close();
         running.close();
         rows = output;
-      } else if (this.indexedChainEligible(plan)) {
-        meter.paths?.record("join/index", relations[joinOrder[0]!]!.length);
+      } else if (indexedChainEligible(plan)) {
         rows = spool();
         yield* this.indexedChainSteps(
           plan, env, meter, relations[joinOrder[0]!]!, dynamicRows, relWork, rows,
@@ -39395,30 +39386,33 @@ export class Engine {
       const dynamic = plan.phys.relINLBounds[r] != null;
       const rows = stats.emitted[r]!;
       const input = stats.examined[r]!;
-      paths?.record(dynamic ? stats.access : "scan/column", input, 0);
+      const step = stats.steps[i - 1];
+      paths?.record(dynamic ? step!.access : "scan/column", input, 0);
       if (this.explainActualProfile)
         this.recordExplainActual(
           selectActualRelNode(plan.rels[r]!),
-          r ? stats.second : stats.first,
-          scanRows(rows, input, dynamic ? stats.probes : 1),
+          stats.scans[r]!,
+          scanRows(rows, input, dynamic ? step!.probes : 1),
         );
     }
     if (plan.rels.length === 1) {
       paths?.record(
-        stats.method === "join/hash" ? "scan/column" : "scan/covering",
+        stats.steps[0]!.method === "join/hash" ? "scan/column" : "scan/covering",
         stats.buildRows,
         0,
       );
       this.recordExplainActualParent("Filter", total, length);
-    } else {
-      this.recordExplainActualParent(
-        plan.phys.hashJoin ? "Hash Join" : "Nested Loop",
-        total,
-        length,
-      );
     }
-    paths?.record(stats.method, stats.probes, 0);
-    paths?.record("join/typed", length, 0);
+    for (const [i, step] of stats.steps.entries()) {
+      if (plan.rels.length > 1)
+        this.recordExplainActualParent(
+          step.method === "join/hash" ? "Hash Join" : "Nested Loop",
+          i + 1 === stats.steps.length ? total : step.cost,
+          step.rows,
+        );
+      paths?.record(step.method, step.probes, 0);
+      paths?.record("join/typed", step.rows, 0);
+    }
     if (projected) {
       paths?.record("project/typed", length, 0);
       this.endExplainActualFrame();
@@ -39460,7 +39454,7 @@ export class Engine {
     )
       return null;
     const input = child ?? plan;
-    if (input.rels.length !== 2 && !input.phys.existenceJoins?.length) return null;
+    if (input.rels.length < 2 && !input.phys.existenceJoins?.length) return null;
     // Keep the single-scan fold when execSelectFastSteps can reduce
     // membership probes directly without retaining outer positions.
     if (
@@ -39475,9 +39469,8 @@ export class Engine {
     // reductions on their existing physical shortcuts.
     if (
       !child &&
-      plan.phys.hashJoin &&
       (this.groupProbes(plan) ||
-        (!plan.groupKeys.length &&
+        (plan.phys.hashJoin && !plan.groupKeys.length &&
           plan.aggSpecs.every((s) => !s.filter && (!s.operand || s.operand.kind === "column"))))
     )
       return null;
@@ -39721,8 +39714,8 @@ export class Engine {
       const col = this.unnestAggregateColumn(plan);
       if (col !== null) return yield* this.aggregateUnnestSteps(plan, col, env, meter);
     }
-    if (fast && plan.isAgg && (plan.rels.length === 2 || plan.phys.existenceJoins?.length ||
-        plan.rels[0]?.derived?.kind === "select" && (plan.rels[0].derived.rels.length === 2 ||
+    if (fast && plan.isAgg && (plan.rels.length >= 2 || plan.phys.existenceJoins?.length ||
+        plan.rels[0]?.derived?.kind === "select" && (plan.rels[0].derived.rels.length >= 2 ||
         plan.rels[0].derived.phys.existenceJoins?.length))) {
       const mark = meter.mark();
       const joined = yield* this.joinedAggregateSteps(plan, env, meter);

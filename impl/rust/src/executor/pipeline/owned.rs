@@ -245,7 +245,7 @@ impl Engine {
         let QueryPlan::Select(plan) = query else {
             return Ok(None);
         };
-        if plan.rels.len() == 2 || !plan.phys.existence_filters.is_empty() {
+        if plan.rels.len() >= 2 || !plan.phys.existence_filters.is_empty() {
             let rng = self.session.statement_rng();
             let env = EvalEnv {
                 exec: self,

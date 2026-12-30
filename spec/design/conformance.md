@@ -802,6 +802,11 @@ always true and the row constructor is outside the direct fold's
   a materialized permutation and a row fold using CASE. Repeat before
   and after indexing the inner key. Check EXISTS and NOT EXISTS over
   the same keys against the two complementary sets of probes.
+  Extend each accepted prefix with a lookup through the nullable
+  middle relation and a separate lookup from the preserved driver.
+  Compare the composed callback against CASE arithmetic over the
+  independently enumerated tuples, including duplicate keys and
+  missing intermediate positions.
   Combine binary, text and decimal keys in one tuple, compare exact
   sums with integer cents and move a repeated alias through the reader.
   Compare exact, real and narrow host operands in the same reduction

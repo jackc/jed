@@ -181,7 +181,11 @@ or `join/nested` with the matches passed to a batch consumer in
 `join/typed`. A probe can produce multiple matches. A left join also
 counts the NULL-extended result for an unmatched probe. An existence
 test passes each qualifying outer position at most once. Scan counters
-describe the work of reading the inputs separately.
+describe the work of reading the inputs separately. In a multiway
+join, each step contributes probes and matches. For example, if the
+first step produces 80 positions and the second produces 30, a fully
+typed chain reports 110 matches in `join/typed`. The aggregate sees
+only the final 30 positions.
 
 These diagnostics can differ across implementations of the same plan.
 They do not change plan selection, cost limits or SQL results.

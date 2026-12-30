@@ -4,6 +4,7 @@
 use super::*;
 use std::rc::Rc;
 
+mod multi;
 mod probes;
 
 const COLUMNS: usize = 64;
@@ -18,7 +19,7 @@ struct Slots {
 
 impl Slots {
     fn bind(source: &SelectPlan, db: &Engine) -> Option<Self> {
-        if !matches!(source.rels.len(), 1 | 2)
+        if source.rels.is_empty()
             || source.where_contradiction()
             || source.has_window
             || source.distinct
@@ -98,12 +99,17 @@ impl Slots {
         (output.sources.len() <= COLUMNS).then_some(output)
     }
 
-    fn fill(&self, pairs: &Matches, positions: &[Pair], columns: &mut [Cell]) {
-        for (&c, out) in self
-            .sources
-            .iter()
-            .zip(columns.chunks_exact_mut(INTEGER_BATCH))
-        {
+    fn fill(&self, source: &Source, start: usize, len: usize, columns: &mut [Cell]) {
+        let (out, _) = columns.as_chunks_mut::<INTEGER_BATCH>();
+        for (&c, out) in self.sources.iter().zip(out) {
+            let pairs = match source {
+                Source::Multi(join) => {
+                    out[..len].copy_from_slice(&join.input.cols[c][start..start + len]);
+                    continue;
+                }
+                Source::Pairs(src) => &src.pairs,
+            };
+            let positions = &pairs.positions[start..start + len];
             if c < pairs.split {
                 let col = &pairs.inputs[0].cols[c];
                 for (x, &(i, _)) in out.iter_mut().zip(positions) {
@@ -119,8 +125,21 @@ impl Slots {
     }
 }
 
+enum Source {
+    Pairs(Produced),
+    Multi(multi::Joined),
+}
+impl Source {
+    fn len(&self) -> usize {
+        match self {
+            Self::Pairs(src) => src.pairs.positions.len(),
+            Self::Multi(src) => src.input.n,
+        }
+    }
+}
+
 struct Output {
-    produced: Produced,
+    produced: Source,
     joined_rows: usize,
     filter_cost: i64,
     held: i64,
@@ -128,7 +147,10 @@ struct Output {
 
 impl Output {
     fn record(&self, plan: &SelectPlan, db: &Engine, profile: bool) {
-        let src = &self.produced;
+        let src = match &self.produced {
+            Source::Pairs(src) => src,
+            Source::Multi(src) => return src.record(plan, db, profile, self.filter_cost),
+        };
         let inputs = &src.pairs.inputs;
         let driver = optimize::physical_rel_ordinal(plan, 0);
         let probes = inputs[driver].n;
@@ -210,36 +232,40 @@ fn produce(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter) -> Result<Option<Out
         typed: true,
         held: 0,
     };
-    let mut src = if plan.rels.len() == 1 {
-        let Some(src) = probes::existence(plan, env, m, &mut b)? else {
+    let (src, joined, joined_rows) = if plan.rels.len() >= 3 {
+        let Some(src) = multi::produce(plan, env, m, &mut b)? else {
             return Ok(None);
         };
-        src
-    } else if plan.phys.hash_join.is_some() {
-        let Some(src) = hash_matches(plan, env, m, &mut b)? else {
-            return Ok(None);
-        };
-        src
+        let rows = src.joined_rows();
+        let bytes = width(src.input.cols.len()) * rows as i64;
+        (Source::Multi(src), bytes, rows)
     } else {
-        let Some(src) = probes::loops(plan, env, m, &mut b)? else {
+        let Some(mut src) = (if plan.rels.len() == 1 {
+            probes::existence(plan, env, m, &mut b)?
+        } else if plan.phys.hash_join.is_some() {
+            hash_matches(plan, env, m, &mut b)?
+        } else {
+            probes::loops(plan, env, m, &mut b)?
+        }) else {
             return Ok(None);
         };
-        src
+        let rows = if plan.rels.len() == 1 {
+            src.pairs.inputs[0].n
+        } else {
+            src.pairs.positions.len()
+        };
+        if plan.rels.len() == 2
+            && let Some(f) = plan.post_join_filter()
+        {
+            src.pairs.filter(&f, m)?;
+        }
+        let bytes = src.joined;
+        (Source::Pairs(src), bytes, rows)
     };
-    let joined_rows = if plan.rels.len() == 1 {
-        src.pairs.inputs[0].n
-    } else {
-        src.pairs.positions.len()
-    };
-    if plan.rels.len() == 2
-        && let Some(f) = plan.post_join_filter()
-    {
-        src.pairs.filter(&f, m)?;
-    }
     let filter_cost = m.accrued;
-    let n = src.pairs.positions.len() as i64;
+    let n = src.len() as i64;
     let kept = n * width(plan.rels.iter().map(|r| r.col_count).sum());
-    if bounded && !b.phase(m, &[src.joined, kept]) {
+    if bounded && !b.phase(m, &[joined, kept]) {
         return Ok(None);
     }
     let held = if plan.is_agg {
@@ -292,7 +318,7 @@ pub(in crate::executor) fn aggregate_join(
     meter: &mut Meter,
 ) -> Result<Option<Emitter>> {
     let source = projected_source(plan, env).unwrap_or(plan);
-    if source.rels.len() != 2 && source.phys.existence_filters.is_empty() {
+    if source.rels.len() < 2 && source.phys.existence_filters.is_empty() {
         return Ok(None);
     }
     if !plan.is_agg
@@ -315,8 +341,8 @@ pub(in crate::executor) fn aggregate_join(
     }
     // Preserve direct reductions and streaming grouped PK probes.
     if source.is_agg
-        && plan.phys.hash_join.is_some()
-        && ((plan.group_keys.is_empty()
+        && ((plan.phys.hash_join.is_some()
+            && plan.group_keys.is_empty()
             && plan.having.is_none()
             && bare_reduction(plan)
             && env.exec.blocking_spill_eligible(plan))
@@ -343,8 +369,7 @@ pub(in crate::executor) fn aggregate_join(
     if nested.is_some() {
         source.release_existence_sets();
     }
-    let pairs = &out.produced.pairs;
-    let n = pairs.positions.len();
+    let n = out.produced.len();
     if !reader.admit(n, out.held, meter) {
         env.exec.observe_path("fallback/join", n as i64, 0, -1);
         source.release_existence_sets();
@@ -362,11 +387,15 @@ pub(in crate::executor) fn aggregate_join(
     let mut values = vec![None; slots.sources.len() * INTEGER_BATCH];
     let rows: [u8; INTEGER_BATCH] = std::array::from_fn(|i| i as u8);
     reader.start(meter)?;
-    for positions in pairs.positions.chunks(INTEGER_BATCH) {
+    for start in (0..n).step_by(INTEGER_BATCH) {
+        let len = (n - start).min(INTEGER_BATCH);
         meter.checkpoint()?;
-        slots.fill(pairs, positions, &mut values);
+        slots.fill(&out.produced, start, len, &mut values);
         let mut columns = [&[][..]; COLUMNS];
-        for (column, cells) in columns.iter_mut().zip(values.chunks_exact(INTEGER_BATCH)) {
+        for (column, cells) in columns
+            .iter_mut()
+            .zip(values.as_chunks::<INTEGER_BATCH>().0)
+        {
             *column = cells;
         }
         let input = BoundColumns {
@@ -375,7 +404,7 @@ pub(in crate::executor) fn aggregate_join(
             slots: &slots.slots,
             types: &slots.types,
             columns: &columns[..slots.sources.len()],
-            rows: &rows[..positions.len()],
+            rows: &rows[..len],
         };
         reader.batch(input, env, meter)?;
     }
@@ -403,7 +432,7 @@ pub(in crate::executor) fn project_join(
         m.rewind(mark);
         return Ok(None);
     };
-    let pairs = &out.produced.pairs;
+    let n = out.produced.len();
     let aliases: Rc<[usize]> = slots
         .slots
         .iter()
@@ -412,24 +441,24 @@ pub(in crate::executor) fn project_join(
             _ => unreachable!(),
         })
         .collect();
-    let mut blocks = Vec::with_capacity(pairs.positions.len().div_ceil(INTEGER_BATCH));
-    for positions in pairs.positions.chunks(INTEGER_BATCH) {
+    let mut blocks = Vec::with_capacity(n.div_ceil(INTEGER_BATCH));
+    for start in (0..n).step_by(INTEGER_BATCH) {
+        let len = (n - start).min(INTEGER_BATCH);
         m.poll()?;
         let mut columns = vec![None; slots.sources.len() * INTEGER_BATCH];
-        slots.fill(pairs, positions, &mut columns);
+        slots.fill(&out.produced, start, len, &mut columns);
         blocks.push(owned::Block::Packed {
             aliases: aliases.clone(),
             columns,
-            len: positions.len(),
+            len,
         });
     }
     out.record(plan, env.exec, visible);
-    env.exec
-        .observe_path("join/typed", pairs.positions.len() as i64, 0, -1);
+    env.exec.observe_path("join/typed", n as i64, 0, -1);
     let data = owned::IntegerBlocks {
         mixed: None,
         blocks,
-        len: pairs.positions.len(),
+        len: n,
         row_bytes: width(slots.types.len()),
         types: slots.types,
     };

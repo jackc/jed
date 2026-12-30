@@ -116,6 +116,10 @@ func TestJoinLaneConsumer(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT s.b%4,sum(host_twice(s.v+d.w)) FILTER (WHERE s.v>0),count(d.w) FILTER (WHERE s.b<4),count(*)" + join + " GROUP BY s.b%4",
 		"WITH p AS MATERIALIZED (SELECT d.w AS z,s.v AS x,s.b AS y" + join + ") SELECT y%4,sum(host_twice(x+z)) FILTER (WHERE x>0),count(z) FILTER (WHERE y<4),count(*) FROM p GROUP BY y%4",
+		// A later key comes from a nullable prefix. The second lookup
+		// preserves multiplicity and the callback still sees no NULLs.
+		"SELECT s.b%4,sum(host_twice(s.v+d.w+e.w)) FILTER (WHERE s.v>0),count(e.w),count(*)" + join + " LEFT JOIN d e ON e.id=d.id GROUP BY s.b%4",
+		"WITH p AS MATERIALIZED (SELECT e.w AS z,s.v AS x,d.w AS w,s.b AS y" + join + " LEFT JOIN d e ON e.id=d.id) SELECT y%4,sum(host_twice(x+w+z)) FILTER (WHERE x>0),count(z),count(*) FROM p GROUP BY y%4",
 	} {
 		before := len(calls.get())
 		rows, err := s.Query(context.Background(), sql)

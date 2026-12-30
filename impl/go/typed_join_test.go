@@ -390,3 +390,55 @@ func TestLeafTypedJoinBucket(t *testing.T) {
 		}
 	}
 }
+
+// Placement, dynamic probes and intermediate prefixes have distinct
+// lifetimes. Compare the resident peak and every serialized spill row
+// against the row drive on both sides of those handovers.
+func TestLeafTypedJoinChain(t *testing.T) {
+	s := laneSession(t, "chain.jed", []string{
+		"CREATE TABLE a(id i32 PRIMARY KEY,k i32,v i64,note text)",
+		"INSERT INTO a SELECT g,nullif(g%17,0),g::i64,'unused' FROM generate_series(1,97) g",
+		"CREATE TABLE b(id i32 PRIMARY KEY,k i32,v i64,note text)",
+		"INSERT INTO b SELECT g,g%13,CASE WHEN g%7<>0 THEN g::i64 END,'unused' FROM generate_series(1,26) g",
+		"CREATE TABLE d(id i32 PRIMARY KEY,k i32,v i64)",
+		"INSERT INTO d SELECT g,CASE WHEN g<=26 THEN g%13 ELSE g END,g::i64 FROM generate_series(1,2048) g",
+		"CREATE INDEX dim ON d(k,v)",
+		"ANALYZE a", "ANALYZE b", "ANALYZE d",
+	})
+	tools := s.engine.session.lane
+	run := func(sql string, off bool) (string, int64, *joinTestSpill) {
+		tools.relationsOff = off
+		files := &joinTestSpill{}
+		s.engine.spill = files
+		resetQueryMemoryPeak()
+		before := queryMemoryUnderflowsForTooling()
+		out, _ := laneMeteredOutcome(s, sql)
+		if before != queryMemoryUnderflowsForTooling() {
+			t.Fatalf("memory underflow for %s", sql)
+		}
+		return out, queryMemoryPeakForTooling(), files
+	}
+	s.setMaxCostRaw(1 << 27)
+	for _, sql := range []string{
+		"SELECT sum(a.v+b.v+c.v),count(c.v) FROM a JOIN b ON a.k=b.k JOIN b c ON c.k=b.k",
+		"SELECT sum(a.v+b.v+c.v),count(c.v) FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN b c ON c.k=b.k AND a.id<>c.id",
+		"SELECT count(*),sum(a.v+b.v+c.v+d.v) FROM a JOIN b ON a.k=b.k LEFT JOIN b c ON c.k=b.k AND c.id<>a.id LEFT JOIN d ON d.id=c.id",
+		"SELECT sum(a.v+b.v+c.v),count(c.v) FROM a JOIN d b ON a.k=b.k JOIN d c ON c.k=b.k",
+		"WITH p AS MATERIALIZED (SELECT c.v AS z,a.v AS x,b.v AS y FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN b c ON c.k=b.k) SELECT count(z),sum(x+y+z) FROM p",
+	} {
+		for _, cfg := range []struct {
+			work  int
+			bytes int64
+		}{
+			{1 << 20, 1 << 24}, {1 << 20, 16000}, {1 << 20, 54000}, {6400, 1 << 24}, {41000, 1 << 24}, {320, 1 << 24},
+		} {
+			s.setWorkMemRaw(cfg.work)
+			s.setMaxQueryMemoryBytesRaw(cfg.bytes)
+			want, peak, files := run(sql, true)
+			got, actual, observed := run(sql, false)
+			if want != got || actual != peak || !reflect.DeepEqual(files, observed) {
+				t.Fatalf("%s %+v: got %s peak %d spills %v, want %s peak %d spills %v", sql, cfg, got, actual, observed.kinds, want, peak, files.kinds)
+			}
+		}
+	}
+}

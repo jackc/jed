@@ -51,8 +51,8 @@ function value(x: number) {
   return x === NULL_INTEGER ? nullValue() : intValue(BigInt(x));
 }
 export class Budget {
-  readonly examined = [0, 0];
-  readonly emitted = [0, 0];
+  readonly examined: number[];
+  readonly emitted: number[];
   joinedRows = 0;
   filteredRows = 0;
   output = 0;
@@ -62,14 +62,19 @@ export class Budget {
   filtered = 0n;
   distinct = 0n;
   held = 0;
+  // Independently admitted spools still live during this phase. Their
+  // combined size counts against the query, not one spool's work budget.
+  prior = 0;
   readonly work: number;
   readonly meter: Meter;
-  constructor(work: number, meter: Meter) {
+  constructor(work: number, meter: Meter, relations = 2) {
     this.work = work;
     this.meter = meter;
+    this.examined = new Array(relations).fill(0);
+    this.emitted = new Array(relations).fill(0);
   }
   phase(...parts: number[]) {
-    let n = 0;
+    let n = this.prior;
     for (const bytes of parts) {
       if (this.work && bytes > this.work) return false;
       n += bytes;
@@ -360,9 +365,19 @@ function* distinct(
 // its own node charge. No temporary joined row is needed for a failed pair.
 type Test = (l: number, r: number) => boolean;
 export function condition(expr: RExpr, a: Input, z: Input, split: number, m: Meter): Test | null {
+  return columnCondition(expr, m, (c) =>
+    c < split ? (l) => a.get(c, l) : (_, r) => z.get(c - split, r),
+  );
+}
+
+export function columnCondition(
+  expr: RExpr,
+  m: Meter,
+  column: (c: number) => (l: number, r: number) => number,
+): Test | null {
   if (expr.kind === "and") {
-    const lhs = condition(expr.lhs, a, z, split, m),
-      rhs = condition(expr.rhs, a, z, split, m);
+    const lhs = columnCondition(expr.lhs, m, column),
+      rhs = columnCondition(expr.rhs, m, column);
     if (!lhs || !rhs) return null;
     const unit = operatorCost("and");
     return (l, r) => {
@@ -377,9 +392,7 @@ export function condition(expr: RExpr, a: Input, z: Input, split: number, m: Met
       const x = Number(e.value);
       return Number.isSafeInteger(x) ? () => x : null;
     }
-    if (e.kind !== "column") return null;
-    const c = e.index;
-    return c < split ? (l: number) => a.get(c, l) : (_: number, r: number) => z.get(c - split, r);
+    return e.kind === "column" ? column(e.index) : null;
   }
   const lhs = operand(expr.lhs),
     rhs = operand(expr.rhs);

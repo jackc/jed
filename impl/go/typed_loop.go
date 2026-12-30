@@ -6,37 +6,35 @@ import "slices"
 // own packed columns. A dynamic probe reuses one block of inner slots.
 type typedLoop struct {
 	*typedMatches
-	plan          *selectPlan
-	env           *evalEnv
-	driver, inner int
-	eager         bool
-	out           *rowSpool
-	index         *indexBoundPlan
-	pk            *pkBoundPlan
-	slots         []int
-	key           storedRow
-	dst           indexColumns
-	hits          typedReader
+	plan        *selectPlan
+	env         *evalEnv
+	base, inner int
+	onIndices   []int
+	emitLeft    bool
+	eager       bool
+	out         *rowSpool
+	index       *indexBoundPlan
+	pk          *pkBoundPlan
+	slots       []int
+	key         storedRow
+	dst         indexColumns
+	hits        typedReader
+
+	// A streaming index chain forwards a successful candidate to its
+	// child immediately. Keep the interleaved counters local to the edge.
+	child                          *typedLoop
+	probes, kept, scanCost, onCost int64
 }
 
-func (db *engine) bindLoop(p *selectPlan, env *evalEnv, m *costMeter, out *rowSpool, project, eager bool) *typedLoop {
-	if len(p.rels) != 2 || len(p.joins) != 1 || p.phys.hashJoin != nil || p.phys.joinPkOrdered ||
-		!p.isAgg && !project || !typedConsumerShape(p, env, m) || db.laneTools().relationsOff ||
-		!m.canBatchCosts() && db.laneTools().ceilingOff || p.whereContradiction() {
-		return nil
-	}
-	driver, inner := physicalRelOrdinal(p, 0), physicalRelOrdinal(p, 1)
-	on := p.joinOn(0)
-	if p.joins[0].kind != joinInner && !(p.joins[0].kind == joinLeft && driver == 0) ||
-		on == nil || !pushdownSafe(on) || logicalJoinRowWidth(p) > maxTypedSlots {
-		return nil
-	}
-	sb := p.phys.relINLBounds[inner]
+// Bind the logical slots once, independently of physical order. An
+// unused slot retains its ordinal and needs no payload reader.
+func (db *engine) loopTypes(p *selectPlan) []colType {
 	types := make([]colType, 0, logicalJoinRowWidth(p))
 	for ri, rel := range p.rels {
 		if rel.derived != nil || rel.srf != nil || rel.cte != nil || rel.lateral || p.phys.relBounds[ri].needsEagerScan() {
 			return nil
 		}
+		sb := p.phys.relINLBounds[ri]
 		store := db.lkpStoreScoped(rel.db, rel.tableName)
 		if store == nil || len(store.colTypes) != rel.colCount || len(p.relMasks[ri]) != rel.colCount {
 			return nil
@@ -50,7 +48,7 @@ func (db *engine) bindLoop(p *selectPlan, env *evalEnv, m *costMeter, out *rowSp
 			case !used:
 				types = append(types, colType{Scalar: scalarNone})
 			case leafIntegerLayout(t), leafFloatType(t), leafBool(t):
-				if ri == inner && sb != nil && sb.index != nil && !leafIntegerLayout(t) {
+				if sb != nil && sb.index != nil && !leafIntegerLayout(t) {
 					return nil // the covering/fetch reader writes integer slots
 				}
 				types = append(types, *t)
@@ -59,15 +57,17 @@ func (db *engine) bindLoop(p *selectPlan, env *evalEnv, m *costMeter, out *rowSp
 			}
 		}
 	}
-	reader := bindTypedReader(p, env, types)
-	if reader == nil {
-		return nil
-	}
-	matches := bindMatches(p, env, types, on)
+	return types
+}
+
+func (db *engine) bindLoopStep(p *selectPlan, env *evalEnv, types []colType, base, inner int, onIndices []int, eager bool) *typedLoop {
+	matches := bindMatches(p, env, types, onIndices)
 	if matches == nil {
 		return nil
 	}
-	x := &typedLoop{typedMatches: matches, plan: p, env: env, driver: driver, inner: inner, eager: eager, out: out}
+	emitLeft, _ := blockingStepKinds(p, onIndices)
+	x := &typedLoop{typedMatches: matches, plan: p, env: env, base: base, inner: inner, eager: eager, onIndices: onIndices, emitLeft: emitLeft}
+	sb := p.phys.relINLBounds[inner]
 	if sb != nil {
 		if _, pushed := p.pushedFilter(inner); pushed != nil || !x.bindSeek(sb) {
 			return nil
@@ -84,7 +84,6 @@ func (db *engine) bindLoop(p *selectPlan, env *evalEnv, m *costMeter, out *rowSp
 			return nil
 		}
 	}
-	out.startTyped(reader, types)
 	return x
 }
 
@@ -97,7 +96,7 @@ func (x *typedLoop) bindSeek(sb *scanBound) bool {
 			return e
 		}
 		n := len(x.slots)
-		x.slots = append(x.slots, e.index-x.plan.rels[x.driver].offset)
+		x.slots = append(x.slots, e.index-x.base)
 		bound := *e
 		bound.index = n
 		return &bound
@@ -140,7 +139,7 @@ func (x *typedLoop) bindSeek(sb *scanBound) bool {
 		return false
 	}
 	for _, slot := range x.slots {
-		if uint(slot) >= uint(x.plan.rels[x.driver].colCount) || !x.plan.relMasks[x.driver][slot] {
+		if slot < 0 || slot+x.base >= len(x.input.columns) || !x.touched[slot+x.base] {
 			return false
 		}
 	}
@@ -234,7 +233,7 @@ func (x *typedLoop) seek(left *typedBlock, at int, m *costMeter) error {
 func (x *typedLoop) fillLeft(b *typedBlock, at, rows int) {
 	x.input.rows = rows
 	for j := range b.columns {
-		dst := x.plan.rels[x.driver].offset + j
+		dst := x.base + j
 		if x.touched[dst] {
 			c := &x.input.columns[dst]
 			clear(c.nulls[:])
@@ -246,6 +245,7 @@ func (x *typedLoop) fillLeft(b *typedBlock, at, rows int) {
 }
 
 func (x *typedLoop) window(m *costMeter) (bool, error) {
+	before := m.Accrued
 	indexed := x.dst.spool != nil
 	unit := costs.NestedPair
 	if indexed {
@@ -278,7 +278,7 @@ func (x *typedLoop) window(m *costMeter) (bool, error) {
 			if err := m.joinCandidate(!indexed); err != nil {
 				return false, err
 			}
-			passed, err := x.plan.joinOn(0).evalFilter(x.input.row(i), x.env, m)
+			passed, err := x.plan.testJoinStep(x.onIndices, x.input.row(i), x.env, m)
 			if err != nil {
 				return false, err
 			}
@@ -289,10 +289,20 @@ func (x *typedLoop) window(m *costMeter) (bool, error) {
 			continue
 		}
 		matched = true
+		x.kept++
+		if x.child != nil {
+			x.onCost += m.Accrued - before
+			if err := x.child.descend(&x.input, i, m); err != nil {
+				return false, err
+			}
+			before = m.Accrued
+			continue
+		}
 		if err := x.retain(x.out, i, m, x.eager); err != nil {
 			return false, err
 		}
 	}
+	x.onCost += m.Accrued - before
 	return matched, nil
 }
 
@@ -302,20 +312,26 @@ func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMete
 	matched := false
 	if right.native != nil {
 		for _, b := range right.native.source.blocks {
-			x.fillLeft(left, at, b.rows)
-			for j := range cols {
-				if x.touched[rel.offset+j] {
-					clear(cols[j].nulls[:])
-					for k := range b.rows {
-						cols[j].copySlot(k, &b.columns[j], k)
+			window := b.rows
+			if x.child != nil {
+				window = 1 // the following seek precedes the next ON
+			}
+			for first := 0; first < b.rows; first += window {
+				x.fillLeft(left, at, window)
+				for j := range cols {
+					if x.touched[rel.offset+j] {
+						clear(cols[j].nulls[:])
+						for k := range window {
+							cols[j].copySlot(k, &b.columns[j], first+k)
+						}
 					}
 				}
+				ok, err := x.window(m)
+				if err != nil {
+					return err
+				}
+				matched = matched || ok
 			}
-			ok, err := x.window(m)
-			if err != nil {
-				return err
-			}
-			matched = matched || ok
 		}
 	} else {
 		// A dynamic probe spilled. Read the scratch run once, retaining
@@ -336,7 +352,7 @@ func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMete
 			return err
 		}
 	}
-	if !matched && x.plan.joins[0].kind == joinLeft {
+	if !matched && x.emitLeft {
 		x.fillLeft(left, at, 1)
 		for j := range cols {
 			cols[j].put(0, NullValue())
@@ -346,9 +362,8 @@ func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMete
 	return nil
 }
 
-func (x *typedLoop) run(inputs []*rowSpool, work []int64, m *costMeter) error {
+func (x *typedLoop) runStep(pos int, left, right *rowSpool, work []int64, m *costMeter) error {
 	db, p := x.env.exec, x.plan
-	left, right := inputs[x.driver], inputs[x.inner]
 	if x.dst.spool != nil {
 		right = x.dst.spool
 		defer right.close()
@@ -378,8 +393,13 @@ func (x *typedLoop) run(inputs []*rowSpool, work []int64, m *costMeter) error {
 	if x.out.native != nil {
 		db.paths.add("join/typed", x.out.count, 0, -1)
 	}
-	db.explainActual.joinStep(p, 0, false, x.out.count, m.Accrued, work)
+	db.explainActual.joinStep(p, pos, false, x.out.count, m.Accrued, work)
+	if x.eager && pos > 0 {
+		m.releaseQuery(left.native.retained)
+	}
 	left.close()
-	right.close()
+	if !x.eager {
+		right.close()
+	}
 	return nil
 }

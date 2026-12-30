@@ -11,8 +11,15 @@ func joinProjection(p *selectPlan) bool {
 	if len(p.rels) == 1 {
 		return membershipInput(p) != nil
 	}
-	return len(p.rels) == 2 && len(p.joins) == 1 && p.postJoinFilter() == nil && !p.rels[0].lateral && !p.rels[1].lateral &&
-		(p.joins[0].kind == joinInner || p.joins[0].kind == joinLeft)
+	if len(p.rels) < 2 || len(p.joins)+1 != len(p.rels) || p.postJoinFilter() != nil || p.rels[0].lateral {
+		return false
+	}
+	for i, j := range p.joins {
+		if p.rels[i+1].lateral || j.kind != joinInner && j.kind != joinLeft && j.kind != joinCross {
+			return false
+		}
+	}
+	return true
 }
 
 // The qualifying EXISTS is the entire filter. The first probe can

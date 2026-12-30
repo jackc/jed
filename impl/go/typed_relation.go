@@ -544,7 +544,7 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 		if db.spill != nil || rel.srf != nil || p.phys.relBounds[0].needsEagerScan() {
 			return nil, nil
 		}
-		out, err := db.scanBlockingBase(p, 0, env, m, newRowSpool(db), true)
+		out, err := db.scanBlockingBase(p, 0, env, m, newRowSpool(db), true, false)
 		if out == nil || err != nil {
 			return nil, err
 		}
@@ -717,10 +717,7 @@ func bindStageReader(p *selectPlan, env *evalEnv, types []colType, demand projec
 	// producer has already gathered its slots in logical input order.
 	r.borrowInputs = !p.hasWindow
 	if f := p.postJoinFilter(); f != nil {
-		mask := p.relMasks[0]
-		if len(p.relMasks) > 1 {
-			mask = append(append([]bool(nil), mask...), p.relMasks[1]...)
-		}
+		mask := p.joinMask()
 		if !r.bindFilter(f, types, mask) {
 			return nil
 		}

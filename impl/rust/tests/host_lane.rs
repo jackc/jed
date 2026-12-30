@@ -281,6 +281,28 @@ fn joined_lane_inputs() {
         );
         assert!(largest(&calls) > 1, "{sql}");
     }
+
+    // The third relation extends matches of the second. Reject a
+    // candidate on the second edge as well, and check that no prefix
+    // reaches the strict callback before it is complete.
+    let source = format!("{source} LEFT JOIN d e ON e.k=d.k AND e.id<>d.id");
+    let expected = (1..250)
+        .filter(|i| i % 7 != 0)
+        .map(|i| {
+            (1..=10)
+                .filter(|j| j % 3 != 0 && (j - 1) % 5 + 1 == i % 8 && *j != i)
+                .filter(|j| (if *j <= 5 { j + 5 } else { j - 5 }) % 3 != 0)
+                .count()
+        })
+        .sum::<usize>();
+    let sql = format!(
+        "WITH p AS MATERIALIZED (SELECT e.w AS r, d.w AS z, a.v AS x FROM {source})
+         SELECT sum(host_twice(x+z+r)) FILTER (WHERE x>0), count(*) FROM p"
+    );
+    calls.lock().unwrap().clear();
+    assert_eq!(rows_of(&mut s, &sql).len(), 1);
+    assert_eq!(calls.lock().unwrap().iter().sum::<usize>(), expected);
+    assert!(largest(&calls) > 1);
 }
 
 /// Statements with `host_twice` at the in-hand sites (the buffered projection, aggregate operands,

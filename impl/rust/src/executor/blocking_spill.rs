@@ -3,6 +3,29 @@ mod grouped_join;
 use super::*;
 use crate::spill_buffer::{HashRows, RowSpool, StateMap};
 
+impl SelectPlan {
+    // Position and row traversal must agree on the lifetime of each prefix.
+    pub(super) fn indexed_join_chain(&self) -> bool {
+        let order = &self.phys.relation_order;
+        (3..=64).contains(&order.len())
+            && order.len() == self.rels.len()
+            && self.phys.join_steps.len() + 1 == order.len()
+            && order[1..]
+                .iter()
+                .all(|&i| self.phys.rel_inl_bounds[i].is_some())
+            && self
+                .rels
+                .iter()
+                .all(|r| !r.lateral && r.srf.is_none() && r.cte.is_none() && r.derived.is_none())
+            && self
+                .joins
+                .iter()
+                .all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Cross))
+            && self.safe_join_ons()
+            && self.filter.get().is_none_or(rewrite::pushdown_safe)
+    }
+}
+
 impl Engine {
     pub(crate) fn bounded_whole_aggregate(&self, plan: &SelectPlan) -> bool {
         if plan.rels.len() != 1
@@ -800,10 +823,12 @@ impl Engine {
         let ons = plan.join_ons();
         let mut row = super::exec_emit::place_physical_relation_row(plan, order[0], &Vec::new());
         let mut stack = Vec::with_capacity(order.len());
+        let driver_count = driver.len();
         stack.push(driver.into_reader()?);
         let mut out = self.blocking_spool();
         let mut prefix = meter.accrued;
         let mut counts = vec![0usize; order.len()];
+        counts[0] = driver_count;
         let mut on_work = vec![0i64; order.len()];
         'path: while !stack.is_empty() {
             let depth = stack.len() - 1;
@@ -840,6 +865,9 @@ impl Engine {
             rel_work[inner] += meter.accrued - before;
             stack.push(matches.into_reader()?);
         }
+        for &probes in &counts[..order.len() - 1] {
+            self.observe_join(false, true, probes);
+        }
         // The caller records the last join. Reconstruct the logical
         // intermediate prefixes independently of physical interleaving.
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
@@ -870,25 +898,8 @@ impl Engine {
             (0..plan.rels.len()).collect()
         };
         let driver = order[0];
-        if physical
-            && (3..=64).contains(&order.len())
-            && count + 1 == order.len()
-            && order[1..]
-                .iter()
-                .all(|&i| plan.phys.rel_inl_bounds[i].is_some())
-            && plan
-                .rels
-                .iter()
-                .all(|r| !r.lateral && r.srf.is_none() && r.cte.is_none() && r.derived.is_none())
-            && plan
-                .joins
-                .iter()
-                .all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Cross))
-            && plan.safe_join_ons()
-            && plan.filter.get().is_none_or(rewrite::pushdown_safe)
-        {
+        if physical && count + 1 == order.len() && plan.indexed_join_chain() {
             let input = std::mem::replace(&mut inputs[driver], self.blocking_spool());
-            self.observe_join(false, true, input.len());
             return self.indexed_join_chain(plan, input, env, rel_work, meter);
         }
         // Each join evaluates only its residual ON after an ON pushdown (planner.md §3.3).

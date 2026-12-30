@@ -661,8 +661,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     input counts and zero row reconstruction on the new paths.
   - [x] Feed [join positions](spec/design/layout-classes.md#common-aggregate-consumer)
     into the same projections, materialized readers and aggregate consumers.
-    The [460-case join matrix](spec/design/benchmarks.md#join-output-and-aggregate-inputs)
-    passes on all three cores under both cost ceilings. Scans and joins
+    Keep the 460 two-input cases as controls for subsequent changes.
+  - [x] Carry the same column bindings through every physical prefix of
+    eligible [multiway joins](spec/design/layout-classes.md#common-aggregate-consumer).
+    The [760-case join matrix](spec/design/benchmarks.md#join-output-and-aggregate-inputs)
+    passes on all three cores under both cost ceilings. All 300 multiway
+    cases check intermediate and final matches. Scans and joins
     reconstruct zero rows on the measured paths.
   - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,

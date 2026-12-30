@@ -1046,7 +1046,7 @@ Prefer local batch counts and one merge per window or operator.
 | `scan/*` | Access or delivery mechanism, including point, range, secondary index, covering index, metadata, streaming, column and row scans. |
 | `filter/*`, `project/*`, `aggregate/*`, `group/*` | Consumer dispatch. `packed` operates on packed windows, `typed` uses typed batches, `column` reads columns directly and `row` uses the row evaluator. Fused kernels may report only the enclosing consumer. |
 | `join/hash`, `join/index`, `join/nested`, `join/aggregate` | Actual strategy. Where reported, rows count outer or probe inputs, including existence probes. |
-| `join/typed` | Matches handed to a typed consumer. Count each pair, NULL extension or selected outer position once. Include any tuple built to convey a match, even a scratch row. Base relation and index reads have separate scan counters. |
+| `join/typed` | Matches handed to a typed consumer. Count each pair, NULL extension or selected outer position once per join step, including intermediate matches consumed by later joins. Sum probes by strategy across the same steps. Include any tuple built to convey a match, even a scratch row. Base relation and index reads have separate scan counters. |
 | `sort/*` | Bounded top-k or full sorting. |
 | `decode/integer` | Integer windows consumed by instrumented decoders. Shared lanes count once. Column slots count separately when reading multiple columns. |
 | `fallback/*` | The named stage declined a specialization or handed off its remaining input. A generic path chosen directly need not emit a fallback. |

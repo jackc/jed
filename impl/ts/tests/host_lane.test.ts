@@ -220,6 +220,35 @@ test("joined lane inputs preserve duplicates, independent filters and strict NUL
       assert.ok(largest(calls) > 1, sql);
       assert.deepEqual(inputs, want, sql);
     }
+
+    // The second edge rejects the first target's own position. Both
+    // matches at key 1 reach the callback, in order, except for NULLs.
+    inputs.length = calls.length = want.length = 0;
+    for (let g = 257; g <= 512; g += 4) {
+      if (g % 11 === 0) continue;
+      want.push(BigInt(g - 256 + 5 + 5 + 9), BigInt(g - 256 + 9 + 9 + 5));
+    }
+    const rows = s.query(
+      `WITH p AS MATERIALIZED (
+          SELECT e.w AS r, s.v AS x, d.w AS z FROM ${from} LEFT JOIN d e ON e.k=d.k AND e.id<>d.id
+        ) SELECT sum(host_twice(x+z+z+r)) FILTER (WHERE x>0),count(*) FROM p`,
+      [],
+    );
+    // 128 driver rows at key 1 produce three matches each except
+    // s.id=1. Each then matches two e positions. Other keys emit once.
+    const first = 128n * 3n - 1n + 384n;
+    const second = 2n * (128n * 3n - 1n) + 384n;
+    assert.deepEqual(
+      [...rows].map((r) => r.map(show)),
+      [[String(2n * want.reduce((a, v) => a + v)), String(second)]],
+    );
+    rows.close();
+    const path = rows.stats.paths.find((p) => p.path === "join/typed");
+    assert.equal(path?.calls, 2n);
+    assert.equal(path?.rows, first + second);
+    assert.equal(path?.materializedRows, 0n);
+    assert.ok(largest(calls) > 1);
+    assert.deepEqual(inputs, want);
   } finally {
     s.close();
     db.close();

@@ -839,7 +839,7 @@ impl Engine {
         }
         if fast
             && plan.is_agg
-            && (plan.rels.len() == 2 || matches!(plan.rels.as_slice(), [r] if r.derived.is_some()))
+            && (plan.rels.len() >= 2 || matches!(plan.rels.as_slice(), [r] if r.derived.is_some()))
             && let Some(em) = outline(|| pipeline::resident::aggregate_join(plan, env, meter))?
         {
             return Ok(Some(em));
