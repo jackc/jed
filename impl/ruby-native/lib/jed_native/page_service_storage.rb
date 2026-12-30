@@ -56,7 +56,7 @@ module JedNative
     end
     def service_end_read(token)
       ensure_pid
-      @service_remote&.end_read(token) unless @service_remote&.connection&.failure
+      service_give_back { @service_remote&.end_read(token) }
       @service_owner&.unpin_local(token)
     end
     def service_acquire(token, timeout_ms)
@@ -72,9 +72,17 @@ module JedNative
     def service_release(token)
       ensure_pid
       return if @service_remote&.connection&.failure
-      @service_remote ? @service_remote.end_write(token) : @service_owner&.release(token)
+      @service_remote ? service_give_back { @service_remote.end_write(token) } : @service_owner&.release(token)
       @service_remote&.finish_open if @service_resolved_token.equal?(token)
       @service_resolved_token = nil if @service_resolved_token.equal?(token)
+    end
+    # Gives back a pin or the writer gate. Both end with the connection, so one that is lost before or
+    # while the owner is told (an owner may leave as soon as it reads the message) changes nothing.
+    def service_give_back
+      connection = @service_remote&.connection
+      yield unless connection&.failure
+    rescue Error => error
+      raise unless error.sqlstate == '08006' && connection&.failure
     end
     def load
       if @foreign_snapshot
