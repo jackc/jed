@@ -62,7 +62,7 @@ module JedNative
     def discard_safe_node?(node)
       args = node.args || []
       case node.kind
-      when :column, :param, :case, :collate, :numeric_context, :host_conversion, :aggregate_lane, :datetime_format, :number_format then true
+      when :column, :param, :date_clock, :case, :collate, :numeric_context, :host_conversion, :aggregate_lane, :datetime_format, :number_format then true
       when :initplan then !stateful_query?(node.value)
       when :query_value then !node.extra[:correlated] && node.extra[:native_subplan] && !stateful_query?(node.value)
       when :query_membership
