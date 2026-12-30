@@ -190,11 +190,11 @@ func TestPendingTextCeiling(t *testing.T) {
 	active := [4]uint64{15 << 60}
 	for _, grouped := range []bool{false, true} {
 		for _, margin := range []int64{0, 1} {
-			var d *denseGroups
+			var groups *groupFold
 			accs := []*acc{newAcc(planMin)}
 			var pending, extra int64
 			if grouped {
-				d = &denseGroups{}
+				groups = &groupFold{dense: &denseGroups{}}
 				pending, extra = 7, 1
 			}
 			r := pendingReductions{ops: []pendingReduction{{computed: &input, plan: planMin, extra: extra}}}
@@ -208,7 +208,7 @@ func TestPendingTextCeiling(t *testing.T) {
 				m.lifetimeTotal, m.lifetimeLimit = &lifetime, lifetime+limit
 			}
 			m.Charge(11)
-			err := r.preparePacked(active, accs, d, m, pending)
+			err := r.preparePacked(active, accs, groups, m, pending)
 			wantDebit := int64(11)
 			if margin == 0 {
 				wantDebit = limit
@@ -225,7 +225,9 @@ func TestPendingTextCeiling(t *testing.T) {
 			if err != nil || r.ops[0].pending[0] != 4 {
 				t.Fatalf("expected empty text to win: %v, winner %d", err, r.ops[0].pending[0])
 			}
-			if d != nil {
+			var d *denseGroups
+			if groups != nil {
+				d = groups.dense
 				d.n = 1
 			}
 			r.commit(accs, d, m)
@@ -351,7 +353,7 @@ func TestPendingDecimalMemoryCost(t *testing.T) {
 	op := r.add(0, 0, planSumDecimal)
 	op.computed = &x
 	m := newMeterWithLimit(250 * costs.DecimalWork)
-	err := r.preparePacked([4]uint64{1 << 63}, nil, &denseGroups{}, m, 0)
+	err := r.preparePacked([4]uint64{1 << 63}, nil, &groupFold{dense: &denseGroups{}}, m, 0)
 	if err == nil || m.Accrued != m.Limit || op.total.scratch[0].sum.wide != nil {
 		t.Fatal("exhausted probe missed the debit or expanded the coefficient")
 	}

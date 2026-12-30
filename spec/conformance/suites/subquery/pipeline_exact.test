@@ -81,6 +81,23 @@ NULL
 0
 
 # Widen the accumulator only after evaluating the checked operand.
+# The first three values include traps. OFFSET and the second filter
+# both apply before the addition in the outer projection.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IDI nosort
+SELECT g,sum(x),count(x) FROM (SELECT k AS g,v+v AS x FROM (SELECT id,v,k FROM amounts ORDER BY id LIMIT 6 OFFSET 1) p WHERE id>3) d GROUP BY g ORDER BY g
+----
+1
+NULL
+0
+2
+NULL
+0
+NULL
+4
+2
+
 statement error 22003
 SELECT sum(v+v) FROM (SELECT v FROM amounts) d
 

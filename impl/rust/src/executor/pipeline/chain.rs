@@ -1,6 +1,9 @@
 //! Fold a packed scan or owned integer blocks through transient SELECT slots.
 mod floats;
 mod integer_groups;
+mod integer_windows;
+pub(super) use integer_windows::Writer;
+use integer_windows::{Reduction, SourceWindow};
 mod mixed;
 mod output;
 pub(super) use mixed::{Mixed, mixed_cte};
@@ -1580,6 +1583,8 @@ pub(super) fn inline(
     let Some(mut fold) = Chain::bind(plan, &plans, store.col_types(), env.exec, None) else {
         return Ok(None);
     };
+    let batch = Reduction::bind(&fold, &plans, store.col_types(), true)
+        .map(|r| Batch::Projected(r, env.exec.paths.as_deref()));
     let initial = meter.accrued;
     let mark = meter.mark();
     if scan_leaves(
@@ -1589,7 +1594,7 @@ pub(super) fn inline(
         base.phys.pk_reverse,
         None,
         None,
-        None,
+        batch,
         meter,
     )?
     .is_none()
@@ -1619,6 +1624,7 @@ pub(super) fn inline(
 enum Batch<'a> {
     Group(integer_groups::IntegerGroups<'a>),
     Float(floats::Whole<'a>),
+    Projected(Reduction, Option<&'a paths::PathLog>),
 }
 
 // Return the eager survivor reservation, or decline without committing
@@ -1653,12 +1659,20 @@ fn scan_leaves(
     let mut declined = false;
     let mut visit = |node: &crate::pmap::Node, span: std::ops::Range<usize>| {
         meter.checkpoint()?;
-        if let Some(batch) = &mut batch {
+        // A final, partially consumed span needs the exact stop position.
+        // The scalar slot loop and a projected batch use the same state.
+        if let Some(batch) = &mut batch
+            && (!matches!(batch, Batch::Projected(..))
+                || fold.stages.iter().all(|s| s.left >= span.len() as i64))
+        {
             let n = span.len();
             let scan = COSTS.storage_row_read * n as i64;
             let result = match batch {
                 Batch::Group(groups) => groups.batch(fold, node, span, meter),
                 Batch::Float(whole) => whole.batch(fold, node, span),
+                Batch::Projected(rows, log) => {
+                    rows.batch(fold, SourceWindow::Leaf(node, span, reverse), meter, *log)
+                }
             };
             let Ok(pending) = result else {
                 declined = true;
@@ -1667,7 +1681,7 @@ fn scan_leaves(
             fold.scan_cost += scan;
             fold.scanned += n;
             meter.charge(pending + scan);
-            return Ok(true);
+            return Ok(!fold.done);
         }
         let mut scanned = 0;
         let mut pending = 0;
@@ -1951,19 +1965,28 @@ pub(super) fn materialized(
             result
         });
     }
+    let mut windows = Reduction::bind(&fold, stage.as_slice(), &data.types, false);
     for block in &data.blocks {
         meter.checkpoint()?;
         let mut pending = 0;
-        for i in 0..block[0].len() {
-            if fold
-                .push(Source::Block(block, i), &mut [], &[], &mut pending, meter)
-                .is_err()
-            {
+        if let Some(windows) = &mut windows {
+            let Ok(cost) = windows.batch(&mut fold, SourceWindow::Block(block), meter, None) else {
                 meter.rewind(mark);
                 return Ok(None);
-            }
-            if !fold.totals.is_empty() && fold.budget.work.is_some() {
-                fold.budget.reader_state(fold.groups.len() as i64);
+            };
+            pending = cost;
+        } else {
+            for i in 0..block[0].len() {
+                if fold
+                    .push(Source::Block(block, i), &mut [], &[], &mut pending, meter)
+                    .is_err()
+                {
+                    meter.rewind(mark);
+                    return Ok(None);
+                }
+                if !fold.totals.is_empty() && fold.budget.work.is_some() {
+                    fold.budget.reader_state(fold.groups.len() as i64);
+                }
             }
         }
         if !fold.budget.reader(

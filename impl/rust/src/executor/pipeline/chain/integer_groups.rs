@@ -649,7 +649,7 @@ impl<'a> IntegerGroups<'a> {
 }
 
 #[inline]
-fn decoded(x: i64, node: &Node, i: usize, col: usize, wide: bool) -> Option<i64> {
+pub(super) fn decoded(x: i64, node: &Node, i: usize, col: usize, wide: bool) -> Option<i64> {
     if wide && x == i64::MAX {
         return (!node.col_is_null(i, col)).then_some(x);
     }

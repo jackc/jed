@@ -5,7 +5,7 @@ import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
-import { dictionaryCodes } from "./format.ts";
+import { dictionaryCodes, narrowSlot } from "./format.ts";
 import {
   integerColumn,
   integerPredicate,
@@ -104,6 +104,32 @@ export function decodeWindow(
     }
   }
   return true;
+}
+
+// Keep the source window intact for another key or aggregate over the
+// same column. A sparse selection only needs values at surviving positions.
+export function selectedWindow(
+  key: { col: number; values: Float64Array },
+  packed: PackedLeaf,
+  first: number,
+  end: number,
+  rows: Uint8Array,
+  kept: number,
+  meter: Meter,
+) {
+  const { col, values } = key;
+  if (kept * 2 >= end - first && decodeWindow(packed, col, first, end, values, meter))
+    return values;
+  const region = packed.narrowRegion(col);
+  for (let j = 0; j < kept; j++) {
+    const r = rows[j]!;
+    const x = region
+      ? narrowSlot(region, packed.payload, first + r)
+      : packed.numSlot(first + r, col);
+    if (Number.isNaN(x)) return null;
+    values[r] = x;
+  }
+  return values;
 }
 
 // Borrow spans once per column. Inspect every tag for scan charges, but

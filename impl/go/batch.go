@@ -1053,7 +1053,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								g := p.pendingGroup(j)
 								t.entries[j] = entry + p.entryPayload(p.dense.n+j, &g)
 							}
-							if err := t.preparePacked(p.dense.selected, nil, p.dense, meter, p.charge); err != nil {
+							if err := t.preparePacked(p.dense.selected, nil, p, meter, p.charge); err != nil {
 								return i - first, err
 							}
 						}

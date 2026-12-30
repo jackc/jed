@@ -309,7 +309,7 @@ func (d *denseGroups) knownBuckets(k *packedGroupKeys) bool {
 	divisor := int32(root.divisor)
 	for i, n := range input.i32[:k.batch.rows] {
 		word := integerWord(int64(n/divisor), 8)
-		slot := &d.slots[word&(denseKeySlots-1)]
+		slot := &d.slots[word&uint64(len(d.slots)-1)]
 		if slot.id == 0 || slot.word != word {
 			return false
 		}

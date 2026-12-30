@@ -1154,6 +1154,33 @@ fn execution_paths_projected_exact_integers() {
         assert_eq!(stats.plan, spilled.stats().plan, "{sql}");
         assert_eq!(stats.actual_cost, spilled.stats().actual_cost, "{sql}");
     }
+    // The predicate and duplicate aliases all read the same source lane.
+    // Neither projecting an unused column nor scanning a sealed block should
+    // decode it again.
+    s.set_work_mem(crate::Limit::At(1 << 20)).unwrap();
+    for sql in [
+        "SELECT a%4,count(*),sum(b+b),min(b) FROM \
+         (SELECT k AS a,k AS b,v FROM t WHERE k>3) d GROUP BY 1",
+        "SELECT sum(v),avg(x),max(v),count(*) FROM \
+         (SELECT v AS x,v FROM t WHERE v>0 ORDER BY id DESC LIMIT 700) d",
+        "WITH p AS MATERIALIZED (SELECT k AS g,k AS h FROM t WHERE k>=0) \
+         SELECT g,count(*),sum(h),max(g) FROM p GROUP BY g",
+    ] {
+        let mut rows = s.query(sql, &[]).unwrap();
+        for row in &mut rows {
+            row.unwrap();
+        }
+        let stats = rows.stats();
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == "decode/integer" && p.rows == Some(700)),
+            "{sql}: {:?}",
+            stats.paths
+        );
+    }
 }
 
 #[test]

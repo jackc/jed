@@ -694,12 +694,16 @@ func divideColumn[T int16 | int32 | int64](out, in []T, d T, op binaryOp, active
 
 type typedComparison struct {
 	left, right *typedExpr
+	integer     *wordTest // direct integer input against one bound value
 	op          binaryOp
 }
 
 func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated bool) leafTruth {
 	var result leafTruth
 	a := x.left.eval(b.native, active)
+	if x.integer != nil {
+		return a.matchInteger(*x.integer, b.rows, active)
+	}
 	var rhs *batchColumn
 	if x.right != nil {
 		rhs = x.right.eval(b.native, active)
@@ -797,6 +801,21 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 		x.left = program.bindProjection(e.operand, types, env)
 		p.charge, p.negated = costs.OperatorEval, e.negated
 	case reCompare:
+		// A native column can use the same signed comparison as its
+		// packed representation. Keep only the bound value, without a
+		// repeated right-hand column. Other expressions still bind below.
+		if program.nativeInputs {
+			if c, f, ok := compileWordComparison(e, types, env); ok && !leafFloatType(&types[c]) {
+				col := e.lhs
+				if col.kind != reColumn {
+					col = e.rhs
+				}
+				x.left = program.bindValue(col, types, env)
+				p.test, p.charge = f, f.charge
+				x.integer = &p.test
+				break
+			}
+		}
 		// Two native text columns have no constant width bound. Only
 		// the unguarded pipeline reader can charge them in bulk.
 		if program.nativeInputs && e.lhs.kind == reColumn && e.rhs.kind == reColumn &&

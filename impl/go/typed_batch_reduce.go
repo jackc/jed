@@ -66,6 +66,47 @@ func (c *batchColumn) order64(dst []uint64) {
 	}
 }
 
+// Apply a bound integer comparison to a decoded input column. In the
+// 32-bit ring, moving the sign bias into the bound leaves each SIMD
+// lane in its native representation. Narrow inputs sign-extend into
+// that same ring. Apply the selection and NULL masks to both outcomes.
+func (c *batchColumn) matchInteger(f wordTest, rows int, active *[4]uint64) leafTruth {
+	var match [32]byte
+	if c.class == layoutInt64 {
+		var words [typedBatchRows]uint64
+		c.order64(words[:rows])
+		matchWide(words[:rows], f, &match)
+	} else {
+		start, span := uint32(f.start)^1<<31, uint32(f.span)
+		i, n := 0, (simd.Uint32s{}).Len()
+		if c.class == layoutInt32 && n <= 16 && 32%n == 0 {
+			base, width := simd.BroadcastUint32s(start), simd.BroadcastUint32s(span)
+			for i+n <= rows {
+				var word simd.Uint32s
+				at := i / 8
+				for j := 0; j < 32 && i+n <= rows; j += n {
+					keep := simd.LoadInt32s(c.i32[i:]).ToBits().Sub(base).LessEqual(width)
+					word = word.Or(simd.LoadUint32s(leafMatchWeights[j:]).Masked(keep))
+					i += n
+				}
+				binary.BigEndian.PutUint32(match[at:], word.ReduceSum())
+			}
+		}
+		for ; i < rows; i++ {
+			if uint32(c.integer(i))-start <= span {
+				match[i/8] |= 0x80 >> (i % 8)
+			}
+		}
+	}
+	var result leafTruth
+	for j, w := range active {
+		present := w &^ binary.BigEndian.Uint64(c.nulls[8*j:])
+		yes := binary.BigEndian.Uint64(match[8*j:])
+		result.yes[j], result.no[j] = present&yes, present&^yes
+	}
+	return result
+}
+
 func (c *multiColumn) foldBatch(col *batchColumn, rows int, selected *[32]byte, m *costMeter) error {
 	if c.slots {
 		var active [4]uint64

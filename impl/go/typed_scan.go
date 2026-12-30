@@ -54,8 +54,25 @@ func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset 
 			s.projectCost += o.expr.cost
 		}
 	}
+	s.filter.useDecodedIntegers(&s.typedExpressions)
 	s.maxCost += s.projectCost + s.branchBound
 	return s
+}
+
+// The scan already loaded projected inputs. A predicate can read their
+// slots instead of unpacking a second copy of the same stored column.
+func (p *leafPredicate) useDecodedIntegers(program *typedExpressions) {
+	if p == nil {
+		return
+	}
+	if p.left != nil {
+		p.left.useDecodedIntegers(program)
+		p.right.useDecodedIntegers(program)
+	} else if p.kind == reCompare && p.computed == nil && p.bytes == nil && !p.floating {
+		if x := program.boundInput(p.column); x != nil {
+			p.computed = &typedComparison{left: x, integer: &p.test}
+		}
+	}
 }
 
 // With no projections, prepare produces just the WHERE selection and

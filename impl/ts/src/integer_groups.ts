@@ -1,7 +1,7 @@
 // A direct integer-key GROUP BY resolves keys once per batch. GroupIndex owns
 // the SQL keys and ordinals. The cache below is only a hint for repeat keys.
 import type { ColType } from "./catalog.ts";
-import { bindSelection, decodeWindow } from "./integer_selection.ts";
+import { bindSelection, decodeWindow, selectedWindow } from "./integer_selection.ts";
 import type { Meter } from "./cost.ts";
 import { EngineError } from "./errors.ts";
 import type { FloatBind } from "./pipeline_float.ts";
@@ -18,12 +18,13 @@ import {
 } from "./integer_pipeline.ts";
 import type { GroupKey } from "./group_output.ts";
 import type { PNode, PackedLeaf } from "./pmap.ts";
-import type { GroupFold } from "./typed_chain.ts";
+import type { BatchWork, GroupFold } from "./typed_chain.ts";
 import type { GroupIndex } from "./typed_group_keys.ts";
 import { maxOf, minOf } from "./types.ts";
 
 type Fold = Extract<GroupFold, { kind: "integer" }>;
 type FloatFold = Extract<GroupFold, { kind: "float" }>;
+type Slots = (Float64Array | undefined)[];
 type Input = {
   col: number;
   count?: Fold;
@@ -66,20 +67,42 @@ function accumulate(
 
 // Bind numeric readers once. Slot arrays change as CTE blocks
 // advance and output arrays grow, so only retain the slot and fold indices.
-export function bindNumericSlots(folds: GroupFold[], slots: (Float64Array | undefined)[]) {
+export function bindNumericSlots(
+  folds: GroupFold[],
+  work: BatchWork,
+  replace?: (delta: number) => boolean,
+) {
   const inputs: Input[] = [];
   const stars: Fold[] = [];
   const floats: FloatFold[] = [];
+  const exact: { col: number; fold: Extract<GroupFold, { kind: "numeric" }>; uses: number }[] = [];
   for (const f of folds) {
     if (f.kind === "float") {
       if (f.first) floats.push(f);
+      continue;
+    }
+    if (f.kind === "numeric" && typeof f.input === "number") {
+      // Adjacent uses of one exact transition owe the same change. Keep
+      // distinct inputs in order, as another total can shrink on this row.
+      const prev = exact.at(-1);
+      if (prev?.col === f.input) prev.uses++;
+      else exact.push({ col: f.input, fold: f, uses: 1 });
       continue;
     }
     if (f.kind !== "integer" || f.word || f.lane || f.slot) return null;
     if (f.op === "countStar") stars.push(f);
     else addInput(inputs, f.c, f, f.op);
   }
-  return (row: number, id: number) => {
+  return (slots: Slots, row: number, id: number) => {
+    for (let i = 0; i < exact.length; i++) {
+      const c = exact[i]!;
+      const x = slots[c.col]![row]!;
+      if (x === NULL_INTEGER) continue;
+      const t = c.fold.totals;
+      if (c.fold.first && !t.addInteger(id, x)) return false;
+      work.decimal += t.work * c.uses;
+      if (replace && t.change && !replace(t.change * c.uses)) return false;
+    }
     for (let i = 0; i < stars.length; i++) stars[i]!.values[id]!++;
     for (let i = 0; i < floats.length; i++) {
       const f = floats[i]!;
@@ -101,6 +124,40 @@ export function bindNumericSlots(folds: GroupFold[], slots: (Float64Array | unde
         return false;
     }
     return true;
+  };
+}
+
+// Mix high bits for strided keys. Always verify both stored values,
+// including the NULL sentinel, before accepting a cached ordinal.
+function bucket(x: number, y?: number) {
+  return y === undefined
+    ? (x ^ (Math.imul((x + 2048) >> 12, 0x9e3779b1) >>> 4)) & 4095
+    : (Math.imul(x, 257) ^ y) & 4095;
+}
+
+export function bindIntegerProbe(
+  groups: GroupIndex,
+  keys: number[],
+  slots: Slots,
+  create: () => number,
+) {
+  if (!keys.length) return () => 0;
+  if (keys.length > 2) return (row: number) => groups.probe(row, slots) ?? create();
+  const columns = groups.columns();
+  const first = columns[0]!;
+  const second = columns[1];
+  if (first.kind !== "integer" || (second && second.kind !== "integer")) return null;
+  const recent = new Uint32Array(4096);
+  return (row: number) => {
+    const x = slots[keys[0]!]![row]!;
+    const y = second ? slots[keys[1]!]![row]! : undefined;
+    const b = bucket(x, y);
+    let id = recent[b]! - 1;
+    if (id < 0 || first.values[id] !== x || (second && second.values[id] !== y)) {
+      id = groups.probe(row, slots) ?? create();
+      recent[b] = id + 1;
+    }
+    return id;
   };
 }
 
@@ -241,32 +298,6 @@ function load(
   return true;
 }
 
-// Keep the source window intact for another key or aggregate over the
-// same column. A sparse selection only needs values at surviving positions.
-function keyWindow(
-  key: { col: number; values: Float64Array },
-  packed: PackedLeaf,
-  first: number,
-  end: number,
-  rows: Uint8Array,
-  kept: number,
-  meter: Meter,
-) {
-  const { col, values } = key;
-  if (kept * 2 >= end - first && decodeWindow(packed, col, first, end, values, meter))
-    return values;
-  const region = packed.narrowRegion(col);
-  for (let j = 0; j < kept; j++) {
-    const r = rows[j]!;
-    const x = region
-      ? narrowSlot(region, packed.payload, first + r)
-      : packed.numSlot(first + r, col);
-    if (Number.isNaN(x)) return null;
-    values[r] = x;
-  }
-  return values;
-}
-
 class IntegerGroups {
   private readonly decoded = new Float64Array(INTEGER_BATCH);
   readonly recent: Uint32Array;
@@ -295,7 +326,7 @@ class IntegerGroups {
     this.create = create;
   }
 
-  // The selected window may already hold a key column. Otherwise keyWindow
+  // The selected window may already hold a key column. Otherwise selectedWindow
   // filled its own scratch, once even when both parts use the same column.
   private keyValues(c: number) {
     if (c === this.key?.col) return this.key.values;
@@ -349,20 +380,21 @@ class IntegerGroups {
     const { keys, slot } = key;
     const dense = kept * 2 >= end - first;
     const left =
-      cached?.inputs.get(key.col) ?? keyWindow(key, packed, first, end, rows, kept, meter);
+      cached?.inputs.get(key.col) ?? selectedWindow(key, packed, first, end, rows, kept, meter);
     if (!left) return -1;
     const right =
       pair &&
       (pair.col === key.col
         ? left
-        : (cached?.inputs.get(pair.col) ?? keyWindow(pair, packed, first, end, rows, kept, meter)));
+        : (cached?.inputs.get(pair.col) ??
+          selectedWindow(pair, packed, first, end, rows, kept, meter)));
     if (pair && !right) return -1;
     if (this.cases) {
       for (const src of this.cases.sources.values()) {
         const saved =
           src.col === key.col ? left : src.col === pair?.col ? right : cached?.inputs.get(src.col);
         if (saved) src.values = saved;
-        else if (!keyWindow(src, packed, first, end, rows, kept, meter)) return -1;
+        else if (!selectedWindow(src, packed, first, end, rows, kept, meter)) return -1;
       }
     }
     // Dispatch and check expressions once per window. Stored keys can go
@@ -408,18 +440,14 @@ class IntegerGroups {
       const r = rows[j]!;
       const x = xs[r]!;
       const y = ys ? ys[r]! : 0;
-      // Mix high bits for strided keys. Infinity (NULL) is distinct
-      // from every integer, including zero, even on a cache collision.
-      const bucket = pair
-        ? (Math.imul(x, 257) ^ y) & 4095
-        : (x ^ (Math.imul((x + 2048) >> 12, 0x9e3779b1) >>> 4)) & 4095;
-      let id = recent[bucket]! - 1;
+      const b = bucket(x, pair ? y : undefined);
+      let id = recent[b]! - 1;
       if (id < 0 || keys.values[id] !== x || (pair && pair.keys.values[id] !== y)) {
         if (pair) pair.slot[0] = y;
         slot[0] = x;
         id = groups.probe(0) ?? this.create();
         if (id < 0) return -1;
-        recent[bucket] = id + 1;
+        recent[b] = id + 1;
       }
       ids[j] = id;
       for (let k = 0; k < this.exact.length; k++) {

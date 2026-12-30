@@ -107,6 +107,8 @@ CTE and a projection over a materialized reader. The chain narrows the
 selection in two stages. Also move a checked addition from the producer
 to the aggregate operand. Include the narrow integer control, exact totals,
 whole-table and grouped folds, mixed consumers and all-NULL inputs.
+Exercise both a scattered selection and groups with the same low eight
+key bits. Keep the group count and both filter cardinalities unchanged.
 
 Hold the 4,096-row fixture and output fixed within each family. Check
 answers across forms and cores, and compare plans, cardinalities and

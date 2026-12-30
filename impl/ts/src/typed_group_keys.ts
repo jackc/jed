@@ -171,7 +171,7 @@ export class GroupIndex {
   // Up to three 16-bit components fit exactly in a JavaScript number.
   // The layout is fixed by the binding. Short text gets a stable symbol:
   // never evict a code or promote a value that used the general index.
-  private pack(row: number): number {
+  private pack(row: number, integers: (Float64Array | undefined)[]): number {
     let key = 0;
     for (const part of this.parts) {
       if (part.text) {
@@ -192,7 +192,7 @@ export class GroupIndex {
         this.hashUnits = hashWork(part.bytes);
         key = key * 65536 + code;
       } else {
-        const x = this.integers[part.source]![row]!;
+        const x = integers[part.source]![row]!;
         if (x < -32768 || x > 32767) return -1;
         part.value = x;
         key = key * 65536 + (x & 65535);
@@ -201,10 +201,10 @@ export class GroupIndex {
     return key;
   }
 
-  probe(row: number): number | undefined {
+  probe(row: number, integers = this.integers): number | undefined {
     if (!this.parts.length) return 0;
     if (this.compact) {
-      this.packed = this.pack(row);
+      this.packed = this.pack(row, integers);
       if (this.packed >= 0) return this.compact.get(this.packed);
     }
     this.payload = 0;
@@ -230,7 +230,7 @@ export class GroupIndex {
         part.value = t.probe();
         part.bytes = t.missing || t.host.cls === "bytes" ? 0 : t.end - t.start;
       } else {
-        part.value = this.integers[part.source]![row]!;
+        part.value = integers[part.source]![row]!;
       }
       // A missing prefix still owes hash work for the remaining slots.
       this.payload += part.bytes;

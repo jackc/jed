@@ -8762,11 +8762,14 @@ def gen_leaf_pipeline_group(seed)
   # A projected integer feeds both the exact accumulator and ordinary
   # operators. Use values outside the exact range of a double, totals
   # wider than i64, a NULL key and a group with no non-NULL values.
-  stmt(out, "CREATE TABLE wide (id i32 PRIMARY KEY, k i32, v i64)")
+  stmt(out, "CREATE TABLE wide (id i32 PRIMARY KEY, k i32, v i64, bucket i32, amount i64)")
   wide = rows.map do |id, k, _, v|
     key = k&.remainder(9)
     value = (500_000_000_000_000_001 + (key || 0)) * (key&.negative? ? -1 : 1) if v && key != 4
-    [id, key, value]
+    bucket = id < 600 ? key : key && key * 256
+    # Both aliases and their sum fit a binary64 integer lane. The
+    # accumulator can still grow beyond it.
+    [id, key, value, bucket, v && v * 30_000_000_000_000]
   end
   wide.each_slice(200) do |chunk|
     values = chunk.map { |row| "(#{row.map(&str).join(',')})" }
@@ -8774,7 +8777,7 @@ def gen_leaf_pipeline_group(seed)
   end
   expected = wide.reverse.drop(13).take(987).select { |id,| id > 177 }
     .group_by { |_, key,| key }.sort_by { |key,| key || 10 }.flat_map do |key, rs|
-      xs = rs.filter_map(&:last)
+      xs = rs.filter_map { |r| r[2] }
       [key, rs.size, xs.size, xs.empty? ? nil : xs.sum, xs.first, xs.min, xs.max].map(&str)
     end
   source = "SELECT v AS x,id,k AS g FROM wide ORDER BY id DESC LIMIT 987 OFFSET 13"
@@ -8785,6 +8788,23 @@ def gen_leaf_pipeline_group(seed)
       sql = "WITH a AS #{mode} (#{source}) SELECT k,count(*)#{guard},count(v),sum(v),avg(v)::i64,min(v),max(v) " \
             "FROM (SELECT g AS k,x AS v FROM a WHERE id>177) d GROUP BY k ORDER BY k"
       q(out, "IIIDIII", sql, expected)
+    end
+  end
+  # Preserve early groups and their NULLs when later keys collide. Use
+  # one alias unchanged and another in a checked expression.
+  expected = wide.drop(17).take(1031).select { |id,| id > 93 }
+    .group_by { |r| r[3] }.sort_by { |key,| key || 3000 }.flat_map do |key, rs|
+      xs = rs.filter_map(&:last)
+      [key, rs.size, xs.size, xs.empty? ? nil : xs.sum * 2, xs.min].map(&str)
+    end
+  source = "SELECT amount AS a,bucket AS g,id,amount AS b FROM wide ORDER BY id LIMIT 1031 OFFSET 17"
+  ["NOT MATERIALIZED", "MATERIALIZED"].each do |mode|
+    ["", ROW_FOLD_FILTER].each do |guard|
+      out << "# max_cost: 100000"
+      out << "# max_query_memory_bytes: 4000000"
+      sql = "WITH p AS #{mode} (#{source}) SELECT k,count(*)#{guard},count(x),sum(y),min(x) " \
+            "FROM (SELECT g AS k,b AS x,a+b AS y FROM p WHERE id>93) d GROUP BY k ORDER BY k"
+      q(out, "IIIDI", sql, expected)
     end
   end
   # Compare positions with expression keys or a forced row fold. NULL

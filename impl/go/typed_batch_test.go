@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"cmp"
 	"math"
 	"reflect"
 	"strings"
@@ -12,6 +13,52 @@ func TestLeafTypedBlockHeader(t *testing.T) {
 	header := reflect.TypeOf(r.blocks).Elem().Size()
 	if maxSize := 4 * reflect.TypeFor[int]().Size(); header > maxSize {
 		t.Fatalf("retained header uses %d bytes, want at most %d for count and column slice", header, maxSize)
+	}
+}
+
+// Check every SIMD tail and both masks. A skipped or NULL input sets
+// neither bit, including for a comparison whose unsigned range wraps.
+func TestLeafTypedIntegerComparison(t *testing.T) {
+	for _, typ := range []scalarType{scalarInt16, scalarInt32, scalarInt64} {
+		b, ok := newTypedBlock([]colType{{Scalar: typ}})
+		if !ok {
+			t.Fatal(typ)
+		}
+		c := &b.columns[0]
+		values := []int64{typ.Min(), -42, -1, 0, 1, 42, typ.Max()}
+		for i := range typedBatchRows {
+			if i%13 == 0 {
+				c.put(i, NullValue())
+			} else {
+				c.put(i, IntValue(values[i%len(values)]))
+			}
+		}
+		for _, op := range []binaryOp{opEq, opNe, opLt, opLe, opGt, opGe} {
+			for _, bound := range values {
+				f, ok := integerPredicate(op, bound, typ.classBodyWidth())
+				if !ok {
+					continue
+				}
+				var active [4]uint64
+				var want leafTruth
+				for i := range typedBatchRows {
+					bit := uint64(1) << (63 - i%64)
+					if i%5 != 0 {
+						active[i/64] |= bit
+						if !c.missing(i) {
+							if typedMatch(op, cmp.Compare(c.integer(i), bound)) {
+								want.yes[i/64] |= bit
+							} else {
+								want.no[i/64] |= bit
+							}
+						}
+					}
+					if got := c.matchInteger(f, i+1, &active); got != want {
+						t.Fatalf("%v %v %d at %d rows: got %+v want %+v", typ, op, bound, i+1, got, want)
+					}
+				}
+			}
+		}
 	}
 }
 

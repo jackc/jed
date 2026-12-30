@@ -276,9 +276,16 @@ func (p *leafProjection) gatherBatch(n *pnode, first, end int, g *projectionLane
 		word := binary.BigEndian.Uint64(match[j/8:])
 		for word != 0 {
 			k := bits.LeadingZeros64(word)
-			word &^= uint64(1) << 63 >> k
 			i := first + j + k
 			if p.direct {
+				// A run amortizes the unpacker and destination lookup.
+				// Keep sparse hits on the single-position decoder.
+				if count := bits.LeadingZeros64(^(word << k)); count >= 8 {
+					g.appendPackedRange(l, i, i+count)
+					kept -= count
+					word &= math.MaxUint64 >> (k + count)
+					continue
+				}
 				g.appendPacked(l, i)
 			} else if err := g.appendRow(n, i, nil); err != nil {
 				// The ordinary walk stops at the failing value. Recompute
@@ -288,6 +295,7 @@ func (p *leafProjection) gatherBatch(n *pnode, first, end int, g *projectionLane
 				m.Charge(cost)
 				return done, err
 			}
+			word &^= uint64(1) << 63 >> k
 			kept--
 		}
 	}

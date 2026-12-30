@@ -371,7 +371,9 @@ fn coefficient_groups(x: i128) -> u32 {
 }
 
 impl Total {
-    #[inline]
+    // Keep the input width and constant scale visible at each integer
+    // transition, including callers that only consume the charge.
+    #[inline(always)]
     pub fn add(&mut self, x: i128, scale: u32) -> std::result::Result<(), ()> {
         self.before = self.groups;
         let old = if self.count == 0 {

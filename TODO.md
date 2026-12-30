@@ -891,6 +891,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] [Exact reductions over projected integers](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
     across inline projections and materialized CTE readers. Keep integer
     inputs available to other consumers of the same batch.
+  - [x] Reuse bounded integer windows, selections and group ordinals
+    [through projection chains](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs).
+    Compare direct, inline and materialized readers with `mise run bench:projection_pairs`.
   - [x] [Computed grouping keys on typed inputs](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
     through buffered CTEs and derived projections with independent readers,
     cost limits and bounded-spill fallback.

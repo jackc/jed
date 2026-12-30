@@ -1111,7 +1111,7 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 			return false, nil
 		}
 		d.selected = *active
-		t.probeProjected(*active, d, n, 0, math.MaxInt64)
+		t.probeWindow(*active, d, n, 0, math.MaxInt64)
 		peak = max(peak, size+t.rowPeak)
 		if peak > free {
 			m.rewind(mark)

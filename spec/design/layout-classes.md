@@ -1005,6 +1005,26 @@ window before computing that stage's projections. A declined batch must
 leave all earlier selections and window counters available for ordered
 replay. The final reader still feeds the same grouped or whole-table fold.
 
+**Shared projection windows.** A chain over integer slots can use one
+bounded window of positions from a packed leaf or a sealed block. Decode
+a requested source once per window and forward bare aliases by ordinal,
+including duplicate and reordered columns. Rebind borrowed slots at the
+next block. Apply each stage's predicate, OFFSET and LIMIT in input order
+before evaluating its computed outputs. Retain the resolved integer
+width at every arithmetic step. Never use a predicate from a later stage
+to suppress an earlier evaluation. Keep the original charges and native
+observations at each stage even when it forwards only aliases.
+
+Feed selected positions and their group ordinals to the reductions, with
+the same checks for exact prefixes, NULLs, first representatives and
+memory growth as for the ordinary consumer. A temporary direct-address
+group index must preserve ordinals on collision or growth. When the
+output must be owned, a run of selected positions may copy together
+within the remaining block capacity. Retain an explicit materialization
+boundary and each reader's independent position. Unsupported inputs,
+traps and spill keep the existing ordered handover. Both ceilings and
+path capture admit these windows.
+
 **Go text in typed pipelines.** For a scalar text column with class
 equality, a scratch slot may borrow validated UTF-8 payloads from plain
 or dictionary-encoded inline spans. Resolve codes within their leaf.

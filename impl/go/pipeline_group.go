@@ -293,7 +293,7 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int, lef
 		if g.buffered != nil && g.bounded {
 			t.keyOverhead = g.base - g.buffered.keyWidth
 		}
-		if !t.probeProjected(active, d, kept, f.added, left-f.hashCharge) {
+		if !t.probeWindow(active, d, kept, f.added, left-f.hashCharge) {
 			return false
 		}
 	}

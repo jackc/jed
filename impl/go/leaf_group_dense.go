@@ -7,10 +7,13 @@ import (
 	"slices"
 )
 
-// Any interval of this many consecutive integer keys has distinct low bits,
-// regardless of the leaf base. A full-word check guards against aliases
-// outside that interval. NULL always has a separate ordinal.
+// Start with one window of slots. Any interval of denseKeySlots consecutive
+// integer keys still fits after growth, regardless of the leaf base.
+// A full-word check guards against aliases. NULL has a separate ordinal.
 const denseKeySlots = 4096
+
+// Keep both provisional and committed totals short for small dictionaries.
+const shortGroupBlock = typedBatchRows / 4
 
 type denseSlot struct {
 	word uint64
@@ -24,10 +27,13 @@ type groupCount struct{ spec, slot int } // slot is -1 for COUNT(*)
 type denseVector[T any] [][]T
 
 // A handful of dictionary keys needs only a short first block.
-// Expand it at most once, then append full blocks without copying.
+// Once the first block is full, append whole blocks without copying.
 func (v denseVector[T]) grow(n int) denseVector[T] {
-	if len(v) == 0 && n <= maxLeafGroups {
-		return denseVector[T]{make([]T, maxLeafGroups)}
+	if len(v) == 0 && n <= shortGroupBlock {
+		if n <= maxLeafGroups {
+			return denseVector[T]{make([]T, maxLeafGroups)}
+		}
+		return denseVector[T]{make([]T, shortGroupBlock)}
 	}
 	if len(v) == 1 && n > len(v[0]) && len(v[0]) < typedBatchRows {
 		block := make([]T, typedBatchRows)
@@ -84,7 +90,7 @@ type denseGroups struct {
 	growth      int64         // actual change in decimal state bytes this batch
 	scratch     []*acc
 	null        int
-	slots       *[denseKeySlots]denseSlot
+	slots       []denseSlot
 	prefix      int // existing row groups at promotion
 	pending     [256]Value
 	ids         [256]int
@@ -107,10 +113,29 @@ func (p *groupFold) wordWidth(r *paxRegion) int {
 func (p *groupFold) initDense() *denseGroups {
 	d := &denseGroups{null: -1}
 	if p.text == nil && p.tuple == nil {
-		d.slots = new([denseKeySlots]denseSlot)
+		d.slots = make([]denseSlot, typedBatchRows)
 	}
 	p.dense = d
 	return d
+}
+
+// A collision in the initial index can occur partway through a batch.
+// Move every occupied slot, including provisional ordinals. Distinct
+// low bytes remain distinct in the wider table. A collision there
+// still promotes to the full hash index in the caller.
+func (d *denseGroups) insertSlot(word uint64) *denseSlot {
+	slot := &d.slots[word&uint64(len(d.slots)-1)]
+	if slot.id == 0 || slot.word == word || len(d.slots) == denseKeySlots {
+		return slot
+	}
+	full := make([]denseSlot, denseKeySlots)
+	for _, old := range d.slots {
+		if old.id != 0 {
+			full[old.word&(denseKeySlots-1)] = old
+		}
+	}
+	d.slots = full
+	return &full[word&(denseKeySlots-1)]
 }
 
 func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
@@ -145,7 +170,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 				continue
 			}
 			word := packedGroupWord(groups[i].key, width)
-			slot := &d.slots[word&(denseKeySlots-1)]
+			slot := d.insertSlot(word)
 			if slot.id != 0 {
 				d.hash = newGroupHash(d, nil, width)
 				break
@@ -282,7 +307,7 @@ func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width i
 			i := j
 			for ; i < j+64; i++ {
 				x := uint64(keys[i])
-				slot := &d.slots[x&(denseKeySlots-1)]
+				slot := &d.slots[x&uint64(len(d.slots)-1)]
 				if slot.id == 0 || slot.word != x {
 					break
 				}
@@ -303,7 +328,7 @@ func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width i
 					continue
 				}
 				x := uint64(keys[i])
-				slot := &d.slots[x&(denseKeySlots-1)]
+				slot := &d.slots[x&uint64(len(d.slots)-1)]
 				if slot.id == 0 || slot.word != x {
 					break
 				}
@@ -337,7 +362,7 @@ func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width i
 			case d.hash != nil:
 				id = d.hash.intern(x, next)
 			default:
-				slot := &d.slots[x&(denseKeySlots-1)]
+				slot := d.insertSlot(x)
 				if slot.id == 0 {
 					*slot = denseSlot{word: x, id: uint16(next + 1)}
 				} else if slot.word == x {

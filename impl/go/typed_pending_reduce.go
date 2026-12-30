@@ -42,8 +42,20 @@ type pendingReduction struct {
 // Groups stage totals for cost or memory admission. Wide decimal
 // digits are immutable, so a shallow copy preserves the replay prefix.
 type pendingTotal struct {
-	scratch [typedBatchRows]decimalTotal
+	scratch []decimalTotal
 	denseDecimal
+}
+
+// Allocate on the first present input. A sparse batch may already have
+// provisional prefixes when the first high ordinal appears.
+func (a *pendingTotal) growScratch(n int) {
+	size := shortGroupBlock
+	if n > size {
+		size = typedBatchRows
+	}
+	rows := make([]decimalTotal, size)
+	copy(rows, a.scratch)
+	a.scratch = rows
 }
 
 // A committed winner owns its bytes. The inline length is stored plus
@@ -190,13 +202,16 @@ func (op *pendingReduction) stepGroup(input *batchColumn, row, slot, id, n int, 
 		if input.missing(row) {
 			return 0, true
 		}
-		dst := &a.scratch[slot]
 		if op.pending[slot] == 0 {
+			if slot >= len(a.scratch) {
+				a.growScratch(slot + 1)
+			}
 			if id < n {
-				*dst = *a.stats.at(id)
+				a.scratch[slot] = *a.stats.at(id)
 			}
 			op.pending[slot] = 1
 		}
+		dst := &a.scratch[slot]
 		if input.class != layoutDecimal {
 			work, before := dst.sum.addInteger(input.integer(row))
 			*left -= decimalWorkCost(op.extra) * work
@@ -279,27 +294,30 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 	t.probe(active, accs, d, math.MaxInt64)
 }
 
-// Projected groups start empty. Once a small dictionary is stable, its
+// When groups start empty and a small dictionary is stable, its
 // ordinals already index the scratch block. Avoid a second hash lookup
 // and a per-row reservation probe for every SUM and AVG of the same
 // integer input. The logical prefixes grow and shrink together, so their
 // joint peak always occurs at a row boundary.
-func (t *pendingReductions) probeProjected(active [4]uint64, d *denseGroups, kept, added int, left int64) bool {
-	if added != 0 || d.n == 0 || d.n > kept || len(t.ops) == 0 {
+func (t *pendingReductions) probeWindow(active [4]uint64, d *denseGroups, kept, added int, left int64) bool {
+	if added != 0 || d.prefix != 0 || d.n == 0 || d.n > kept || len(t.ops) == 0 {
 		return t.probe(active, nil, d, left)
 	}
 	first := &t.ops[0]
+	input := first.input(t)
 	var copies int64
 	for k := range t.ops {
 		op := &t.ops[k]
-		if op.total == nil || op.slot != first.slot {
+		if op.total == nil || op.input(t) != input {
 			return t.probe(active, nil, d, left)
 		}
 		copies += 1 + op.extra
 	}
-	input := first.input(t)
-	if input.class == layoutDecimal {
+	if !layoutClasses[input.class].integer {
 		return t.probe(active, nil, d, left)
+	}
+	if d.n > len(first.total.scratch) {
+		first.total.growScratch(d.n)
 	}
 	rows := first.total.scratch[:d.n]
 	copy(rows, first.total.stats[0])
@@ -326,12 +344,20 @@ func (t *pendingReductions) probeProjected(active [4]uint64, d *denseGroups, kep
 
 // Keep the probe provisional until commit, except for an exhausted
 // budget. Settle that debit immediately, without publishing winners.
-func (t *pendingReductions) preparePacked(active [4]uint64, accs []*acc, d *denseGroups, m *costMeter, pending int64) error {
+func (t *pendingReductions) preparePacked(active [4]uint64, accs []*acc, groups *groupFold, m *costMeter, pending int64) error {
 	left, limited := m.headroom()
 	if !limited {
 		left = math.MaxInt64
 	}
-	if left <= pending || !t.probe(active, accs, d, left-pending) {
+	ok := left > pending
+	if ok {
+		if groups == nil {
+			ok = t.probe(active, accs, nil, left-pending)
+		} else {
+			ok = t.probeWindow(active, groups.dense, groups.kept, groups.added, left-pending)
+		}
+	}
+	if !ok {
 		m.Charge(left)
 		return m.Guard()
 	}

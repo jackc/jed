@@ -294,60 +294,84 @@ impl Engine {
         let mut held = 0;
         let mut input_bytes = 0;
         let mut keep = vec![0; INTEGER_BATCH];
+        let mut windows = if sink.is_none() {
+            chain::Writer::bind(plan, &cols, store.col_types())
+        } else {
+            None
+        };
         scan.fold_prefix(width, &mut |node, span| {
             meter.checkpoint()?;
             // Count first so a refused reservation never allocates a wide block.
             let mut scanned = 0;
             let mut projected = 0;
             let mut n = 0;
-            // fold_prefix presents a physical range even when the PK
-            // scan runs backwards. Apply OFFSET and LIMIT in scan order.
-            for j in 0..span.len() {
-                let i = if reverse {
-                    span.end - 1 - j
-                } else {
-                    span.start + j
+            // A packed window owns only temporary slots. Reserve the final
+            // block below before copying the projected values into the CTE.
+            let mut output = None;
+            if let Some(writer) = &mut windows
+                && skip == 0
+                && left >= span.len() as i64
+            {
+                scanned = span.len() as i64;
+                let Ok(w) = writer.project(node, span, reverse, self.paths.as_deref()) else {
+                    declined = true;
+                    return Ok(false);
                 };
-                if left == 0 || outer_left == 0 {
-                    break;
-                }
-                scanned += 1;
-                if source
-                    .as_ref()
-                    .is_some_and(|(input, f)| !f.passes(input.read(node, i)))
-                {
-                    continue;
-                }
-                kept += 1;
-                if skip > 0 {
-                    skip -= 1;
-                    continue;
-                }
-                left -= 1;
-                projected += 1;
-                if sink.is_some() {
-                    // Complete every inner projection before the next WHERE.
-                    for (col, expr) in slots.iter_mut().zip(&cols) {
-                        let Ok(x) = expr.read(node, i) else {
-                            declined = true;
-                            return Ok(false);
-                        };
-                        col[n] = x;
+                n = w.len();
+                projected = n as i64;
+                left -= projected;
+                kept += n;
+                output = Some(w);
+            } else {
+                // fold_prefix presents a physical range even when the PK
+                // scan runs backwards. Apply OFFSET and LIMIT in scan order.
+                for j in 0..span.len() {
+                    let i = if reverse {
+                        span.end - 1 - j
+                    } else {
+                        span.start + j
+                    };
+                    if left == 0 || outer_left == 0 {
+                        break;
                     }
-                    if test.as_ref().is_some_and(|(c, f)| !f.passes(slots[*c][n])) {
+                    scanned += 1;
+                    if source
+                        .as_ref()
+                        .is_some_and(|(input, f)| !f.passes(input.read(node, i)))
+                    {
                         continue;
                     }
-                    sink_kept += 1;
-                    if outer_skip > 0 {
-                        outer_skip -= 1;
+                    kept += 1;
+                    if skip > 0 {
+                        skip -= 1;
                         continue;
                     }
-                    outer_left -= 1;
-                    keep[n] = n;
-                } else {
-                    keep[n] = i;
+                    left -= 1;
+                    projected += 1;
+                    if sink.is_some() {
+                        // Complete every inner projection before the next WHERE.
+                        for (col, expr) in slots.iter_mut().zip(&cols) {
+                            let Ok(x) = expr.read(node, i) else {
+                                declined = true;
+                                return Ok(false);
+                            };
+                            col[n] = x;
+                        }
+                        if test.as_ref().is_some_and(|(c, f)| !f.passes(slots[*c][n])) {
+                            continue;
+                        }
+                        sink_kept += 1;
+                        if outer_skip > 0 {
+                            outer_skip -= 1;
+                            continue;
+                        }
+                        outer_left -= 1;
+                        keep[n] = n;
+                    } else {
+                        keep[n] = i;
+                    }
+                    n += 1;
                 }
-                n += 1;
             }
             let total = read * scanned + project * projected + emit * n as i64;
             // An eager scan owns every input, then only the survivors
@@ -361,26 +385,31 @@ impl Engine {
             }
             held = peak;
             if n > 0 {
-                let mut block = Vec::with_capacity(writers.len());
-                for expr in writers {
-                    let mut values = Vec::with_capacity(n);
-                    for &i in &keep[..n] {
-                        let result = if sink.is_some() {
-                            expr.eval(|input| match input {
-                                IntegerInput::Literal(n) => Some(n),
-                                IntegerInput::Column(c, _) => slots[c][i],
-                            })
-                        } else {
-                            expr.read(node, i)
-                        };
-                        let Ok(v) = result else {
-                            declined = true;
-                            return Ok(false);
-                        };
-                        values.push(v);
+                let block = if let Some(w) = output {
+                    w.copy()
+                } else {
+                    let mut block = Vec::with_capacity(writers.len());
+                    for expr in writers {
+                        let mut values = Vec::with_capacity(n);
+                        for &i in &keep[..n] {
+                            let result = if sink.is_some() {
+                                expr.eval(|input| match input {
+                                    IntegerInput::Literal(n) => Some(n),
+                                    IntegerInput::Column(c, _) => slots[c][i],
+                                })
+                            } else {
+                                expr.read(node, i)
+                            };
+                            let Ok(v) = result else {
+                                declined = true;
+                                return Ok(false);
+                            };
+                            values.push(v);
+                        }
+                        block.push(values);
                     }
-                    block.push(values);
-                }
+                    block
+                };
                 data.blocks.push(block);
                 data.len += n;
             }

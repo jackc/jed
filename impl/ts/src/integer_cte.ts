@@ -16,6 +16,7 @@ import {
   float64Value,
 } from "./value.ts";
 import { floatProjection } from "./pipeline_float.ts";
+import { bindIntegerWindow } from "./integer_window.ts";
 import {
   IntegerInputs,
   type IntegerReader,
@@ -189,6 +190,9 @@ export function* integerBlocksSteps(
   const reverse = plan.phys.pkReverse;
   const step = reverse ? -1 : 1;
   const keep = source || slots || reverse ? new Uint32Array(width) : null;
+  const projections = [{ filter: plan.filter, expressions: plan.projections }];
+  if (sink) projections.push({ filter: sink.filter, expressions: sink.plan.projections });
+  const window = !reverse && !lanes.length ? bindIntegerWindow(types, projections, null) : null;
   const cursor = store.scanRowsStepsIter(bound, reverse);
   let declined = false;
   try {
@@ -203,7 +207,22 @@ export function* integerBlocksSteps(
         outerPriorSkip = outerSkip;
       let i = first;
       let start = first;
-      if (!keep) {
+      const selected =
+        window &&
+        node.packed &&
+        !skip &&
+        !outerSkip &&
+        left >= end - first &&
+        outerLeft >= end - first
+          ? window.run(node.packed, undefined, first, end, meter)
+          : -1;
+      if (selected >= 0) {
+        count = selected;
+        projected = window!.counts[1]!;
+        left -= projected;
+        outerLeft -= count;
+        i = end;
+      } else if (!keep) {
         const skipped = Math.min(skip, end - first);
         skip -= skipped;
         start += skipped;
@@ -252,7 +271,24 @@ export function* integerBlocksSteps(
       const peak = Math.max(inputBytes, (rowBytes + gatherBytes + eager) * (data.length + count));
       if (!meter.query.tryReserve(peak - held)) return false;
       held = peak;
-      if (count > 0) {
+      if (count > 0 && selected >= 0) {
+        // Seal one owned copy of the selected slots. Scratch windows can
+        // be reused immediately, independent of every subsequent reader.
+        const rows = window!.rows;
+        const start = rows[0]!;
+        const contiguous = rows[count - 1] === start + count - 1;
+        const block: Float64Array[] = [];
+        for (const col of window!.values!) {
+          if (contiguous) block.push(col.slice(start, start + count));
+          else {
+            const values = new Float64Array(count);
+            for (let j = 0; j < count; j++) values[j] = col[rows[j]!]!;
+            block.push(values);
+          }
+        }
+        data.blocks.push(block);
+        data.length += count;
+      } else if (count > 0) {
         const block: Float64Array[] = [];
         for (let c = 0; c < writers.length; c++) {
           const values = new Float64Array(count);

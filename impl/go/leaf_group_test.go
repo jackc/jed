@@ -181,6 +181,35 @@ func checkIndexedGroupBudgets(t *testing.T, key string) {
 	laneSweepLifetime(t, s, filtered, 2063)
 }
 
+// A late low-byte collision grows the small table, then a low-twelve-bit
+// collision promotes it to a hash index. Both changes happen between
+// provisional keys in a batch and must preserve earlier ordinals.
+func TestLeafGroupIndexGrowth(t *testing.T) {
+	p := groupFold{wordKey: true, wordClass: layoutInt64}
+	d := p.initDense()
+	check := func(keys []uint64, ids []int, size int, hashed bool) {
+		t.Helper()
+		selectionWords(&d.selected, nil, len(keys), false)
+		if !assignGroupOrdinals(&p, nil, 0, 8, keys, func(_ int, word uint64) (Value, error) {
+			return IntValue(int64(word ^ (1 << 63))), nil
+		}) {
+			t.Fatal("unexpected ordinal decline")
+		}
+		for j, want := range ids {
+			if d.ids[j] != want {
+				t.Fatalf("key %d got ordinal %d, want %d", keys[j], d.ids[j], want)
+			}
+		}
+		if len(d.slots) != size || (d.hash != nil) != hashed {
+			t.Fatalf("unexpected index: slots %d, hash %t", len(d.slots), d.hash != nil)
+		}
+		p.commitGroups()
+	}
+	check([]uint64{0, 3, 7, 0}, []int{0, 1, 2, 0}, typedBatchRows, false)
+	check([]uint64{7, 9, 265, 3, 9, 0, 265}, []int{2, 3, 4, 1, 3, 0, 4}, denseKeySlots, false)
+	check([]uint64{9, 17, 4113, 0, 265, 17, 4113}, []int{3, 5, 6, 0, 4, 5, 6}, denseKeySlots, true)
+}
+
 // Fill every direct slot from different leaf bases, in first-seen order
 // across zero. NULL gets a separate ordinal even when all slots are full.
 func TestLeafGroupDenseOrdinals(t *testing.T) {
