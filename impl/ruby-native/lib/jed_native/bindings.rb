@@ -476,7 +476,7 @@ module JedNative
         if !node[:database] && @ctes.key?(node[:name])
           @ctes[node[:name]]
         elsif (view = @engine.send(:plain_view, node[:name]))
-          view[:schema] || statement(view[:query], outer).each_with_index.map { |column, i| column.merge(name: view[:columns]&.[](i) || column[:name]) }
+          @engine.send(:view_schema, view)
         elsif @engine.respond_to?(:introspection_columns) && (catalog_columns = @engine.introspection_columns(node[:name], node[:database], name))
           catalog_columns
         else

@@ -1,0 +1,69 @@
+# A CTE name shadows a relation in the statement that writes it, not in the body of a view that the
+# statement reads (spec/design/cte.md §2, spec/design/views.md §3). The CTEs here have other columns
+# and types than the relations they shadow, so a body that saw one would fail or change type. The
+# disk walk reopens the file before each record, which also reads each view as the file stores it.
+# requires: ddl.create_table, ddl.primary_key, ddl.view, dml.insert, dml.insert_multi_row, dml.update, dml.returning, query.select, query.column_alias, query.order_by, query.join_inner, query.aggregates, query.cte, query.cte_recursive, dml.with_clause, expr.arithmetic, types.i32, types.text
+
+statement ok
+CREATE TABLE view_scope (a i32 PRIMARY KEY, b text)
+
+statement ok
+INSERT INTO view_scope VALUES (1, 'p'), (2, 'q')
+
+statement ok
+CREATE VIEW view_scope_inner AS SELECT a, b, a + 1 AS n FROM view_scope
+
+statement ok
+CREATE VIEW view_scope_outer AS SELECT * FROM view_scope_inner
+
+statement ok
+CREATE VIEW view_scope_with AS WITH view_scope AS (SELECT a * 10 AS k FROM view_scope) SELECT k FROM view_scope
+
+# The table under a view.
+query ITI nosort
+WITH view_scope AS (SELECT 'x'::text AS a) SELECT a + 0, b, n FROM view_scope_inner ORDER BY a
+----
+1
+p
+2
+2
+q
+3
+
+# The table under a view of a view, beside the CTE itself.
+query IT nosort
+WITH view_scope AS (SELECT 'x'::text AS a) SELECT w.a + w.n, c.a FROM view_scope_outer w JOIN view_scope c ON true ORDER BY 1
+----
+3
+x
+5
+x
+
+# A view under a view.
+query I nosort
+WITH view_scope_inner AS (SELECT 'x'::text AS a) SELECT a + n FROM view_scope_outer ORDER BY 1
+----
+3
+5
+
+# A body whose own CTE has the name of the table and of the statement's CTE.
+query I nosort
+WITH view_scope AS (SELECT 'x'::text AS zz) SELECT k + 1 FROM view_scope_with ORDER BY 1
+----
+11
+21
+
+query II nosort
+WITH RECURSIVE view_scope(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM view_scope WHERE i < 3) SELECT i, n FROM view_scope JOIN view_scope_outer ON a = i ORDER BY i
+----
+1
+2
+2
+3
+
+# A write through the view.
+query IT nosort
+WITH view_scope AS (SELECT 'x'::text AS a) UPDATE view_scope_inner SET b = b || '!' WHERE a = 1 RETURNING a + 0, b
+----
+1
+p!

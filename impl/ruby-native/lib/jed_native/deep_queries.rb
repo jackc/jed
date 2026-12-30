@@ -29,8 +29,15 @@ module JedNative
       @native_query_metadata_depth = depth
     end
 
-    private
-
+    # A view read from a file keeps no column types (views.md §3). Its body reads nothing around the
+    # reference, so one derivation serves the statement.
+    def view_schema(view)
+      return super if view[:schema]
+      derive = -> { planning_scope(ctes: {}, outer: []) { super(view) } }
+      return derive.call unless @native_query_shape_cache
+      cached = (@native_query_shape_cache[view] ||= {})
+      (cached[:schema] ||= derive.call).map(&:dup)
+    end
   end
   Engine.prepend(DeepQueries)
 end
