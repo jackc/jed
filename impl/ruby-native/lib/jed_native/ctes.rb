@@ -67,8 +67,8 @@ module JedNative
       added = []
       [cte[:search], cte[:cycle]].compact.each do |clause|
         keys = clause[:columns]
-        raise Error.new('42701', 'column appears twice in SEARCH/CYCLE') unless keys.uniq.length == keys.length
-        raise Error.new('42601', 'SEARCH/CYCLE column does not exist') unless (keys - names).empty?
+        raise Error.new('42701', 'column appears twice in SEARCH/CYCLE', position: SourcePosition.of(clause)) unless keys.uniq.length == keys.length
+        raise Error.new('42601', 'SEARCH/CYCLE column does not exist', position: SourcePosition.of(clause)) unless (keys - names).empty?
       end
       fields_for = lambda do |keys|
         keys.each_with_index.map { |name, index| { name: "f#{index + 1}", type: columns.find { |column| column[:name] == name }[:type] } }
@@ -86,7 +86,7 @@ module JedNative
         added << { name: cycle[:path], type: 'record[]', record_fields: fields_for.call(cycle[:columns]) }
       end
       all_names = names + added.map { |column| column[:name] }
-      raise Error.new('42601', 'SEARCH/CYCLE output column already exists') unless all_names.uniq.length == all_names.length
+      raise Error.new('42601', 'SEARCH/CYCLE output column already exists', position: SourcePosition.of(cte[:search] || cte[:cycle])) unless all_names.uniq.length == all_names.length
       added
     end
 
@@ -199,7 +199,7 @@ module JedNative
             raise Error.new('0A000', 'data-modifying CTE must be at statement top level')
           end
           if (cte[:search] || cte[:cycle]) && (!node[:recursive] || cte_reference_count(body, cte[:name]).zero?)
-            raise Error.new('42601', 'SEARCH/CYCLE requires a recursive CTE')
+            raise Error.new('42601', 'SEARCH/CYCLE requires a recursive CTE', position: SourcePosition.of(cte[:search] || cte[:cycle]))
           end
           validate_recursive_shape(cte) if node[:recursive] && cte_reference_count(body, cte[:name]).positive?
         end

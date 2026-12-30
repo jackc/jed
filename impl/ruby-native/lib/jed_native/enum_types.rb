@@ -53,7 +53,7 @@ module JedNative
     def self.check_label(label)
       return if label.bytesize <= MAX_LABEL
 
-      raise Error.new('42602', "invalid enum label \"#{label}\"")
+      raise Error.new('42602', "invalid enum label \"#{label}\"", detail: 'Labels must be 63 bytes or less.')
     end
 
     def value(label) = @by_label[label]

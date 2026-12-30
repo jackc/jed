@@ -107,7 +107,8 @@ module JedNative
           months = DateFormatting.trunc(months, factor) * factor
           days = micros = 0
         else
-          raise Error.new('0A000', "unit #{name} is not supported for interval")
+          raise Error.new('0A000', "unit #{name} is not supported for interval",
+                          detail: ('Months usually have fractional weeks.' if unit == 'week'))
         end
         return IntervalValue.new(months, days, micros)
       end

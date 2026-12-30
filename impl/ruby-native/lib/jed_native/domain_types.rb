@@ -230,11 +230,12 @@ module JedNative
           composite_domain_check(value, plan[:composite])
         end
       end
-      raise Error.new('23502', "domain #{name} does not allow null values") if value.nil? && plan[:not_null]
+      raise Error.new('23502', "domain #{name} does not allow null values", data_type_name: name) if value.nil? && plan[:not_null]
 
       plan[:checks].each do |check_name, expression|
         result = evaluate_domain_check(expression, value)
-        raise Error.new('23514', "value for domain #{name} violates check constraint \"#{check_name}\"") if result == false
+        raise Error.new('23514', "value for domain #{name} violates check constraint \"#{check_name}\"",
+                        constraint_name: check_name, data_type_name: name) if result == false
       end
     end
 
@@ -357,7 +358,12 @@ module JedNative
       else
         raise Error.new('42704', "type \"#{base}\" does not exist") if Sequences::SERIAL_TYPES.key?(base)
 
-        validate_type(base, modifier)
+        begin
+          validate_type(base, modifier)
+        rescue Error => error
+          error.position ||= SourcePosition.of(statement) if error.sqlstate == '42704'
+          raise
+        end
         type, type_mod, collation = base, modifier, nil
       end
       if statement[:collation]
@@ -425,7 +431,7 @@ module JedNative
       expression = without_outer_scope { compile(node, domain_value_scope(domain)) }
       return host_dependencies(expression, check: true) if %w[boolean unknown null].include?(expression.type)
 
-      raise Error.new('42804', 'argument of CHECK must be type boolean')
+      raise boolean_argument_error(node, domain_value_scope(domain), 'argument of CHECK must be type boolean')
     end
 
     def validate_domain_default(domain, node)

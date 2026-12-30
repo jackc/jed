@@ -5,7 +5,8 @@ module JedNative
     def initialize(path, root, vars: {}, context: nil, variable_bases: 1, passing: false, source_text: nil)
       @path, @root, @vars, @context = JsonPathValue.parse(path), root, vars, context
       @strict = @path.strict
-      raise Error.new('22023', 'vars argument is not an object') unless @vars.is_a?(Hash)
+      raise Error.new('22023', 'vars argument is not an object',
+                      detail: 'Jsonpath parameters should be encoded as key-value pairs of "vars" object.') unless @vars.is_a?(Hash)
       @locations = {}.compare_by_identity
       @locations_by_base = {}
       @container_bases = {}.compare_by_identity

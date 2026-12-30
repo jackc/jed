@@ -77,7 +77,8 @@ module JedNative
         raise Error.new('0A000', 'CONCURRENTLY cannot be used when the materialized view is not populated') unless view[:populated]
         raise Error.new('42601', 'CONCURRENTLY and WITH NO DATA options cannot be used together') if statement[:with_no_data]
         unless matview_concurrent_key?(@tables.fetch(name))
-          raise Error.new('55000', "cannot refresh materialized view \"#{name}\" concurrently")
+          raise Error.new('55000', "cannot refresh materialized view \"#{name}\" concurrently",
+                          hint: 'Create a unique index with no WHERE clause on one or more columns of the materialized view.')
         end
       end
       matview_empty(name)
@@ -92,7 +93,13 @@ module JedNative
       names = (statement[:names] || [statement[:name]]).uniq
       names.each do |name|
         next if matview?(name)
-        raise Error.new('42809', "\"#{name}\" is not a materialized view") if relation_name_taken?(name)
+        if relation_name_taken?(name)
+          kind = if @views.key?(name) then :view
+                 elsif @sequences.key?(name) then :sequence
+                 else @tables.key?(name) ? :table : :index
+                 end
+          raise Error.new('42809', "\"#{name}\" is not a materialized view", hint: Views::DROP_HINTS[kind])
+        end
         raise Error.new('42P01', "materialized view \"#{name}\" does not exist") unless statement[:if_exists]
       end
       names = names.select { |name| matview?(name) }
@@ -221,7 +228,7 @@ module JedNative
       found = []
       matview_unpopulated_references(roots, {}, found)
       return if found.empty?
-      raise Error.new('55000', "materialized view \"#{found.min_by(&:b)}\" has not been populated")
+      raise Error.new('55000', "materialized view \"#{found.min_by(&:b)}\" has not been populated", hint: 'Use the REFRESH MATERIALIZED VIEW command.')
     end
 
     def matview_unpopulated_references(node, seen, found)

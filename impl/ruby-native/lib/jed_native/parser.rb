@@ -85,7 +85,7 @@ module JedNative
       statements
     rescue Error => error
       # The parser never goes back, so the current token is the furthest one it has read.
-      error.position ||= @places[@index] if @places && !error.sqlstate.start_with?('54')
+      error.position ||= @places[@index] if @places && !error.placed && !error.sqlstate.start_with?('54')
       raise
     end
 
@@ -101,7 +101,7 @@ module JedNative
     # The node, written at the token `index`.
     def placed(node, index, **parts)
       return node unless @places
-      SourcePosition.mark(node, index && @places[index], **parts.transform_values { |value| value.is_a?(Array) ? value.map { |at| @places[at] } : value == true || @places[value] })
+      SourcePosition.mark(node, index && @places[index], **parts.transform_values { |value| value.is_a?(Array) ? value.map { |at| at && @places[at] } : value == true || value && @places[value] })
     end
 
     # The expression the block parses, as a stored definition holds it.
@@ -127,9 +127,12 @@ module JedNative
       visit.call(node)
       return node if sites.empty?
       unless %i[select setop set_operation create_view].include?(node[:kind]) && sites.length == 1 && sites.first.equal?(leftmost)
-        syntax('INTO is only allowed on the leftmost top-level SELECT')
+        site = sites.find { |select| !select.equal?(leftmost) } || sites.first
+        raise Error.new('42601', 'INTO is only allowed on the leftmost top-level SELECT', position: SourcePosition.of(site[:into]))
       end
-      unsupported('SELECT INTO is not allowed in a view') if node[:kind] == :create_view
+      if node[:kind] == :create_view
+        raise Error.new('0A000', 'SELECT INTO is not allowed in a view', position: SourcePosition.of(leftmost[:into]))
+      end
       target = leftmost.delete(:into)
       target.merge(kind: :create_table, query: node, columns: [], constraints: [])
     end
@@ -179,6 +182,16 @@ module JedNative
 
     def unsupported(message)
       raise Error.new('0A000', message)
+    end
+
+    # An error in what the statement means, which no token has.
+    def semantic(sqlstate, message, **fields)
+      raise Error.new(sqlstate, message, placed: true, **fields)
+    end
+
+    # An error found in the token just read, before the next one is examined.
+    def reject(sqlstate, message)
+      raise Error.new(sqlstate, message, position: @places && @places[@index - 1])
     end
 
     def nested
@@ -311,15 +324,19 @@ module JedNative
         seen = {}
         separated do
           option = identifier.to_sym
-          syntax('unknown or repeated EXPLAIN option') unless options.key?(option) && !seen[option]
+          reject('42601', 'unknown or repeated EXPLAIN option') unless options.key?(option) && !seen[option]
           seen[option] = true
           options[option] = boolean_option
         end
         expect(')')
       end
+      unless %w[select values ( with insert update delete merge create].any? { |word| at?(word) }
+        syntax('EXPLAIN requires a query or data-modifying statement')
+      end
+      start = @index
       body = statement
       supported = %i[select set_operation values insert update delete merge create_matview].include?(body[:kind]) || body[:kind] == :create_table && body[:query]
-      syntax('EXPLAIN requires a query or data-modifying statement') unless supported
+      raise Error.new('42601', 'EXPLAIN requires a query or data-modifying statement', position: @places && @places[start]) unless supported
       { kind: :explain, statement: body, **options }
     end
 
@@ -335,12 +352,12 @@ module JedNative
       if accept('(')
         separated do
           key = identifier
-          unsupported('REINDEX TABLESPACE is not supported') if key == 'tablespace'
-          syntax('unknown REINDEX option') unless %w[verbose concurrently].include?(key)
+          reject('0A000', 'REINDEX TABLESPACE is not supported') if key == 'tablespace'
+          reject('42601', 'unknown REINDEX option') unless %w[verbose concurrently].include?(key)
           value = boolean_option
           if current.kind == :string || current.kind == :integer
             text = advance.value.to_s.downcase
-            syntax('invalid boolean option') unless %w[true false on off 1 0].include?(text)
+            reject('42601', 'invalid boolean option') unless %w[true false on off 1 0].include?(text)
             value = %w[true on 1].include?(text)
           end
           options[key.to_sym] = value
@@ -348,8 +365,8 @@ module JedNative
         expect(')')
       end
       object = identifier
-      unsupported('REINDEX SCHEMA is not supported') if object == 'schema'
-      syntax('expected INDEX, TABLE, DATABASE or SYSTEM') unless %w[index table database system].include?(object)
+      reject('0A000', 'REINDEX SCHEMA is not supported') if object == 'schema'
+      reject('42601', 'expected INDEX, TABLE, DATABASE or SYSTEM') unless %w[index table database system].include?(object)
       options[:concurrently] = true if at?('concurrently') && (identifier_token?(1) || %w[database system].include?(object)) && accept('concurrently')
       name, database = identifier_token? ? qualified_name : [nil, nil]
       syntax('expected REINDEX target') if name.nil? && %w[index table].include?(object)
@@ -374,14 +391,15 @@ module JedNative
         body = nested { with_body }
         expect(')')
         cte = { name: name, columns: columns, query: body, materialized: materialized }
+        clause = @index
         if accept('search')
           order = identifier
-          syntax('expected DEPTH or BREADTH') unless %w[depth breadth].include?(order)
+          reject('42601', 'expected DEPTH or BREADTH') unless %w[depth breadth].include?(order)
           expect('first')
           expect('by')
           keys = separated { identifier }
           expect('set')
-          cte[:search] = { order: order, columns: keys, column: identifier }
+          cte[:search] = placed({ order: order, columns: keys, column: identifier }, clause)
         end
         if accept('cycle')
           keys = separated { identifier }
@@ -397,7 +415,7 @@ module JedNative
             no = expression(31)
           end
           expect('using')
-          cte[:cycle] = { columns: keys, mark: mark, value: yes, default: no, path: identifier }
+          cte[:cycle] = placed({ columns: keys, mark: mark, value: yes, default: no, path: identifier }, clause)
         end
         cte
       end
@@ -416,39 +434,45 @@ module JedNative
       previous_peak, query_base = @depth_peak, @depth
       @depth_peak = @depth
       result = set_expression(0)
+      terms = nil
       if accept('order')
         expect('by')
-        syntax('multiple ORDER BY clauses') if result[:order_by] && !result[:order_by].empty?
         terms = separated { order_term }
+      end
+      limits = row_limits
+      # A parenthesized query may already have the clauses that follow it.
+      syntax('multiple ORDER BY clauses') if terms && result[:order_by] && !result[:order_by].empty?
+      syntax('multiple LIMIT clauses') if limits.key?(:limit) && result[:limit]
+      syntax('multiple OFFSET clauses') if limits.key?(:offset) && result[:offset]
+      if terms
         terms.each { |term| resolve_collated_alias(term, result[:columns]) } if result[:kind] == :select
         result[:order_by] = terms
       end
-      row_limits(result)
+      result.update(limits)
       result.merge(native_query_base: query_base, native_depth: @depth_peak - query_base)
     ensure
       @depth_peak = [previous_peak || 0, @depth_peak || 0].max
     end
 
     # LIMIT, OFFSET and FETCH in any order (grammar.md §9). ALL and NULL store
-    # nothing, so the locals, not the slots, detect a repeated clause.
-    def row_limits(result)
-      limited = offset_seen = false
+    # a nil count, so the key, not its value, detects a repeated clause.
+    def row_limits
+      limits = {}
       loop do
         if at?('limit') || at?('fetch')
-          syntax('duplicate LIMIT clause') if limited || result[:limit]
-          limited = true
-          result[:limit] = if accept('limit')
+          syntax('duplicate LIMIT clause') if limits.key?(:limit)
+          limits[:limit] = if accept('limit')
                              accept('all') ? nil : row_count('2201W', 'LIMIT')
                            else
                              fetch_first
                            end
-        elsif accept('offset')
-          syntax('duplicate OFFSET clause') if offset_seen || result[:offset]
-          offset_seen = true
-          result[:offset] = row_count('2201X', 'OFFSET')
+        elsif at?('offset')
+          syntax('duplicate OFFSET clause') if limits.key?(:offset)
+          advance
+          limits[:offset] = row_count('2201X', 'OFFSET')
           accept('row') || accept('rows')
         else
-          return
+          return limits
         end
       end
     end
@@ -473,8 +497,8 @@ module JedNative
       syntax('expected an integer count') unless current.kind == :integer
       value = advance.value
       value = -value if negative
-      raise Error.new('22003', 'value out of range: count exceeds the maximum signed 64-bit value') if value > 9_223_372_036_854_775_807
-      raise Error.new(negative_code, "#{clause} must not be negative") if value.negative?
+      reject('22003', 'value out of range: count exceeds the maximum signed 64-bit value') if value > 9_223_372_036_854_775_807
+      reject(negative_code, "#{clause} must not be negative") if value.negative?
       integer_literal(value)
     end
 
@@ -509,18 +533,19 @@ module JedNative
       distinct_on = nil
       if distinct && at?('on') && at?('(', 1)
         accept('on')
-        distinct_on = parenthesized_expressions
-        raise Error.new('42601', 'DISTINCT ON requires at least one expression') if distinct_on.empty?
+        advance if at?(')', 1)
+        distinct_on = at?(')') ? syntax('DISTINCT ON requires at least one expression') : parenthesized_expressions
       end
       result = { kind: :select, columns: select_items, from: [], joins: [], distinct: distinct,
                  group_by: [], order_by: [], windows: {} }
       result[:distinct_on] = distinct_on if distinct_on
+      into = @index
       if accept('into')
         temporary = !at?('.', 1) && (accept('temp') || accept('temporary'))
-        unsupported('UNLOGGED tables are not supported') if accept('unlogged')
+        unsupported('UNLOGGED tables are not supported') if at?('unlogged') && (at?('table', 1) || identifier_token?(1))
         accept('table')
         name, database = qualified_name
-        result[:into] = { name: name, database: database, temporary: temporary }
+        result[:into] = placed({ name: name, database: database, temporary: temporary }, into)
       end
       result[:from], result[:joins] = from_clause if accept('from')
       result[:where] = expression if accept('where')
@@ -534,7 +559,7 @@ module JedNative
           name = identifier
           expect('as')
           expect('(')
-          raise Error.new('42P20', "window \"#{name}\" is already defined") if result[:windows].key?(name)
+          semantic('42P20', "window \"#{name}\" is already defined") if result[:windows].key?(name)
           result[:windows][name] = window_definition
           expect(')')
         end
@@ -550,9 +575,9 @@ module JedNative
     def select_items
       separated do
         expr = star_item || expression
+        syntax('a star projection cannot have an alias') if expr[:kind] == :star && (at?('as') || alias_available?(LABEL_STOPS))
         explicit = accept('as')
         name = identifier if explicit || alias_available?(LABEL_STOPS)
-        syntax('a star projection cannot have an alias') if name && expr[:kind] == :star
         { expr: expr, alias: name }
       end
     end
@@ -606,9 +631,10 @@ module JedNative
         relation = if query_start?
                      { kind: :subquery, query: nested { at?('with') ? with_statement : query } }
                    else
-                     from, joins = nested { from_clause }
-                     syntax('parenthesized FROM requires a joined table') if from.length != 1 || joins.empty? && from.first[:kind] != :join_group || lateral
-                     { kind: :join_group, from: from, joins: joins }
+                     syntax('LATERAL requires a subquery or a function call') if lateral
+                     first, joins = nested { [table_reference, join_clauses] }
+                     syntax('parenthesized FROM requires a joined table') if joins.empty? && first[:kind] != :join_group
+                     { kind: :join_group, from: [first], joins: joins.map { |join| join.merge(from_index: 0) } }
                    end
         expect(')')
       else
@@ -662,12 +688,12 @@ module JedNative
       joins = []
       while %w[join inner left right full cross natural].any? { |word| at?(word) }
         natural = accept('natural')
+        syntax('NATURAL CROSS JOIN is not valid') if natural && at?('cross')
         kind = :inner
         if %w[inner left right full cross].any? { |word| at?(word) }
           kind = advance.value.to_sym
           accept('outer') if %i[left right full].include?(kind)
         end
-        syntax('NATURAL CROSS JOIN is not valid') if natural && kind == :cross
         expect('join')
         relation = table_reference
         join = { kind: kind, relation: relation, natural: natural }
@@ -743,6 +769,10 @@ module JedNative
         else
           frame[:start] = frame_bound
           frame[:end] = { kind: :current_row }
+          if frame[:start][:direction] == :following
+            reject('42P20', frame[:start][:kind] == :unbounded ? 'frame start cannot be UNBOUNDED FOLLOWING' :
+                                                                 'frame starting from following row cannot end with current row')
+          end
         end
         if accept('exclude')
           frame[:exclude] = if accept('current')
@@ -753,7 +783,7 @@ module JedNative
                               :no_others
                             else
                               choice = identifier.to_sym
-                              syntax('expected CURRENT ROW, GROUP, TIES or NO OTHERS') unless %i[group ties].include?(choice)
+                              reject('42601', 'expected CURRENT ROW, GROUP, TIES or NO OTHERS') unless %i[group ties].include?(choice)
                               choice
                             end
         end
@@ -765,7 +795,7 @@ module JedNative
     def frame_bound
       if accept('unbounded')
         direction = identifier
-        syntax('expected PRECEDING or FOLLOWING') unless %w[preceding following].include?(direction)
+        reject('42601', 'expected PRECEDING or FOLLOWING') unless %w[preceding following].include?(direction)
         { kind: :unbounded, direction: direction.to_sym }
       elsif accept('current')
         expect('row')
@@ -773,7 +803,7 @@ module JedNative
       else
         value = expression(31)
         direction = identifier
-        syntax('expected PRECEDING or FOLLOWING') unless %w[preceding following].include?(direction)
+        reject('42601', 'expected PRECEDING or FOLLOWING') unless %w[preceding following].include?(direction)
         { kind: :offset, value: value, direction: direction.to_sym }
       end
     end
@@ -826,7 +856,10 @@ module JedNative
         loop do
           if minimum <= 30 && (at?('is') || at?('between') || at?('in') || at?('like') || at?('ilike') || similar_to?(0) ||
                                 (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
-            syntax('comparison predicates cannot be chained') if compared && (compared == :distinct || !boolean_test?)
+            if compared && (compared == :distinct || !boolean_test?)
+              advance if at?('is')
+              syntax('comparison predicates cannot be chained')
+            end
             @left_tokens = @index - start
             at = @index
             left = placed(predicate(left), at)
@@ -985,8 +1018,9 @@ module JedNative
             break unless accept('[')
           end
           value = { kind: :subscript, expr: value, specs: specs }
-        elsif accept('.')
+        elsif at?('.')
           syntax('a row field base needs an enclosing pair of parentheses') if value[:kind] == :row && value[:bare_row]
+          advance
           if accept('*')
             value = spanned({ kind: :field_star, expr: value }, start)
           else
@@ -1066,7 +1100,7 @@ module JedNative
             return { kind: :cast, expr: call, type: type, type_mod: { precision: precision, scale: nil } }
           end
         when 'current_time'
-          raise Error.new('0A000', 'CURRENT_TIME returns time with time zone, which is not supported')
+          reject('0A000', 'CURRENT_TIME returns time with time zone, which is not supported')
         when 'current_date'
           return { kind: :call, name: name, args: [] } unless at?('(')
         when 'case' then return case_expression(start)
@@ -1183,10 +1217,7 @@ module JedNative
         name = "#{name} #{zone} time zone"
       end
       type = TYPE_ALIASES.fetch(name, name)
-      if type == 'interval'
-        syntax('interval takes one precision') if modifier[:scale]
-        modifier[:precision] = [modifier[:precision], 6].min
-      end
+      modifier[:precision] = [modifier[:precision], 6].min if type == 'interval'
       value = { kind: :cast, expr: string_literal, type: type, type_mod: modifier }
       syntax('no interval qualifier follows a precision') if type == 'interval' && interval_field?
       value
@@ -1258,6 +1289,7 @@ module JedNative
         expect(')')
         return { kind: :call, name: name, args: [string, substring] }
       end
+      return keyword_call(name) if !quoted && %w[coalesce greatest least nullif].include?(name)
       distinct = accept('distinct')
       syntax('DISTINCT requires an argument') if distinct && (at?(')') || at?('*'))
       args = []
@@ -1275,11 +1307,10 @@ module JedNative
             advance
           end
           syntax('positional argument follows named argument') if !arg_name && names.any?
-          syntax('duplicate named argument') if arg_name && names.include?(arg_name)
+          semantic('42601', 'duplicate named argument') if arg_name && names.include?(arg_name)
+          syntax('star must be the only function argument') if at?('*') && (!args.empty? || arg_name || variadic)
           arg = accept('*') ? { kind: :star } : expression
-          if arg[:kind] == :star && (!args.empty? || arg_name || variadic || !at?(')'))
-            syntax('star must be the only function argument')
-          end
+          syntax('star must be the only function argument') if arg[:kind] == :star && !at?(')')
           args << arg
           names << arg_name
           if !quoted && args.length == 1 && name == 'substring' && accept('similar')
@@ -1311,7 +1342,7 @@ module JedNative
             return { kind: :call, name: name, args: count ? [arg, replacement, start, count] : [arg, replacement, start] }
           end
           break unless accept(',')
-          syntax('VARIADIC argument must be last') if variadic
+          reject('42601', 'VARIADIC argument must be last') if variadic
         end
         if accept('order')
           syntax('ORDER BY cannot follow aggregate *') if args.any? { |arg| arg[:kind] == :star }
@@ -1327,7 +1358,10 @@ module JedNative
       result[:arg_names] = names if names.any?
       result[:variadic] = true if variadic
       result[:order_by] = order unless order.empty?
-      if accept('within')
+      if at?('within')
+        syntax('WITHIN GROUP cannot combine with argument ORDER BY') unless order.empty?
+        semantic('42601', 'WITHIN GROUP cannot combine with DISTINCT') if distinct
+        advance
         expect('group')
         expect('(')
         expect('order')
@@ -1349,12 +1383,25 @@ module JedNative
           result[:over] = identifier
         end
       end
-      if !quoted && %w[coalesce greatest least nullif grouping].include?(name)
-        syntax("invalid arguments for #{name}") if args.empty? || args.any? { |arg| arg[:kind] == :star } || name == 'nullif' && args.length != 2
-        syntax("invalid modifier for #{name}") if distinct || variadic || names.any? || result[:filter] || result[:over] || result[:within_group] || !order.empty?
+      if !quoted && name == 'grouping'
+        semantic('42601', 'invalid arguments for GROUPING') if args.empty? || args.any? { |arg| arg[:kind] == :star }
+        semantic('42601', 'invalid modifier for GROUPING') if distinct || variadic || names.any? || result[:filter] || result[:over] || result[:within_group] || !order.empty?
       end
-      syntax('WITHIN GROUP cannot combine with DISTINCT or argument ORDER BY') if result[:within_group] && (distinct || !order.empty?)
       result
+    end
+
+    # COALESCE, GREATEST, LEAST and NULLIF are grammar, not functions: they take expressions only.
+    def keyword_call(name)
+      args = if name == 'nullif'
+               first = expression
+               expect(',')
+               [first, expression]
+             else
+               separated { expression }
+             end
+      expect(')')
+      syntax("#{name.upcase} is not a function") if %w[within filter over].any? { |word| at?(word) }
+      { kind: :call, name: name, args: args, distinct: false }
     end
 
     # The type of a column's SET TYPE, with its canonical text.
@@ -1388,16 +1435,16 @@ module JedNative
       modifier = nil
       if accept('(')
         modifier = modifier_list(name)
-        syntax("#{name} takes exactly one type modifier (a length)") if modifier[:scale] && ['bpchar', 'varchar', 'character varying'].include?(name)
+        semantic('42601', "#{name} takes exactly one type modifier (a length)") if modifier[:scale] && ['bpchar', 'varchar', 'character varying'].include?(name)
       end
       # bare char / character / nchar means length 1 in every type position (bpchar.md §1)
       modifier = { precision: 1, scale: nil } if bare_char && modifier.nil?
-      if %w[timestamp time].include?(name) && (at?('with') || at?('without'))
+      if %w[timestamp time].include?(name) && (at?('with') || at?('without')) && at?('time', 1) && at?('zone', 2)
         zone = advance.value
-        expect('time')
-        expect('zone')
+        @index += 2
         name = "#{name} #{zone} time zone"
       end
+      syntax('no interval qualifier follows a precision') if name == 'interval' && modifier && interval_field?
       modifier = (modifier || {}).merge(interval_modifier) if name == 'interval' && interval_field?
       reject_timetz(name, quoted)
       name = TYPE_ALIASES.fetch(name, name)
@@ -1422,17 +1469,24 @@ module JedNative
     # time with time zone is not a jed type (time.md): every spelling is 0A000.
     def reject_timetz(name, quoted = false)
       return if quoted
-      raise Error.new('0A000', 'type time with time zone is not supported') if ['time with time zone', 'timetz'].include?(name)
+      reject('0A000', 'type time with time zone is not supported') if ['time with time zone', 'timetz'].include?(name)
     end
 
     def interval_field?
       %w[year month day hour minute second].any? { |word| at?(word) }
     end
 
+    INTERVAL_RANGES = { 'year' => %w[month], 'day' => %w[hour minute second], 'hour' => %w[minute second], 'minute' => %w[second] }.freeze
+
     def interval_modifier
       first = identifier
-      last = accept('to') ? identifier : nil
+      last = nil
+      if accept('to')
+        syntax('invalid interval field range') unless INTERVAL_RANGES.fetch(first, []).any? { |word| at?(word) }
+        last = identifier
+      end
       precision = nil
+      syntax('only SECOND takes a precision') if at?('(') && (last || first) != 'second'
       if accept('(')
         precision = signed_integer
         expect(')')
@@ -1459,7 +1513,11 @@ module JedNative
       end
       expect(')')
       return { args: args } unless builtin_type_word?(name)
-      syntax("type #{name} takes at most two type modifiers") if args.length > 2
+      semantic('42601', "type #{name} takes at most two type modifiers") if args.length > 2
+      if %w[time timestamp timestamptz interval].include?(name)
+        semantic('42601', "type #{name} takes one precision") if args.length > 1
+        semantic('42601', "precision of type #{name} must not be negative") if args[0].negative?
+      end
       { precision: args[0], scale: args[1] }
     end
 
@@ -1490,14 +1548,17 @@ module JedNative
         expect('replace')
         replace = true
       end
-      return create_aggregate_statement(replace) if accept('aggregate')
+      if at?('aggregate')
+        raise Error.new('0A000', 'CREATE OR REPLACE AGGREGATE is not supported', position: @places && @places[@index - 2]) if replace
+        advance
+        return create_aggregate_statement
+      end
       return cast_statement(false) if !replace && accept('cast')
       return create_operator_statement if !replace && accept('operator')
       return create_function_statement(replace) if accept('function')
       temporary = accept('temp') || accept('temporary')
       if accept('unlogged')
-        unsupported('materialized views cannot be unlogged') if at?('materialized')
-        unsupported('UNLOGGED tables are not supported')
+        reject('0A000', at?('materialized') ? 'materialized views cannot be unlogged' : 'UNLOGGED tables are not supported')
       end
       unique = accept('unique')
       recursive = accept('recursive')
@@ -1514,7 +1575,7 @@ module JedNative
         skip = if_not_exists
         name, database = qualified_name
         options = sequence_options
-        syntax('SEQUENCE NAME is only allowed in an identity definition') if options.key?(:name)
+        semantic('42601', 'SEQUENCE NAME is only allowed in an identity definition') if options.key?(:name)
         { kind: :create_sequence, name: name, database: database, if_not_exists: skip, options: options }
       elsif accept('type')
         name = identifier
@@ -1533,8 +1594,7 @@ module JedNative
         expect(')')
         { kind: :create_type, name: name, fields: fields }
       elsif accept('view')
-        skip = if_not_exists
-        syntax('OR REPLACE cannot combine with IF NOT EXISTS') if skip && replace
+        skip = !replace && if_not_exists
         name, database = qualified_name
         columns = at?('(') ? name_list : nil
         syntax('recursive view requires a column list') if recursive && !columns
@@ -1709,7 +1769,7 @@ module JedNative
           column[:nullable] = true
         elsif accept('default')
           generation_conflict(column, 'both default and generation expression') if column[:generated]
-          syntax('multiple defaults or identity clauses') if column[:default] || column[:identity] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
+          semantic('42601', 'multiple defaults or identity clauses') if column[:default] || column[:identity] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
           column[:default] = written { expression }
         elsif accept('unique')
           column[:unique] = true
@@ -1727,7 +1787,7 @@ module JedNative
           generation_definition(column)
         elsif accept('generated')
           generation_conflict(column, 'both identity and generation expression') if column[:generated]
-          syntax('multiple defaults or identity clauses') if column[:identity] || column[:default] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
+          semantic('42601', 'multiple defaults or identity clauses') if column[:identity] || column[:default] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
           column[:identity] = identity_definition
         else
           syntax('expected column constraint') if constraint_name
@@ -1796,10 +1856,14 @@ module JedNative
       table, database = qualified_name
       result = { table: table, database: database, ref_columns: at?('(') ? name_list : nil,
                  match: :simple, on_delete: :no_action, on_update: :no_action }
-      result[:match] = identifier.to_sym if accept('match')
+      if accept('match')
+        result[:match] = identifier.to_sym
+        reject('42601', 'expected FULL, PARTIAL or SIMPLE') unless %i[full partial simple].include?(result[:match])
+        reject('0A000', 'MATCH PARTIAL is not implemented') if result[:match] == :partial
+      end
       while accept('on')
         action = identifier
-        syntax('expected UPDATE or DELETE') unless %w[update delete].include?(action)
+        reject('42601', 'expected UPDATE or DELETE') unless %w[update delete].include?(action)
         behavior = if accept('no')
                      expect('action')
                      :no_action
@@ -1899,7 +1963,7 @@ module JedNative
           options[:cycle] = true
         elsif accept('no')
           key = identifier
-          syntax('expected MINVALUE, MAXVALUE or CYCLE') unless %w[minvalue maxvalue cycle].include?(key)
+          reject('42601', 'expected MINVALUE, MAXVALUE or CYCLE') unless %w[minvalue maxvalue cycle].include?(key)
           options[key.to_sym] = key == 'cycle' ? false : nil
         elsif accept('owned')
           expect('by')
@@ -1961,8 +2025,8 @@ module JedNative
 
     def alter_statement
       expect('alter')
-      unsupported('ALTER OPERATOR') if at?('operator')
-      unsupported('ALTER AGGREGATE') if at?('aggregate')
+      reject('0A000', 'ALTER OPERATOR is not supported') if at?('operator')
+      reject('0A000', 'ALTER AGGREGATE is not supported') if at?('aggregate')
       return alter_function_statement if accept('function')
       object = identifier
       if object == 'materialized'
@@ -1983,7 +2047,9 @@ module JedNative
         return result.merge(action: constraint ? :rename_constraint : :rename_column, column: old, new_name: identifier)
       end
       if object == 'sequence'
-        return result.merge(options: sequence_options)
+        options = sequence_options
+        syntax('expected a sequence option') if options.empty?
+        return result.merge(options: options)
       end
       # The other ALTER MATERIALIZED VIEW actions change objects jed does not
       # have (materialized-views.md §9).
@@ -2025,9 +2091,16 @@ module JedNative
           action = alter_column_action.merge(column: target)
           if at?('set') || at?('restart')
             actions = [action]
-            actions << alter_column_action.merge(column: target) while at?('set') || at?('restart')
-            keys = actions.flat_map { |item| item[:kind] == :set_generated ? [:generated] : (item[:options] || {}).keys }
-            syntax('duplicate identity option') unless keys.uniq.length == keys.length
+            seen = identity_option_keys(action)
+            while at?('set') || at?('restart')
+              option = at?('set') && !at?('generated', 1) ? @index + 1 : @index
+              actions << alter_column_action.merge(column: target)
+              keys = identity_option_keys(actions.last)
+              if keys.any? { |key| seen.include?(key) }
+                raise Error.new('42601', 'duplicate identity option', position: @places && @places[option])
+              end
+              seen += keys
+            end
             { kind: :alter_identity, column: target, actions: actions }
           else
             action
@@ -2041,6 +2114,10 @@ module JedNative
         end
       end
       result
+    end
+
+    def identity_option_keys(action)
+      action[:kind] == :set_generated ? [:generated] : (action[:options] || {}).keys
     end
 
     def alter_column_action
@@ -2107,7 +2184,9 @@ module JedNative
       end
       result = { kind: :insert, table: table, database: database, alias: table_alias,
                  columns: columns, overriding: overriding }
-      if accept('default')
+      if at?('default')
+        syntax('DEFAULT VALUES takes no column list or OVERRIDING clause') if columns || overriding
+        advance
         expect('values')
         result[:rows] = [[]]
         result[:default_values] = true
@@ -2126,14 +2205,12 @@ module JedNative
         if at?('(')
           expect('(')
           conflict[:elements] = separated do
-            expr = expression
-            if expr[:kind] == :collate && expr[:expr][:kind] == :collate
-              raise Error.new('42601', 'repeated COLLATE in conflict target')
-            end
+            expr = index_expression
+            expr = { kind: :collate, expr: expr, name: identifier } if accept('collate')
             expr = expr.merge(opclass: identifier) if identifier_token? && !%w[asc desc nulls].include?(current.value)
             expr = expr.merge(direction: advance.value) if at?('asc') || at?('desc')
             if accept('nulls')
-              raise Error.new('42601', 'expected FIRST or LAST') unless at?('first') || at?('last')
+              syntax('expected FIRST or LAST') unless at?('first') || at?('last')
               expr = expr.merge(nulls: advance.value)
             end
             expr
@@ -2220,11 +2297,11 @@ module JedNative
         result[:returning_aliases] = {}
         separated do
           kind = identifier
-          syntax('expected OLD or NEW') unless %w[old new].include?(kind)
+          reject('42601', 'expected OLD or NEW') unless %w[old new].include?(kind)
+          reject('42601', "#{kind.upcase} cannot be specified multiple times") if result[:returning_aliases].key?(kind.to_sym)
           expect('as')
           name = identifier
-          syntax('duplicate RETURNING alias') if result[:returning_aliases].key?(kind.to_sym)
-          raise Error.new('42712', 'duplicate RETURNING relation alias') if result[:returning_aliases].value?(name)
+          semantic('42712', 'duplicate RETURNING relation alias') if result[:returning_aliases].value?(name)
           result[:returning_aliases][kind.to_sym] = name
         end
         expect(')')

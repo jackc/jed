@@ -118,6 +118,8 @@ module JedNative
 
     # Store literal/rendered pieces and integer padding lengths, never padding
     # buffers. This also reports malformed later specifiers before admission.
+    FORMAT_HINT = 'For a single "%" use "%%".'
+
     def format_parts(template, values, types, context)
       context&.charge_checked(template.bytesize)
       parts, size, position, next_argument = [], 0, 0, 0
@@ -175,8 +177,8 @@ module JedNative
           width, position = number, after if number
         end
         conversion = template[position]
-        raise Error.new('22023', 'unterminated format() type specifier') unless conversion
-        raise Error.new('22023', "unrecognized format() type specifier #{conversion.inspect}") unless %w[s I L].include?(conversion)
+        raise Error.new('22023', 'unterminated format() type specifier', hint: FORMAT_HINT) unless conversion
+        raise Error.new('22023', "unrecognized format() type specifier #{conversion.inspect}", hint: FORMAT_HINT) unless %w[s I L].include?(conversion)
         position += 1
         argument ||= next_argument
         raise Error.new('22023', 'too few arguments for format()') unless argument < values.length

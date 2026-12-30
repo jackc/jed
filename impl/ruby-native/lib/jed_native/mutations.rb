@@ -6,9 +6,6 @@ module JedNative
   module Mutations
     def insert(stmt)
       t = table(stmt[:table])
-      if stmt[:default_values] && (stmt[:columns] || stmt[:overriding])
-        raise Error.new('42601', 'DEFAULT VALUES does not accept a column list or OVERRIDING')
-      end
       names = stmt[:columns] || t[:columns].map { |c| c[:name] }
       indices = mutation_target_indices(t, names, SourcePosition.part(names, :names))
       validate_generated_insert(t, stmt, indices)

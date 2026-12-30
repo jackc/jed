@@ -144,10 +144,18 @@ module JedNative
       super.each_with_index.map { |column, index| column.merge(type_mod: table[:columns][index][:type_mod], domain: table[:columns][index][:domain]) }
     end
 
+    DROP_HINTS = {
+      matview: 'Use DROP MATERIALIZED VIEW to remove a materialized view.', view: 'Use DROP VIEW to remove a view.',
+      index: 'Use DROP INDEX to remove an index.', sequence: 'Use DROP SEQUENCE to remove a sequence.',
+      table: 'Use DROP TABLE to remove a table.'
+    }.freeze
+
     def drop_view(statement)
       names = (statement[:names] || [statement[:name]]).uniq
       names.each do |name|
-        raise Error.new('42809', 'relation is not a view') if !plain_view?(name) && relation_name_taken?(name)
+        if !plain_view?(name) && relation_name_taken?(name)
+          raise Error.new('42809', "\"#{name}\" is not a view", hint: (DROP_HINTS[:matview] if matview?(name)))
+        end
         raise Error.new('42P01', 'view does not exist') unless plain_view?(name) || statement[:if_exists]
       end
       drop_dependent_views(names, statement[:cascade], except: names)
@@ -160,7 +168,9 @@ module JedNative
 
     def drop_table(statement)
       names = statement[:names] || [statement[:name]]
-      raise Error.new('42809', 'relation is not a table') if names.any? { |name| @views.key?(name) }
+      if (view = names.find { |name| @views.key?(name) })
+        raise Error.new('42809', "\"#{view}\" is not a table", hint: (DROP_HINTS[:matview] if matview?(view)))
+      end
       owned = @sequences.select { |_, sequence| sequence[:owned_by] && names.include?(sequence[:owned_by].first) }.keys
       drop_catalog_view_dependencies(:sequence_dependencies, owned, statement[:cascade])
       drop_dependent_views(names, statement[:cascade])
@@ -188,7 +198,7 @@ module JedNative
     def alter_table(statement)
       if matview?(statement[:name])
         return alter_matview(statement) if %i[rename rename_column].include?(statement[:action])
-        raise Error.new('42809', "\"#{statement[:name]}\" is a materialized view")
+        raise Error.new('42809', "\"#{statement[:name]}\" is a materialized view", detail: 'This operation is not supported for materialized views.')
       end
       return alter_view(statement) if @views.key?(statement[:name])
       bind_view_dependents(statement[:name])
@@ -648,7 +658,7 @@ module JedNative
         (refs & names).any?
       end.keys
       return if dependents.empty?
-      raise Error.new('2BP01', 'view depends on catalog object') unless cascade
+      raise Error.new('2BP01', "cannot drop #{names.first} because view #{dependents.first} depends on it", hint: DependentObjects::CASCADE_HINT) unless cascade
       drop_dependent_views(dependents, true, except: dependents)
       dependents.each { |name| @views.delete(name) }
     end

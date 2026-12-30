@@ -120,6 +120,20 @@ module JedNative
       raise Error.new('42804', 'DEFAULT has incompatible type', hint: ErrorDetails::ASSIGNMENT_HINT, placed: true) unless context_assignable?(expression, target) || %w[unknown null].include?(expression.type)
     end
 
+    # In the order of PostgreSQL's ComputeIndexAttrs: the operator over the type exists, it is its own
+    # commutator, and the operator class lists it.
+    def check_host_exclusion_operator(symbol, type, opclass)
+      operator = host_registry.operators_for(symbol).find { |entry| entry.left == type && entry.right == type }
+      raise Error.new('42883', "operator does not exist: #{type} #{symbol} #{type}") unless operator || symbol == '=' && host_type(type).comparable?
+      if symbol != '=' && operator.commutator != symbol
+        raise Error.new('42809', "operator #{symbol}(#{type},#{type}) is not commutative",
+                        detail: 'Only commutative operators can be used in exclusion constraints.')
+      end
+      return if opclass.operators.include?([symbol, type])
+      raise Error.new('42809', "operator #{symbol}(#{type},#{type}) is not a member of operator family \"#{opclass.name}\"",
+                      detail: 'The exclusion operator must be related to the index operator class for the constraint.')
+    end
+
     def validate_definition(table)
       primary = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }
       groups = @tables.key?(table[:name]) ? {} : table[:constraints].select { |constraint| constraint[:kind] == :unique }.group_by { |constraint| constraint[:columns] }
@@ -147,13 +161,7 @@ module JedNative
             if host_gist_opclass_of(type)
               opclass = host_registry.gist_class(type, element[:opclass])
               raise Error.new('42704', 'unknown GiST operator class') unless opclass
-              unless opclass.operators.include?([element[:op], type])
-                raise Error.new('42883', 'missing exclusion operator')
-              end
-              if element[:op] != '='
-                op = host_registry.operators_for(element[:op]).find { |entry| entry.left == type && entry.right == type }
-                raise Error.new('42809', 'exclusion operator must commute with itself') unless op && op.commutator == element[:op]
-              end
+              check_host_exclusion_operator(element[:op], type, opclass)
               element[:host_type] = type
               next
             end

@@ -45,6 +45,8 @@ module JedNative
       super
     end
 
+    VIRTUAL_TYPE_DETAIL = 'Virtual generated columns that make use of user-defined types are not yet supported.'
+
     # §2.1: a virtual column may not have a domain or a user-defined type.
     def check_virtual_column_type(name, type)
       base = type.to_s
@@ -55,7 +57,7 @@ module JedNative
       if kind == :composite
         (@types[base] || []).each { |field| check_virtual_column_type(field[:name], field[:type]) }
       end
-      raise Error.new('0A000', "virtual generated column \"#{name}\" cannot have a user-defined type") if kind
+      raise Error.new('0A000', "virtual generated column \"#{name}\" cannot have a user-defined type", detail: VIRTUAL_TYPE_DETAIL) if kind
     end
 
     # The kind of a user-defined type: :domain, :enum or :composite, else nil.
@@ -131,8 +133,13 @@ module JedNative
 
     private
 
+    def virtual_column_detail(column, table)
+      "Column \"#{column[:name]}\" of relation \"#{table_fields(table)[:table_name]}\" is a virtual generated column."
+    end
+
     def generated_write_error(column)
-      Error.new('428C9', "cannot insert a non-DEFAULT value into column \"#{column[:name]}\"")
+      Error.new('428C9', "cannot insert a non-DEFAULT value into column \"#{column[:name]}\"",
+                detail: "Column \"#{column[:name]}\" is a generated column.")
     end
 
     def resolve_assignments(t, assignments, scope)
@@ -218,7 +225,8 @@ module JedNative
         column = table[:columns].find { |candidate| candidate[:name] == name }
         raise Error.new('42703', "column \"#{name}\" does not exist") unless column
         if column[:generated]
-          raise Error.new('42P17', "cannot use generated column \"#{name}\" in column generation expression")
+          raise Error.new('42P17', "cannot use generated column \"#{name}\" in column generation expression",
+                          detail: 'A generated column cannot reference another generated column.')
         end
         if available && !available.include?(name)
           raise Error.new('0A000', 'a generation expression cannot reference a column added by the same statement')
@@ -255,11 +263,12 @@ module JedNative
         when Array then pending.concat(item)
         when Expression
           if %i[host_call host_cast].include?(item.kind)
-            raise Error.new('0A000', 'generation expression uses user-defined function')
+            raise Error.new('0A000', 'generation expression uses user-defined function',
+                            detail: 'Virtual generated columns that make use of user-defined functions are not yet supported.')
           end
           # A cast to a domain compiles to its base under a domain check.
           if %i[column cast literal].include?(item.kind) && user_defined_type?(item.type) || item.kind == :domain_check
-            raise Error.new('0A000', 'generation expression uses user-defined type')
+            raise Error.new('0A000', 'generation expression uses user-defined type', detail: VIRTUAL_TYPE_DETAIL)
           end
           pending << item.args if item.args
         end
@@ -360,12 +369,16 @@ module JedNative
         when :set_default, :drop_default
           column = columns.find { |candidate| candidate[:name] == action[:column] }
           if column&.dig(:generated)
-            raise Error.new('42601', "column \"#{column[:name]}\" of relation \"#{table[:name]}\" is a generated column")
+            # DROP EXPRESSION is refused for a virtual column, so that drop suggests nothing.
+            change = action[:kind] == :set_default ? 'SET' : 'DROP'
+            hint = "Use ALTER TABLE ... ALTER COLUMN ... #{change} EXPRESSION instead." unless change == 'DROP' && column[:virtual]
+            raise Error.new('42601', "column \"#{column[:name]}\" of relation \"#{table[:name]}\" is a generated column", hint: hint)
           end
         when :drop_expression
           column = columns.find { |candidate| candidate[:name] == action[:column] }
           if column&.dig(:virtual)
-            raise Error.new('0A000', 'ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns')
+            raise Error.new('0A000', 'ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns',
+                            detail: virtual_column_detail(column, table))
           end
           if column&.dig(:generated)
             column.delete(:generated)
@@ -377,7 +390,8 @@ module JedNative
             raise Error.new('55000', "column \"#{column[:name]}\" of relation \"#{table[:name]}\" is not a generated column")
           end
           if column[:virtual] && table[:constraints].any? { |constraint| constraint[:kind] == :check }
-            raise Error.new('0A000', 'ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints')
+            raise Error.new('0A000', 'ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints',
+                            detail: virtual_column_detail(column, table))
           end
           if !column[:virtual] && generated_column_referenced?(table, column[:name])
             raise Error.new('0A000', 'SET EXPRESSION on a column a foreign key references is not supported yet')
@@ -389,7 +403,10 @@ module JedNative
         when :set_type
           column = columns.find { |candidate| candidate[:name] == action[:column] }
           if column&.dig(:generated)
-            raise Error.new('42611', 'cannot specify USING when altering type of generated column') if action[:using]
+            if action[:using]
+              raise Error.new('42611', 'cannot specify USING when altering type of generated column',
+                              detail: "Column \"#{column[:name]}\" is a generated column.")
+            end
             type = Types.normalize(action[:type])
             check_virtual_column_type(column[:name], type) if column[:virtual]
             definition = { name: table[:name], columns: columns, constraints: [] }
@@ -401,7 +418,10 @@ module JedNative
             column[:type_mod] = action[:type_mod]
           end
           user = columns.find { |candidate| candidate[:generated] && generation_references(candidate).include?(action[:column]) }
-          raise Error.new('0A000', 'cannot alter type of a column used by a generated column') if user
+          if user
+            raise Error.new('0A000', 'cannot alter type of a column used by a generated column',
+                            detail: "Column \"#{action[:column]}\" is used by generated column \"#{user[:name]}\".")
+          end
         when :drop_column
           users = columns.select { |candidate| candidate[:generated] && candidate[:name] != action[:column] && generation_references(candidate).include?(action[:column]) }
           if !users.empty? && !action[:cascade]

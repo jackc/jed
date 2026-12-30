@@ -78,30 +78,34 @@ module JedNative
     def create_domain
       name = identifier
       accept('as')
+      type_start = @index
       base, modifier = type_name
-      result = { kind: :create_domain, name: name, base: base, base_mod: modifier, collation: nil,
-                 default: nil, not_null: nil, null: false, checks: [] }
+      result = placed({ kind: :create_domain, name: name, base: base, base_mod: modifier, collation: nil,
+                        default: nil, not_null: nil, null: false, checks: [] }, type_start)
       loop do
-        if accept('collate')
+        if at?('collate')
           syntax('multiple COLLATE clauses') if result[:collation]
+          advance
           result[:collation] = identifier
           next
         end
-        if accept('default')
+        if at?('default')
           syntax('multiple default expressions') if result.key?(:default_set)
+          advance
           result[:default] = written { expression }
           result[:default_set] = true
           next
         end
+        start = @index
         constraint = accept('constraint') ? identifier : nil
         if accept('not')
           expect('null')
-          syntax('conflicting NULL/NOT NULL constraints') if result[:null]
-          raise Error.new('42P17', 'redundant NOT NULL constraint definition') if result[:not_null]
+          domain_conflict('42601', 'conflicting NULL/NOT NULL constraints', start) if result[:null]
+          domain_conflict('42P17', 'redundant NOT NULL constraint definition', start) if result[:not_null]
           result[:not_null] = { name: constraint }
           result[:constraint_order] = (result[:constraint_order] || []) << [:not_null, constraint]
         elsif accept('null')
-          syntax('conflicting NULL/NOT NULL constraints') if result[:not_null]
+          domain_conflict('42601', 'conflicting NULL/NOT NULL constraints', start) if result[:not_null]
           result[:null] = true
         elsif accept('check')
           expect('(')
@@ -117,6 +121,11 @@ module JedNative
       end
       result.delete(:default_set)
       result
+    end
+
+    # A constraint that the ones before it exclude, at its first token.
+    def domain_conflict(sqlstate, message, start)
+      raise Error.new(sqlstate, message, position: @places && @places[start])
     end
 
     def alter_domain(name)
@@ -152,7 +161,7 @@ module JedNative
           expect('null')
           if accept('not')
             expect('valid')
-            unsupported('NOT NULL constraints cannot be marked NOT VALID')
+            semantic('0A000', 'NOT NULL constraints cannot be marked NOT VALID')
           end
           result.merge(action: :set_not_null, constraint: constraint)
         elsif accept('check')

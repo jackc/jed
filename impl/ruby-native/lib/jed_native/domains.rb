@@ -343,16 +343,19 @@ module JedNative
       end
     end
 
+    def refuse_on_commit_reference(parent, truncated)
+      child = incoming_references(parent).map(&:first).reject { |table| truncated.include?(table[:name]) }.min_by { |table| table[:name].b }
+      return unless child
+      names = [child, parent].map { |table| table_fields(table)[:table_name] }
+      raise Error.new('0A000', 'unsupported ON COMMIT and foreign key combination',
+                      detail: "Table \"#{names.first}\" references \"#{names.last}\", but they do not have the same ON COMMIT setting.")
+    end
+
     def apply_temp_commit_actions
       actions = @tables.values.select { |table| table[:temporary] && %i[delete_rows drop].include?(table[:on_commit]) }
       return if actions.empty?
       truncated = actions.select { |table| table[:on_commit] == :delete_rows }.map { |table| table[:name] }
-      @tables.each_value do |table|
-        next if truncated.include?(table[:name])
-        if table[:constraints].any? { |constraint| constraint[:kind] == :foreign_key && truncated.include?(constraint[:table]) }
-          raise Error.new('0A000', 'unsupported ON COMMIT and foreign key combination')
-        end
-      end
+      truncated.sort_by(&:b).each { |name| refuse_on_commit_reference(@tables[name], truncated) }
       actions.each do |table|
         next unless table[:on_commit] == :delete_rows && !table[:rows].empty?
         statistics = (table[:storage_statistics] || []).map { |entry| entry.merge(stale: true) }

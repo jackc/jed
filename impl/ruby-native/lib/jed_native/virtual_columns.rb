@@ -101,7 +101,8 @@ module JedNative
       return expression unless entry[:whole_nullable] && !null_propagating?(info[:expr])
       guard = info[:guard]
       unless guard && siblings[guard]
-        raise Error.new('0A000', "cannot read virtual generated column \"#{info[:name]}\" of a relation an outer join may NULL-extend")
+        raise Error.new('0A000', "cannot read virtual generated column \"#{info[:name]}\" of a relation an outer join may NULL-extend",
+                        hint: 'Declare a NOT NULL column on the table, or read the column below the join.')
       end
       condition = compile({ kind: :unary, op: 'is null', expr: bind.call(guard) }, target)
       Expression.new(kind: :case, type: expression.type,

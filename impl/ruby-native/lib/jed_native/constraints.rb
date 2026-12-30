@@ -93,8 +93,6 @@ module JedNative
                      %w[f32 f64].include?(left) && %w[f32 f64].include?(right)
         raise Error.new('42804', 'foreign key columns have incompatible types') unless comparable
       end
-      raise Error.new('0A000', 'MATCH PARTIAL is not implemented') if constraint[:match] == :partial
-      raise Error.new('42601', 'invalid MATCH type') unless [nil, :simple, :full].include?(constraint[:match])
       %i[on_delete on_update].each do |action|
         unless [nil, :no_action, :restrict, :cascade, :set_null, :set_default].include?(constraint[action])
           raise Error.new('42601', 'invalid referential action')

@@ -234,7 +234,12 @@ module JedNative
       json_column_value(spec, value)
     rescue Error => failure
       raise if behavior[:kind] == :error || !spec[:domain] || !%w[23502 23514].include?(failure.sqlstate)
-      raise Error.new('42804', failure.message)
+      raise behavior_type_error(failure)
+    end
+
+    def behavior_type_error(failure)
+      Error.new('42804', 'could not coerce ON EMPTY or ON ERROR expression to the RETURNING type',
+                detail: failure.message.delete_prefix("#{failure.sqlstate}: "))
     end
 
     def json_behavior_value(behavior, spec, row, group)
@@ -254,7 +259,7 @@ module JedNative
             item = value.is_a?(JsonValue) ? value.value : value
             %w[json jsonb].include?(spec[:type]) ? json_result_value(item, spec[:type]) : json_scalar_value(item, spec[:type], spec[:type_mod])
           rescue Error => failure
-            raise Error.new('42804', failure.message)
+            raise behavior_type_error(failure)
           end
         else
           cast_value(value, spec[:type])

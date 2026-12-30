@@ -16,6 +16,8 @@ module JedNative
 
     # An error from storing a value into a column of +table+.
     def store_error(error, table)
+      # A domain's own violation names the domain.
+      return error if error.data_type_name && error.sqlstate.start_with?('23')
       table_fields(table).each { |field, value| error.public_send(:"#{field}=", value) }
       error.hint ||= ASSIGNMENT_HINT if error.sqlstate == '42804'
       error
