@@ -27,6 +27,7 @@ module JedNative
       stored = view ? { name: statement[:table], columns: view_schema(view) } : table(statement[:table])
       targets = statement[:columns] || stored[:columns].map { |column| column[:name] }
       indices = mutation_target_indices(stored, targets, SourcePosition.part(targets, :names))
+      overridden = overridden_targets(statement, stored, view)
       metadata = query_metadata(query)[:columns]
       raise Error.new('42601', 'INSERT column count mismatch') unless metadata.length == indices.length
       projections = query[:kind] == :select ? query[:columns] : nil
@@ -34,6 +35,7 @@ module JedNative
       projections&.each_with_index do |projection, index|
         node = projection[:expr]
         next unless index < indices.length && projection_string_adapts?(query, projection, index)
+        next if overridden.include?(indices[index])
         target = stored[:columns][indices[index]][:type]
         next unless string_literal_adapts?(target)
         if target == 'date' && DateClock::OFFSETS.key?(node[:value].strip.downcase)
@@ -53,6 +55,7 @@ module JedNative
         raise place_value_error(error, node)
       end
       metadata.zip(indices).each_with_index do |(column, ordinal), position|
+        next if overridden.include?(ordinal)
         expression = Expression.new(kind: :source, type: column[:type])
         if expression.type == 'record' && composite_type?(stored[:columns][ordinal][:type])
           written = output_expression(query, position)
@@ -67,6 +70,16 @@ module JedNative
         end
       end
       super(adapted.empty? ? statement : statement.merge(adapted_literals: adapted))
+    end
+
+    # The columns OVERRIDING USER VALUE leaves out: a view's are its base table's identity columns.
+    def overridden_targets(statement, stored, view)
+      return [] unless statement[:overriding] == 'user'
+      return stored[:columns].each_index.select { |ordinal| overridden_identity?(statement, stored[:columns][ordinal]) } unless view
+
+      plan = view_write_plan(view, :insert)
+      identities = table(plan[:table])[:columns].select { |column| column[:identity] }.map { |column| column[:name] }
+      stored[:columns].each_index.select { |ordinal| identities.include?(plan[:writable][stored[:columns][ordinal][:name]]) }
     end
 
     # The string-native types with a class codec (grammar.md, INSERT ... SELECT);

@@ -11,7 +11,7 @@ module JedNative
       refuse_always_columns(t, stmt, indices) if stmt[:query]
       defaults = t[:columns].each_with_index.map do |column, ordinal|
         position = indices.index(ordinal)
-        needed = stmt[:default_values] || position.nil? || column[:identity] && stmt[:overriding] == 'user' ||
+        needed = stmt[:default_values] || position.nil? || overridden_identity?(stmt, column) ||
                  (stmt[:rows] || []).any? { |row| row[position]&.dig(:kind) == :default }
         (node = column_default_node(column)) && needed ? fold_constants(compile(node, [])) : nil
       end
@@ -39,7 +39,7 @@ module JedNative
           end
           input.each_with_index.map do |node, position|
             column = t[:columns][indices[position]]
-            next if stmt[:default_values] || node[:kind] == :default || column[:identity] && stmt[:overriding] == 'user'
+            next if stmt[:default_values] || node[:kind] == :default || overridden_identity?(stmt, column)
             fold_constants(compile(node, []))
           end
         end
@@ -66,7 +66,9 @@ module JedNative
       end
       refuse_always_columns(t, stmt, indices) unless source
       assignment_columns = t[:columns].map { |column| column.merge(nullable: true) }
-      positions = Array.new(t[:columns].length) { |ordinal| indices.index(ordinal) unless stmt[:default_values] }
+      positions = t[:columns].each_with_index.map do |column, ordinal|
+        indices.index(ordinal) unless stmt[:default_values] || overridden_identity?(stmt, column)
+      end
       # The columns a source fills with integers of their own type, which need no conversion or check.
       exact = source && t[:columns].each_with_index.map do |column, ordinal|
         (position = positions[ordinal]) && Types::INTEGER_BITS.key?(column[:type]) && column[:domain].nil? && prepared[position].type == column[:type]
@@ -261,6 +263,9 @@ module JedNative
       Error.new('428C9', "cannot write a non-DEFAULT value to column #{column[:name]}", hint: hint,
                 detail: "Column \"#{column[:name]}\" is an identity column defined as GENERATED ALWAYS.")
     end
+
+    # OVERRIDING USER VALUE leaves out the identity columns, whatever is written for them (sequences.md §13.3).
+    def overridden_identity?(stmt, column) = stmt[:overriding] == 'user' && !!column[:identity]
 
     # A generated column, and an identity column GENERATED ALWAYS, take only DEFAULT.
     def refuse_always_columns(t, stmt, indices)
@@ -667,33 +672,46 @@ module JedNative
       false
     end
 
-    # The row a candidate conflicts with under the first arbiter that has one. A row this statement
-    # has not written comes before those it has: a new key may equal a key that the statement moves.
+    # The row a candidate conflicts with, by a unique key before an exclusion. One this statement has not
+    # written comes before those it has: a new key may equal a key that the statement moves.
     def conflict_row(arbiters, candidate, rows)
-      base = rows.base_table
+      exclusions, unique = arbiters.partition { |arbiter| arbiter[:kind] == :exclude }
       unmetered_index_entries do
-        arbiters.each do |arbiter|
-          values = conflict_values(arbiter, candidate) or next
-          if arbiter[:kind] == :exclude
-            row = stored_exclusion_row(arbiter[:check], rows, values)
-            row ||= arbiter[:written].find { |other, _| exclusion_conflict?(arbiter[:check], values, other) }&.last
-          else
-            index = conflict_index(arbiter)
-            row = stored_key_rows(base, index, values).find { |stored| !rows.changed?(stored_row_key(base, stored)) }
-            row ||= arbiter[:written][ordered_key(base, index, values)]
+        [unique, *exclusions.map { |exclusion| [exclusion] }].each do |group|
+          %i[stored_conflict written_conflict].each do |search|
+            group.each do |arbiter|
+              next if search == :written_conflict && arbiter[:kind] == :exclude && arbiter[:written].empty?
+              values = conflict_values(arbiter, candidate) or next
+              row = send(search, arbiter, values, rows)
+              return row if row
+            end
           end
-          return row if row
         end
       end
       nil
+    end
+
+    def stored_conflict(arbiter, values, rows)
+      return stored_exclusion_row(arbiter[:check], rows, values) if arbiter[:kind] == :exclude
+      base = rows.base_table
+      stored_key_rows(base, conflict_index(arbiter), values).find { |stored| !rows.changed?(stored_row_key(base, stored)) }
+    end
+
+    def written_conflict(arbiter, values, rows)
+      return arbiter[:written].find { |other, _| exclusion_conflict?(arbiter[:check], values, other) }&.last if arbiter[:kind] == :exclude
+      arbiter[:written][ordered_key(rows.base_table, conflict_index(arbiter), values)]
     end
 
     # Later candidates conflict with a row this one wrote.
     def note_conflict_keys(table, arbiters, row)
       unmetered_index_entries do
         arbiters.each do |arbiter|
+          if arbiter[:kind] == :exclude
+            values = rederived { conflict_values(arbiter, row) }
+            arbiter[:written] << [values, row] if values
+            next
+          end
           values = conflict_values(arbiter, row) or next
-          next arbiter[:written] << [values, row] if arbiter[:kind] == :exclude
           arbiter[:written][ordered_key(table, conflict_index(arbiter), values)] ||= row
         end
       end
