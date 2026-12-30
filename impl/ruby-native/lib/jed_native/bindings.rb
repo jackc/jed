@@ -606,7 +606,8 @@ module JedNative
         statement(node[:query], scope) if node[:query]
         'boolean'
       when :between
-        unify([node[:expr], node[:low] || node[:lower], node[:high] || node[:upper]], scope, comparison: true, untyped: 'i64')
+        # Two comparisons: one bound says nothing about the type of the other.
+        [node[:low] || node[:lower], node[:high] || node[:upper]].each { |bound| unify([node[:expr], bound], scope, comparison: true, untyped: 'i64') }
         'boolean'
       when :quantified
         left = expression(node[:left], scope)
